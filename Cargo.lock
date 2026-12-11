@@ -9528,19 +9528,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wayland-protocols-plasma"
-version = "0.3.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b6d8cf1eb2c1c31ed1f5643c88a6e53538129d4af80030c8cabd1f9fa884d91"
-dependencies = [
- "bitflags 2.13.2",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "wayland-scanner",
-]
-
-[[package]]
 name = "wayland-protocols-wlr"
 version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10067,7 +10054,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/Hassan1305/winit.git?rev=14e58354115c03a2d95a4ab950d00bb0870c6a42#14e58354115c03a2d95a4ab950d00bb0870c6a42"
+source = "git+https://github.com/storytold/winit.git?rev=c4705857c7a711b85b389cfd45de77e53e4d1364#c4705857c7a711b85b389cfd45de77e53e4d1364"
 dependencies = [
  "ahash",
  "android-activity",
@@ -10106,7 +10093,6 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
- "wayland-protocols-plasma",
  "web-sys",
  "web-time",
  "windows-sys 0.52.0",
