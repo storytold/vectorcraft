@@ -1623,7 +1623,7 @@ mod tests {
 
     #[test]
     fn clipped_corner_holes_on_the_art_edge_match_the_inside() {
-        for shape in [DotShape::Euclidean, DotShape::Elliptical] {
+        for shape in [DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
             for angle in [0.0, 45.0] {
                 let h = spot_screen(shape, angle, true);
                 let cell = h.cell();
@@ -1667,7 +1667,7 @@ mod tests {
 
     #[test]
     fn clipped_full_tone_art_is_solid_to_its_edges() {
-        for shape in [DotShape::Euclidean, DotShape::Elliptical] {
+        for shape in [DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
             for angle in [0.0, 45.0] {
                 let h = spot_screen(shape, angle, true);
                 let cell = h.cell();
@@ -1727,7 +1727,7 @@ mod tests {
     #[test]
     fn clipped_dots_from_the_art_take_its_color_at_the_edge() {
         // Red art on white: with Clip to Art the dots on its edge are as red as those inside it.
-        for shape in [DotShape::Euclidean, DotShape::Elliptical] {
+        for shape in [DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
             let h = Halftone { from_art: true, ..spot_screen(shape, 0.0, true) };
             let cell = h.cell();
             let b = Rect::new(2.5 * cell, 2.5 * cell, 14.5 * cell, 10.5 * cell);
