@@ -12,6 +12,34 @@ fn new_session() -> Session {
 }
 
 #[test]
+fn inferred_shapes_keep_selection_only_when_the_outline_stays_equal() {
+    for (command, params) in [
+        ("addon.shapes.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 60})),
+        ("addon.shapes.ellipse", json!({"x": 0, "y": 0, "width": 100, "height": 60})),
+        ("addon.shapes.polygon", json!({"cx": 100, "cy": 100, "radius": 60, "sides": 6})),
+        ("addon.shapes.spiral", json!({"cx": 100, "cy": 100, "radius": 60, "turns": 3})),
+    ] {
+        let mut s = new_session();
+        let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        let old = CustomShape::read(n).unwrap();
+        let mut new = old.clone();
+        match &mut new {
+            CustomShape::Rectangle { xf, .. } | CustomShape::Ellipse { xf, .. } | CustomShape::Polygon { xf, .. } => {
+                *xf = Affine::translate((10.0, 0.0)) * *xf;
+            }
+            CustomShape::Spiral { center, .. } => center.x += 10.0,
+            _ => panic!("{command}"),
+        }
+        assert!(!super::relaid(n, &old, &new), "{command}: a recognized shape keeps its layout");
+        let plain = vectorcraft_doc::Node::path(id, old.to_path(), vectorcraft_doc::Appearance::default_art());
+        assert!(CustomShape::read(&plain).is_none(), "{command}");
+        assert!(super::relaid(&plain, &old, &new), "{command}: inferred anchors have no established layout");
+        assert!(!super::relaid(&plain, &old, &old), "{command}: equal outlines keep their layout");
+    }
+}
+
+#[test]
 fn default_shapes_do_not_alter_standard_documents() {
     let mut s = new_session();
 

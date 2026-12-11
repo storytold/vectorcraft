@@ -1782,7 +1782,7 @@ pub(crate) fn detect_shape(path: &PathData) -> Option<LiveShape> {
 
 fn convert_to_shape(s: &mut Session, _: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let n = s.edit("Convert to Shape", |d, _| {
+    let n = s.edit("Convert to Shape", |d, sel| {
         let mut n = 0;
         for id in &roots {
             let Some(NodeKind::Path { path, live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
@@ -1790,7 +1790,29 @@ fn convert_to_shape(s: &mut Session, _: &Value) -> Result<Value> {
                 continue;
             }
             if let Some(l) = detect_shape(path) {
-                *path = l.to_path();
+                let shape = l.to_path();
+                // A rectangle keeps the path's anchor order; an ellipse matches the closest contour order.
+                let to: Vec<Vec<Option<usize>>> = path
+                    .subpaths
+                    .iter()
+                    .zip(&shape.subpaths)
+                    .map(|(old, new)| {
+                        if matches!(l, LiveShape::Rectangle { .. }) {
+                            return (0..4).map(Some).collect();
+                        }
+                        let cost =
+                            |order: &[usize; 4]| old.anchors.iter().zip(order).map(|(a, &i)| a.p.distance_squared(new.anchors[i].p)).sum::<f64>();
+                        [1, 3]
+                            .into_iter()
+                            .flat_map(|step| (0..4).map(move |shift| std::array::from_fn(|i| (shift + step * i) % 4)))
+                            .min_by(|a, b| cost(a).total_cmp(&cost(b)))
+                            .unwrap_or([0, 1, 2, 3])
+                            .map(Some)
+                            .to_vec()
+                    })
+                    .collect();
+                sel.renumber_anchors(*id, &to, &shape);
+                *path = shape;
                 *live = Some(Box::new(l));
                 n += 1;
             }

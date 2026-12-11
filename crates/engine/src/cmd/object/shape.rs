@@ -140,6 +140,23 @@ fn star_relaid(old: &LiveShape, new: &LiveShape) -> bool {
     old.star_points().is_some() && (old.star_points() != new.star_points() || layout(old) != layout(new))
 }
 
+/// Whether a live shape's anchors are laid out differently after an edit: a star's
+/// ([`star_relaid`]), a polygon's with a new side count, or an ellipse's whose pie opens, closes or
+/// is drawn with another number of anchors.
+fn relaid(old: &LiveShape, new: &LiveShape) -> bool {
+    let whole = |(start, end): (f64, f64)| {
+        let span = (end - start).rem_euclid(360.0);
+        span.min(360.0 - span) < 1e-9
+    };
+    match (old, new) {
+        (LiveShape::Polygon { sides: was, .. }, LiveShape::Polygon { sides: now, .. }) => was != now,
+        (LiveShape::Ellipse { pie: was, .. }, LiveShape::Ellipse { pie: now, .. }) => {
+            was != now && (whole(*was) != whole(*now) || old.to_path().anchor_count() != new.to_path().anchor_count())
+        }
+        _ => star_relaid(old, new),
+    }
+}
+
 /// The transform that takes live shape `old` to `new` where they differ only in place, angle and
 /// size (a new Rectangle, Ellipse or Polygon Angle, Polygon Radius, Side Length, Make Sides Equal,
 /// Line Length or Line Angle): what moves, turns and scales the rest of the object (a linked
@@ -489,12 +506,6 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 *live = Some(Box::new(new.clone()));
                 *path = new.to_path();
             }
-            // A new point count, or a ratio that changes which corners the rounded star cuts, lays its
-            // anchors out again: anchors and segments selected on the old layout would name others,
-            // or none.
-            if star_relaid(old, new) {
-                sel.select_path_whole(*id);
-            }
         }
         for id in &ids {
             let Some(NodeKind::Path { path, live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
@@ -523,6 +534,12 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             let mut key = sel.key_anchor.filter(|(k, _)| k == id).map(|(_, r)| r);
             recut(path, live, partial, &mut key, &picked, radius, kind);
             sel.renumber_key_anchor(*id, |_| key);
+        }
+        for (id, (old, new)) in &reshaped {
+            // Anchors and segments selected on the old layout would name others on a new one, or none.
+            if relaid(old, new) {
+                sel.select_path_whole(*id);
+            }
         }
         // The snap to the pixel grid moves the patterns of a carried shape when the carry did.
         for id in &ids {

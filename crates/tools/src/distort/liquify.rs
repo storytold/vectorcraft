@@ -373,8 +373,9 @@ fn noise(a: u64, b: u64, c: u64) -> f64 {
 const MAX_ANCHORS: usize = 20_000;
 
 /// Split the segments of `sp` that the brush at `c` touches until they are at most `spacing` long.
-/// Straight segments become curves first so the deformation stays smooth.
-fn subdivide(sp: &mut SubPath, prm: &LiquifyParams, c: Point, spacing: f64) {
+/// Straight segments become curves first so the deformation stays smooth. `from` has an entry for
+/// each anchor of `sp`, and gets `None` for each one added.
+fn subdivide(sp: &mut SubPath, from: &mut Vec<Option<usize>>, prm: &LiquifyParams, c: Point, spacing: f64) {
     let bb = prm.brush_bounds(c);
     let mut seg = 0;
     while seg < sp.segment_count() {
@@ -407,6 +408,7 @@ fn subdivide(sp: &mut SubPath, prm: &LiquifyParams, c: Point, spacing: f64) {
         for j in 0..k - 1 {
             let t = 1.0 / (k - j) as f64;
             cur = sp.insert_anchor(cur, t);
+            from.insert(cur.min(from.len()), None);
         }
         seg = cur + 1;
     }
@@ -512,8 +514,9 @@ thread_local! {
     static ANCHOR_MOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Remove anchors lying flat between their neighbours (all control points within `tol` of the chord).
-fn simplify(sp: &mut SubPath, tol: f64, region: Rect) {
+/// Remove anchors lying flat between their neighbours (all control points within `tol` of the
+/// chord), and the entries `from` has for them (one for each anchor of `sp`).
+fn simplify(sp: &mut SubPath, from: &mut Vec<Option<usize>>, tol: f64, region: Rect) {
     if tol <= 0.0 {
         return;
     }
@@ -525,6 +528,8 @@ fn simplify(sp: &mut SubPath, tol: f64, region: Rect) {
     let mut out: Vec<Anchor> = Vec::with_capacity(n);
     let mut src = src.into_iter().peekable();
     out.extend(src.next());
+    let mut origins = std::mem::take(from).into_iter();
+    from.extend(origins.next());
     #[cfg(test)]
     ANCHOR_MOVES.with(|m| m.set(m.get() + out.len()));
     let last = if sp.closed { n } else { n.saturating_sub(1) };
@@ -547,10 +552,12 @@ fn simplify(sp: &mut SubPath, tol: f64, region: Rect) {
             })
             && (k.p - pa.p).dot(pb.p - k.p) > 0.0;
         i += 1;
+        let origin = origins.next();
         if !flat {
             #[cfg(test)]
             ANCHOR_MOVES.with(|m| m.set(m.get() + 1));
             out.push(k);
+            from.extend(origin);
             continue;
         }
         let lab = pa.p.distance(pb.p);
@@ -575,7 +582,7 @@ pub fn apply_stroke(path: &mut PathData, dab_pts: &[Point], prm: &LiquifyParams,
     ps.advance(&dabs, prm);
     match ps.finish(&dabs, None, prm) {
         Some(done) => {
-            *path = done;
+            *path = done.path;
             true
         }
         None => {
@@ -590,16 +597,20 @@ fn touches(sp: &SubPath, bb: Rect) -> bool {
     sp_bounds(sp).is_some_and(|spb| spb.intersect(bb).area() > 0.0 || spb.width() == 0.0 || spb.height() == 0.0)
 }
 
+/// Where each anchor of each subpath of a path under a stroke comes from: its index in that subpath
+/// before the stroke, or `None` for one the stroke added.
+type Origins = Vec<Vec<Option<usize>>>;
+
 /// Apply dab `d` (number `di`, after the dab at `prev`) to every subpath of `path` it reaches.
-fn dab_on(path: &mut PathData, di: usize, d: Dab, prev: Point, prm: &LiquifyParams, salt: u64) -> bool {
+fn dab_on(path: &mut PathData, from: &mut Origins, di: usize, d: Dab, prev: Point, prm: &LiquifyParams, salt: u64) -> bool {
     let prm = LiquifyParams { intensity: d.intensity, ..*prm };
     let (bb, spacing) = (prm.brush_bounds(d.c), prm.detail_spacing());
     let mut changed = false;
-    for (si, sp) in path.subpaths.iter_mut().enumerate() {
+    for (si, (sp, from)) in path.subpaths.iter_mut().zip(from).enumerate() {
         if !touches(sp, bb) {
             continue;
         }
-        subdivide(sp, &prm, d.c, spacing);
+        subdivide(sp, from, &prm, d.c, spacing);
         changed |= apply_dab(sp, &prm, d.c, prev, di as u64, hash(salt ^ (si as u64 + 1).wrapping_mul(0x1234_5678_9abc_def1)));
     }
     changed
@@ -610,6 +621,9 @@ fn dab_on(path: &mut PathData, di: usize, d: Dab, prev: Point, prm: &LiquifyPara
 #[derive(Clone, Debug)]
 pub struct PathStroke {
     path: PathData,
+    from: Origins,
+    /// How many anchors each subpath had before the stroke.
+    counts: Vec<usize>,
     /// Decorrelates noise between paths.
     salt: u64,
     /// Dabs applied.
@@ -618,9 +632,20 @@ pub struct PathStroke {
     region: Option<Rect>,
 }
 
+/// What a stroke makes of a path.
+#[derive(Clone, Debug)]
+pub struct Reshaped {
+    pub path: PathData,
+    /// For each anchor of each subpath before the stroke, its index in that subpath after it, or
+    /// `None` for one that Simplify removed.
+    pub to: Vec<Vec<Option<usize>>>,
+}
+
 impl PathStroke {
     pub fn new(path: PathData, salt: u64) -> Self {
-        Self { path, salt, applied: 0, region: None }
+        let counts: Vec<usize> = path.subpaths.iter().map(|sp| sp.anchors.len()).collect();
+        let from = counts.iter().map(|n| (0..*n).map(Some).collect()).collect();
+        Self { path, from, counts, salt, applied: 0, region: None }
     }
 
     /// Apply the stroke's dabs not applied yet.
@@ -628,7 +653,7 @@ impl PathStroke {
         for di in self.applied..dabs.len() {
             let Some(&d) = dabs.get(di) else { break };
             let prev = di.checked_sub(1).and_then(|i| dabs.get(i)).map_or(d.c, |p| p.c);
-            if dab_on(&mut self.path, di, d, prev, prm, self.salt) {
+            if dab_on(&mut self.path, &mut self.from, di, d, prev, prm, self.salt) {
                 let bb = prm.brush_bounds(d.c);
                 self.region = Some(self.region.map_or(bb, |r| r.union(bb)));
             }
@@ -638,26 +663,34 @@ impl PathStroke {
 
     /// The path after the stroke (`dabs`, all applied, then `tail`), simplified; None when
     /// nothing moved.
-    pub fn finish(&self, dabs: &[Dab], tail: Option<Dab>, prm: &LiquifyParams) -> Option<PathData> {
+    pub fn finish(&self, dabs: &[Dab], tail: Option<Dab>, prm: &LiquifyParams) -> Option<Reshaped> {
         let mut region = self.region;
         let mut out = None;
         if let Some(t) = tail.filter(|t| self.path.subpaths.iter().any(|sp| touches(sp, prm.brush_bounds(t.c)))) {
-            let mut p = self.path.clone();
-            if dab_on(&mut p, dabs.len(), t, dabs.last().map_or(t.c, |d| d.c), prm, self.salt) {
+            let (mut p, mut from) = (self.path.clone(), self.from.clone());
+            if dab_on(&mut p, &mut from, dabs.len(), t, dabs.last().map_or(t.c, |d| d.c), prm, self.salt) {
                 let bb = prm.brush_bounds(t.c);
                 region = Some(region.map_or(bb, |r| r.union(bb)));
             }
-            out = Some(p);
+            out = Some((p, from));
         }
         let region = region?;
-        let mut path = out.unwrap_or_else(|| self.path.clone());
+        let (mut path, mut from) = out.unwrap_or_else(|| (self.path.clone(), self.from.clone()));
         let tol = prm.simplify_tolerance();
         if tol > 0.0 {
-            for sp in &mut path.subpaths {
-                simplify(sp, tol, region);
+            for (sp, from) in path.subpaths.iter_mut().zip(&mut from) {
+                simplify(sp, from, tol, region);
             }
         }
-        Some(path)
+        let mut to: Vec<Vec<Option<usize>>> = self.counts.iter().map(|n| vec![None; *n]).collect();
+        for (to, from) in to.iter_mut().zip(&from) {
+            for (now, was) in from.iter().enumerate() {
+                if let Some(slot) = was.and_then(|was| to.get_mut(was)) {
+                    *slot = Some(now);
+                }
+            }
+        }
+        Some(Reshaped { path, to })
     }
 }
 
@@ -945,7 +978,9 @@ mod tests {
         let mut open = SubPath::polyline(&pts, false);
         FLAT_CHECKS.with(|n| n.set(0));
         ANCHOR_MOVES.with(|m| m.set(0));
-        simplify(&mut open, 0.5, Rect::new(-1.0, -1.0, 1e6, 1.0));
+        let mut from: Vec<Option<usize>> = (0..pts.len()).map(Some).collect();
+        simplify(&mut open, &mut from, 0.5, Rect::new(-1.0, -1.0, 1e6, 1.0));
+        assert_eq!(from, [Some(0), Some(19_999)]);
         // Each anchor is measured once against the chord between its kept neighbors (its point,
         // its handles and theirs), and moved at most once.
         let (checks, moves) = (FLAT_CHECKS.with(|n| n.get()), ANCHOR_MOVES.with(|m| m.get()));
@@ -955,7 +990,9 @@ mod tests {
         // A closed square with a flat midpoint on each side keeps its four corners.
         let ring = [(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (10.0, 5.0), (10.0, 10.0), (5.0, 10.0), (0.0, 10.0), (0.0, 5.0)];
         let mut closed = SubPath::polyline(&ring.map(|(x, y)| Point::new(x, y)), true);
-        simplify(&mut closed, 0.5, Rect::new(-1.0, -1.0, 11.0, 11.0));
+        let mut from: Vec<Option<usize>> = (0..ring.len()).map(Some).collect();
+        simplify(&mut closed, &mut from, 0.5, Rect::new(-1.0, -1.0, 11.0, 11.0));
+        assert_eq!(from, [Some(0), Some(2), Some(4), Some(6)]);
         assert_eq!(closed.anchors.iter().map(|a| (a.p.x, a.p.y)).collect::<Vec<_>>(), [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
     }
 

@@ -4,6 +4,21 @@ use super::*;
 use crate::Node;
 
 #[test]
+fn renumber_anchors_checks_direction_for_each_subpath() {
+    let id = NodeId(1);
+    let mut path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+    path.subpaths.push(path.subpaths[0].clone());
+    path.subpaths.push(path.subpaths[0].clone());
+    let mut selection = Selection::default();
+    selection.set([id]);
+    selection.segments.insert(id, BTreeSet::from([(0, 0), (1, 0), (2, 0)]));
+    selection.anchors.insert(id, BTreeSet::from([(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]));
+    selection.renumber_anchors(id, &[vec![Some(1), Some(0), None, Some(2)], vec![Some(0), Some(3), None, Some(2)], vec![Some(0), Some(3)]], &path);
+    assert_eq!(selection.segments[&id], BTreeSet::from([(0, 0), (1, 3)]), "reversed contours keep ordinary and closing segments");
+    assert_eq!(selection.anchors[&id], BTreeSet::from([(0, 0), (0, 1), (1, 0), (1, 3)]), "two mapped anchors do not establish reversal");
+}
+
+#[test]
 fn basic_ops() {
     let mut s = Selection::default();
     s.add(NodeId(1));
