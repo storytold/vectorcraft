@@ -709,21 +709,30 @@ fn reverse_spine(spec: &mut BlendSpec) {
     }
 }
 
-pub(super) fn blend_replace_spine(s: &mut Session, _: &Value) -> Result<Value> {
+const REPLACE_SPINE_SELECTION: &str = "Replace Spine: select a blend and a path";
+
+/// The blend and separate selected path that Replace Spine will use.
+fn replace_spine_targets(s: &Session) -> Option<(NodeId, NodeId)> {
     let blends = selected_of(s, is_blend);
-    let st = s.doc()?;
-    let path = st
-        .selection
-        .objects
-        .iter()
-        .copied()
-        .find(|id| {
-            !blends.contains(id)
-                && st.doc.node(*id).is_some_and(|n| n.path_data().is_some())
-                && !blends.iter().any(|b| st.doc.ancestry(*id).unwrap_or_default().contains(b))
-        })
-        .ok_or_else(|| EngineError::Other("Replace Spine: select a blend and a path".into()))?;
-    let Some(&b) = blends.first() else { return Err(EngineError::Other("Replace Spine: select a blend and a path".into())) };
+    let &blend = blends.first()?;
+    let st = s.active()?;
+    let path = st.selection.objects.iter().copied().find(|id| {
+        !blends.contains(id)
+            && st.doc.node(*id).is_some_and(|n| n.path_data().is_some())
+            && !blends.iter().any(|b| st.doc.ancestry(*id).unwrap_or_default().contains(b))
+    })?;
+    Some((blend, path))
+}
+
+pub(super) fn can_replace_spine(s: &Session) -> std::result::Result<(), String> {
+    crate::cmd::has_selection(s)?;
+    crate::cmd::edit::no_symbol_part(s)?;
+    replace_spine_targets(s).map(|_| ()).ok_or_else(|| REPLACE_SPINE_SELECTION.into())
+}
+
+pub(super) fn blend_replace_spine(s: &mut Session, _: &Value) -> Result<Value> {
+    s.doc()?;
+    let (b, path) = replace_spine_targets(s).ok_or_else(|| EngineError::Other(REPLACE_SPINE_SELECTION.into()))?;
     s.edit("Replace Spine", |d, sel| {
         let spine = d.node(path).and_then(|n| n.path_data().cloned()).ok_or(EngineError::NoNode(path))?;
         d.remove(path)?;
@@ -745,9 +754,16 @@ pub(super) fn any_without_spine(s: &Session) -> bool {
     super::common::any_selected_of(s, is_blend, |n| matches!(&n.kind, NodeKind::Blend { spec, .. } if spec.no_spine))
 }
 
+const NO_BLEND_SPINE: &str = "the blend has no spine";
+
+pub(super) fn can_reverse_spine(s: &Session) -> std::result::Result<(), String> {
+    super::common::has_blend(s)?;
+    if any_without_spine(s) { Err(NO_BLEND_SPINE.into()) } else { Ok(()) }
+}
+
 pub(super) fn blend_reverse_spine(s: &mut Session, _: &Value) -> Result<Value> {
     if any_without_spine(s) {
-        return Err(bad("object.blend.reverseSpine", "the blend has no spine"));
+        return Err(bad("object.blend.reverseSpine", NO_BLEND_SPINE));
     }
     edit_blends(s, "Reverse Spine", |children, spec| {
         if spec.spine.is_some() && pin(children, spec) {

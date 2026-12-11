@@ -1,6 +1,7 @@
 use super::blend::{
     blend_create_spine, blend_expand, blend_info, blend_make, blend_options, blend_release, blend_replace_spine, blend_reverse_spine,
-    blend_reverse_stack, blend_set_easing, spine_add_anchor, spine_convert_anchor, spine_move_anchor, spine_remove_anchor, spine_reshape_segment,
+    blend_reverse_stack, blend_set_easing, can_replace_spine, can_reverse_spine, spine_add_anchor, spine_convert_anchor, spine_move_anchor,
+    spine_remove_anchor, spine_reshape_segment,
 };
 use super::common::{has_blend, has_envelope, has_mesh};
 use super::envelope::{
@@ -73,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Blend"],
             None,
             "{} use the selected path as the spine of the selected blend (the path is consumed); a blend made without a spine gets this one",
-            has_blend,
+            can_replace_spine,
             blend_replace_spine
         ),
         cmd!(
@@ -82,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Blend"],
             None,
             "{} reverse the order of the key objects along the spine; an error when a selected blend has no spine",
-            has_blend,
+            can_reverse_spine,
             blend_reverse_spine
         ),
         cmd!(

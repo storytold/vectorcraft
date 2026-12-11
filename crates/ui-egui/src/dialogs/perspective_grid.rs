@@ -21,7 +21,7 @@ use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
-use craft::ui::form::{Field, SliderField, SliderFieldLayout};
+use craft::ui::form::{Field, FieldGroup, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource, PresetState};
@@ -273,8 +273,13 @@ impl Pass<'_> {
     /// The rows; whether the draft can be accepted. `save` is set when Save Preset… was pressed.
     fn body(&self, ui: &mut egui::Ui, draft: &mut GridDraft, picker: &mut PresetState<String>, save: &mut bool) -> bool {
         self.name(ui, draft, picker, save);
-        crate::panels::section(word("Perspective Grid Settings")).id_salt("settings").show(ui, |ui, _| self.settings(ui, draft));
-        crate::panels::section(word("Grid Color & Opacity")).id_salt("colors").show(ui, |ui, _| colors(ui, draft));
+        // Each section's labels share one column, so its controls start at one x.
+        crate::panels::section(word("Perspective Grid Settings"))
+            .id_salt("settings")
+            .show(ui, |ui, _| FieldGroup::new(word("Perspective Grid Settings")).show(ui, |ui, _| self.settings(ui, draft)));
+        crate::panels::section(word("Grid Color & Opacity"))
+            .id_salt("colors")
+            .show(ui, |ui, _| FieldGroup::new(word("Grid Color & Opacity")).show(ui, |ui, _| colors(ui, draft)));
         let valid = draft.def.validate();
         if let Err(why) = &valid {
             Text::new(why.clone()).role(TypeRole::Caption).tone(Tone::Bad).show(ui);
