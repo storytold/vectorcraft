@@ -308,7 +308,7 @@ fn bad_type_path_requests_are_refused() {
     assert!(text(&s, id).type_path_paint.is_none());
 }
 
-/// Type path appearance and recoloring routes reject invalid targeting parameters before
+/// Type path appearance, recoloring, stroke options, and weight steps reject invalid targeting parameters before
 /// changing the document, selection, or undo history.
 #[test]
 fn type_path_paint_routes_validate_target_and_aligned() {
@@ -316,12 +316,17 @@ fn type_path_paint_routes_validate_target_and_aligned() {
     let id = area(&mut s);
     s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
     s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 7})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let selection = s.doc().unwrap().selection.clone();
     let n = undo_len(&s);
-    for cmd in ["appearance.setItem", "paint.invert", "paint.complement"] {
+    for cmd in ["appearance.setItem", "paint.invert", "paint.complement", "stroke.set", "stroke.weightUp", "stroke.weightDown"] {
         for (key, value) in [("target", json!("bogus")), ("target", json!(5)), ("aligned", json!("true")), ("aligned", json!(1))] {
-            let mut p = if cmd == "appearance.setItem" { json!({"index": 0, "color": "#00ff00"}) } else { json!({"stroke": false}) };
+            let mut p = match cmd {
+                "appearance.setItem" => json!({"index": 0, "color": "#00ff00"}),
+                "stroke.set" => json!({"weight": 7}),
+                _ => json!({"stroke": false}),
+            };
             p[key] = value;
             let err = s.execute(cmd, &p).unwrap_err().to_string();
             assert!(err.contains(key), "{cmd} {p}: {err}");
@@ -796,5 +801,78 @@ fn type_path_rows_match_across_different_stacks() {
     for (cmd, params) in [("appearance.setItem", json!({"index": 2, "weight": 9})), ("transparency.set", json!({"item": 2, "opacity": 20}))] {
         assert!(s.execute(cmd, &params).is_err(), "the first path must have the row");
         assert_eq!(undo_len(&s), n);
+    }
+}
+
+/// New art inherits shared type path paint and weight despite differing character styles;
+/// mixed type path paint and weight preserve the previously chosen new art values.
+#[test]
+fn type_path_selection_loads_its_own_shared_paints_and_weight() {
+    for shared in [true, false] {
+        let mut s = session();
+        let a = area(&mut s);
+        let b = area(&mut s);
+        s.edit("Prepare type path paint", |d, _| {
+            for (i, id) in [a, b].into_iter().enumerate() {
+                let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not text") };
+                let different = i == 1 && shared;
+                for run in &mut t.runs {
+                    run.style.fill = solid(if different { "#0000ff" } else { "#ff0000" });
+                    run.style.stroke = solid(if different { "#ffff00" } else { "#00ff00" });
+                    run.style.stroke_width = if different { 3.0 } else { 2.0 };
+                }
+                let different = i == 1 && !shared;
+                t.type_path_paint = Some(Box::new(Appearance::basic(
+                    solid(if different { "#0000ff" } else { "#ff0000" }),
+                    solid(if different { "#ffff00" } else { "#00ff00" }),
+                    if different { 9.0 } else { 7.0 },
+                )));
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.paint.fill = solid("#ff00ff");
+        s.paint.stroke = solid("#00ffff");
+        s.paint.stroke_width = 0.5;
+        s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+        let expected = if shared { (solid("#ff0000"), solid("#00ff00"), 7.0) } else { (solid("#ff00ff"), solid("#00ffff"), 0.5) };
+        assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width), expected);
+    }
+}
+
+/// A row with the wrong kind in another type path makes both opacity inspection and paint
+/// edits fall back to the topmost stroke, even when the first path has several strokes.
+#[test]
+fn type_path_opacity_uses_the_same_row_as_paint_edits() {
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.edit("Prepare mixed type path stacks", |d, _| {
+        for id in [a, b] {
+            let mut lower = StrokeLayer::new(solid("#0000ff"), 2.0);
+            lower.opacity = 0.2;
+            let mut upper = StrokeLayer::new(solid("#00ff00"), 4.0);
+            upper.opacity = 0.8;
+            let fill = AppearanceItem::Fill(FillLayer::new(solid("#ff0000")));
+            let lower = AppearanceItem::Stroke(lower);
+            let items = if id == a { vec![fill, lower] } else { vec![lower, fill] };
+            let mut ap = Appearance { items, ..Default::default() };
+            ap.items.push(AppearanceItem::Stroke(upper));
+            let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not text") };
+            t.type_path_paint = Some(Box::new(ap));
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+    assert_eq!(s.proxy_opacity(true), Some(0.8));
+    s.execute("paint.setStroke", &json!({"opacity": 60})).unwrap();
+    assert_eq!(s.proxy_opacity(true), Some(0.6));
+    for (id, lower) in [(a, 1), (b, 0)] {
+        let ap = type_path(&s, id);
+        assert_eq!(ap.stroke_at(Some(lower)).unwrap().opacity, 0.2);
+        assert_eq!(ap.stroke().unwrap().opacity, 0.6);
     }
 }

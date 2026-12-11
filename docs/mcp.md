@@ -998,7 +998,9 @@ perspective and other objects. While only type paths are selected, `paint.setFil
 `paint.swap`, `paint.default`, `paint.invert`, `paint.complement`, `paint.editGradient`, `paint.setGradientGeom`,
 `stroke.set`, `stroke.weightUp` and `stroke.weightDown` without `ids` paint the type path's own fill and stroke and
 leave the characters as they are; `item` names a fill or stroke of the type path, and `paint.proxies` and the Stroke
-panel show its paint and stroke. For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient
+panel show its paint and stroke. Without `item`, a paint or stroke edit uses the active row only when every target
+has the edited kind at that index; otherwise it uses the topmost row of that kind. Paint opacity proxies use the
+same resolution. For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient
 once across the targeted type paths' bounds: geometric bounds for fills, stroke paint bounds for strokes. The
 default `span: "object"` fits each path separately; invalid span values are refused. A click or a marquee on a type
 path's visible fill or stroke reaches the type. The Appearance panel lists it as Path with its fill and stroke rows,
@@ -1014,7 +1016,7 @@ selected. Create Outlines keeps a painted type path as a path behind the outline
 draws behind the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai`
 files write and read a solid fill and a plain stroke on the text object's frame or path, and write other fills and
 strokes as a path behind the type; the editing data of other `.ai` files leaves them out, with a warning. Selecting
-anything else ends the type path selection.
+ordinary objects ends the type path selection. Removing selected type paths keeps the remaining type paths in this mode.
 ([Select a type path](https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312))
 
 `press_key {key: "e"}` while a Selection or Group Selection marquee is being dragged makes the marquee select only the

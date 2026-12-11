@@ -2230,6 +2230,44 @@ fn a_type_path_gradient_is_written_as_a_path_behind_the_type() {
     assert!(texts(&back)[1].1.type_path_appearance().is_none(), "the text object's frame is painted with nothing");
 }
 
+/// Hidden rows, row opacity, blend modes, row effects, and stack effects require a separate
+/// fallback path; none may become inline frame paint on the exported text object.
+#[test]
+fn type_path_appearance_guards_use_a_separate_fallback_path() {
+    for guard in ["hidden", "opacity", "blend", "row effect", "stack effect"] {
+        let mut doc = typed();
+        let area = texts(&doc)[1].0.id;
+        let mut ap = Appearance::basic(red(), Paint::None, 0.0);
+        let effect = vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 3}), visible: true };
+        match guard {
+            "hidden" => ap.fill_mut().unwrap().visible = false,
+            "opacity" => ap.fill_mut().unwrap().opacity = 0.4,
+            "blend" => ap.fill_mut().unwrap().blend = BlendMode::Multiply,
+            "row effect" => ap.fill_mut().unwrap().effects.push(effect),
+            "stack effect" => ap.effects.push(effect),
+            _ => panic!("unknown guard {guard}"),
+        }
+        paint_type_path(&mut doc, area, ap);
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        let text = String::from_utf8_lossy(&out.bytes);
+        assert!(text.contains("\nn\nTP\n"), "{guard}: the frame has no inline paint");
+        assert!(!text.contains("\nf\nTP\n"), "{guard}: no inline frame fill");
+        let back = crate::import(&out.bytes).unwrap().document;
+        assert!(texts(&back)[1].1.type_path_appearance().is_none(), "{guard}");
+        let mut paths = Vec::new();
+        back.walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                paths.push(n.appearance.fill_paint());
+            }
+        });
+        assert_eq!(paths.len(), 1, "{guard}: the fallback writes a separate path");
+        assert_eq!(paths[0].is_none(), guard == "hidden", "{guard}: hidden paint stays absent");
+        if matches!(guard, "opacity" | "blend") {
+            assert!(out.warnings.iter().any(|w| w == TRANSPARENCY), "{guard}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// A legacy `.ai` text object has no Insert Aki (§15.4): type with Insert Aki Left or Right is
 /// written as text with the warning that it is left out. Written as outlines, the glyphs keep the
 /// space it adds, and nothing is reported.

@@ -78,7 +78,8 @@ pub struct Selection {
     /// Area type and type on a path whose type path is selected with Direct Selection or Group
     /// Selection ([`Self::set_type_paths`]): they are all the selected objects, and the fill and
     /// stroke commands paint their type paths ([`crate::TextObject::type_path_paint`]) instead of
-    /// their characters. Any other selection change clears it.
+    /// their characters. Removing selected type paths keeps the remaining type paths selected in
+    /// this mode; selecting ordinary objects ends it.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub type_paths: BTreeSet<NodeId>,
 }

@@ -434,7 +434,7 @@ pub(crate) fn step_weight(w: f64, unit: Unit, up: bool) -> f64 {
     if up { r.max(w) } else { r.min(w) }
 }
 
-/// `stroke.weightUp` / `stroke.weightDown`: each target stroke stepped from its own weight.
+/// `stroke.weightUp` / `stroke.weightDown`: validate targeting, then step each target stroke from its own weight.
 fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     let c = if up { "stroke.weightUp" } else { "stroke.weightDown" };
     let unit = s.stroke_unit();
@@ -444,6 +444,7 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
     let type_paths = if bucket { vec![] } else { super::typepath::targets(s, p)? };
+    let item = item_target(s, p, c)?.of_kind(s, false);
     if !type_paths.is_empty() {
         let index = super::typepath::item(s, p, &type_paths, false, c)?;
         let label = if up { "Stroke Weight Up" } else { "Stroke Weight Down" };
@@ -455,7 +456,6 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
         })?;
         return Ok(json!({"objects": type_paths.len()}));
     }
-    let item = item_target(s, p, c)?.of_kind(s, false);
     let (ids, skipped) = if bucket { (vec![], false) } else { item.targets_and_skipped(s, p, false)? };
     if bucket || (no_targets(&ids, p) && !skipped) {
         let w = step_weight(s.paint.stroke_width, unit, up);

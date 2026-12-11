@@ -282,7 +282,7 @@ impl Session {
     /// the Type tool has characters selected, and when only type
     /// characters, objects without that item or the art of graph designs in a graph series are
     /// selected.
-    /// Selected type paths read the first path's active row when it has that kind, else the top row of that kind.
+    /// Selected type paths use the active row when every target has that kind there, else the topmost row of that kind.
     pub fn proxy_opacity(&self, stroke: bool) -> Option<f32> {
         let st = self.active()?;
         // Such a tool takes a fill or stroke chosen as the color it paints with, and the selection
@@ -296,8 +296,7 @@ impl Session {
         }
         // Selected type paths: the first one that has that fill or stroke.
         if st.selection.is_type_paths() {
-            let first = super::typepath::shape_of(st.doc.node(*st.selection.objects.first()?)?)?;
-            let item = self.appearance_item().filter(|i| first.appearance.item_of_kind(Some(*i), !stroke).is_some());
+            let item = super::typepath::item(self, &json!({}), &st.selection.objects, !stroke, "paint.proxies").ok()?;
             return st
                 .selection
                 .objects

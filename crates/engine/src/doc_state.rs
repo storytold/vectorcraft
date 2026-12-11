@@ -282,7 +282,7 @@ pub(crate) struct SelectionRecord {
 }
 
 /// Whether `sel` holds selected objects and nothing else: no anchors, segments, key, target,
-/// slices, ruler guides, object of a symbol instance's art or object on a path.
+/// slices, ruler guides, object of a symbol instance's art, object on a path, or type paths.
 pub(crate) fn objects_only(sel: &Selection) -> bool {
     sel.anchors.is_empty()
         && sel.segments.is_empty()
@@ -294,6 +294,7 @@ pub(crate) fn objects_only(sel: &Selection) -> bool {
         && sel.key_anchor.is_none()
         && sel.symbol_part.is_none()
         && sel.on_path_member.is_none()
+        && sel.type_paths.is_empty()
 }
 
 /// How `after` starts with objects of `before` kept in their order: → how many objects of `after`
