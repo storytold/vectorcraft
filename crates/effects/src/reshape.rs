@@ -857,6 +857,12 @@ pub fn outline_text(n: &Node) -> Option<Node> {
             children.push(glyphs(above));
         }
     }
+    // The area frame is separate artwork, beneath even the rows below Characters.
+    if n.extras().area_frame_appearance.is_some()
+        && let Some(frame) = n.area_frame_art()
+    {
+        children.insert(0, Arc::new(frame));
+    }
     let mut g = Node::group(n.id, children);
     g.extras_mut().type_outlines = true;
     Some(g)

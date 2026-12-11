@@ -293,6 +293,12 @@ impl Session {
             return None;
         }
         let item = self.appearance_item();
+        if item.is_none()
+            && let Some(id) = self.selected_area_frame_for_paint()
+        {
+            let a = st.doc.node(id)?.extras().area_frame_appearance.as_deref()?;
+            return if stroke { a.stroke().map(|s| s.opacity) } else { a.fill().map(|f| f.opacity) };
+        }
         let of = |n: &Node, item: Option<usize>| -> Option<f32> {
             if item.is_none() && matches!(n.kind, NodeKind::Text(_)) {
                 return None;
@@ -1109,7 +1115,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     // Resolve the requested targets before mutating defaults or the active proxy.
     let item = item_target(s, p, cmd)?.of_kind(s, fill);
     let selected = item.targets_for(s, p, fill)?;
-    let frame_target = if names_no_target(p) && item == ItemTarget::Top { s.selected_area_frame_for_paint() } else { None };
+    let frame_target = area_frame_target(s, p, item);
     let ids = super::graph::paint_targets(&s.doc()?.doc, &selected);
     // An opacity has nothing to go to without targets; with a paint, the defaults then stay too.
     if opacity.is_some() && ids.is_empty() {
@@ -1261,18 +1267,15 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         label,
         fill,
         |n, index| {
-            let mut frame = if frame_target == Some(n.id) { n.area_frame_art() } else { None };
-            let target = frame.as_mut().unwrap_or(&mut *n);
-            if let Some(paint) = &paint {
-                paint_one(target, index, paint)?;
-            }
-            if let Some(o) = opacity {
-                opacity_one(target, index, o);
-            }
-            if let Some(frame) = frame {
-                n.extras_mut().area_frame_appearance = Some(Box::new((*frame.appearance).clone()));
-            }
-            Ok(())
+            on_area_frame(n, frame_target, |target| {
+                if let Some(paint) = &paint {
+                    paint_one(target, index, paint)?;
+                }
+                if let Some(o) = opacity {
+                    opacity_one(target, index, o);
+                }
+                Ok(())
+            })
         },
         |before, d, changed| {
             // An opacity that no target took is an error, which also takes back the paint given with it.
@@ -1329,6 +1332,26 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
 fn names_no_target(p: &Value) -> bool {
     // A null `ids` or `id` is no target, as `given_nodes` reads it; `item: null` names the top row.
     ["ids", "id"].iter().all(|k| p.get(k).is_none_or(Value::is_null)) && p.get("item").is_none()
+}
+
+/// The selected frame is a proxy target only when the command names no objects or rows.
+pub(super) fn area_frame_target(s: &Session, p: &Value, item: ItemTarget) -> Option<NodeId> {
+    if names_no_target(p) && item == ItemTarget::Top && s.appearance_item().is_none() { s.selected_area_frame_for_paint() } else { None }
+}
+
+/// Reuse path appearance edits without touching the type's character runs or object rows.
+pub(super) fn on_area_frame(n: &mut Node, target: Option<NodeId>, edit: impl FnOnce(&mut Node) -> Result<()>) -> Result<()> {
+    if target == Some(n.id)
+        && let Some(mut frame) = n.area_frame_art()
+    {
+        let before = frame.appearance.clone();
+        edit(&mut frame)?;
+        if frame.appearance != before {
+            n.extras_mut().area_frame_appearance = Some(Box::new((*frame.appearance).clone()));
+        }
+        return Ok(());
+    }
+    edit(n)
 }
 
 /// Does the active tool paint with the chosen fill (or stroke, `stroke`: [`Session::tool_paints`],

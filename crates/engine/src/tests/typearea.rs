@@ -553,3 +553,116 @@ fn painting_a_direct_selected_area_frame_preserves_character_styles() {
     assert!(fill[0] > fill[2], "the frame interior shows its red fill: {fill:?}");
     assert!(stroke[2] > stroke[0], "the frame edge shows its blue stroke: {stroke:?}");
 }
+
+fn pick_painted_frame(s: &mut Session) -> NodeId {
+    let id = area(s, 40.0, 40.0, 160.0, 100.0, "Frame test");
+    let edge = Point::new(120.0, 140.0);
+    drag(s, "directSelection", edge, edge);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    id
+}
+
+#[test]
+fn area_frame_controls_read_and_edit_the_frame_through_a_preview_and_commit() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let characters = text(&s, id).runs;
+    let opacity = 0.5;
+    s.begin_interaction("Fill opacity").unwrap();
+    for value in [0.75, opacity] {
+        s.preview("paint.setFill", &json!({"opacity": value})).unwrap();
+        assert_eq!(s.proxy_opacity(false), Some(value));
+    }
+    s.commit_interaction().unwrap();
+    s.execute("paint.setStroke", &json!({"opacity": opacity / 2.0})).unwrap();
+    assert_eq!(s.proxy_opacity(false), Some(opacity));
+    assert_eq!(s.proxy_opacity(true), Some(opacity / 2.0));
+
+    s.begin_interaction("Stroke Weight").unwrap();
+    for weight in [3.0, 6.0] {
+        s.preview("stroke.set", &json!({"weight": weight})).unwrap();
+        assert_eq!(s.shown_stroke().unwrap().width, weight, "the panel shows the frame stroke during a scrub");
+        assert_eq!(text(&s, id).runs, characters);
+    }
+    s.commit_interaction().unwrap();
+    let stroke = s.shown_stroke().unwrap();
+    let before = s.gradient_edit_paints(false).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": false, "angle": 45})).unwrap();
+    assert!(s.gradient_edit_paints(false).unwrap().all_paints_match(|p| matches!(p, vectorcraft_color::Paint::Gradient(_))));
+    assert!(before != s.gradient_edit_paints(false).unwrap(), "the Gradient panel reads the paint it edited");
+    assert_eq!(s.shown_stroke().unwrap(), stroke, "the fill edit does not change the frame stroke");
+    assert_eq!(text(&s, id).runs, characters);
+
+    s.execute("select.none", &json!({})).unwrap();
+    sel(&mut s, &[id]);
+    assert_eq!(s.proxy_opacity(false), None, "selecting the text again does not select the frame");
+    s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+    assert_ne!(text(&s, id).runs, characters, "ordinary text keeps its character targeting");
+}
+
+#[test]
+fn dragging_an_area_frame_edge_keeps_its_paint_target_but_an_unrelated_edit_does_not() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let characters = text(&s, id).runs;
+    let view = ViewInfo::default();
+    for (kind, y) in [(PointerKind::Down, 140.0), (PointerKind::Drag, 152.0), (PointerKind::Drag, 164.0), (PointerKind::Up, 164.0)] {
+        s.pointer(&PointerEvent::new(kind, 120.0, y), view).unwrap();
+        assert_eq!(s.selected_area_frame_for_paint(), Some(id), "frame target survives {kind:?}");
+    }
+    assert!(frame(&s, id).height() > 100.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    assert_eq!(text(&s, id).runs, characters);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    assert_eq!(s.selected_area_frame_for_paint(), None, "a separate edit invalidates the edge pick");
+}
+
+#[test]
+fn a_global_swatch_updates_the_area_frame_even_under_a_geometry_effect() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Frame ink", "color": "#ff0000", "global": true})).unwrap();
+    let id = pick_painted_frame(&mut s);
+    s.execute("paint.setFill", &json!({"swatch": "Frame ink"})).unwrap();
+    s.execute("swatch.edit", &json!({"name": "Frame ink", "color": "#00ff00"})).unwrap();
+    let pixel = |s: &Session, x| {
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 180, Affine::IDENTITY, &Default::default()).pixel(x, 100)
+    };
+    let green = pixel(&s, 120);
+    assert!(green[1] > green[0] && green[1] > green[2], "the frame takes the updated swatch: {green:?}");
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [id.0], "item": null, "params": {"moveH": 50}})).unwrap();
+    let moved = pixel(&s, 220);
+    assert!(moved[1] > moved[0] && moved[1] > moved[2], "the frame stays painted and moves with the effect: {moved:?}");
+}
+
+#[test]
+fn transforms_move_frame_paint_in_document_space_and_respect_the_stroke_flag() {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::Scaling;
+
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    s.execute("paint.editGradient", &json!({"stroke": false, "angle": 25})).unwrap();
+    let mut node = s.doc().unwrap().doc.node(id).unwrap().clone();
+    node.pin_gradients();
+    let a = node.extras_if_any().unwrap().area_frame_appearance.as_mut().unwrap();
+    let Paint::Gradient(g) = &a.fill().unwrap().paint else { panic!("expected a placed frame gradient") };
+    let g = g.geom.unwrap();
+    let initial_tile = Affine::translate((8.0, 13.0));
+    let stroke = a.stroke_mut().unwrap();
+    stroke.paint = Paint::Pattern { pattern: "Tile".into(), xf: initial_tile };
+    let weight = stroke.width;
+    let moved = Affine::translate((12.0, 14.0)) * Affine::scale(2.0);
+    for enabled in [false, true] {
+        let mut node = node.clone();
+        node.transform(moved, Scaling { strokes: enabled, patterns: enabled, ..Default::default() });
+        let a = node.extras().area_frame_appearance.as_ref().unwrap();
+        let Paint::Gradient(fill) = &a.fill().unwrap().paint else { panic!("expected the frame gradient") };
+        let placed = fill.geom.unwrap();
+        assert!(near(placed.start, moved * g.start) && near(placed.end, moved * g.end));
+        let stroke = a.stroke().unwrap();
+        let Paint::Pattern { xf, .. } = stroke.paint else { panic!("expected the frame pattern") };
+        assert_eq!(xf, if enabled { moved * initial_tile } else { initial_tile });
+        assert_eq!(stroke.width, if enabled { weight * 2.0 } else { weight });
+    }
+}

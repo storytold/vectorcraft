@@ -1639,11 +1639,33 @@ impl Session {
     pub fn selected_area_frame_for_paint(&self) -> Option<NodeId> {
         let st = self.active()?;
         let (id, revision) = self.tool.area_frame_paint_pick()?;
-        (self.lender.is_none() && revision == (st.uid, st.revision) && st.selection.objects == [id]).then_some(id)
+        if self.lender.is_some() || st.selection.objects != [id] {
+            return None;
+        }
+        let current = revision == (st.uid, st.revision);
+        let own_preview =
+            st.interaction.as_ref().and_then(|it| it.area_frame_preview).is_some_and(|(r, owns)| r == st.revision && (owns || self.previewing))
+                && self.area_frame_at_interaction_start() == Some(id);
+        (current || own_preview).then_some(id)
+    }
+
+    pub(crate) fn area_frame_at_interaction_start(&self) -> Option<NodeId> {
+        let st = self.active()?;
+        let it = st.interaction.as_ref()?;
+        let (id, revision) = self.tool.area_frame_paint_pick()?;
+        (self.lender.is_none() && revision == (st.uid, it.revision) && it.selection.objects == [id]).then_some(id)
     }
 
     pub(crate) fn keep_area_frame_paint_pick(&mut self) {
-        self.with_tool_cx(self.last_view, |tool, cx| tool.notify(cx, "areaFramePaint"));
+        // A preview is replaced on every drag update. Keep the baseline revision until commit.
+        if self.previewing
+            && let Some(st) = self.active_mut()
+            && let Some(it) = &mut st.interaction
+        {
+            it.area_frame_preview = Some((st.revision, true));
+        } else {
+            self.with_tool_cx(self.last_view, |tool, cx| tool.notify(cx, "areaFramePaint"));
+        }
     }
 
     pub fn tool_options(&self) -> Value {

@@ -15,6 +15,9 @@ pub struct Interaction {
     /// baseline advances it to the document's next revision.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// The current revision of a picked area frame during preview; the flag is set if that
+    /// preview actually reshaped or painted the frame and may keep the pick on commit.
+    pub(crate) area_frame_preview: Option<(u64, bool)>,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.

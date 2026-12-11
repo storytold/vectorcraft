@@ -427,13 +427,21 @@ fn item_paint_mut(it: &mut AppearanceItem) -> &mut Paint {
 }
 
 /// The paints a node holds itself (not its children): appearance items, then text runs, then an
-/// image's colorize paint.
+/// image's colorize paint, then the area text frame's appearance items.
 pub fn node_paints(n: &Node) -> impl Iterator<Item = &Paint> {
     let runs = match &n.kind {
         NodeKind::Text(t) => t.runs.as_slice(),
         _ => &[],
     };
-    n.appearance.items.iter().map(item_paint).chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke])).chain(n.extras().colorize.as_deref())
+    let e = n.extras();
+    let frame = e.area_frame_appearance.iter().flat_map(|a| a.items.iter()).map(item_paint);
+    n.appearance
+        .items
+        .iter()
+        .map(item_paint)
+        .chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]))
+        .chain(e.colorize.as_deref())
+        .chain(frame)
 }
 
 /// The paints a dynamic symbol instance keeps for objects of its art
@@ -483,8 +491,15 @@ pub fn node_paints_mut(n: &mut Node) -> impl Iterator<Item = &mut Paint> {
         NodeKind::Text(t) => t.runs.as_mut_slice(),
         _ => &mut [],
     };
-    let colorize = n.extras.0.as_deref_mut().and_then(|e| e.colorize.as_deref_mut());
-    n.appearance.items.iter_mut().map(item_paint_mut).chain(runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke])).chain(colorize)
+    let (colorize, frame) = n.extras.0.as_deref_mut().map_or((None, None), |e| (e.colorize.as_deref_mut(), e.area_frame_appearance.as_deref_mut()));
+    let frame = frame.into_iter().flat_map(|a| a.items.iter_mut()).map(item_paint_mut);
+    n.appearance
+        .items
+        .iter_mut()
+        .map(item_paint_mut)
+        .chain(runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]))
+        .chain(colorize)
+        .chain(frame)
 }
 
 /// `n` with `f` applied to its subtree's paints, or `None` when nothing changed (then nothing was

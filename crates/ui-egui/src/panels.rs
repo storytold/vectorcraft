@@ -960,7 +960,7 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
     if character::text_editing(app).is_some() {
         return StrokeMixed { can_align: true, ..Default::default() };
     }
-    if app.session.tool_paints(true) {
+    if app.session.tool_paints(true) || (app.session.appearance_item().is_none() && app.session.selected_area_frame_for_paint().is_some()) {
         return StrokeMixed { can_align: true, ..Default::default() };
     }
     let Some(st) = app.session.active() else { return StrokeMixed::default() };

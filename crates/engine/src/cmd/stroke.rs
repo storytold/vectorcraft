@@ -354,28 +354,34 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     // The objects counted: with a design's art, those with a row equal to the art's. A graph line keeps the weight
     // given to it, also when it already showed it.
     let writes = super::graph::RowWrites { weight: change.weight.is_some(), ..super::graph::RowWrites::NONE };
+    let frame_target = super::paint::area_frame_target(s, p, item).filter(|id| ids.contains(id));
     let ids = super::appearance::edit_items_writing(s, &ids, item, of, C, "Stroke", false, writes, |n, index| {
-        if index.is_none()
-            && let NodeKind::Text(t) = &mut n.kind
-        {
-            // Character strokes are drawn in text space, scaled by the type's transform.
-            let k = Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
-            t.runs.iter_mut().for_each(|r| change.apply_char_scaled(&mut r.style, k));
-            return Ok(());
-        }
-        if index.is_none() && n.appearance.stroke().is_none() {
-            // Options alone (cap, join, miter limit, dashes, alignment) don't make a stroke
-            // visible: the row made for them has no paint. A weight, an arrowhead or a profile
-            // still gives the object the black stroke the panel draws (#6739).
-            let visible = change.weight.is_some() || sa.is_some() || ea.is_some() || profile.is_some();
-            n.appearance.set_stroke(if visible { Paint::solid(Color::BLACK) } else { Paint::None });
-        }
-        if let Some(st) = n.appearance.stroke_at_mut(index) {
-            set(st);
-        }
-        super::object::snap_if_aligned(n);
-        Ok(())
+        super::paint::on_area_frame(n, frame_target, |n| {
+            if index.is_none()
+                && let NodeKind::Text(t) = &mut n.kind
+            {
+                // Character strokes are drawn in text space, scaled by the type's transform.
+                let k = Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
+                t.runs.iter_mut().for_each(|r| change.apply_char_scaled(&mut r.style, k));
+                return Ok(());
+            }
+            if index.is_none() && n.appearance.stroke().is_none() {
+                // Options alone (cap, join, miter limit, dashes, alignment) don't make a stroke
+                // visible: the row made for them has no paint. A weight, an arrowhead or a profile
+                // still gives the object the black stroke the panel draws (#6739).
+                let visible = change.weight.is_some() || sa.is_some() || ea.is_some() || profile.is_some();
+                n.appearance.set_stroke(if visible { Paint::solid(Color::BLACK) } else { Paint::None });
+            }
+            if let Some(st) = n.appearance.stroke_at_mut(index) {
+                set(st);
+            }
+            super::object::snap_if_aligned(n);
+            Ok(())
+        })
     })?;
+    if frame_target.is_some() {
+        s.keep_area_frame_paint_pick();
+    }
     // Commit the new-art template only after the complete request is validated
     // and the selected artwork edit has succeeded.
     if let Some(w) = change.weight
@@ -430,24 +436,30 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     }
     let ids = super::appearance::drop_design_art_rows(s, ids, item, false, c)?;
     let label = if up { "Stroke Weight Up" } else { "Stroke Weight Down" };
+    let frame_target = super::paint::area_frame_target(s, p, item).filter(|id| ids.contains(id));
     edit_items(s, &ids, item, None, c, label, false, |n, index| {
-        if index.is_none()
-            && let NodeKind::Text(t) = &mut n.kind
-        {
-            // Character strokes are drawn in text space, scaled by the type's transform.
-            let k = Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
-            for r in t.runs.iter_mut().filter(|r| !matches!(r.style.stroke, Paint::None)) {
-                let change = StrokeChange { weight: Some(step_weight(r.style.stroke_width * k, unit, up)), ..StrokeChange::default() };
-                change.apply_char_scaled(&mut r.style, k);
+        super::paint::on_area_frame(n, frame_target, |n| {
+            if index.is_none()
+                && let NodeKind::Text(t) = &mut n.kind
+            {
+                // Character strokes are drawn in text space, scaled by the type's transform.
+                let k = Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
+                for r in t.runs.iter_mut().filter(|r| !matches!(r.style.stroke, Paint::None)) {
+                    let change = StrokeChange { weight: Some(step_weight(r.style.stroke_width * k, unit, up)), ..StrokeChange::default() };
+                    change.apply_char_scaled(&mut r.style, k);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        if let Some(st) = n.appearance.stroke_at_mut(index) {
-            st.width = step_weight(st.width, unit, up);
-        }
-        super::object::snap_if_aligned(n);
-        Ok(())
+            if let Some(st) = n.appearance.stroke_at_mut(index) {
+                st.width = step_weight(st.width, unit, up);
+            }
+            super::object::snap_if_aligned(n);
+            Ok(())
+        })
     })?;
+    if frame_target.is_some() {
+        s.keep_area_frame_paint_pick();
+    }
     Ok(json!({"objects": ids.iter().collect::<std::collections::BTreeSet<_>>().len()}))
 }
 
@@ -479,6 +491,9 @@ impl Session {
         // Only an active Appearance row is shown here: it is a row of the first selected object.
         if let Some(i) = first.appearance.item_of_kind(self.appearance_item(), false) {
             return first.appearance.stroke_at(Some(i)).cloned();
+        }
+        if self.appearance_item().is_none() && self.selected_area_frame_for_paint() == Some(first.id) {
+            return first.extras().area_frame_appearance.as_deref()?.stroke().cloned();
         }
         // A Live Paint group without edges shows the next selected object's stroke; any other object
         // without a painted object shows none. A face or edge selected with its Live Paint group counts
@@ -553,10 +568,15 @@ impl Session {
         if item == ItemTarget::Top {
             ids.retain(|id| !matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Image(_) | NodeKind::SymbolInstance { .. })));
         }
+        let frame_target = super::paint::area_frame_target(self, &p, item);
         let mut strokes = vec![];
         for (id, each) in ids.iter().zip(item.each_target(self, &ids)) {
             let n = st.doc.node(*id)?;
             let row = each?.resolve(&n.appearance, false, C).ok()?;
+            if frame_target == Some(*id) {
+                strokes.push(n.extras().area_frame_appearance.as_deref().and_then(|a| a.stroke()));
+                continue;
+            }
             if row.is_none() && matches!(n.kind, NodeKind::Text(_)) {
                 if skip_type {
                     continue;
@@ -692,18 +712,24 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
         arrows_and_profile(st);
     }
     let of = super::appearance::reference_of(s, p, item, C)?;
+    let frame_target = super::paint::area_frame_target(s, p, item).filter(|id| ids.contains(id));
     edit_items(s, &ids, item, of, C, "Stroke", false, |n, index| {
-        let Some(st) = n.appearance.stroke_at_mut(index) else { return Ok(()) };
-        arrows_and_profile(st);
-        if let Some(b) = &brush {
-            // The path's own brush settings (Options of Selected Object) go with the brush they set.
-            if st.brush != *b {
-                st.brush_options.clear();
+        super::paint::on_area_frame(n, frame_target, |n| {
+            let Some(st) = n.appearance.stroke_at_mut(index) else { return Ok(()) };
+            arrows_and_profile(st);
+            if let Some(b) = &brush {
+                // The path's own brush settings (Options of Selected Object) go with the brush they set.
+                if st.brush != *b {
+                    st.brush_options.clear();
+                }
+                st.brush = b.clone();
             }
-            st.brush = b.clone();
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
+    if frame_target.is_some() {
+        s.keep_area_frame_paint_pick();
+    }
     ok()
 }
 

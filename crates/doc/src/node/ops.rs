@@ -679,6 +679,20 @@ impl Node {
         if self.appearance.has_svg_filter() {
             self.appearance.transform_svg_filters(a);
         }
+        if self.extras().area_frame_appearance.is_some()
+            && let Some(frame) = self.extras_mut().area_frame_appearance.as_deref_mut()
+        {
+            if let Some(k) = k
+                && sc.strokes
+            {
+                frame.scale_strokes(k);
+                if let Some(f) = sc.effects {
+                    frame.scale_effects(k, f);
+                }
+            }
+            frame.transform_gradients(a);
+            frame.transform_svg_filters(a);
+        }
         if sc.patterns {
             crate::pattern::transform_pattern_paints(self, a);
         }
@@ -842,6 +856,13 @@ impl Node {
             && let Some(b) = self.flat_geometric_bounds()
         {
             self.appearance.pin_gradients(b);
+        }
+        if self.extras().area_frame_appearance.as_deref().is_some_and(Appearance::has_unplaced_gradient)
+            && let NodeKind::Text(t) = &self.kind
+            && let Some(b) = t.area_frame().and_then(|p| p.bounds())
+            && let Some(frame) = self.extras_mut().area_frame_appearance.as_deref_mut()
+        {
+            frame.pin_gradients(b);
         }
     }
 
