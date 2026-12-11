@@ -960,25 +960,10 @@ fn ask_path(
     }))
 }
 
-/// Whether `path` is a file in a folder of the document portal (`/run/user/<uid>/doc/<id>/` or
-/// `/run/flatpak/doc/<id>/`), where the save panel's answers point in a Flatpak sandbox. The portal
-/// puts only the name the panel answered into the folder picked in it: a file written there under
-/// another name is written without an error, and the folder gets no file.
-fn in_document_portal(path: &str) -> bool {
-    let rest = path.strip_prefix("/run/flatpak/doc/").or_else(|| {
-        let (uid, rest) = path.strip_prefix("/run/user/")?.split_once('/')?;
-        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        rest.strip_prefix("doc/")
-    });
-    rest.and_then(|r| r.split_once('/')).is_some_and(|(id, name)| !id.is_empty() && !name.is_empty() && !name.contains('/'))
-}
-
 /// Whether the save panel's answer `picked` was made into another name, `path`, in a folder of the
-/// document portal ([`in_document_portal`]).
+/// document portal ([`fileio::in_document_portal`]).
 fn portal_renamed(picked: &str, path: &str) -> bool {
-    path != picked && in_document_portal(picked)
+    path != picked && fileio::in_document_portal(picked)
 }
 
 /// The file name of `path`, for the save panel to ask with again in place of the answer `picked`;

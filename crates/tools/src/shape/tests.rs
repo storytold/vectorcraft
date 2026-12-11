@@ -1808,20 +1808,21 @@ fn a_shape_tool_scales_the_selection_by_its_bounding_box_handles() {
     assert_eq!(a.first(), Some(&Action::Begin("Line".into())), "{a:?}");
 }
 
-/// A shape tool's press scales the selection only on the drawn handle square: 3 screen points from
-/// the handle's centre along each axis at the default Anchor Size, at any zoom. A press 4 points
-/// from it draws a new shape; at Anchor Size 7 the square is 10 points wide and that press scales.
+/// A shape tool's press scales the selection only on the drawn handle square: 4 screen points from
+/// the handle's centre along each axis at the default Anchor Size (the theme's 8-point handle), at
+/// any zoom. A press 5 points from it draws a new shape; at Anchor Size 7 the square is 12 points
+/// wide and that press scales.
 #[test]
 fn a_shape_tool_draws_from_a_press_just_beside_a_handle() {
     let (d, s) = unfilled_live_rect();
     let p = paint();
     for zoom in [1.0, 4.0] {
         let c = ToolContext { zoom, ..cx(&d, &s, &p) };
-        let on = Point::new(200.0 + 3.0 / zoom, 200.0 - 3.0 / zoom);
+        let on = Point::new(200.0 + 4.0 / zoom, 200.0 - 4.0 / zoom);
         let mut t = ShapeTool::new("rectangle");
         assert_eq!(t.cursor(&c, on, Mods::default()), handle_cursor(Handle::BottomRight, 0.0), "{zoom}");
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, on.x, on.y)), vec![Action::Begin("Scale".into())], "{zoom}");
-        let beside = Point::new(200.0 + 2.0 / zoom, 200.0 + 4.0 / zoom);
+        let beside = Point::new(200.0 + 2.0 / zoom, 200.0 + 5.0 / zoom);
         let mut t = ShapeTool::new("rectangle");
         assert_eq!(t.cursor(&c, beside, Mods::default()), Cursor::Crosshair, "{zoom}");
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, beside.x, beside.y));
@@ -1831,6 +1832,20 @@ fn a_shape_tool_draws_from_a_press_just_beside_a_handle() {
         let mut t = ShapeTool::new("rectangle");
         assert_eq!(t.cursor(&big, beside, Mods::default()), handle_cursor(Handle::BottomRight, 0.0), "{zoom}");
         assert_eq!(t.pointer(&big, &PointerEvent::new(PointerKind::Down, beside.x, beside.y)), vec![Action::Begin("Scale".into())], "{zoom}");
+        // A theme with a 10-point handle draws it 5 points from its centre, and the press there scales.
+        let wide = ToolContext { theme_handle_side: 10.0, ..c };
+        let mut t = ShapeTool::new("rectangle");
+        assert_eq!(t.pointer(&wide, &PointerEvent::new(PointerKind::Down, beside.x, beside.y)), vec![Action::Begin("Scale".into())], "{zoom}");
+        // A theme side that is not a positive number counts as the 8-point default.
+        for side in [f64::NAN, 0.0, -10.0] {
+            let odd = ToolContext { theme_handle_side: side, ..c };
+            assert_eq!(ShapeTool::new("rectangle").cursor(&odd, on, Mods::default()), handle_cursor(Handle::BottomRight, 0.0), "{zoom} {side}");
+            assert_eq!(ShapeTool::new("rectangle").cursor(&odd, beside, Mods::default()), Cursor::Crosshair, "{zoom} {side}");
+        }
+        // A 2-point theme handle at Size 1 still draws, and takes, a 1-point square.
+        let tiny = ToolContext { theme_handle_side: 2.0, anchor_size: 1, ..c };
+        let near = Point::new(200.0 + 0.4 / zoom, 200.0 - 0.4 / zoom);
+        assert_eq!(ShapeTool::new("rectangle").cursor(&tiny, near, Mods::default()), handle_cursor(Handle::BottomRight, 0.0), "{zoom}");
     }
     // In a view turned 45°, the drawn square stays square to the screen: a press 3 screen points
     // right of and below the handle's centre, 4.24 pt along the box's x axis, scales.

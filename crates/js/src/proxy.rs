@@ -445,7 +445,10 @@ impl Interp {
     /// ECMAScript order (array indices ascending first), through proxies without an `ownKeys`
     /// trap too; without it they come in the order `for-in` visits them.
     pub(crate) fn own_keys_and_symbols(&mut self, id: ObjId) -> JsResult<HeldKeys> {
-        let ecma_order = self.options.es2015;
+        self.own_keys_and_symbols_ordered(id, self.options.es2015)
+    }
+
+    pub(crate) fn own_keys_and_symbols_ordered(&mut self, id: ObjId, ecma_order: bool) -> JsResult<HeldKeys> {
         if self.is_proxy(id) {
             return self.proxy_own_keys(id, ecma_order);
         }

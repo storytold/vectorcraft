@@ -20,8 +20,10 @@ impl Folder {
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
+    /// The path of `name` (a relative path written with `/`) in this folder, with the system's own
+    /// separators, as the engine writes the paths it builds.
     pub(crate) fn file(&self, name: &str) -> String {
-        self.0.join(name).to_string_lossy().into_owned()
+        name.split('/').fold(self.0.clone(), |path, part| path.join(part)).to_string_lossy().into_owned()
     }
 }
 
@@ -129,6 +131,47 @@ pub(crate) fn save(s: &mut Session, path: &str) {
 
 pub(crate) fn open(s: &mut Session, path: &str) -> Value {
     s.execute("document.open", &json!({"path": path})).unwrap()
+}
+
+#[test]
+fn placed_document_metadata_does_not_probe_changed_files() {
+    use crate::cmd::fileio::touched;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let dir = Folder::new("placed-document-metadata");
+    let path = dir.file("flyer.pdf");
+    write(&path, &pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 100 50 re f")], None));
+    let mut s = session();
+    let id = s.execute("file.place", &json!({"path": path, "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    write(&path, b"The source PDF changed after it was placed.");
+
+    let reads_source = |seen: &[String]| seen.iter().any(|read| Path::new(read) == Path::new(&path));
+    for params in [json!({"id": id}), json!({"id": id, "metadataOnly": false})] {
+        let (checked, seen) = touched(|| s.execute("links.info", &params).unwrap());
+        assert_eq!(checked["status"], "modified");
+        assert!(reads_source(&seen), "normal Link Info reads the changed source: {seen:?}");
+    }
+
+    for params in [json!({"id": id, "metadataOnly": true}), json!({"metadataOnly": true})] {
+        let (info, seen) = touched(|| s.execute("links.info", &params).unwrap());
+        assert!(!reads_source(&seen), "stored metadata must not read the changed source: {seen:?}");
+        assert_eq!(info["id"], id);
+        assert_eq!((info["fileName"].as_str(), info["format"].as_str()), (Some("flyer.pdf"), Some("PDF")));
+        assert_eq!(info["page"], 1);
+        for field in ["status", "path", "link", "location", "fileSize", "modified", "created"] {
+            assert!(info.get(field).is_none(), "{field}: {info}");
+        }
+    }
+    for value in [Value::Null, json!(0), json!("true"), json!([]), json!({})] {
+        let (result, seen) = touched(|| s.execute("links.info", &json!({"id": id, "metadataOnly": value})));
+        assert!(result.is_err());
+        assert!(!reads_source(&seen), "an invalid flag must not read the source: {seen:?}");
+    }
+    let image = dir.file("picture.png");
+    write(&image, &png(8, 8, RED));
+    let image = place(&mut s, &image);
+    assert!(s.execute("links.info", &json!({"id": image.0, "metadataOnly": true})).is_err());
 }
 
 #[test]
@@ -2594,7 +2637,7 @@ fn confined_clipboard_svg_refuses_a_linked_image_file_outside_the_read_roots() {
 }
 
 /// `clipboard.flavours` and the session's flavors leave out the SVG, and its markup as text, that
-/// `clipboard.exportSvg` withholds from a confined caller; the PNG is still listed. The SVG is listed
+/// `clipboard.exportSvg` withholds from a confined caller; the PDF and the PNG are still listed. The SVG is listed
 /// while its image's pixels are held, and for a caller with no read roots.
 #[test]
 fn confined_clipboard_flavours_leave_out_a_withheld_svg() {
@@ -2609,17 +2652,17 @@ fn confined_clipboard_flavours_leave_out_a_withheld_svg() {
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
     s.execute("edit.copy", &json!({})).unwrap();
     let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
-    let (text, svg, png) = ("text/plain", "image/svg+xml", "image/png");
+    let (text, svg, pdf, png) = ("text/plain", "image/svg+xml", "application/pdf", "image/png");
     let listed = |s: &mut Session| confine(roots.as_ref(), || s.execute("clipboard.flavours", &json!({}))).unwrap()["flavours"].clone();
-    assert_eq!(listed(&mut s), json!([text, svg, png]));
+    assert_eq!(listed(&mut s), json!([text, svg, pdf, png]));
 
     without_pixels(&mut s, a);
     s.execute("edit.copy", &json!({})).unwrap();
-    assert_eq!(listed(&mut s), json!([png]));
+    assert_eq!(listed(&mut s), json!([pdf, png]));
     let made = confine(roots.as_ref(), || s.clipboard_flavours());
     assert!(made.iter().all(|f| f.mime != svg && f.mime != text), "{:?}", made.iter().map(|f| f.mime).collect::<Vec<_>>());
-    assert_eq!(confine(roots.as_ref(), || s.clipboard_flavour_types()), [png]);
-    assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([text, svg, png]));
+    assert_eq!(confine(roots.as_ref(), || s.clipboard_flavour_types()), [pdf, png]);
+    assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([text, svg, pdf, png]));
 }
 
 /// A confined caller's SVG with Preserve Editing Capabilities is refused while the stored brush

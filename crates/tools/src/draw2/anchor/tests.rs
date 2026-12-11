@@ -1407,3 +1407,31 @@ fn review_8655_endpoint_action_controls() -> Vec<(usize, Vec<Point>, Point)> {
     assert!(scissors_labels(&tool, &context).is_empty(), "grid contact adds no Smart Guide label");
     vec![(5, interior_markers, interior), (6, markers, start)]
 }
+
+/// The Anchor Point tool does not edit area type frames, so a selected area type frame's corner
+/// over a selected curve's handle end leaves the press to the handle.
+#[test]
+fn an_area_frame_corner_over_a_handle_end_leaves_it_to_anchor_point() {
+    use vectorcraft_doc::{NodeKind, TextKind, TextObject};
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let mut a0 = Anchor::corner(Point::new(100.0, 150.0));
+    a0.h_out = Point::new(150.0, 150.0);
+    let curve = craft_geom::PathData::single(craft_geom::SubPath::new(vec![a0, Anchor::corner(Point::new(200.0, 200.0))], false));
+    d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, curve, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let text = d.alloc_id();
+    let mut area = TextObject::point(Point::new(0.0, 0.0), "Area", Default::default());
+    area.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(151.0, 150.0, 250.0, 250.0)) };
+    d.insert(Some(l), 1, vectorcraft_doc::Node::new(text, NodeKind::Text(Box::new(area)))).unwrap();
+    let mut s = Selection::default();
+    s.set([id, text]);
+    s.anchors.insert(id, [(0, 0)].into());
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let press = Point::new(150.6, 150.0);
+    assert!(
+        matches!(AnchorTool::press_target(&c, press), State::Handle { id: h, si: 0, ai: 0, out: true, .. } if h == id),
+        "the Anchor Point tool takes the handle end"
+    );
+}

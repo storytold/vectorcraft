@@ -577,7 +577,9 @@ pub(super) fn build_weighing(
     let bound = [&bound_text, &bound_visible];
     let ai::TypedSettled { put_back: typed, retyped, .. } =
         settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
-    // A live envelope's type is the text object it took the place of, under an id of its own.
+    // A live envelope's type is the text object it took the place of, under an id of its own: a
+    // variable bound to that text object binds the type in the envelope instead.
+    let retyped_ids: std::collections::HashMap<NodeId, NodeId> = retyped.iter().copied().collect();
     let made_ids: std::collections::HashMap<NodeId, (u32, usize)> = made.iter().map(|(story, frame, id)| (*id, (*story, *frame))).collect();
     made.extend(retyped.into_iter().filter_map(|(old, new)| made_ids.get(&old).map(|(story, frame)| (*story, *frame, new))));
     // Each live envelope of type's place among the envelopes of type, by its id.
@@ -667,7 +669,7 @@ pub(super) fn build_weighing(
         None => unmark(&mut doc.layers, true, true, &mut vec![]),
     }
     doc.limit_depth_noting(&mut notes);
-    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, &text_looks, &mut notes);
+    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids], &mut notes);
     if placed_documents(&mut doc, &placed_pages, &placed_eps) && !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
         notes.push(ai::LINKED_PREVIEWS.to_string());
     }
@@ -758,23 +760,27 @@ fn to_placed_documents(
 /// Bind the objects of `doc` to the variables of its library that `bindings` binds them to, each
 /// object named by its XML id (`ids`: the object read with that id, or what `filled` made of a text
 /// object's slot: for a visibility variable every object that took the slot's place, for a text
-/// variable the one text object among them). A visibility variable binds a styled text object's
-/// group with its look (`text_looks`, by slot) in place of the type: the group is what is hidden or
-/// shown. An object is bound when it is of the variable's kind:
-/// type for a text variable, a linked image for an image variable, any object for a visibility
-/// variable. Locked and hidden objects, objects in locked or hidden layers and groups, and objects
-/// on locked artboards keep their bindings. Graph variables and
-/// variables of unknown kind bind nothing. The note counts the bindings that weren't made, with
-/// `skipped` more that the reader left out.
+/// variable the one text object among them). `redirected` sends each kind elsewhere in one case. A
+/// visibility variable binds a styled text object's group with its look (the first map, by slot) in
+/// place of the type: the group is what is hidden or shown. A text variable binds, where that
+/// hidden text object went for a live envelope's type, the type in the envelope's contents (the
+/// second map). The two don't meet on one slot: a slot bound to a visibility variable doesn't open
+/// as a live envelope's type ([`settle_warped_type`]). An object is bound when it is of the
+/// variable's kind: type for a text variable, a linked image for an image variable, any object for
+/// a visibility variable. Locked and hidden objects, objects in locked or hidden layers and groups,
+/// and objects on locked artboards keep their bindings. Graph variables and variables of unknown
+/// kind bind nothing. The note counts the bindings that weren't made, with `skipped` more that the
+/// reader left out.
 fn bind_variables(
     doc: &mut Document,
     bindings: &[ai::BindingRef],
     skipped: usize,
     ids: &std::collections::HashMap<String, Option<NodeId>>,
     filled: &std::collections::HashMap<NodeId, Filled>,
-    text_looks: &std::collections::HashMap<NodeId, NodeId>,
+    redirected: [&std::collections::HashMap<NodeId, NodeId>; 2],
     notes: &mut Vec<String>,
 ) {
+    let [text_looks, retyped] = redirected;
     let mut skipped = skipped;
     if bindings.is_empty() {
         notes.extend(ai::bindings_note(skipped));
@@ -792,7 +798,7 @@ fn bind_variables(
             (Some(id), Some(kind)) => match filled.get(&id) {
                 Some(f) if kind == VariableKind::Visibility => f.objects.clone(),
                 Some(f) => match f.text.as_slice() {
-                    [one] => vec![*one],
+                    [one] => vec![retyped.get(one).copied().filter(|id| doc.node(*id).is_some()).unwrap_or(*one)],
                     _ => vec![],
                 },
                 None => vec![id],
@@ -844,11 +850,12 @@ fn bound_slots(
 /// `restyled`. Fails as [`resolve_text_wrap`] does when the looks give the wrap shapes too many
 /// anchors. Before that, the envelopes of type open live where they draw as their drawn art, with
 /// the type of their text slots (made type, one text object for the slot, not threaded, bound to
-/// no text variable and no visibility variable, `bound`'s second set, and no wrap object); the
-/// others keep their drawn art, with a note. Returns what the envelopes of type did: each live one's
-/// place among them (in the order they were read) and id, with what takes its place again (its
-/// hidden type, then its drawn art), and each hidden text object a live one's type took the place
-/// of, with the id of that type.
+/// no visibility variable, `bound`'s second set, and no wrap object); the others keep their drawn
+/// art, with a note. A text variable doesn't keep the drawn art: it binds the type in the live
+/// envelope ([`bind_variables`]). Returns what the envelopes of type did: each live one's place
+/// among them (in the order they were read) and id, with what takes its place again (its hidden
+/// type, then its drawn art), and each hidden text object a live one's type took the place of, with
+/// the id of that type.
 fn settle_warped_type(
     mut warped: ai::WarpedType,
     doc: &mut Document,
@@ -859,19 +866,22 @@ fn settle_warped_type(
     notes: &mut Vec<String>,
 ) -> Result<ai::TypedSettled, String> {
     let [bound_text, bound_visible] = bound;
-    let made = |slot| match filled.get(&slot).map(|f| f.text.as_slice()).filter(|_| !bound_text.contains(&slot)) {
+    let made_type = |slot| match filled.get(&slot).map(|f| f.text.as_slice()) {
         Some(&[one]) => Some(one),
         _ => None,
     };
+    let made = |slot| made_type(slot).filter(|_| !bound_text.contains(&slot));
     // An envelope's type: the one text object a slot became (hidden, with nothing else), named as
-    // the slot (made type is no longer weighed against the page: the envelope draws it). A variable
-    // binds the hidden text object a slot became, which the live envelope's type takes the place of
-    // with an id of its own: a slot bound to one keeps its type hidden, and the drawn art stays.
+    // the slot (made type is no longer weighed against the page: the envelope draws it). The live
+    // envelope's type takes the place of that hidden text object with an id of its own: a text
+    // variable bound to the hidden one binds the type in the envelope instead ([`bind_variables`]).
+    // A visibility variable would show and hide only the type in the envelope, not the envelope, so
+    // a slot bound to one keeps its type hidden, and the drawn art stays.
     let type_of = |doc: &Document, slot: NodeId| {
         if bound_visible.contains(&slot) {
             return None;
         }
-        let id = made(slot).filter(|id| !threaded.contains(id) && filled.get(&slot).is_some_and(|f| f.objects == [*id]))?;
+        let id = made_type(slot).filter(|id| !threaded.contains(id) && filled.get(&slot).is_some_and(|f| f.objects == [*id]))?;
         let mut text = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)) && n.extras().wrap.is_none())?.clone();
         if let Some(name) = text.name.as_deref().and_then(|n| n.strip_prefix(MADE)) {
             text.name = (!name.is_empty()).then(|| name.to_string());
@@ -2856,7 +2866,7 @@ mod candidate_tests {
             bind("v_graph", "path"),
         ];
         let mut notes = vec![];
-        bind_variables(&mut doc, &refs, 3, &ids, &filled, &Default::default(), &mut notes);
+        bind_variables(&mut doc, &refs, 3, &ids, &filled, [&Default::default(), &Default::default()], &mut notes);
         let sorted = |mut v: Vec<NodeId>| {
             v.sort();
             v

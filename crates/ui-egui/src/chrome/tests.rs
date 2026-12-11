@@ -1559,6 +1559,27 @@ fn the_trim_tool_s_join_checkbox_sets_the_option() {
     }
 }
 
+/// With the Select by Path tool, the Control bar shows Ignore Fill Areas unchecked; a click on it
+/// turns the option on and checks it, and a second click turns it off and unchecks it.
+#[test]
+fn the_select_by_path_tool_s_ignore_fill_areas_checkbox_sets_the_option() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool(vectorcraft_tools::select_by_path::ID);
+    let mut bar = control_shown(app);
+    let ignore = |bar: &Shown| bar.app().session.tool_options()[vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS].clone();
+    assert_eq!(ignore(&bar), json!(false));
+    let target = bar.named("Ignore Fill Areas");
+    assert!(!bar.checked(&target), "Ignore Fill Areas starts unchecked");
+    for want in [true, false] {
+        bar.click("Ignore Fill Areas").settle();
+        assert_eq!(ignore(&bar), json!(want));
+        let target = bar.named("Ignore Fill Areas");
+        assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
+    }
+}
+
 /// The Control bar's isolation button, if it shows: Isolate Selected Object, Exit Isolation Mode or Exit Symbol
 /// Editing Mode.
 fn isolation_button(bar: &mut Shown) -> Option<Target> {
@@ -3881,7 +3902,7 @@ fn properties_paint_chips_close_their_popover_on_a_second_click() {
 }
 
 /// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
-/// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1700 points it
+/// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1720 points it
 /// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points the fields leave and
 /// every node the bar keeps lies inside it.
 #[test]
@@ -3897,9 +3918,9 @@ fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
     for field in [x, y, w, h] {
         assert!(bar.find(field).is_some(), "1600: {field} shows: {:?}", bar.names());
     }
-    bar.room(egui::vec2(1700.0, 300.0)).settle();
+    bar.room(egui::vec2(1720.0, 300.0)).settle();
     for name in [x, y, w, h, "Profile", "Recolor Artwork", "Global Edit Options"] {
-        assert!(bar.find(name).is_some(), "1700: {name} shows: {:?}", bar.names());
+        assert!(bar.find(name).is_some(), "1720: {name} shows: {:?}", bar.names());
     }
     let profile = bar.find("Profile").unwrap();
     let named = bar.texts().into_iter().filter(|t| t.text.starts_with("Uni") && profile.rect.intersects(t.bounds)).count();
