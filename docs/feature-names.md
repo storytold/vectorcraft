@@ -8,7 +8,7 @@ record, not trademark clearance; finding nothing doesn't mean a name is free.
 ## Keep Handle Angles When Reshaping Segments
 
 Selection & Anchor Display › Selection preference (`reshapeKeepsHandleAngles`): dragging a curved segment keeps both of its handles'
-directions and only changes their lengths.
+directions and only changes their lengths. A handle pushed through its anchor makes that anchor a corner.
 
 - **Date:** 2026-11-30.
 - **Owner's trademark list:** Adobe Trademark List for General Distribution (as of May 21, 2026,

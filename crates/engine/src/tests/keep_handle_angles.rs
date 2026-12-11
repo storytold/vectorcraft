@@ -191,3 +191,30 @@ fn a_blend_spine_segment_keeps_its_handle_angles() {
         assert_eq!(kept, !on, "keepAngles: {}: {after:?} {last:?}", !on);
     }
 }
+
+/// On a blend's spine as on a path, the value the preference gave joins the journal, and
+/// `perpendicular` (Shift) wins over `keepAngles`.
+#[test]
+fn a_blend_spine_reshape_journals_keep_angles_and_perpendicular_wins() {
+    let mut s = session();
+    let rect = |s: &mut Session, x: f64| s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 100.0));
+    let g = NodeId(s.execute("object.blend.make", &json!({"ids": [a, b], "steps": 1})).unwrap()["id"].as_u64().unwrap());
+    let spine = |s: &Session| match &s.doc().unwrap().doc.node(g).unwrap().kind {
+        NodeKind::Blend { spec, .. } => spec.spine.clone().unwrap().subpaths[0].clone(),
+        _ => panic!("not a blend"),
+    };
+    s.execute("object.blend.spine.reshapeSegment", &json!({"id": g.0, "segment": 0, "t": 0.3, "dy": 40})).unwrap();
+    keep_angles(&mut s, true);
+    let start = s.journal.len();
+    s.execute("object.blend.spine.reshapeSegment", &json!({"id": g.0, "segment": 0, "t": 0.5, "dx": 20, "dy": 10})).unwrap();
+    let (cmd, params) = s.journal.since(start).last().cloned().unwrap();
+    assert_eq!(params["keepAngles"], json!(true), "{cmd}: journaled");
+    let p = json!({"id": g.0, "segment": 0, "t": 0.5, "dx": -15, "dy": 5, "perpendicular": true, "keepAngles": true});
+    s.execute("object.blend.spine.reshapeSegment", &p).unwrap();
+    let sp = spine(&s);
+    let (a, b) = (sp.anchors[0], sp.anchors[1]);
+    let chord = b.p - a.p;
+    let upright = |h: Vec2| h.hypot() > 1e-6 && h.dot(chord).abs() < 1e-9 * h.hypot() * chord.hypot();
+    assert!(upright(a.h_out - a.p) && upright(b.h_in - b.p), "Shift stands both handles upright: {a:?} {b:?}");
+}

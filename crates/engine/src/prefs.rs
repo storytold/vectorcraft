@@ -152,7 +152,8 @@ pub struct Prefs {
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
     /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
     /// segment dragged with Direct Selection or the Anchor Point tool). On, both handles keep their
-    /// directions and only change length. Off (the default), they move with the drag.
+    /// directions and only change length; a handle pushed through its anchor makes that anchor a
+    /// corner. Off (the default), they move with the drag.
     pub reshape_keeps_handle_angles: bool,
     pub anchor_size: u32,
     pub handle_style: String,
