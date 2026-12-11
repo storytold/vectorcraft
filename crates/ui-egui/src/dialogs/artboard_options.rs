@@ -332,7 +332,7 @@ fn swatch(c: &Color) -> Srgba {
 }
 
 /// A picked custom color as the background field keeps it: the RGB color that shows as the picked display sRGB in the
-/// active working RGB space.
+/// active document's RGB space.
 fn custom_background_json(c: Srgba) -> Value {
     crate::panels::color_json(&crate::screen_color::sampled(&vectorcraft_color::cms::active(), [c.r, c.g, c.b]))
 }

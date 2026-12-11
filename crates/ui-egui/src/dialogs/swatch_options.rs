@@ -99,8 +99,8 @@ fn model_kind(mode: ColorPanelMode) -> Model {
     }
 }
 
-/// The channels and tracks the sliders of `mode` show. RGB, HSB and Web Safe RGB edit working RGB components, and their
-/// tracks show the colours those components give.
+/// The channels and tracks the sliders of `mode` show. RGB, HSB and Web Safe RGB edit components in the active
+/// document's RGB space, and their tracks show the colors those components give.
 fn channel_model(mode: ColorPanelMode) -> Box<dyn ColorModel> {
     match mode {
         ColorPanelMode::GrayscaleSlider => Box::new(GrayModel),
@@ -112,8 +112,8 @@ fn channel_model(mode: ColorPanelMode) -> Box<dyn ColorModel> {
     }
 }
 
-/// HSB of the components in the active working RGB space: hue, saturation and brightness of the working RGB numbers,
-/// with tracks in the display colours those numbers give.
+/// HSB of the components in the active document's RGB space: hue, saturation and brightness of its RGB numbers,
+/// with tracks in the display colors those numbers give.
 struct WorkingHsb;
 
 impl ColorModel for WorkingHsb {
@@ -166,22 +166,22 @@ fn to8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// `c`'s components in the active working RGB space, as the framework's colour type: the numbers the RGB, HSB and Web
+/// `c`'s components in the active document's RGB space, as the framework's color type: the numbers the RGB, HSB and Web
 /// Safe RGB controls show and edit.
 fn working(c: &Color) -> Srgba {
     let [r, g, b] = working_rgb(c);
     Srgba::rgb(r, g, b)
 }
 
-/// `c` on the nearest web-safe colour: each of its working RGB components on the nearest multiple of 0x33, as the
-/// Color panel and `swatch.edit` with `mode: "web"` snap it.
+/// `c` on the nearest web-safe color: each component in the active document's RGB space on the nearest multiple of
+/// 0x33, as the Color panel and `swatch.edit` with `mode: "web"` snap it.
 fn web_color(c: &Color) -> Color {
     let [r, g, b] = web_safe(working_rgb(c));
     Color::rgb(r, g, b)
 }
 
-/// The display colour of the web colour a click on the Out of Web Color warning gives `c`; `None` when `c`'s working
-/// RGB components are web-safe already.
+/// The display color of the web color a click on the Out of Web Color warning gives `c`; `None` when `c`'s
+/// components in the active document's RGB space are web-safe already.
 fn web_warning(c: &Color) -> Option<Srgba> {
     not_web_safe(working_rgb(c)).map(|[r, g, b]| srgba(&Color::rgb(r, g, b)))
 }
@@ -192,13 +192,13 @@ fn hex_of(c: &Color) -> Rgba {
     Rgba([to8(r), to8(g), to8(b), 255])
 }
 
-/// The RGB colour that shows as the display sRGB `srgb` in the active working RGB space: what a hex value in the Hex
+/// The RGB color that shows as the display sRGB `srgb` in the active document's RGB space: what a hex value in the Hex
 /// Color field stands for, as a hex pick in the Color panel does.
 fn shown_as(srgb: [f32; 3]) -> Color {
     crate::screen_color::sampled(&cms::active(), srgb)
 }
 
-/// The colour that `values`, edited in `mode`, give. HSB values are working RGB components.
+/// The color that `values`, edited in `mode`, give. HSB describes components in the active document's RGB space.
 fn colour_from(mode: ColorPanelMode, values: ModelValues) -> Color {
     let c = if values.model == HsbModel.id() {
         let s = HsbModel.to_srgb(&values.values);
@@ -219,8 +219,8 @@ fn kept_hsb(fields: &DialogFields) -> Option<ModelValues> {
     Some(ModelValues::new(HsbModel.id(), &v))
 }
 
-/// The values the sliders of `mode` show for `color`: HSB shows its working RGB components as hue, saturation and
-/// brightness.
+/// The values the sliders of `mode` show for `color`: HSB shows its RGB components in the active document's space as
+/// hue, saturation and brightness.
 fn shown_values(mode: ColorPanelMode, color: &Color, fields: &DialogFields) -> ModelValues {
     if mode == ColorPanelMode::HsbSliders { kept_or_converted(&HsbModel, working(color), kept_hsb(fields).as_ref()) } else { model_values(color) }
 }
