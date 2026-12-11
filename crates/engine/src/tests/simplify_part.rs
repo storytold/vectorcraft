@@ -230,8 +230,8 @@ fn whole_paths_ignores_the_direct_selection() {
     let original = path_of(&s, id);
     select_anchors(&mut s, id, &[(20, 60)]);
     s.execute("object.path.simplify", &json!({"tolerance": 1, "wholePaths": true})).unwrap();
-    let opts = vectorcraft_pathops::SimplifyOptions { tolerance: 1.0, ..Default::default() };
-    assert_eq!(path_of(&s, id), vectorcraft_pathops::simplify_with(&original, &opts));
+    let opts = craft_pathops::SimplifyOptions { tolerance: 1.0, ..Default::default() };
+    assert_eq!(path_of(&s, id), craft_pathops::simplify_with(&original, &opts));
     assert!(s.doc().unwrap().selection.anchors.is_empty());
 }
 

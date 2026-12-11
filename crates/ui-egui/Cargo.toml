@@ -112,6 +112,8 @@ rustix = { workspace = true, features = ["std", "process"] }
 wgpu = { version = "30", default-features = false }
 # DWG files for the DXF Import Options tests, written from DXF by craft-dwg.
 craft-dwg = { workspace = true }
+# The path operation errors the untranslated-message report lists.
+craft-pathops = { workspace = true }
 # `Fixture` and the stories sit behind craft-ui's `testing` feature, and the updater's
 # `settle_for_tests` behind `screen-testing`.
 craft = { workspace = true, features = ["ui-testing", "screen-testing"] }

@@ -475,7 +475,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   came back as a speck of a piece (lines at exact 0.25 or 0.5 pt steps across a 45° line). The planar map now contracts
   such stubs into one vertex (within 4× the sweep's tolerance up and down its frame and 1/16 of the 0.01 pt precision
   along it, bounded by each cluster's extent so a run of tiny level segments keeps its length); regression tests
-  in `crates/pathops/src/planar.rs`. Estimate unchanged.
+  in craft-libs' `crates/pathops/src/planar.rs`. Estimate unchanged.
 - **Done (2026-11-03):** SVG Options › Units (`units`) explicitly overrides `width` and `height` with `px`
   (bare numbers; CSS pixels are 96 per inch), `pt`, `mm`, `cm` or `in`, with the `viewBox` in points (#4462).
   Responsive omits both dimensions; unknown units and explicit null are errors. Without an override, export
@@ -1077,7 +1077,7 @@ Traps with Process Color, and in the effect Precision and Remove Redundant Point
 step and groups the traps above the topmost selected object. Effect › Pathfinder is complete (13/13); the Live
 vector effects missing list no longer names Hard Mix, Soft Mix or Trap. Left: gradient and pattern fills don't
 trap, and the defaults (0.25 pt, 100%, 40%) are VectorCraft's own, the pages give none. Tests:
-`crates/engine/src/tests/trap.rs`, `crates/effects/src/trap.rs`, `crates/pathops/src/trap.rs`.
+`crates/engine/src/tests/trap.rs`, `crates/effects/src/trap.rs`, craft-libs' `crates/pathops/src/trap.rs`.
 
 ## Revision history
 
