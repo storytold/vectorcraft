@@ -17,6 +17,18 @@ use super::super::super::{CommandSpec, bad, cmd, finite_numbers, has_doc, number
 use crate::{Result, Session};
 
 mod join;
+/// Whether a compound path or group that `id` is in is among `selected`.
+fn within_selected(d: &vectorcraft_doc::Document, selected: &HashSet<NodeId>, id: NodeId) -> bool {
+    let mut at = d.parent_of(id);
+    while let Some(p) = at {
+        if selected.contains(&p) {
+            return true;
+        }
+        at = d.parent_of(p);
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -126,8 +138,12 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         let mut gone: Vec<NodeId> = vec![];
         // The ends cuts made, on the paths that take the pieces' places.
         let mut new_ends: HashSet<join::End> = HashSet::new();
+        // Pieces selected through a selected compound path (or group) they are in: a path that
+        // takes one in by a join is selected in its place, as for a piece selected itself.
+        let mut held: HashSet<NodeId> = HashSet::new();
         for (id, pieces, cut_ends) in plan {
             let selected = selected_ids.contains(&id);
+            let inherited = !selected && within_selected(d, &selected_ids, id);
             sel.anchors.remove(&id);
             sel.segments.remove(&id);
             let shapes: Vec<usize> = pieces.iter().map(|pd| pd.subpaths.len()).collect();
@@ -152,6 +168,8 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
                 gone.push(id);
             } else if selected {
                 joining.extend(made.iter().copied().filter(|n| selected_ids.insert(*n)));
+            } else if inherited {
+                held.extend(made.iter().copied());
             }
             all.extend(made);
         }
@@ -172,7 +190,13 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // A path that took in a selected one is selected in its place.
             for (keep, other) in &welded.merged {
-                if selected_ids.contains(other) && selected_ids.insert(*keep) {
+                if !selected_ids.contains(other) && !held.contains(other) {
+                    continue;
+                }
+                // Inside a selected compound path the path is selected with it already.
+                if within_selected(d, &selected_ids, *keep) {
+                    held.insert(*keep);
+                } else if selected_ids.insert(*keep) {
                     joining.push(*keep);
                 }
             }

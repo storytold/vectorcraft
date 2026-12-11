@@ -171,15 +171,46 @@ fn touches(piece: &SubPath, pick: &Pick, budget: &mut usize) -> Result<bool, Too
 /// removed, the cut places and how many stretches.
 type Cut = (Vec<SubPath>, Vec<(bool, bool)>, Vec<SubPath>, Vec<Point>, usize);
 
+/// What [`pt::without_spans`] leaves, each piece with where it runs on `sp` (on a closed subpath a
+/// piece through its first anchor ends past the segment count), so its ends can be told by
+/// position: on an open subpath only positions 0 and the segment count are its own ends, wherever
+/// else it passes. `None` when no stretch is marked.
+fn kept_spans(sp: &SubPath, stretches: &[pt::Span], remove: &[bool]) -> Option<Vec<(pt::Span, SubPath)>> {
+    let n = stretches.len();
+    let gone = |i: usize| remove.get(i).copied().unwrap_or(false);
+    let first_gone = (0..n).find(|&i| gone(i))?;
+    let nf = sp.segment_count() as f64;
+    // A closed subpath is walked from its first removed stretch, so the stretches left on both
+    // sides of its first anchor are one piece.
+    let start = if sp.closed { first_gone } else { 0 };
+    let mut out = vec![];
+    let mut run: Option<pt::Span> = None;
+    for k in 0..n {
+        let i = (start + k) % n;
+        let Some(&(from, to)) = stretches.get(i).filter(|_| !gone(i)) else {
+            out.extend(run.take().map(|r| (r, pt::slice(sp, r))));
+            continue;
+        };
+        run = Some(match run {
+            // Past the first anchor of a closed subpath the positions start again.
+            Some((a, b)) => (a, if to < b { to + nf } else { to }),
+            None => (from, to),
+        });
+    }
+    out.extend(run.map(|r| (r, pt::slice(sp, r))));
+    out.retain(|(_, p)| p.anchors.len() >= 2);
+    Some(out)
+}
+
 /// `sp` without the stretches of `stretches` that `remove` marks, each stretch left a piece of its
 /// own: what [`pt::without_spans`] leaves, divided at every place the subpath is crossed. `None`
 /// when no stretch is marked.
-fn apart(sp: &SubPath, stretches: &[pt::Span], remove: &[bool]) -> Option<Vec<SubPath>> {
+fn apart(sp: &SubPath, stretches: &[pt::Span], remove: &[bool]) -> Option<Vec<(pt::Span, SubPath)>> {
     if !remove.iter().any(|m| *m) {
         return None;
     }
-    let left = stretches.iter().zip(remove).filter(|(_, m)| !**m).map(|(s, _)| pt::slice(sp, *s));
-    Some(left.filter(|p| p.anchors.len() >= 2).collect())
+    let left = stretches.iter().zip(remove).filter(|(_, m)| !**m).map(|(s, _)| (*s, pt::slice(sp, *s)));
+    Some(left.filter(|(_, p)| p.anchors.len() >= 2).collect())
 }
 
 /// What trimming `path` by `pick` leaves (`on`: the place of `Pick::At` on it): its subpaths then,
@@ -257,26 +288,33 @@ fn trimmed<'a>(
             }
             _ => spans.iter().map(|s| touches(&pt::slice(sp, *s), pick, budget)).collect::<Result<_, _>>()?,
         };
-        let left = if join { pt::without_spans(sp, spans, &marks) } else { apart(sp, spans, &marks) };
+        let left = if join { kept_spans(sp, spans, &marks) } else { apart(sp, spans, &marks) };
         match left {
             Some(pieces) => {
                 count += marks.iter().filter(|m| **m).count();
                 // An end of this subpath's pieces or stretches is a cut unless it is one of the subpath's
-                // own open ends: told by this subpath alone, not by where other subpaths end.
-                let own = |q: Point| !sp.closed && [sp.anchors.first(), sp.anchors.last()].into_iter().flatten().any(|a| a.p == q);
+                // own open ends: told by its position along this subpath, not by where it lies (the
+                // subpath may come back to its own start, and other subpaths may end there).
+                let nf = sp.segment_count() as f64;
+                let own = |u: f64| !sp.closed && (u <= 0.0 || u >= nf);
                 let ends = |p: &SubPath| (p.anchors.first().map(|a| a.p), p.anchors.last().map(|a| a.p));
-                let gone: Vec<SubPath> =
-                    spans.iter().zip(&marks).filter(|(_, m)| **m).map(|(s, _)| pt::slice(sp, *s)).filter(|p| p.anchors.len() >= 2).collect();
-                for g in &gone {
+                let gone: Vec<(pt::Span, SubPath)> = spans
+                    .iter()
+                    .zip(&marks)
+                    .filter(|(_, m)| **m)
+                    .map(|(s, _)| (*s, pt::slice(sp, *s)))
+                    .filter(|(_, p)| p.anchors.len() >= 2)
+                    .collect();
+                for ((from, to), g) in &gone {
                     let (a, b) = ends(g);
-                    cuts.extend([a, b].into_iter().flatten().filter(|q| !own(*q)));
+                    cuts.extend(a.filter(|_| !own(*from)));
+                    cuts.extend(b.filter(|_| !own(*to)));
                 }
-                removed.extend(gone);
-                for pc in &pieces {
-                    let (a, b) = ends(pc);
-                    cut_ends.push((a.is_some_and(|q| !own(q)), b.is_some_and(|q| !own(q))));
+                removed.extend(gone.into_iter().map(|(_, g)| g));
+                for ((from, to), _) in &pieces {
+                    cut_ends.push((!own(*from), !own(*to)));
                 }
-                subs.extend(pieces);
+                subs.extend(pieces.into_iter().map(|(_, p)| p));
             }
             None => {
                 subs.push(sp.clone());

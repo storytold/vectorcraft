@@ -1324,6 +1324,24 @@ fn the_ends_looked_at_count_against_a_limit() {
     assert!(!w.limited && w.count == 1, "{w:?}");
 }
 
+/// Review #11545: every pair of ends looked at counts against the pair limit, also two too far
+/// apart to join (both near the place, not near each other).
+#[test]
+fn pairs_too_far_apart_to_join_count_against_the_limit() {
+    let mut s = session();
+    let a = line(&mut s, &[(0.0, 100.0), (99.9991, 100.0)], false);
+    line(&mut s, &[(100.0009, 100.0), (200.0, 100.0)], false);
+    let mut d: vectorcraft_doc::Document = (*s.doc().unwrap().doc).clone();
+    let rule = super::join::join_rule(&json!({"joinEnds": true})).unwrap().unwrap();
+    let at = [craft_geom::Point::new(100.0, 100.0)];
+    let new: std::collections::HashSet<super::join::End> = [(a, 0, false)].into_iter().collect();
+    let none = super::join::Limits { pairs: 0, ..super::join::Limits::TRIM };
+    let w = super::join::weld(&mut d, None, &at, new.clone(), rule, none).unwrap();
+    assert!(w.limited && w.count == 0, "the one pair looked at is past a limit of none: {w:?}");
+    let w = super::join::weld(&mut d, None, &at, new, rule, super::join::Limits::TRIM).unwrap();
+    assert!(!w.limited && w.count == 0, "too far apart to join: {w:?}");
+}
+
 /// Review #11545: a cut end is new even where another subpath of the same path already ends:
 /// cuts are known by the subpath they were made in, not by position.
 #[test]
@@ -1338,6 +1356,38 @@ fn a_cut_end_at_another_subpaths_end_still_joins() {
     assert_eq!(r["joined"], json!(1), "{r}");
     assert_eq!(path(&s, p).subpaths.len(), 1);
     assert!(runs_through(&s, p, &[(40.0, 10.0), (20.0, 10.0), (50.0, 40.0)]), "{:?}", anchors(&s, p));
+}
+
+/// Review #11545: a subpath that comes back to its own start and is cut there leaves a new end,
+/// told by its place along the subpath, not by its coordinates.
+#[test]
+fn a_cut_where_a_subpath_returns_to_its_start_still_joins() {
+    let mut s = session();
+    let p = svg(&mut s, "M0 0 L10 0 L10 10 L-10 -10");
+    let e = line(&mut s, &[(-20.0, 0.0), (0.0, 0.0)], false);
+    // The stretch from the start round to (0, 0) goes: the piece left starts at (0, 0), a cut.
+    let r = s.execute(TRIM, &json!({"at": [5, 5], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    let joined = if exists(&s, e) { e } else { p };
+    assert!(runs_through(&s, joined, &[(-20.0, 0.0), (0.0, 0.0), (-10.0, -10.0)]), "{:?}", anchors(&s, joined));
+}
+
+/// Review #11545: a piece of a member of a selected compound path that a join takes into an
+/// unselected path leaves that path selected, so the selection still holds the art.
+#[test]
+fn a_path_taking_in_a_selected_compound_members_piece_is_selected() {
+    let mut s = session();
+    let h = line(&mut s, &[(0.0, 100.0), (200.0, 100.0)], false);
+    let far = line(&mut s, &[(0.0, 400.0), (50.0, 400.0)], false);
+    s.execute("select.set", &json!({"ids": [h.0, far.0]})).unwrap();
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let v = line(&mut s, &[(100.0, 100.0), (100.0, 200.0)], false);
+    s.execute("select.set", &json!({"ids": [compound.0]})).unwrap();
+    let r = s.execute(TRIM, &json!({"at": [150, 100], "joinEnds": true})).unwrap();
+    assert_eq!(r["joined"], json!(1), "{r}");
+    let sel = s.doc().unwrap().selection.objects.clone();
+    assert!(exists(&s, v) && sel.contains(&v), "the path that took the piece in is selected: {sel:?}");
+    assert!(sel.contains(&compound), "the compound path stays selected: {sel:?}");
 }
 
 /// Review #11545: two ends both within reach of a cut place but not of each other don't join.

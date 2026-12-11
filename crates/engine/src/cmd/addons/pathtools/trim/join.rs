@@ -291,14 +291,20 @@ pub(super) fn weld(d: &mut Document, scope: Option<NodeId>, at: &[Point], new: H
             'find: for (a, pa) in here.iter().filter(|(e, _)| is_new(e)) {
                 // Ends that were already there first, then new ones; each in paint order. Both near the
                 // place is not enough: the two ends must lie within reach of each other.
-                let mut others: Vec<&End> = here.iter().filter(|(b, pb)| b != a && pb.distance(*pa) <= JOIN_REACH).map(|(b, _)| b).collect();
-                others.sort_by_key(|b| is_new(b));
-                for b in others {
+                // Every pair looked at counts against the limit, those too far apart included.
+                let mut others: Vec<&End> = vec![];
+                for (b, pb) in here.iter().filter(|(b, _)| b != a) {
                     pairs += 1;
                     if pairs > limits.pairs {
                         out.limited = true;
                         break 'places;
                     }
+                    if pb.distance(*pa) <= JOIN_REACH {
+                        others.push(b);
+                    }
+                }
+                others.sort_by_key(|b| is_new(b));
+                for b in others {
                     if may_join(d, a.0, b.0, rule) {
                         pair = Some((*a, *b));
                         break 'find;

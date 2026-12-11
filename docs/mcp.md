@@ -19337,11 +19337,12 @@ Commands:
   path in paint order keeping its look. The two ends of one subpath close it. `sameLayer` (default true) joins only
   paths on the same top-level layer, `sameStyle` (default false) only paths with the same appearance, opacity and
   blending mode. Only editable paths in scope take part, as for the trim. A path that takes in a selected path, or a
-  piece of one, is selected in its place. The joining is part of the trim's undo step. Its work is bounded: the open
+  piece of one (also one selected through the compound path or group it is in), is selected in its place. The joining is part of the trim's undo step. Its work is bounded: the open
   ends are gathered once per trim by position, and a trim joins at no more than 4,000 places, makes no more than 1,000
-  joins, compares no more than 100,000 pairs of ends and looks at no more than 1,000,000 ends (a lookup stops before going
+  joins, compares no more than 100,000 pairs of ends (every pair looked at, also two too far apart to join) and looks at no more than 1,000,000 ends (a lookup stops before going
   past it). Two ends join only when they lie within 0.001 pt of each other, not only of the cut. Only ends a cut made
-  are new, told by the subpath the cut was made in (not by where other subpaths end): a subpath the trim leaves whole
+  are new, told by their place along the subpath the cut was made in (not by where other subpaths end, nor by
+  where the subpath itself passes again): a subpath the trim leaves whole
   keeps its ends as they were, and the clipping path of a clip group or a
   clipped layer (the members of a compound clipping path included) takes no part. Direct-selected anchors and
   segments on a path a join changes are deselected. Past a limit the trim still applies, every join made is whole
