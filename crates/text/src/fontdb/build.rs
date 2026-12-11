@@ -3,8 +3,8 @@ use super::names::{name, norm};
 use super::traits::FaceStyle;
 use super::{HashMap, Location, MetadataProvider, NEXT_ID, Ordering, Size, StringId, Tag};
 
-/// `face` at the axis settings `variations` (user units), as face `id`: its names, kind, italic
-/// and file, and its weight the `wght` setting when there is one.
+/// `face` at the axis settings `variations` (user units), as face `id`: its names, kind, italic,
+/// file and file stamp, and its weight the `wght` setting when there is one.
 pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) -> Option<FontFace> {
     let weight = variations.iter().find(|(t, _)| t == b"wght").map_or(face.weight, |(_, v)| *v);
     let spec = FaceStyle {
@@ -19,9 +19,13 @@ pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) ->
     };
     let mut f = make_face(face.bytes.clone(), face.index, spec, face.path.clone())?;
     f.id = id;
+    f.file_stamp = face.file_stamp;
     Some(f)
 }
 
+/// The face `index` of the font `bytes`, styled as `spec`, read from the file `path` when known. Its
+/// [`FontFace::file_stamp`] is `None`: a caller that read the bytes from `path` sets the stamp it
+/// took before reading them.
 pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Option<std::path::PathBuf>) -> Option<FontFace> {
     let data: &[u8] = match &bytes {
         FontBytes::Static(b) => b,
@@ -72,6 +76,7 @@ pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Opt
         bytes,
         index,
         path,
+        file_stamp: None,
         plans: std::sync::Mutex::new(Vec::new()),
         ideographic_centre: std::sync::OnceLock::new(),
         icf_margins: std::sync::OnceLock::new(),

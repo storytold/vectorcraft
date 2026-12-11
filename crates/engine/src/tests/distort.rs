@@ -634,15 +634,149 @@ fn attach_projects_onto_the_plane_and_releases() {
     for v in &q {
         assert!(xs.iter().filter(|x| (*x - v.x).abs() < 1e-6).count() == 2 && ys.iter().filter(|y| (*y - v.y).abs() < 1e-6).count() == 2, "{q:?}");
     }
-    // The dragged corners are kept.
+    // The top-left corner stays, and the square stays a square on the plane.
     assert!(p.anchors().any(|(_, _, an)| close(an.p, Point::new(450.0, 300.0), 1e-6)));
-    assert!(p.anchors().any(|(_, _, an)| close(an.p, Point::new(550.0, 400.0), 1e-6)));
+    let span = |v: &[f64]| v.iter().copied().fold(f64::MIN, f64::max) - v.iter().copied().fold(f64::MAX, f64::min);
+    assert!((span(&xs) - span(&ys)).abs() < 1e-6 * span(&xs), "{q:?}");
     s.execute("perspective.release", &json!({"ids": [a.0]})).unwrap();
     assert_eq!(grid(&s).attached_plane(a), None);
     assert_eq!(path(&s, a), p);
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(path(&s, a).bounds().unwrap(), Rect::new(450.0, 300.0, 550.0, 400.0));
+}
+
+/// The plane-space bounds of the anchors of every path in `id`, on `plane`.
+fn plane_bounds_of(s: &Session, id: NodeId, plane: Plane) -> Rect {
+    let g = grid(s);
+    let mut pts = vec![];
+    s.doc().unwrap().doc.node(id).unwrap().walk(&mut |c| {
+        if let Some(p) = c.path_data() {
+            pts.extend(p.anchors().map(|(_, _, an)| g.to_plane(plane, an.p).unwrap()));
+        }
+    });
+    pts.iter().fold(Rect::from_points(pts[0], pts[0]), |r, p| r.union_pt(*p))
+}
+
+/// A wide, short box keeps its proportions on each plane: its top stays above its bottom, its left
+/// stays left of its right, and its top-left corner stays where it is.
+#[test]
+fn attach_keeps_a_wide_boxs_proportions_and_orientation_on_every_plane() {
+    for plane in [Plane::Left, Plane::Right, Plane::Ground] {
+        let mut s = session();
+        s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+        let g = grid(&s);
+        let d = g.domain(plane);
+        let tl = g.to_page(plane, Point::new(d.x0 + d.width() * 0.3, d.y0 + d.height() * 0.4)).unwrap();
+        let a = rect(&mut s, tl.x, tl.y, 200.0, 30.0);
+        let flat: Vec<Point> = path(&s, a).anchors().map(|(_, _, an)| an.p).collect();
+        let at = |pt: Point| flat.iter().position(|p| close(*p, pt, 1e-9)).unwrap();
+        let (i_tl, i_tr, i_bl) = (at(tl), at(tl + craft_geom::Vec2::new(200.0, 0.0)), at(tl + craft_geom::Vec2::new(0.0, 30.0)));
+        s.execute("perspective.attach", &json!({"ids": [a.0], "plane": plane.id()})).unwrap();
+        let after: Vec<Point> = path(&s, a).anchors().map(|(_, _, an)| an.p).collect();
+        assert!(close(after[i_tl], tl, 1e-6), "{plane:?}: the top-left corner stays: {:?} → {:?}", tl, after[i_tl]);
+        assert!(after[i_tl].y < after[i_bl].y, "{plane:?}: the top stays above the bottom: {after:?}");
+        assert!(after[i_tl].x < after[i_tr].x, "{plane:?}: the left stays left of the right: {after:?}");
+        let b = plane_bounds_of(&s, a, plane);
+        assert!((b.width() / b.height() - 200.0 / 30.0).abs() < 1e-6, "{plane:?}: proportions {b:?}");
+    }
+}
+
+/// Outlined type attached to a side plane keeps its glyphs in reading order, upright, and the
+/// group's proportions.
+#[test]
+fn attach_keeps_outlined_type_upright_and_in_order() {
+    for plane in [Plane::Left, Plane::Right] {
+        let mut s = session();
+        s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+        let g = grid(&s);
+        let d = g.domain(plane);
+        let at = g.to_page(plane, Point::new(d.x0 + d.width() * 0.3, d.y0 + d.height() * 0.4)).unwrap();
+        let t = s.execute("text.create", &json!({"x": at.x, "y": at.y, "text": "HELLO", "size": 48})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [t]})).unwrap();
+        let group = NodeId(s.execute("type.createOutlines", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+        let anchors = |s: &Session| -> Vec<Point> {
+            let mut pts = vec![];
+            s.doc().unwrap().doc.node(group).unwrap().children().unwrap()[0].walk(&mut |c| {
+                if let Some(p) = c.path_data() {
+                    pts.extend(p.anchors().map(|(_, _, an)| an.p));
+                }
+            });
+            pts
+        };
+        let flat = s.doc().unwrap().doc.node(group).unwrap().geometric_bounds().unwrap();
+        let flat_h = anchors(&s);
+        let top = (0..flat_h.len()).min_by(|i, j| flat_h[*i].y.total_cmp(&flat_h[*j].y)).unwrap();
+        let bottom = (0..flat_h.len()).max_by(|i, j| flat_h[*i].y.total_cmp(&flat_h[*j].y)).unwrap();
+        s.execute("perspective.attach", &json!({"ids": [group.0], "plane": plane.id()})).unwrap();
+        let n = s.doc().unwrap().doc.node(group).unwrap().clone();
+        let centres: Vec<Point> = n.children().unwrap().iter().map(|c| c.geometric_bounds().unwrap().center()).collect();
+        assert_eq!(centres.len(), 5);
+        assert!(centres.windows(2).all(|w| w[0].x < w[1].x), "{plane:?}: glyphs in reading order: {centres:?}");
+        // Upright and not squashed: the H's top stays above its bottom by more than half its height.
+        let h = anchors(&s);
+        assert!(h[bottom].y - h[top].y > 0.5 * (flat_h[bottom].y - flat_h[top].y), "{plane:?}: {:?} above {:?}", h[top], h[bottom]);
+        let b = plane_bounds_of(&s, group, plane);
+        assert!((b.width() / b.height() - flat.width() / flat.height()).abs() < 1e-6, "{plane:?}: proportions {b:?} vs {flat:?}");
+    }
+}
+
+/// Attaching an object that is already on the plane leaves it where it is, at its own depth, and
+/// records no undo step while the document holds the grid; a selection that mixes it with a loose
+/// object attaches only the loose one.
+#[test]
+fn attach_leaves_an_object_already_on_the_plane_in_place() {
+    let mut s = session();
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    let a = rect(&mut s, 450.0, 300.0, 100.0, 40.0);
+    s.execute("perspective.attach", &json!({"ids": [a.0], "plane": "right"})).unwrap();
+    // Off the plane's own depth: moved perpendicular to it.
+    s.execute("perspective.move", &json!({"ids": [a.0], "from": [480.0, 330.0], "to": [470.0, 320.0], "perpendicular": true})).unwrap();
+    let attachment = |s: &Session| grid(s).attachment_of(&s.doc().unwrap().doc, a).unwrap();
+    let (placed, at) = (path(&s, a), attachment(&s));
+    assert_ne!(at.1, 0.0, "the object sits off the plane");
+    let n = undo_len(&s);
+    s.execute("perspective.attach", &json!({"ids": [a.0], "plane": "right"})).unwrap();
+    assert_eq!((path(&s, a), attachment(&s)), (placed.clone(), at));
+    assert_eq!(undo_len(&s), n, "nothing changed, so no undo step");
+    let b = rect(&mut s, 480.0, 420.0, 60.0, 20.0);
+    let n = undo_len(&s);
+    s.execute("perspective.attach", &json!({"ids": [a.0, b.0], "plane": "right"})).unwrap();
+    assert_eq!((path(&s, a), attachment(&s)), (placed, at));
+    assert_eq!(grid(&s).attached_plane(b), Some(Plane::Right));
+    assert_eq!(undo_len(&s), n + 1);
+}
+
+/// A loose object that a perspective move attaches first keeps its proportions and stays upright,
+/// as Attach to Active Plane places it.
+#[test]
+fn perspective_move_attaches_a_loose_wide_box_in_proportion() {
+    let mut s = session();
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    s.execute("perspective.grid.snap", &json!({"on": false})).unwrap();
+    let g = grid(&s);
+    let d = g.domain(Plane::Left);
+    let tl = g.to_page(Plane::Left, Point::new(d.x0 + d.width() * 0.3, d.y0 + d.height() * 0.4)).unwrap();
+    let a = rect(&mut s, tl.x, tl.y, 200.0, 30.0);
+    let flat: Vec<Point> = path(&s, a).anchors().map(|(_, _, an)| an.p).collect();
+    let i_tl = flat.iter().position(|p| close(*p, tl, 1e-9)).unwrap();
+    let i_bl = flat.iter().position(|p| close(*p, tl + craft_geom::Vec2::new(0.0, 30.0), 1e-9)).unwrap();
+    s.execute("perspective.move", &json!({"ids": [a.0], "plane": "left", "from": [tl.x, tl.y], "to": [tl.x - 5.0, tl.y]})).unwrap();
+    assert_eq!(grid(&s).attached_plane(a), Some(Plane::Left));
+    let after: Vec<Point> = path(&s, a).anchors().map(|(_, _, an)| an.p).collect();
+    assert!(after[i_tl].y < after[i_bl].y, "the top stays above the bottom: {after:?}");
+    let b = plane_bounds_of(&s, a, Plane::Left);
+    assert!((b.width() / b.height() - 200.0 / 30.0).abs() < 1e-6, "proportions {b:?}");
+    // The move still applies: the same as attaching the box first and then moving it.
+    let mut t = session();
+    t.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    t.execute("perspective.grid.snap", &json!({"on": false})).unwrap();
+    let c = rect(&mut t, tl.x, tl.y, 200.0, 30.0);
+    t.execute("perspective.attach", &json!({"ids": [c.0], "plane": "left"})).unwrap();
+    let attached_only = path(&t, c);
+    t.execute("perspective.move", &json!({"ids": [c.0], "from": [tl.x, tl.y], "to": [tl.x - 5.0, tl.y]})).unwrap();
+    assert_ne!(path(&t, c), attached_only, "the move moves the box");
+    assert_eq!(path(&s, a), path(&t, c));
 }
 
 #[test]
