@@ -549,6 +549,8 @@ struct BehindKey {
     /// The zoom, which sets the mesh points' and the box handles' reach.
     zoom: f64,
     show_bbox: bool,
+    handle_reach: f64,
+    screen_axes: Option<(Vec2, Vec2)>,
 }
 
 impl BehindKey {
@@ -567,6 +569,8 @@ impl BehindKey {
             handles_multiple: cx.handles_multiple,
             zoom: cx.zoom,
             show_bbox: cx.show_bbox,
+            handle_reach: bbox_handle_reach(cx),
+            screen_axes: cx.screen.map(|screen| (screen.right, screen.down)),
         }
     }
 }
