@@ -169,7 +169,10 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// Reading `call`, `apply`, `bind`, `prototype`, or an inherited `Object.prototype` member on
     /// `ExternalObject` counts as native code use.
     fn external_member(&mut self, name: &str, line: Option<usize>) {
-        if catalog::EXTERNAL_CONSTRUCTOR_MEMBERS.contains(&name) || catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name) {
+        if catalog::EXTERNAL_CONSTRUCTOR_MEMBERS.contains(&name)
+            || catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
+            || matches!(name, "toSource" | "reflect")
+        {
             self.external(None, line);
         } else {
             self.acc.feature(FeatureId::ExternalObjectXmp, line);

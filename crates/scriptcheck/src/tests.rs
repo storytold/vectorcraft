@@ -166,6 +166,29 @@ fn any_other_use_of_external_object_needs_native_code() {
 }
 
 #[test]
+fn inherited_extendscript_external_members_keep_the_native_classification() {
+    for src in [
+        "ExternalObject.toSource();",
+        "ExternalObject['toSource']();",
+        "ExternalObject['to\\u0053ource']();",
+        "ExternalObject.reflect.properties;",
+        "ExternalObject['reflect'].properties;",
+        "ExternalObject['refl\\u0065ct'].properties;",
+    ] {
+        let r = report(src);
+        assert_eq!(feature(&r, "externalObject").map(|f| f.lines.as_slice()), Some(&[1][..]), "{src}: {:?}", r.features);
+        assert!(feature(&r, "externalObject.xmp").is_none(), "{src}: {:?}", r.features);
+        assert!(r.needs.contains(&Need::HostOnly), "{src}: {:?}", r.needs);
+        assert!(r.outside.iter().any(|o| o.id == "nativeCode"), "{src}: {:?}", r.outside);
+        let next = report("ExternalObject.search;\nExternalObject.AdobeXMPScript;");
+        assert_eq!(feature(&next, "externalObject.xmp").map(|f| f.lines.as_slice()), Some(&[1, 2][..]), "{:?}", next.features);
+        assert!(feature(&next, "externalObject").is_none(), "{:?}", next.features);
+        assert!(!next.needs.contains(&Need::HostOnly), "{:?}", next.needs);
+        assert!(!next.outside.iter().any(|o| o.id == "nativeCode"), "{:?}", next.outside);
+    }
+}
+
+#[test]
 fn each_feature_is_found_where_it_is_and_nowhere_else() {
     for (id, with, without) in FEATURE_CASES {
         let r = report(with);
