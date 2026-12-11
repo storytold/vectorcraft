@@ -179,12 +179,18 @@ pub(super) struct SavedGuide {
     locked: bool,
 }
 
-/// The document units and ruler guides our Save kept in `<vectorcraft:settings>`
-/// (`ExportOptions::guides_and_units`), the guides' positions taken through `user` (user units →
-/// document points). `None` when the file has no such element. Reports valid guides beyond
-/// [`MAX_GUIDES`] through `warnings` rather than silently discarding them.
+/// The document units and ruler guides that Preserve Editing (`ExportOptions::preserve_editing`)
+/// kept in a `<vectorcraft:settings>` element of `<metadata>`, the guides' positions taken through
+/// `user` (user units → document points). `None` when the file has no such element. Unknown units
+/// read as none, and guides with an unknown orientation or a position that isn't a finite number
+/// are skipped. Only the first [`MAX_GUIDES`] valid guides are kept, and a warning in `warnings`
+/// says so when more were left out.
 pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: &mut Vec<String>) -> Option<(Option<Unit>, Vec<SavedGuide>)> {
-    let el = xml.descendants().find(|n| n.tag_name().namespace() == Some(crate::EDITING_NS) && n.tag_name().name() == "settings")?;
+    let el = xml.descendants().find(|n| {
+        n.tag_name().namespace() == Some(crate::EDITING_NS)
+            && n.tag_name().name() == "settings"
+            && n.parent_element().is_some_and(|p| p.tag_name().name() == "metadata")
+    })?;
     let units = el.attribute("units").and_then(Unit::named);
     let mut valid = el.children().filter(|n| n.tag_name().namespace() == Some(crate::EDITING_NS) && n.tag_name().name() == "guide").filter_map(|g| {
         let vertical = match g.attribute("orientation")? {
@@ -213,7 +219,9 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
 }
 
 /// Give `doc` the units and guides of [`saved_settings`]: an artboard guide goes to the first
-/// artboard (the file holds one), and a guide goes on the first layer named as its layer was.
+/// artboard (the file holds one), and a guide goes on the first layer, depth first, named as its
+/// layer was, else on the default layer. The layers are walked once to index their names and once
+/// to attach the guides, however many guides there are.
 pub(super) fn apply_settings(doc: &mut vectorcraft_doc::Document, (units, guides): (Option<Unit>, Vec<SavedGuide>)) {
     if let Some(u) = units {
         doc.units = u;
@@ -234,15 +242,27 @@ pub(super) fn apply_settings(doc: &mut vectorcraft_doc::Document, (units, guides
         node.locked = g.locked;
         by_layer.entry(layer).or_default().push(Arc::new(node));
     }
-    // Batch insertion also avoids a full layer lookup for every guide.
     attach_guides(&mut doc.layers, &mut by_layer);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The layers [`index_layer_names`] and [`attach_guides`] visited on this thread.
+    static LAYER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Append each layer's guides in `by_layer` to its children, in one depth-first walk that stops
+/// once every guide has its layer.
 fn attach_guides(layers: &mut [Arc<Node>], by_layer: &mut HashMap<NodeId, Vec<Arc<Node>>>) {
     for layer in layers {
+        if by_layer.is_empty() {
+            return;
+        }
         if !layer.is_layer() {
             continue;
         }
+        #[cfg(test)]
+        LAYER_VISITS.set(LAYER_VISITS.get() + 1);
         let layer = Arc::make_mut(layer);
         let NodeKind::Layer { children, .. } = &mut layer.kind else { continue };
         if let Some(guides) = by_layer.remove(&layer.id) {
@@ -256,9 +276,49 @@ fn attach_guides(layers: &mut [Arc<Node>], by_layer: &mut HashMap<NodeId, Vec<Ar
 fn index_layer_names(layers: &[Arc<Node>], ids: &mut HashMap<String, NodeId>) {
     for layer in layers {
         let NodeKind::Layer { children, .. } = &layer.kind else { continue };
+        #[cfg(test)]
+        LAYER_VISITS.set(LAYER_VISITS.get() + 1);
         if let Some(name) = &layer.name {
             ids.entry(name.clone()).or_insert(layer.id);
         }
         index_layer_names(children, ids);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guide(layer: Option<String>, pos: f64) -> SavedGuide {
+        SavedGuide { vertical: true, pos, artboard: false, layer, name: None, hidden: false, locked: false }
+    }
+
+    /// Many guides on many layers: each guide lands on its named layer, a duplicate name means
+    /// the first layer depth first, and the layers are walked a bounded number of times (once to
+    /// index, once to attach) rather than once per guide.
+    #[test]
+    fn guides_attach_in_one_walk_of_the_layers() {
+        const LAYERS: usize = 200;
+        const GUIDES: usize = 4_000;
+        let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+        let top: Vec<NodeId> = (0..LAYERS).map(|i| doc.add_layer(Some(&format!("L{i}")))).collect();
+        // A sublayer named like a later top-level layer comes first depth first.
+        let nested = doc.alloc_id();
+        doc.insert(Some(top[0]), usize::MAX, Node::layer(nested, "Inner", vectorcraft_doc::LayerColor::Preset(0))).expect("sublayer");
+        let duplicate = doc.add_layer(Some("Inner"));
+        // The document's own first layer, the named layers, the sublayer and the duplicate.
+        let total = LAYERS + 3;
+        assert_eq!(doc.layers.len(), LAYERS + 2);
+        let guides: Vec<_> =
+            (0..GUIDES).map(|i| guide(Some(if i % 2 == 0 { format!("L{}", i % LAYERS) } else { "Inner".into() }), i as f64)).collect();
+        LAYER_VISITS.set(0);
+        apply_settings(&mut doc, (None, guides));
+        let visits = LAYER_VISITS.get();
+        assert!(visits <= 2 * total, "{visits} layer visits for {total} layers and {GUIDES} guides");
+        let all = doc.ruler_guides();
+        assert_eq!(all.len(), GUIDES);
+        assert!(all.iter().all(|g| g.layer != Some(duplicate)), "a duplicate name goes to the first layer depth first");
+        assert_eq!(all.iter().filter(|g| g.layer == Some(nested)).count(), GUIDES / 2);
+        assert!(all.iter().filter(|g| g.layer != Some(nested)).all(|g| g.layer == Some(top[(g.pos as usize) % LAYERS])));
     }
 }

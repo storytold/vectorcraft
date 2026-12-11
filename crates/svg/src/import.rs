@@ -247,7 +247,8 @@ pub(crate) fn import_finding(
     if let Some(boards) = inkscape_pages(&xml, base) {
         im.doc.artboards = boards;
     }
-    // The units and guides our Save kept, in the root's user space (applied once layers exist).
+    // The units and guides Preserve Editing kept, in the root's user space (applied once layers
+    // exist).
     let settings = saved_settings(&xml, base, &mut im.warnings);
 
     // Top-level `<g id>` elements become layers (as in the reference app), named from their

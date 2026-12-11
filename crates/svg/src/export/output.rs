@@ -368,12 +368,11 @@ impl Writer<'_> {
         i
     }
 
-    /// `<metadata>`: the Dublin Core terms of File Info ([`ExportOptions::metadata`]), the
-    /// document's units and ruler guides ([`ExportOptions::guides_and_units`]) and the native
-    /// document ([`ExportOptions::preserve_editing`]) with the [`body_hash`] of the markup around
-    /// this element.
+    /// `<metadata>`: the Dublin Core terms of File Info ([`ExportOptions::metadata`]), and with
+    /// [`ExportOptions::preserve_editing`] the document's units and ruler guides and the native
+    /// document with the [`body_hash`] of the markup around this element.
     pub(super) fn metadata(&self, out: &mut String, native: Option<(&[u8], String)>) {
-        let settings = self.settings(native.is_some());
+        let settings = self.settings();
         if !self.opts.metadata && native.is_none() && settings.is_empty() {
             return;
         }
@@ -408,14 +407,15 @@ impl Writer<'_> {
         line(1, "</metadata>");
     }
 
-    /// The `<vectorcraft:settings>` lines (depth, markup) of [`ExportOptions::guides_and_units`]:
-    /// the document's units and its ruler guides in SVG user units. A guide of another artboard
-    /// than the one written is left out, as is its art. None when the option is off, when the
-    /// native document (`native`) carries them, or when there is nothing to keep (pixels with
-    /// root dimensions that reopen in pixels, and no guides).
-    fn settings(&self, native: bool) -> Vec<(usize, String)> {
+    /// The `<vectorcraft:settings>` lines (depth, markup) that [`ExportOptions::preserve_editing`]
+    /// writes beside the native document: the document's units and its ruler guides in SVG user
+    /// units, which an import of the SVG as plain art restores when the native document is not
+    /// used. A guide of another artboard than the one written is left out, as is its art. None
+    /// without Preserve Editing, and when there is nothing to keep (pixels with root dimensions
+    /// that reopen in pixels, and no guides).
+    fn settings(&self) -> Vec<(usize, String)> {
         let doc = self.doc;
-        if !self.opts.guides_and_units || native {
+        if !self.opts.preserve_editing {
             return vec![];
         }
         let board = self.opts.artboard.and_then(|i| doc.artboards.get(i)).map(|a| a.id);

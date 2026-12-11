@@ -1525,7 +1525,9 @@ them out, and they reopen hidden. An object's own data (`object.setProps {data: 
 `data-*` attributes (`data-pivot="100,180"`), and an SVG's `data-*` attributes come in as it. Attributes in other applications' XML namespaces
 (`plotter:pen="2"`) come in on their objects too and are written back, each namespace declared once on the root. A `preserveEditing` SVG carries the native document (CDATA in `<metadata>`) and a hash of the
 markup around it: if another app changed the SVG since, `document.open` reads it as plain SVG and says so in
-`warnings`.
+`warnings`. Such an SVG also keeps the document's units and ruler guides in a `<vectorcraft:settings>` element of
+`<metadata>`, and that plain read restores them (at most 10,000 guides, each on the first layer with its layer's
+name, else on the default layer). No other option writes this element.
 
 Saving beyond `save_file` goes through `run_command`: `file.saveAs {path?, format?, options?, svg?}` (the document takes
 on the new file and format; for `format: "ait"`, or a `.ait` path without `format`, it fails with an error that names

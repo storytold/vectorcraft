@@ -945,9 +945,8 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     let mut own = doc_to_save(st, plan.format);
     let mut params = plan.options.clone();
     if is_svg(plan.format) {
-        // A save keeps hidden layers, units and guides unless told otherwise; exports leave them out.
+        // A save keeps hidden layers (not displayed) unless told otherwise; exports leave them out.
         params.entry("hiddenLayers").or_insert(Value::Bool(true));
-        params.entry("guidesAndUnits").or_insert(Value::Bool(true));
     }
     let params = Value::Object(params);
     // Other formats are checked below, with the options the encoder reads.

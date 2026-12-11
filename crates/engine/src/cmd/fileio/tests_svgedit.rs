@@ -113,27 +113,40 @@ fn save_keeps_hidden_layers_and_export_leaves_them_out() {
     assert_eq!(layers, [(Some("Layer 1"), true, 1), (Some("Notes"), false, 1)]);
 }
 
+/// #4646: a pixel document with a ruler guide, written at a physical size. A plain SVG reopens in
+/// the root's units without the guide; with Preserve Editing it reopens with both, from the native
+/// document while the SVG is unchanged and from the settings beside it once another app changed
+/// the SVG.
 #[test]
-fn save_and_export_keep_pixel_document_units_with_physical_root_dimensions() {
+fn preserve_editing_keeps_units_and_guides_when_the_svg_opens_as_plain_art() {
     for command in ["document.save", "document.export"] {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 144, "height": 72})).unwrap();
-        s.execute("document.setUnits", &json!({"units": "pixels"})).unwrap();
-        let mut options = json!({"format": "svg", "svg": {"responsive": false, "units": "in"}});
-        if command == "document.export" {
-            options["svg"]["guidesAndUnits"] = json!(true);
+        for preserve in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 144, "height": 72})).unwrap();
+            s.execute("document.setUnits", &json!({"units": "pixels"})).unwrap();
+            s.execute("guide.add", &json!({"vertical": true, "pos": 50})).unwrap();
+            rect(&mut s, 10.0, 10.0);
+            let options = json!({"format": "svg", "svg": {"responsive": false, "units": "in", "preserveEditing": preserve}});
+            let result = s.execute(command, &options).unwrap();
+            let text = String::from_utf8(vectorcraft_format::base64_decode(result["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+            assert!(text.contains("width=\"2in\" height=\"1in\"") && text.contains("viewBox=\"0 0 144 72\""), "{command}: {text}");
+            assert_eq!(text.contains("<vectorcraft:settings"), preserve, "{command}, preserve {preserve}: {text}");
+            // Another app adds a shape: the native document no longer matches the markup.
+            let edited = text.replacen("</svg>", "<rect width=\"1\" height=\"1\"/></svg>", 1);
+            let opened = if preserve { [text.as_str(), edited.as_str()].to_vec() } else { vec![text.as_str()] };
+            for (i, svg) in opened.into_iter().enumerate() {
+                let r = open(&mut s, "pixels.svg", svg);
+                let d = &s.doc().unwrap().doc;
+                let guides: Vec<_> = d.ruler_guides().iter().map(|g| (g.vertical, (g.pos * 1000.0).round() / 1000.0)).collect();
+                if preserve {
+                    assert_eq!(r["warnings"].get(0).and_then(Value::as_str), (i == 1).then_some(load::EDITING_STALE), "{command}: {r}");
+                    assert_eq!((d.units, guides), (vectorcraft_doc::Unit::Pixels, vec![(true, 50.0)]), "{command}, edited: {}", i == 1);
+                } else {
+                    assert_eq!((d.units, guides), (vectorcraft_doc::Unit::Inches, vec![]), "{command}: a plain SVG keeps only the root's units");
+                }
+                assert!((d.artboards[0].rect.width() - 144.0).abs() < 1e-6, "{command}");
+            }
         }
-        // Exercise Save's default and Export's explicit option through their real encoders.
-        let result = s.execute(command, &options).unwrap();
-        let bytes = vectorcraft_format::base64_decode(result["dataBase64"].as_str().unwrap()).unwrap();
-        let text = String::from_utf8(bytes).unwrap();
-        assert!(text.contains("width=\"2in\" height=\"1in\"") && text.contains("viewBox=\"0 0 144 72\""), "{command}: {text}");
-        assert!(text.contains("units=\"pixels\""), "document units differ from root size units: {text}");
-        let result = open(&mut s, "pixels.svg", &text);
-        assert_eq!(result["warnings"], json!([]), "{result}");
-        let d = &s.doc().unwrap().doc;
-        assert_eq!(d.units, vectorcraft_doc::Unit::Pixels, "{command}");
-        assert!((d.artboards[0].rect.width() - 144.0).abs() < 1e-6 && (d.artboards[0].rect.height() - 72.0).abs() < 1e-6);
     }
 }
 

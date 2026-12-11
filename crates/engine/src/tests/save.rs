@@ -901,8 +901,7 @@ fn eps_save_bounds_large_page_preview_without_cropping_vector_or_editing_data() 
 #[test]
 fn units_and_ruler_guides_survive_save_and_reopen() {
     let d = dir("units-guides");
-    // SVG keeps them in its <metadata> (#4646: an SVG reopened in pixels without its guides).
-    for ext in ["vectorcraft", "pdf", "ai", "eps", "svg", "svgz"] {
+    for ext in ["vectorcraft", "pdf", "ai", "eps"] {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 200, "height": 100, "units": "Millimeters"})).unwrap();
         s.execute("guide.add", &json!({"vertical": true, "pos": 50})).unwrap();
@@ -919,26 +918,37 @@ fn units_and_ruler_guides_survive_save_and_reopen() {
     let _ = std::fs::remove_dir_all(d);
 }
 
-/// An export is a plain SVG: the units and guides are a save's (#4646), unless asked for.
+/// #4646: SVG Save, Save As, Save a Copy and Export write the units and ruler guides beside the
+/// native document only with Preserve Editing, and no other option writes them.
 #[test]
-fn svg_export_leaves_out_units_and_guides_unless_asked() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 200, "height": 100, "units": "Centimeters"})).unwrap();
-    s.execute("guide.add", &json!({"vertical": true, "pos": 50})).unwrap();
-    rect(&mut s);
-    let svg = |s: &mut Session, p: Value| String::from_utf8(b64(&s.execute("document.export", &p).unwrap())).unwrap();
-    assert!(!svg(&mut s, json!({"format": "svg"})).contains("vectorcraft:settings"));
-    let asked = svg(&mut s, json!({"format": "svg", "guidesAndUnits": true}));
-    assert!(asked.contains("units=\"centimeters\"") && asked.contains("<vectorcraft:guide orientation=\"vertical\""), "{asked}");
-    // Turned off for a save, the SVG reopens as other apps see it.
-    let d = dir("svg-no-settings");
-    let p = path(&d, "a.svg");
-    s.execute("document.save", &json!({"path": p, "guidesAndUnits": false})).unwrap();
-    assert!(!std::fs::read_to_string(&p).unwrap().contains("vectorcraft:settings"));
-    s.execute("file.close", &json!({})).unwrap();
-    s.execute("document.open", &json!({"path": p})).unwrap();
-    let doc = &s.doc().unwrap().doc;
-    assert_eq!((doc.units, doc.ruler_guides().len()), (vectorcraft_doc::Unit::Centimeters, 0));
+fn svg_keeps_units_and_guides_only_with_preserve_editing() {
+    let d = dir("svg-settings");
+    for command in ["document.save", "file.saveAs", "file.saveCopy", "document.export"] {
+        for preserve in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100, "units": "Centimeters"})).unwrap();
+            s.execute("guide.add", &json!({"vertical": true, "pos": 50})).unwrap();
+            rect(&mut s);
+            let p = path(&d, "a.svg");
+            let mut params = json!({"path": p, "preserveEditing": preserve});
+            if command == "document.export" {
+                params["format"] = json!("svg");
+            }
+            s.execute(command, &params).unwrap();
+            let text = std::fs::read_to_string(&p).unwrap();
+            let kept = text.contains("units=\"centimeters\"") && text.contains("<vectorcraft:guide orientation=\"vertical\"");
+            assert_eq!(kept, preserve, "{command}, preserve {preserve}: {text}");
+            assert_eq!(text.contains("vectorcraft:settings"), preserve, "{command}, preserve {preserve}");
+        }
+    }
+    // No separate option writes them without Preserve Editing: the same call succeeds without it.
+    let mut s = session();
+    let p = path(&d, "b.svg");
+    for command in ["document.save", "document.export"] {
+        s.execute(command, &json!({"path": p, "format": "svg", "svg": {}})).unwrap();
+        let r = s.execute(command, &json!({"path": p, "format": "svg", "svg": {"guidesAndUnits": true}}));
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("guidesAndUnits")), "{command}: {r:?}");
+    }
     let _ = std::fs::remove_dir_all(d);
 }
 

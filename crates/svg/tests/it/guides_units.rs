@@ -1,11 +1,12 @@
-//! The document's units and ruler guides in an SVG's `<metadata>` (`guides_and_units`, which Save
-//! turns on): they reopen with the file (#4646), where the art is.
+//! The document's units and ruler guides that Preserve Editing (`preserve_editing`) keeps in an
+//! SVG's `<metadata>` beside the native document: an import of the SVG as plain art restores them
+//! (#4646), where the art is.
 
 use craft_geom::{Rect, shapes};
 use vectorcraft_doc::{Appearance, Artboard, Document, Guide, Node, Unit};
 use vectorcraft_svg::{ExportOptions, export, export_full, import};
 
-/// Two artboards, the first away from the origin, in millimetres, with a canvas guide on the
+/// Two artboards, the first away from the origin, in millimeters, with a canvas guide on the
 /// layer, an artboard guide of each artboard and a horizontal canvas guide on no layer.
 fn doc() -> Document {
     let mut d = Document::new(200.0, 100.0);
@@ -27,7 +28,7 @@ fn doc() -> Document {
 }
 
 fn on() -> ExportOptions {
-    ExportOptions { guides_and_units: true, ..ExportOptions::default() }
+    ExportOptions { preserve_editing: true, ..ExportOptions::default() }
 }
 
 #[test]
@@ -47,12 +48,29 @@ fn units_and_guides_reopen_where_the_art_is() {
 }
 
 #[test]
-fn off_by_default_and_with_the_native_document() {
+fn written_beside_the_native_document_only_with_preserve_editing() {
     let d = doc();
-    assert!(!export(&d, &ExportOptions::default()).contains("vectorcraft:settings"));
-    let opts = ExportOptions { preserve_editing: true, ..on() };
-    let svg = export_full(&d, &opts, Some(b"native")).svg;
-    assert!(!svg.contains("vectorcraft:settings") && svg.contains("vectorcraft:document"), "{svg}");
+    for opts in [ExportOptions::default(), ExportOptions { metadata: true, hidden_layers: true, ..ExportOptions::default() }] {
+        let plain = export_full(&d, &opts, Some(b"native")).svg;
+        assert!(!plain.contains("vectorcraft:settings") && !plain.contains("vectorcraft:document"), "{plain}");
+    }
+    let svg = export_full(&d, &on(), Some(b"native")).svg;
+    assert!(svg.contains("vectorcraft:settings") && svg.contains("vectorcraft:document"), "{svg}");
+    // Both sit in the one `<metadata>`, outside the markup the editing data's hash covers.
+    let meta = svg.split_once("<metadata>").and_then(|(_, rest)| rest.split_once("</metadata>")).map(|(m, _)| m).unwrap_or_default();
+    assert!(meta.contains("<vectorcraft:settings") && meta.contains("<vectorcraft:document"), "{svg}");
+    assert!(vectorcraft_svg::editing(&svg).is_some_and(|e| e.intact), "the settings leave the editing data intact");
+}
+
+/// A `<vectorcraft:settings>` element outside `<metadata>` is not read.
+#[test]
+fn settings_outside_metadata_are_ignored() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+  <g><vc:settings xmlns:vc="urn:vectorcraft:editing" units="inches"><vc:guide orientation="vertical" position="12"/></vc:settings></g>
+  <rect width="10" height="10"/>
+</svg>"#;
+    let d = import(svg).unwrap();
+    assert_eq!((d.units, d.ruler_guides().len()), (Unit::Pixels, 0));
 }
 
 #[test]
@@ -115,7 +133,8 @@ fn named_hidden_locked_guides_keep_their_state_and_use_the_first_duplicate_layer
     let back = import(&svg).unwrap();
     let guides = back.ruler_guides();
     let guide = guides.iter().find(|g| g.name.as_deref() == Some("Trim & \"safe\"")).expect("named guide retained");
-    assert_eq!((guide.vertical, guide.pos, guide.hidden, guide.locked), (true, 42.0, true, true));
+    // Rounded as in `units_and_guides_reopen_where_the_art_is`: the root's size is written at the export's precision.
+    assert_eq!((guide.vertical, (guide.pos * 1000.0).round() / 1000.0, guide.hidden, guide.locked), (true, 42.0, true, true));
     assert_eq!(guide.layer, Some(back.layers[0].id), "duplicate names choose the first depth-first layer");
     assert_eq!(guides.len(), 4, "only the guide on the other artboard is omitted");
 }

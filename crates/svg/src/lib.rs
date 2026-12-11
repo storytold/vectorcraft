@@ -286,7 +286,10 @@ pub struct ExportOptions {
     /// Fonts → Convert to Outlines: text becomes paths (portable, no font needed to view it).
     pub outline_text: bool,
     /// Embed the native document (passed to [`export_full`]) in `<metadata>` so VectorCraft
-    /// reopens the SVG with nothing lost (see [`editing`]).
+    /// reopens the SVG with nothing lost (see [`editing`]). `<metadata>` then also holds the
+    /// document's units and ruler guides in a `<vectorcraft:settings>` element, which an import
+    /// of the SVG as plain art (another app changed it, or the native document can't be read)
+    /// restores.
     pub preserve_editing: bool,
     /// Write `<metadata>` with the document's title, format and File Info (Dublin Core).
     pub metadata: bool,
@@ -296,10 +299,6 @@ pub struct ExportOptions {
     /// Keep hidden layers and objects, written hidden (`display="none"`), as Save does; exports
     /// leave them out unless asked.
     pub hidden_layers: bool,
-    /// Keep the document's units and ruler guides in `<metadata>`, so VectorCraft reopens the
-    /// SVG with them (other apps ignore it); Save turns it on, exports leave it off. Not written
-    /// with [`Self::preserve_editing`], whose native document carries them.
-    pub guides_and_units: bool,
     /// The file's character encoding (see [`Output::bytes`]).
     pub encoding: Encoding,
     pub profile: Profile,
@@ -330,7 +329,6 @@ impl Default for ExportOptions {
             metadata: false,
             fewer_tspans: false,
             hidden_layers: false,
-            guides_and_units: false,
             encoding: Encoding::Utf8,
             profile: Profile::Svg11,
             embed_fonts: false,
