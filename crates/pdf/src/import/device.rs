@@ -364,7 +364,7 @@ impl<'a> Device<'a> for Builder<'_> {
                     self.warn("an image could not be decoded and was skipped");
                     return;
                 };
-                let key = if transfer { crate::import_scan::hash128(&(key, &px, w, h, sf.0.to_bits(), sf.1.to_bits(), alpha)) } else { key };
+                let key = if transfer { crate::import_scan::hash128(&(key, &px, w, h, sf.0.to_bits(), sf.1.to_bits(), layout)) } else { key };
                 self.raster_scales.insert(key, sf);
                 let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
                 self.add_image(key, || samples_png(px, w, h, layout).map(|png| (ImageBlob::new("image/png", png), w, h)), xf);

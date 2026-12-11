@@ -91,7 +91,7 @@ thread_local! {
 /// components and a gray or RGB profile an image can be tagged with, whose component count the
 /// JPEG's frame has. An ICC-based image's JPEG carries the space's profile in place of its own.
 /// DeviceGray and DeviceRGB images retain their embedded JPEG profile, with or without a mask.
-/// Export applies `SourceProfiles` to both: Keep retains valid profiles, Remove strips profile
+/// Export applies `SourceProfiles` to both: Keep retains supported, valid profiles, Remove strips profile
 /// segments, and Untag omits the profile from the PDF color space while preserving JPEG segments.
 /// `None` for any other image, CalGray and CalRGB ones included, which the interpreter decodes
 /// with their calibration. The caller adds its mask, if any ([`has_mask`]).

@@ -385,40 +385,53 @@ fn retained_device_jpeg_profiles_follow_export_settings_with_and_without_masks()
         for (name, icc, valid) in [("tagged", Some(&profile), true), ("untagged", None, false), ("malformed", Some(&malformed), false)] {
             let bytes = icc.map_or_else(|| plain.clone(), |p| jpeg_with_icc(&plain, p).unwrap());
             let dict = format!("/Width 2 /Height 2 /ColorSpace /{space}");
-            let source = pdf_with_images(
-                &[(dict.clone(), bytes.clone()), (format!("{dict} /SMask 7 0 R"), bytes.clone())],
-                &[stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", &[255, 128, 255, 128])],
-            );
-            let d = import(&source).unwrap();
-            let got = images(&d);
-            assert_eq!(got.len(), 2);
-            assert!(got.iter().all(|(blob, _)| blob.mime == "image/jpeg" && blob.bytes.as_slice() == bytes.as_slice()));
-            assert!(got[0].1.is_none() && got[1].1.is_some());
-            for remove in [false, true] {
-                let settings = if remove { serde_json::json!({"output": {"profiles": "none"}}) } else { serde_json::json!({}) };
-                let options = PdfOptions { settings: serde_json::from_value(settings).unwrap(), ..Default::default() };
-                let out = export_with_report(&d, &options).unwrap();
-                assert!(out.warnings.is_empty(), "{space}, {name}, remove={remove}: {:?}", out.warnings);
-                let pdf = Pdf::new(Arc::new(out.bytes)).unwrap();
-                let jpegs: Vec<_> = pdf
-                    .objects()
-                    .into_iter()
-                    .filter_map(|o| match o {
-                        Object::Stream(s) if s.dict().get::<Name<'_>>(b"Filter").is_some_and(|n| n.as_ref() == b"DCTDecode") => Some(s),
-                        _ => None,
-                    })
-                    .collect();
-                assert!(!jpegs.is_empty(), "{space}, {name}: JPEG data survives export");
-                let expected = if remove { jpeg_without_icc(&bytes).unwrap() } else { bytes.clone() };
-                for s in jpegs {
-                    assert_eq!(s.raw_data().as_ref(), expected.as_slice(), "{space}, {name}, remove={remove}");
-                    if valid && !remove {
-                        let cs = s.dict().get::<Array<'_>>(b"ColorSpace").unwrap();
-                        let mut it = cs.flex_iter();
-                        assert_eq!(it.next::<Name<'_>>().unwrap().as_ref(), b"ICCBased");
-                        assert_eq!(it.next::<Stream<'_>>().unwrap().decoded().unwrap().as_ref(), profile.as_slice());
-                    } else {
-                        assert_eq!(s.dict().get::<Name<'_>>(b"ColorSpace").unwrap().as_ref(), space.as_bytes());
+            for mask in ["", "/SMask 6 0 R"] {
+                let source = pdf_with_images(
+                    &[(format!("{dict} {mask}"), bytes.clone())],
+                    &[stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", &[255, 128, 255, 128])],
+                );
+                let d = import(&source).unwrap();
+                let got = images(&d);
+                assert_eq!(got.len(), 1);
+                assert!(got.iter().all(|(blob, _)| blob.mime == "image/jpeg" && blob.bytes.as_slice() == bytes.as_slice()));
+                assert_eq!(got[0].1.is_some(), !mask.is_empty());
+                for compatibility in ["1.4", "1.5"] {
+                    for remove in [false, true] {
+                        let what = format!("{space}, {name}, mask={mask}, PDF {compatibility}, remove={remove}");
+                        // These generated profiles need a compatible output setting to retain their ICC tags.
+                        let settings = if remove {
+                            serde_json::json!({"compatibility": compatibility, "output": {"profiles": "none"}})
+                        } else {
+                            serde_json::json!({"compatibility": compatibility})
+                        };
+                        let options = PdfOptions { settings: serde_json::from_value(settings).unwrap(), ..Default::default() };
+                        let out = export_with_report(&d, &options).unwrap();
+                        assert!(out.warnings.is_empty(), "{what}: {:?}", out.warnings);
+                        let pdf = Pdf::new(Arc::new(out.bytes)).unwrap();
+                        let jpegs: Vec<_> = pdf
+                            .objects()
+                            .into_iter()
+                            .filter_map(|o| match o {
+                                Object::Stream(s) if s.dict().get::<Name<'_>>(b"Filter").is_some_and(|n| n.as_ref() == b"DCTDecode") => Some(s),
+                                _ => None,
+                            })
+                            .collect();
+                        assert!(!jpegs.is_empty(), "{space}, {name}: JPEG data survives export");
+                        let expected = if remove { jpeg_without_icc(&bytes).unwrap() } else { bytes.clone() };
+                        for s in jpegs {
+                            assert_eq!(s.raw_data().as_ref(), expected.as_slice(), "{what}");
+                            if valid && !remove && compatibility == "1.5" {
+                                let cs = s
+                                    .dict()
+                                    .get::<Array<'_>>(b"ColorSpace")
+                                    .unwrap_or_else(|| panic!("{what}: {:?}", s.dict().get::<Object<'_>>(b"ColorSpace")));
+                                let mut it = cs.flex_iter();
+                                assert_eq!(it.next::<Name<'_>>().unwrap().as_ref(), b"ICCBased");
+                                assert_eq!(it.next::<Stream<'_>>().unwrap().decoded().unwrap().as_ref(), profile.as_slice());
+                            } else {
+                                assert_eq!(s.dict().get::<Name<'_>>(b"ColorSpace").unwrap().as_ref(), space.as_bytes());
+                            }
+                        }
                     }
                 }
             }
