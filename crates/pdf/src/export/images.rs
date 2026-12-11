@@ -1,4 +1,4 @@
-use super::exporter::{UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, q, writable, xf};
+use super::exporter::{UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, over_budget, q, scaled_down, too_large, writable, xf};
 use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
@@ -150,7 +150,11 @@ impl Exporter<'_> {
     /// own setting), viewers may smooth it. `None`, with [`UNDECODED`] among the warnings, for an
     /// image that is missing, can't be decoded or is in [`Self::left_out`]; `None`, with
     /// [`UNCONVERTED`], for one whose colors the Output settings convert but that can only be
-    /// written in its own ([`crate::images::Recoded::unconverted`]).
+    /// written in its own ([`crate::images::Recoded::unconverted`]). An image of more pixels than
+    /// are written ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
+    /// [`scaled_down`] among the warnings, and is `None`, with [`too_large`], when it can't be. An
+    /// image the memory budget refuses is `None`, with [`over_budget`]; neither is written as it
+    /// is instead ([`embed`]).
     fn load_image(&mut self, im: &vectorcraft_doc::ImageObject, size: (f64, f64), interpolate: bool) -> Option<Image> {
         let key = im.key.as_str();
         let c = self.compression;
@@ -169,6 +173,8 @@ impl Exporter<'_> {
         let grey = out.converts_grey_images();
         let to_srgb = out.image_srgb_intent().map(|intent| crate::images::ToSrgb { intent, sixteen_bit: self.sixteen_bit, then, grey });
         let mut unconverted = false;
+        let mut budget_refused = None;
+        let mut oversize = None;
         let img = doc.image_blob(im).filter(|_| !self.left_out.contains(key)).and_then(|blob| {
             let cmyk_image = blob.is_cmyk();
             // RGB images of a CMYK document go to CMYK only with a CMYK destination; grey ones stay
@@ -182,16 +188,19 @@ impl Exporter<'_> {
             } else {
                 crate::images::recode(&blob.bytes, size, c, interpolate, out.pixels(), profiles, to_srgb)
             };
-            if r.unconverted {
+            budget_refused = r.budget_refused;
+            oversize = r.oversize;
+            let keep_original = budget_refused.is_none() && oversize.is_none();
+            if r.unconverted && budget_refused.is_none() {
                 // The source image would be written in its own colors: it is left out, with a
                 // warning that names the conversion when it could have been written.
-                unconverted = embed(blob, interpolate, self.sixteen_bit, profiles).is_some();
+                unconverted = keep_original && embed(blob, interpolate, self.sixteen_bit, profiles).is_some();
                 return None;
             }
             // An RGB image of a CMYK document is counted once it is written: converted when the
             // recoded image goes to CMYK, kept when it is written in RGB, as it is or recoded.
             let converted = to_cmyk && r.image.is_some();
-            let img = r.image.or_else(|| embed(blob, interpolate, self.sixteen_bit, profiles));
+            let img = r.image.or_else(|| keep_original.then(|| embed(blob, interpolate, self.sixteen_bit, profiles)).flatten());
             if rgb_in_cmyk && img.is_some() {
                 let set = if converted { &mut self.rgb_in_cmyk.converted } else { &mut self.rgb_in_cmyk.kept };
                 set.insert(key.to_string());
@@ -202,8 +211,12 @@ impl Exporter<'_> {
             }
             img
         });
-        if unconverted {
+        if let Some(source) = budget_refused {
+            self.warn(over_budget(source));
+        } else if unconverted {
             self.warn(UNCONVERTED);
+        } else if let Some(source) = oversize {
+            self.warn(img.as_ref().map_or_else(|| too_large(source), |i| scaled_down(source, i.size())));
         } else if img.is_none() {
             self.warn(UNDECODED);
         }
@@ -430,7 +443,7 @@ pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixtee
     // The header's size first: the writer's decoders allocate what it declares, and the encoded
     // bytes of an image that is far larger than any the app reads may be a few kilobytes.
     let size = image::ImageReader::new(std::io::Cursor::new(blob.bytes.as_slice())).with_guessed_format().ok()?.into_dimensions();
-    if size.is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > crate::images::MAX_EMBED_PIXELS) {
+    if size.is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > crate::images::max_embed_pixels()) {
         return None;
     }
     let bytes = blob.bytes.as_ref().clone();

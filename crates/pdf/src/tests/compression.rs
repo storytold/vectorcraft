@@ -27,23 +27,20 @@ fn colour() -> DynamicImage {
 /// A document with image `bytes` (600 × 600 pixels) placed one inch wide: 600 ppi.
 fn doc(bytes: Vec<u8>, mime: &str) -> Document {
     let mut d = Document::new(100.0, 100.0);
-    d.images.insert("img".into(), ImageBlob::new(mime, bytes));
-    let xf = Affine::scale(72.0 / 600.0);
+    place_image(&mut d, "img", ImageBlob::new(mime, bytes), (600, 600));
+    d
+}
+
+fn place_image(d: &mut Document, key: &str, blob: ImageBlob, (width, height): (u32, u32)) {
+    d.images.insert(key.into(), blob);
+    let xf = Affine::scale(72.0 / f64::from(width));
     let n = Node::new(
         d.alloc_id(),
-        NodeKind::Image(Box::new(ImageObject {
-            key: "img".into(),
-            width: 600,
-            height: 600,
-            xf,
-            link: None,
-            placement: Default::default(),
-            pixels: None,
-        })),
+        NodeKind::Image(Box::new(ImageObject { key: key.into(), width, height, xf, link: None, placement: Default::default(), pixels: None })),
     );
     let l = d.layers[0].id;
-    d.insert(Some(l), 0, n).unwrap();
-    d
+    let index = d.layers[0].children().unwrap().len();
+    d.insert(Some(l), index, n).unwrap();
 }
 
 /// The PDF of `d` with Compression options `compression` (content streams left readable) and its
@@ -336,6 +333,124 @@ fn images_declaring_more_than_the_allowance_are_not_decoded() {
     let c: CompressionSettings = serde_json::from_value(json!({"gray": {"downsample": "bicubic", "ppi": 72, "abovePpi": 100}})).unwrap();
     let r = crate::images::recode(&png, (10.0, 10.0), &c, false, None, crate::images::SourceProfiles::Keep, None);
     assert!(r.image.is_none(), "kept as it is");
+}
+
+fn export_with_image_limits(d: &Document, settings: Value, pixels: u64, bytes: u64) -> ExportReport {
+    use crate::images::{TEST_MAX_EMBED_PIXELS, TEST_RECODE_BYTES};
+    let mut settings: PdfSettings = serde_json::from_value(settings).unwrap();
+    settings.compression.compress_text = false;
+    let old_pixels = TEST_MAX_EMBED_PIXELS.replace(pixels);
+    let old_bytes = TEST_RECODE_BYTES.replace(bytes);
+    let report = export_with_report(d, &PdfOptions { settings, ..Default::default() });
+    TEST_RECODE_BYTES.set(old_bytes);
+    TEST_MAX_EMBED_PIXELS.set(old_pixels);
+    report.unwrap()
+}
+
+fn rgb_image(side: u32, format: ImageFormat) -> Vec<u8> {
+    encoded(image::RgbImage::from_pixel(side, side, image::Rgb([60, 120, 200])).into(), format)
+}
+
+fn image_doc(bytes: Vec<u8>, mime: &str, dims: (u32, u32)) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    place_image(&mut d, "img", ImageBlob::new(mime, bytes), dims);
+    d
+}
+
+fn has_budget_warning(report: &ExportReport, size: &str) -> bool {
+    report.warnings.iter().any(|w| w.contains(size) && w.contains("memory budget") && w.contains("missing from the picture"))
+}
+
+#[test]
+fn fitting_checks_the_combined_source_and_resize_allocation() {
+    let source = (12, 12);
+    let fitted = (8, 8);
+    let budget = 550;
+    let bpp = u64::from(image::ColorType::Rgb8.bytes_per_pixel());
+    let decoded = crate::images::raster_bytes(source, bpp).unwrap();
+    let output = crate::images::raster_bytes(fitted, bpp).unwrap();
+    assert!(decoded <= budget && output <= budget && decoded + output > budget);
+    let d = image_doc(rgb_image(source.0, ImageFormat::Png), "image/png", source);
+    let decodes = crate::images::TEST_RECODE_DECODES.get();
+    let report = export_with_image_limits(&d, json!({}), 64, budget);
+    assert_eq!(crate::images::TEST_RECODE_DECODES.get(), decodes);
+    assert!(image_sizes(&report.bytes).is_empty());
+    assert!(has_budget_warning(&report, "12 × 12"), "{:?}", report.warnings);
+}
+
+#[test]
+fn budget_refusal_does_not_embed_the_original() {
+    let d = image_doc(rgb_image(12, ImageFormat::Png), "image/png", (12, 12));
+    let settings = json!({"compression": {"color": {"compression": "jpeg"}}});
+    // The PNG is within the PDF pixel limit, so the original would be written if retried.
+    let report = export_with_image_limits(&d, settings, 144, 600);
+    assert!(image_sizes(&report.bytes).is_empty());
+    assert!(has_budget_warning(&report, "12 × 12"), "{:?}", report.warnings);
+}
+
+#[test]
+fn a_grey_image_with_clear_pixels_scaled_down_to_fit_stays_grey() {
+    let gray = image::GrayAlphaImage::from_fn(8, 8, |_, y| image::LumaA([90, if y < 4 { 0 } else { 255 }]));
+    let png = tagged(&gray.into(), &gray_profile(&[0x01CD]), ImageFormat::Png);
+    let settings = json!({"output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB}});
+    let d = image_doc(png, "image/png", (8, 8));
+    let report = export_with_image_limits(&d, settings, 16, 128 << 10);
+    let images = image_spaces(&report.bytes);
+    assert!(images.len() == 1 && images[0].space == "DeviceGray" && images[0].smask, "{images:?}, {:?}", report.warnings);
+    let sizes = image_sizes(&report.bytes);
+    assert!(!sizes.is_empty() && sizes.iter().all(|&size| size == (4, 4)), "{sizes:?}");
+}
+
+#[test]
+fn oversize_png_and_jpeg_are_fitted_and_images_at_the_limit_are_kept() {
+    for (format, mime, filter) in [(ImageFormat::Png, "image/png", "FlateDecode"), (ImageFormat::Jpeg, "image/jpeg", "DCTDecode")] {
+        let d = image_doc(rgb_image(12, format), mime, (12, 12));
+        let at_limit = export_with_image_limits(&d, json!({}), 144, 1);
+        assert_eq!(image_sizes(&at_limit.bytes), [(12, 12)], "{mime}");
+        assert!(at_limit.warnings.is_empty(), "{mime}: {:?}", at_limit.warnings);
+
+        let fitted = export_with_image_limits(&d, json!({}), 64, 8192);
+        assert_eq!(image_sizes(&fitted.bytes), [(8, 8)], "{mime}");
+        let images = image_spaces(&fitted.bytes);
+        assert!(images.len() == 1 && images[0].filter == filter, "{mime}: {images:?}");
+        assert!(
+            fitted.warnings.iter().any(|w| w.contains("scaled down") && w.contains("12 × 12") && w.contains("8 × 8")),
+            "{mime}: {:?}",
+            fitted.warnings
+        );
+    }
+}
+
+#[test]
+fn fitting_an_extreme_aspect_ratio_keeps_one_pixel_on_the_short_side() {
+    use crate::images::fit_size;
+    assert_eq!(fit_size((100_000, 1), 90_000), (65_535, 1));
+    assert_eq!(fit_size((1, 100_000), 16), (1, 16));
+}
+
+#[test]
+fn decoded_byte_count_rejects_overflow() {
+    let side = 1 << 31;
+    assert_eq!(crate::images::raster_bytes((side, side), 4), None);
+}
+
+#[test]
+fn budget_refusal_releases_the_source_reservation_for_the_next_image() {
+    let mut d = image_doc(rgb_image(12, ImageFormat::Png), "image/png", (12, 12));
+    place_image(&mut d, "small", ImageBlob::png(rgb_image(10, ImageFormat::Png)), (10, 10));
+    let report = export_with_image_limits(&d, json!({}), 64, 550);
+    assert!(has_budget_warning(&report, "12 × 12"), "{:?}", report.warnings);
+    assert_eq!(image_sizes(&report.bytes), [(8, 8)]);
+    assert!(report.warnings.iter().any(|w| w.contains("10 × 10") && w.contains("scaled down")), "{:?}", report.warnings);
+}
+
+#[test]
+fn compressed_jpeg_output_is_charged_to_the_same_budget() {
+    let d = image_doc(rgb_image(8, ImageFormat::Png), "image/png", (8, 8));
+    let settings = json!({"compression": {"color": {"compression": "jpeg"}}});
+    let report = export_with_image_limits(&d, settings, 64, 560);
+    assert!(image_sizes(&report.bytes).is_empty());
+    assert!(has_budget_warning(&report, "8 × 8"), "{:?}", report.warnings);
 }
 
 /// When the Output settings convert colors, a color image beyond the decode allowance can't be

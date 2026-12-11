@@ -26,7 +26,8 @@
 //! embedded as it is loses its `ICC_PROFILE` segments, its other segments and compressed samples
 //! unchanged.
 
-use std::io::Cursor;
+use std::cell::Cell;
+use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use craft::pdf::write::backend as krilla;
@@ -119,11 +120,18 @@ fn from_rgba(rgba: &[u8], width: u32, height: u32, interpolate: bool, pixels: Op
     } else if let Some(cmyk) = pixels.and_then(|p| p.cmyk(rgba)) {
         (cmyk, ImageColorspace::Cmyk)
     } else {
-        (px.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(), ImageColorspace::Rgb)
+        (rgb_samples(px), ImageColorspace::Rgb)
     };
     let icc = icc_for(icc.filter(|_| pixels.is_none()), space);
     let alpha = px.iter().any(|p| p[3] < 255).then(|| Arc::new(px.iter().map(|p| p[3]).collect()));
     Image::from_custom(Raw { color: Arc::new(color), alpha, width, height, space, bits: BitsPerComponent::Eight, icc }, interpolate).ok()
+}
+
+/// The red, green and blue samples of RGBA `pixels`, allocated once at their final size.
+fn rgb_samples(pixels: &[[u8; 4]]) -> Vec<u8> {
+    let mut samples = Vec::with_capacity(pixels.len() * 3);
+    samples.extend(pixels.iter().flat_map(|p| [p[0], p[1], p[2]]));
+    samples
 }
 
 /// Decoded image `img` written losslessly as it is: grey or RGB samples (other kinds as RGB), with
@@ -184,9 +192,149 @@ fn lossless(
     Image::from_custom(raw, interpolate).ok()
 }
 
-/// Most pixels an image may have to be embedded: twice what the app reads (64 million), so every image
-/// it holds is still written.
+/// Most pixels an image is written with (134 million). The writer's decoders allocate what an
+/// image's header declares, so [`recode`] writes an image that declares more scaled down to this
+/// many ([`fit_size`]).
 pub(crate) const MAX_EMBED_PIXELS: u64 = 1 << 27;
+
+/// The memory budget of one image [`recode`] decodes (bytes): what Open and Place decode an image
+/// within ([`vectorcraft_doc::MAX_RASTER_ALLOC`]). The decoded pixels, their conversions, the
+/// resampler's output and scratch and the samples written are all held within it at once.
+const MAX_RECODE_BYTES: u64 = vectorcraft_doc::MAX_RASTER_ALLOC;
+
+#[cfg(test)]
+thread_local! {
+    /// [`MAX_EMBED_PIXELS`] on this thread, lowered by tests that need an image past it.
+    pub(crate) static TEST_MAX_EMBED_PIXELS: Cell<u64> = const { Cell::new(MAX_EMBED_PIXELS) };
+    /// The memory budget left on this thread ([`MAX_RECODE_BYTES`]), lowered by tests. Each
+    /// [`ImageBudget`] starts from it and writes its balance back, so a reservation that is not
+    /// released shows in the next image's budget.
+    pub(crate) static TEST_RECODE_BYTES: Cell<u64> = const { Cell::new(MAX_RECODE_BYTES) };
+    /// How many images [`recode`] has started decoding on this thread.
+    pub(crate) static TEST_RECODE_DECODES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// [`MAX_EMBED_PIXELS`], or its test value on this thread.
+pub(crate) fn max_embed_pixels() -> u64 {
+    #[cfg(test)]
+    let max = TEST_MAX_EMBED_PIXELS.get();
+    #[cfg(not(test))]
+    let max = MAX_EMBED_PIXELS;
+    max
+}
+
+/// The largest proportional size within the pixel limit, with at least one pixel per side
+/// and no side longer than JPEG can store.
+pub(crate) fn fit_size((w, h): (u32, u32), max: u64) -> (u32, u32) {
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels <= max {
+        return (w, h);
+    }
+    let scale = (max as f64 / pixels as f64).sqrt().min(f64::from(u16::MAX) / f64::from(w.max(h)));
+    let side = |n: u32| ((f64::from(n) * scale).floor() as u32).clamp(1, n);
+    let (mut nw, mut nh) = (side(w), side(h));
+    // Holding the shorter side at one pixel can leave the longer side above the limit.
+    if u64::from(nw) * u64::from(nh) > max {
+        let cut = |long: u32, short: u32| u32::try_from(max / u64::from(short)).unwrap_or(long).clamp(1, long);
+        if nw >= nh {
+            nw = cut(nw, nh);
+        } else {
+            nh = cut(nh, nw);
+        }
+    }
+    (nw, nh)
+}
+
+/// The bytes of `w` × `h` pixels of `bytes_per_pixel` bytes each; `None` when that overflows.
+pub(crate) fn raster_bytes((w, h): (u32, u32), bytes_per_pixel: u64) -> Option<u64> {
+    (u64::from(w) * u64::from(h)).checked_mul(bytes_per_pixel)
+}
+
+/// The memory budget of one image [`recode`] decodes: [`MAX_RECODE_BYTES`], from which each
+/// allocation it covers is reserved before it is made.
+struct ImageBudget {
+    /// The bytes not reserved.
+    remaining: Cell<u64>,
+}
+
+impl ImageBudget {
+    /// A budget of [`MAX_RECODE_BYTES`] (its test value on this thread in tests).
+    fn new() -> Self {
+        #[cfg(test)]
+        let bytes = TEST_RECODE_BYTES.get();
+        #[cfg(not(test))]
+        let bytes = MAX_RECODE_BYTES;
+        Self { remaining: Cell::new(bytes) }
+    }
+
+    /// `bytes` reserved until the reservation is dropped; `None`, with nothing reserved, when
+    /// fewer are left.
+    fn reserve(&self, bytes: u64) -> Option<Reservation<'_>> {
+        self.remaining.set(self.remaining.get().checked_sub(bytes)?);
+        Some(Reservation { balance: &self.remaining, bytes })
+    }
+}
+
+#[cfg(test)]
+impl Drop for ImageBudget {
+    fn drop(&mut self) {
+        TEST_RECODE_BYTES.set(self.remaining.get());
+    }
+}
+
+/// Bytes reserved from an [`ImageBudget`], given back when dropped.
+struct Reservation<'a> {
+    /// The budget's balance.
+    balance: &'a Cell<u64>,
+    /// The bytes reserved.
+    bytes: u64,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.balance.set(self.balance.get() + self.bytes);
+    }
+}
+
+/// The bytes resampling `from` pixels of `bpp` bytes (with or without `alpha`) to `to` pixels
+/// with `how` holds besides the input: the output and the resampler's scratch. `None` when that
+/// overflows.
+fn resize_bytes(from: (u32, u32), to: (u32, u32), bpp: u64, alpha: bool, how: Resample) -> Option<u64> {
+    if from == to {
+        return Some(0);
+    }
+    let output = raster_bytes(to, if alpha { bpp.max(4) } else { bpp })?;
+    match how {
+        Resample::Average if alpha => {
+            // A cropped source row and its RGBA copy, plus five f64 sums per output column.
+            output.checked_add(u64::from(from.0) * (bpp + 4))?.checked_add(u64::from(to.0) * 40)
+        }
+        Resample::Average => Some(output),
+        Resample::Filter(filter) => {
+            // The vertical pass holds RGBA floats at source width and destination height.
+            // Each pass grows one vector of f32 weights, with at most one weight per input
+            // sample along its axis. Allow for capacity growth and the old allocation.
+            let weights = 12 * u64::from(from.0.max(from.1).max(4));
+            let rgba = if alpha && filter != FilterType::Nearest { raster_bytes(from, 4)? } else { 0 };
+            output.checked_add(raster_bytes((from.0, to.1), 16)?)?.checked_add(weights)?.checked_add(rgba)
+        }
+    }
+}
+
+/// `img` scaled down to `w` × `h` pixels to fit [`MAX_EMBED_PIXELS`], each new pixel the mean of
+/// the old ones it covers ([`Resample::Average`]). A `gray` image stays gray, with its alpha.
+fn fitted(img: DynamicImage, (w, h): (u32, u32), gray: bool) -> DynamicImage {
+    match resized(img, w, h, Resample::Average) {
+        // Averaged with clear pixels, a gray image comes back as RGBA whose red, green and blue
+        // are the same gray: kept as that gray and alpha, so a GRAY profile still converts it.
+        DynamicImage::ImageRgba8(rgba) if gray => {
+            let mut samples = Vec::with_capacity(rgba.as_raw().len() / 2);
+            samples.extend(rgba.as_raw().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[3]]));
+            image::GrayAlphaImage::from_raw(w, h, samples).map_or(DynamicImage::ImageRgba8(rgba), DynamicImage::ImageLumaA8)
+        }
+        other => other,
+    }
+}
 
 /// The most bytes an ICC profile carried by an image is written or read with (16 MiB).
 pub(crate) const MAX_ICC: usize = 16 << 20;
@@ -314,8 +462,10 @@ fn rule(c: &CompressionSettings, kind: Kind) -> Rule {
 }
 
 /// What [`recode`] makes of an image.
+#[derive(Default)]
 pub(crate) struct Recoded {
-    /// The image to write; `None` keeps the source image as it is.
+    /// The image to write; `None` keeps the source image as it is, unless `budget_refused` or
+    /// `oversize` is set: such an image is not written as it is.
     pub image: Option<Image>,
     /// Set when the image isn't compressed as asked.
     pub warning: Option<&'static str>,
@@ -323,8 +473,14 @@ pub(crate) struct Recoded {
     /// which can't be read.
     pub note: Option<&'static str>,
     /// Set when the colors were to be converted but the image couldn't be decoded within the
-    /// allowance or written with them: the source image, kept as it is, would be in its own colors.
+    /// budget or written with them: the source image, kept as it is, would be in its own colors.
+    /// [`Self::budget_refused`] takes precedence in the export's warnings.
     pub unconverted: bool,
+    /// The source size (pixels) when the memory budget ([`MAX_RECODE_BYTES`]) refused the image
+    /// before it was decoded, or its JPEG data ran out of room in it.
+    pub budget_refused: Option<(u32, u32)>,
+    /// The source size (pixels) when it is more than are written ([`MAX_EMBED_PIXELS`]).
+    pub oversize: Option<(u32, u32)>,
 }
 
 /// How [`recode`] converts a gray or RGB image that carries an ICC profile to sRGB
@@ -432,6 +588,9 @@ fn into_srgb(img: DynamicImage, p: &IccProfile, intent: Intent) -> Option<(Dynam
     })
 }
 
+/// Pixels [`convert_samples`] converts at a time.
+const ICC_RUN: usize = 4096;
+
 /// Convert the `n` colour samples (1: grey, 3: RGB) of each pixel of `samples` (followed by an
 /// alpha sample each, which is left as it is) from ICC profile `p` to sRGB with `intent`, a run of
 /// pixels at a time; `max` is a sample's largest value, `back` turns a value of 0 to `max` into a
@@ -445,11 +604,10 @@ fn convert_samples<T: Copy + PartialEq + Into<f32>>(
     max: f32,
     back: impl Fn(f32) -> T,
 ) -> Option<bool> {
-    const RUN: usize = 4096;
-    let mut src = Vec::with_capacity(RUN * n);
-    let mut dst = vec![0.0f32; RUN * 3];
+    let mut src = Vec::with_capacity(ICC_RUN * n);
+    let mut dst = vec![0.0f32; ICC_RUN * 3];
     let mut changed = false;
-    for run in samples.chunks_mut(RUN * (n + 1)) {
+    for run in samples.chunks_mut(ICC_RUN * (n + 1)) {
         src.clear();
         src.extend(run.chunks_exact(n + 1).flat_map(|px| px.iter().take(n).map(|v| (*v).into() / max)));
         let out = dst.get_mut(..src.len() / n * 3)?;
@@ -544,6 +702,101 @@ pub(crate) fn is_grey(bytes: &[u8]) -> bool {
         .is_some_and(|d| grey_type(d.original_color_type()))
 }
 
+/// The size and decoded sample layout used to plan recoding before any pixels are read.
+#[derive(Clone, Copy)]
+struct Raster {
+    /// Width and height in pixels.
+    dims: (u32, u32),
+    /// Bytes a pixel.
+    bpp: u64,
+    /// The pixels carry alpha.
+    alpha: bool,
+}
+
+impl Raster {
+    /// The bytes of its pixels; `None` when that overflows.
+    fn bytes(self) -> Option<u64> {
+        raster_bytes(self.dims, self.bpp)
+    }
+
+    /// [`resize_bytes`] of these pixels resampled to `to` with `how`.
+    fn resize_bytes(self, to: (u32, u32), how: Resample) -> Option<u64> {
+        resize_bytes(self.dims, to, self.bpp, self.alpha, how)
+    }
+}
+
+/// The bytes writing `dims` pixels holds: their RGBA, the color samples written (CMYK with
+/// `cmyk`) and the alpha. The CMYK flat-map collection can hold its old and new allocations
+/// together while growing (up to three times its sample length, or 8 bytes).
+fn encode_bytes(dims: (u32, u32), cmyk: bool) -> Option<u64> {
+    if cmyk { raster_bytes(dims, 5)?.checked_add(raster_bytes(dims, 12)?.max(8)) } else { raster_bytes(dims, 8) }
+}
+
+/// The most bytes held at once while `input` is resampled and written as `rule` says (placed
+/// `size` points, converted by `convert`; `tagged`: converted from its profile; `oversize`:
+/// scaled down to fit), the input included. `None` when that overflows.
+fn recode_peak(input: Raster, rule: &Rule, size: (f64, f64), jpeg: bool, convert: Option<&Pixels>, tagged: bool, oversize: bool) -> Option<u64> {
+    let target = sized(rule, input.dims, size);
+    let keep = !oversize && kept(rule, input.dims, size, jpeg) && convert.is_none();
+    let samples = input.bytes()?;
+    if keep && !tagged {
+        return Some(samples);
+    }
+    let resized = samples.checked_add(input.resize_bytes(target, resampling(rule))?)?;
+    // Once resized, only the result, its possible RGBA copy, and the writer's samples remain.
+    let rgba = raster_bytes(target, input.bpp.max(4) + 4)?;
+    let encoded = rgba.max(encode_bytes(target, matches!(convert, Some(Pixels::Cmyk(_))))?);
+    // The untouched lossless ICC route can pack native-depth color and alpha separately.
+    let native =
+        if keep && tagged && jpeg_quality(rule, jpeg).is_none() { raster_bytes(target, input.bpp.checked_mul(4)?)?.checked_add(32)? } else { 0 };
+    Some(resized.max(encoded).max(native))
+}
+
+/// The peak through classification and fitting, and the raster layout handed to the settings.
+fn fit_peak(input: Raster, dims: (u32, u32), gray: bool) -> Option<(u64, Raster)> {
+    let decoded = input.bytes()?;
+    let classified = decoded.checked_add(if gray { raster_bytes(input.dims, 2)? } else { 0 })?;
+    if input.dims == dims {
+        return Some((classified, input));
+    }
+    let resized = decoded.checked_add(input.resize_bytes(dims, Resample::Average)?)?;
+    // After resizing a gray image with alpha, the RGBA result and gray-alpha copy can coexist.
+    let gray_copy = if gray && input.alpha { raster_bytes(dims, 6)? } else { 0 };
+    let min_bpp = match (input.alpha, gray) {
+        (true, true) => 2,
+        (true, false) => 4,
+        _ => 0,
+    };
+    let fitted = Raster { dims, bpp: input.bpp.max(min_bpp), alpha: input.alpha };
+    Some((classified.max(resized).max(gray_copy), fitted))
+}
+
+/// The most bytes held at once while `input` (`gray` or not, `deep`: more than 8 bits a sample)
+/// is converted from its ICC profile ([`into_srgb`]), and the layout of the converted pixels.
+fn profile_peak(input: Raster, gray: bool, deep: bool) -> Option<(u64, Raster)> {
+    let channels = if gray { 2 } else { 4 };
+    let output = Raster { bpp: input.bpp.max(channels * if deep { 2 } else { 1 }), alpha: true, ..input };
+    let samples = output.bytes()?;
+    let floats = (ICC_RUN * 6 * size_of::<f32>()) as u64;
+    let converting = input.bytes()?.checked_add(samples)?.checked_add(floats)?;
+    let classified = samples.checked_add(if gray { raster_bytes(input.dims, 2)? } else { 0 })?;
+    Some((converting.max(classified), output))
+}
+
+/// `keep` for image `bytes` whose decoder can't be made within [`MAX_RECODE_BYTES`]: refused by
+/// the budget ([`Recoded::budget_refused`]) when the size its header declares is beyond it,
+/// [`Recoded::oversize`] when that size is beyond [`MAX_EMBED_PIXELS`].
+fn unreadable_header(bytes: &[u8], keep: Recoded) -> Recoded {
+    let layout = craft_image_codecs::detect(bytes).and_then(|format| vectorcraft_doc::decode::decoded_layout(bytes, format));
+    let Some((w, h, bpp)) = layout else { return keep };
+    let dims = (w, h);
+    if raster_bytes(dims, bpp).is_none_or(|n| n > MAX_RECODE_BYTES) {
+        return Recoded { budget_refused: Some(dims), ..keep };
+    }
+    let oversize = (u64::from(w) * u64::from(h) > max_embed_pixels()).then_some(dims);
+    Recoded { oversize, ..keep }
+}
+
 /// Encoded image `bytes` placed `size` points wide and high, as the Compression settings `c` ask:
 /// resampled when its resolution is above the threshold, compressed with ZIP or JPEG, its colours
 /// converted by `convert` (colour images). Pixels that keep their colours keep the ICC profile
@@ -551,11 +804,14 @@ pub(crate) fn is_grey(bytes: &[u8]) -> bool {
 /// gray or RGB profile other than sRGB are converted from it to sRGB instead ([`ToSrgb`]), and
 /// colour ones then by `convert`, or without it by the conversion `to_srgb` gives
 /// ([`ToSrgb::then`]); grey ones keep their profile unless the destination is sRGB
-/// ([`ToSrgb::grey`]). `interpolate` lets viewers smooth it. An image that can't be decoded is
-/// kept as it is, with a warning when its pixels were to be converted to sRGB. When `convert`
-/// was to convert its colors, it is [`Recoded::unconverted`] if its header can't be read (it may
-/// be in color) or its pixels are beyond the decode allowance; a color image whose pixel data
-/// can't be read is not.
+/// ([`ToSrgb::grey`]). `interpolate` lets viewers smooth it. An image of more pixels than are
+/// written ([`MAX_EMBED_PIXELS`]) is never kept as it is ([`Recoded::oversize`]): it is scaled
+/// down to fit ([`fit_size`], [`fitted`]) before the settings apply. An image is decoded only
+/// when everything it holds at once fits one memory budget ([`MAX_RECODE_BYTES`]); otherwise it
+/// is [`Recoded::budget_refused`]. An image that can't be decoded is kept as it is, with a
+/// warning when its pixels were to be converted to sRGB. When `convert` was to convert its
+/// colors, it is [`Recoded::unconverted`] if its header can't be read (it may be in color) or it
+/// is refused by the budget; a color image whose pixel data can't be read is not.
 pub(crate) fn recode(
     bytes: &[u8],
     size: (f64, f64),
@@ -565,17 +821,27 @@ pub(crate) fn recode(
     profiles: SourceProfiles,
     to_srgb: Option<ToSrgb>,
 ) -> Recoded {
-    let keep = Recoded { image: None, warning: None, note: None, unconverted: convert.is_some() };
-    let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else { return keep };
+    let keep = Recoded { unconverted: convert.is_some(), ..Recoded::default() };
+    let Ok(mut reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else { return keep };
     let jpeg = reader.format() == Some(ImageFormat::Jpeg);
-    let Ok(mut decoder) = reader.into_decoder() else { return keep };
-    let dims = decoder.dimensions();
+    let mut codec_limits = limits();
+    codec_limits.max_alloc = Some(MAX_RECODE_BYTES);
+    reader.limits(codec_limits);
+    let Ok(decoder) = reader.into_decoder() else { return unreadable_header(bytes, keep) };
+    let original = decoder.color_type();
+    let source_dims = decoder.dimensions();
+    let dims = fit_size(source_dims, max_embed_pixels());
+    let oversize = dims != source_dims;
+    let keep = Recoded { oversize: oversize.then_some(source_dims), ..keep };
     let grey = grey_type(decoder.original_color_type());
+    let kept = |rule: &Rule| !oversize && kept(rule, dims, size, jpeg);
+
     // Pixels in a profile they are converted from are decoded, whatever the Compression settings.
     // Grey pixels keep their profile unless the destination is sRGB ([`ToSrgb::grey`]).
     let then = to_srgb.and_then(|t| t.then);
     let to_srgb = to_srgb.filter(|t| !grey || t.grey);
-    // Converted to the destination as sRGB, as before, when the profile can't be read.
+    // Converted to the destination as sRGB, as before, when the profile can't be read; an image
+    // scaled down to fit keeps the profile, with the warning as a note.
     let mut note = None;
     let source = match to_srgb.and_then(|t| Some((source_profile(bytes, if grey { *b"GRAY" } else { *b"RGB " })?, t))) {
         Some((Some(p), t)) => Some((p, t)),
@@ -583,40 +849,74 @@ pub(crate) fn recode(
             note = Some(CONVERTED_AS_SRGB);
             None
         }
-        Some((None, _)) => return Recoded { image: None, warning: Some(UNCONVERTED), note: None, unconverted: false },
+        Some((None, _)) if oversize => {
+            note = Some(UNCONVERTED);
+            None
+        }
+        Some((None, _)) => return Recoded { warning: Some(UNCONVERTED), ..Recoded::default() },
         None => None,
     };
     // Pixels that can't be decoded are kept as they are, with a warning when they were to be
     // converted.
-    let keep = if source.is_some() { Recoded { warning: Some(UNDECODED), ..keep } } else { keep };
-    // What the header declares is decoded within the image allowance, not whatever it asks for.
-    // Grey pixels aren't converted.
-    if decoder.set_limits(limits()).is_err() {
-        return Recoded { unconverted: convert.is_some() && !grey, ..keep };
+    let keep = Recoded { warning: source.as_ref().map(|_| UNDECODED), unconverted: false, ..keep };
+    // Pixels the budget refuses are not decoded either, with the same warning.
+    let refused =
+        || Recoded { budget_refused: Some(source_dims), warning: keep.warning, unconverted: convert.is_some() && !grey, ..Recoded::default() };
+    let color_rule = rule(c, if grey { Kind::Gray } else { Kind::Color });
+    let mono_rule = grey.then(|| rule(c, Kind::Mono));
+    let convert = convert.filter(|_| !grey);
+    if source.is_none() && convert.is_none() && kept(&color_rule) && mono_rule.as_ref().is_none_or(|m| kept(m) && m.instead == color_rule.instead) {
+        return Recoded { warning: color_rule.instead, ..keep };
     }
-    let (mut kind, pixels) = if grey {
-        // Only the pixels tell monochrome images from greyscale ones: decoded unless both keep it.
-        let (g, m) = (rule(c, Kind::Gray), rule(c, Kind::Mono));
-        if source.is_none() && kept(&g, dims, size, jpeg) && kept(&m, dims, size, jpeg) && g.instead == m.instead {
-            return Recoded { image: None, warning: g.instead, note: None, unconverted: false };
+
+    let budget = ImageBudget::new();
+    let input = Raster { dims: source_dims, bpp: u64::from(original.bytes_per_pixel()), alpha: original.has_alpha() };
+    let Some(decoded_bytes) = input.bytes() else { return refused() };
+    let Some(decoded) = budget.reserve(decoded_bytes) else { return refused() };
+    let peak = || {
+        let (mut peak, mut fitted) = fit_peak(input, dims, grey)?;
+        if source.is_some() {
+            let deep = original.bits_per_pixel() > 8 * u16::from(original.channel_count());
+            let (converted, output) = profile_peak(fitted, grey, deep)?;
+            peak = peak.max(converted);
+            // The ICC transform can fail and fall back to the original pixel layout.
+            fitted = output;
+            if jpeg && kept(&color_rule) && convert.is_none() && then.is_none() {
+                peak = peak.max(output.bytes()?.checked_add(bytes.len() as u64)?);
+            }
         }
-        // Grey pixels aren't converted.
-        let Ok(img) = DynamicImage::from_decoder(decoder) else { return Recoded { unconverted: false, ..keep } };
-        (if bilevel(&img) { Kind::Mono } else { Kind::Gray }, Some(img))
-    } else {
-        (Kind::Color, None)
+        for rule in std::iter::once(&color_rule).chain(mono_rule.as_ref()) {
+            peak = peak.max(recode_peak(fitted, rule, size, jpeg, convert, source.is_some(), oversize)?);
+        }
+        peak.checked_sub(decoded_bytes)
     };
-    let mut rule = rule(c, kind);
-    let convert = convert.filter(|_| kind == Kind::Color);
-    if kept(&rule, dims, size, jpeg) && convert.is_none() && source.is_none() {
-        return Recoded { image: None, warning: rule.instead, note: None, unconverted: false };
-    }
-    // Pixels that can't be read can't be written in their own colors either; ones beyond the
-    // allowance can.
-    let mut img = match pixels.map_or_else(|| decoded_within(bytes), Ok) {
+    let Some(workspace) = peak().and_then(|bytes| budget.reserve(bytes)) else { return refused() };
+
+    // The raster reservation covers the destination of the decode. Codec-private scratch is
+    // subject to the decoder's own limits where supported.
+    let decode_failure = |err| {
+        if matches!(err, image::ImageError::Limits(_)) {
+            refused()
+        } else {
+            Recoded { warning: keep.warning, oversize: keep.oversize, ..Recoded::default() }
+        }
+    };
+    let img = match decode_recode(decoder, decoded_bytes) {
         Ok(img) => img,
-        Err(limited) => return Recoded { unconverted: limited && convert.is_some(), ..keep },
+        Err(err) => return decode_failure(err),
     };
+    let mut kind = if !grey {
+        Kind::Color
+    } else if bilevel(&img) {
+        Kind::Mono
+    } else {
+        Kind::Gray
+    };
+    let mut rule = self::rule(c, kind);
+    if kept(&rule) && convert.is_none() && source.is_none() {
+        return Recoded { warning: rule.instead, ..keep };
+    }
+    let mut img = if oversize { fitted(img, dims, grey) } else { img };
     // Converted from its profile: then by `convert`, else by the conversion `to_srgb` gives.
     let mut from_profile = false;
     if let Some((p, t)) = &source {
@@ -628,7 +928,7 @@ pub(crate) fn recode(
                 note = Some(CONVERTED_AS_SRGB);
                 None
             }
-            None => return Recoded { image: None, warning: Some(UNCONVERTED), note: None, unconverted: false },
+            None => return Recoded { warning: Some(UNCONVERTED), ..keep },
         };
         img = match srgb {
             Some((srgb, changed)) => {
@@ -638,7 +938,7 @@ pub(crate) fn recode(
                 }
                 from_profile = true;
                 // Written as it is only when nothing converts it further.
-                let as_is = kept(&rule, dims, size, jpeg) && convert.is_none() && then.is_none();
+                let as_is = kept(&rule) && convert.is_none() && then.is_none();
                 // A JPEG kept as JPEG whose samples the conversion leaves unchanged (an sRGB
                 // profile): its JPEG data, without the profile (and, with `Remove`, without its
                 // segments: encoded again when those can't be taken out).
@@ -648,18 +948,24 @@ pub(crate) fn recode(
                     && let Some(data) = jpeg_data(bytes, profiles == SourceProfiles::Remove)
                 {
                     let image = Image::from_jpeg_with_icc(data.into(), None, interpolate).ok();
-                    return Recoded { image, warning: rule.instead, note: None, unconverted: false };
+                    return Recoded { image, warning: rule.instead, ..keep };
                 }
                 // Not resampled and lossless: written at its own depth.
                 if as_is && jpeg_quality(&rule, jpeg).is_none() {
                     let image = from_decoded(srgb, None, interpolate, t.sixteen_bit);
-                    return Recoded { image, warning: rule.instead, note: None, unconverted: false };
+                    return Recoded { image, warning: rule.instead, ..keep };
                 }
                 srgb
             }
-            None => match decoded_within(bytes) {
-                Ok(img) => img,
-                Err(limited) => return Recoded { unconverted: limited && convert.is_some(), ..keep },
+            None => match reread_recode(bytes, decoded_bytes) {
+                Ok(img) => {
+                    if oversize {
+                        fitted(img, dims, grey)
+                    } else {
+                        img
+                    }
+                }
+                Err(err) => return decode_failure(err),
             },
         };
     }
@@ -683,21 +989,23 @@ pub(crate) fn recode(
     }
     let (width, height) = rgba.dimensions();
     let opaque = rgba.pixels().all(|p| p[3] == 255);
-    let jpeg = jpeg_quality(&rule, jpeg).filter(|_| opaque).and_then(|q| {
-        // Grey pixels stay grey, unless they keep an RGB profile; colour ones go to CMYK when the
-        // output converts to CMYK.
-        let grey = kind != Kind::Color || (neutral(&rgba) && !rgb_icc);
-        let (samples, space) = match convert.filter(|_| !grey).and_then(|p| p.cmyk(&rgba)) {
-            Some(cmyk) => (cmyk, ImageColorspace::Cmyk),
-            None if grey => (rgba.pixels().map(|p| p[0]).collect(), ImageColorspace::Luma),
-            None => (rgba.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect(), ImageColorspace::Rgb),
-        };
-        let icc = icc_for(icc.clone(), space);
-        to_jpeg(&samples, space, width, height, q, interpolate, icc.as_deref().map(Vec::as_slice))
-    });
-    let image = jpeg.or_else(|| from_rgba(rgba.as_raw(), width, height, interpolate, convert, icc));
+    // The resize and ICC scratch are gone. Keep only the live encoding reservation while
+    // the JPEG encoder adds its compressed stream to the same budget.
+    drop(workspace);
+    drop(decoded);
+    let encoding = encode_bytes((width, height), matches!(convert, Some(Pixels::Cmyk(_))));
+    let Some(_encoding) = encoding.and_then(|bytes| budget.reserve(bytes)) else { return refused() };
+    let jpeg = jpeg_quality(&rule, jpeg)
+        .filter(|_| opaque)
+        .map(|q| {
+            let gray = kind != Kind::Color || (neutral(&rgba) && !rgb_icc);
+            budgeted_jpeg(&rgba, gray, q, interpolate, convert, icc.as_deref(), &budget)
+        })
+        .transpose();
+    let Ok(jpeg) = jpeg else { return refused() };
+    let image = jpeg.flatten().or_else(|| from_rgba(rgba.as_raw(), width, height, interpolate, convert, icc));
     let unconverted = image.is_none() && convert.is_some();
-    Recoded { image, warning: rule.instead, note, unconverted }
+    Recoded { image, warning: rule.instead, note, unconverted, ..keep }
 }
 
 /// Whether coverage `cover` (one byte a pixel) only covers or doesn't, as a 1-bit image mask's
@@ -758,22 +1066,22 @@ pub(crate) fn recode_cmyk(
             let image = (u64::from(w) * u64::from(h) <= MAX_EMBED_PIXELS)
                 .then(|| Image::from_jpeg_with_icc(data.into(), icc.map(|i| i.to_vec().into()), interpolate).ok())
                 .flatten();
-            return Recoded { image, warning: rule.instead, note: None, unconverted: false };
+            return Recoded { image, warning: rule.instead, ..Recoded::default() };
         }
     }
     // Inks that can't be read can't be converted: the image is not to be kept as it is.
-    let unconverted = Recoded { image: None, warning: None, note: None, unconverted: true };
+    let unconverted = Recoded { unconverted: true, ..Recoded::default() };
     let Some(inks) = blob.cmyk() else {
         if convert.is_some() {
             return unconverted;
         }
-        return Recoded { image: None, warning: Some(if jpeg { CMYK_KEPT } else { CMYK_RGB }), note: None, unconverted: false };
+        return Recoded { warning: Some(if jpeg { CMYK_KEPT } else { CMYK_RGB }), ..Recoded::default() };
     };
     let (width, height) = sized(&rule, (inks.width, inks.height), size);
     let (inks, alpha) = match resampled_inks(inks, alpha, &rule, (width, height)) {
         Ok(r) => r,
         Err(_) if convert.is_some() => return unconverted,
-        Err(warning) => return Recoded { image: None, warning, note: None, unconverted: false },
+        Err(warning) => return Recoded { warning, ..Recoded::default() },
     };
     let (samples, space) = match convert {
         Some(p) => p.convert(&inks),
@@ -783,7 +1091,7 @@ pub(crate) fn recode_cmyk(
     let image = jpeg_quality(&rule, jpeg).filter(|_| alpha.is_none()).and_then(|q| to_jpeg(&samples, space, width, height, q, interpolate, icc));
     let image = image.or_else(|| lossless(samples, alpha, space, width, height, interpolate, icc));
     let unconverted = image.is_none() && convert.is_some();
-    Recoded { image, warning: rule.instead, note: None, unconverted }
+    Recoded { image, warning: rule.instead, unconverted, ..Recoded::default() }
 }
 
 /// Ink amounts (four bytes a pixel) and their alpha (one byte a pixel), if any.
@@ -839,6 +1147,26 @@ fn decoded_within(bytes: &[u8]) -> Result<DynamicImage, bool> {
     r.decode().map_err(|e| matches!(e, image::ImageError::Limits(_)))
 }
 
+/// The pixels of `decoder`, whose `decoded_bytes` are already reserved, with the decoder's own
+/// allocations limited to what is left of [`MAX_RECODE_BYTES`].
+fn decode_recode(mut decoder: impl ImageDecoder, decoded_bytes: u64) -> image::ImageResult<DynamicImage> {
+    let mut codec_limits = limits();
+    codec_limits.max_alloc = MAX_RECODE_BYTES.checked_sub(decoded_bytes);
+    decoder.set_limits(codec_limits)?;
+    #[cfg(test)]
+    TEST_RECODE_DECODES.with(|count| count.set(count.get() + 1));
+    DynamicImage::from_decoder(decoder)
+}
+
+/// Image `bytes` decoded again with [`decode_recode`], after a profile conversion failed.
+fn reread_recode(bytes: &[u8], decoded_bytes: u64) -> image::ImageResult<DynamicImage> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut codec_limits = limits();
+    codec_limits.max_alloc = Some(MAX_RECODE_BYTES);
+    reader.limits(codec_limits);
+    decode_recode(reader.into_decoder()?, decoded_bytes)
+}
+
 /// The alpha an opacity mask whose art is greyscale image `blob` alone gives the image of
 /// `width` × `height` pixels it covers pixel for pixel: the mask's luminance, over black where the
 /// mask image is transparent when it clips (`clip`), else over white. `None` when `blob` isn't
@@ -881,14 +1209,20 @@ pub(crate) fn image_alpha(blob: &ImageBlob, width: u32, height: u32) -> Option<V
 /// which the PDF writer's Decode array undoes.
 fn to_jpeg(samples: &[u8], space: ImageColorspace, width: u32, height: u32, quality: u8, interpolate: bool, icc: Option<&[u8]>) -> Option<Image> {
     let mut out = Vec::new();
+    write_jpeg(samples, space, (width, height), quality, icc, &mut out)?;
+    Image::from_jpeg_with_icc(out.into(), icc.map(|i| i.to_vec().into()), interpolate).ok()
+}
+
+/// `samples` encoded as JPEG into `out`, as [`to_jpeg`] encodes them.
+fn write_jpeg(samples: &[u8], space: ImageColorspace, (width, height): (u32, u32), quality: u8, icc: Option<&[u8]>, out: impl Write) -> Option<()> {
     match space {
         ImageColorspace::Cmyk => {
             let (w, h) = (u16::try_from(width).ok()?, u16::try_from(height).ok()?);
-            jpeg_encoder::Encoder::new(&mut out, quality).encode(samples, w, h, jpeg_encoder::ColorType::Cmyk).ok()?;
+            jpeg_encoder::Encoder::new(out, quality).encode(samples, w, h, jpeg_encoder::ColorType::Cmyk).ok()?;
         }
         ImageColorspace::Rgb | ImageColorspace::Luma => {
             let t = if space == ImageColorspace::Rgb { ExtendedColorType::Rgb8 } else { ExtendedColorType::L8 };
-            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(out, quality);
             if let Some(icc) = icc {
                 image::ImageEncoder::set_icc_profile(&mut encoder, icc.to_vec()).ok()?;
             }
@@ -896,7 +1230,80 @@ fn to_jpeg(samples: &[u8], space: ImageColorspace, width: u32, height: u32, qual
         }
         ImageColorspace::DeviceN => return None,
     }
-    Image::from_jpeg_with_icc(out.into(), icc.map(|i| i.to_vec().into()), interpolate).ok()
+    Some(())
+}
+
+/// The compressed JPEG size is content-dependent. Reserve each new capacity before the
+/// allocation, while the old capacity is still reserved in case reallocating copies it.
+struct JpegBuffer<'a> {
+    /// The JPEG data written so far.
+    data: Vec<u8>,
+    /// The image's budget.
+    budget: &'a ImageBudget,
+    /// The reservation of `data`'s capacity.
+    allocation: Option<Reservation<'a>>,
+    /// Set when the budget refused more room.
+    refused: bool,
+}
+
+impl<'a> JpegBuffer<'a> {
+    /// Room for `needed` bytes, reserved from the budget first; `None` when it can't be had.
+    fn grow(&mut self, needed: usize) -> Option<()> {
+        let budget: &'a ImageBudget = self.budget;
+        let preferred = needed.max(self.data.capacity().saturating_mul(2)).max(64);
+        let (capacity, reservation) =
+            budget.reserve(preferred as u64).map(|r| (preferred, r)).or_else(|| budget.reserve(needed as u64).map(|r| (needed, r)))?;
+        self.data.try_reserve_exact(capacity - self.data.len()).ok()?;
+        self.allocation = Some(reservation);
+        Some(())
+    }
+}
+
+impl Write for JpegBuffer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let needed = self.data.len().checked_add(bytes.len());
+        let fits = needed.is_some_and(|n| n <= self.data.capacity() || self.grow(n).is_some());
+        if !fits {
+            self.refused = true;
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        self.data.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// RGBA `rgba` written as a JPEG of `quality` (gray samples when `gray`, else CMYK when `convert`
+/// gives them, else RGB), its compressed data held within `budget`. `Err` when the budget runs
+/// out; `Ok(None)` when it can't be encoded.
+fn budgeted_jpeg(
+    rgba: &image::RgbaImage,
+    gray: bool,
+    quality: u8,
+    interpolate: bool,
+    convert: Option<&Pixels>,
+    icc: Option<&[u8]>,
+    budget: &ImageBudget,
+) -> Result<Option<Image>, ()> {
+    let (samples, space) = match convert.filter(|_| !gray).and_then(|p| p.cmyk(rgba)) {
+        Some(cmyk) => (cmyk, ImageColorspace::Cmyk),
+        None if gray => (rgba.pixels().map(|p| p[0]).collect(), ImageColorspace::Luma),
+        None => (rgb_samples(rgba.as_raw().as_chunks::<4>().0), ImageColorspace::Rgb),
+    };
+    let icc = icc.filter(|icc| match space {
+        ImageColorspace::Luma => valid_icc(icc, *b"GRAY"),
+        ImageColorspace::Rgb => valid_icc(icc, *b"RGB "),
+        _ => false,
+    });
+    let mut out = JpegBuffer { data: Vec::new(), budget, allocation: None, refused: false };
+    let encoded = write_jpeg(&samples, space, rgba.dimensions(), quality, icc, &mut out);
+    if out.refused {
+        return Err(());
+    }
+    Ok(encoded.and_then(|()| Image::from_jpeg_with_icc(out.data.into(), icc.map(|i| i.to_vec().into()), interpolate).ok()))
 }
 
 #[cfg(test)]
