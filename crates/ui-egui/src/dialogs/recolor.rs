@@ -1755,8 +1755,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 app.status(super::color_picker::rows_changed());
                 return;
             }
-            // A colour picked as RGB keeps the model of the row's new colour (CMYK in a CMYK document).
-            let picked = Color::rgb(c.r, c.g, c.b);
+            // The picker answers display sRGB: the same colour in the working RGB space. A colour picked as RGB
+            // keeps the model of the row's new colour (CMYK in a CMYK document).
+            let picked = crate::screen_color::sampled(&vectorcraft_color::cms::active(), [c.r, c.g, c.b]);
             let was = rows(&d.fields).get(row).and_then(to_color);
             let in_model = was.map_or(picked, |was| keep_model(was, picked));
             // A colour picked from a global or spot swatch is that swatch, in its own colour model; one
@@ -4833,6 +4834,65 @@ mod tests {
         rc.frame();
         let r = rc.rows()[0].clone();
         assert_eq!(r[SWATCH], json!({"name": "Ink", "library": "document"}), "an unchanged row takes the answer: {r}");
+    }
+
+    /// The Color Picker answers a row with a display color: in a wide working RGB space the row's new color is that
+    /// color in the working space, so it shows as picked, not as the same numbers read in the wider space. Color
+    /// settings are process-wide, so it runs alone.
+    #[test]
+    fn a_picked_row_color_shows_as_picked_in_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        const CHILD: &str = "VECTORCRAFT_TEST_RECOLOR_PICK_WIDE_WORKING_SPACE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "dialogs::recolor::tests::a_picked_row_color_shows_as_picked_in_a_wide_working_space", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+                "isolated recolor pick test failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let picked = Srgba::rgb(0.2, 0.6, 0.3);
+        // The new color of a row whose new color is `to`, after the picker answers it; `plain_swatch` picks it from a
+        // swatch that is neither global nor spot.
+        let pick = |profile: &str, to: &str, plain_swatch: bool| {
+            cms::set_active(&cms::ColorSettings { rgb: profile.into(), ..Default::default() }).unwrap();
+            let mut rc = gray_with_ink(json!([{"from": ["rgb 128 128 128"], "to": to}]));
+            rc.with_dialog(|_, d| {
+                d.answer_color("0", picked);
+                if plain_swatch {
+                    d.picked_swatch = Some((0, None));
+                }
+            })
+            .unwrap();
+            rc.frame();
+            let row = rc.rows()[0].clone();
+            assert!(row.get(SWATCH).is_none(), "{profile}: {row}");
+            to_color(&row).unwrap_or_else(|| panic!("{profile}: no new color in {row}"))
+        };
+        let Color::Cmyk { c, m, y, k } = pick(cms::SRGB, "cmyk 0 100 0 0", false) else { panic!("a CMYK row stays CMYK") };
+        let in_srgb = [c, m, y, k];
+        for profile in [cms::DISPLAY_P3, cms::PROPHOTO_RGB] {
+            // A CMYK row converts the picked color itself, so it takes the inks it takes in sRGB.
+            let color = pick(profile, "cmyk 0 100 0 0", false);
+            let Color::Cmyk { c, m, y, k } = color else { panic!("{profile}: a CMYK row stays CMYK, got {color:?}") };
+            for (wide, srgb) in [c, m, y, k].into_iter().zip(in_srgb) {
+                assert!((wide - srgb).abs() < 0.02, "{profile}: {color:?}, in sRGB {in_srgb:?}");
+            }
+            for plain_swatch in [false, true] {
+                let color = pick(profile, "rgb 128 128 128", plain_swatch);
+                let Color::Rgb { r, g, b } = color else { panic!("{profile}: expected RGB, got {color:?}") };
+                assert_ne!([r, g, b], [picked.r, picked.g, picked.b], "{profile}: the picked numbers are converted into the working space");
+                for (shown, want) in color.to_rgb().into_iter().zip([picked.r, picked.g, picked.b]) {
+                    assert!((shown - want).abs() < 2.0 / 255.0, "{profile}: {color:?} shows {:?}, picked {picked:?}", color.to_rgb());
+                }
+            }
+        }
     }
 
     /// An excluded row keeps its picked spot swatch and tint, but `recolor.apply` skips its art, so

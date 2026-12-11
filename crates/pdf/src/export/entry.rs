@@ -84,8 +84,16 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
             "PDF 1.5 has no UserUnit, which a page longer than 14,400 pt (200 in) needs to keep its size: the file is written as PDF 1.6".into()
         });
     }
-    let native = opts.native.as_deref().filter(|_| set.preserve_editing);
-    if let Some(native) = native {
+    let given = opts.native.as_deref().filter(|_| set.preserve_editing);
+    // A native document the reader can't read back isn't embedded (nor its hash written).
+    let native = given.filter(|n| crate::editing::fits(n.len()));
+    if let Some(large) = given.filter(|_| native.is_none()) {
+        settings.push(format!(
+            "Preserve editing keeps a native document of at most {}, and this one is {}: the PDF reopens as plain artwork",
+            crate::pages::decoded_size(crate::streams::MAX_EDITING_DECODED),
+            crate::pages::decoded_size(large.len())
+        ));
+    } else if let Some(native) = native {
         w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, set.compression.compress_text, now.map(date_time)));
     } else if set.preserve_editing {
         settings.push("Preserve editing needs the native document, which wasn't given: the PDF reopens as plain artwork".into());
@@ -385,6 +393,10 @@ pub(crate) struct RgbInCmyk {
     pub(super) kept: HashSet<String>,
 }
 
+/// The start of the export's warning about a CMYK document's RGB colors and images
+/// ([`RgbInCmyk::warning`]).
+pub const CMYK_DOCUMENT: &str = "this CMYK document has ";
+
 /// `n` `thing`s, in the plural unless `n` is 1.
 fn count(n: usize, thing: &str) -> String {
     format!("{n} {thing}{}", if n == 1 { "" } else { "s" })
@@ -415,6 +427,6 @@ impl RgbInCmyk {
                 count(k, "RGB image")
             ));
         }
-        (!sentences.is_empty()).then(|| format!("this CMYK document has {}", sentences.join("; and ")))
+        (!sentences.is_empty()).then(|| format!("{CMYK_DOCUMENT}{}", sentences.join("; and ")))
     }
 }

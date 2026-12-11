@@ -6,8 +6,12 @@ use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, 
 const FAMILY: &str = "Owned File Font Regression";
 
 fn blob(width: f64) -> ImageBlob {
+    family_blob(FAMILY, width)
+}
+
+fn family_blob(family: &str, width: f64) -> ImageBlob {
     let glyph = FileGlyph { ch: 'x', outline: Rect::new(0.0, 0.0, width, 700.0).to_path(0.1), advance: width + 100.0 };
-    let info = FileFontInfo { family: FAMILY.into(), style: "Regular".into(), ..Default::default() };
+    let info = FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
     ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap())
 }
 
@@ -27,6 +31,25 @@ fn document(key: &str, blob: ImageBlob) -> Document {
 fn first_text(doc: &Document) -> &TextObject {
     let NodeKind::Text(t) = &doc.layers.last().unwrap().kind else { panic!("text") };
     t
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_carried_font_takes_precedence_over_a_metric_substitute() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let substitute = family_blob("Liberation Sans", 900.0);
+    assert_eq!(db.add_font(substitute.bytes.to_vec()), 1);
+    let mut t = TextObject::point(Point::ZERO, "x", CharStyle { font_family: "Arial".into(), ..Default::default() });
+    let substitution = layout(&db, &t).glyphs[0].font_id;
+    assert_eq!(db.face_by_id(substitution).unwrap().family, "Liberation Sans");
+
+    let owned = family_blob("Arial", 300.0);
+    t.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: "Arial".into(), style: "Regular".into(), key: "carried".into() }], "x")));
+    assert!(db.bind_file_fonts(&mut t, |_| Some(&owned)));
+    let carried = layout(&db, &t).glyphs[0].font_id;
+    assert_ne!(carried, substitution);
+    assert_eq!(db.face_by_id(carried).unwrap().file_data(), owned.bytes.as_slice());
+    assert_eq!(t.runs[0].style.font_family, "Arial");
 }
 
 #[test]
