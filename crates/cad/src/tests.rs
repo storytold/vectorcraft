@@ -1017,6 +1017,21 @@ fn images_can_be_left_out_with_their_files() {
     assert!(r12.warnings.iter().any(|w| w.contains("no images")) && r12.setting_notes.is_empty());
 }
 
+/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
+/// without one.
+#[test]
+fn a_hidden_fills_raster_effect_gives_no_warning() {
+    for visible in [true, false] {
+        let mut d = shapes_doc();
+        let id = d.layers[0].children().unwrap()[0].id;
+        let fill = d.node_mut(id).unwrap().appearance.fill_mut().unwrap();
+        fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        fill.visible = visible;
+        let out = export(&d, &opts(&d)).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
+    }
+}
+
 /// DXF does not clip, so an image changed by Perspective Distort is written as one image at the
 /// placement nearest its corners, with a warning; an undistorted image gets no warning.
 #[test]
