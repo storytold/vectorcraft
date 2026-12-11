@@ -1,17 +1,18 @@
 //! Artwork Cleanup (`addon.cleanup.*`), a built-in add-on: Simplify Anchors (Keep Shape), the
-//! Document Health Check (check, show and fix the issues it finds), Deep Ungroup and Rejoin Path
-//! Pieces, and its text tools ([`text`]). Its panel and its submenu, Object › Plug-ins › Artwork
-//! Cleanup, are the UI's.
+//! Document Health Check (check, show and fix the issues it finds), Deep Ungroup, Release All
+//! Containers ([`release`]) and Rejoin Path Pieces, and its text tools ([`text`]). Its panel and
+//! its submenu, Object › Plug-ins › Artwork Cleanup, are the UI's.
 
 mod checks;
+mod release;
 #[cfg(test)]
 mod tests;
 mod text;
 
+use craft_geom::{PathData, SubPath};
+use craft_pathops::addons as po;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, LockedArtboards, Node, NodeId, NodeKind};
-use vectorcraft_geom::{PathData, SubPath};
-use vectorcraft_pathops::addons as po;
 
 use self::checks::{Kind, MAX_OBJECTS, Outcome, Scope, set_path};
 use super::super::edit::selected_roots;
@@ -64,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fix All Issues",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{scope?: \"selection\"|\"document\", kinds?: [kind…] (default: all; see addon.cleanup.check)} fix the issues addon.cleanup.check finds, in up to three rounds while a round still finds some (a fix can leave issues for another kind), as one undo step: what is empty, unpainted, invisible, duplicated or off the artboards goes, anchors merge, snap or go, tiny handles retract, paths close and needless groups, compound paths and clipping groups give way to their contents → {scope, total, fixed: {kind: count}}",
+            "{scope?: \"selection\"|\"document\", kinds?: [kind…] (default: all; see addon.cleanup.check)} fix the issues addon.cleanup.check finds, in up to three rounds while a round still finds some (a fix can leave issues for another kind), as one undo step: what is empty, unpainted, invisible, duplicated or off the artboards goes, anchors merge, snap or go, tiny handles retract, paths close and needless groups, compound paths and clipping groups give way to their contents. An error, with nothing fixed, when the fixes would delete the artboard an open Create Font Sheet dialog uses → {scope, total, fixed: {kind: count}}",
             has_doc,
             fix
         ),
@@ -87,6 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             rejoin
         ),
     ];
+    v.extend(release::specs());
     v.extend(text::specs());
     v
 }
@@ -260,6 +262,13 @@ fn fix(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // With nothing to fix, the document and its undo history stay as they are.
     if total > 0 {
+        if let Some(guard) = &s.artboard_deletion_guard {
+            let st = s.doc()?;
+            let protected = |doc: &Document| doc.artboards.iter().any(|a| a.id == guard.artboard);
+            if (st.uid, st.reverts) == guard.document && protected(&st.doc) && !protected(&d) {
+                return Err(EngineError::Other(guard.message.clone()));
+            }
+        }
         sel.prune(&d);
         s.edit("Fix Issues", |doc, selection| {
             *doc = d;

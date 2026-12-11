@@ -25,6 +25,7 @@ use craft::ui::menu::Menu;
 use craft::ui::patterns::form_dialogs::ParamRows;
 use craft::ui::pickers::{ComboBox, Select};
 use craft::ui::runtime::env::Label;
+use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
@@ -152,8 +153,9 @@ pub(crate) fn preset_menu_of(presets: &[Value], ui: &mut Ui, fields: &mut Map<St
 }
 
 /// The row that names a format preset being saved (Save Preset… in the ☰ menu) → Save, once a name
-/// is typed and Save is pressed. Cancel drops `__savePreset`.
-pub(crate) fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>) -> Option<PresetPick> {
+/// is typed and Save is pressed. Cancel drops `__savePreset`. While `focus` holds, the name field asks for the
+/// keyboard focus; `focus` clears once the field has it.
+pub(crate) fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, focus: &mut bool) -> Option<PresetPick> {
     if !fields.contains_key("__savePreset") {
         return None;
     }
@@ -161,7 +163,14 @@ pub(crate) fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>) -> O
     let (mut pick, mut cancel) = (None, false);
     Row::new().show(ui, |ui, _| {
         Text::new(tl!("Name:")).shade(Shade::Muted).show(ui);
-        TextField::new(tl!("Name:"), Bind::bound(&mut typed)).id_salt("efs-save-preset").show(ui);
+        let mut field = TextField::new(tl!("Name:"), Bind::bound(&mut typed)).id_salt("efs-save-preset");
+        if *focus {
+            field = field.request_focus(FocusRequest::Take);
+        }
+        let shown = field.show(ui);
+        if craft::ui::runtime::focus::has(ui.ctx(), shown.response.id) {
+            *focus = false;
+        }
         let name = typed.trim();
         if Button::new(tl!("Save")).enabled(!name.is_empty()).show(ui).clicked() {
             pick = Some(PresetPick::Save(name.to_string()));
@@ -497,7 +506,7 @@ pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[
     let mine = fields.get("settings").and_then(|all| all.get(id)).and_then(Value::as_object).cloned().unwrap_or_default();
     let tiny = mine.get("profile").and_then(Value::as_str) == Some("tiny12");
     let params = match id {
-        "svg" => svg_options::svg_params(true, tiny),
+        "svg" => svg_options::svg_params(svg_options::Mode::Export, true, tiny),
         "pdf" => Vec::new(),
         _ => png_options::raster_params(id, true, None),
     };
@@ -733,5 +742,26 @@ mod tests {
         assert_eq!(picked(&mut app, "different-extension.svg", bytes), Ok(vec!["Fleet".to_string()]));
         assert_eq!(app.ui.status, "Imported export presets: Fleet");
         assert_eq!(app.session.active().unwrap().uid, document);
+    }
+
+    /// With the framework's comfortable gaps between items on a line and between stacked rows, the options column keeps
+    /// the room its rows need: the Save Preset name field stands above the dialog's file count, and a click in it
+    /// takes the typed name.
+    #[test]
+    fn the_preset_name_field_stays_reachable_with_the_comfortable_gaps() {
+        crate::theme::with_comfortable_gaps(|| {
+            let mut panel = export_panel();
+            set(&panel, "__savePreset", json!(""));
+            panel.frame();
+            let name = panel.rect_role("Name:", Role::TEXT_INPUT);
+            let count = panel.rect("Selected: 1, Total number of files to export: 1");
+            assert!(name.bottom() <= count.top(), "the name field {name:?} stands above the file count {count:?}");
+            panel.click_role("Name:", Role::TEXT_INPUT);
+            panel.type_text("Fleet");
+            assert!(panel.enabled("Save"), "a click in the name field takes the typed name");
+            panel.click("Save");
+            panel.frame();
+            assert_eq!(fields(&panel)["exportPreset"], "Fleet");
+        });
     }
 }

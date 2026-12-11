@@ -26,7 +26,7 @@ use craft::behavior::{IconId, Selection, keyed};
 use craft::host::{PickKind, PickRequest, Picked};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
-use craft::ui::contract::{Bind, CollectionEvent, FieldLayout, Props as _, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, FieldLayout, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::display::{Elide, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
@@ -412,7 +412,7 @@ pub(crate) fn go_to(app: &mut VectorcraftApp, id: u64) {
     }
     let b: Vec<f64> = r["bounds"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
     if let (&[x0, y0, x1, y1], Some(v)) = (&b[..], app.view_mut()) {
-        v.center = vectorcraft_geom::Point::new((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        v.center = craft_geom::Point::new((x0 + x1) / 2.0, (y0 + y1) / 2.0);
         v.fitted = true;
     }
 }
@@ -428,7 +428,22 @@ pub(crate) fn unembed(app: &mut VectorcraftApp, id: u64, name: &str) {
         }
         return;
     }
-    ask(app, PickRequest::save("links").file_name(name), move |app, path| {
+    ask_unembed(app, id, PickRequest::save("links").file_name(name));
+}
+
+/// Asks `request`'s save panel where to write embedded image `id`, and unembeds it there. In the
+/// document portal, which takes only the name answered, a name without an extension opens the panel
+/// again with the stored format's extension added, in the answer's folder.
+fn ask_unembed(app: &mut VectorcraftApp, id: u64, request: PickRequest) {
+    ask(app, request, move |app, path| {
+        let written = vectorcraft_engine::cmd::links::unembed_path(&app.session, id, &path);
+        if let Some((name, folder)) = written.and_then(|written| crate::io::save::portal_ask_again(app, &path, &written)) {
+            let mut request = PickRequest::save("links").file_name(name);
+            if let Some(folder) = folder {
+                request = request.directory(folder);
+            }
+            return ask_unembed(app, id, request);
+        }
         let r = app.run("links.unembed", json!({ "id": id, "path": path }));
         report(app, r, |v| format!("Unembedded to {}", v["path"].as_str().unwrap_or_default()));
     });
@@ -776,12 +791,17 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut footer_pick = None;
     let (mut activated, mut menu_for, mut row_act, mut info_reveal) = (None, None, None, None);
     let mut info_copy = None;
+    // Link Info scrolls in at most half the panel's height, so its first rows and the footer's buttons stay in view in
+    // a short panel.
+    let info_room = ui.available_height() / 2.0;
     Panel::new(tl!("Links"))
         .collection_body()
         .footer(|ui, _| {
             Stack::new().fill_width().show(ui, |ui, _| {
                 if o.info {
-                    info_reveal = link_info(ui, view, cache.info.as_ref().map(|(id, i)| (*id, i)), units, &mut info_copy);
+                    Stack::new().fill_width().scroll(Scroll::vertical()).room_height(info_room).show(ui, |ui, _| {
+                        info_reveal = link_info(ui, view, cache.info.as_ref().map(|(id, i)| (*id, i)), units, &mut info_copy);
+                    });
                 }
                 let info = FooterAction::new(IconId::new(if o.info { "chevron-down" } else { "chevron-right" }), tl!("Show Link Info"));
                 let actions = std::iter::once(info).chain(
@@ -931,13 +951,28 @@ fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
     });
 }
 
-/// Embed images `ids` (`links.embed`).
+/// Embed images and placed documents `ids` (`links.embed`). The status names them images while
+/// none is a placed document, and linked files otherwise.
 pub(crate) fn embed_images(app: &mut VectorcraftApp, ids: Vec<u64>) {
+    let documents = app.session.active().is_some_and(|st| {
+        ids.iter().any(|id| st.doc.node(vectorcraft_doc::NodeId(*id)).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_))))
+    });
     let r = app.run("links.embed", json!({ "ids": ids }));
     report(app, r, |v| {
         let missing = v["missing"].as_array().map_or(0, Vec::len);
         let n = v["embedded"].as_array().map_or(0, Vec::len);
-        if missing == 0 {
+        if documents {
+            if missing == 0 {
+                crate::i18n::msg_n(n as u64, "Embedded {n} linked file", "Embedded {n} linked files", &[])
+            } else {
+                crate::i18n::msg_n(
+                    n as u64,
+                    "Embedded {n} linked file; {missing} missing: relink or update them first",
+                    "Embedded {n} linked files; {missing} missing: relink or update them first",
+                    &[("missing", &missing.to_string())],
+                )
+            }
+        } else if missing == 0 {
             crate::i18n::msg_n(n as u64, "Embedded {n} image", "Embedded {n} images", &[])
         } else {
             crate::i18n::msg_n(
@@ -1073,6 +1108,12 @@ fn groups(app: &VectorcraftApp) -> [Vec<(CommandRef, CommandState)>; 6] {
     let f = Facts::of(&cache.list, &selected);
     let o = &app.ui.links.options;
     let e = |id: &str, params: Value, a: Act, label: &str| entry(app, &f, id, params, a, label);
+    // View › Show Missing Links, also here: checked while the canvas marks them.
+    let marking = app.session.active().map(|st| st.show_missing_links);
+    let show_missing = (
+        CommandRef::with_params("view.showMissingLinks", json!({ "on": marking != Some(true) })),
+        CommandState::new().enabled(marking.is_some()).checked(marking == Some(true)).title(tl!("Show Missing Links")),
+    );
     [
         vec![
             e("ui.relinkDialog", json!({ "ids": f.all() }), Act::Relink, "Relink…"),
@@ -1097,6 +1138,7 @@ fn groups(app: &VectorcraftApp) -> [Vec<(CommandRef, CommandState)>; 6] {
             .chain([
                 option_entry("ui.links.linkInfo", Value::Null, o.info, "Show Link Info"),
                 option_entry("ui.links.dcs", Value::Null, o.dcs, "Show DCS Transparency Interactions"),
+                show_missing,
             ])
             .collect(),
     ]

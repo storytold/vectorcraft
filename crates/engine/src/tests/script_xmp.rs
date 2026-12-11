@@ -57,7 +57,7 @@ impl AsRef<Path> for Folder {
 /// A fresh folder for test `name`, with a `main` folder inside it for the script, by its real path.
 fn folder(name: &str) -> Folder {
     let guard = vectorcraft_testkit::TempDir::new(&format!("script-xmp-{name}"));
-    let base = std::fs::canonicalize(&*guard).unwrap();
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&*guard).unwrap());
     std::fs::create_dir_all(base.join("main")).unwrap();
     Folder { _guard: guard, path: base }
 }
@@ -729,7 +729,8 @@ fn a_temporary_file_starts_private() {
 }
 
 /// A replaced sidecar that had no access ACL takes none from its folder's default ACL, whose named
-/// users the sidecar's group bits would let in. (Skipped where `setfacl` or ACLs are missing.)
+/// users the sidecar's group bits would let in. The default ACL is set through its extended
+/// attribute, so the test runs where the `acl` tools are not installed.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_replaced_sidecar_takes_no_inherited_acl() {
@@ -741,11 +742,22 @@ fn a_replaced_sidecar_takes_no_inherited_acl() {
         &format!("var p = Folder.userData.fsName + '/a.xmp'; var f = new File(p); f.open('w'); f.write({PACKET:?}); f.close(); vc.log(p);"),
     );
     let path = PathBuf::from(log[0].as_str().unwrap());
-    let set = std::process::Command::new("setfacl").args(["-d", "-m", "u:nobody:rw"]).arg(path.parent().unwrap()).status();
-    if !set.is_ok_and(|s| s.success()) {
-        let _ = std::fs::remove_dir_all(base);
-        return;
+    let parent = path.parent().unwrap();
+    // `u::rw-,u:nobody:rw-,g::r--,m::rw-,o::r--` as the kernel's attribute: version 2, then tag,
+    // permissions and id per entry.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [(0x01u16, 6u16, u32::MAX), (0x02, 6, 65534), (0x04, 4, u32::MAX), (0x10, 6, u32::MAX), (0x20, 4, u32::MAX)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
     }
+    rustix::fs::setxattr(parent, "system.posix_acl_default", &acl, rustix::fs::XattrFlags::empty())
+        .unwrap_or_else(|e| panic!("setting the default ACL (the temporary folder's file system needs ACLs): {e}"));
+    let mut buf = vec![0u8; 4096];
+    let probe = parent.join("probe");
+    std::fs::write(&probe, b"").unwrap();
+    assert!(rustix::fs::getxattr(&probe, "system.posix_acl_access", &mut buf[..]).is_ok(), "a new file takes the default ACL");
+    std::fs::remove_file(&probe).unwrap();
     logged(
         &mut s,
         &base,
@@ -753,9 +765,11 @@ fn a_replaced_sidecar_takes_no_inherited_acl() {
          var m = x.getXMP(); m.setProperty(XMPConst.NS_DC, 'format', 'changed'); x.putXMP(m); x.closeFile();",
     );
     assert!(std::fs::read_to_string(&path).unwrap().contains("<dc:format>changed</dc:format>"));
-    let acl = std::process::Command::new("getfacl").args(["--omit-header", "--absolute-names"]).arg(&path).output().unwrap();
-    let acl = String::from_utf8_lossy(&acl.stdout);
-    assert!(!acl.contains("nobody"), "the replacement takes no ACL entry the sidecar lacked: {acl}");
+    assert_eq!(
+        rustix::fs::getxattr(&path, "system.posix_acl_access", &mut buf[..]),
+        Err(rustix::io::Errno::NODATA),
+        "the replacement takes no ACL entry the sidecar lacked"
+    );
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -811,5 +825,31 @@ fn a_safe_close_writes_only_through_a_temporary_file() {
     assert!(std::fs::read_to_string(&sidecar).unwrap().contains("<dc:format>changed</dc:format>"));
     let names: Vec<String> = std::fs::read_dir(base.join("picked")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(names, ["s.xmp"], "no other file is made");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// With `CLOSE_UPDATE_SAFELY`, a sidecar in the script's data folder, where the temporary file may
+/// be made, takes the packet through the temporary file, and no temporary file is left behind.
+/// On Windows the folder's real path carries the `\\?\` prefix.
+#[test]
+fn a_safe_close_in_the_data_folder_writes_the_packet() {
+    let base = folder("safedata");
+    let mut s = with_data(&base);
+    let log = logged(
+        &mut s,
+        &base,
+        &format!(
+            "var p = Folder.userData.fsName + '/d.xmp'; var f = new File(p); f.open('w'); f.write({PACKET:?}); f.close();\n\
+             var x = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_UPDATE);\n\
+             var m = x.getXMP(); m.setProperty(XMPConst.NS_DC, 'format', 'changed'); x.putXMP(m);\n\
+             try {{ x.closeFile(XMPConst.CLOSE_UPDATE_SAFELY); vc.log('closed'); }} catch (e) {{ vc.log(e.message); }} vc.log(p);"
+        ),
+    );
+    assert_eq!(log[0], json!("closed"));
+    let path = PathBuf::from(log[1].as_str().unwrap());
+    assert!(std::fs::read_to_string(&path).unwrap().contains("<dc:format>changed</dc:format>"));
+    let names: Vec<String> =
+        std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["d.xmp"], "no temporary file is left behind");
     let _ = std::fs::remove_dir_all(base);
 }

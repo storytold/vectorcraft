@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect, shapes};
 use vectorcraft_svg::{ExportOptions, export};
 
 /// A group of a red and a blue square with a green fill of its own (`below`: under the members).

@@ -31,7 +31,8 @@
 //! A fifth test reads the ECMAScript 2015 subset that `Options::es2015` covers (`let`, `const`,
 //! arrow functions, templates, default and rest parameters, classes, `super` and `new.target`,
 //! and from ECMAScript 2020 optional chains and `??`) without and with that option, and
-//! prints both counts; its failures with the option go to `es2015-failures.txt`. A sixth test runs
+//! prints both counts; its failures with the option, and the runs without it that panicked, go to
+//! `es2015-failures.txt`. A sixth test runs
 //! the module tests under `test/language/module-code`, `import` and `export` as modules, reading
 //! the fixture files they import from the suite, and as scripts for comparison; its failures as
 //! modules go to `module-failures.txt`.
@@ -41,6 +42,10 @@
 //! realms with [`Options::es2015`], each test whose feature tags are all in
 //! [`ES2015_COLLECTION_FEATURES`]; its failures go to `es2015-builtins-failures.txt`. It fails when
 //! the interpreter panics.
+//!
+//! A seventh test runs the tests under `test/built-ins/Proxy` and `test/built-ins/Reflect` whose
+//! feature tags are all in [`PROXY_REFLECT_FEATURES`], without and with `Options::es2015`, and
+//! prints both counts; its failures with the option go to `proxy-reflect-failures.txt`.
 //!
 //! Two more tests read the Annex B trees, where tests name any edition's section: one parses every
 //! test under `test/annexB/language/` without a feature tag the same way as the ES5 parse subset
@@ -52,8 +57,8 @@
 //! Another test runs the tests under `test/built-ins/Promise` in realms with `Options::es2015`:
 //! those whose feature tags name only `Promise`, `Promise.allSettled` and
 //! `Promise.prototype.finally`, whose code parses and uses only the built-ins present. `async` tests
-//! run with the suite's `doneprintHandle.js` and pass when they print the completion line. Its
-//! failures go to `promise-failures.txt`.
+//! run with the suite's `doneprintHandle.js` and pass when they print the completion line and no
+//! line that starts with the failure prefix. Its failures go to `promise-failures.txt`.
 //!
 //! Another test runs the tests of `Symbol`, `Object.getOwnPropertySymbols` and the iterators of
 //! arrays and strings (the folders [`SYMBOL_BUILT_INS`] names) in a realm with
@@ -469,7 +474,7 @@ fn uses_missing_builtin(lists: &[Vec<Token>], missing: &HashSet<&str>) -> bool {
     let strings_are_code = lists.iter().any(|tokens| runs_strings_as_code(tokens));
     lists.iter().flatten().any(|t| match &t.kind {
         TokenKind::Ident(name) => missing.contains(name.as_str()),
-        TokenKind::String(units) => {
+        TokenKind::String(units) | TokenKind::Template { cooked: units, .. } => {
             let text = String::from_utf16_lossy(units);
             missing.contains(text.as_str())
                 || (strings_are_code && text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|word| missing.contains(word)))
@@ -479,12 +484,12 @@ fn uses_missing_builtin(lists: &[Vec<Token>], missing: &HashSet<&str>) -> bool {
 }
 
 /// The tokens can run a string as code: they name `eval`, `Function` or a `constructor` property,
-/// as an identifier or as a string key (`this["eval"]`), called directly or through an alias.
+/// as an identifier or as a string or template key (`this["eval"]`), called directly or through an alias.
 /// `Function.prototype` alone does not count.
 fn runs_strings_as_code(tokens: &[Token]) -> bool {
     const RUNNERS: [&str; 3] = ["eval", "Function", "constructor"];
     tokens.iter().enumerate().any(|(i, t)| match &t.kind {
-        TokenKind::String(units) => RUNNERS.iter().any(|r| r.encode_utf16().eq(units.iter().copied())),
+        TokenKind::String(units) | TokenKind::Template { cooked: units, .. } => RUNNERS.iter().any(|r| r.encode_utf16().eq(units.iter().copied())),
         TokenKind::Ident(name) if name == "eval" || name == "constructor" => true,
         TokenKind::Ident(name) if name == "Function" => {
             let prototype = tokens.get(i + 1).is_some_and(|d| d.is_punct(Punct::Dot))
@@ -859,6 +864,15 @@ fn es2015_subset_runs() {
     handle.join().unwrap();
 }
 
+/// The runs that panicked, one line each with the setting of [`Options::es2015`], the test's path
+/// and its mode, taken from the failures without the option and with it.
+fn panic_lines(before: &str, after: &str) -> String {
+    [("without Options::es2015", before), ("with Options::es2015", after)]
+        .into_iter()
+        .flat_map(|(edition, failures)| failures.lines().filter(|l| l.ends_with(": PANIC")).map(move |l| format!("{edition}: {l}\n")))
+        .collect()
+}
+
 /// The counts of the ES2015 subset read with one setting of [`Options::es2015`].
 #[derive(Default)]
 struct Es2015Counts {
@@ -870,14 +884,26 @@ struct Es2015Counts {
     failures: String,
 }
 
+impl Es2015Counts {
+    /// The failures of the run with the option, then each run without it that panicked, marked
+    /// with `without`.
+    fn report(after: &Es2015Counts, before: &Es2015Counts, without: &str) -> String {
+        let mut report = after.failures.clone();
+        for line in before.failures.lines().filter(|l| l.ends_with(": PANIC")) {
+            report.push_str(&format!("{line} ({without})\n"));
+        }
+        report
+    }
+}
+
 /// Runs the ES2015 subset: the tests under `test/language/` in [`ES2015_FOLDERS`], under
 /// `test/built-ins/` in [`ES2015_BUILT_INS`] and those [`es2015_name_test`] picks, whose feature
 /// tags are all in [`ES2015_FEATURES`], and the tests elsewhere under `test/language/` with feature
 /// tags that are all in it. Negative parse tests must give a `SyntaxError`; the other tests run in a
 /// new realm after the harness, as [`run_tests`] runs them, skipping module and asynchronous tests
 /// and those that need a missing built-in. Each test is read twice, without and with
-/// [`Options::es2015`], and the counts of both are printed; the failures with it go to
-/// `es2015-failures.txt`.
+/// [`Options::es2015`], and the counts of both are printed; the failures with it, and the runs
+/// without it that panicked, go to `es2015-failures.txt`.
 fn run_es2015(dir: &Path) {
     let language = or_fail(inside(dir, "test/language"));
     assert!(language.is_dir(), "{} is not a test262 checkout", dir.display());
@@ -961,7 +987,7 @@ fn run_es2015(dir: &Path) {
     assert!(selected > 0, "no ES2015 tests under {}", language.display());
     let [before, after] = counts;
     let report = dir.join("es2015-failures.txt");
-    if let Err(e) = std::fs::write(&report, &after.failures) {
+    if let Err(e) = std::fs::write(&report, Es2015Counts::report(&after, &before, "without Options::es2015")) {
         println!("could not write {}: {e}", report.display());
     }
     let line = |c: &Es2015Counts| {
@@ -977,7 +1003,96 @@ fn run_es2015(dir: &Path) {
         line(&after),
         report.display()
     );
-    assert_eq!(before.panicked + after.panicked, 0, "the interpreter panicked; see {}", report.display());
+    assert_eq!(before.panicked + after.panicked, 0, "the interpreter panicked:\n{}", panic_lines(&before.failures, &after.failures));
+}
+
+/// The feature tags of the `Proxy` and `Reflect` tests [`run_proxy_reflect`] runs: the two
+/// objects and the forms [`Options::es2015`] reads. A test with any other tag (`Symbol`, `class`
+/// and the like) is counted as skipped.
+const PROXY_REFLECT_FEATURES: &[&str] =
+    &["Proxy", "Reflect", "Reflect.construct", "let", "const", "arrow-function", "template", "default-parameters", "rest-parameters"];
+
+#[test]
+fn proxy_and_reflect_run() {
+    let Some(dir) = suite_dir() else {
+        println!("test262 Proxy and Reflect: SKIPPED (no suite; run cargo xtask test262)");
+        return;
+    };
+    let handle = std::thread::Builder::new().stack_size(64 << 20).spawn(move || run_proxy_reflect(&dir)).unwrap();
+    handle.join().unwrap();
+}
+
+/// Runs the tests under `test/built-ins/Proxy` and `test/built-ins/Reflect` whose feature tags
+/// are all in [`PROXY_REFLECT_FEATURES`], each in a new realm after the harness as [`run_tests`]
+/// runs them, once without and once with [`Options::es2015`]. Module, asynchronous and negative
+/// parse tests, and those that need another missing built-in, are counted as skipped. The counts
+/// of both runs are printed, and the failures with the option go to `proxy-reflect-failures.txt`.
+fn run_proxy_reflect(dir: &Path) {
+    let harness = |name: &str| or_fail(inside(dir, &format!("harness/{name}")).and_then(|p| read_source(&p)));
+    let prelude = format!("{}\n{}\n", harness("assert.js"), harness("sta.js"));
+    let missing = missing_builtins(&[TEXT_BUILTINS, "Proxy Reflect"]);
+    let modern = Options { es2015: true, ..Options::default() };
+    let editions = [Options::default(), modern.clone()];
+    let mut counts = [RunCounts::default(), RunCounts::default()];
+    let (mut skipped, mut other_features) = (0usize, 0usize);
+    for folder in ["test/built-ins/Proxy", "test/built-ins/Reflect"] {
+        let root = or_fail(inside(dir, folder));
+        assert!(root.is_dir(), "{} is not a test262 checkout", dir.display());
+        for path in or_fail(test_files(&root)) {
+            let rel = path.strip_prefix(dir).unwrap_or(&path).display().to_string().replace('\\', "/");
+            let source = or_fail(read_source(&path));
+            let meta = meta(&source);
+            if !meta.features.iter().all(|f| PROXY_REFLECT_FEATURES.contains(&f.as_str())) {
+                other_features += 1;
+                continue;
+            }
+            let has = |flag: &str| meta.flags.iter().any(|f| f == flag);
+            let includes: String = meta.includes.iter().map(|i| harness(i) + "\n").collect();
+            if has("module")
+                || has("async")
+                || meta.negative_phase.as_deref() == Some("parse")
+                || needs_missing_builtin_in(&[&source, &includes], &missing, &modern)
+            {
+                skipped += 1;
+                continue;
+            }
+            for (options, counts) in editions.iter().zip(counts.iter_mut()) {
+                counts.tests += 1;
+                for &strict in modes(&meta) {
+                    let mode = if strict { "strict" } else { "sloppy" };
+                    let body = if has("raw") { source.clone() } else { format!("{prelude}{includes}{source}") };
+                    let script = if strict { format!("\"use strict\";\n{body}") } else { body };
+                    let negative_type = meta.negative_type.clone().filter(|_| meta.negative_phase.as_deref() == Some("runtime"));
+                    match std::panic::catch_unwind(|| run_one(&script, negative_type.as_deref(), options)) {
+                        Ok(Ok(())) => counts.passed += 1,
+                        Ok(Err(why)) => {
+                            counts.failed += 1;
+                            counts.failures.push_str(&format!("{rel} ({mode}): {why}\n"));
+                        }
+                        Err(_) => {
+                            counts.failed += 1;
+                            counts.panicked += 1;
+                            counts.failures.push_str(&format!("{rel} ({mode}): PANIC\n"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let [before, after] = counts;
+    assert!(after.tests > 0, "no Proxy or Reflect tests under {}", dir.display());
+    let report = dir.join("proxy-reflect-failures.txt");
+    if let Err(e) = std::fs::write(&report, &after.failures) {
+        println!("could not write {}: {e}", report.display());
+    }
+    println!(
+        "test262 Proxy and Reflect: without Options::es2015 {}; with it {}. Skipped {skipped} module, asynchronous, negative \
+         parse or missing-built-in tests and {other_features} tests with other feature tags. Failures: {}",
+        before.summary(),
+        after.summary(),
+        report.display()
+    );
+    assert_eq!(before.panicked + after.panicked, 0, "the interpreter panicked:\n{}", panic_lines(&before.failures, &after.failures));
 }
 
 /// The folders under `test/language/` whose module tests [`modules_run`] reads.
@@ -1236,23 +1351,26 @@ fn promise_builtins_run() {
 
 #[test]
 fn promise_async_completion_requires_an_exact_print_argument() {
-    assert!(run_promise_one("print('not Test262:AsyncTestComplete');", None, true).is_err());
-    assert!(run_promise_one("print('Test262:AsyncTestComplete suffix');", None, true).is_err());
-    assert!(run_promise_one("print('message', 'Test262:AsyncTestComplete');", None, true).is_ok());
-    assert!(run_promise_one("print('Test262:AsyncTestComplete');", None, true).is_ok());
+    let es2015 = Options { es2015: true, ..Options::default() };
+    assert!(run_promise_one("print('not Test262:AsyncTestComplete');", None, true, &es2015).is_err());
+    assert!(run_promise_one("print('Test262:AsyncTestComplete suffix');", None, true, &es2015).is_err());
+    assert!(run_promise_one("print('message', 'Test262:AsyncTestComplete');", None, true, &es2015).is_ok());
+    assert!(run_promise_one("print('Test262:AsyncTestComplete');", None, true, &es2015).is_ok());
 }
 
 #[test]
 fn promise_async_failure_checks_each_print_argument() {
-    assert!(run_promise_one("print('Test262:AsyncTestComplete', 'Test262:AsyncTestFailure: failed');", None, true).is_err());
-    assert!(run_promise_one("print('not Test262:AsyncTestFailure'); print('Test262:AsyncTestComplete');", None, true).is_ok());
+    let es2015 = Options { es2015: true, ..Options::default() };
+    assert!(run_promise_one("print('Test262:AsyncTestComplete', 'Test262:AsyncTestFailure: failed');", None, true, &es2015).is_err());
+    assert!(run_promise_one("print('not Test262:AsyncTestFailure'); print('Test262:AsyncTestComplete');", None, true, &es2015).is_ok());
 }
 
-/// Runs one Promise test with a global `print` that collects every argument. An `async` test
-/// needs an exact `Test262:AsyncTestComplete` argument and no `Test262:AsyncTestFailure` prefix.
-fn run_promise_one(script: &str, negative_type: Option<&str>, asynchronous: bool) -> Result<(), String> {
-    let options = Options { es2015: true, ..Options::default() };
-    let mut realm = Realm::with_options(options, Limits { fuel: 20_000_000, heap_bytes: 256 << 20, ..Limits::default() });
+/// Runs one test that may be asynchronous in a new realm made with `options` and a global `print`
+/// that collects every argument; an `async` test without a runtime negative needs an exact
+/// `Test262:AsyncTestComplete` argument and no `Test262:AsyncTestFailure` prefix, and one with a
+/// runtime negative must throw that error.
+fn run_promise_one(script: &str, negative_type: Option<&str>, asynchronous: bool, options: &Options) -> Result<(), String> {
+    let mut realm = Realm::with_options(options.clone(), Limits { fuel: 20_000_000, heap_bytes: 256 << 20, ..Limits::default() });
     let printed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let out = printed.clone();
     realm.define_function("print", move |args| {
@@ -1337,7 +1455,8 @@ fn run_promise(dir: &Path) {
             let body = if has("raw") { source.clone() } else { format!("{prelude}{includes}{source}") };
             let script = if strict { format!("\"use strict\";\n{body}") } else { body };
             let negative_type = meta.negative_type.clone().filter(|_| meta.negative_phase.as_deref() == Some("runtime"));
-            match std::panic::catch_unwind(|| run_promise_one(&script, negative_type.as_deref(), asynchronous)) {
+            let es2015 = Options { es2015: true, ..Options::default() };
+            match std::panic::catch_unwind(|| run_promise_one(&script, negative_type.as_deref(), asynchronous, &es2015)) {
                 Ok(Ok(())) => counts.passed += 1,
                 Ok(Err(why)) => {
                     counts.failed += 1;
@@ -1638,6 +1757,125 @@ fn run_tagged_tests(dir: &Path, root: &Path, missing: &HashSet<&str>, options: &
     counts
 }
 
+/// The folders under `test/language/` that hold tests of async functions and `await`.
+const ASYNC_FOLDERS: &[&str] = &["expressions/async-function", "statements/async-function", "expressions/await", "expressions/async-arrow-function"];
+
+/// The feature tags an async-function test may carry and still run: [`ES2015_FEATURES`],
+/// `async-functions` and `Promise`.
+const ASYNC_FEATURES: &[&str] = &["async-functions", "Promise"];
+
+#[test]
+fn async_functions_run() {
+    let Some(dir) = suite_dir() else {
+        println!("test262 async functions: SKIPPED (no suite; run cargo xtask test262)");
+        return;
+    };
+    let handle = std::thread::Builder::new().stack_size(64 << 20).spawn(move || run_async_functions(&dir)).unwrap();
+    handle.join().unwrap();
+}
+
+/// Runs the tests in [`ASYNC_FOLDERS`] whose feature tags are all in [`ES2015_FEATURES`] or
+/// [`ASYNC_FEATURES`], twice: with [`Options::es2015`] alone and with [`Options::es2017`]. Negative
+/// parse tests must not parse; the others run as [`run_promise`] runs them, `async` tests
+/// included, skipping module tests and those that need a missing built-in. Prints the counts of
+/// both and writes the failures with [`Options::es2017`], and the runs with [`Options::es2015`]
+/// alone that panicked, to `async-function-failures.txt`.
+fn run_async_functions(dir: &Path) {
+    let harness = |name: &str| or_fail(inside(dir, &format!("harness/{name}")).and_then(|p| read_source(&p)));
+    let prelude = format!("{}\n{}\n", harness("assert.js"), harness("sta.js"));
+    let done = harness("doneprintHandle.js");
+    let missing = missing_builtins(&[TEXT_BUILTINS, "Promise $DONE print"]);
+    let es2015 = Options { es2015: true, ..Options::default() };
+    let es2017 = Options { es2015: true, es2017: true, ..Options::default() };
+    let editions = [es2015, es2017.clone()];
+    let mut counts = [Es2015Counts::default(), Es2015Counts::default()];
+    let (mut selected, mut skipped, mut other_features) = (0usize, 0usize, 0usize);
+    for folder in ASYNC_FOLDERS {
+        let root = or_fail(inside(dir, &format!("test/language/{folder}")));
+        assert!(root.is_dir(), "{} is not a test262 checkout", dir.display());
+        for path in or_fail(test_files(&root)) {
+            let rel = path.strip_prefix(dir).unwrap_or(&path).display().to_string().replace('\\', "/");
+            let source = or_fail(read_source(&path));
+            let meta = meta(&source);
+            if meta.features.iter().any(|f| !ES2015_FEATURES.contains(&f.as_str()) && !ASYNC_FEATURES.contains(&f.as_str())) {
+                other_features += 1;
+                continue;
+            }
+            let has = |flag: &str| meta.flags.iter().any(|f| f == flag);
+            if has("module") || meta.negative_phase.as_deref() == Some("resolution") {
+                skipped += 1;
+                continue;
+            }
+            let asynchronous = has("async");
+            let expect_error = meta.negative_phase.as_deref() == Some("parse");
+            let mut includes: String = meta.includes.iter().map(|i| harness(i) + "\n").collect();
+            if asynchronous {
+                includes.push_str(&done);
+                includes.push('\n');
+            }
+            if !expect_error && needs_missing_builtin_in(&[&source, &includes], &missing, &es2017) {
+                skipped += 1;
+                continue;
+            }
+            selected += 1;
+            for (options, counts) in editions.iter().zip(counts.iter_mut()) {
+                for &strict in modes(&meta) {
+                    let mode = if strict { "strict" } else { "sloppy" };
+                    let outcome = if expect_error {
+                        let text = if strict { format!("\"use strict\";\n{source}") } else { source.clone() };
+                        if parse(&text, options).is_err() {
+                            counts.parse_passed += 1;
+                            continue;
+                        }
+                        counts.parse_failed += 1;
+                        "parsed; a SyntaxError was expected".to_string()
+                    } else {
+                        let body = if has("raw") { source.clone() } else { format!("{prelude}{includes}{source}") };
+                        let script = if strict { format!("\"use strict\";\n{body}") } else { body };
+                        let negative_type = meta.negative_type.clone().filter(|_| meta.negative_phase.as_deref() == Some("runtime"));
+                        match std::panic::catch_unwind(|| run_promise_one(&script, negative_type.as_deref(), asynchronous, options)) {
+                            Ok(Ok(())) => {
+                                counts.run_passed += 1;
+                                continue;
+                            }
+                            Ok(Err(why)) => {
+                                counts.run_failed += 1;
+                                why
+                            }
+                            Err(_) => {
+                                counts.run_failed += 1;
+                                counts.panicked += 1;
+                                "PANIC".to_string()
+                            }
+                        }
+                    };
+                    counts.failures.push_str(&format!("{rel} ({mode}): {outcome}\n"));
+                }
+            }
+        }
+    }
+    assert!(selected > 0, "no async-function tests under {}", dir.display());
+    let [before, after] = counts;
+    let report = dir.join("async-function-failures.txt");
+    if let Err(e) = std::fs::write(&report, Es2015Counts::report(&after, &before, "with Options::es2015 alone")) {
+        println!("could not write {}: {e}", report.display());
+    }
+    let line = |c: &Es2015Counts| {
+        format!(
+            "negative parse runs {} passed, {} failed; other runs {} passed, {} failed ({} panicked)",
+            c.parse_passed, c.parse_failed, c.run_passed, c.run_failed, c.panicked
+        )
+    };
+    println!(
+        "test262 async functions: {selected} tests. With Options::es2015 alone: {}. With Options::es2017: {}. Skipped {skipped} module \
+         or missing-built-in tests and {other_features} tests with other feature tags. Failures: {}",
+        line(&before),
+        line(&after),
+        report.display()
+    );
+    assert_eq!(before.panicked + after.panicked, 0, "the interpreter panicked; see {}", report.display());
+}
+
 /// `needs_missing_builtin` with `Map`, `Symbol` and `Set` missing.
 fn skips(sources: &[&str]) -> bool {
     let missing: HashSet<&str> = ["Map", "Symbol", "Set"].into_iter().collect();
@@ -1665,6 +1903,18 @@ fn a_source_that_does_not_tokenize_as_es2015_is_run_and_not_skipped() {
     assert!(!needs_missing_builtin_in(&[unreadable], &missing, &modern));
     // A missing built-in in another source still skips.
     assert!(needs_missing_builtin_in(&[unreadable, "var m = new Map();"], &missing, &modern));
+}
+
+#[test]
+fn a_missing_name_in_a_template_that_can_run_as_code_skips() {
+    let missing: HashSet<&str> = ["Map"].into_iter().collect();
+    let modern = Options { es2015: true, ..Options::default() };
+    assert!(needs_missing_builtin_in(&[r#"eval("new Map()");"#], &missing, &modern));
+    assert!(needs_missing_builtin_in(&["eval(`new Map()`);"], &missing, &modern));
+    // A template key names the runner, as a string key does.
+    assert!(needs_missing_builtin_in(&["this[`eval`](`new Map()`);"], &missing, &modern));
+    assert!(needs_missing_builtin_in(&[r#"var F = this[`Function`]; F("return new Map()")();"#], &missing, &modern));
+    assert!(!needs_missing_builtin_in(&["assert(true, `a Map`);"], &missing, &modern));
 }
 
 #[test]
@@ -1864,4 +2114,12 @@ fn a_file_over_the_limit_is_refused_before_it_is_read() {
     std::fs::File::create(&path).unwrap().set_len(4).unwrap();
     assert_eq!(read_source(&path), Ok("\0\0\0\0".to_string()));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_panic_without_the_option_is_named_with_its_test_and_mode() {
+    let before = "test/a.js (sloppy): PANIC\ntest/b.js (strict): expected 1\n";
+    let after = "test/c.js (strict): PANIC\n";
+    assert_eq!(panic_lines(before, after), "without Options::es2015: test/a.js (sloppy): PANIC\nwith Options::es2015: test/c.js (strict): PANIC\n");
+    assert_eq!(panic_lines("test/b.js (strict): expected 1\n", ""), "");
 }

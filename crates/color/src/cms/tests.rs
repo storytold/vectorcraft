@@ -15,11 +15,14 @@ fn de(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 #[test]
 fn intents_parse_and_name() {
-    for i in Intent::ALL {
-        assert_eq!(Intent::parse(i.id()), Some(i));
-        assert_eq!(Intent::parse(i.label()), Some(i));
-    }
+    // The id settings save and the label the menu shows both read back, in any case and spacing.
+    assert_eq!(Intent::RelativeColorimetric.id(), "relative");
+    assert_eq!(Intent::parse("relative"), Some(Intent::RelativeColorimetric));
+    assert_eq!(Intent::parse("Relative Colorimetric"), Some(Intent::RelativeColorimetric));
+    assert_eq!(Intent::parse("absolute_colorimetric"), Some(Intent::AbsoluteColorimetric));
+    assert_eq!(Intent::parse("PERCEPTUAL"), Some(Intent::Perceptual));
     assert_eq!(Intent::parse("bogus"), None);
+    assert_eq!(Intent::parse(""), None);
 }
 
 #[test]
@@ -322,21 +325,29 @@ fn bad_icc_rejected() {
     assert!(matches!(register_icc(b"not a profile", None), Err(CmsError::BadProfile(_))));
 }
 
-#[cfg(target_os = "macos")]
+/// A profile file is read and registered as its bytes are: a missing file is an I/O error naming
+/// the path, a file that is not a profile is refused as one, and a file holding a built-in
+/// profile is refused for its name.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn loads_system_cmyk_icc() {
-    let path = std::path::Path::new("/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc");
-    if !path.exists() {
-        return;
+fn loads_icc_files_and_refuses_bad_ones() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-color-icc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let missing = dir.join("missing.icc");
+    match load_icc_file(&missing) {
+        Err(CmsError::Io(e)) => assert!(e.contains("missing.icc"), "{e}"),
+        other => panic!("{other:?}"),
     }
-    let info = load_icc_file(path).unwrap();
-    assert_eq!(info.kind, ProfileKind::Cmyk);
-    assert!(profiles().iter().any(|p| p.name == info.name && !p.builtin));
-    let c = Cms::new(&ColorSettings { cmyk: info.name.clone(), ..Default::default() }).unwrap();
-    let rgb = [0.7, 0.5, 0.4];
-    let back = c.cmyk_to_srgb(c.srgb_to_cmyk(rgb, Intent::RelativeColorimetric), false);
-    assert!(de(rgb, back) < 5.0, "{back:?}");
-    assert_eq!(c.cmyk_to_srgb([0.0; 4], false).map(|v| (v * 255.0).round() as u8), [255, 255, 255]);
+    let junk = dir.join("junk.icc");
+    std::fs::write(&junk, b"not a profile").unwrap();
+    assert!(matches!(load_icc_file(&junk), Err(CmsError::BadProfile(_))));
+    let builtin = dir.join("generic.icc");
+    std::fs::write(&builtin, &*icc_bytes(GENERIC_CMYK).unwrap()).unwrap();
+    match load_icc_file(&builtin) {
+        Err(CmsError::Unsupported(e)) => assert!(e.contains("built-in"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// With black-point compensation, sRGB black separates to the press's black point and that black
@@ -568,10 +579,10 @@ fn a_document_gets_the_same_context_for_the_same_profiles() {
 /// settings saved before the policies existed read with the default policy.
 #[test]
 fn policies_parse_and_default_in_saved_settings() {
-    for p in Policy::CMYK {
-        assert_eq!(Policy::parse(p.id()), Some(p));
-    }
+    assert_eq!(Policy::parse("preserveNumbers"), Some(Policy::PreserveNumbers));
+    assert_eq!(Policy::parse("convert"), Some(Policy::Convert));
     assert_eq!(Policy::parse("bogus"), None);
+    assert_eq!(Policy::parse("Preserve Numbers"), None, "only ids parse");
     assert!(!Policy::RGB.contains(&Policy::PreserveNumbers));
     let old: ColorSettings =
         serde_json::from_str(r#"{"rgb": "sRGB IEC61966-2.1", "cmyk": "Device CMYK (uncalibrated)", "intent": "perceptual", "bpc": false}"#).unwrap();

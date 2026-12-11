@@ -354,7 +354,7 @@ fn shadow_over_square() -> Session {
 
 /// The colour `d` shows at (`x`, `y`), over white.
 fn colour_at(d: &vectorcraft_doc::Document, x: f64, y: f64) -> [u8; 3] {
-    let px = vectorcraft_render::Renderer::new().render_region(d, vectorcraft_geom::Rect::new(x, y, x + 1.0, y + 1.0), 1.0, true).pixels;
+    let px = vectorcraft_render::Renderer::new().render_region(d, craft_geom::Rect::new(x, y, x + 1.0, y + 1.0), 1.0, true).pixels;
     [px[0], px[1], px[2]]
 }
 

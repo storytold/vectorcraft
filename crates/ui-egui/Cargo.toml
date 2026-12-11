@@ -47,7 +47,7 @@ craft = { workspace = true, features = [
     "tracked",
     "window",
 ] }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-brush = { workspace = true }
@@ -63,8 +63,10 @@ vectorcraft-pdf = { workspace = true }
 vectorcraft-cad = { workspace = true }
 vectorcraft-eps = { workspace = true }
 vectorcraft-format = { workspace = true }
+# The Cut dialog's Send (src/dialogs/cut.rs): the send and its progress; the desktop adds the ports below.
+vectorcraft-cut = { workspace = true }
 egui = { workspace = true, features = ["bytemuck", "default_fonts", "monochrome_emoji_fonts"] }
-# With egui's `bytemuck`: copies rendered rasters into egui images whole (`canvas::color_image`).
+# With egui's `bytemuck`: hands rendered rasters to egui images in their own buffers (`canvas::color_image_owned`).
 # `default_fonts`: egui 0.37 makes its bundled faces opt-in, and a dependency's dev-features do not
 # reach our tests; `theme::install_fonts` starts from `FontDefinitions::default()`, which is empty
 # without them (production would lay out tofu, and the no-interface-fonts tests would bind nothing).
@@ -74,14 +76,24 @@ craft-image-codecs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+# Unpacks the interface language catalogs, which build.rs stores Brotli-compressed (src/i18n.rs).
+# Pure Rust, builds for wasm32, and already in Cargo.lock through craft-i18n.
+brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
+# The digest of a document file's bytes as a save streams them (`src/io/save.rs`), the same SHA-256
+# the file watcher takes. Already in Cargo.lock.
+sha2 = { version = "0.10", default-features = false }
 
 # Floating panels open in OS windows of their own on the desktop; on the web they stay in the page.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The folder picker and the updater are native only (`craft/Cargo.toml`: rfd and getrandom have no wasm build).
-craft = { workspace = true, features = ["dialogs", "update"] }
+# Agents in the open window (`src/agents.rs`): the ArtCraft Launcher's switch, the link host with its control
+# server and the Agents page of Preferences (`automation-agents`), and the default agent folder (`control-agents`).
+craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "control-agents"] }
 # The local date and time the status bar's Date and Time readout shows (`chrono::Local`). Already in
 # Cargo.lock with the time-zone crates `clock` uses.
 chrono = { workspace = true, features = ["clock"] }
+# The USB, serial, network and file ports the Cut dialog's Send sends a job through.
+vectorcraft-cut = { workspace = true, features = ["device"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The status bar's Date and Time readout reads the page's clock with this crate in the web build. It
@@ -95,17 +107,39 @@ web-time = "1"
 rustix = { workspace = true, features = ["std", "process"] }
 
 [dev-dependencies]
-# `Fixture` and the stories sit behind craft-ui's `testing` feature.
-craft = { workspace = true, features = ["ui-testing"] }
+# DWG files for the DXF Import Options tests, written from DXF by craft-dwg.
+craft-dwg = { workspace = true }
+# The path operation errors the untranslated-message report lists.
+craft-pathops = { workspace = true }
+# `Fixture` and the stories sit behind craft-ui's `testing` feature, and the updater's
+# `settle_for_tests` behind `screen-testing`.
+craft = { workspace = true, features = ["ui-testing", "screen-testing"] }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 egui_extras = { workspace = true }
 vectorcraft-apischema = { workspace = true }
 vectorcraft-testkit = { workspace = true }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 wat = { workspace = true }
+# Compresses bad catalogs for the i18n unpacking tests.
+brotli = { version = "9", default-features = false, features = ["std"] }
 
 [build-dependencies]
 serde_json = { workspace = true }
 toml = "1"
+# Compresses the interface language catalogs (src/i18n/*.tsv); already in Cargo.lock through craft-i18n.
+brotli = { version = "9", default-features = false, features = ["std"] }
+
+# The files of other crates that this crate's tests read, for CI's test selection.
+[package.metadata.craft]
+reads = [
+    "crates/engine/src/cmd/addons/cutting/banner.rs",
+    "crates/plugins/tests/fixtures/desaturate.wasm",
+    "docs/control-protocol.md",
+    "docs/mcp.md",
+    "packaging/macos/nightly-lib.sh",
+    "packaging/macos/nightly_plist.py",
+]

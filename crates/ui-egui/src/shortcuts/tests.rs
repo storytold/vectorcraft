@@ -23,6 +23,12 @@ fn press(key: Key, m: Modifiers) -> Vec<egui::Event> {
     vec![egui::Event::ModifiersChanged(m), egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: m }]
 }
 
+/// A press of logical `key` over physical `physical`, with `m` held: a layout that reports `+` while the key is `=`.
+fn tap_over(key: Key, physical: Key, m: Modifiers) -> Vec<egui::Event> {
+    let event = |pressed| egui::Event::Key { key, physical_key: Some(physical), pressed, repeat: false, modifiers: m };
+    vec![egui::Event::ModifiersChanged(m), event(true), event(false), egui::Event::ModifiersChanged(Modifiers::NONE)]
+}
+
 /// A press and release of `key` with `m` held.
 fn tap(key: Key, m: Modifiers) -> Vec<egui::Event> {
     let mut v = press(key, m);
@@ -80,6 +86,33 @@ fn idle(app: &mut VectorcraftApp, ctx: &egui::Context, n: usize) {
     }
 }
 
+/// A focused document canvas must use the app's artboard fit, whose zoom may exceed 100%.
+#[test]
+fn command_zero_fits_the_active_artboard_when_the_canvas_has_focus() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 120, "height": 80, "artboards": 2})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
+    let ctx = ready(&mut app);
+    app.view_mut().unwrap().artboard = 1;
+
+    app.run("view.fitArtboard", json!({})).unwrap();
+    idle(&mut app, &ctx, 12);
+    let fitted = app.view().unwrap();
+    let (zoom, center) = (fitted.zoom, fitted.center);
+    assert!(zoom > 1.0, "this artboard has room to grow past actual size: {zoom}");
+
+    app.run("view.setZoom", json!({"zoom": 50})).unwrap();
+    idle(&mut app, &ctx, 12);
+    focus_canvas(&mut app, &ctx);
+    assert!(app.view().unwrap().zoom < 1.0);
+    key_frame(&mut app, &ctx, tap(Key::Num0, cmd()));
+    idle(&mut app, &ctx, 12);
+
+    let fitted = app.view().unwrap();
+    assert!((fitted.zoom - zoom).abs() < 1e-6, "shortcut zoom {} should match the menu fit {zoom}", fitted.zoom);
+    assert_eq!(fitted.center, center, "fit the active artboard, not the whole document");
+}
+
 /// An app with a 200 × 200 document whose window has drawn its first frame, which builds the keymap the shortcut
 /// commands edit.
 fn new_app() -> VectorcraftApp {
@@ -93,6 +126,19 @@ fn app_with_a_selected_rectangle() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 30})).unwrap();
+    ready(&mut app);
+    app
+}
+
+/// An app with two squares made into a selected blend, whose Blend Options dialog previews on the canvas.
+fn app_with_a_blend() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+    for x in [0, 200] {
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+    }
+    app.session.execute("select.all", &json!({})).unwrap();
+    app.session.execute("object.blend.make", &json!({"smooth": true})).unwrap();
     ready(&mut app);
     app
 }
@@ -207,6 +253,18 @@ fn editing_hi() -> (VectorcraftApp, u64) {
     let mut app = new_app();
     let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
     edit(&mut app, 2, 2);
+    (app, id)
+}
+
+/// [`editing_hi`] in the window of `ctx`, which a test can reuse for a new app at each step, after the frames
+/// [`typing_ready`] runs.
+fn editing_hi_in(ctx: &egui::Context) -> (VectorcraftApp, u64) {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    key_frame(&mut app, ctx, vec![]);
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+    edit(&mut app, 2, 2);
+    idle(&mut app, ctx, 2);
     (app, id)
 }
 
@@ -367,6 +425,31 @@ fn tool_keys_choose_their_tools() {
     }
 }
 
+/// E with the Extend Path tool and no drag cycles the tool's shape; with another tool E still chooses Free Transform.
+#[test]
+fn e_with_the_extend_path_tool_cycles_its_shape_without_a_drag() {
+    let press_e = |tool: &str| {
+        let mut app = new_app();
+        let ctx = ready(&mut app);
+        app.select_tool(tool);
+        focus_canvas(&mut app, &ctx);
+        assert!(!app.session.tool_busy());
+        key_frame(&mut app, &ctx, typed(Key::E, Modifiers::NONE, "e"));
+        app
+    };
+    let app = press_e("selection");
+    assert_eq!(app.session.tool_id(), "freeTransform", "E's shortcut with a tool that does not use E");
+
+    let extend = vectorcraft_tools::addons::extend_path::ID;
+    let mut app = press_e(extend);
+    assert_eq!(app.session.tool_id(), extend, "E is the tool's key");
+    assert_eq!(app.session.tool_options()["mode"], "bezier", "E cycles straight to bezier");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    key_frame(&mut app, &ctx, typed(Key::E, Modifiers::NONE, "e"));
+    assert_eq!(app.session.tool_options()["mode"], "arc", "a second E cycles on");
+}
+
 /// A tool bound to a key that types nothing, a panel and a command, and a held Cmd+= zooms on.
 #[test]
 fn shortcuts_run_tools_panels_and_commands() {
@@ -417,6 +500,33 @@ fn the_blend_tool_shortcut_finishes_the_blend() {
     click(&mut app, 220.0);
     assert!(app.session.tool_busy(), "the second rectangle is a new first pick");
     assert_eq!(app.session.active().unwrap().doc.layers, layers, "no blend was made");
+}
+
+/// Cmd+= and Cmd+- navigate while a tool waits for its next pick, without ending the pick.
+#[test]
+fn zoom_keys_work_while_a_tool_waits_for_its_next_pick() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut app = new_app();
+    for x in [0, 200] {
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 40, "height": 40})).unwrap();
+    }
+    app.select_tool("blend");
+    let click = |app: &mut VectorcraftApp, x: f64| {
+        let v = app.view_info();
+        app.session.pointer(&PointerEvent::new(PointerKind::Down, x, 20.0), v).unwrap();
+        app.session.pointer(&PointerEvent::new(PointerKind::Up, x, 20.0), v).unwrap();
+    };
+    click(&mut app, 20.0);
+    assert!(app.session.tool_busy(), "the first rectangle is picked");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let before = zoom(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::Equals, cmd()));
+    assert!(zoom(&mut app) > before, "Cmd+= zooms while the pick waits");
+    assert!(app.session.tool_busy(), "and the pick survives");
+    key_frame(&mut app, &ctx, tap(Key::Minus, cmd()));
+    assert!(zoom(&mut app) < before + 1e-9, "Cmd+- zooms out");
+    assert!(app.session.tool_busy(), "the pick still waits");
 }
 
 /// P pressed between clicks ends the path being drawn; the next click starts a new path.
@@ -573,6 +683,146 @@ fn chords_run_their_commands() {
         frame(&mut app, row.events);
         assert!((row.check)(&mut app), "{}: {}", row.name, app.ui.status);
     }
+}
+
+/// Zoom In and Zoom Out bring the selected object to the middle, through the keyboard as through the menu.
+#[test]
+fn zoom_to_selection_centres_the_selection_from_the_keyboard() {
+    let mut app = app_with_a_selected_rectangle();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let selected = app.selection_box().unwrap().center();
+    key_frame(&mut app, &ctx, tap(Key::Equals, cmd()));
+    assert_eq!(app.view().unwrap().center, selected, "Ctrl+= brings the selection to the middle");
+}
+
+/// A Superscript rebound away from Cmd+Shift+= does not zoom when it is unavailable.
+#[test]
+fn a_custom_superscript_chord_does_not_zoom() {
+    let mut app = app_with_a_selected_rectangle();
+    bind(&mut app, "type.superscript", "Cmd+Shift+9");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let before = zoom(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::Num9, cmd() | Modifiers::SHIFT));
+    assert_eq!(zoom(&mut app), before, "Cmd+Shift+9 reports Superscript unavailable instead of zooming");
+}
+
+/// Removing Zoom In's Cmd+Shift+= stops the Superscript fallback from zooming; ordinary Cmd+= still zooms.
+///
+/// A layout that reports Shift+`=` as logical `Plus` is the ordinary `Cmd+=` press to craft-keymap
+/// (`Layout::candidates`): the Shift only types the character, so that press keeps its primary binding and is not the
+/// removed shifted alias. This test drives the shifted chord itself.
+#[test]
+fn removing_zoom_in_shifted_shortcut_stops_the_superscript_fallback() {
+    let mut app = app_with_a_selected_rectangle();
+    bind(&mut app, "view.zoomIn", "Cmd+=");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let before = zoom(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::Equals, cmd() | Modifiers::SHIFT));
+    assert_eq!(zoom(&mut app), before, "Cmd+Shift+= does not zoom when Zoom In no longer binds it");
+    key_frame(&mut app, &ctx, tap(Key::Equals, cmd()));
+    assert!(zoom(&mut app) > before, "ordinary Cmd+= still zooms");
+}
+
+/// Keyboard Shortcuts shows Superscript's fixed Cmd+Shift+= default even with a shape selected.
+#[test]
+fn keyboard_shortcuts_shows_superscript_with_a_shape_selected() {
+    let mut app = app_with_a_selected_rectangle();
+    ready(&mut app);
+    let row = listed(&mut app, "type.superscript").into_iter().find(|(id, _)| id == "type.superscript");
+    assert_eq!(row.expect("Superscript is listed").1, json!("Cmd+Shift+="));
+}
+
+/// Cmd+= still zooms while a dialog keeps the document canvas open for its preview.
+#[test]
+fn zoom_keys_work_while_a_dialog_holds_the_canvas_open() {
+    let mut app = app_with_a_blend();
+    let ctx = ready(&mut app);
+    app.run("ui.blendOptions", json!({})).unwrap();
+    idle(&mut app, &ctx, 3);
+    assert!(app.any_dialog_open(), "Blend Options is open");
+    let before = zoom(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::Equals, cmd()));
+    assert!(zoom(&mut app) > before, "Cmd+= zooms while the dialog holds the canvas open");
+}
+
+/// Cmd+= does not zoom while a dialog covers the canvas: with nothing selected Blend Options sets the defaults and
+/// has nothing to preview.
+#[test]
+fn zoom_keys_do_not_work_while_a_dialog_covers_the_canvas() {
+    let mut app = app_with_a_selected_rectangle();
+    let ctx = ready(&mut app);
+    app.run("select.none", json!({})).unwrap();
+    app.run("ui.blendOptions", json!({})).unwrap();
+    idle(&mut app, &ctx, 3);
+    assert!(app.any_dialog_open(), "Blend Options is open");
+    let before = zoom(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::Equals, cmd()));
+    assert_eq!(zoom(&mut app), before, "a covered canvas does not zoom");
+}
+
+/// Cmd+- zooms out and brings the selected object to the middle, with the canvas focused.
+#[test]
+fn zoom_out_centres_the_selection_from_the_keyboard() {
+    let mut app = app_with_a_selected_rectangle();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let selected = app.selection_box().unwrap().center();
+    key_frame(&mut app, &ctx, tap(Key::Minus, cmd()));
+    assert_eq!(app.view().unwrap().center, selected, "Ctrl+- brings the selection to the middle");
+}
+
+/// Cmd+Shift+= brings the selected object to the middle too, with the canvas focused.
+#[test]
+fn zoom_to_selection_centres_the_selection_from_the_shifted_plus() {
+    let mut app = app_with_a_selected_rectangle();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let selected = app.selection_box().unwrap().center();
+    key_frame(&mut app, &ctx, tap(Key::Equals, cmd() | Modifiers::SHIFT));
+    assert_eq!(app.view().unwrap().center, selected, "Ctrl+Shift+= brings the selection to the middle");
+}
+
+/// Cmd+Shift+= is Superscript while type is selected, not Zoom In.
+#[test]
+fn ctrl_shift_equals_superscripts_selected_type() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let before = app.view().unwrap().center;
+    key_frame(&mut app, &ctx, tap(Key::Equals, cmd() | Modifiers::SHIFT));
+    {
+        let st = app.session.active().unwrap();
+        let node = st.doc.node(NodeId(id)).unwrap();
+        let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("the text object") };
+        assert!(matches!(text.runs[0].style.position, vectorcraft_doc::CharPosition::Superscript(_)), "Ctrl+Shift+= superscripts selected type");
+    }
+    assert_eq!(app.view().unwrap().center, before, "and does not zoom");
+}
+
+/// A saved `Cmd++` (the recorder's spelling of Shift+`=`) keeps its priority over Superscript with type selected.
+#[test]
+fn a_saved_plus_shortcut_runs_before_superscript() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let mut overrides = craft::keymap::Overrides::new();
+    assert!(overrides.insert("view.fitAll", vec!["Cmd++".to_string()]));
+    app.shortcut_overrides = std::sync::Arc::new(overrides);
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    app.run("view.setZoom", json!({"zoom": 37.0})).unwrap();
+    key_frame(&mut app, &ctx, tap_over(Key::Plus, Key::Equals, cmd() | Modifiers::SHIFT));
+    idle(&mut app, &ctx, 2);
+    let st = app.session.active().unwrap();
+    let node = st.doc.node(NodeId(id)).unwrap();
+    let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("the text object") };
+    assert!(!matches!(text.runs[0].style.position, vectorcraft_doc::CharPosition::Superscript(_)), "Fit All keeps the saved Cmd++");
+    assert!(app.view().unwrap().fit_zoom.is_some(), "Fit All ran, not Zoom In");
 }
 
 /// `+` zooms in however it is typed, and `-` zooms out.
@@ -901,22 +1151,33 @@ fn alt_chords_type_special_characters_while_editing_text() {
         return;
     }
     let mut wrong = vec![];
+    // A new app for each chord, all in one window.
+    let ctx = crate::testing::ui_context();
     for (key, shift, own, character) in ALT_CHARACTER_CHORDS {
         for typed in [None, Some(own), Some(own.to_uppercase().as_str())] {
-            let (mut app, id) = editing_hi();
-            let ctx = typing_ready(&mut app);
+            let (mut app, id) = editing_hi_in(&ctx);
             key_frame(&mut app, &ctx, alt_press(key, shift, typed));
             let case = format!("{key:?} shift={shift} text={typed:?}");
             let text = text_and_layers(&mut app, id).0;
             if text != format!("Hi{character}") {
                 wrong.push(format!("{case}: text = {text:?}"));
-                continue;
+            } else {
+                app.session.execute("edit.undo", &json!({})).unwrap();
+                let undone = text_and_layers(&mut app, id).0;
+                if undone != "Hi" {
+                    wrong.push(format!("{case}: after Undo = {undone:?}"));
+                }
             }
-            app.session.execute("edit.undo", &json!({})).unwrap();
-            let undone = text_and_layers(&mut app, id).0;
-            if undone != "Hi" {
-                wrong.push(format!("{case}: after Undo = {undone:?}"));
-            }
+            // The window keeps a key held from one app to the next: the release makes the next chord a new press.
+            let m = if shift { Modifiers::ALT | Modifiers::SHIFT } else { Modifiers::ALT };
+            key_frame(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: m },
+                    egui::Event::ModifiersChanged(Modifiers::NONE),
+                ],
+            );
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -972,6 +1233,82 @@ fn alt_chords_outside_text_editing_type_nothing() {
             key_frame(&mut app, &ctx, alt_press(key, shift, None));
         }
         assert_eq!(text_and_layers(&mut app, id).0, "Hi", "{tool}");
+    }
+}
+
+/// A digit's press or release with Alt held, from the keypad (`keypad`) or the top row.
+fn alt_digit(digit: usize, keypad: bool, pressed: bool) -> egui::Event {
+    const DIGITS: [Key; 10] = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+    const KEYPAD: [Key; 10] =
+        [Key::Numpad0, Key::Numpad1, Key::Numpad2, Key::Numpad3, Key::Numpad4, Key::Numpad5, Key::Numpad6, Key::Numpad7, Key::Numpad8, Key::Numpad9];
+    let physical_key = Some(if keypad { KEYPAD[digit] } else { DIGITS[digit] });
+    egui::Event::Key { key: DIGITS[digit], physical_key, pressed, repeat: false, modifiers: Modifiers::ALT }
+}
+
+/// Alt held, `digits` typed on the keypad or the top row, Alt released: one frame each.
+fn alt_digits(digits: &[usize], keypad: bool) -> Vec<Vec<egui::Event>> {
+    let mut frames = vec![vec![egui::Event::ModifiersChanged(Modifiers::ALT)]];
+    frames.extend(digits.iter().map(|&d| vec![alt_digit(d, keypad, true), alt_digit(d, keypad, false)]));
+    frames.push(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    frames
+}
+
+/// On Windows and Linux only the keypad digits type an Alt code: while type is edited, Alt with keypad 0131 types `ƒ`
+/// (Windows-1252), and Alt with the same top-row digits, none of which the Type tool claims, types no code.
+#[test]
+fn only_keypad_digits_type_an_alt_code() {
+    for os in [craft::host::target::Os::Windows, craft::host::target::Os::Linux] {
+        for (keypad, expected) in [(false, "Hi"), (true, "Hi\u{0192}")] {
+            let (mut app, id) = editing_hi();
+            let ctx = crate::testing::ui_context();
+            craft::ui::testing::windows::set_os(&ctx, os);
+            idle(&mut app, &ctx, 2);
+            for events in alt_digits(&[0, 1, 3, 1], keypad) {
+                key_frame(&mut app, &ctx, events);
+            }
+            idle(&mut app, &ctx, 1);
+            assert_eq!(text_and_layers(&mut app, id).0, expected, "{os:?}, keypad {keypad}");
+        }
+    }
+}
+
+/// On Windows and Linux a shortcut of Alt and a top-row digit runs its command; Alt with the keypad digit types an
+/// Alt code instead.
+#[test]
+fn alt_and_a_top_row_digit_runs_its_shortcut() {
+    for os in [craft::host::target::Os::Windows, craft::host::target::Os::Linux] {
+        for (keypad, runs) in [(false, true), (true, false)] {
+            let mut app = app_with_shortcut("paint.default", "Alt+5");
+            app.session.execute("paint.setFill", &json!({"color": "#336699"})).unwrap();
+            let ctx = crate::testing::ui_context();
+            craft::ui::testing::windows::set_os(&ctx, os);
+            idle(&mut app, &ctx, 2);
+            for events in alt_digits(&[5], keypad) {
+                key_frame(&mut app, &ctx, events);
+            }
+            idle(&mut app, &ctx, 1);
+            let fill = crate::panels::current_paints(&app).0.color().map(|c| c.to_hex());
+            assert_eq!(fill.as_deref() != Some("#336699"), runs, "{os:?}, keypad {keypad}: fill {fill:?}, {}", app.ui.status);
+        }
+    }
+}
+
+/// While type is edited on Windows and Linux, Alt with keypad 0233 types `é` even though the Type tool claims Alt+2 for
+/// `™`: the keypad 2 is a digit of the code and types no `™`. Alt with the top-row 2 still types `™`.
+#[test]
+fn a_keypad_code_with_a_claimed_digit_types_its_character() {
+    for os in [craft::host::target::Os::Windows, craft::host::target::Os::Linux] {
+        for (digits, keypad, expected) in [(&[0, 2, 3, 3][..], true, "Hi\u{00E9}"), (&[2][..], false, "Hi\u{2122}")] {
+            let (mut app, id) = editing_hi();
+            let ctx = crate::testing::ui_context();
+            craft::ui::testing::windows::set_os(&ctx, os);
+            idle(&mut app, &ctx, 2);
+            for events in alt_digits(digits, keypad) {
+                key_frame(&mut app, &ctx, events);
+            }
+            idle(&mut app, &ctx, 1);
+            assert_eq!(text_and_layers(&mut app, id).0, expected, "{os:?}, keypad {keypad}, digits {digits:?}");
+        }
     }
 }
 
@@ -1149,6 +1486,24 @@ fn selected_vertical_area_and_path_type_use_vertical_spacing_chords() {
     }
 }
 
+/// #5258: Ctrl/Cmd+arrow nudges the selection by a tenth of the keyboard increment, and Shift+Ctrl/Cmd+arrow by one
+/// increment, one undo step each.
+#[test]
+fn command_arrows_nudge_by_a_tenth_of_the_keyboard_increment() {
+    let mut app = new_app();
+    let id = app.session.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let x0 = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap().x0;
+    let ctx = ready(&mut app);
+    let before = undo_len(&app);
+    for (m, x, n) in [(cmd(), 20.1, 1), (cmd() | Modifiers::SHIFT, 21.1, 2), (Modifiers::NONE, 22.1, 3)] {
+        key_frame(&mut app, &ctx, tap(Key::ArrowRight, m));
+        assert!((x0(&app) - x).abs() < 1e-9, "{m:?}: {}", x0(&app));
+        assert_eq!(undo_len(&app), before + n, "{m:?}");
+    }
+}
+
 /// Alt+arrows step a selected type object instead of copying it; a rectangle with Alt is copied.
 #[test]
 fn alt_arrows_step_selected_type_object() {
@@ -1313,7 +1668,7 @@ fn brackets_size_the_blob_brush_and_the_eraser() {
         key_frame(&mut app, &ctx, vec![text("]")]);
         key_frame(&mut app, &ctx, vec![text("]")]);
         assert_eq!(size(&mut app), before + 2.0, "{tool}");
-        // Option-8 types `[` on a Turkish Mac keyboard, so the step runs on a macOS shell: elsewhere Alt+digit starts an Alt code.
+        // Option-8 types `[` on a Turkish Mac keyboard, so the step runs on a macOS shell.
         let mac = crate::testing::ui_context();
         craft::ui::testing::windows::set_os(&mac, craft::host::target::Os::Mac);
         key_frame(&mut app, &mac, vec![]);
@@ -1381,8 +1736,8 @@ fn live_paint_bucket_takes_only_plain_arrows_for_swatches() {
 /// Up steps the corner kind only while a corner widget is pressed; otherwise the window nudges.
 #[test]
 fn a_plain_up_nudges_unless_a_corner_widget_is_pressed() {
+    use craft_geom::shapes::CornerKind;
     use vectorcraft_doc::{LiveShape, NodeKind};
-    use vectorcraft_geom::shapes::CornerKind;
     use vectorcraft_tools::{PointerEvent, PointerKind};
     let mut app = new_app();
     let id =
@@ -1437,7 +1792,7 @@ fn shift_arrows_step_a_pressed_blend_widget_by_ten() {
     let view = app.view_info();
     let ctx = ready(&mut app);
     let st = app.session.active().unwrap();
-    let at = BlendWidget::of(&st.doc, &st.selection, view.zoom, vectorcraft_geom::Vec2::new(0.0, -1.0))[0].at;
+    let at = BlendWidget::of(&st.doc, &st.selection, view.zoom, craft_geom::Vec2::new(0.0, -1.0))[0].at;
     app.session.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), view).unwrap();
     key_frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::SHIFT));
     assert_eq!(shift(&app), 10.0, "Shift+Up steps by ten");
@@ -1797,6 +2152,9 @@ fn a_heavy_filter_plugin_runs_from_its_shortcut_as_from_its_menu_item() {
     // the key is still running when Cancel stops it, however long the frames take.
     let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
     app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs).build());
+    // The clock stands still: the run's progress window, which opens once the run is old enough
+    // and takes the keys, stays closed however slowly the frames run.
+    app.now_override = Some(0.0);
     app.session.allow_plugin_grants_from_requests();
     app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
     let (at_once, asks) = ("test.UI.heavy_filter-at-once", "test.UI.heavy_filter-asks");

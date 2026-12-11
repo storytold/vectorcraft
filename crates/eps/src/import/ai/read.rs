@@ -123,6 +123,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::{AnchorKind, FillRule, PathData};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect};
 use vectorcraft_color::gradient::Gradient;
 use vectorcraft_color::swatch::Swatch;
@@ -132,7 +133,6 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, ColorMode, CustomArrowhead, Dash, Document, FillLayer, ImageBlob, ImageObject, Knockout, LayerColor,
     LineCap, LineJoin, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PatternDef, StrokeLayer, Unit,
 };
-use vectorcraft_geom::{AnchorKind, FillRule, PathData};
 
 use super::super::ate::CANVAS_CENTRE;
 use super::super::graphics::HAIRLINE;
@@ -245,9 +245,13 @@ pub struct Structure {
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
     /// `%%Creator` is [`crate::ai_editing::CREATOR_TEXT`]).
     pub symbols_own_size: bool,
-    /// The objects by their XML id (`AI10_ArtUID`), a text object by its slot's id: `None` for an
-    /// id two objects have.
+    /// The objects by their XML id (`AI10_ArtUID`), a text object by its slot's id, and the slot of
+    /// a story's first frame by the story's XML id (`AI11_StoryUID`): `None` for an id two objects
+    /// have.
     pub xml_ids: HashMap<String, Option<NodeId>>,
+    /// The group of a styled text object and its look, by the text object's slot id. The group,
+    /// not the type in it, is hidden or locked where the text object was.
+    pub text_looks: HashMap<NodeId, NodeId>,
     /// The objects the variable library binds to its variables, by their XML ids: the importer
     /// binds those it keeps.
     pub bindings: Vec<BindingRef>,
@@ -664,8 +668,9 @@ struct Reader<'a> {
     ruler_guides: HashMap<NodeId, (Point, Point)>,
     /// Legacy compound member groups, even when followed by the generic `9 () XW` marker.
     compound_groups: HashSet<NodeId>,
-    /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look.
-    text_looks: HashSet<NodeId>,
+    /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look, each
+    /// with the text object's slot id.
+    text_looks: HashMap<NodeId, NodeId>,
     /// Objects followed by samples of the pen (`(…) Xt n XD`), which aren't read: such an object
     /// whose style has a Calligraphic brush that varies with the pen keeps its drawn look (see
     /// [`Self::style_marker`]).
@@ -708,6 +713,9 @@ struct Reader<'a> {
     xml_ids: HashMap<String, Option<NodeId>>,
     /// The bytes of the ids in `xml_ids`.
     xml_id_bytes: usize,
+    /// The story of each first-frame text slot that has a story XML id, by the slot's id: it tells
+    /// the story's other copy from another object with that id.
+    story_slots: HashMap<NodeId, u32>,
     /// The artboard's size and centre in files without artboards or crop marks.
     art_size: Option<(f64, f64)>,
     template_center: Option<(f64, f64)>,
@@ -911,7 +919,7 @@ impl<'a> Reader<'a> {
             looks: HashSet::new(),
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
-            text_looks: HashSet::new(),
+            text_looks: HashMap::new(),
             pen_samples: HashSet::new(),
             group_ended: false,
             mesh_ended: false,
@@ -937,6 +945,7 @@ impl<'a> Reader<'a> {
             type_clips: HashMap::new(),
             xml_ids: HashMap::new(),
             xml_id_bytes: 0,
+            story_slots: HashMap::new(),
             art_size: None,
             template_center: None,
             legacy_ai: false,

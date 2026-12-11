@@ -417,7 +417,7 @@ fn spiral_decay_is_normalized_for_active_and_inactive_tools_and_preferences() {
 
 #[test]
 fn legacy_spiral_decay_preferences_report_the_ratio_drawn_after_reopening() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     use vectorcraft_tools::{PointerEvent, PointerKind};
 
     // Older versions saved 100–150, although their geometry already capped the ratio at 0.9999.
@@ -696,5 +696,57 @@ fn a_parametric_shape_kind_and_its_values_set_together() {
         let e = set(&mut s, json!({"kind": "ring", "a": 1.0})).unwrap_err();
         assert!(e.contains("`a`"), "{e}");
         assert_eq!(s.tool_options_of("parametricShape")["kind"], json!("star"), "a refused call sets nothing");
+    }
+}
+
+/// The Shape Builder picks colors from the color swatches by default: a fresh session, and saved
+/// preferences that hold other Shape Builder options but no `pickColorFrom`, give `swatches`.
+/// Preferences saved without `toolSettingsVersion` read a saved `artwork` as `swatches` once and
+/// are then written with the version, so a later `artwork` is kept. A saved `swatches` is kept.
+#[test]
+fn shape_builder_pick_color_from_defaults_to_swatches_and_migrates_a_saved_artwork_once() {
+    let mut s = session();
+    select(&mut s, "shapeBuilder");
+    assert_eq!(s.tool_options()["pickColorFrom"], json!("swatches"), "a fresh session");
+    select(&mut s, "selection");
+    assert_eq!(s.prefs.to_json()["toolSettingsVersion"], json!(1), "stored settings are written with the version");
+    let load = |version: Option<u32>, saved: &Value| {
+        let mut prefs = Prefs::default().to_json();
+        prefs["toolSettings"] = json!({ "shapeBuilder": saved });
+        let fields = prefs.as_object_mut().unwrap();
+        match version {
+            Some(v) => fields.insert("toolSettingsVersion".into(), json!(v)),
+            None => fields.remove("toolSettingsVersion"),
+        };
+        let mut next = session();
+        next.apply_prefs(serde_json::from_str(&prefs.to_string()).unwrap());
+        next
+    };
+    for (version, saved, want) in [
+        (None, json!({"highlightFill": false}), "swatches"),
+        (None, json!({"pickColorFrom": "artwork"}), "swatches"),
+        (None, json!({"pickColorFrom": "swatches"}), "swatches"),
+        (Some(1), json!({"pickColorFrom": "artwork"}), "artwork"),
+        (Some(1), json!({"pickColorFrom": "swatches"}), "swatches"),
+        (Some(1), json!({"highlightFill": false}), "swatches"),
+    ] {
+        let mut next = load(version, &saved);
+        assert_eq!(next.prefs.tool_settings_version, 1, "the version is written: {version:?} {saved}");
+        select(&mut next, "shapeBuilder");
+        assert_eq!(next.tool_options()["pickColorFrom"], json!(want), "saved {version:?} {saved}");
+        select(&mut next, "selection");
+        assert_eq!(next.prefs.tool_settings["shapeBuilder"]["pickColorFrom"], json!(want), "stored again: {version:?} {saved}");
+    }
+    // Artwork picked after the update, or in a session that started without saved settings, is
+    // kept at the next launch.
+    for mut next in [load(None, &json!({"pickColorFrom": "artwork"})), session()] {
+        select(&mut next, "shapeBuilder");
+        next.set_tool_option("pickColorFrom", &json!("artwork"));
+        select(&mut next, "selection");
+        let saved_text = serde_json::to_string(&next.prefs).unwrap();
+        let mut later = session();
+        later.apply_prefs(serde_json::from_str(&saved_text).unwrap());
+        select(&mut later, "shapeBuilder");
+        assert_eq!(later.tool_options()["pickColorFrom"], json!("artwork"), "picked after the update: {saved_text}");
     }
 }

@@ -39,7 +39,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     fields.set("limitTo", limit.clone());
     fields.set(OPENING, FieldValue::Json(json!({"uid": document, "reverts": reverts, "colors": colors})));
     let rows = vec![Param::new("limitTo", field_label(tl!("Limit to Library:")), ParamKind::choice(options, Some(limit)))];
-    let dialog = hosted(&ctx, KIND, tl!("Recolor with Preset"), fields, rows, false);
+    let dialog = hosted(&ctx, KIND, tl!("Recolor with Preset"), fields, rows, false, None);
     // Recolor Artwork takes the dialog's place; when it cannot open, this dialog stays.
     let ok = |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         let Some(FieldValue::Json(opening)) = answer.fields.get(OPENING) else { return Err("the Recolor with Preset target is missing".into()) };

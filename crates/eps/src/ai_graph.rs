@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
+use craft_geom::{Affine, Rect};
 use kurbo::{PathSeg, Point};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
@@ -21,7 +22,6 @@ use vectorcraft_doc::{
     MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, TickLength, ValueAxisSide,
 };
 use vectorcraft_effects::stroke;
-use vectorcraft_geom::{Affine, Rect};
 
 use crate::ps;
 
@@ -438,9 +438,9 @@ fn draws_axes(art: &Node, plot: Rect) -> bool {
 pub(crate) mod sample {
     use std::sync::Arc;
 
+    use craft_geom::{PathData, Point, Rect, shapes};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Document, GraphKind, GraphSpec, Node, PieSort, TickLength, ValueAxisSide};
-    use vectorcraft_geom::{PathData, Point, Rect, shapes};
 
     use super::Appearance;
 
@@ -748,8 +748,8 @@ mod tests {
     /// of other proportions and an open path are not.
     #[test]
     fn markers_are_squares_and_bands_are_not() {
-        use vectorcraft_geom::shapes;
-        let node = |p: vectorcraft_geom::PathData| Node::path(NodeId(1), p, Appearance::default());
+        use craft_geom::shapes;
+        let node = |p: craft_geom::PathData| Node::path(NodeId(1), p, Appearance::default());
         assert!(square(&node(shapes::rectangle(Rect::new(10.0, 10.0, 15.0, 15.0)))), "a 5 pt marker");
         assert!(!square(&node(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 13.0)))), "a band along a level line");
         let mut diamond = kurbo::BezPath::new();
@@ -758,13 +758,13 @@ mod tests {
         diamond.line_to((10.0, 5.0));
         diamond.line_to((5.0, 10.0));
         diamond.close_path();
-        assert!(!square(&node(vectorcraft_geom::PathData::from_bezpath(&diamond))), "a rotated square");
+        assert!(!square(&node(craft_geom::PathData::from_bezpath(&diamond))), "a rotated square");
         let mut open = kurbo::BezPath::new();
         open.move_to((0.0, 0.0));
         for p in [(5.0, 0.0), (5.0, 5.0), (0.0, 5.0), (0.0, 1.0)] {
             open.line_to(p);
         }
-        assert!(!square(&node(vectorcraft_geom::PathData::from_bezpath(&open))), "an open path");
+        assert!(!square(&node(craft_geom::PathData::from_bezpath(&open))), "an open path");
     }
 
     /// A table's cells go fifteen to a record, with one string at most in each.

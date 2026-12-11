@@ -10,6 +10,10 @@
 //! - The web host then starts again with new graphics and a new egui context, handing it the same
 //!   app. The app notices the new context and makes everything it uploaded to the old one again:
 //!   its fonts and theme, the canvas, and every texture cache ([`TexCache`]).
+//! - The desktop host can't give the window a new device. egui-wgpu hears of the loss through the
+//!   same callback and keeps the lost device's surfaces when the window closes, since releasing a
+//!   swapchain that still holds a frame the lost device couldn't present panics in the graphics
+//!   driver layer (#6374).
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,6 +124,7 @@ impl VectorcraftApp {
             self.ime_context.end_viewport(ctx.viewport_id());
             self.canvas.texture = None;
             self.canvas.key = None;
+            self.canvas.isolation_frame = None;
         }
         self.context = tag;
     }
@@ -135,16 +140,16 @@ thread_local! {
 pub(crate) fn doc_image(size_px: [usize; 2], build: impl FnOnce(f64, f64) -> Option<vectorcraft_doc::Document>) -> Option<egui::ColorImage> {
     let (w, h) = (size_px[0] as f64, size_px[1] as f64);
     let doc = build(w, h)?;
-    let img = RENDERER.with(|r| r.borrow_mut().render_region(&doc, vectorcraft_geom::Rect::new(0.0, 0.0, w, h), 1.0, false));
-    Some(crate::canvas::color_image(&img))
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(&doc, craft_geom::Rect::new(0.0, 0.0, w, h), 1.0, false));
+    Some(crate::canvas::color_image_owned(img))
 }
 
 /// `region` of `doc` rendered on white, its longest side `px` pixels (artboard and page
 /// thumbnails).
-pub(crate) fn region_image(doc: &vectorcraft_doc::Document, region: vectorcraft_geom::Rect, px: u32) -> egui::ColorImage {
+pub(crate) fn region_image(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32) -> egui::ColorImage {
     let scale = f64::from(px) / region.width().max(region.height()).max(1.0);
-    let img = RENDERER.with(|r| r.borrow_mut().render_region(doc, region, scale, true));
-    crate::canvas::color_image(&img)
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(doc, region, scale, true));
+    crate::canvas::color_image_owned(img)
 }
 
 #[cfg(test)]

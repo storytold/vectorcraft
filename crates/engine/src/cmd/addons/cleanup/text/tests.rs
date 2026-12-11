@@ -1,9 +1,9 @@
 //! Artwork Cleanup's text tools: pieces stay where their glyphs were drawn and keep their styles,
 //! each command is one undo step and refuses cleanly when there is nothing to do.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Justify, NodeId, NodeKind, TextKind, TextObject};
-use vectorcraft_geom::Point;
 
 use crate::{EngineError, Session};
 

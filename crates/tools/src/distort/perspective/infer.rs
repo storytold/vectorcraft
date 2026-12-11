@@ -9,9 +9,9 @@
 //! [`Axis::Z`] from the origin, so a plane through it lies at the point's coordinate along the
 //! plane's normal.
 
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_geom::Point;
 
 use super::widget::PlaneTargets;
 use super::{Axis, DOC_KEY, PerspectiveGrid, Plane, attachment};
@@ -225,8 +225,8 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use crate::{Mods, PointerEvent, PointerKind, Tool, ToolKey};
+    use craft_geom::Rect;
     use vectorcraft_doc::Selection;
-    use vectorcraft_geom::Rect;
 
     fn grid() -> PerspectiveGrid {
         PerspectiveGrid::preset(2, Rect::new(0.0, 0.0, 800.0, 600.0))
@@ -270,7 +270,7 @@ mod tests {
         let (d, cell) = (Document::new(800.0, 600.0), g.cell);
         let on = g.to_page(Plane::Right, Point::new(2.0 * cell, cell)).unwrap();
         let mid = g.to_page(Plane::Right, Point::new(2.5 * cell, 1.5 * cell)).unwrap();
-        assert!(g.infer_at(&d, on + vectorcraft_geom::Vec2::new(2.0, 0.0), 3.0, PlaneTargets::ALL).is_some());
+        assert!(g.infer_at(&d, on + craft_geom::Vec2::new(2.0, 0.0), 3.0, PlaneTargets::ALL).is_some());
         assert!(g.infer_at(&d, mid, 3.0, PlaneTargets::ALL).is_none(), "the middle of a cell is no intersection");
         assert!(g.infer_at(&d, on, 3.0, PlaneTargets { anchors: true, gridlines: false }).is_none());
         assert!(g.infer_at(&d, on, f64::NAN, PlaneTargets::ALL).is_none());
@@ -318,7 +318,7 @@ mod tests {
         // A group on the right wall holding one small square, a corner in the middle of a cell.
         let at = g.to_page(Plane::Right, Point::new(2.5 * g.cell, 1.5 * g.cell)).unwrap();
         let (layer, group, square) = (d.layers[0].id, d.alloc_id(), d.alloc_id());
-        let mut path = Node::path(square, vectorcraft_geom::shapes::rectangle(Rect::new(at.x, at.y, at.x + 2.0, at.y + 2.0)), Default::default());
+        let mut path = Node::path(square, craft_geom::shapes::rectangle(Rect::new(at.x, at.y, at.x + 2.0, at.y + 2.0)), Default::default());
         path.visible = false;
         let mut art = Node::group(group, vec![std::sync::Arc::new(path)]);
         super::super::set_attachment(&mut art, Plane::Right, 0.0);
@@ -337,7 +337,7 @@ mod tests {
         d.insert(
             Some(layer),
             0,
-            Node::path(square, vectorcraft_geom::shapes::rectangle(Rect::new(at.x, at.y, at.x + 2.0, at.y + 2.0)), Default::default()),
+            Node::path(square, craft_geom::shapes::rectangle(Rect::new(at.x, at.y, at.x + 2.0, at.y + 2.0)), Default::default()),
         )
         .unwrap();
         assert!(g.infer_at(&d, at, 0.5, anchors).is_none(), "not in perspective");

@@ -133,7 +133,7 @@ fn nib_line(d: &mut Document, x: f64, paint: vectorcraft_color::Paint, brushed: 
     if brushed {
         look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
     }
-    let line = vectorcraft_geom::shapes::line((x, 40.0).into(), (x, 60.0).into());
+    let line = craft_geom::shapes::line((x, 40.0).into(), (x, 60.0).into());
     vectorcraft_doc::Node::path(d.alloc_id(), line, look)
 }
 
@@ -186,7 +186,7 @@ fn a_chosen_artboard_s_svg_keeps_nested_brush_art_but_not_unpainted_or_clipped_a
     // A clipping group whose clip, far left of the artboard, holds a brushed line just off it.
     let mut clip = Node::path(
         d.alloc_id(),
-        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x0 - 100.0, 40.0, x0 - 90.0, 60.0)),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(x0 - 100.0, 40.0, x0 - 90.0, 60.0)),
         vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0),
     );
     if let NodeKind::Path { clipping, .. } = &mut clip.kind {
@@ -199,8 +199,7 @@ fn a_chosen_artboard_s_svg_keeps_nested_brush_art_but_not_unpainted_or_clipped_a
     let mut compounds = vec![];
     for own in [false, true] {
         let member = nib_line(&mut d, x, black(), true);
-        let mut compound =
-            Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(member)], rule: vectorcraft_geom::FillRule::NonZero });
+        let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(member)], rule: craft_geom::FillRule::NonZero });
         compound.appearance = nib_line(&mut d, x, black(), own).appearance;
         compounds.push(d.insert(Some(layer), 0, compound).unwrap());
     }
@@ -218,10 +217,10 @@ fn a_chosen_artboard_s_svg_keeps_nested_brush_art_but_not_unpainted_or_clipped_a
 fn art_over_an_artboard_reads_the_symbol_list_once() {
     let mut d = Document::new(100.0, 100.0);
     let square = |d: &mut Document, side: f64| {
-        let r = vectorcraft_geom::Rect::new(-side, -side, side, side);
+        let r = craft_geom::Rect::new(-side, -side, side, side);
         let ap =
             vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
-        Arc::new(Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), ap))
+        Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), ap))
     };
     for i in 0..2000 {
         let art = square(&mut d, 0.5);
@@ -233,7 +232,7 @@ fn art_over_an_artboard_reads_the_symbol_list_once() {
     // Twenty rows of 15: the first ten over the artboard, the rest below it.
     let ids: Vec<_> = (0..300)
         .map(|i| {
-            let xf = vectorcraft_geom::Affine::translate((f64::from(i % 15) * 6.0 + 5.0, f64::from(i / 15) * 10.0 + 5.0));
+            let xf = craft_geom::Affine::translate((f64::from(i % 15) * 6.0 + 5.0, f64::from(i / 15) * 10.0 + 5.0));
             let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf });
             n.appearance.effects.push(vectorcraft_doc::Effect {
                 id: "stylize.dropShadow".into(),

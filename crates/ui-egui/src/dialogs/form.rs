@@ -46,6 +46,7 @@ fn own_rows(kind: &str) -> &'static [&'static str] {
     match kind {
         // The grids' Reference Point is their 9-point locator.
         "rectangularGrid" | "polarGrid" => &["reference"],
+        "polygon" | "star" => &["edgeLength"],
         _ => &[],
     }
 }
@@ -129,7 +130,7 @@ pub(crate) fn grid_params(kind: &str, fields: &Map<String, Value>, units: Length
                 // Shear's Axis Angle is the axis while the Angle axis is chosen, and keeps its value otherwise.
                 if (kind, key) == ("shear", "axisAngle") { row.enabled_when("axis", "angle") } else { row }
             } else if let Some((low, high)) = skew_ends(kind, key) {
-                let max = vectorcraft_geom::shapes::GRID_SKEW_MAX;
+                let max = craft_geom::shapes::GRID_SKEW_MAX;
                 Param::new(key, label(tl!("Skew:")), ParamKind::range(-max, max, number, SliderScale::Linear))
                     .unit(UnitKind::Percent)
                     .marks_labelled([(-max, low.to_owned()), (max, high.to_owned())])

@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -245,6 +245,62 @@ fn replace_keeps_the_transform_and_the_stacking_place() {
     assert!(close(b.atan2(a).to_degrees(), -30.0), "{:?}", im.xf);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(top_children(&s)[0].id.0, first.as_u64().unwrap(), "one undo step brings the old image back");
+}
+
+/// `image.info` reads a PNG's colour mode from its header without decoding its pixels: a grayscale
+/// PNG whose compressed pixel data is unreadable still says Grayscale. The Control bar asks again
+/// after every step of a drag, so a decode there redid a large image's whole decode each step.
+#[test]
+fn image_color_mode_reads_the_header_without_decoding_the_pixels() {
+    let raw: Vec<u8> = (0..64u32 * 64).map(|i| (i * 7 % 251) as u8).collect();
+    let gray = craft_image_codecs::Image::from_raw(64, 64, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let mut png = craft_image_codecs::encode(&gray, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    assert_eq!(cmd::place::color_mode(&png), "Grayscale");
+    // Each IDAT chunk's data zeroed (an invalid zlib stream) under a correct CRC.
+    let mut at = 8;
+    let mut idat = 0;
+    while at + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+        if &png[at + 4..at + 8] == b"IDAT" {
+            png[at + 8..at + 8 + len].fill(0);
+            let crc = crc32fast::hash(&png[at + 4..at + 8 + len]);
+            png[at + 8 + len..at + 12 + len].copy_from_slice(&crc.to_be_bytes());
+            idat += 1;
+        }
+        at += 12 + len;
+    }
+    assert!(idat > 0, "the PNG has pixel data");
+    assert!(craft_image_codecs::decode(&png).is_err(), "the pixels no longer decode");
+    assert_eq!(cmd::place::color_mode(&png), "Grayscale", "the header alone gives the colour mode");
+}
+
+/// The colour mode read from a file's header is the one its decoded pixels have, in every format
+/// and channel layout the codecs write.
+#[test]
+fn image_color_mode_from_the_header_matches_the_decoded_pixels() {
+    use craft_image_codecs::{ChannelLayout as L, Format as F};
+    let decoded = |bytes: &[u8]| match craft_image_codecs::decode(bytes).map(|i| i.layout()) {
+        Ok(L::Gray | L::GrayA) => "Grayscale",
+        Ok(L::Cmyk | L::CmykA) => "CMYK",
+        Ok(_) => "RGB",
+        Err(e) => panic!("the written file decodes: {e}"),
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut checked = 0;
+    for format in [F::Png, F::Jpeg, F::Tiff, F::Gif, F::Bmp, F::WebP] {
+        for layout in [L::Gray, L::GrayA, L::Rgb, L::Rgba, L::Cmyk] {
+            let n = 16 * 16 * layout.channels();
+            let raw: Vec<u8> = (0..n).map(|i| (i * 13 % 256) as u8).collect();
+            let img = craft_image_codecs::Image::from_raw(16, 16, layout, craft_image_codecs::SampleType::U8, raw).unwrap();
+            let Ok(bytes) = craft_image_codecs::encode(&img, format, &craft_image_codecs::EncodeOptions::default()) else { continue };
+            let want = decoded(&bytes);
+            assert_eq!(cmd::place::color_mode(&bytes), want, "{format:?} written from {layout:?}");
+            seen.insert(want);
+            checked += 1;
+        }
+    }
+    assert!(checked >= 12, "{checked} files written");
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["CMYK", "Grayscale", "RGB"]);
 }
 
 #[test]
@@ -1174,6 +1230,132 @@ fn a_queue_of_3_with_click_drag_and_esc_places_2() {
     assert_eq!(s.doc().unwrap().history.undo.len(), 2, "one undo step per placement");
 }
 
+/// HP-GL cursor clicks keep native path sizes and canvas limits; drags fit every page.
+#[test]
+fn hpgl_cursor_click_keeps_native_size_and_drag_keeps_every_page() {
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27));
+    let entry = file("pages.plt", pages.as_bytes());
+    let mut direct = session();
+    let r = direct.execute("file.place", &entry).unwrap();
+    let group = node(&direct, &r["ids"][0]);
+    let native_width = group.children().unwrap()[0].visual_bounds().unwrap().width();
+    assert!((native_width - 708_661.0).abs() < 2.0);
+
+    for drag in [false, true] {
+        let mut s = session();
+        let queued = s.execute("file.place.queue", &json!({"files": [entry]})).unwrap();
+        assert_eq!(queued["count"], 1);
+        let view = ViewInfo::default();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 10.0, 10.0), view).unwrap();
+        let x = if drag { 1010.0 } else { 10.0 };
+        if drag {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, 10.0), view).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, x, 10.0), view).unwrap();
+        let st = s.doc().unwrap();
+        let group = st.doc.node(st.selection.objects[0]).unwrap();
+        let children = group.children().unwrap();
+        assert_eq!(children.len(), if drag { 27 } else { 25 });
+        for child in children {
+            assert!(matches!(child.kind, NodeKind::Path { .. }));
+            let b = child.visual_bounds().unwrap();
+            assert!([b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD));
+            if drag {
+                assert!(b.width() < native_width);
+            } else {
+                assert!(close(b.width(), native_width), "{b:?}");
+            }
+        }
+        if drag {
+            let b = group.visual_bounds().unwrap();
+            let height = 1000.0 * queued["files"][0]["height"].as_f64().unwrap() / queued["files"][0]["width"].as_f64().unwrap();
+            assert!(close(b.x0, 10.0) && close(b.y0, 10.0) && close(b.width(), 1000.0) && close(b.height(), height), "{b:?}");
+        }
+    }
+}
+
+/// A headless click of the place cursor shows the notes of the HP-GL plot it places, as the
+/// `warnings` that `file.place` returns for the pages it leaves out at the canvas edge.
+#[test]
+fn hpgl_cursor_click_reports_canvas_edge_warning() {
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27));
+    let mut entry = file("pages.plt", pages.as_bytes());
+    let mut s = session();
+    let queued = s.execute("file.place.queue", &json!({"files": [entry]})).unwrap();
+    let w = queued["files"][0]["width"].as_f64().unwrap();
+    let h = queued["files"][0]["height"].as_f64().unwrap();
+
+    entry["at"] = json!([10.0 + w / 2.0, 10.0 + h / 2.0]);
+    let result = session().execute("file.place", &entry).unwrap();
+    let warnings = result["warnings"].as_array().unwrap();
+    assert!(!warnings.is_empty(), "{result}");
+    let expected = warnings.iter().map(|warning| warning.as_str().unwrap()).collect::<Vec<_>>().join("; ");
+
+    let view = ViewInfo::default();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 10.0, 10.0), view).unwrap();
+    let requests = s.pointer(&PointerEvent::new(PointerKind::Up, 10.0, 10.0), view).unwrap();
+    assert!(requests.contains(&UiRequest::Status(expected)), "{requests:?}");
+}
+
+/// A plot detected by content keeps native path sizes when clicked without a file extension.
+#[test]
+fn extensionless_hpgl_cursor_click_keeps_native_size() {
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27));
+    let entry = file("pages", pages.as_bytes());
+    let mut direct = session();
+    let r = direct.execute("file.place", &entry).unwrap();
+    let native_width = node(&direct, &r["ids"][0]).children().unwrap()[0].visual_bounds().unwrap().width();
+
+    let mut s = session();
+    let queued = s.execute("file.place.queue", &json!({"files": [entry]})).unwrap();
+    assert_eq!(queued["count"], 1);
+    assert_eq!(queued["files"][0]["format"], "hpgl");
+    let view = ViewInfo::default();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 10.0, 10.0), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 10.0, 10.0), view).unwrap();
+    let st = s.doc().unwrap();
+    let group = st.doc.node(st.selection.objects[0]).unwrap();
+    let children = group.children().unwrap();
+    assert_eq!(children.len(), 25);
+    for child in children {
+        assert!(matches!(child.kind, NodeKind::Path { .. }));
+        assert!(close(child.visual_bounds().unwrap().width(), native_width));
+    }
+}
+
+/// Only HP-GL clicks replace their rectangle with its center and preserve other parameters.
+#[test]
+fn hpgl_cursor_click_params_use_at_only_for_plot_clicks() {
+    for key in ["path", "name"] {
+        for (name, format, hpgl) in [
+            ("pages.plt", None, true),
+            ("pages.HPGL", None, true),
+            ("pages.hgl", None, true),
+            ("pages.hpg", None, true),
+            ("pages.png", None, false),
+            ("pages", Some("hpgl"), true),
+            ("pages.plt", Some("png"), false),
+        ] {
+            for clicked in [false, true] {
+                let mut p = json!({"rect": [10, 20, 30, 40], "link": false, "at": [1, 2]});
+                p[key] = json!(name);
+                p[vectorcraft_tools::place::CLICK] = json!(clicked);
+                p[vectorcraft_tools::place::SOURCE_INDEX] = json!(3);
+                if let Some(format) = format {
+                    p[vectorcraft_tools::place::FORMAT] = json!(format);
+                }
+                let mut expected = p.clone();
+                if clicked && hpgl {
+                    expected.as_object_mut().unwrap().remove("rect");
+                    expected["at"] = json!([25.0, 40.0]);
+                }
+                cmd::place::hpgl_cursor_click_at_full_size(&mut p);
+                assert_eq!(p, expected, "{name}, format: {format:?}, clicked: {clicked}");
+            }
+        }
+    }
+}
+
 /// A place cursor loaded within automation roots places its files within them, even on a later
 /// click outside any roots (the person at the keyboard's): a queued file outside the roots, or
 /// one it links to, is not read then. One loaded outside any roots places as before.
@@ -1230,7 +1412,7 @@ fn a_click_of_the_place_cursor_asks_the_frontend_to_place_the_file_when_asked_to
     assert_eq!(s.tool_options()["names"], json!(["b.png"]), "the cursor goes on to the next file");
     // The frontend consumes the private source identity before placing the file.
     let mut p = p.clone();
-    for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK] {
+    for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
         p.as_object_mut().unwrap().remove(key);
     }
     s.execute("file.place", &p).unwrap();

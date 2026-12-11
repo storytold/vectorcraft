@@ -10,16 +10,17 @@
 // framework crates' layout (racheck-fw); none of them is imported anywhere else in the app yet.
 use std::borrow::Cow;
 
-use craft::behavior::{DisplayOrder, IconId, ItemSource, Selection, SelectionChange};
+use craft::behavior::{DisplayOrder, IconId, ItemSource, Selection, SelectionChange, keyed};
 use craft::color_ui::ui::{ChannelRow, ColorPanelMode, HarmonyWheel};
 use craft::theme::variant::Tone;
 use craft::theme::{ModelValues, Rgba, Srgba};
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::{SwatchSpacing, SwatchTable};
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, Entry, Gap, LabelScheme, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::form::FieldGroup;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize};
-use craft::ui::menu::PanelRow;
+use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::Notice;
 use craft::ui::pickers::Select;
 use craft::ui::primitives::IconSpec;
@@ -299,29 +300,32 @@ fn sliders(ui: &mut Ui, d: &mut Draft, mode_pick: &mut Option<ColorPanelMode>, h
         .filter(|h| h.sel == d.sel && h.color == color && h.values.model == model_of(mode))
         .map_or_else(|| values_in(&color, mode), |h| h.values);
     let mut set: Option<ModelValues> = None;
-    for (n, &(letter, lo, hi)) in channels(mode).iter().enumerate() {
-        let value = shown.values.get(n).copied().map_or(0.0, f64::from);
-        let track: Vec<_> = (0..TRACK_STOPS)
-            .map(|i| {
-                let mut probe = shown;
-                if let Some(x) = probe.values.get_mut(n) {
-                    *x = (lo + (hi - lo) * i as f64 / (TRACK_STOPS - 1) as f64) as f32;
+    // One group gives the rows' letters one column, so the rails start at the same x.
+    FieldGroup::new(mode_label(mode)).labels(LabelScheme::Inspector).gap(Gap::Tight).show(ui, |ui, _| {
+        for (n, &(letter, lo, hi)) in channels(mode).iter().enumerate() {
+            let value = shown.values.get(n).copied().map_or(0.0, f64::from);
+            let track: Vec<_> = (0..TRACK_STOPS)
+                .map(|i| {
+                    let mut probe = shown;
+                    if let Some(x) = probe.values.get_mut(n) {
+                        *x = (lo + (hi - lo) * i as f64 / (TRACK_STOPS - 1) as f64) as f32;
+                    }
+                    srgba(&color_of_values(&probe))
+                })
+                .collect();
+            let rule = super::whole_steps(lo..=hi);
+            let Some(row) = ChannelRow::new(letter, Bind::given(value), rule).short(letter).track(track).show(ui) else { continue };
+            for event in row.events {
+                if let Some(&nv) = event.value().filter(|v| v.is_finite()) {
+                    let mut next = set.take().unwrap_or(shown);
+                    if let Some(x) = next.values.get_mut(n) {
+                        *x = nv.clamp(lo, hi) as f32;
+                    }
+                    set = Some(next);
                 }
-                srgba(&color_of_values(&probe))
-            })
-            .collect();
-        let rule = super::whole_steps(lo..=hi);
-        let Some(row) = ChannelRow::new(letter, Bind::given(value), rule).short(letter).track(track).show(ui) else { continue };
-        for event in row.events {
-            if let Some(&nv) = event.value().filter(|v| v.is_finite()) {
-                let mut next = set.take().unwrap_or(shown);
-                if let Some(x) = next.values.get_mut(n) {
-                    *x = nv.clamp(lo, hi) as f32;
-                }
-                set = Some(next);
             }
         }
-    }
+    });
     if let Some(values) = set {
         d.set_selected(color_of_values(&values));
         if let Some(&color) = d.colors.get(d.sel) {
@@ -592,43 +596,44 @@ fn my_themes(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else if rows.is_empty() {
         Notice::new(Tone::Neutral, tl!("No matches.")).show(ui);
     } else {
-        let names: Vec<String> = rows.iter().map(|(n, _)| n.clone()).collect();
-        let mut selection = app
-            .ui
-            .color_themes_panel
-            .picked
-            .as_ref()
-            .and_then(|p| names.iter().position(|n| n == p))
-            .map_or_else(Selection::default, Selection::single);
-        let out = List::new(tl!("My Themes")).select(craft::ui::contract::SelectMode::Single).selection(Bind::bound(&mut selection)).show_items(
-            ui,
-            &Names(&names),
-            &mut |key, _| {
-                let colors = rows.get(*key).map(|(_, c)| c.clone()).unwrap_or_default();
-                let name = names.get(*key).cloned().unwrap_or_default();
-                ListRow::new(name).thumb(ThumbSize::Small, move |cx, rect| {
+        let document = app.session.active().map(|st| st.uid);
+        let selection = picked(app).map_or_else(Selection::default, Selection::single);
+        let out = List::new(tl!("My Themes"))
+            .id(ui.scope_id().with(("my-themes", document)))
+            .select(craft::ui::contract::SelectMode::Single)
+            .selection(Bind::given(selection))
+            .row_menu()
+            .show_items(ui, &keyed(&rows, |(name, _)| name.clone()), &mut |name, icx| {
+                let colors = rows[icx.at].1.clone();
+                ListRow::new(name.clone()).thumb(ThumbSize::Small, move |cx, rect| {
                     let w = rect.width() / colors.len().max(1) as f32;
                     cx.data_shapes(colors.iter().enumerate().map(|(i, c)| {
                         egui::Shape::rect_filled(Rect::from_min_size(rect.min + vec2(i as f32 * w, 0.0), vec2(w, rect.height())), 0.0, c32(c))
                     }));
                 })
-            },
-        );
+            });
         for event in out.events {
             match event {
                 CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
-                    if let Some(name) = keys.last().and_then(|k| names.get(*k)) {
-                        app.ui.color_themes_panel.picked = Some(name.clone());
-                    }
+                    app.ui.color_themes_panel.picked = keys.last().cloned();
                 }
+                CollectionEvent::ContextMenu(request) => app.ui.color_themes_panel.picked = Some(request.key),
                 // Enter and a double click edit the theme.
-                CollectionEvent::Activate(key) => {
-                    if let Some(name) = names.get(key) {
-                        edit_saved(app, name);
-                    }
-                }
+                CollectionEvent::Activate(name) => edit_saved(app, &name),
                 _ => {}
             }
+        }
+        if let Some(request) = out.menu
+            && app.ui.color_themes_panel.tab == MY_THEMES
+            && app.ui.color_themes_panel.picked.as_ref() == Some(&request.key)
+        {
+            Menu::context(request.key, &out.response).show(ui, |ui, _| {
+                for (id, label) in [(EDIT, tl!("Edit Theme")), (ADD_TO_SWATCHES, tl!("Add to Swatches")), (DELETE, tl!("Delete Theme"))] {
+                    if MenuItem::new(label).enabled(enabled(app, id)).show(ui).ran {
+                        run(app, id, &Value::Null);
+                    }
+                }
+            });
         }
     }
     let labels = vec![Label::from(tl!("Delete theme")), Label::from(tl!("Add to Swatches")), Label::from(tl!("Edit theme"))];
@@ -829,6 +834,57 @@ mod tests {
         assert!(themes(&app).is_empty());
         assert_eq!(draft(&mut app).editing, None);
         assert_eq!(picked(&app), None);
+    }
+
+    #[test]
+    fn the_theme_menu_follows_its_row_when_the_list_is_filtered() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = three_themes("");
+        app.ui.color_themes_panel.picked = Some("Forest".into());
+        let mut panel = Panel::new(app, show);
+        panel.secondary_click("Harvest");
+        assert_eq!(picked(&panel.app()).as_deref(), Some("Harvest"));
+        panel.app().ui.color_themes_panel.find = "vest".into();
+        panel.frame();
+        panel.click_menu_item("Delete Theme");
+        assert_eq!(themes(&panel.app()).iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Harbor", "Forest"]);
+    }
+
+    #[test]
+    fn keyboard_theme_menu_uses_the_focused_row_without_a_document() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = three_themes("");
+        assert!(app.session.close_document(0));
+        let mut panel = Panel::new(app, show);
+        panel.click("Forest");
+        panel.key(egui::Key::F10, egui::Modifiers::SHIFT);
+        panel.frame();
+        assert!(panel.menu_item_enabled("Edit Theme"));
+        assert!(panel.menu_item_enabled("Delete Theme"));
+        assert!(!panel.menu_item_enabled("Add to Swatches"));
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        panel.frame();
+        assert!(!panel.shows_role("Edit Theme", Role::MENU_ITEM));
+        assert!(panel.focused("Forest"));
+    }
+
+    #[test]
+    fn the_theme_menu_closes_when_its_row_disappears_or_the_document_changes() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut panel = Panel::new(three_themes(""), show);
+        panel.secondary_click("Harbor");
+        assert!(panel.menu_item_enabled("Edit Theme"));
+        panel.app().ui.color_themes_panel.find = "Forest".into();
+        panel.frame();
+        assert!(!panel.shows_role("Edit Theme", Role::MENU_ITEM));
+        panel.secondary_click("Forest");
+        assert!(panel.menu_item_enabled("Add to Swatches"));
+        panel.app().run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        panel.frame();
+        assert!(!panel.shows_role("Add to Swatches", Role::MENU_ITEM));
     }
 
     /// The find field lists the themes whose names hold its text, in any letter case, anywhere in
@@ -1099,6 +1155,23 @@ mod tests {
         let base = color_of_values(&held.values);
         let now = draft(&mut app.borrow_mut());
         assert_eq!((now.colors, now.sel), (harmony::theme(Harmony::Triad, base), 0));
+    }
+
+    /// The channel rails start at one x in every mode, whatever the width of each row's letter.
+    #[test]
+    fn the_channel_rails_line_up() {
+        let modes =
+            [(ColorPanelMode::RgbSliders, 3), (ColorPanelMode::CmykSliders, 4), (ColorPanelMode::LabSliders, 3), (ColorPanelMode::HsbSliders, 3)];
+        for (mode, count) in modes {
+            let app = Rc::new(RefCell::new(app()));
+            five_colors(&mut app.borrow_mut());
+            app.borrow_mut().ui.color_themes_panel.mode = Some(mode);
+            let fx = fixture(&app);
+            let rails = rails(&fx);
+            let lefts: Vec<f32> = rails.get(1..).unwrap_or_default().iter().map(|r| r.rect.left()).collect();
+            assert_eq!(lefts.len(), count, "{mode:?}: one rail per channel");
+            assert_eq!(lefts, vec![lefts[0]; count], "{mode:?}: the rails start at one x");
+        }
     }
 
     /// A CMYK edit keeps the color CMYK, through Save and Add to Swatches in a CMYK document.

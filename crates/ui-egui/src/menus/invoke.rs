@@ -171,7 +171,10 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     let r = app.run(id, p);
     app.placing.for_user = false;
     if let Err(e) = r {
-        app.status(e);
+        // The command runner records the status update for Use Profile Defaults.
+        if id != "file.newProfiles.applyDefaults" {
+            app.status(e);
+        }
     } else if matches!(id, "object.pattern.make" | "object.pattern.edit") {
         app.ui.open_panel = Some("patternOptions".into());
     }
@@ -361,6 +364,13 @@ fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
                 let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Text Wrap Options", "params": fields}));
             }
             Err(e) => app.status(e.to_string()),
+        }
+        return true;
+    }
+    // Make (Blend): Blend Options on the blend it makes, previewed live; OK makes it.
+    if id == crate::dialogs::blend_options::MAKE_CMD && p.as_object().is_none_or(|o| o.is_empty()) {
+        if let Err(e) = crate::dialogs::blend_options::open_make(app) {
+            app.status(e);
         }
         return true;
     }

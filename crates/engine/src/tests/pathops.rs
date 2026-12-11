@@ -1,9 +1,9 @@
 //! Tests for Pathfinder, Object → Path and Type commands.
 
+use craft_geom::{FillRule, PathData, Point, Rect, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, NodeKind};
-use vectorcraft_geom::{FillRule, PathData, Rect};
 
 use crate::*;
 
@@ -39,7 +39,7 @@ fn path_of(s: &Session, id: NodeId) -> (PathData, FillRule) {
 
 fn area_of(s: &Session, id: NodeId) -> f64 {
     let (p, r) = path_of(s, id);
-    vectorcraft_pathops::area(&p, r)
+    craft_pathops::area(&p, r)
 }
 
 fn bounds(s: &Session, id: NodeId) -> Rect {
@@ -123,12 +123,119 @@ fn intersect_disjoint_is_error_and_no_change() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
 }
 
+/// Pathfinder refuses a selection that holds no paths (an image alone) and paths with an anchor
+/// that is not a finite number, and leaves the document and the undo history as they were.
+#[test]
+fn pathfinder_refuses_a_selection_without_paths_and_invalid_coordinates() {
+    let mut s = session();
+    let image = s
+        .edit("Place", |d, sel| {
+            d.images.insert("pic".into(), vectorcraft_doc::ImageBlob::png(vec![0; 8]));
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "pic".into(),
+                width: 2,
+                height: 2,
+                xf: Default::default(),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(d.default_layer(), 0, vectorcraft_doc::Node::new(id, NodeKind::Image(Box::new(im))))?;
+            sel.set([id]);
+            Ok(id)
+        })
+        .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("select paths"), "{e}");
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let b = rect(&mut s, 5.0, 0.0, 10.0, 10.0);
+    s.edit("Break", |d, _| {
+        if let NodeKind::Path { path, .. } = &mut d.node_mut(a).unwrap().kind {
+            path.subpaths[0].anchors[1].p.x = f64::NAN;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("invalid coordinates"), "{e}");
+    assert!(s.doc().unwrap().doc.node(a).is_some() && s.doc().unwrap().doc.node(b).is_some());
+    assert!(s.doc().unwrap().doc.node(image).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+}
+
+/// Divide refuses a cutting line with more segments than its planar map takes, instead of
+/// dividing the square without the line, and leaves the document and the undo history as they were.
+#[test]
+fn divide_refuses_cutting_lines_past_the_segment_cap() {
+    let mut s = session();
+    let base = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let cutter = NodeId(s.execute("path.create", &json!({"anchors": [{"x": -10, "y": 50}, {"x": 110, "y": 50}]})).unwrap()["id"].as_u64().unwrap());
+    // A zigzag across the square with one segment more than the cap, the square's four sides aside.
+    let segments = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS - 3;
+    s.edit("zigzag", |d, sel| {
+        let mut bp = craft_geom::BezPath::new();
+        bp.move_to((-10.0, 40.0));
+        for i in 1..=segments {
+            let x = -10.0 + 120.0 * i as f64 / segments as f64;
+            bp.line_to((x, if i % 2 == 0 { 40.0 } else { 60.0 }));
+        }
+        // Unfilled, so the zigzag stays open and cuts.
+        let n = d.node_mut(cutter).unwrap();
+        n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        n.kind = NodeKind::Path { path: PathData::from_bezpath(&bp), rule: FillRule::NonZero, live: None, clipping: false, guide: false };
+        sel.set([cutter, base]);
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.divide", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("select fewer paths"), "{e}");
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+}
+
 #[test]
 fn exclude_makes_compound() {
     let mut s = session();
     two_rects(&mut s);
     let r = ids(&s.execute("object.pathfinder.exclude", &json!({})).unwrap());
     assert!((area_of(&s, r[0]) - 15000.0).abs() < 1.0);
+}
+
+#[test]
+fn divide_over_work_budget_preserves_art_and_selection() {
+    let mut s = session();
+    let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let line = s.execute("shape.line", &json!({"x1": -10, "y1": -10, "x2": 110, "y2": 110})).unwrap();
+    let cutter = NodeId(line["id"].as_u64().unwrap());
+    // The existing pathops work-budget fixture uses 1,500 overlapping lines.
+    // Put them in one open path so the setup only makes two document objects.
+    let line = SubPath::polyline(&[Point::new(-10.0, -10.0), Point::new(110.0, 110.0)], false);
+    s.edit("complex cutter", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(cutter).unwrap().kind else { panic!("expected a path") };
+        *path = PathData::new(vec![line; 1_500]);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [square.0, cutter.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let error = s.execute("object.pathfinder.divide", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("too many segments or pieces"), "{error}");
+    let state = s.doc().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&state.doc, &before), "the original document must be restored");
+    assert_eq!(state.selection, selection);
+    assert_eq!(state.history.undo.len(), undo);
 }
 
 #[test]
@@ -779,10 +886,10 @@ fn auto_simplify_keeps_the_shape_within_a_400th_of_its_size() {
     let result = path_of(&s, id).0.clone();
     assert!(result.anchor_count() < original.anchor_count() / 2, "{}", result.anchor_count());
     // How far each point along the original lies from the nearest point of the result.
-    use vectorcraft_geom::ParamCurve;
-    use vectorcraft_geom::kurbo::ParamCurveNearest;
+    use craft_geom::ParamCurve;
+    use craft_geom::kurbo::ParamCurveNearest;
     let fitted = &result.subpaths[0];
-    let off = |p: vectorcraft_geom::Point| {
+    let off = |p: craft_geom::Point| {
         (0..fitted.segment_count()).map(|i| fitted.segment(i).nearest(p, 1e-9).distance_sq.sqrt()).fold(f64::INFINITY, f64::min)
     };
     let sp = &original.subpaths[0];
@@ -1347,12 +1454,12 @@ fn hairline_slivers_keep_shapes_too_complex_to_measure_and_count_them() {
     let mut s = session();
     let sliver = filled(&mut s, "M10 10 L50 40 L10.001 10.0015 Z");
     // A closed zigzag of more anchors than one shape is measured with.
-    let n = vectorcraft_pathops::MAX_THICKNESS_PIECES + 1;
-    let anchors = (0..n).map(|k| vectorcraft_geom::Anchor::corner(kurbo::Point::new(100.0 + k as f64 * 0.001, 100.0 + (k % 2) as f64))).collect();
+    let n = craft_pathops::MAX_THICKNESS_PIECES + 1;
+    let anchors = (0..n).map(|k| craft_geom::Anchor::corner(kurbo::Point::new(100.0 + k as f64 * 0.001, 100.0 + (k % 2) as f64))).collect();
     let huge = filled(&mut s, "M100 100 L110 100 L110 110 Z");
     s.edit("t", |d, _| {
         if let NodeKind::Path { path, .. } = &mut d.node_mut(huge).unwrap().kind {
-            *path = PathData::single(vectorcraft_geom::SubPath::new(anchors, true));
+            *path = PathData::single(craft_geom::SubPath::new(anchors, true));
         }
         Ok(())
     })
@@ -1794,12 +1901,16 @@ fn commands_reject_bad_input() {
         ("object.path.offsetPath", json!({"offset": "abc"})),
         ("object.path.offsetPath", json!({"offset": 1e300})),
         ("object.path.simplify", json!({"tolerance": -5})),
+        ("object.path.simplify", json!({"level": 101})),
         ("object.path.splitIntoGrid", json!({"rows": 1e9, "columns": -1})),
         ("text.setStyle", json!({"size": -3})),
         ("type.createOutlines", json!({})),
         ("object.pathfinder.divide", json!({"junk": [1, 2]})),
     ] {
-        let _ = s.execute(c, &p);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let r = s.execute(c, &p);
+        assert!(r.is_err(), "{c} {p}: {r:?}");
+        assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, undo), "{c} {p}: nothing changes");
     }
 }
 
@@ -1821,7 +1932,7 @@ fn divide_cutting_lines_keep_appearance_unrelated_art_and_one_undo() {
                 Appearance::basic(if line_has_fill { Paint::solid(Color::BLACK) } else { Paint::None }, Paint::solid(Color::rgb(0.8, 0.2, 0.1)), 2.0)
                     .into();
             if curved {
-                let mut bp = vectorcraft_geom::BezPath::new();
+                let mut bp = craft_geom::BezPath::new();
                 bp.move_to((-10.0, 50.0));
                 bp.curve_to((30.0, 15.0), (70.0, 85.0), (110.0, 50.0));
                 n.kind = NodeKind::Path { path: PathData::from_bezpath(&bp), rule: FillRule::NonZero, live: None, clipping: false, guide: false };
@@ -1950,7 +2061,7 @@ fn outline_stroke_preserves_bent_open_fill_and_history() {
 
 #[test]
 fn outline_stroke_mixed_contours_preserve_all_fill() {
-    use vectorcraft_geom::{Anchor, Point, SubPath};
+    use craft_geom::{Anchor, Point, SubPath};
     let mut s = session();
     let id = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
     s.edit("mixed contours", |d, _| {
@@ -1985,7 +2096,7 @@ fn outline_stroke_keeps_open_compound_contours_and_members() {
 }
 
 fn check_outlined_compound_members(mixed: bool) {
-    use vectorcraft_geom::{Anchor, Point, SubPath};
+    use craft_geom::{Anchor, Point, SubPath};
     let mut s = session();
     let outer = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
     let inner = rect(&mut s, 35.0, 35.0, 30.0, 30.0);

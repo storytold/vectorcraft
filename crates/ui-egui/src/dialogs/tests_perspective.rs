@@ -259,6 +259,39 @@ fn a_highlighted_define_grid_choice_applies_only_once_it_is_chosen() {
     }
 }
 
+/// Leaving a Define Grid number field on text that is not a number cancels the typing, and the field goes back to the
+/// value it had before it.
+#[test]
+fn a_canceled_define_grid_number_edit_restores_the_value_before_it() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 3})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("ui.perspectiveGridDialog", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "scale", json!([1, 3])).unwrap();
+    panel.frame();
+    let fields = |panel: &Panel| host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields));
+    for name in ["Artboard:", "Real World:", "Gridline every:", "Viewing Angle:", "Viewing Distance:", "Horizon Height:", "X:", "Y:"] {
+        let before = fields(&panel);
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("7");
+        assert_ne!(fields(&panel), before, "typing into {name} proposes a value");
+        panel.type_text("x");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(kind(&panel.app()).as_deref(), Some(super::perspective_grid::KIND), "leaving {name} keeps the dialog open");
+        assert_eq!(fields(&panel), before, "leaving {name} on text that is not a number restores its value");
+    }
+}
+
 #[test]
 fn enter_is_ok_in_define_grid_and_save_grid_as_preset() {
     let mut app = app();
@@ -327,6 +360,61 @@ fn the_presets_manager_creates_edits_and_deletes_presets() {
     assert!(app.session.prefs.perspective_presets.is_empty());
     assert_eq!(field(&app, "selected"), json!("[3P-Low View]"));
     assert!(app.run("ui.perspectiveUserPreset3.1", json!({})).is_err());
+}
+
+/// The Save Grid as Preset and preset editor requests in docs/control-protocol.md that the test sends.
+const CONTROL_PRESETS: [&str; 3] = [
+    "Define Grid, Save Grid as Preset and the preset editor list the same fields in `ui.inspect`, which does not say which one is open; a client knows from the request that opened the dialog.",
+    "(`ui.savePerspectivePreset`) opens the same dialog with `name` a new preset name; OK saves and closes",
+    "open the preset editor (`perspectiveGrid` with `name` the preset's name; Edit… renames the preset when `name` changes)",
+];
+
+/// Save Grid as Preset and the preset editor as docs/control-protocol.md describes them, answered with requests
+/// sent as an agent sends them: both list the grid's fields and no mode, `name` names the saved preset, and in the
+/// editor a new `name` renames it.
+#[test]
+fn the_documented_perspective_preset_requests_save_and_rename_presets() {
+    use super::perspective_presets::{self, Action};
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_PRESETS);
+    let send = |app: &mut VectorcraftApp, method: &str, params: Value| {
+        let r = crate::testing::control_reply(app, method, params.clone());
+        assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+    };
+    let listed = |app: &VectorcraftApp| {
+        let ctx = window(app);
+        crate::control::inspect(app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("a dialog is listed")
+    };
+    let mut app = app();
+    app.run("ui.savePerspectivePreset", json!({})).unwrap();
+    frame(&mut app);
+    let save = listed(&app);
+    assert_eq!(save["key"], json!(super::perspective_grid::KIND), "{save}");
+    let name = save["fields"]["name"].as_str().expect("the suggested preset name is a string");
+    assert!(!name.is_empty(), "{save}");
+    assert!(app.session.perspective_presets().iter().all(|preset| preset.name != name), "{save}");
+    for mode in ["__mode", "__from", "__original"] {
+        assert!(save["fields"].get(mode).is_none(), "Save Grid as Preset lists no `{mode}`: {save}");
+    }
+    send(&mut app, "ui.dialog.set", json!({"field": "name", "value": "Deep"}));
+    send(&mut app, "ui.dialog.confirm", json!({}));
+    assert_eq!(kind(&app), None, "OK saves and closes");
+    assert_eq!(app.session.prefs.perspective_presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Deep"]);
+    // Edit… in the presets manager opens the editor on the preset; a new `name` renames it.
+    app.run("ui.perspectivePresetsDialog", json!({"selected": "Deep"})).unwrap();
+    frame(&mut app);
+    perspective_presets::run(&mut app, Action::Edit, "Deep").unwrap();
+    frame(&mut app);
+    let edit = listed(&app);
+    assert_eq!((edit["key"].clone(), edit["fields"]["name"].clone()), (json!(super::perspective_grid::KIND), json!("Deep")), "{edit}");
+    assert_eq!(
+        edit["fields"].as_object().map(|f| f.keys().cloned().collect::<Vec<_>>()),
+        save["fields"].as_object().map(|f| f.keys().cloned().collect::<Vec<_>>()),
+        "the editor lists the same fields as Save Grid as Preset"
+    );
+    send(&mut app, "ui.dialog.set", json!({"field": "name", "value": "Deeper"}));
+    send(&mut app, "ui.dialog.confirm", json!({}));
+    assert_eq!(kind(&app).as_deref(), Some(perspective_presets::KIND), "the editor's OK returns to the presets");
+    assert_eq!(app.session.prefs.perspective_presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Deeper"]);
 }
 
 /// Export… suggests the selected preset's name as the file name, a built-in one's without its brackets.

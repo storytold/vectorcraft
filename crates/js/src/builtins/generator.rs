@@ -47,5 +47,5 @@ pub(super) fn install(interp: &mut Interp, function: ObjId) -> JsResult<()> {
 
 /// `GeneratorFunction(p1, …, body)` and `new GeneratorFunction(…)` (section 25.2.1.1).
 fn generator_function_ctor(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
-    super::create_dynamic_function(interp, args, true)
+    super::create_dynamic_function(interp, args, true, false)
 }

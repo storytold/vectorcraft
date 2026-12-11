@@ -20,10 +20,10 @@ another.
 
 Each solid follows its shape as it is filled. Separate and nested contours are built as drawn. Contours that cross,
 touch or run along each other or themselves, as type often draws a glyph, are first merged into one outline by
-[`vectorcraft-pathops`](../crates/pathops/README.md), keeping every contour but the numerical debris a boolean leaves.
+[`craft-pathops`](https://github.com/storytold/craft-libs/blob/main/crates/pathops/README.md), keeping every contour but the numerical debris a boolean leaves.
 Whether contours meet is judged on the outline as it is followed (see the curve tolerance below), so curves that
 overlap by less than that are built as drawn. All three effects share pathops'
-[limits](../crates/pathops/README.md#limits): a shape it refuses is built from its contours as drawn, where it can be.
+[limits](https://github.com/storytold/craft-libs/blob/main/crates/pathops/README.md#limits): a shape it refuses is built from its contours as drawn, where it can be.
 An open subpath is closed by a straight line either way.
 
 ## 3D and Materials panel
@@ -53,11 +53,90 @@ pages describe it.
   not drawn.
   The mode is saved with the effect and drawn in every output, and Expand Appearance gives the edges as paths.
   Choosing Wireframe again draws the shaded surface. The 3D (Classic) effects keep their own Wireframe surface.
+- **Render Settings › Rendered** draws each selected 3D object as one image of the lit solid instead of its vector
+  faces, and **Low Quality**, **Medium Quality** and **High Quality** set the image's quality, as the public
+  [Render 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/render-3d-vector-artwork.html)
+  page describes Render Settings customizing rendering quality. Choosing a quality also turns Rendered on, and each
+  choice is one undo step for every selected Extrude & Bevel, Revolve, Inflate and Rotate (`effect.setParams` with
+  `render`). One image is drawn with a depth buffer, so solids in it that pass through each other show where they meet;
+  separate images of see-through or blended solids do not share it, and where those solids meet, a later image draws
+  over an earlier one;
+  every light lights it with its color and intensity, with the Roughness and Metallic of the material. With
+  [Shadows](#shadows) on, every light with an Intensity above 0 casts shadows, on the solid itself and on the plane
+  the effect's Position, Distance and Shadow Bounds place, where they show in black at 50% (VectorCraft's own value);
+  the public
+  [Create 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/create-3d-vector-artwork.html)
+  page describes the shadows of all the lights appearing in a full render, while the preview shows one. With Shadows
+  off, no light casts a shadow. Low takes one sample a pixel, Medium 2 × 2 and High 3 × 3 (VectorCraft's own
+  values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution. While a
+  3D and Materials panel control is dragged and its preview differs from the document the drag began from, the canvas
+  draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern nested too deeply to draw again during the
+  drag, with no Low-quality tile kept, shows its tile kept at the effect's own quality when one is kept. A placed
+  file kept only as its saved preview that cannot be read, or that is nested too deeply to draw, shows that preview,
+  which keeps the 3D at the quality it was saved with. Before the
+  value changes, and after it returns to its starting value, the canvas draws each effect's own quality. From the frame after the drag ends, by release, Escape or the control
+  going away, each draws at its own quality again. Exports, printing and saved files always use the effect's own
+  quality, and a drag of a mapped graphic's handle on the canvas keeps it.
+  **Render Settings › Raster Settings…** sets Use Document Raster Effects Resolution, Resolution (1 to 2400 ppi) and
+  Background (Transparent or White), and Color: RGB, Grayscale or Bitmap (`colorModel`: `document`, the default,
+  `grayscale` or `bitmap`). Both apply after the background. Grayscale gives each pixel the Rec. 709 luma of its
+  color and keeps its transparency. Bitmap makes an image with two pixel values: with a White background each pixel
+  is black or white, and with a Transparent background each pixel is black or transparent, where a dark pixel at
+  least half covered is black and every other pixel is transparent. When the object draws several images over a White
+  background, each image takes the Transparent rule over the one white rectangle behind them, so a shadow pixel at
+  least half covered is black in its image where one image on white could make it white, and that image's opacity
+  and blending mode then apply to it. RGB is shown in every document because the image
+  is made in RGB: in a CMYK document, PDF
+  export converts it as it converts raster effect images, keeping RGB or converting to CMYK by the export's color
+  conversion, and Expand Appearance embeds it in RGB. Grayscale and Bitmap images are stored as 8-bit gray PNGs,
+  with an 8-bit alpha channel unless every pixel is opaque. OK sets the objects selected when the dialog opened in
+  one undo step.
+  When nothing changed, OK closes the dialog and records nothing. When there are changes to apply, OK keeps the
+  dialog open with the reason while its document is not active, after it was reverted or had an Undo,
+  a Redo or a canceled edit that put back an earlier state, if one of those objects was changed, deleted, locked or hidden, or while another edit is in progress.
+  The Render 3D vector artwork page describes Raster Settings changing the resolution, color and background, and
+  the public
+  [Rasterization options](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/rasterization-options.html)
+  page lists the color models of a rasterized image as the document's RGB or CMYK, Grayscale and Bitmap, and
+  describes a Bitmap image as black and white or black and transparent by the Background setting. A setting
+  the selected objects hold differently opens blank and is left as each object has it; Rendered and the qualities
+  show unchecked for such a selection.
+  The selection box, Use Preview Bounds, Align, hit testing and snapping measure the shaded faces, and the image is
+  made only when the object is drawn, then reused until an input to it changes. A quality whose samples would pass
+  16,777,216 pixels takes fewer; past that limit at one sample a pixel, or when the solid can't be placed in one
+  image, the effect draws its shaded faces. The image keeps transparency where no surface is, or is white with
+  `background: white`. The image shows solid colors only: a solid painted with a gradient or a pattern, one with
+  graphics, and a group member whose opacity mask or blending mode applies to its solid draw the shaded faces, as does
+  a later geometry effect that reshapes paths but leaves images unchanged. A solid painted below 100% opacity or in a
+  blending mode other than Normal, a group member's own opacity and that of a nested group holding it included, draws
+  its image in that opacity and blending mode, as the shaded faces draw its surface. An object or group whose solids
+  are all opaque in Normal blending draws one image with its shadows. When any solid is see-through or blended, each
+  solid draws an image of its own, in the order of the fills and strokes, lit and shadowed as in the one image, and
+  with Shadows and Shading on, a light above 0% intensity, and the bounds of the solids' shadows (widened by the shadow's blur plus 5% of the solids' largest size, VectorCraft's own value) falling on the plane,
+  the shadow plane draws first, in an image for each run of solids in the same opacity and blending mode, as the shaded
+  faces draw the shadow. With Shading off, every light at 0% intensity, or those bounds missing the plane, no shadow
+  plane is drawn. An effect on one fill or stroke under the same conditions draws the shadow plane in images of its own,
+  behind every fill and stroke of the object unless the background is white. A plane image counts toward the image
+  limit below even when no shadow shows in it. A solid at 0% opacity draws nothing, casts
+  no shadow, and is left out of the image's mesh budget and choice between one image and several. In Extrude & Bevel and Inflate its faces still count toward the object's face limit. Its mesh points do not
+  set the image's extent, but its shape still counts in the shared bounds the effect's projection uses, so it can
+  change the image's size. The images of one
+  effect share the 16,777,216-pixel limit, and past 16 images (VectorCraft's own value) that effect draws its shaded
+  faces. An effect on each fill or stroke counts its own images and limits. With
+  `background: white` and more than one image, one white rectangle goes behind them all. On one fill or stroke,
+  the rectangle stays at that paint's position, followed by the plane images and solids' images. Revolve on a group draws
+  every visible member's surface in one image, and draws the shaded faces when a visible member's surface is below 100% opacity or in
+  a blending mode other than Normal. Revolve on a fill or stroke draws an image of that fill's or stroke's surface
+  under the effects after it. The mode
+  is saved with the effect. The status bar and the command result's `warning` field report when the shaded faces
+  are drawn instead. The lighting follows the same lights as the shaded faces but in linear light, so lit
+  areas differ from the shaded faces' colors. Ambient Light keeps its full range from 0 to 200%;
+  at 100% with no directional light, the image keeps the paint's colors.
 - Below them are the Object, Rotation and Lighting tabs of the effect's options dialog, with the same controls
   and ranges, showing the 3D effect of the first selected object (its own effects first, then those of its fills
   and strokes). A changed setting goes to the 3D effect of each selected object whose effect takes that setting;
   other effects and objects without a 3D effect do not change. A setting the selected 3D effects hold with
-  different values shows its default with its reset dot filled; a checkbox shows a dash instead, and a mixed
+  different values has its reset dot filled; a number is shown blank, a checkbox shows a dash, and a mixed
   Shading leaves the light settings available. Its reset dot, a choice from its menu or a click on its checkbox
   (which turns a mixed one on) sets it on all of them; a typed or dragged number sets it when it differs from the
   default shown. Other changes leave it as each effect has it.
@@ -91,7 +170,9 @@ pages describe it.
   can be exported. Adding the assets is one undo step; when every one of the objects is an asset already, nothing is
   recorded and their assets are selected again.
 - The Lighting tab also holds the Shadows switch and its settings ([Shadows](#shadows)). The Materials tab holds
-  the Graphics ([Graphics](#graphics)); base materials and ray-traced rendering are not built (see below). The
+  the base material's Properties, Roughness and Metallic ([Material properties](#material-properties)), and the
+  Graphics ([Graphics](#graphics)); Adobe Substance materials, adding and deleting materials, and ray-traced
+  rendering are not built (see below). The
   rotation and light rings on the artboard are part of the options dialog only. The panel's Lighting tab has the
   lighting widget instead ([Lighting widget](#lighting-widget)).
 
@@ -497,12 +578,13 @@ Inflate and Rotate has a **Shadows** switch with those three settings below it.
 
 | Option | |
 |---|---|
-| Shadows | Off by default. On, the first light casts a shadow of the solid, drawn behind it: hard-edged at the light's Softness 0 %, blurred above it. |
+| Shadows | Off by default. On, the shaded faces show a shadow of the solid cast by the first light, drawn behind it: hard-edged at the light's Softness 0 %, blurred above it. In Render Settings › Rendered, every light with an Intensity above 0 casts shadows ([3D and Materials panel](#3d-and-materials-panel)). |
 | Position | **Behind Object** (the default): on a plane square to the view, behind the object. **Below Object**: on the floor under the object, square to its own vertical axis and turned with it. |
 | Distance from Object | 0–100 %, default 0 %: how far the plane is from the object, as a share of the object's largest size. |
 | Shadow Bounds | 10–400 %, default 100 %: how far the plane reaches. At 100 % it is a square four times the object's largest size across, about the foot of the object's center; the shadow is cut at its edges. |
 
-Our reading:
+Our reading, for the shadow the shaded faces show (Render Settings › Rendered draws the shadows in its image, as
+[3D and Materials panel](#3d-and-materials-panel) describes):
 
 - The shadow is one path, filled black at 50 % opacity with the nonzero rule: every face of every solid of the
   object (its fill and its strokes, or the members of a group) projected along the first light onto the plane.
@@ -518,8 +600,8 @@ Our reading:
   it the blur radius is Softness × the object's largest size × (5 % + 20 % × Distance from Object), at most
   1,000 pt. At 100 % Softness a 100 pt object casts a shadow blurred by 5 pt on a plane that touches it and by
   25 pt at 100 % Distance. This mapping is our own. The blur scales with the object, and it draws, takes room and
-  exports as a Gaussian Blur effect does. Only the first light casts a
-  shadow.
+  exports as a Gaussian Blur effect does. In the shaded faces only the first light casts a
+  shadow; in Render Settings › Rendered every light with an Intensity above 0 does.
 - A shadow is cast from at most 327,680 faces, the solids of one object together (our own limit). Past it, a
   command is refused with "The 3D shadow is too complex; turn Shadows off or simplify the art", and a loaded
   file draws the source path. A command checks the shadow from the same builds that check the solids, as
@@ -527,6 +609,46 @@ Our reading:
   limits) casts no shadow.
 - Canvas, SVG and PDF exports draw the shadow, the art's bounds take it in (with its blur), and Expand Appearance
   keeps it below the faces: a hard shadow as a path, a blurred one as an image. Extrude & Bevel (Classic), Revolve (Classic) and Rotate (Classic) have no shadow.
+
+## Material properties
+
+The public [3D and Materials panel options](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/3d-materials-panel-options.html)
+page lists Properties on the Materials tab, which set how rough and how metallic a surface is, each from 0 to 1.
+In VectorCraft the Materials tab of the 3D and Materials panel shows them under **Properties** as two sliders,
+**Roughness** and **Metallic**, for Extrude & Bevel, Revolve, Inflate and the Plane type (Rotate). Each change is
+one undo step and applies to every selected 3D object. A Roughness or Metallic the selected objects hold with
+different values is shown blank with its reset dot filled, as the panel's other mixed numbers are. A typed or
+dragged value or a reset sets it on all of them, and each object keeps its own value of the other property.
+The 3D (Classic) effects have no material.
+
+These rules are VectorCraft's own:
+
+- The defaults are Roughness 1 and Metallic 0. With them the surface is drawn exactly as before Roughness and
+  Metallic existed.
+- Any other material is shaded with the metallic-roughness BRDF of
+  [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) (Appendix B) for each
+  light, and with the split-sum approximation of the same BRDF for a gray studio environment, scaled by Ambient
+  Light. A lower Roughness makes a smaller, brighter highlight. A higher Metallic tints the reflected light with
+  the paint and takes away the diffuse light, so a metal of Metallic 1 shows only reflected light.
+- The light the surface reflects is screened over each face as a vector gradient ramp (one gray ramp, or one ramp
+  per color channel under colored lights). The paint itself is shaded in RGB, as under colored lights. On a
+  bevel whose bands turn by less than 60 degrees, the highlight takes the normals the bands share at their edges,
+  so neighboring bands meet without a step. Each smoothed band draws as two triangles, taking the light at all
+  four corners even with perspective or twist. A bevel too complex to split within the face limit keeps one facet
+  per band.
+- Graphics wrapped around a side, or on Inflate's front and back, lie under the highlight of the face they are
+  drawn on. Graphics on Extrude & Bevel's caps and on the Plane type take the cap's mean reflected light in their
+  own colors, keeping their opacity.
+- A gradient with transparent stops keeps its transparency: the surface is drawn opaque under one opacity mask of
+  the gradient's coverage, and the highlight lies under the same mask. A surface painted with a pattern, and the
+  graphics on its caps, take no highlight.
+- Next to the default, the step is measured on a revolved rectangle under the default light: at Roughness 0.99 a
+  face's brightness changes by at most 0.0226 and the screened highlight is at most 0.0119; at Metallic 0.01 they are
+  0.0284 and 0.0118.
+- Export 3D Object writes the material's roughness and metallic factors into glTF (`roughnessFactor`,
+  `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). OBJ has no such factors.
+- Without Shading (`shade` false) the material has no effect. In Wireframe mode the material does not change the
+  drawn edges, and Export 3D Object still writes its factors.
 
 ## Graphics
 
@@ -699,8 +821,14 @@ with `symbol` (the name of a document symbol), `face` (`front`, `back` or `side`
 `threeD.revolve` take `front` only, and `threeD.inflate` `front` or `back`), `x` and `y` (points, default 0), `scale` (1..10000%, default 100) and `rotation` (-360..360 degrees,
 default 0). Other keys, values out of range and graphics on the other 3D effects are rejected before editing.
 All four take `render` ([3D and Materials panel](#3d-and-materials-panel)): an object whose `mode` is `shaded` (the
-default) or `wireframe`. A `render` that is not an object, a key other than `mode`, another mode, and `render` on
-the 3D (Classic) effects are rejected before editing.
+default), `wireframe` or `rendered`, with `quality` (`low`, `medium` or `high`, default `medium`), `resolution`
+(`null`, the default, or 1..2400 ppi) and `background` (`transparent`, the default, or `white`). A `render` that is
+not an object, another key, another value, and `render` on the 3D (Classic) effects are rejected before editing; a
+file whose `render` breaks these rules draws the shaded faces.
+All four take `material` ([Material properties](#material-properties)): an object with `roughness` (0..1, default
+1) and `metallic` (0..1, default 0); a key left out takes its default. A `material` that is not an object, another
+key, a value that is not a number from 0 to 1, and `material` on the 3D (Classic) effects are rejected before
+editing.
 
 ## What differs from the public documentation
 
@@ -709,15 +837,19 @@ and [Create 3D objects](https://helpx.adobe.com/illustrator/desktop/special-effe
 pages, and the archived Extrude & Bevel option list (depth 0–2,000, cap on/off, bevel height, bevel extent in or
 out, perspective). No Adobe software, assets, presets or bevel shapes were used.
 
-- **Materials** (base and Adobe Substance), graphics on Inflate, shadows of lights after the first, and
-  **ray-traced rendering** are not built: shading uses directional lights, in the paint of the fill or stroke the
-  solid is built for ([Fills and strokes](#fills-and-strokes)), and only the first light casts a shadow
-  ([Shadows](#shadows)). Graphics map onto planar faces, Extrude & Bevel's side as one surface unrolled flat, and
-  Revolve's side only ([Graphics](#graphics)).
+- **Adobe Substance materials**, adding and deleting materials, shadows of lights after the first in the shaded
+  faces, and **ray-traced rendering** are not built: shading uses directional lights, in the paint of the fill or
+  stroke the solid is built for ([Fills and strokes](#fills-and-strokes)), with the base material's Roughness and
+  Metallic ([Material properties](#material-properties)), and in the shaded faces only the first light casts a
+  shadow ([Shadows](#shadows)); Render Settings › Rendered takes the shadows of every light with an Intensity
+  above 0 ([3D and Materials panel](#3d-and-materials-panel)).
+  Graphics map onto planar faces, Extrude & Bevel's side as one surface unrolled flat, and Revolve's side and
+  Inflate's puffed front and back only ([Graphics](#graphics)).
 - The bevel shapes and their names are our own. Custom bevels come from VectorCraft's own bevels file
   ([Custom bevels](#custom-bevels)) and are cut into straight lines.
-- Visibility is a painter's algorithm: faces of a closed solid turned away are left out, and the rest are drawn
-  back to front, with a flat cap or flat back turned toward the viewer drawn after all of them. Concave solids
+- Shaded vector faces are drawn with a painter's algorithm. This covers Rendered too when it falls back to shaded
+  faces; a Rendered image is drawn with a depth buffer. Faces of a closed solid turned away are left out, and the
+  rest are drawn back to front, with a flat cap or flat back turned toward the viewer drawn after all of them. Concave solids
   seen at steep angles can overlap wrongly; open (hollow) solids show both sides. Twisted walls and bevels are
   drawn in pieces about as long as a wall slice is wide (fewer near the limit of 32,768 facets). The piece drawn
   on top can still lie a few points behind another nearby piece.
@@ -766,7 +898,7 @@ out, perspective). No Adobe software, assets, presets or bevel shapes were used.
   draws the shading over it as overprinting black, without the highlight. The shading is on the black plate in
   Separations Preview and PDF output. Their Rotation tab has the track cube
   ([Track cube](#track-cube)). Extrude & Bevel (Classic) and Revolve (Classic) take Map Art
-  ([Map Art](#map-art)). Turntable and 3D export are separate, unbuilt items.
+  ([Map Art](#map-art)). Turntable is a separate, unbuilt item.
 
 Release measurements and a repeatable CLI scene are in [3D lighting performance](3d-lighting-performance.md).
 

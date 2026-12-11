@@ -4,7 +4,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::build::make_face;
 #[cfg(not(target_arch = "wasm32"))]
-use super::face::FontBytes;
+use super::face::{FontBytes, file_stamp};
 #[cfg(not(target_arch = "wasm32"))]
 use super::scan::enumerate_faces;
 use super::{Arc, FontDb, FontFace, Path, PathBuf};
@@ -30,13 +30,12 @@ impl FontDb {
             // The catalog first: the first scan takes the faces' lock, which a guard held here would block.
             // The bundled faces have no file to read. The catalog lists a bundled face ahead of an
             // installed file of the same face, so each face's file is its first installed version.
-            let cataloged: Vec<(String, String, PathBuf)> = self
-                .catalog
+            let catalog = self.catalog();
+            let cataloged: Vec<(String, String, PathBuf)> = catalog
                 .faces()
                 .iter()
                 .filter_map(|f| {
-                    let path =
-                        self.catalog.versions(f).into_iter().filter(|v| v.source != craft::font_catalog::Source::Bundled).find_map(|v| v.path)?;
+                    let path = catalog.versions(f).into_iter().filter(|v| v.source != craft::font_catalog::Source::Bundled).find_map(|v| v.path)?;
                     Some((f.family.clone(), f.style.clone(), path))
                 })
                 .collect();
@@ -70,6 +69,9 @@ impl FontDb {
     pub fn read_unloaded_file(&self, path: &Path, max_len: u64) -> UnloadedFile {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // Read before the bytes, so a face loaded from them ([`Self::load_read_face`]) leaves at
+            // the next rescan once the file is written again ([`FontDb::load_system_fonts`]).
+            let stamp = file_stamp(path);
             let (files, bytes) = if crate::suitcase::is_suitcase(path) {
                 match crate::suitcase::read_fonts_within(path, max_len) {
                     (_, n, true) => return UnloadedFile { bytes: n, too_long: true, ..Default::default() },
@@ -86,7 +88,8 @@ impl FontDb {
             for data in files {
                 let data = Arc::new(data);
                 for (i, spec) in enumerate_faces(&data) {
-                    if let Some(f) = make_face(FontBytes::Owned(data.clone()), i, spec, Some(path.to_path_buf())) {
+                    if let Some(mut f) = make_face(FontBytes::Owned(data.clone()), i, spec, Some(path.to_path_buf())) {
+                        f.file_stamp = stamp;
                         faces.push(Arc::new(f));
                     }
                 }
@@ -197,5 +200,28 @@ mod tests {
         // Once loaded, the family is no longer listed.
         assert!(db.face("Inter", "Regular").is_some_and(|f| f.family == "Inter"));
         assert!(!db.unloaded_installed_faces().iter().any(|f| f.family == "Inter" && f.style == "Regular"));
+    }
+
+    /// A face read from a file whose size and modification time could not be read then is loaded
+    /// again at the next rescan that can read them, this time with the file's stamp, so a later
+    /// rewrite of the file is seen. A face loaded with the stamp stays while the file is unchanged.
+    #[test]
+    fn a_face_loaded_without_a_file_stamp_is_loaded_again_with_one() {
+        let db = inter_unloaded();
+        let path = db.face("Inter", "Regular").and_then(|f| f.path.clone()).expect("Inter Regular loads from its file");
+        // Loaded again from the same file as if its metadata could not be read before the read.
+        db.faces.write().unwrap().retain(|f| f.path.as_ref() != Some(&path));
+        assert!(db.add_font_from(std::fs::read(&path).unwrap(), Some(&path), None) > 0);
+        let unstamped = db.face("Inter", "Regular").unwrap();
+        assert_eq!((unstamped.path.as_ref(), unstamped.file_stamp), (Some(&path), None));
+
+        db.load_system_fonts();
+        assert!(db.face_by_id(unstamped.id()).is_none(), "the face without a stamp is dropped");
+        let stamped = db.face("Inter", "Regular").unwrap();
+        assert_ne!(stamped.id(), unstamped.id());
+        assert!(stamped.file_stamp.is_some(), "loaded again with the file's stamp");
+
+        db.load_system_fonts();
+        assert_eq!(db.face("Inter", "Regular").map(|f| f.id()), Some(stamped.id()), "an unchanged file keeps its face");
     }
 }

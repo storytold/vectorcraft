@@ -37,11 +37,11 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, PathSeg, Point, Rect, Vec2, shapes};
+use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_brush::{BristleShape, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, PathSeg, Point, Rect, Vec2, shapes};
-use vectorcraft_pathops as po;
 
 use super::{FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
 use crate::guides::DrawSnap;
@@ -315,11 +315,11 @@ struct LongSegment {
 
 impl LongSegment {
     /// The two sides of its band at `radius`, over its part outside the squares.
-    fn sides(&self, radius: f64) -> [vectorcraft_geom::Line; 2] {
+    fn sides(&self, radius: f64) -> [craft_geom::Line; 2] {
         let d = self.b - self.a;
         let s = Vec2::new(-d.y, d.x) * (radius / d.hypot());
         let (p, q) = (self.a.lerp(self.b, self.from), self.a.lerp(self.b, self.to));
-        [vectorcraft_geom::Line::new(p + s, q + s), vectorcraft_geom::Line::new(p - s, q - s)]
+        [craft_geom::Line::new(p + s, q + s), craft_geom::Line::new(p - s, q - s)]
     }
 }
 
@@ -612,9 +612,8 @@ impl SmoothBand {
         let (r, eps) = (self.radius, 1e-3 * self.radius);
         let others: Vec<(usize, &LongSegment)> = l.meets.iter().filter_map(|&j| self.long.get(j).map(|o| (j, o))).collect();
         // Whether a square's band area holds `q`.
-        let in_tiles = |q: Point| {
-            self.tile_of(q).and_then(|k| self.tiles.get(&k)).is_some_and(|t| vectorcraft_geom::Shape::winding(&t.area.to_bezpath(), q) != 0)
-        };
+        let in_tiles =
+            |q: Point| self.tile_of(q).and_then(|k| self.tiles.get(&k)).is_some_and(|t| craft_geom::Shape::winding(&t.area.to_bezpath(), q) != 0);
         let mut out = BezPath::new();
         let mut work = 1;
         for line in l.sides(r) {
@@ -654,7 +653,7 @@ impl SmoothBand {
                 let mid = 0.5 * (w[0] + w[1]);
                 let hidden = in_tiles(p.midpoint(q)) || spans_cover(&inside, mid, mid) || spans_cover(&along, w[0], w[1]);
                 if !hidden {
-                    push_seg(&mut out, &mut pen, PathSeg::Line(vectorcraft_geom::Line::new(p, q)));
+                    push_seg(&mut out, &mut pen, PathSeg::Line(craft_geom::Line::new(p, q)));
                 }
             }
         }
@@ -720,12 +719,12 @@ impl SmoothBand {
                 let m = if whole { mid } else { p.midpoint(q) };
                 let past = at + away * eps;
                 let probe = if *upright { Point::new(past, m.y) } else { Point::new(m.x, past) };
-                if vectorcraft_geom::Shape::winding(area, probe) != 0 {
+                if craft_geom::Shape::winding(area, probe) != 0 {
                     pen = None;
                 } else if whole {
                     push_seg(&mut out, &mut pen, seg);
                 } else {
-                    push_seg(&mut out, &mut pen, PathSeg::Line(vectorcraft_geom::Line::new(p, q)));
+                    push_seg(&mut out, &mut pen, PathSeg::Line(craft_geom::Line::new(p, q)));
                 }
             }
         }
@@ -765,7 +764,7 @@ fn segment_distance(a: Point, b: Point, c: Point, d: Point) -> f64 {
 
 /// The stretch of `line`, as `line_t` from and to (0 at its start, 1 at its end, and beyond),
 /// within `rad` of the segment from `a` to `b`; `None` when no point of the line is.
-fn capsule_span(line: vectorcraft_geom::Line, a: Point, b: Point, rad: f64) -> Option<(f64, f64)> {
+fn capsule_span(line: craft_geom::Line, a: Point, b: Point, rad: f64) -> Option<(f64, f64)> {
     let (p, d) = (line.p0, line.p1 - line.p0);
     let dd = d.hypot2();
     if dd <= 0.0 || rad.is_nan() || rad < 0.0 {
@@ -850,7 +849,7 @@ fn has_selected_smooth_path(cx: &ToolContext) -> bool {
 /// joined by a curve.
 pub fn can_smooth(doc: &vectorcraft_doc::Document, selection: &vectorcraft_doc::Selection) -> bool {
     let editable = doc.editable();
-    let smoothable = |sp: &vectorcraft_geom::SubPath| sp.anchors.len() >= 3 || (0..sp.segment_count()).any(|i| !super::segment_is_straight(sp, i));
+    let smoothable = |sp: &craft_geom::SubPath| sp.anchors.len() >= 3 || (0..sp.segment_count()).any(|i| !super::segment_is_straight(sp, i));
     selection.objects.iter().filter_map(|id| doc.node(*id)).any(|n| {
         let mut found = false;
         n.walk(&mut |child| {
@@ -1078,7 +1077,7 @@ impl GestureTool {
             && let Some(&start) = self.points.first()
         {
             let origin = if self.id == "knife" { 0.0 } else { cx.constrain_angle };
-            return start + vectorcraft_geom::constrain_angle_from(p - start, 45.0, origin);
+            return start + craft_geom::constrain_angle_from(p - start, 45.0, origin);
         }
         let shifts = (self.id == "blobBrush" && !self.smoothing) || self.id == "eraser";
         let Some(&start) = self.points.first().filter(|_| shifts && m.shift) else {
@@ -1092,14 +1091,14 @@ impl GestureTool {
             if v.hypot() * cx.zoom < ERASER_SHIFT_PX {
                 return self.points.last().copied().unwrap_or(start);
             }
-            let c = vectorcraft_geom::constrain_angle_from(v, 45.0, cx.constrain_angle);
+            let c = craft_geom::constrain_angle_from(v, 45.0, cx.constrain_angle);
             self.shift_line = Some(-c.y.atan2(c.x).to_degrees());
         }
         if self.shift_line.is_none() {
             // Raw press-to-pointer displacement in logical screen pixels along the constraint
             // axes. Zoom changes the document distance, not the activation tolerance.
             let v = p - start;
-            let v = vectorcraft_geom::constrain_axes(cx.constrain_angle).map_or(Point::new(v.x, v.y), |axes| axes.inverse() * Point::new(v.x, v.y));
+            let v = craft_geom::constrain_axes(cx.constrain_angle).map_or(Point::new(v.x, v.y), |axes| axes.inverse() * Point::new(v.x, v.y));
             let x = v.x.abs() * cx.zoom;
             let y = v.y.abs() * cx.zoom;
             self.shift_line = if x >= 1.0 && y < 0.5 {
@@ -1111,7 +1110,7 @@ impl GestureTool {
                 return self.points.last().copied().unwrap_or(start);
             };
         }
-        start + vectorcraft_geom::constrain_angle_from(p - start, 180.0, self.shift_line.unwrap_or(cx.constrain_angle))
+        start + craft_geom::constrain_angle_from(p - start, 180.0, self.shift_line.unwrap_or(cx.constrain_angle))
     }
 
     /// [`Self::constrained`] for a drag to `p`: the Eraser's tip outline shows where its stroke
@@ -1335,7 +1334,7 @@ impl GestureTool {
         // Bearing and rotation read ½ plus the angle over 360° ([`super::pen_controls`]).
         let turn = |a: f64, b: f64| {
             let (a, b) = ((a - 0.5) * 360.0, (b - 0.5) * 360.0);
-            0.5 + vectorcraft_geom::normalize_deg(a + vectorcraft_geom::normalize_deg(b - a) / 2.0) / 360.0
+            0.5 + craft_geom::normalize_deg(a + craft_geom::normalize_deg(b - a) / 2.0) / 360.0
         };
         self.tip_of_controls([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, turn(a[2], b[2]), turn(a[3], b[3]), (a[4] + b[4]) / 2.0])
     }
@@ -1752,7 +1751,7 @@ impl Tool for GestureTool {
                     self.smoothing = true;
                 }
                 self.knife_shift(ev.mods);
-                self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > vectorcraft_geom::EPS);
+                self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > craft_geom::EPS);
                 let p = self.constrained_drag(cx, p, ev.mods);
                 let mut end = p;
                 if self.grid_snaps(cx) && !self.smoothing && !self.straight {
@@ -1823,7 +1822,7 @@ impl Tool for GestureTool {
                     return vec![];
                 }
                 // A release away from the press point counts as movement.
-                self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > vectorcraft_geom::EPS);
+                self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > craft_geom::EPS);
                 // Alt pressed while the pointer stood still at the press point switches the release too.
                 if self.blob_alt_smooths(ev.mods) {
                     self.smoothing = true;
@@ -2036,7 +2035,7 @@ impl Tool for GestureTool {
         if cx.measurement_labels && self.id == "blobBrush" && !self.smoothing {
             let last = self.points[self.points.len() - 1];
             let length = self.length;
-            o.push(Overlay::Measure { p: last + vectorcraft_geom::Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: format!("L: {}", cx.len(length)) });
+            o.push(Overlay::Measure { p: last + craft_geom::Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: format!("L: {}", cx.len(length)) });
         }
         // Over the stroke's footprint, which reaches the tip's edge at the pointer.
         o.extend(self.tip_outline(cx));

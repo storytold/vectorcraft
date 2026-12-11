@@ -805,6 +805,12 @@ impl<'a> Reader<'a> {
         {
             head.dynamic = true;
         }
+        if self.frames.len() == 1
+            && let Some(head) = self.symbol.as_mut()
+            && o.nums(crate::ai_editing::PATTERN_SPACE_KEY).first().copied() == Some(1.0)
+        {
+            head.pattern_space = true;
+        }
         if let Some(text) = o.text(crate::ai_editing::OVERRIDES_KEY)
             && let Some(bytes) = crate::ai_editing::hex_decode(&text)
             && let Ok(list) = serde_json::from_slice::<Vec<vectorcraft_doc::SymbolOverride>>(&bytes)
@@ -1485,6 +1491,7 @@ impl<'a> Reader<'a> {
             canvas_scale: self.canvas_scale,
             symbols_own_size: self.symbols_own_size,
             xml_ids: self.xml_ids,
+            text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
             bindings,
             bindings_skipped,
             warnings,

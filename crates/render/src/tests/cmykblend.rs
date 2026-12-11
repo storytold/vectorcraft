@@ -1,10 +1,10 @@
 //! Blending in CMYK documents ([`crate::ink`]): blend modes and opacity composite inks.
 
 use crate::*;
+use craft_geom::shapes;
 use vectorcraft_color::blend::MASK_LUM;
 use vectorcraft_color::{BlendMode as Blend, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, ColorMode, ImageBlob, ImageObject, Node, OpacityMask};
-use vectorcraft_geom::shapes;
 
 fn rect(d: &mut Document, r: Rect, c: Color) -> Node {
     Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0))

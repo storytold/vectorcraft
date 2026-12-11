@@ -3,7 +3,8 @@
 //! USDZ (the USDA layer in an uncompressed ZIP, its data on a 64-byte boundary).
 //!
 //! Each solid of the object ([`vectorcraft_render::effects::three_d_meshes`]) is its own mesh, with a
-//! material in the color it is painted (solids of one color share it). Positions are y up and
+//! material in the color it is painted. Parts of one color and picture share a material; glTF and
+//! USD also distinguish Roughness and Metallic, which OBJ's MTL omits. Positions are y up and
 //! about the point the object turns about: in points in OBJ and USD (whose layer says how many
 //! meters a unit is), in meters in glTF, as its specification asks. glTF and USD colors are linear,
 //! as their specifications ask; MTL colors are the display colors. Materials are two-sided, since
@@ -24,10 +25,10 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_render::effects::{MeshGraphics, SolidMesh};
 
 /// The formats a 3D asset exports to, as `assets.set3DFormat` names them: USDA first, the default.
@@ -200,23 +201,32 @@ fn check_parts(parts: &[SolidMesh]) -> Result<(), String> {
     parts.iter().try_for_each(|p| p.mesh.check())
 }
 
-/// A material: a color, with a picture that replaces its red, green and blue.
+/// A material: a color, with a picture that replaces its red, green and blue, and the surface's
+/// Roughness and Metallic, written by glTF and USD and omitted by OBJ's MTL.
 #[derive(Clone, Copy, PartialEq)]
 struct Material {
     color: [f32; 4],
     image: Option<usize>,
+    roughness: f64,
+    metallic: f64,
 }
 
-/// The distinct materials of `scene`'s parts in order, and each part's index among them.
-fn materials(scene: &Scene) -> (Vec<Material>, Vec<usize>) {
+/// The distinct materials of `scene`'s parts in order, and each part's index among them. With
+/// `with_factors`, Roughness and Metallic distinguish materials; otherwise only color and picture do.
+fn materials(scene: &Scene, with_factors: bool) -> (Vec<Material>, Vec<usize>) {
     let mut out: Vec<Material> = vec![];
     let index = scene
         .parts
         .iter()
         .enumerate()
         .map(|(k, p)| {
-            let m = Material { color: p.color, image: scene.texture(k).map(|(_, i)| i) };
-            out.iter().position(|c| *c == m).unwrap_or_else(|| {
+            let m = Material {
+                color: p.color,
+                image: scene.texture(k).map(|(_, i)| i),
+                roughness: p.material.roughness(),
+                metallic: p.material.metallic(),
+            };
+            out.iter().position(|c| c.color == m.color && c.image == m.image && (!with_factors || *c == m)).unwrap_or_else(|| {
                 out.push(m);
                 out.len() - 1
             })
@@ -237,7 +247,7 @@ fn num(v: f64) -> String {
 
 fn obj(stem: &str, scene: &Scene) -> (String, String) {
     let parts = scene.parts;
-    let (materials, material) = materials(scene);
+    let (materials, material) = materials(scene, false);
     let mut o = String::new();
     let _ = writeln!(o, "mtllib {stem}.mtl");
     let _ = writeln!(o, "o {stem}");
@@ -303,7 +313,7 @@ fn obj(stem: &str, scene: &Scene) -> (String, String) {
 
 fn gltf(stem: &str, scene: &Scene) -> String {
     let parts = scene.parts;
-    let (materials, material) = materials(scene);
+    let (materials, material) = materials(scene, true);
     let mut buffer: Vec<u8> = vec![];
     let (mut views, mut accessors, mut primitives) = (vec![], vec![], vec![]);
     let mut view = |buffer: &mut Vec<u8>, bytes: Vec<u8>, target: u32| -> usize {
@@ -348,8 +358,8 @@ fn gltf(stem: &str, scene: &Scene) -> String {
                 "name": format!("Material_{}", k + 1),
                 "pbrMetallicRoughness": {
                     "baseColorFactor": [linear(c[0]), linear(c[1]), linear(c[2]), c[3]],
-                    "metallicFactor": 0.0,
-                    "roughnessFactor": 1.0,
+                    "metallicFactor": mat.metallic,
+                    "roughnessFactor": mat.roughness,
                 },
                 "doubleSided": true,
             });
@@ -400,7 +410,7 @@ fn prim_name(name: &str) -> String {
 
 fn usda(stem: &str, scene: &Scene) -> String {
     let parts = scene.parts;
-    let (materials, material) = materials(scene);
+    let (materials, material) = materials(scene, true);
     let root = prim_name(stem);
     let triple = |v: [f64; 3]| format!("({}, {}, {})", num(v[0]), num(v[1]), num(v[2]));
     let list = |items: Vec<String>| items.join(", ");
@@ -462,7 +472,11 @@ fn usda(stem: &str, scene: &Scene) -> String {
                 let _ = writeln!(u, "                float inputs:opacity = {}", c[3]);
             }
         }
-        let _ = writeln!(u, "                float inputs:roughness = 1");
+        // UsdPreviewSurface's metallic is 0 when it is not written.
+        if mat.metallic != 0.0 {
+            let _ = writeln!(u, "                float inputs:metallic = {}", num(mat.metallic));
+        }
+        let _ = writeln!(u, "                float inputs:roughness = {}", num(mat.roughness));
         let _ = writeln!(u, "                token outputs:surface\n            }}");
         if let Some(i) = mat.image {
             let _ = writeln!(u, "\n            def Shader \"Texture\"\n            {{");
@@ -582,7 +596,7 @@ fn picture(
     let reach = 2.0 / scale;
     let back = Rect::new(frame.x0 - reach, frame.y0 - reach, frame.x0 + f64::from(w) / scale + reach, frame.y0 + f64::from(h) / scale + reach);
     let fill = Paint::solid(Color::rgb(color[0], color[1], color[2]));
-    let mut ground = Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(back), Appearance::basic(fill, Paint::None, 0.0));
+    let mut ground = Node::path(NodeId(0), craft_geom::shapes::rectangle(back), Appearance::basic(fill, Paint::None, 0.0));
     let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     let object = unit(object);
     ground.opacity = if object > 0.0 { unit(color[3] / object) } else { 0.0 };

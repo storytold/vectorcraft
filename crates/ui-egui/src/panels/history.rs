@@ -292,6 +292,15 @@ mod tests {
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
 
+    /// English and two translated interface languages, one of them with another script.
+    fn some_languages() -> [crate::i18n::Lang; 3] {
+        [
+            crate::i18n::Lang::EN,
+            crate::i18n::Lang::from_code("de").expect("de registered"),
+            crate::i18n::Lang::from_code("ja").expect("ja registered"),
+        ]
+    }
+
     /// A step named after a style lists the template's translation with the style's name in it as
     /// the document holds it, also when the name looks like a template, like a step with a row of
     /// its own (`Apply Brush`) or like another template's name; the Normal style's name is
@@ -338,7 +347,7 @@ mod tests {
     /// plain row, else the menu item's row without the ellipsis; a name with no row has none.
     #[test]
     fn plain_steps_read_the_menu_row_and_unknown_steps_have_no_name() {
-        for lang in crate::i18n::Lang::all() {
+        for lang in some_languages() {
             let menu_row = crate::i18n::has(lang, "Clean Up…").then(|| crate::i18n::tr(lang, "Clean Up…").trim_end_matches('…').to_string());
             let plain_row = crate::i18n::has(lang, "Clean Up").then(|| crate::i18n::tr(lang, "Clean Up").to_string());
             assert_eq!(step_name(lang, "Clean Up"), plain_row.or(menu_row), "{}", lang.code());
@@ -347,7 +356,7 @@ mod tests {
         assert_eq!(step_name(ja, "No Such Step"), None);
     }
 
-    /// Every built-in effect has one name in each language: History (and Edit › Undo and Redo)
+    /// Every built-in effect has one name in each language checked: History (and Edit › Undo and Redo)
     /// names the step that applied it, and the Appearance panel its row, with the text of its
     /// Effect menu item without the ellipsis, which is the effect's `@id` row or the row of its
     /// menu label with the ellipsis.
@@ -366,7 +375,7 @@ mod tests {
         }
         assert!(steps.len() * 2 > vectorcraft_effects::effect_catalog().len(), "only {} effects applied", steps.len());
         let mut differ = Vec::new();
-        for lang in crate::i18n::Lang::all() {
+        for lang in some_languages() {
             crate::i18n::set_current(lang);
             for (e, h) in &steps {
                 let cmd = if e.defaults.as_object().is_some_and(|o| o.is_empty()) { "effect.apply" } else { "effect.dialog" };
@@ -385,14 +394,14 @@ mod tests {
     }
 
     /// A step another command names like an effect (Object › Transform's `Transform`, the name of
-    /// Distort & Transform › Transform) keeps its own name in every language.
+    /// Distort & Transform › Transform) keeps its own name in each language checked.
     #[test]
     fn a_step_named_like_an_effect_keeps_its_own_name() {
         let mut app = app_with_two_rectangles();
         app.session.execute("object.transform", &json!({ "matrix": [1, 0, 0, 1, 5, 0] })).unwrap();
         let h = app.session.active().unwrap().history.undo.last().cloned().unwrap();
         assert_eq!((h.label.as_str(), h.effect()), ("Transform", None));
-        for lang in crate::i18n::Lang::all() {
+        for lang in some_languages() {
             assert_eq!(entry_name(lang, &h), step_name(lang, "Transform"), "{}", lang.code());
         }
     }

@@ -16,11 +16,11 @@ use std::collections::HashSet;
 use std::hint::black_box;
 use std::time::Instant;
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Rect;
 use vectorcraft_testkit::fixtures::DocBuilder;
 
 fn iters() -> usize {

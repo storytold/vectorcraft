@@ -1,8 +1,8 @@
 //! Object › Objects on Path (#2545): objects attached to a path, spread along it and turned to
 //! follow it, kept there while the path is edited. Driven through `Session::execute`.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::tests_clip::{id_of, select};
 use crate::*;
@@ -326,7 +326,7 @@ fn the_group_saves_and_reopens_live_and_exports_as_plain_art() {
         let data = s.execute("document.export", &json!({"format": format})).unwrap()["dataBase64"].clone();
         let mut o = Session::new();
         o.execute("document.open", &json!({"name": format!("objects.{format}"), "dataBase64": data})).unwrap();
-        let r = vectorcraft_render::Renderer::new().render(&o.doc().unwrap().doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default());
+        let r = vectorcraft_render::Renderer::new().render(&o.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
         let c = bounds(&s, middle).center();
         assert!(r.pixel(c.x as u32, c.y as u32 - 4)[3] > 128, "{format}: the square is drawn where it is attached");
         assert!(r.pixel(130, 10)[3] < 10, "{format}: not where it was drawn");
@@ -874,4 +874,31 @@ fn objects_moved_out_together_in_the_layers_panel_all_leave_the_path() {
     assert_eq!(center(&s, right), Point::new(50.0, 300.0), "the one left takes the start");
     let (layer, at) = place_of(&s, g);
     assert_eq!((place_of(&s, left), place_of(&s, middle)), ((layer, at + 1), (layer, at + 2)), "above the group, in their order");
+}
+
+/// A restored Objects on Path member keeps the paints for new art as they are, as the journal
+/// entry that records it (`object.objectsOnPath.selectMember`) does when it is replayed.
+#[test]
+fn a_restored_member_leaves_the_same_paints_live_and_on_replay() {
+    let mut s = session();
+    let (g, [a, b, c], _) = three_on_a_line(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [a.0, b.0, c.0, g.0], "color": "#ff0000"})).unwrap();
+    s.execute("object.objectsOnPath.selectMember", &json!({"member": b.0})).unwrap();
+    let saved = s.doc().unwrap().selection.clone();
+    let blue = rect(&mut s, 400.0, 0.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"ids": [blue.0], "color": "#0000ff"})).unwrap();
+    select(&mut s, &[blue]);
+    let before = s.paint.clone();
+    let (uid, from) = (s.doc().unwrap().uid, s.journal.len());
+    s.restore_selection(uid, saved.clone()).unwrap();
+    assert_eq!(s.doc().unwrap().selection, saved);
+    assert_eq!(s.paint, before, "selecting a member keeps the paints for new art");
+    let steps = s.journal.since(from).to_vec();
+    assert_eq!(steps.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(), ["object.objectsOnPath.selectMember"]);
+    select(&mut s, &[blue]);
+    for (cmd, p) in steps {
+        s.execute(&cmd, &p).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().selection, saved);
+    assert_eq!(s.paint, before, "the replay leaves the same paints");
 }

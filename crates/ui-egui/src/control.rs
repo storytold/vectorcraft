@@ -18,7 +18,11 @@
 //! - `ui.find`: the controls of the window's access tree that match a name or role
 //! - `ui.set {brightness?, panel?, dockTab?, rulers?, outline?, …}`
 //! - `ui.dialog.set` / `ui.dialog.confirm` / `ui.dialog.cancel`: answered by
-//!   `craft::automation::dialogs::dialog_method` for the dialog asked for (`dialog`, default `"top"`)
+//!   `craft::automation::dialogs::dialog_reply` for the dialog asked for (`dialog`, default `"top"`), and by
+//!   `dialogs::simplify_slider::dialog_method` for the Simplify and Smooth sliders. A set with an `action` replies
+//!   `{dialog, result}`: the dialog as the set left it, and the reply to its confirm or cancel. A confirm, or a set with
+//!   `action: "confirm"`, of a dialog that holds its OK replies once the app accepts it, or with the app's
+//!   refusal as its error
 //! - `ui.resize {width, height}`, `ui.focus`, `ui.screenshot {path?, focus?}` (without a path the
 //!   PNG comes back in the reply)
 //! - `ui.render {path?, scale?, artboard?, data?, traceViews?}`: render an artboard headlessly
@@ -27,7 +31,8 @@
 //!   a path, or with `data: true`, as `pngBase64`)
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
-//!   modified document: `ui.dialog.confirm` saves, set `discard: true` then confirm to discard)
+//!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
+//!   without saving)
 //! - `app.export {path?, format?, …document.export options}`: encoded by the engine, written through
 //!   the host; the document keeps its path. No path → `{dataBase64, format, bytes}` (as headless)
 //! - `wait: true` on `app.save` and `app.export`: the file is written before the reply, even with
@@ -43,6 +48,7 @@ use craft::automation::synthetic::{self, Click, Move, Release};
 use craft::automation::{ControlRequest, Reply};
 use craft::behavior::CanvasView;
 use craft::ui::canvas::ViewTurn;
+use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
@@ -128,6 +134,25 @@ fn wrap(r: Result<Value, String>) -> Reply {
     Reply::from_result(r)
 }
 
+/// The hosted dialog that `params` names (`dialog`: an id as a decimal string or a number, or `"top"` for the top
+/// one) as `ui.inspect` lists it, `{id, parent, key, fields}`, or null when none is open.
+fn set_dialog(host: &craft::ui::dialog::DialogHost, params: &Value) -> Value {
+    let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Value::Null };
+    let id = id.value().to_string();
+    let open = craft::automation::dialogs::inspect(host);
+    open.as_array().and_then(|list| list.iter().find(|d| d["id"] == id.as_str())).cloned().unwrap_or(Value::Null)
+}
+
+/// The reply to a `ui.dialog.set` with an `action`, from `reply`, the reply to its confirm or cancel: on success
+/// `{dialog, result}`, with `dialog` as the set left it and `result` the answer's result, and otherwise `reply`.
+pub(crate) fn answered_set(dialog: Value, reply: Value) -> Value {
+    if reply["ok"] != true {
+        return reply;
+    }
+    let result = reply.get("result").cloned().unwrap_or(Value::Null);
+    json!({"ok": true, "result": {"dialog": dialog, "result": result}})
+}
+
 pub fn all_commands(app: &VectorcraftApp) -> Value {
     let mut v: Vec<Value> = app.session.commands().into_iter().map(|c| serde_json::to_value(c).unwrap_or_default()).collect();
     for (id, label, sc, params) in crate::menus::UI_COMMANDS {
@@ -152,6 +177,11 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     }
     let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| craft::automation::dialogs::inspect(host)));
     crate::dialogs::javascript_files::show_selected(app, &mut dialogs);
+    crate::dialogs::find_replace::show_action(app, &mut dialogs);
+    // The Simplify or Smooth slider over the canvas, listed first: `"top"` names a hosted dialog open with it.
+    if let (Some(open), Some(strip)) = (dialogs.as_array_mut(), crate::dialogs::simplify_slider::inspected(app)) {
+        open.insert(0, strip);
+    }
     json!({
         "scriptRunning": app.session.script_running(),
         "scriptReport": app.session.shown_script_report(),
@@ -1170,9 +1200,11 @@ const DOCKING_ACTION: &str = "action";
 /// succeeded or failed ([`sent_paths`]), except where a `path` or `files` entry of its result names the
 /// file the request wrote inside the write roots, as the request gave it. A reply with no `/`, `\` or `%` in it is not searched, since every hidden path
 /// holds a separator, written or escaped. A screenshot's reply is hidden when it is sent
-/// ([`Hiding::hide_error`]); a `ui.pointer` reply sent after the tool's edit holds no library id
+/// ([`Hiding::hide_error`]), and so is a confirm's reply held on a dialog's OK ([`HeldConfirm::forward`]); a `ui.pointer` reply sent after the tool's edit holds no library id
 /// or path.
 pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Reply {
+    app.held_set = None;
+    app.held_before = Hiding::default();
     let method = req.method.as_str();
     if vectorcraft_engine::file_access::current().is_none() {
         return dispatch(app, ctx, method, &req.params);
@@ -1191,9 +1223,74 @@ pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlReques
             err(format!("internal error: {msg} (please report this bug)"))
         }
     };
-    let Reply::Done(mut reply) = reply else { return reply };
-    hide_in_reply(app, &mut reply, &req.params, before);
+    let mut reply = match reply {
+        Reply::Done(reply) => reply,
+        held @ Reply::AfterHeldOk { .. } => {
+            app.held_before = before;
+            return held;
+        }
+        other => return other,
+    };
+    // `agent.folders` names the request's own roots, which it may use whole.
+    if method != "agent.folders" {
+        hide_in_reply(app, &mut reply, &req.params, before);
+    }
     Reply::Done(reply)
+}
+
+/// A `ui.dialog.confirm`, or a `ui.dialog.set` with `action: "confirm"`, whose reply waits for the app's answer to
+/// the dialog's held OK ([`Reply::AfterHeldOk`]). The control channel sends that answer to `answer`, and
+/// [`Self::forward`] sends it on as the request's reply.
+pub(crate) struct HeldConfirm {
+    /// The open instance whose confirmation came from the control channel.
+    target: (DialogId, u64),
+    /// Where the control channel sends the answer.
+    answer: std::sync::mpsc::Receiver<Value>,
+    /// Where the request's reply goes.
+    reply: std::sync::mpsc::Sender<Value>,
+    /// The request's params: the reply hides the paths outside the read root that they hold.
+    params: Value,
+    /// The dialog that a set with an `action` set, which the reply shows as `dialog`.
+    dialog: Option<Value>,
+    /// The libraries hidden before the request ran ([`handle`]): the reply hides them too.
+    before: Hiding,
+}
+
+impl HeldConfirm {
+    /// Holds the reply of `req`: the control channel answers the returned confirm in its place. `dialog` is the
+    /// dialog `req` set, for a set with an `action`, and `before` the libraries hidden before `req` ran.
+    pub(crate) fn hold(req: &mut ControlRequest, target: (DialogId, u64), dialog: Option<Value>, before: Hiding) -> Self {
+        let (to_confirm, answer) = std::sync::mpsc::channel();
+        let reply = std::mem::replace(&mut req.reply, to_confirm);
+        Self { target, answer, reply, params: req.params.clone(), dialog, before }
+    }
+
+    pub(crate) fn confirms(&self, target: (DialogId, u64)) -> bool {
+        self.target == target
+    }
+
+    /// Sends the control channel's answer on as the request's reply: inside `{dialog, result}` for a set with an
+    /// `action`, and under a read root with the libraries hidden before the request ran and what `hiding` returns
+    /// hidden, as [`handle`] hides a reply it sends at once. `hiding` is called only for an answer sent under a read
+    /// root that holds a `/`, `\` or `%`. True while the answer has not come.
+    pub(crate) fn forward<'a>(&self, hiding: impl FnOnce() -> &'a Hiding) -> bool {
+        let answer = match self.answer.try_recv() {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
+        };
+        let mut reply = match &self.dialog {
+            Some(dialog) => answered_set(dialog.clone(), answer),
+            None => answer,
+        };
+        if vectorcraft_engine::file_access::current().is_some() && holds_a_separator(&reply) {
+            let mut hiding = hiding().clone();
+            hiding.merge(self.before.clone());
+            hiding.hide(&mut reply, &self.params);
+        }
+        let _ = self.reply.send(reply);
+        false
+    }
 }
 
 /// Hides in `reply` the libraries hidden now and in `before`, and the paths outside the read root that
@@ -1388,10 +1485,27 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if let Err(e) = crate::menus::check_params(&app.session, id, &params) {
                 return err(e);
             }
+            // A plug-in command's menu item with parameters opens its dialog, as a click on it does.
+            if method == "ui.menu.invoke" && vectorcraft_engine::cmd::plugin::is_command_id(id) {
+                if app.session.plugins_loading() {
+                    app.session.finish_plugin_loads();
+                }
+                if let Some(opened) = crate::dialogs::plugin::try_open_command(app, id, &params) {
+                    return wrap(opened.map(|()| Value::Null));
+                }
+            }
             wrap(app.run(id, params))
         }
         "engine.commands" => ok(all_commands(app)),
         "document.inspect" => wrap(app.run("document.inspect", p.clone())),
+        // Each request runs confined to the window's automation roots ([`VectorcraftApp::run_control`]).
+        #[cfg(not(target_arch = "wasm32"))]
+        "agent.folders" => {
+            if !p.is_null() && !p.as_object().is_some_and(|fields| fields.is_empty()) {
+                return err("`agent.folders` takes no parameters");
+            }
+            ok(crate::agents::folders(vectorcraft_engine::file_access::current().as_deref()))
+        }
         "ui.inspect" => ok(inspect(app, ctx)),
         "ui.docking" => ok(crate::panel_docking::inspect(app, ctx)),
         // A request that stops with a panic quoting the status text, after clearing the Color Guide's
@@ -1434,13 +1548,32 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // Preferences takes a request that names it, or the top dialog while no hosted dialog is open
             // over it.
             let top = p.get("dialog").is_none_or(|d| d.is_null() || d == "top");
-            if crate::prefs_dialog::is_open(app) && (p["dialog"] == "preferences" || (top && dialogs.with(|host| host.stack().is_empty()))) {
+            if crate::prefs_dialog::is_open(app)
+                && (p["dialog"] == "preferences" || (top && dialogs.with(|host| craft::automation::dialogs::open_ids(host).is_empty())))
+            {
                 return wrap(preferences_method(app, method, p));
+            }
+            // The Simplify and Smooth sliders are the app's own strip over the canvas, not hosted dialogs: they take a
+            // request that names them, or the top dialog while no hosted dialog is open.
+            let hosted_open = dialogs.with(|host| !craft::automation::dialogs::open_ids(host).is_empty());
+            if let Some(r) = crate::dialogs::simplify_slider::dialog_method(app, method, p, hosted_open) {
+                return wrap(r);
             }
             // The dialog asked for is `dialog`, the top one when it is missing.
             let mut params = if p.is_object() { p.clone() } else { json!({}) };
             if params.get("dialog").is_none_or(Value::is_null) {
                 params["dialog"] = json!("top");
+            }
+            // A confirm or cancel, and a set with an `action` that answers, are refused while a dialog over the one named
+            // closes with the app's accepted answer: a cancel would close that dialog with Cancel instead. The refusal
+            // comes before the ScriptUI dialog and Find and Replace, which answer without the framework's method.
+            let answers = method != "ui.dialog.set" || matches!(params.get("action").and_then(Value::as_str), Some("confirm" | "cancel"));
+            if answers
+                && dialogs.with(|host| {
+                    craft::automation::dialogs::dialog_id(host, &params).is_ok_and(|id| craft::automation::dialogs::closing_over(host, id))
+                })
+            {
+                return err("a dialog over it closes with the app's accepted answer at the next pass");
             }
             // Save PDF's Custom… options are the app's, not the dialog's settings.
             if method == "ui.dialog.set"
@@ -1450,6 +1583,10 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
             // A script's ScriptUI dialog gives the script an event and stays open.
             if let Some(r) = crate::dialogs::script_window::dialog_method(app, method, &params) {
+                return wrap(r);
+            }
+            // Find and Replace presses the button its `action` field names and stays open.
+            if let Some(r) = crate::dialogs::find_replace::dialog_method(app, ctx, method, &params) {
                 return wrap(r);
             }
             // `ui.dialog.set {action}` answers the dialog after setting its fields: the app's own key, which the
@@ -1462,47 +1599,71 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 Some(_) => return err("`action` must be confirm or cancel"),
             };
             let pdf = app.save_pdf.as_ref().map(|open| open.id).filter(|_| method == "ui.dialog.set");
+            let mut held_set = None;
             let reply = dialogs.with(|host| {
+                // A Color Picker whose Recolor Artwork row changed while it was open refuses OK.
+                if method == "ui.dialog.confirm"
+                    && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
+                {
+                    return Some(wrap(Err(reason)));
+                }
                 // The answer goes to the dialog the fields went to, even when setting them opens another over it.
+                // "top" is the top dialog automation reaches, which leaves out a dialog whose accepted OK closes it.
                 if answer.is_some()
                     && params["dialog"] == "top"
-                    && let Some(top) = host.open_dialogs().last()
+                    && let Some(top) = craft::automation::dialogs::open_ids(host).last()
                 {
-                    params["dialog"] = json!(top.id.value().to_string());
+                    params["dialog"] = json!(top.value().to_string());
                 }
                 if method == "ui.dialog.set"
                     && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)
                 {
                     crate::dialogs::effect::normalize_set_mode(app, id, &mut params);
                 }
+                // A set with `action: confirm` on such a picker changes none of its fields.
+                if answer == Some("ui.dialog.confirm")
+                    && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
+                {
+                    return Some(wrap(Err(reason)));
+                }
                 let sets = params.as_object().is_some_and(|o| o.keys().any(|k| k != "dialog"));
                 let set = if answer.is_none() || sets {
                     // A Save PDF settings object keeps the options it leaves out.
                     match pdf.and_then(|id| crate::dialogs::save_pdf::set_settings_objects(host, ctx, id, &params)) {
                         Some(set) => Some(set.map(|()| Value::Null)),
+                        // A confirm that files a dialog's held OK replies once the app accepts or refuses it.
+                        None if method != "ui.dialog.set" => return craft::automation::dialogs::dialog_reply(host, ctx, method, &params),
                         None => craft::automation::dialogs::dialog_method(host, ctx, method, &params),
                     }
                 } else {
                     Some(Ok(Value::Null))
                 };
                 match (set, answer) {
+                    // A set with an `action` replies `{dialog, result}`: the dialog as the set left it, and the answer's
+                    // result. A confirm that files the dialog's held OK replies once the app answers it.
                     (Some(Ok(_)), Some(answer)) => {
-                        craft::automation::dialogs::dialog_method(host, ctx, answer, &json!({ "dialog": params["dialog"] }))
+                        let dialog = set_dialog(host, &params);
+                        if answer == "ui.dialog.confirm"
+                            && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)
+                        {
+                            crate::dialogs::print::prepare_confirm(app, host, id);
+                        }
+                        match craft::automation::dialogs::dialog_reply(host, ctx, answer, &json!({ "dialog": params["dialog"] })) {
+                            Some(Reply::Done(reply)) => Some(Reply::Done(answered_set(dialog, reply))),
+                            Some(held) => {
+                                held_set = Some(dialog);
+                                Some(held)
+                            }
+                            None => None,
+                        }
                     }
                     // A set answers with the dialog it set, `{id, parent, key, fields}`, as production did.
-                    (Some(Ok(_)), None) if method == "ui.dialog.set" => {
-                        let open = craft::automation::dialogs::inspect(host);
-                        let list = open.as_array().map_or(&[][..], Vec::as_slice);
-                        let set = if params["dialog"] == "top" { list.last() } else { list.iter().find(|d| d["id"] == params["dialog"]) };
-                        Some(Ok(set.cloned().unwrap_or(Value::Null)))
-                    }
-                    (set, _) => set,
+                    (Some(Ok(_)), None) if method == "ui.dialog.set" => Some(ok(set_dialog(host, &params))),
+                    (set, _) => set.map(wrap),
                 }
             });
-            match reply {
-                Some(r) => wrap(r),
-                None => err(format!("unknown method `{method}`")),
-            }
+            app.held_set = held_set;
+            reply.unwrap_or_else(|| err(format!("unknown method `{method}`")))
         }
         "ui.resize" => {
             let (w, h) = match coord(p, "width", 1440.0).and_then(|w| Ok((w, coord(p, "height", 900.0)?))) {
@@ -1662,14 +1823,30 @@ fn preferences_method(app: &mut VectorcraftApp, method: &str, p: &Value) -> Resu
     for (field, value) in fields {
         crate::prefs_dialog::set_field(app, &field, value)?;
     }
-    match action {
-        Some("confirm") => crate::prefs_dialog::confirm(app),
+    // A set with an `action` replies `{dialog, result}`: the window as the set left it, as `ui.inspect` shows it, and
+    // the answer's result. Under a read root, the folder preferences the request may not read are left out, as
+    // `ui.inspect` leaves them out.
+    let dialog = (method == "ui.dialog.set" && action.is_some()).then(|| {
+        let mut fields = crate::prefs_dialog::fields(app);
+        if vectorcraft_engine::file_access::current().is_some()
+            && let Some(fields) = fields.as_mut()
+        {
+            leave_out_unreadable_folders(fields);
+        }
+        json!({"kind": "preferences", "fields": fields})
+    });
+    let result = match action {
+        Some("confirm") => crate::prefs_dialog::confirm(app)?,
         Some(_) => {
             crate::prefs_dialog::cancel(app);
-            Ok(Value::Null)
+            Value::Null
         }
-        None => Ok(Value::Null),
-    }
+        None => Value::Null,
+    };
+    Ok(match dialog {
+        Some(dialog) => json!({"dialog": dialog, "result": result}),
+        None => result,
+    })
 }
 
 /// `app.save` (`method`) or `app.export` with params `p`.
@@ -1707,13 +1884,7 @@ pub(crate) struct RotateViewPress {
 
 /// Rotate View belongs to the canvas, not the engine's placeholder tool. Keep its press view
 /// across requests so document-coordinate drags do not move again as the view turns underneath.
-fn rotate_view_pointer(
-    app: &mut VectorcraftApp,
-    kind: PointerKind,
-    position: vectorcraft_geom::Point,
-    screen: bool,
-    shift: bool,
-) -> Result<(), String> {
+fn rotate_view_pointer(app: &mut VectorcraftApp, kind: PointerKind, position: craft_geom::Point, screen: bool, shift: bool) -> Result<(), String> {
     let window = app.session.active().zip(crate::doc_windows::current(app)).map(|(d, w)| (d.uid, w.1)).ok_or("no document")?;
     let document_resets = app.session.tool_resets();
     let stored = if kind == PointerKind::Down { None } else { app.control_rotate_press };
@@ -1833,7 +2004,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
     for ((e, backquote), (kind, x, y, mods)) in events.iter().zip(held).zip(read) {
         let screen = screen(e);
         if rotating {
-            if let Err(e) = rotate_view_pointer(app, kind, vectorcraft_geom::Point::new(x, y), screen, mods.shift) {
+            if let Err(e) = rotate_view_pointer(app, kind, craft_geom::Point::new(x, y), screen, mods.shift) {
                 return err(e);
             }
             continue;
@@ -1844,7 +2015,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
                 None => return err("no canvas yet"),
             }
         } else {
-            vectorcraft_geom::Point::new(x, y)
+            craft_geom::Point::new(x, y)
         };
         // A tilt given in screen axes leans the same way on the page as on the screen.
         let pen = PointerEvent::json_pen(e).map(|q| match &canvas {
@@ -1876,7 +2047,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
 /// artboards share one coordinate space: its document has one page, 0.
 fn document_map(app: &VectorcraftApp) -> impl Fn(usize, egui::Pos2) -> Option<egui::Pos2> + use<> {
     let canvas = app.canvas_view();
-    move |page, at| canvas.filter(|_| page == 0).map(|view| view.to_screen(vectorcraft_geom::Point::new(f64::from(at.x), f64::from(at.y))))
+    move |page, at| canvas.filter(|_| page == 0).map(|view| view.to_screen(craft_geom::Point::new(f64::from(at.x), f64::from(at.y))))
 }
 
 /// The params of an input method in the window host's spelling: `cmd`, which agents still send, is

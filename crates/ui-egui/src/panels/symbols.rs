@@ -97,7 +97,7 @@ impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
             SymbolThumb::Symbol { .. } => render_thumb(&mut renderer, self.doc, self.name, request.side),
             SymbolThumb::Art { w, h, art, .. } => {
                 let [x0, y0, x1, y1] = art.map(f64::from_bits);
-                render_art(&mut renderer, self.doc, self.name, vectorcraft_geom::Rect::new(x0, y0, x1, y1), (*w, *h))
+                render_art(&mut renderer, self.doc, self.name, craft_geom::Rect::new(x0, y0, x1, y1), (*w, *h))
             }
         };
         img.map_or(ThumbRender::Blank, |img| ThumbRender::Ready(crate::canvas::color_image_owned(img)))
@@ -127,7 +127,7 @@ pub(crate) fn paint_symbol(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document
 /// Symbol `name`'s art on white in `rect`, its bounds `art` (at its own size, as a mapped graphic
 /// measures them) stretched to fill `rect`, as a box the art is scaled into shows it. The art is
 /// rendered at most [`MAX_THUMB_PX`] pixels on a side, keyed by its key in `keys`.
-pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str, art: vectorcraft_geom::Rect) {
+pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str, art: craft_geom::Rect) {
     let Some(&key) = keys.keys.get(name) else { return };
     let ppp = cx.pixels_per_point();
     let (w, h) = (thumb_px(rect.width(), ppp), thumb_px(rect.height(), ppp));
@@ -198,15 +198,15 @@ pub(crate) mod counters {
 /// Symbol `name` of `doc` rendered `px` pixels wide: an instance at its natural size, alone on a
 /// copy of `doc` that keeps its resources (the symbols it nests, patterns, images, swatches,
 /// brushes, graphic styles) but none of its art.
-fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str, px: u32) -> Option<vectorcraft_render::Rendered> {
+fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str, px: u32) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     let (w, h) = symbol_size(doc, name);
     let mut d = doc.clone();
     let layer = d.alloc_id();
     d.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
     let id = d.alloc_id();
-    let xf = vectorcraft_geom::Affine::scale_non_uniform(w / 20.0, h / 20.0);
+    let xf = craft_geom::Affine::scale_non_uniform(w / 20.0, h / 20.0);
     d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf })).ok()?;
-    r.render_thumbnail(&d, id, px)
+    r.render_thumbnail_words(&d, id, px)
 }
 
 /// Symbol `name` of `doc` (an instance at its natural size, as [`render_thumb`] places it) drawn
@@ -216,9 +216,9 @@ fn render_art(
     r: &mut vectorcraft_render::Renderer,
     doc: &Document,
     name: &str,
-    art: vectorcraft_geom::Rect,
+    art: craft_geom::Rect,
     (w, h): (u32, u32),
-) -> Option<vectorcraft_render::Rendered> {
+) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     let (aw, ah) = (art.width(), art.height());
     if !(aw.is_finite() && ah.is_finite() && aw > 0.0 && ah > 0.0) {
         return None;
@@ -228,11 +228,10 @@ fn render_art(
     let layer = d.alloc_id();
     d.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
     let id = d.alloc_id();
-    let xf = vectorcraft_geom::Affine::scale_non_uniform(sw / 20.0, sh / 20.0);
+    let xf = craft_geom::Affine::scale_non_uniform(sw / 20.0, sh / 20.0);
     let n = Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }));
-    let view =
-        vectorcraft_geom::Affine::scale_non_uniform(f64::from(w) / aw, f64::from(h) / ah) * vectorcraft_geom::Affine::translate((-art.x0, -art.y0));
-    r.render_node(&d, &n, u16::try_from(w).ok()?, u16::try_from(h).ok()?, view)
+    let view = craft_geom::Affine::scale_non_uniform(f64::from(w) / aw, f64::from(h) / ah) * craft_geom::Affine::translate((-art.x0, -art.y0));
+    r.render_node_words(&d, &n, u16::try_from(w).ok()?, u16::try_from(h).ok()?, view)
 }
 
 /// The active document's current symbol (`symbol.list`'s `current`), read without running a
@@ -323,12 +322,9 @@ fn instance_flags(app: &VectorcraftApp) -> InstanceFlags {
     }
 }
 
-/// The names of the symbols the selected instances are instances of, each once.
-fn linked_symbols(app: &mut VectorcraftApp) -> Vec<String> {
-    let Some(doc) = app.session.active().map(|st| st.doc.clone()) else { return vec![] };
-    let Some(found) = selected_instances(app) else { return vec![] };
-    let mut names: Vec<String> = found
-        .ids
+/// The names of the symbols the instances `ids` of `doc` are instances of, each once and sorted.
+fn symbol_names(doc: &Document, ids: &[NodeId]) -> Vec<String> {
+    let mut names: Vec<String> = ids
         .iter()
         .filter_map(|id| match doc.node(*id).map(|n| &n.kind) {
             Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.clone()),
@@ -338,6 +334,15 @@ fn linked_symbols(app: &mut VectorcraftApp) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// The names of the symbols the selected instances are instances of, each once, looked up once per
+/// (document uid, revision) ([`SymbolInstances::names`]).
+fn linked_symbols(app: &mut VectorcraftApp) -> Vec<String> {
+    let Some(doc) = app.session.active().map(|st| st.doc.clone()) else { return vec![] };
+    let Some(found) = selected_instances(app) else { return vec![] };
+    let ids = &found.ids;
+    found.names.get_or_insert_with(|| symbol_names(&doc, ids)).clone()
 }
 
 /// Collect the IDs of selected instances of symbol `name` (including inside groups).
@@ -392,7 +397,7 @@ fn item_command(app: &mut VectorcraftApp, name: &str, command: &str) {
                 .view()
                 .map(|v| v.center)
                 .or_else(|| app.session.active().and_then(|st| st.doc.artboards.first().map(|a| a.rect.center())))
-                .unwrap_or(vectorcraft_geom::Point::ZERO);
+                .unwrap_or(craft_geom::Point::ZERO);
             run_reported(app, "symbol.place", json!({ "name": name, "x": center.x, "y": center.y }));
         }
         ITEM_EDIT => run_reported(app, "symbol.edit", json!({ "name": name })),
@@ -431,19 +436,40 @@ fn transformed_instances_selected(app: &mut VectorcraftApp) -> bool {
     *found.transformed.get_or_insert_with(|| transformed(&doc, ids))
 }
 
-/// The symbols of the selected objects when every one is a symbol instance; `None` otherwise.
-fn selected_instance_symbols(app: &VectorcraftApp) -> Option<Vec<String>> {
+/// The symbol the selected objects of `st` share when every one is a symbol instance, blank when
+/// they are instances of different symbols; `None` when nothing is selected or one is not an
+/// instance.
+fn shared_symbol(st: &DocState) -> Option<String> {
+    let mut shared: Option<&str> = None;
+    for id in &st.selection.objects {
+        let Some(NodeKind::SymbolInstance { symbol, .. }) = st.doc.node(*id).map(|n| &n.kind) else { return None };
+        if shared.is_some_and(|s| s != symbol) {
+            shared = Some("");
+        } else if shared.is_none() {
+            shared = Some(symbol);
+        }
+    }
+    shared.map(str::to_string)
+}
+
+/// [`shared_symbol`] of the active document, kept in [`SymbolInstances::shared`] once per
+/// (document uid, revision). While that version's selection has not been walked for its instances,
+/// the walk runs only when instances alone are selected, so a selected group is not walked for the
+/// Control bar.
+fn selected_shared_symbol(app: &mut VectorcraftApp) -> Option<String> {
     let st = app.session.active()?;
-    let symbols: Option<Vec<String>> = st
-        .selection
-        .objects
-        .iter()
-        .map(|id| match st.doc.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.clone()),
-            _ => None,
-        })
-        .collect();
-    symbols.filter(|s| !s.is_empty())
+    let walked = match &app.canvas.symbol_instances {
+        Some((key, found)) if *key == (st.uid, st.revision) => match &found.shared {
+            Some(shared) => return shared.clone(),
+            None => true,
+        },
+        _ => false,
+    };
+    let shared = shared_symbol(st);
+    if walked || shared.is_some() {
+        selected_instances(app)?.shared = Some(shared.clone());
+    }
+    shared
 }
 
 /// The Control bar's Replace menu while symbol instances alone are selected: the document's
@@ -456,10 +482,9 @@ fn selected_instance_symbols(app: &VectorcraftApp) -> Option<Vec<String>> {
 /// by its rank before the Transform link. Returns whether it drew them (symbol instances alone are
 /// selected).
 pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
-    let Some(symbols) = selected_instance_symbols(app) else { return false };
+    let Some(shared) = selected_shared_symbol(app) else { return false };
     let Some(st) = app.session.active() else { return false };
     let entries: Vec<Entry<String>> = st.doc.symbols.iter().map(|s| Entry::new(s.name.clone(), s.name.clone())).collect();
-    let shared = symbols.first().filter(|first| symbols.iter().all(|s| s == *first)).cloned().unwrap_or_default();
     // Reset: Reset Transformation, enabled while an instance's scale, rotation or shear differs
     // from its symbol's.
     let transformed = transformed_instances_selected(app);
@@ -535,7 +560,7 @@ const AT_START: usize = 4;
 /// A click makes a symbol current and a double click edits it; a symbol drags out to the canvas,
 /// onto New Symbol (duplicated) or onto Delete Symbol. Art dragged off the canvas and dropped on the
 /// list becomes a symbol (Shift at the release keeps the art as ordinary art); dropped on a symbol
-/// with Alt it redefines that symbol in one undo step.
+/// with Alt it redefines that symbol in one undo step, and Alt+Shift also keeps the art.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((doc, revision, uid, reverts, has_sel)) =
         app.session.active().map(|st| (st.doc.clone(), st.revision, st.uid, st.reverts, !st.selection.is_empty()))
@@ -651,8 +676,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         && redefines(&doc, ids)
                     {
                         // Redefine Symbol with the dropped art, which becomes an instance of it, in one
-                        // undo step. Alt art that cannot redefine changes nothing.
-                        run_reported(app, "symbol.update", json!({ "name": target.name, "ids": node_ids(ids) }));
+                        // undo step; Shift keeps the art as ordinary art, as the menu's Redefine Symbol
+                        // does. Alt art that cannot redefine changes nothing.
+                        let mut params = json!({ "name": target.name, "ids": node_ids(ids) });
+                        if mods.shift {
+                            params["keepArt"] = json!(true);
+                        }
+                        run_reported(app, "symbol.update", params);
                     }
                 }
                 PresetEvent::Menu { target, command, .. } => item_command(app, &target.name, &command),
@@ -975,6 +1005,10 @@ impl LibraryKind for SymbolLibraries {
     }
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.symbol_libraries.path(id).map(str::to_string)
+    }
+    /// [`get`](LibraryKind::get) wraps the library anew each time: by the library the symbols are in.
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        a.len() == b.len() && a.first().zip(b.first()).is_none_or(|(a, b)| Arc::ptr_eq(&a.lib, &b.lib))
     }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibSymbol>> {
         lib.iter().map(|s| Row { name: s.name(), item: Some(s) }).collect()

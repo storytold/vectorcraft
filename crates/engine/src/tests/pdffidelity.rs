@@ -2,10 +2,10 @@
 //! to the stroke's outline), freeform gradients as images of their colour field clipped to what they paint, and
 //! both read back looking like the canvas (within 2% at 150 ppi), with nothing to report.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, Node};
-use vectorcraft_geom::Rect;
 use vectorcraft_render::{Rendered, Renderer};
 
 use crate::*;

@@ -2,16 +2,20 @@
 //! Document Health Check on the selection, or the document while nothing is selected, lists what it
 //! found, and shows or fixes the issues picked in the list (Fix All: every issue listed), each fix
 //! one undo step. Below, the add-on's one-click tools open their options as their menu items do,
-//! and its text tools, which the panel can hide, act on the selected type.
+//! and its text tools, which the panel can hide, act on the selected type. Release All
+//! Containers… opens its own dialog ([`release`]).
+
+pub mod release;
 
 use craft::behavior::{DisplayOrder, ItemSource, Selection};
 use craft::keymap::Mods;
 use craft::menu::Node;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::display::{Divider, Text};
 use craft::ui::layout_components::Row;
 use craft::ui::list::{List, ListRow};
+use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::sections::Section;
 use egui::Ui;
 use serde_json::{Value, json};
@@ -97,7 +101,7 @@ fn modified(id: &str, mut p: Value, held: Mods) -> Value {
 pub fn menu() -> Vec<Node> {
     let mut items = vec![cp("Document Health Check", "window.panel", json!({ "panel": ID })), Sep];
     items.extend(tools().into_iter().map(|(label, id, p)| cp(label, id, p)));
-    items.extend([Sep, c("Fix All Issues", "addon.cleanup.fix"), Sep]);
+    items.extend([c("Release All Containers…", release::COMMAND), Sep, c("Fix All Issues", "addon.cleanup.fix"), Sep]);
     let by = |b: &str| json!({ "by": b });
     let align = |a: &str| json!({ "align": a });
     items.extend([
@@ -136,6 +140,8 @@ pub(crate) struct Results {
     rows: Vec<(String, String, u64)>,
     /// The rows picked in the list, by position in `rows`.
     picked: Selection<usize>,
+    /// The clicked finding and the kinds to fix, captured when its menu opens.
+    menu: Option<(String, Vec<String>)>,
     /// What the last fix did.
     status: String,
 }
@@ -320,14 +326,41 @@ fn text_tools(ui: &mut Ui, selected: bool, editing: bool, action: &mut Option<Ac
 /// last fix's status, and Show, Fix Selected and Fix All.
 fn results(ui: &mut Ui, r: &mut Results, action: &mut Option<Action>) {
     let source = Positional { rows: &r.rows, label: |row| row.1.as_str() };
-    List::<usize>::new(tl!("Issues").to_string()).empty(tl!("No issues found.").to_string()).selection(Bind::bound(&mut r.picked)).show_items(
-        ui,
-        &source,
-        &mut |key, _| match r.rows.get(*key) {
-            Some((_, label, count)) => ListRow::new(tl!(label).to_string()).trailing(count.to_string()),
+    let mut selection = r.picked.clone();
+    let out = List::<usize>::new(tl!("Issues"))
+        .id(ui.scope_id().with(("cleanup-issues", r.doc)))
+        .select(SelectMode::Multi)
+        .row_menu()
+        .empty(tl!("No issues found.").to_string())
+        .selection(Bind::bound(&mut selection))
+        .show_items(ui, &source, &mut |key, item| match r.rows.get(*key) {
+            Some((_, label, count)) => ListRow::new(tl!(label).to_string()).trailing(count.to_string()).state(item.row.clone()),
             None => ListRow::spacer(),
-        },
-    );
+        });
+    if let Some(key) = out.events.iter().find_map(|event| match event {
+        CollectionEvent::ContextMenu(request) => Some(request.key),
+        _ => None,
+    }) {
+        if !r.picked.items.contains(&key) {
+            r.picked = Selection::single(key);
+        }
+        r.menu = r.rows.get(key).map(|row| (row.0.clone(), r.picked_kinds()));
+    } else {
+        r.picked = selection;
+    }
+    if let Some((kind, kinds)) = &r.menu {
+        let menu = Menu::context(tl!("Issues"), &out.response).show(ui, |ui, _| {
+            if MenuItem::new(tl!("Show Affected Artwork")).show(ui).ran {
+                *action = Some(Action::Show(kind.clone()));
+            }
+            if MenuItem::new(tl!("Fix Selected")).show(ui).ran {
+                *action = Some(Action::Fix(kinds.clone()));
+            }
+        });
+        if menu.output.closed.is_some() || action.is_some() {
+            r.menu = None;
+        }
+    }
     if !r.status.is_empty() {
         Text::new(r.status.clone()).show(ui);
     }

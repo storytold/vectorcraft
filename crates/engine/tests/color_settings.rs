@@ -5,12 +5,12 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use craft_geom::Affine;
 use serde_json::json;
 use vectorcraft_color::{Color, cms};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::colormgmt::{PROFILES_KEY, ProfileChoice, ProfileIssue, doc_profiles};
 use vectorcraft_engine::store::MAX_PRESET_FILE;
-use vectorcraft_geom::Affine;
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_testkit::fixtures::{exec, id_of, rect, select, session};
 
@@ -429,12 +429,12 @@ fn raster_effects_draw_through_new_color_settings() {
 /// its own yet) draws it.
 #[test]
 fn pattern_tiles_draw_through_new_color_settings() {
+    use craft_geom::Rect;
+    use craft_geom::shapes::rectangle;
     use std::sync::Arc;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::{Appearance, Document, Node};
-    use vectorcraft_geom::Rect;
-    use vectorcraft_geom::shapes::rectangle;
     let _g = settings();
     let old = cms::active_settings();
     let mut d = Document::new(200.0, 100.0);
@@ -635,10 +635,10 @@ fn the_eyedropper_takes_an_image_pixel_into_the_working_rgb_space() {
 /// that show the colors the gradient shows there.
 #[test]
 fn a_freeform_gradient_expands_with_its_rgb_values_in_the_working_rgb_space() {
+    use craft_geom::Rect;
     use vectorcraft_color::freeform::spread_scale;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::NodeKind;
-    use vectorcraft_geom::Rect;
     let _g = settings();
     let old = cms::active_settings();
     cms::set_active(&cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), ..old.clone() }).unwrap();
@@ -682,10 +682,10 @@ fn a_freeform_gradient_expands_with_its_rgb_values_in_the_working_rgb_space() {
 /// and in a writer, as Object > Expand mixes them.
 #[test]
 fn freeform_rgb_points_mix_in_the_working_rgb_space() {
+    use craft_geom::{Point, Rect, shapes};
     use vectorcraft_color::freeform::spread_scale;
     use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, Paint};
     use vectorcraft_doc::{Appearance, Document, Node};
-    use vectorcraft_geom::{Point, Rect, shapes};
     let _g = settings();
     let old = cms::active_settings();
     cms::set_active(&cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), ..old.clone() }).unwrap();
@@ -838,14 +838,17 @@ fn fresh_dir(tag: &str) -> vectorcraft_testkit::TempDir {
 /// name of the same length).
 #[allow(clippy::unwrap_used, reason = "a test helper: a missing built-in profile fails the test")]
 fn icc_named(name: &str) -> Vec<u8> {
-    let builtin = cms::DISPLAY_P3;
-    assert_eq!(builtin.len(), name.len());
+    icc_profile_named(cms::DISPLAY_P3, name).unwrap()
+}
+
+fn icc_profile_named(builtin: &str, name: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    assert!(name.len() <= builtin.len());
     let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
-    let mut bytes = cms::icc_bytes(builtin).unwrap().to_vec();
-    let (from, to) = (utf16(builtin), utf16(name));
-    let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+    let mut bytes = cms::icc_bytes(builtin)?.to_vec();
+    let (from, to) = (utf16(builtin), utf16(&format!("{name:<width$}", width = builtin.len())));
+    let at = bytes.windows(from.len()).position(|w| w == from).ok_or("built-in profile description was not found")?;
     bytes[at..at + to.len()].copy_from_slice(&to);
-    bytes
+    Ok(bytes)
 }
 
 /// Puts the default Color Settings back, unregisters `profile` and deletes `paths` when dropped,
@@ -866,6 +869,46 @@ impl Drop for ColorSettingsReset {
             let _ = std::fs::remove_dir_all(path).or_else(|_| std::fs::remove_file(path));
         }
     }
+}
+
+#[test]
+fn rejecting_an_rgb_replacement_keeps_the_working_cmyk_profile() -> Result<(), Box<dyn std::error::Error>> {
+    rejected_working_profile_replacement("cmyk", cms::GENERIC_CMYK, cms::DISPLAY_P3)
+}
+
+#[test]
+fn rejecting_a_cmyk_replacement_keeps_the_working_rgb_profile() -> Result<(), Box<dyn std::error::Error>> {
+    rejected_working_profile_replacement("rgb", cms::DISPLAY_P3, cms::GENERIC_CMYK)
+}
+
+fn rejected_working_profile_replacement(space: &str, original: &str, replacement: &str) -> Result<(), Box<dyn std::error::Error>> {
+    const NAME: &str = "Keep-ICC";
+    let _g = restored_settings();
+    let _reset = ColorSettingsReset { profile: Some(NAME), paths: vec![] };
+    let dir = vectorcraft_testkit::TempDir::new("keep-working-profile");
+    let store = dir.join("profiles");
+    let path = dir.join("candidate.icc");
+    let mut s = session();
+    s.attach_profile_store(store.clone());
+    let bytes = icc_profile_named(original, NAME)?;
+    std::fs::write(&path, &bytes)?;
+    let params = json!({"path": path});
+    let loaded = s.execute("color.loadProfile", &params)?;
+    assert_eq!(loaded["name"], NAME);
+    assert_eq!(loaded["remembered"].as_bool(), Some(true));
+    s.execute("edit.colorSettings", &json!({space: NAME}))?;
+    let before = cms::working_settings();
+    let saved = std::fs::read_dir(&store)?.next().ok_or("profile store was empty")??.path();
+    let generation = cms::profiles_generation();
+
+    std::fs::write(&path, icc_profile_named(replacement, NAME)?)?;
+    assert!(s.execute("color.loadProfile", &params).is_err());
+    assert_eq!(cms::working_settings(), before);
+    assert!(cms::icc_bytes(NAME)?.as_ref() == bytes, "registered profile changed");
+    assert_eq!(std::fs::metadata(&saved)?.len(), bytes.len() as u64);
+    assert!(std::fs::read(saved)? == bytes, "saved profile changed");
+    assert_eq!(cms::profiles_generation(), generation, "profile caches were invalidated");
+    Ok(())
 }
 
 /// #6335: Edit › Color Settings come back in the next session: the working spaces (a loaded

@@ -48,7 +48,7 @@ fn presenting(ctx: &egui::Context) -> VectorcraftApp {
 }
 
 /// The artboard the view is on, its zoom and the document point at its center.
-fn view(app: &VectorcraftApp) -> (usize, f64, vectorcraft_geom::Point) {
+fn view(app: &VectorcraftApp) -> (usize, f64, craft_geom::Point) {
     let v = app.view().unwrap();
     (v.artboard, v.zoom, v.center)
 }

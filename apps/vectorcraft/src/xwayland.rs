@@ -22,18 +22,61 @@ use std::path::{Path, PathBuf};
 const X11_LIBS: &[&str] =
     &["libX11.so.6", "libX11-xcb.so.1", "libxcb.so.1", "libXcursor.so.1", "libXi.so.6", "libxkbcommon.so.0", "libxkbcommon-x11.so.0"];
 
-/// Whether the saved `linuxDisplayServer` and the environment ask for XWayland: `x11` chosen, or
-/// any other choice (`automatic`, `x11WithPen`, none saved) with `pen` finding a pen and
-/// `VECTORCRAFT_NATIVE_WAYLAND` unset (or `0`); a Wayland session (winit picks Wayland whenever
-/// `WAYLAND_DISPLAY` or `WAYLAND_SOCKET` is set); and an X display to open. `pen` runs only after
-/// the other checks.
-pub fn wanted(pref: Option<&str>, var: impl Fn(&str) -> Option<OsString>, pen: impl FnOnce() -> bool) -> bool {
+/// What the pen check found: the name of the first pen, `None` when there is none, or why the
+/// device list could not be read.
+pub type PenProbe = Result<Option<String>, String>;
+
+/// Where the window opens, and why, as [`choose`] decides it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// Not a Wayland session: the window opens where winit opens it.
+    NotWayland,
+    /// XWayland, because Linux Display Server is X11 (XWayland).
+    Chosen,
+    /// XWayland, because the pen of this name is attached.
+    Pen(String),
+    /// Wayland: the session has no X display (`DISPLAY` is unset, as in the Flatpak on a Wayland
+    /// session), so XWayland can't be used. `x11` is whether X11 (XWayland) was chosen.
+    NoXDisplay { x11: bool },
+    /// Wayland: `VECTORCRAFT_NATIVE_WAYLAND` keeps the window there.
+    NativeWayland,
+    /// Wayland: no pen is attached.
+    NoPen,
+    /// Wayland: the input devices could not be listed, for this reason.
+    NoDeviceList(String),
+}
+
+impl Choice {
+    /// Whether the window opens through XWayland.
+    pub fn xwayland(&self) -> bool {
+        matches!(self, Self::Chosen | Self::Pen(_))
+    }
+}
+
+/// Where the saved `linuxDisplayServer` and the environment open the window: XWayland for `x11`
+/// chosen, or for any other choice (`automatic`, `x11WithPen`, none saved) with `pen` finding a pen
+/// and `VECTORCRAFT_NATIVE_WAYLAND` unset (or `0`), on a Wayland session (winit picks Wayland
+/// whenever `WAYLAND_DISPLAY` or `WAYLAND_SOCKET` is set) with an X display to open. `pen` runs
+/// only after the other checks.
+pub fn choose(pref: Option<&str>, var: impl Fn(&str) -> Option<OsString>, pen: impl FnOnce() -> PenProbe) -> Choice {
     let set = |name: &str| var(name).is_some_and(|v| !v.is_empty());
-    let session = (set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET")) && set("DISPLAY");
-    let native_wayland = var("VECTORCRAFT_NATIVE_WAYLAND").is_some_and(|v| !v.is_empty() && v != "0");
-    match pref {
-        Some("x11") => session,
-        _ => session && !native_wayland && pen(),
+    if !set("WAYLAND_DISPLAY") && !set("WAYLAND_SOCKET") {
+        return Choice::NotWayland;
+    }
+    let x11 = pref == Some("x11");
+    if !set("DISPLAY") {
+        return Choice::NoXDisplay { x11 };
+    }
+    if x11 {
+        return Choice::Chosen;
+    }
+    if var("VECTORCRAFT_NATIVE_WAYLAND").is_some_and(|v| !v.is_empty() && v != "0") {
+        return Choice::NativeWayland;
+    }
+    match pen() {
+        Ok(Some(name)) => Choice::Pen(name),
+        Ok(None) => Choice::NoPen,
+        Err(e) => Choice::NoDeviceList(e),
     }
 }
 
@@ -44,20 +87,28 @@ const BTN_TOOL_PEN: u32 = 0x140;
 const ABS_X: u32 = 0x00;
 const ABS_Y: u32 = 0x01;
 
-/// Is a pen attached? Reads `/proc/bus/input/devices`; a file that can't be read has no pen.
-pub fn pen_attached() -> bool {
-    std::fs::read_to_string("/proc/bus/input/devices").is_ok_and(|devices| has_pen(&devices))
+/// The pen attached, from `/proc/bus/input/devices`, or why that file could not be read.
+pub fn pen_attached() -> PenProbe {
+    std::fs::read_to_string("/proc/bus/input/devices").map(|devices| find_pen(&devices)).map_err(|e| format!("/proc/bus/input/devices: {e}"))
 }
 
-/// Is a pen among the input devices `/proc/bus/input/devices` lists? A pen is a device whose
+/// Is a pen among the input devices `/proc/bus/input/devices` lists?
+#[cfg(test)]
+fn has_pen(devices: &str) -> bool {
+    find_pen(devices).is_some()
+}
+
+/// The name of the first pen among the input devices `/proc/bus/input/devices` lists (its
+/// `N: Name=` line without the quotes, empty when it has none). A pen is a device whose
 /// `B: KEY=` bitmap has `BTN_TOOL_PEN` and whose `B: ABS=` bitmap has `ABS_X` and `ABS_Y`, as
 /// libinput asks of a tablet tool. A virtual keyboard made with uinput can claim every key code,
 /// `BTN_TOOL_PEN` included, but has no absolute axes.
-fn has_pen(devices: &str) -> bool {
-    devices.split("\n\n").any(|device| {
-        let bitmap = |name: &str| device.lines().find_map(|l| l.strip_prefix(name));
-        bitmap("B: KEY=").is_some_and(|keys| bit_set(keys, BTN_TOOL_PEN))
-            && bitmap("B: ABS=").is_some_and(|axes| bit_set(axes, ABS_X) && bit_set(axes, ABS_Y))
+fn find_pen(devices: &str) -> Option<String> {
+    devices.split("\n\n").find_map(|device| {
+        let field = |name: &str| device.lines().find_map(|l| l.strip_prefix(name));
+        let pen = field("B: KEY=").is_some_and(|keys| bit_set(keys, BTN_TOOL_PEN))
+            && field("B: ABS=").is_some_and(|axes| bit_set(axes, ABS_X) && bit_set(axes, ABS_Y));
+        pen.then(|| field("N: Name=").map_or_else(String::new, |n| n.trim().trim_matches('"').to_string()))
     })
 }
 
@@ -147,6 +198,11 @@ mod tests {
         panic!("the pen check ran")
     }
 
+    /// [`choose`] as a yes or no, with a pen check that finds a pen or none.
+    fn wanted(pref: Option<&str>, var: impl Fn(&str) -> Option<OsString>, pen: impl FnOnce() -> bool) -> bool {
+        choose(pref, var, || Ok(pen().then(|| "Pen".to_string()))).xwayland()
+    }
+
     #[test]
     fn xwayland_only_when_chosen_on_wayland_with_an_x_display() {
         let wayland = env(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]);
@@ -181,6 +237,40 @@ mod tests {
         }
         // The X11 choice opens XWayland with or without a pen; the opt-out is for the pen only.
         assert!(wanted(Some("x11"), &native, no_probe));
+    }
+
+    /// #5622: the choice names why the window stays on Wayland, where the pen does not reach it,
+    /// so that the log tells a missing X display (the Flatpak on a Wayland session) from a pen
+    /// that is not listed or a device list that can't be read.
+    #[test]
+    fn the_choice_says_why_the_window_stays_on_wayland() {
+        let wayland = env(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]);
+        let no_x = env(&[("WAYLAND_DISPLAY", "wayland-0")]);
+        let native = env(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0"), ("VECTORCRAFT_NATIVE_WAYLAND", "1")]);
+        let pen = || Ok(Some("ELAN9008:00 04F3:2C82 Stylus".to_string()));
+        let never = || -> PenProbe { panic!("the pen check ran") };
+        assert_eq!(choose(None, env(&[("DISPLAY", ":0")]), never), Choice::NotWayland);
+        assert_eq!(choose(None, &no_x, never), Choice::NoXDisplay { x11: false });
+        assert_eq!(choose(Some("x11"), &no_x, never), Choice::NoXDisplay { x11: true });
+        assert_eq!(choose(Some("x11"), &wayland, never), Choice::Chosen);
+        assert_eq!(choose(Some("automatic"), &native, never), Choice::NativeWayland);
+        assert_eq!(choose(Some("automatic"), &wayland, pen), Choice::Pen("ELAN9008:00 04F3:2C82 Stylus".to_string()));
+        assert_eq!(choose(Some("x11WithPen"), &wayland, || Ok(None)), Choice::NoPen);
+        let unreadable = choose(None, &wayland, || Err("/proc/bus/input/devices: Permission denied".to_string()));
+        assert_eq!(unreadable, Choice::NoDeviceList("/proc/bus/input/devices: Permission denied".to_string()));
+        for stays in [Choice::NotWayland, Choice::NoXDisplay { x11: true }, Choice::NativeWayland, Choice::NoPen, unreadable] {
+            assert!(!stays.xwayland(), "{stays:?}");
+        }
+        assert!(Choice::Chosen.xwayland() && Choice::Pen(String::new()).xwayland());
+    }
+
+    /// The pen check names the pen it found, for the log.
+    #[test]
+    fn the_pen_check_names_the_pen() {
+        assert_eq!(find_pen(WITH_PEN).as_deref(), Some("Wacom Intuos Pro M Pen"));
+        let without = WITH_PEN.split("\n\n").take(2).collect::<Vec<_>>().join("\n\n");
+        assert_eq!(find_pen(&without), None);
+        assert_eq!(find_pen("B: KEY=1c03 0 0 0 0 0\nB: ABS=3\n").as_deref(), Some(""), "a pen without a name line");
     }
 
     /// `/proc/bus/input/devices` of a laptop with a Wacom Intuos Pro attached (64-bit longs: the

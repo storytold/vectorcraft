@@ -4,9 +4,9 @@
 
 use std::fmt::Write as _;
 
+use craft_geom::Rect;
 use kurbo::{PathEl, Shape};
 use vectorcraft_doc::{Document, ImageMap, Node, NodeKind};
-use vectorcraft_geom::Rect;
 
 /// Where the image map goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

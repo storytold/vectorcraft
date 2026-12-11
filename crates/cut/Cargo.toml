@@ -1,0 +1,48 @@
+[package]
+name = "vectorcraft-cut"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorCraft cut jobs: the paths to cut from a document, laid out on the media and ordered, as a cutter program through craft-plotter"
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-plotter = { workspace = true }
+vectorcraft-doc = { workspace = true }
+craft-geom = { workspace = true }
+kurbo = { workspace = true }
+thiserror = { workspace = true }
+
+# The ports `device` sends a cut job through: the crates storytold/stencilcraft's machine crate uses,
+# until that crate moves into craft-libs and the pin bump that brings it replaces `device`.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Serial ports; MPL-2.0. Without libudev, so a Linux build needs no system library.
+serialport = { version = "4", default-features = false, optional = true }
+
+# USB bulk transfers; MIT OR Apache-2.0, pure Rust. nusb has a backend for these systems only.
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))'.dependencies]
+nusb = { version = "0.2.9", optional = true }
+
+# USB bulk transfers on FreeBSD, where nusb has no backend; MIT. rusb links the libusb in FreeBSD's
+# base system (libusb(3)) through its `libusb-1.0` pkg-config file, so no package is needed.
+[target.'cfg(target_os = "freebsd")'.dependencies]
+rusb = { version = "0.9.4", optional = true }
+
+# The volume and file index of an open file, which tell two hard links to one file from two files;
+# Unlicense OR MIT.
+[target.'cfg(windows)'.dependencies]
+winapi-util = { version = "0.1.11", optional = true }
+
+[features]
+# Sends cut jobs to USB, serial, network and file ports (desktop only). USB works on Linux, Android,
+# macOS, Windows and FreeBSD; on other systems a USB connection fails with an error.
+device = ["dep:serialport", "dep:nusb", "dep:rusb", "dep:winapi-util"]
+
+[dev-dependencies]
+# An effect's parameters, in the tests that give a path an effect.
+serde_json = { workspace = true }
+# The ports vectorcraft-ui-egui turns on, also when this crate is tested without vectorcraft-ui-egui
+# (`cargo xtask ci shard`).
+vectorcraft-cut = { path = ".", features = ["device"] }

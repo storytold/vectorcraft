@@ -8,9 +8,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::live::{self, Hooks, Outliner};
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 
 use crate::{bake_appearance, bake_type_appearance, outline_text};
 

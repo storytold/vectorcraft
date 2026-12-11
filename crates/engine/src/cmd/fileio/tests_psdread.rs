@@ -403,6 +403,8 @@ fn pdd_files_open_and_place() {
     assert!(open_filters().any(|f| f == photoshop) && place_filters().any(|f| f == photoshop));
     assert!(!export_extensions().contains(&"pdd"), "exports still name their files .psd");
     assert!(format_for_name("x.pdd").is_none() && writable_format(None, Some("x.pdd")).is_err(), "an export to .pdd is refused as before");
+    assert_eq!(writable_format(Some("psd"), Some("x.pdd")).map(|f| f.id), Ok("psd"), "an explicit format writes PSD to any name but .dws and .dwt");
+    assert!(writable_format(Some("psd"), Some("x.dwt")).is_err_and(|e| e.contains(".dwt")), "a .dwt name is refused even with a format");
 }
 
 /// An image resource block: `8BIM`, `id`, `name` as a Pascal string padded to an even size, then
@@ -479,7 +481,7 @@ fn clip_group(d: &Document, id: NodeId) -> (Vec<[f64; 2]>, bool, NodeId) {
     let NodeKind::Path { path: p, rule, clipping: true, .. } = &path.kind else { panic!("not a clipping path") };
     assert!(matches!(image.kind, NodeKind::Image(_)));
     let anchors = p.anchors().map(|(_, _, a)| [a.p.x, a.p.y]).collect();
-    (anchors, *rule == vectorcraft_geom::FillRule::EvenOdd, image.id)
+    (anchors, *rule == craft_geom::FillRule::EvenOdd, image.id)
 }
 
 #[test]
@@ -555,6 +557,32 @@ fn a_plain_image_replacing_a_clipped_psd_keeps_its_rotation() {
     let r = s.execute("file.place", &json!({"name": "plain.psd", "dataBase64": plain, "replace": true})).unwrap();
     let after = xf(&s, NodeId(r["ids"][0].as_u64().unwrap()));
     assert!(after.iter().zip(before).all(|(a, b)| (a - b).abs() < 1e-9), "{after:?} != {before:?}");
+}
+
+/// A clipped PSD file replacing a placed document that was scaled and turned takes the placed
+/// box's center, scale and turn relative to its 100% size (#11329).
+#[test]
+fn a_clipped_psd_replacing_a_turned_placed_document_keeps_its_transform() {
+    let dir = crate::tests_links::Folder::new("psd-replace-placed");
+    let page = dir.file("page.vectorcraft");
+    crate::tests_links::write(&page, &vectorcraft_format::save_file(&Document::new(200.0, 100.0)));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let r = s.execute("file.place", &json!({"path": page, "at": [200, 200]})).unwrap();
+    let old = NodeId(r["ids"][0].as_u64().unwrap());
+    s.execute("object.scale", &json!({"sx": 50, "sy": 150})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let Some(NodeKind::PlacedDocument(p)) = s.doc().unwrap().doc.node(old).map(|n| n.kind.clone()) else { panic!("not a placed document") };
+    let data = vectorcraft_format::base64_encode(&red_psd(&triangle_resources()));
+    let r = s.execute("file.place", &json!({"name": "cut.psd", "dataBase64": data, "replace": true})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let (_, _, image) = clip_group(d, NodeId(r["ids"][0].as_u64().unwrap()));
+    let Some(NodeKind::Image(im)) = d.node(image).map(|n| &n.kind) else { panic!("not an image") };
+    let (got, want) = (im.xf.as_coeffs(), p.xf.as_coeffs());
+    let off = (0..4).map(|i| (got[i] - want[i]).abs()).fold(0.0, f64::max);
+    assert!(off < 1e-9, "{got:?} vs {want:?}");
+    let centre = im.xf * craft_geom::Point::new(50.0, 25.0) - p.xf * p.natural().center();
+    assert!(centre.hypot() < 1e-9, "{centre:?}");
 }
 
 /// A square saved as "Square" and the clipping path naming it.
@@ -671,7 +699,7 @@ fn relink_follows_the_clipping_path_of_a_distorted_psd() {
     // A path's anchors (in the image's pixels) where the image's corners put them.
     let mapped = |s: &Session, pixels: &[[f64; 2]]| -> Vec<[f64; 2]> {
         let map = node(s).image_map().unwrap();
-        pixels.iter().map(|[x, y]| map.apply(vectorcraft_geom::Point::new(*x, *y)).unwrap()).map(|p| [p.x, p.y]).collect()
+        pixels.iter().map(|[x, y]| map.apply(craft_geom::Point::new(*x, *y)).unwrap()).map(|p| [p.x, p.y]).collect()
     };
     let near =
         |a: &[[f64; 2]], b: &[[f64; 2]]| a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p[0] - q[0]).abs() < 1e-6 && (p[1] - q[1]).abs() < 1e-6);
@@ -713,7 +741,7 @@ fn update_links_follows_the_clipping_path_of_a_distorted_psd() {
     let map = node(&s).image_map().unwrap();
     let squared: Vec<[f64; 2]> = [[25.0, 12.5], [75.0, 12.5], [75.0, 37.5], [25.0, 37.5]]
         .iter()
-        .map(|[x, y]| map.apply(vectorcraft_geom::Point::new(*x, *y)).unwrap())
+        .map(|[x, y]| map.apply(craft_geom::Point::new(*x, *y)).unwrap())
         .map(|p| [p.x, p.y])
         .collect();
     std::fs::write(&cut, red_psd(&square_resources())).unwrap();
@@ -763,7 +791,7 @@ fn update_links_after_reopening_from_the_preview_replaces_the_files_clipping_pat
         let map = node(&s).image_map().unwrap();
         let squared: Vec<[f64; 2]> = [[100.0, 50.0], [300.0, 50.0], [300.0, 150.0], [100.0, 150.0]]
             .iter()
-            .map(|[x, y]| map.apply(vectorcraft_geom::Point::new(*x, *y)).unwrap())
+            .map(|[x, y]| map.apply(craft_geom::Point::new(*x, *y)).unwrap())
             .map(|p| [p.x, p.y])
             .collect();
         let (anchors, even_odd, held) = clip_group(&s.doc().unwrap().doc, group);
@@ -828,7 +856,7 @@ fn unembed_keeps_the_clipping_path_of_a_distorted_psd() {
                 let map = s.doc().unwrap().doc.node(image).unwrap().image_map().unwrap();
                 want = [[25.0, 12.5], [75.0, 12.5], [75.0, 37.5], [25.0, 37.5]]
                     .iter()
-                    .map(|[x, y]| map.apply(vectorcraft_geom::Point::new(*x, *y)).unwrap())
+                    .map(|[x, y]| map.apply(craft_geom::Point::new(*x, *y)).unwrap())
                     .map(|p| [p.x, p.y])
                     .collect();
             }
@@ -988,7 +1016,7 @@ fn unembed_mask_case(out: &std::path::Path, data: &str, edit: &str, distort: boo
 fn the_kept_png_holds_the_clipping_path_within_bounds() {
     let img = raster_image(&red_psd(&triangle_resources())).unwrap();
     let (path, rule) = img.clip.clone().expect("the file's clipping path");
-    assert_eq!(rule, vectorcraft_geom::FillRule::EvenOdd);
+    assert_eq!(rule, craft_geom::FillRule::EvenOdd);
     assert_eq!(super::load::png_clip(&img.blob.bytes), Some(path));
     let plain = raster_image(&red_psd(&[])).unwrap();
     assert!(plain.clip.is_none() && super::load::png_clip(&plain.blob.bytes).is_none());
@@ -1020,7 +1048,7 @@ fn a_plain_image_relinked_to_a_clipped_psd_is_clipped_by_its_path() {
     };
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     if let Some(vectorcraft_doc::Node { kind: NodeKind::Path { rule, .. }, .. }) = doc.node_mut(clip) {
-        *rule = vectorcraft_geom::FillRule::NonZero;
+        *rule = craft_geom::FillRule::NonZero;
     }
     s.execute("links.relink", &json!({"ids": [image.0], "path": cut})).unwrap();
     let d = &s.doc().unwrap().doc;

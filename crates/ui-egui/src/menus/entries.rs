@@ -1,7 +1,9 @@
+use craft::keymap::{Chord, CommandRef};
+
 use super::context::context_items;
-use super::labels::{display_label, dynamic_label, effect_item_label, item_shortcut, spelling_item_label, unlock_item_label};
+use super::labels::{display_label, dynamic_label, effect_item_label, item_shortcut_in, lists_plugin, spelling_item_label, unlock_item_label};
 use super::slots::{recent_readable, recent_slot};
-use super::state::{shortcut_of, shown_state};
+use super::state::{command_shortcuts, shown_state};
 use super::tree::{Listed, menu_tree_named};
 use super::{Node, Serialize, Value, VectorcraftApp, unbound};
 
@@ -12,6 +14,8 @@ pub fn shown_label(app: &VectorcraftApp, id: &str, p: &Value, label: &str) -> St
     effect_item_label(id, p, crate::i18n::current())
         .or_else(|| unlock_item_label(app, id, p, crate::i18n::current()))
         .or_else(|| spelling_item_label(id, p))
+        // An installed plug-in's panel listed by its own name keeps it, whatever it says.
+        .or_else(|| lists_plugin(id, p).then(|| label.to_string()))
         .unwrap_or_else(|| display_label(app, id, label))
 }
 
@@ -32,8 +36,9 @@ pub struct MenuEntry {
 /// Flattened menu for `ui.menu.list`.
 pub fn menu_entries(app: &VectorcraftApp) -> Vec<MenuEntry> {
     let mut out = vec![];
+    let chord = command_shortcuts(app);
     for (title, items) in menu_tree_named(app.session.prefs.font_names_in_english, &Listed::of(app)) {
-        flatten(app, vec![title.to_string()], vec![crate::i18n::t(title).to_string()], &items, &mut out);
+        flatten(app, &chord, vec![title.to_string()], vec![crate::i18n::t(title).to_string()], &items, &mut out);
     }
     out
 }
@@ -41,7 +46,7 @@ pub fn menu_entries(app: &VectorcraftApp) -> Vec<MenuEntry> {
 /// Flattened canvas context menu for `ui.contextMenu.list` (paths are its submenus).
 pub fn context_entries(app: &VectorcraftApp) -> Vec<MenuEntry> {
     let mut out = vec![];
-    flatten(app, vec![], vec![], &context_items(app), &mut out);
+    flatten(app, &command_shortcuts(app), vec![], vec![], &context_items(app), &mut out);
     out
 }
 
@@ -73,7 +78,7 @@ const MENU_ONLY_COMMANDS: [&str; 5] = ["imageTrace.make", "imageTrace.makeAndExp
 /// action ([`plays_in_app`]): Outline, Pixel Preview, Trim View, Presentation Mode and Screen Mode,
 /// the zoom, fit and rotate view items, and the items that show or hide or turn snapping on or off.
 /// The saved-view slots are not among them.
-const UI_STEP_COMMANDS: [&str; 30] = [
+const UI_STEP_COMMANDS: [&str; 31] = [
     "view.outline",
     "view.pixelPreview",
     "view.trimView",
@@ -97,6 +102,7 @@ const UI_STEP_COMMANDS: [&str; 30] = [
     "view.gradientAnnotator",
     "view.cornerWidget",
     "view.livePaintGaps",
+    "view.curvatureComb",
     "view.guides",
     "view.smartGuides",
     "view.grid",
@@ -166,7 +172,15 @@ pub fn insertable_items(english_names: bool, listed: &Listed) -> Vec<InsertableI
     out
 }
 
-pub(super) fn flatten(app: &VectorcraftApp, path: Vec<String>, shown: Vec<String>, nodes: &[Node], out: &mut Vec<MenuEntry>) {
+/// `nodes` flattened into `out`, each item's shortcut looked up in `chord` ([`command_shortcuts`]).
+pub(super) fn flatten(
+    app: &VectorcraftApp,
+    chord: &dyn Fn(&CommandRef) -> Option<Chord>,
+    path: Vec<String>,
+    shown: Vec<String>,
+    nodes: &[Node],
+    out: &mut Vec<MenuEntry>,
+) {
     for node in nodes {
         match node {
             Node::Item(it) if unbound(&it.command.id) => out.push(MenuEntry {
@@ -197,7 +211,10 @@ pub(super) fn flatten(app: &VectorcraftApp, path: Vec<String>, shown: Vec<String
                     command: Some(id.to_string()),
                     params: p.clone(),
                     enabled,
-                    shortcut: item_shortcut(app, id, p).or_else(|| shortcut_of(app, id)).map(|c| c.to_string()).unwrap_or_default(),
+                    shortcut: item_shortcut_in(chord, id, p)
+                        .or_else(|| chord(&crate::keymap::command_of(id)))
+                        .map(|c| c.to_string())
+                        .unwrap_or_default(),
                     shown_path: shown.clone(),
                 })
             }
@@ -209,7 +226,7 @@ pub(super) fn flatten(app: &VectorcraftApp, path: Vec<String>, shown: Vec<String
                 let mut s = shown.clone();
                 let own = super::labels::holds_plugin_commands(children) || crate::scripts_menu::is_folder(children);
                 s.push(if own { label.clone() } else { crate::i18n::tr(crate::i18n::current(), label).to_string() });
-                flatten(app, p, s, children, out);
+                flatten(app, chord, p, s, children, out);
             }
             _ => {}
         }

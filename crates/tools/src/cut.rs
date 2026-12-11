@@ -9,8 +9,8 @@
 //! - Line Cut: the drag draws the cut line (Shift: 45° steps).
 //! - Rectangle Cut: the drag draws the rectangle (Shift: a square, Alt: from its centre).
 
+use craft_geom::{Point, Vec2, constrain_angle_from};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Vec2, constrain_angle_from};
 
 use crate::draw2::FEEDBACK;
 use crate::shape::drag_rect;

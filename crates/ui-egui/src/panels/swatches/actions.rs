@@ -4,17 +4,26 @@ use craft::ui::runtime::commands::{CommandState, CommandStates};
 use serde_json::{Value, json};
 
 use super::dnd::group_of;
+use super::index::SwatchIndex;
 use super::libraries::SwatchLibraries;
 use super::library_panel;
-use super::{View, active_paint, selected};
+use super::{View, active_paint, index_of, selected};
 use crate::VectorcraftApp;
 
 /// The selected swatches and groups that can be deleted: every color group in the document and
 /// every swatch that `Swatch::is_reserved` does not reserve (None and Registration). Names the
 /// document does not hold are left out.
 pub(super) fn deletable(app: &VectorcraftApp, sel: &[String]) -> Vec<String> {
+    if sel.is_empty() {
+        return vec![];
+    }
+    deletable_in(app, &index_of(app), sel)
+}
+
+/// [`deletable`], looked up in `index`, the active document's names.
+pub(super) fn deletable_in(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String]) -> Vec<String> {
     let Some(d) = app.session.active().map(|st| &st.doc) else { return vec![] };
-    sel.iter().filter(|n| d.swatch(n).map_or_else(|| d.swatch_groups.iter().any(|g| g.name == **n), |w| !w.is_reserved())).cloned().collect()
+    sel.iter().filter(|n| index.swatch(d, n).map_or_else(|| index.is_group(d, n), |w| !w.is_reserved())).cloned().collect()
 }
 
 /// The selected swatch when exactly one swatch with an editor is selected (not None, Registration
@@ -28,14 +37,30 @@ pub(super) fn editable(app: &VectorcraftApp, sel: &[String]) -> Option<String> {
 
 /// The selected solid-colour swatches in selection order (Merge Swatches keeps the first).
 pub(super) fn mergeable(app: &VectorcraftApp, sel: &[String]) -> Vec<String> {
+    if sel.is_empty() {
+        return vec![];
+    }
+    mergeable_in(app, &index_of(app), sel)
+}
+
+/// [`mergeable`], looked up in `index`, the active document's names.
+fn mergeable_in(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String]) -> Vec<String> {
     let Some(st) = app.session.active() else { return vec![] };
-    sel.iter().filter(|n| st.doc.swatch(n).is_some_and(|w| w.paint.color().is_some())).cloned().collect()
+    sel.iter().filter(|n| index.swatch(&st.doc, n).is_some_and(|w| w.paint.color().is_some())).cloned().collect()
 }
 
 /// The first selected colour group (Ungroup Color Group).
 pub(super) fn selected_group(app: &VectorcraftApp, sel: &[String]) -> Option<String> {
+    if sel.is_empty() {
+        return None;
+    }
+    selected_group_in(app, &index_of(app), sel)
+}
+
+/// [`selected_group`], looked up in `index`, the active document's names.
+pub(super) fn selected_group_in(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String]) -> Option<String> {
     let d = &app.session.active()?.doc;
-    sel.iter().find(|n| d.swatch_groups.iter().any(|g| g.name == **n)).cloned()
+    sel.iter().find(|n| index.is_group(d, n)).cloned()
 }
 
 /// The selected color group when it is the whole selection (Color Group Options).
@@ -175,12 +200,13 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
 /// The enabled and checked state of the menu's rows.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let sel = selected(app);
-    let (del, opts, group) = (deletable(app, &sel), editable(app, &sel), selected_group(app, &sel));
+    let index = if sel.is_empty() { Default::default() } else { index_of(app) };
+    let (del, opts, group) = (deletable_in(app, &index, &sel), editable(app, &sel), selected_group_in(app, &index, &sel));
     let art_selected = app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
     let doc = app.session.active().is_some();
     let enabled = [
         ("duplicate", opts.is_some()),
-        ("merge", mergeable(app, &sel).len() > 1),
+        ("merge", mergeable_in(app, &index, &sel).len() > 1),
         ("delete", !del.is_empty()),
         ("editGroup", group.is_some()),
         ("ungroup", group.is_some()),
@@ -238,7 +264,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option
         },
         "merge" => app.run("swatch.merge", json!({ "names": mergeable(app, &sel) })),
         "delete" => {
-            delete(app, del, false);
+            if !del.is_empty() {
+                delete(app, del, false);
+            }
             done
         }
         "editGroup" => {

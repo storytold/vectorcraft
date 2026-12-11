@@ -1,12 +1,14 @@
 //! A script's `alert`, `confirm` and `prompt` in the app: the dialog the run waits at, its buttons,
 //! Enter and Escape, Stop, another dialog in the way, quitting while it waits, and the same answers
-//! given by a run with nobody to ask. The helpers over the dialog host are shared with the other
-//! script tests.
+//! given by a run with nobody to ask; and the Color Picker of `app.showColorPicker`. The helpers
+//! over the dialog host are shared with the other script tests.
 
+use craft::color_ui::ui::{ColorPickerDialog, PickedColor};
 use craft::ui::dialog::{DialogId, StackDialog, StandardPrompt};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
+use crate::dialogs::color_picker;
 use crate::dialogs::script_run::{self, CLOSE_KIND, CloseQuestion, NOTICE_KIND, ScriptNotice};
 use crate::{VectorcraftApp, menus, script_runs};
 
@@ -316,4 +318,311 @@ fn the_app_and_a_run_with_nobody_to_ask_give_the_same_results() {
     assert_eq!(framed["log"], headless["log"]);
     assert_eq!(framed["dialogs"], headless["dialogs"]);
     assert_eq!(framed["log"], json!([true, "p", "done"]));
+}
+
+/// Is the Color Picker of the script's `app.showColorPicker` open?
+fn picker_open(app: &VectorcraftApp) -> bool {
+    let id = color_picker::script_picker(app);
+    id.is_some_and(|id| script_run::with_host(app, |host, _| host.get_by_id::<ColorPickerDialog>(id).is_some()).unwrap())
+}
+
+/// Polls the run until it ends, or until its Color Picker is open (true).
+fn until_picker(app: &mut VectorcraftApp) -> bool {
+    for _ in 0..10_000 {
+        if !app.session.script_running() {
+            return false;
+        }
+        script_runs::poll(app);
+        if picker_open(app) {
+            return true;
+        }
+    }
+    panic!("the script neither ended nor opened the Color Picker");
+}
+
+/// Answers the script's Color Picker with OK (or Cancel), then runs the frame's picker pump.
+fn answer_picker(app: &mut VectorcraftApp, ok: bool) {
+    let id = color_picker::script_picker(app).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let done = script_run::with_host(app, |host, ctx| if ok { host.confirm_by_id(ctx, id) } else { host.cancel_by_id(ctx, id) }).unwrap();
+    assert!(done);
+    color_picker::pump(app, &ctx);
+}
+
+#[test]
+fn the_color_picker_waits_and_answers_the_run() {
+    let mut app = app();
+    // A selected object, which a picker that previews would paint.
+    app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap();
+    let gray = "var g = new GrayColor(); g.gray = 40;";
+    start(
+        &mut app,
+        &format!(
+            "{DRAW} var c = new RGBColor(); c.red = 255; var p = app.showColorPicker(c); vc.log([p.typename, p.red, p.green, p.blue].join()); \
+             {gray} var q = app.showColorPicker(g); vc.log([q.typename, q.gray].join()); var r = app.showColorPicker(g); vc.log([r.typename, r.gray].join());"
+        ),
+    );
+    assert!(until_picker(&mut app));
+    assert!(!is_open::<ScriptNotice>(&app), "the picker opens in place of a notice");
+    set(&app, color_picker::SCRIPT_KEY, "color", json!("#00ff00")).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.ui.status.clear();
+    color_picker::pump(&mut app, &ctx);
+    // A preview would begin an edit, which the running script refuses with a status message.
+    assert_eq!(app.ui.status, "", "the picker starts no preview");
+    assert_ne!(crate::panels::current_paints(&app).0.color().map(|c| c.to_hex()).as_deref(), Some("#00ff00"), "the selection shows no preview");
+    answer_picker(&mut app, true);
+    assert!(until_picker(&mut app), "the next call opens the picker again");
+    answer_picker(&mut app, true);
+    assert!(until_picker(&mut app));
+    answer_picker(&mut app, false);
+    assert!(!until_picker(&mut app));
+    assert_eq!(
+        log(&app),
+        json!(["RGBColor,0,255,0", "GrayColor,40", "GrayColor,40"]),
+        "OK gives the color picked, untouched its own color, Cancel the color given"
+    );
+    assert_ne!(crate::panels::current_paints(&app).0.color().map(|c| c.to_hex()).as_deref(), Some("#00ff00"), "OK paints nothing");
+    let dialogs = app.session.script_report().unwrap()["dialogs"].clone();
+    assert_eq!(dialogs[2]["answer"], Value::Null, "Cancel is listed as null");
+}
+
+#[test]
+fn the_same_color_set_in_another_model_is_a_new_pick() {
+    let mut app = app();
+    start(&mut app, "var g = new GrayColor(); g.gray = 40; var p = app.showColorPicker(g); vc.log(p.typename);");
+    assert!(until_picker(&mut app));
+    // The gray's own sRGB, set as a plain color, as a screen sample sets one.
+    let open = app.color_dialogs.pickers.iter().find(|o| Some(o.id) == color_picker::script_picker(&app)).map(|o| (o.id, o.start)).unwrap();
+    script_run::with_host(&app, |host, _| host.get_mut_by_id::<ColorPickerDialog>(open.0).map(|d| d.set_color(PickedColor::rgb(open.1)))).unwrap();
+    answer_picker(&mut app, true);
+    assert!(!until_picker(&mut app));
+    assert_eq!(log(&app), json!(["RGBColor"]), "the same sRGB as a plain color is an RGB pick, not the gray the script gave");
+}
+
+#[test]
+fn stopping_or_quitting_the_run_closes_its_color_picker() {
+    let source = format!("{DRAW} var c = new RGBColor(); app.showColorPicker(c); vc.log('after');");
+    let mut app = app();
+    start(&mut app, &source);
+    assert!(until_picker(&mut app));
+    assert_eq!(app.run("script.stop", json!({})).unwrap()["stopped"], true);
+    assert!(!until_picker(&mut app));
+    assert!(!picker_open(&app), "no picker is left for the stopped run");
+    assert!(color_picker::script_picker(&app).is_none());
+    assert_eq!(objects(&app), 0, "the run's edit goes back");
+    assert_eq!(log(&app), json!([]));
+    let mut app = self::app();
+    start(&mut app, &source);
+    assert!(until_picker(&mut app));
+    script_run::ask_to_close(&mut app);
+    assert!(is_open::<CloseQuestion>(&app), "quitting asks over the picker");
+    cancel(&mut app, CLOSE_KIND);
+    assert!(picker_open(&app), "Cancel shows the picker again");
+    script_run::ask_to_close(&mut app);
+    assert!(confirm(&mut app, CLOSE_KIND));
+    assert!(!app.session.script_running());
+    assert!(!picker_open(&app), "no picker is left for the abandoned run");
+    assert_eq!(objects(&app), 0);
+}
+
+#[test]
+fn stopping_the_run_ends_only_the_screen_pick_its_color_picker_started() {
+    use craft::color_ui::ui::ScreenPickGesture;
+    let source = "var c = new RGBColor(); app.showColorPicker(c);";
+    for own in [true, false] {
+        let mut app = app();
+        start(&mut app, source);
+        assert!(until_picker(&mut app));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let id = color_picker::script_picker(&app).unwrap();
+        let started = if own {
+            crate::screen_color::hold(&mut app, &ctx, color_picker::owner(id), ScreenPickGesture::Clicked)
+        } else {
+            crate::screen_color::hold(&mut app, &ctx, "fill", ScreenPickGesture::Clicked)
+        };
+        assert_eq!(started, None);
+        assert!(app.screen_pick.busy());
+        assert_eq!(app.run("script.stop", json!({})).unwrap()["stopped"], true);
+        assert!(!until_picker(&mut app));
+        assert_eq!(app.screen_pick.busy(), !own, "own pick {own}: only the picker's own pick ends with it");
+    }
+}
+
+#[test]
+fn the_color_picker_opens_on_the_scripts_color_with_only_web_colors_left_on() {
+    let mut app = app();
+    let ctx = app.ui_ctx.clone().unwrap();
+    // A frame of the window's dialogs starts the open pickers with the app's host, whose settings
+    // keep what a picker remembers.
+    let frame = |app: &mut VectorcraftApp| {
+        let _ = crate::testing::part_frame(app, &ctx, egui::RawInput::default(), |app, ui| {
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+        });
+    };
+    // A fill picker closed with Only Web Colors on, which later fill pickers recall.
+    color_picker::open(&mut app, &json!({})).unwrap();
+    frame(&mut app);
+    set(&app, "fill", "webColors", json!(true)).unwrap();
+    let id = open_id(&app, "fill");
+    assert!(script_run::with_host(&app, |host, ctx| host.confirm_by_id(ctx, id)).unwrap());
+    color_picker::pump(&mut app, &ctx);
+    color_picker::open(&mut app, &json!({})).unwrap();
+    frame(&mut app);
+    assert_eq!(fields(&app, "fill")["webColors"], json!(true), "the next fill picker recalls Only Web Colors");
+    let id = open_id(&app, "fill");
+    assert!(script_run::with_host(&app, |host, ctx| host.confirm_by_id(ctx, id)).unwrap());
+    color_picker::pump(&mut app, &ctx);
+    // A frame without the picker drops its overlay.
+    frame(&mut app);
+    assert!(!script_run::busy(&app), "no picker is left open");
+    start(
+        &mut app,
+        "var c = new RGBColor(); c.red = 18; c.green = 52; c.blue = 86; var p = app.showColorPicker(c); vc.log([p.typename, p.red, p.green, p.blue].join());",
+    );
+    assert!(until_picker(&mut app));
+    frame(&mut app);
+    answer_picker(&mut app, true);
+    assert!(!until_picker(&mut app));
+    assert_eq!(log(&app), json!(["RGBColor,18,52,86"]), "untouched OK gives the script's color, not its nearest web color");
+}
+
+#[test]
+fn a_pick_takes_the_model_of_the_document_the_script_made() {
+    for (doc, made, want) in [("{}", "CMYK", "CMYKColor"), ("{\"colorMode\": \"cmyk\"}", "RGB", "RGBColor")] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), crate::Services::default()));
+        app.run("file.new", serde_json::from_str(doc).unwrap()).unwrap();
+        app.session.prefs.show_external_script_warning = false;
+        start(
+            &mut app,
+            &format!(
+                "app.documents.add(DocumentColorSpace.{made}, 50, 60, 1); var c = new RGBColor(); c.red = 255; \
+                 var p = app.showColorPicker(c); vc.log(p.typename);"
+            ),
+        );
+        assert!(until_picker(&mut app));
+        set(&app, color_picker::SCRIPT_KEY, "color", json!("#00ff00")).unwrap();
+        answer_picker(&mut app, true);
+        assert!(!until_picker(&mut app));
+        assert_eq!(log(&app), json!([want]), "an RGB pick in the {made} document the script made");
+    }
+}
+
+/// An RGB pick in the CMYK document a script made and assigned its own profiles separates through
+/// those profiles, not through the profiles of the document the window shows: a hex pick, and RGB
+/// values typed into the picker, which show the green they show in the window's RGB space.
+#[test]
+fn a_pick_separates_through_the_profiles_of_the_scripts_document() {
+    const CHILD: &str = "VECTORCRAFT_TEST_SCRIPT_PICK_DOC_PROFILE";
+    if std::env::var_os(CHILD).is_none() {
+        // Color settings are process-wide: assign the profiles in a separate test process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::script_dialogs::a_pick_separates_through_the_profiles_of_the_scripts_document", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated document profile test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    use craft::theme::{ModelValues, Srgba};
+    use vectorcraft_color::Color;
+    use vectorcraft_color::cms;
+    let srgb = [128.0 / 255.0, 160.0 / 255.0, 96.0 / 255.0];
+    // The green in a context's RGB space: the display color (a hex pick), or the window's RGB values
+    // converted from the window's RGB profile (typed values).
+    let inks = |ctx: std::sync::Arc<cms::Cms>, native: bool| {
+        let c = if native {
+            let window = cms::for_document(None, None);
+            let [r, g, b] = window.srgb_to_rgb(srgb);
+            window.convert_into(&ctx, &Color::rgb(r, g, b), ctx.settings().intent)
+        } else {
+            crate::screen_color::sampled(&ctx, srgb)
+        };
+        cms::with_active(ctx, || c.to_cmyk_managed(cms::active().settings().intent))
+    };
+    let nums = |s: &str| s.split(',').skip(1).map(|v| v.parse::<f64>().unwrap()).collect::<Vec<_>>();
+    for native in [false, true] {
+        let own = inks(cms::for_document(Some(cms::WIDE_GAMUT_RGB), Some(cms::FOGRA51_CMYK)), native);
+        let shown = inks(cms::for_document(None, None), native);
+        assert_ne!(own, shown, "the two profiles separate green differently");
+        let [c, m, y, k] = own;
+        let want = format!("CMYKColor,{},{},{},{}", c * 100.0, m * 100.0, y * 100.0, k * 100.0);
+        let mut app = app();
+        start(
+            &mut app,
+            &format!(
+                "app.documents.add(DocumentColorSpace.CMYK, 50, 60, 1); vc.run('edit.assignProfile', {{rgb: '{}', cmyk: '{}'}}); \
+                 var c = new RGBColor(); c.red = 255; var p = app.showColorPicker(c); \
+                 vc.log([p.typename, p.cyan, p.magenta, p.yellow, p.black].join());",
+                cms::WIDE_GAMUT_RGB,
+                cms::FOGRA51_CMYK
+            ),
+        );
+        assert!(until_picker(&mut app));
+        if native {
+            let id = color_picker::script_picker(&app).unwrap();
+            let green = PickedColor::in_model(Srgba::rgb(srgb[0], srgb[1], srgb[2]), ModelValues::new("rgb", &[128.0, 160.0, 96.0]));
+            script_run::with_host(&app, |host, _| host.get_mut_by_id::<ColorPickerDialog>(id).map(|d| d.set_color(green))).unwrap();
+        } else {
+            set(&app, color_picker::SCRIPT_KEY, "color", json!("#80a060")).unwrap();
+        }
+        answer_picker(&mut app, true);
+        assert!(!until_picker(&mut app));
+        let got = log(&app)[0].as_str().unwrap().to_string();
+        assert_eq!(got.split(',').next(), Some("CMYKColor"));
+        for (g, w) in nums(&got).iter().zip(nums(&want)) {
+            assert!((g - w).abs() < 0.01, "typed RGB {native}: picked {got}, the script's document separates green as {want}");
+        }
+    }
+}
+
+/// Only the person at the keyboard turns off the external script warning: Yes from automation, set
+/// as the answer or given in a pass automation drives, is refused, the warning stays on and the
+/// question opens again; No is taken from automation.
+#[test]
+fn only_the_person_turns_off_the_external_script_warning() {
+    let mut app = app();
+    app.session.prefs.show_external_script_warning = true;
+    // The warning before the run itself is answered by the person.
+    start(&mut app, "app.preferences.setBooleanPreference('ShowExternalJSXWarning', false); vc.log('done');");
+    if is_open::<script_run::RunQuestion>(&app) {
+        let id = open_id(&app, script_run::KIND);
+        script_run::with_host(&app, |host, ctx| host.confirm_by_id(ctx, id)).unwrap();
+        pump(&mut app);
+    }
+    assert!(until_dialog(&mut app));
+    assert_eq!(set(&app, NOTICE_KIND, "answer", json!("yes")).unwrap_err(), script_run::WARNING_BY_PERSON);
+    assert!(is_open::<ScriptNotice>(&app), "the question stays open");
+    assert!(app.session.script_dialog().is_some(), "the run still waits");
+
+    script_run::forget::<ScriptNotice>(&app);
+    app.ui.answering_control = true;
+    let yes = script_run::ScriptAnswer { kind: "confirm".into(), answer: "yes", value: String::new(), automated: false };
+    script_run::settle_notice(&mut app, craft::ui::dialog::DialogResult::Ok(yes));
+    app.ui.answering_control = false;
+    assert_eq!(app.ui.status, script_run::WARNING_BY_PERSON);
+    assert!(is_open::<ScriptNotice>(&app), "the question opens again");
+    assert!(app.session.script_dialog().is_some(), "the run still waits");
+
+    // Yes that automation gave is refused in a later frame that automation does not drive.
+    script_run::forget::<ScriptNotice>(&app);
+    app.ui.status = String::new();
+    let yes = script_run::ScriptAnswer { kind: "confirm".into(), answer: "yes", value: String::new(), automated: true };
+    script_run::settle_notice(&mut app, craft::ui::dialog::DialogResult::Ok(yes));
+    assert_eq!(app.ui.status, script_run::WARNING_BY_PERSON);
+    assert!(is_open::<ScriptNotice>(&app), "the question opens again");
+    assert!(app.session.script_dialog().is_some(), "the run still waits");
+    assert!(app.session.prefs.show_external_script_warning, "the warning stays on");
+
+    set(&app, NOTICE_KIND, "answer", json!("no")).unwrap();
+    assert!(confirm(&mut app, NOTICE_KIND), "No is taken from automation");
+    assert!(!until_dialog(&mut app));
+    assert!(app.session.prefs.show_external_script_warning, "the warning stays on");
 }

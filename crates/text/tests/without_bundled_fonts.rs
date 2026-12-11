@@ -40,3 +40,24 @@ fn fonts_come_from_the_embedder() {
     assert_eq!(db.add_font(font("SourceSans3-Regular.ttf")), 1);
     assert_eq!(db.face("No Such Font", "Regular").unwrap().family, FALLBACK_FAMILY);
 }
+
+/// With no face to draw type in meanwhile, type set in a family a host's font index lists still asks
+/// for its face (RFC-0034): an embedder that supplies every font gets them.
+#[test]
+fn type_asks_the_host_for_its_face_with_no_face_loaded() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_system_fallback(false);
+    if !CRAFT_FONTS.is_empty() {
+        return;
+    }
+    let sha256 = craft_font_store::sha256_hex(b"inter");
+    let index = format!(
+        r#"{{"schema": 1, "version": "1.0", "source": "test-host", "commit": "0000000000000000000000000000000000000000",
+            "source_info": {{"id": "test-host", "name": "A test's fonts", "file_urls": ["https://fonts.test/{{path}}"]}},
+            "families": [{{"family": "Inter", "license": "OFL", "files": [{{"path": "i/Inter.ttf", "size": 5, "sha256": "{sha256}", "style": "normal", "weight": 400}}]}}]}}"#
+    );
+    db.set_host_indexes(vec![("page".into(), index.into_bytes())]).unwrap();
+    let style = CharStyle { font_family: "Inter".into(), font_style: "Regular".into(), ..CharStyle::default() };
+    assert!(db.style_face(&style).is_none(), "no face meanwhile");
+    assert_eq!(db.take_face_requests(usize::MAX).iter().map(|r| r.family.as_str()).collect::<Vec<_>>(), ["Inter"]);
+}

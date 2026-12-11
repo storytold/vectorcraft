@@ -3094,6 +3094,9 @@ digits	Malayalam	Malaiàlam
 	No downsampling	Sense reducció de mostra
 	No equivalent	Sense equivalent
 	No filter plug-ins installed	No hi ha complements de filtre instal·lats
+	No panel plug-ins installed	No hi ha complements de panell instal·lats
+	This plug-in is no longer installed.	Aquest complement ja no està instal·lat.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	El fitxer supera els 4 MiB, el màxim que rep un panell de complement.
 	No fonts are available.	No hi ha cap tipus de lletra disponible.
 	No gradient swatches	No hi ha mostres de degradat
 	No graphic styles	No hi ha estils gràfics
@@ -3579,6 +3582,8 @@ digits	Malayalam	Malaiàlam
 	Append	Afegeix
 	Play:	Reprodueix:
 	Plug-in Info	Informació del complement
+	Plug-in Panel	Panell del complement
+	Plug-in Panel Event	Esdeveniment del panell del complement
 	Plug-ins	Complements
 	Plug-ins & Scratch Disks	Complements i discs d’intercanvi
 	Plug-in…	Complement…
@@ -6476,6 +6481,7 @@ digits	Malayalam	Malaiàlam
 @msg	a drag or an undo group is open; finish it before running a script	hi ha un arrossegament o un grup de desfer obert; acabeu-lo abans d'executar un script
 @msg	the script left a document that cannot be kept	l'script ha deixat un document que no es pot conservar
 @msg	the script is no longer in the Scripts folder	l'script ja no és a la carpeta Scripts
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	L'script demana desactivar l'avís que es mostra abans que s'executi un script triat amb Fitxer › Scripts › Un altre script… Els scripts triats després s'executarien sense l'avís. Voleu desactivar l'avís?
 	Some scripts were not listed	Alguns scripts no s'han llistat
 	The Scripts folder cannot be read	No es pot llegir la carpeta Scripts
 	Loading scripts…	S’estan carregant els scripts…
@@ -6621,6 +6627,8 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msg	there is no script engine named {name}	no hi ha cap motor d'scripts anomenat {name}
 @msg	`answers` must be a list of answers	`answers` ha de ser una llista de respostes
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` té més de {MAX_ANSWERS} respostes
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	ja esperen {MAX_WAITING} esdeveniments de paletes d'scripts; aquest no s'ha conservat
+@msg	The list's items changed before the choice was taken	Els elements de la llista han canviat abans que es prengués l'elecció
 @msg	`answers` is larger than 1 MiB	`answers` ocupa més d'1 MiB
 @msg	must be an object with `kind` and `value`	ha de ser un objecte amb `kind` i `value`
 @msg	must have exactly `kind` and `value`	ha de tenir exactament `kind` i `value`

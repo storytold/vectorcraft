@@ -283,7 +283,7 @@ pub(super) fn column_art(
         let mut b = vectorcraft_render::painted_bounds(d, &art);
         art.walk(&mut |n| {
             if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-                b = vectorcraft_geom::union_opt(b, vectorcraft_render::painted_bounds(d, n));
+                b = craft_geom::union_opt(b, vectorcraft_render::painted_bounds(d, n));
             }
         });
         // A copy that draws nothing (a design of totals alone) needs no clip.
@@ -328,7 +328,9 @@ pub(super) fn column_art(
             }
             parts.push(Arc::new(d.reid(&crate::cmd::place::transformed(n, by))));
         }
-        Some(Arc::new(Node::group(d.alloc_id(), parts)))
+        let mut n = Node::group(d.alloc_id(), parts);
+        n.extras_mut().graph_design_art = true;
+        Some(Arc::new(n))
     };
     let mut parts = vec![];
     let (mut label, mut sliding) = (fit_affine(frame, rect), None);

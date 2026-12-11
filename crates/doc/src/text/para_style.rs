@@ -317,6 +317,41 @@ impl ParaStyle {
         }
     }
 
+    /// The paragraph style attributes as a reusable text-style definition, including defaults
+    /// omitted by saved paragraph JSON but understood by paraStyle.apply.
+    pub fn style_attrs(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut attrs = match serde_json::to_value(self) {
+            Ok(serde_json::Value::Object(attrs)) => attrs,
+            _ => serde_json::Map::new(),
+        };
+        if attrs.remove("justify_auto") == Some(serde_json::Value::Bool(true)) {
+            attrs.insert("justify".into(), serde_json::Value::String("Auto".into()));
+        }
+        attrs.remove("style_name");
+        for (key, value) in [
+            ("hyphenation", serde_json::json!(self.hyphenation)),
+            ("justification", serde_json::json!(self.justification)),
+            ("composer", serde_json::json!(self.composer)),
+            ("tabs", serde_json::json!(self.tabs)),
+            ("list", serde_json::json!(self.list)),
+            ("mojikumi", serde_json::json!(self.mojikumi)),
+            ("direction", serde_json::json!(self.direction)),
+            ("leading_model", serde_json::json!(self.leading_model)),
+            ("burasagari", serde_json::json!(self.burasagari)),
+            ("kinsoku", serde_json::json!(self.kinsoku)),
+            ("kinsoku_set", serde_json::json!(self.kinsoku_set)),
+            ("kinsoku_type", serde_json::json!(self.kinsoku_type)),
+            ("bunri_kinshi", serde_json::json!(self.bunri_kinshi)),
+            ("kurikaeshi_moji_shori", serde_json::json!(self.kurikaeshi_moji_shori)),
+            ("roman_hanging", serde_json::json!(self.roman_hanging)),
+            ("kashida", serde_json::json!(self.kashida)),
+            ("korean_line_break_anywhere", serde_json::json!(self.korean_line_break_anywhere)),
+        ] {
+            attrs.insert(key.into(), value);
+        }
+        attrs
+    }
+
     /// Does kinsoku apply: a custom set, or a Kinsoku Set other than None?
     pub fn kinsoku_on(&self) -> bool {
         self.kinsoku_set.is_some() || self.kinsoku != Kinsoku::None

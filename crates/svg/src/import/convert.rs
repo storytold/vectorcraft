@@ -1,7 +1,7 @@
 use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, Node, PathData, Point, XNode, roxmltree};
+use craft_geom::path::{Anchor, AnchorKind, SubPath};
+use craft_geom::shapes::KAPPA;
 use craft_svg::tree::usvg;
-use vectorcraft_geom::path::{Anchor, AnchorKind, SubPath};
-use vectorcraft_geom::shapes::KAPPA;
 
 /// `n` with every object id (its descendants' and its mask art's too) zeroed, to compare art.
 pub(super) fn without_ids(n: &Node) -> Node {
@@ -263,12 +263,12 @@ fn intersect_shapes(shapes: &[(BezPath, FillRule)], clips: &[(BezPath, FillRule)
         _ => {
             let paths: Vec<(PathData, FillRule)> = clips.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
             let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
-            (vectorcraft_pathops::unite_all(&refs), FillRule::NonZero)
+            (craft_pathops::unite_all(&refs), FillRule::NonZero)
         }
     };
     for (bp, r) in shapes {
         let child_data = PathData::from_bezpath(bp);
-        let inter = vectorcraft_pathops::boolean(&child_data, *r, &clip_data.0, clip_data.1, vectorcraft_pathops::BoolOp::Intersect);
+        let inter = craft_pathops::boolean(&child_data, *r, &clip_data.0, clip_data.1, craft_pathops::BoolOp::Intersect);
         if !inter.subpaths.is_empty() {
             out.push((inter.to_bezpath(), FillRule::NonZero));
         }
@@ -295,5 +295,42 @@ pub(super) fn rule(r: usvg::FillRule) -> FillRule {
     match r {
         usvg::FillRule::NonZero => FillRule::NonZero,
         usvg::FillRule::EvenOdd => FillRule::EvenOdd,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clip paths are shared, so children that each name the next one multiply at every level: ten
+    /// children on seven levels would take 10^7 reads unbounded. The paths read stay within ten (the
+    /// children of one clip path) per clip path read, and the clip still has shapes.
+    #[test]
+    fn clip_paths_whose_children_fan_out_are_read_a_bounded_number_of_times() {
+        let mut defs = String::from(r#"<clipPath id="c0"><rect width="10" height="10"/></clipPath>"#);
+        for n in 1..8 {
+            let kids = format!(r#"<rect width="10" height="10" clip-path="url(#c{})"/>"#, n - 1).repeat(10);
+            defs += &format!(r#"<clipPath id="c{n}">{kids}</clipPath>"#);
+        }
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><defs>{defs}</defs><rect width="20" height="20" clip-path="url(#c7)"/></svg>"#
+        );
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        let cp = tree
+            .root()
+            .children()
+            .iter()
+            .find_map(|c| match c {
+                usvg::Node::Group(g) => g.clip_path(),
+                _ => None,
+            })
+            .unwrap();
+        let visits = std::cell::Cell::new(0usize);
+        let shapes = clip_shapes(cp, Affine::IDENTITY, &|_, _| {
+            visits.set(visits.get() + 1);
+            None
+        });
+        assert!(!shapes.is_empty());
+        assert!(visits.get() <= 10 * MAX_CLIP_READS, "{} paths read", visits.get());
     }
 }

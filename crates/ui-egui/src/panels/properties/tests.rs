@@ -130,6 +130,154 @@ fn one_clip_group_has_edit_clipping_path_and_edit_contents_at_the_top() {
     assert_eq!(selected(&panel), std::slice::from_ref(&mask), "Edit Clipping Path selects the clipping path");
 }
 
+/// Selecting a second object, and going back to one, draws the panel in one pass: the sections are measured for the
+/// new selection before they are placed, so the frame is not discarded and drawn again. The frame after each change
+/// and a frame with no change take one pass too.
+#[test]
+fn a_selection_change_draws_the_panel_in_one_pass() {
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 120.0, 20.0, 60.0, 30.0));
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let passes = |panel: &mut Panel| {
+        let before = panel.ctx().cumulative_pass_nr();
+        panel.frame();
+        panel.ctx().cumulative_pass_nr() - before
+    };
+    panel.frame();
+    assert_eq!(passes(&mut panel), 1, "a settled frame");
+    for round in 0..2 {
+        for (what, ids) in [("select two", json!([a, b])), ("select one", json!([b])), ("select the other", json!([a]))] {
+            panel.app().run("select.set", json!({ "ids": ids })).unwrap();
+            assert_eq!(passes(&mut panel), 1, "{what}, round {round}");
+            assert_eq!(passes(&mut panel), 1, "the frame after {what}, round {round}");
+        }
+    }
+}
+
+/// The same selection changes in the whole window, with the Properties panel docked: each frame takes one pass, so
+/// the canvas and the other panels are drawn once.
+#[test]
+fn a_selection_change_draws_the_window_in_one_pass() {
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 120.0, 20.0, 60.0, 30.0));
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("window.panel", json!({"panel": "properties"})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    let mut passes = |app: &mut VectorcraftApp| {
+        time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            focused: true,
+            ..Default::default()
+        };
+        let before = ctx.cumulative_pass_nr();
+        let _ = crate::testing::app_frame(app, &ctx, raw);
+        ctx.cumulative_pass_nr() - before
+    };
+    for _ in 0..4 {
+        passes(&mut app);
+    }
+    assert_eq!(passes(&mut app), 1, "a settled frame");
+    for round in 0..2 {
+        for (what, ids) in [("select two", json!([a, b])), ("select one", json!([b])), ("select the other", json!([a]))] {
+            app.run("select.set", json!({ "ids": ids })).unwrap();
+            assert_eq!(passes(&mut app), 1, "{what}, round {round}");
+            assert_eq!(passes(&mut app), 1, "the frame after {what}, round {round}");
+        }
+    }
+}
+
+/// Dragging the selected object with the Selection tool, with the Properties panel docked, does not measure the
+/// panel's sections on each pointer move, and each frame of the drag takes one pass. The release measures them once
+/// for the moved object, and so does an edit made without a drag.
+#[test]
+fn a_drag_does_not_measure_the_sections_on_each_move() {
+    let measures = || SECTION_MEASURES.with(std::cell::Cell::get);
+    let mut app = new_app();
+    let a = rect(&mut app, 100.0, 100.0, 80.0, 80.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("window.panel", json!({"panel": "properties"})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    // One frame with `events` → (the passes it took, the section measures it made).
+    let mut frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
+        time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let (pass, measured) = (ctx.cumulative_pass_nr(), measures());
+        let _ = crate::testing::app_frame(app, &ctx, raw);
+        (ctx.cumulative_pass_nr() - pass, measures() - measured)
+    };
+    for _ in 0..4 {
+        frame(&mut app, vec![]);
+    }
+    let x = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        st.selection.objects.first().and_then(|id| st.doc.node(*id)).and_then(|n| n.geometric_bounds()).unwrap().x0
+    };
+    let start_x = x(&app);
+    let start = app.canvas_view().unwrap().to_screen(craft::behavior::kurbo::Point::new(140.0, 140.0));
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    frame(&mut app, vec![Event::PointerMoved(start)]);
+    assert_eq!(frame(&mut app, vec![button(start, true)]), (1, 0), "the press");
+    let mut at = start;
+    for step in 1..=6 {
+        at = start + egui::vec2(8.0 * step as f32, 5.0 * step as f32);
+        assert_eq!(frame(&mut app, vec![Event::PointerMoved(at)]), (1, 0), "move {step} of the drag");
+    }
+    assert_eq!(frame(&mut app, vec![button(at, false)]), (1, 1), "the release measures the moved object's sections once");
+    assert!(x(&app) > start_x, "the drag moved the object");
+    assert_eq!(frame(&mut app, vec![]).1, 0, "a settled frame");
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(frame(&mut app, vec![]).1, 1, "an edit without a drag measures the sections");
+}
+
+/// An edit made while an undo group is open, as a scrubbed field's drag makes, is measured once the group ends, also
+/// when ending it does not move the document's revision.
+#[test]
+fn an_edit_during_a_drag_is_measured_when_the_drag_ends_without_a_new_revision() {
+    let measures = || SECTION_MEASURES.with(std::cell::Cell::get);
+    let mut app = new_app();
+    let a = rect(&mut app, 100.0, 100.0, 80.0, 80.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("window.panel", json!({"panel": "properties"})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    let mut frame = |app: &mut VectorcraftApp| {
+        time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            focused: true,
+            ..Default::default()
+        };
+        let measured = measures();
+        let _ = crate::testing::app_frame(app, &ctx, raw);
+        measures() - measured
+    };
+    for _ in 0..4 {
+        frame(&mut app);
+    }
+    app.run("edit.undoGroup.begin", json!({})).unwrap();
+    assert_eq!(frame(&mut app), 0, "opening the group");
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(frame(&mut app), 0, "an edit inside the group");
+    let revision = app.session.active().unwrap().revision;
+    app.run("edit.undoGroup.end", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().revision, revision, "ending the group keeps the revision");
+    assert_eq!(frame(&mut app), 1, "the end of the group measures the edit");
+    assert_eq!(frame(&mut app), 0, "a settled frame");
+}
+
 /// Start Global Edit in Quick Actions starts it on the one selected path, the button then reads
 /// Stop Global Edit, and Escape stops it. Selected type has no Start Global Edit button.
 #[test]
@@ -854,6 +1002,59 @@ fn edit_artboards_scales_the_art_with_scale_artwork_with_artboard() {
     assert_eq!((b.x0, b.y0, b.width(), b.height()), (10.0, 40.0, 20.0, 80.0));
 }
 
+/// An unfinished Opacity expression belongs to the object it was typed for: after another object with the same
+/// opacity is selected, the field shows that object's value, and further typing starts a new value instead of
+/// finishing the old expression.
+#[test]
+fn unfinished_opacity_does_not_reach_the_next_selected_object() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 200.0, 20.0, 40.0, 40.0));
+    app.run("transparency.set", json!({"ids": [a, b], "opacity": 50})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let opacity =
+        |panel: &Panel, id: &Value| panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().opacity;
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0)).frame();
+    panel.click_role("Opacity", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("20+");
+    panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Opacity", Role::SPIN_BUTTON).as_deref(), Some("50%"), "the field shows the new object's value");
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!((opacity(&panel, &a), opacity(&panel, &b)), (0.5, 0.01), "the typing gives the new object 1%, not 20+1");
+}
+
+/// File › Revert drops an unfinished Opacity expression, though the reverted document has the same object, with the
+/// same opacity, selected again before the next frame.
+#[test]
+fn unfinished_opacity_is_dropped_by_file_revert() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    let a = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+    app.run("transparency.set", json!({"ids": [a], "opacity": 50})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("properties-opacity-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Opacity.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo, leaving the rectangle as saved.
+    rect(&mut app, 200.0, 20.0, 40.0, 40.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0)).frame();
+    panel.click_role("Opacity", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("20+");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let opacity = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a.as_u64().unwrap())).unwrap().opacity;
+    assert_eq!(opacity, 0.01, "Revert drops the unfinished value: 1%, not 20+1");
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
@@ -1084,10 +1285,17 @@ fn quick_actions_follow_the_selection() {
     }
 }
 
-/// The panel lists the Quick Actions once per change of what they depend on, not in every frame.
+/// The panel lists the Quick Actions once per change of what they depend on, not in every frame. It runs in a process
+/// of its own ([`crate::testing::in_own_process`]): what they depend on holds the menus' key, with the installed
+/// plug-ins' revision and the fonts' generation, which are the whole process's.
 #[test]
 fn quick_actions_are_listed_again_only_after_a_change() {
+    if !crate::testing::in_own_process("panels::properties::tests::quick_actions_are_listed_again_only_after_a_change") {
+        return;
+    }
     let mut app = new_app();
+    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends: wait for it.
+    vectorcraft_text::FontDb::global().family_list();
     rect(&mut app, 10.0, 10.0, 40.0, 40.0);
     rect(&mut app, 80.0, 10.0, 40.0, 40.0);
     let ctx = crate::testing::ui_context();
@@ -1216,13 +1424,13 @@ fn direct_selected_corners_show_their_kind_and_radius() {
     let depth = undo_depth(&panel.app());
     panel.type_into("Corner Radius", "6");
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step");
-    let round = vectorcraft_geom::shapes::CornerKind::Round;
+    let round = craft_geom::shapes::CornerKind::Round;
     assert_eq!(corners(&panel), (0.0, 6.0, round, round));
     // The kind, from its list.
     panel.click("Corner");
     panel.click("Chamfer");
     assert_eq!(undo_depth(&panel.app()), depth + 2, "one undo step");
-    assert_eq!(corners(&panel), (0.0, 6.0, round, vectorcraft_geom::shapes::CornerKind::Chamfer));
+    assert_eq!(corners(&panel), (0.0, 6.0, round, craft_geom::shapes::CornerKind::Chamfer));
     // The whole path selected.
     panel.app().run("select.set", json!({"ids": [star]})).unwrap();
     panel.frame();
@@ -1294,7 +1502,7 @@ fn square_path(app: &mut VectorcraftApp, x: f64) -> u64 {
 }
 
 /// The radius and kind of each corner of path `id`, from the top-left clockwise.
-fn path_corners(app: &VectorcraftApp, id: u64) -> Vec<(f64, vectorcraft_geom::shapes::CornerKind)> {
+fn path_corners(app: &VectorcraftApp, id: u64) -> Vec<(f64, craft_geom::shapes::CornerKind)> {
     let n = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
     let lc = vectorcraft_doc::LiveCorners::of(&n).unwrap();
     (0..4).map(|k| (lc.radius(k), lc.kind(k))).collect()
@@ -1318,7 +1526,7 @@ fn the_corners_link_opens_the_settings_of_the_picked_corners() {
     let depth = undo_depth(&panel.app());
     panel.type_into("Radius", "18");
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step");
-    let (round, chamfer) = (vectorcraft_geom::shapes::CornerKind::Round, vectorcraft_geom::shapes::CornerKind::Chamfer);
+    let (round, chamfer) = (craft_geom::shapes::CornerKind::Round, craft_geom::shapes::CornerKind::Chamfer);
     assert_eq!(path_corners(&panel.app(), id), vec![(18.0, round), (18.0, round), (18.0, round), (0.0, round)]);
     // A kind, picked in the pop-up.
     panel.click("Chamfer");
@@ -1347,7 +1555,7 @@ fn the_corners_pop_up_sets_picked_corners_across_paths() {
     let depth = undo_depth(&panel.app());
     panel.type_into("Radius", "7");
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step");
-    let round = vectorcraft_geom::shapes::CornerKind::Round;
+    let round = craft_geom::shapes::CornerKind::Round;
     assert_eq!(path_corners(&panel.app(), a), vec![(7.0, round), (0.0, round), (0.0, round), (0.0, round)]);
     assert_eq!(path_corners(&panel.app(), b), vec![(0.0, round), (7.0, round), (0.0, round), (0.0, round)]);
 }
@@ -1375,9 +1583,473 @@ fn the_corners_pop_up_takes_every_corner_of_a_whole_path_and_mixed_rounding() {
     assert_eq!(crate::panels::picked_corners(&panel.app()).unwrap().relative, Some(false), "both Absolute");
     panel.type_into("Radius", "7");
     assert_eq!(undo_depth(&panel.app()), depth + 2, "one undo step");
-    let round = vectorcraft_geom::shapes::CornerKind::Round;
+    let round = craft_geom::shapes::CornerKind::Round;
     assert_eq!(path_corners(&panel.app(), a), vec![(7.0, round), (0.0, round), (0.0, round), (0.0, round)]);
     assert_eq!(path_corners(&panel.app(), b), vec![(7.0, round); 4], "every corner of the path selected whole");
+}
+
+/// Types `3+` into number field `name`, runs `change`, checks that the field then shows `shown`,
+/// and types `1` and presses Enter. `case` names the step in a failure.
+fn finish_after_change(panel: &mut Panel, case: &str, name: &str, shown: &str, change: impl FnOnce(&mut VectorcraftApp)) {
+    use craft::ui::contract::Role;
+    panel.click_role(name, Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("3+");
+    change(&mut panel.app());
+    panel.frame();
+    assert_eq!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some(shown), "{case}: the field shows the new target's radius");
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+}
+
+/// The one corner the Direct-Selected anchor picks ([`crate::panels::picked_corners`]).
+fn picked_corner(app: &VectorcraftApp) -> usize {
+    let picked = crate::panels::picked_corners(app).unwrap();
+    let corners = picked.items[0]["corners"].as_array().unwrap();
+    assert_eq!((picked.items.len(), corners.len()), (1, 1), "one corner is picked");
+    corners[0].as_u64().unwrap() as usize
+}
+
+/// The radii of live-cornered paths `a` and `b` ([`corner_radii`]).
+fn two_corner_radii(panel: &Panel, a: u64, b: u64) -> (Vec<f64>, Vec<f64>) {
+    let app = panel.app();
+    (corner_radii(&app, a), corner_radii(&app, b))
+}
+
+/// The radius at each anchor of live-cornered path `id`, by anchor index counted across subpaths,
+/// in document lengths. An anchor that is not a corner, such as an open subpath's end, reads 0.
+fn corner_radii(app: &VectorcraftApp, id: u64) -> Vec<f64> {
+    let n = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+    let lc = vectorcraft_doc::LiveCorners::of(&n).unwrap();
+    let anchors = lc.base.subpaths.iter().map(|sp| sp.anchors.len()).sum();
+    (0..anchors).map(|k| if lc.corner(k).is_some() { crate::panels::corner_length(&lc, k) } else { 0.0 }).collect()
+}
+
+/// A corner radius typed and not yet entered is dropped when the selection moves to other corners
+/// with the same radius: Enter then sets only what was typed after the change, on the corners now
+/// shown. Covers the Corner Radius field of live rectangles and live polygons, each corner's field
+/// of a live rectangle, the field of Direct-Selected corners and the Corners pop-up's Radius.
+#[test]
+fn an_unfinished_corner_radius_does_not_reach_other_corners() {
+    let polygon = |app: &mut VectorcraftApp, cx: f64| {
+        app.run("shape.polygon", json!({"cx": cx, "cy": 150, "radius": 40, "sides": 5})).unwrap()["id"].as_u64().unwrap()
+    };
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 60.0, 40.0).as_u64().unwrap(), rect(&mut app, 120.0, 20.0, 60.0, 40.0).as_u64().unwrap());
+    let (p, q) = (polygon(&mut app, 80.0), polygon(&mut app, 240.0));
+    let star = app.run("shape.star", json!({"cx": 200, "cy": 200, "radius1": 80, "radius2": 40})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(420.0, 920.0));
+
+    // With the selection unchanged, the value typed so far is kept: 3+1 gives 4.
+    finish_after_change(&mut panel, "unchanged", "Corner Radius", "3+", |_| {});
+    assert_eq!(corner_radii(&panel.app(), a), [4.0; 4], "an unchanged target keeps the typed value");
+    panel.app().run("object.setLiveShape", json!({"ids": [a], "radius": 0})).unwrap();
+    panel.frame();
+
+    // A live rectangle's Corner Radius.
+    finish_after_change(&mut panel, "rectangle", "Corner Radius", "0 pt", |app| {
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+    });
+    assert_eq!(two_corner_radii(&panel, a, b), (vec![0.0; 4], vec![1.0; 4]), "rectangle: b takes 1 pt, not 3+1");
+
+    // A live polygon's Corner Radius.
+    panel.app().run("select.set", json!({"ids": [p]})).unwrap();
+    panel.frame();
+    finish_after_change(&mut panel, "polygon", "Corner Radius", "0 pt", |app| {
+        app.run("select.set", json!({"ids": [q]})).unwrap();
+    });
+    assert_eq!(two_corner_radii(&panel, p, q), (vec![0.0; 5], vec![1.0; 5]), "polygon: q takes 1 pt, not 3+1");
+
+    // Each corner's field of a live rectangle, with Single Corner Radius off.
+    crate::panels::transform::set_pref(&mut panel.app(), "singleCornerRadius", false);
+    panel.app().run("object.setLiveShape", json!({"ids": [a, b], "radius": 0})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    panel.frame();
+    finish_after_change(&mut panel, "Top Left", "Top Left", "0 pt", |app| {
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+    });
+    assert_eq!(two_corner_radii(&panel, a, b), (vec![0.0; 4], vec![1.0, 0.0, 0.0, 0.0]), "Top Left: b takes 1 pt, not 3+1");
+
+    // Changing the selected rectangles drops the draft while their layer stays targeted.
+    panel.app().run("object.setLiveShape", json!({"ids": [a, b], "radius": 0})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    let layer = panel.app().session.active().unwrap().doc.default_layer().unwrap();
+    panel.app().session.active_mut().unwrap().selection.target = Some(layer);
+    panel.frame();
+    finish_after_change(&mut panel, "selected rectangles", "Top Left", "0 pt", |app| {
+        app.session.active_mut().unwrap().selection.objects.retain(|id| id.0 == b);
+    });
+    assert_eq!(two_corner_radii(&panel, a, b), (vec![0.0; 4], vec![1.0, 0.0, 0.0, 0.0]), "selected rectangles: b takes 1 pt, not 3+1");
+    panel.app().session.active_mut().unwrap().selection.target = None;
+    crate::panels::transform::set_pref(&mut panel.app(), "singleCornerRadius", true);
+
+    // Direct-Selected corners: another corner of the same path, so the selected objects stay the same.
+    panel.app().select_tool("directSelection");
+    panel.app().run("select.anchors", json!({"id": star, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    panel.frame();
+    let before = picked_corner(&panel.app());
+    finish_after_change(&mut panel, "Direct-Selected", "Corner Radius", "0 pt", |app| {
+        app.run("select.anchors", json!({"id": star, "anchors": [[0, 4]], "mode": "set"})).unwrap();
+    });
+    let after = picked_corner(&panel.app());
+    let radii = corner_radii(&panel.app(), star);
+    assert_eq!((radii[before], radii[after]), (0.0, 1.0), "Direct-Selected: the second corner takes 1 pt, not 3+1");
+
+    // The Corners pop-up's Radius.
+    panel.app().run("select.anchors", json!({"id": star, "anchors": [[0, 6]], "mode": "set"})).unwrap();
+    panel.frame();
+    let before = picked_corner(&panel.app());
+    panel.click("Corners");
+    finish_after_change(&mut panel, "pop-up", "Radius", "0 pt", |app| {
+        app.run("select.anchors", json!({"id": star, "anchors": [[0, 8]], "mode": "set"})).unwrap();
+    });
+    let after = picked_corner(&panel.app());
+    let radii = corner_radii(&panel.app(), star);
+    assert_eq!((radii[before], radii[after]), (0.0, 1.0), "pop-up: the second corner takes 1 pt, not 3+1");
+}
+
+/// Rounding a Direct-Selected sharp corner gives it new anchors, and the corner fields' edit target
+/// stays the same, so a scrub that rounds the corner goes on editing it.
+#[test]
+fn rounding_a_direct_selected_corner_keeps_the_corner_fields_target() {
+    let mut app = new_app();
+    let star = app.run("shape.star", json!({"cx": 200, "cy": 150, "radius1": 80, "radius2": 40})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": star, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    let anchors = app.session.active().unwrap().selection.anchors.clone();
+    let target = |app: &VectorcraftApp| {
+        let picked = crate::panels::picked_corners(app).unwrap();
+        crate::panels::corner_target(app, &picked.corners)
+    };
+    let before = target(&app);
+    let picked = crate::panels::picked_corners(&app).unwrap();
+    crate::panels::set_picked_corners(&mut app, &picked, json!({"radius": 5}));
+    assert_eq!(corner_radii(&app, star)[picked_corner(&app)], 5.0, "the corner is rounded");
+    assert_ne!(app.session.active().unwrap().selection.anchors, anchors, "the rounded corner has other anchors");
+    assert_eq!(target(&app), before, "the same corner is the target");
+}
+
+/// Reversing a path drops an unfinished radius, both while the picked anchor follows its point to
+/// its new index and when the old index is picked again and names a different corner: an expanded
+/// rectangle, a path whose first corner and last corner have sides of the same lengths and turn
+/// the same way, a crossing path whose corners share a position, a path whose reversed corner has
+/// sides in the same directions, a path with two corners at the same point whose sides lean the
+/// same ways, and a small subpath beside a very large one.
+#[test]
+fn an_unfinished_corner_radius_is_dropped_when_the_path_is_reversed() {
+    let mut app = new_app();
+    let expanded = rect(&mut app, 20.0, 20.0, 60.0, 40.0).as_u64().unwrap();
+    app.run("select.set", json!({"ids": [expanded]})).unwrap();
+    app.run("object.expandShape", json!({})).unwrap();
+    let kite = app.run("path.create", json!({"d": "M20 20 L26 12 L36 28 L30 20 Z"})).unwrap()["id"].as_u64().unwrap();
+    let crossing = app.run("path.create", json!({"d": "M0 0 L20 20 L40 0 L40 40 L20 20 L0 40"})).unwrap()["id"].as_u64().unwrap();
+    let parallel = app.run("path.create", json!({"d": "M0 0 L0 20 L20 20 L40 40 L20 40 L20 20"})).unwrap()["id"].as_u64().unwrap();
+    let coincident = app.run("path.create", json!({"d": "M0 0 L20 20 L40 30 L50 40 L20 20 L0 10"})).unwrap()["id"].as_u64().unwrap();
+    let small =
+        app.run("path.create", json!({"d": "M0 0 L0.2 0 L0.2 0.2 L0 0.2 Z M0 0 L1000000 0 L1000000 1000000 Z"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(420.0, 920.0));
+    for (case, id, index) in [
+        ("expanded rectangle", expanded, 0),
+        ("kite", kite, 0),
+        ("crossing path", crossing, 1),
+        ("parallel sides", parallel, 1),
+        ("coincident corners", coincident, 1),
+        ("small subpath", small, 1),
+    ] {
+        // Where corner `k` is and the directions its sides leave it in.
+        let corner = |app: &VectorcraftApp, k: usize| {
+            let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+            let c = *vectorcraft_doc::LiveCorners::of(node).unwrap().corner(k).unwrap();
+            (c.at, c.u, c.v)
+        };
+        // The anchors of the first subpath, where `index` is.
+        let first_subpath = |app: &VectorcraftApp| {
+            app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().path_data().unwrap().subpaths[0].anchors.len()
+        };
+
+        // The picked anchor follows its point to its new index, and the draft is dropped.
+        panel.app().run("select.anchors", json!({"id": id, "anchors": [[0, index]], "mode": "set"})).unwrap();
+        panel.frame();
+        let before = corner(&panel.app(), index);
+        let reversed = first_subpath(&panel.app()) - 1 - index;
+        finish_after_change(&mut panel, case, "Corner Radius", "0 pt", |app| {
+            app.run("path.reverse", json!({"ids": [id]})).unwrap();
+        });
+        let mut app = panel.app();
+        let picked = picked_corner(&app);
+        assert_eq!(picked, reversed, "{case}: the picked anchor follows its point");
+        assert_eq!(corner(&app, picked), (before.0, before.2, before.1), "{case}: the same corner, its sides swapped");
+        let radii = corner_radii(&app, id);
+        assert_eq!(radii[picked], 1.0, "{case}: the picked corner takes 1 pt");
+        assert!(radii.iter().all(|&radius| radius != 4.0), "{case}: no corner takes the unfinished 3+1 draft");
+        app.run("edit.undo", json!({})).unwrap();
+        drop(app);
+
+        // Picking `index` again after the reversal names a different corner and drops the draft.
+        panel.app().run("select.anchors", json!({"id": id, "anchors": [[0, index]], "mode": "set"})).unwrap();
+        panel.frame();
+        let before = corner(&panel.app(), index);
+        finish_after_change(&mut panel, case, "Corner Radius", "0 pt", |app| {
+            app.run("path.reverse", json!({"ids": [id]})).unwrap();
+            app.run("select.anchors", json!({"id": id, "anchors": [[0, index]], "mode": "set"})).unwrap();
+        });
+        let app = panel.app();
+        assert_ne!(corner(&app, index), before, "{case}: index {index} names a different corner");
+        assert_eq!(picked_corner(&app), index, "{case}: index {index} is picked");
+        let radii = corner_radii(&app, id);
+        assert_eq!(radii[index], 1.0, "{case}: the corner now picked takes 1 pt");
+        assert!(radii.iter().all(|&radius| radius != 4.0), "{case}: no corner takes the unfinished 3+1 draft");
+    }
+}
+
+/// Reversing another subpath keeps an unfinished radius for the picked corner of the first subpath.
+#[test]
+fn an_unfinished_corner_radius_stays_when_another_subpath_is_reversed() {
+    let mut app = new_app();
+    let id = app.run("path.create", json!({"d": "M0 0 L40 0 L40 30 L0 30 Z M100 100 L140 100 L120 140 Z"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(420.0, 920.0));
+    finish_after_change(&mut panel, "second subpath reversed", "Corner Radius", "3+", |app| {
+        app.run("path.reverse", json!({"ids": [id], "subpath": 1})).unwrap();
+    });
+    let app = panel.app();
+    assert_eq!(picked_corner(&app), 1, "the first subpath's corner stays picked");
+    let radii = corner_radii(&app, id);
+    assert_eq!(radii[1], 4.0, "the picked corner takes 3+1");
+    assert!(radii[..4].iter().enumerate().all(|(index, &radius)| index == 1 || radius == 0.0), "the other corners of the first subpath stay sharp");
+}
+
+/// Moving another subpath's bounds keeps an unfinished radius for the picked corner of the first subpath.
+#[test]
+fn an_unfinished_corner_radius_stays_when_another_subpath_moves_the_bounds() {
+    let mut app = new_app();
+    let id = app.run("path.create", json!({"d": "M0 0 L40 0 L40 30 L0 30 Z M100 100 L140 100 L120 140 Z"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(420.0, 920.0));
+    finish_after_change(&mut panel, "second subpath moves the bounds", "Corner Radius", "3+", |app| {
+        app.run("path.moveAnchor", json!({"id": id, "subpath": 1, "anchor": 0, "x": -200, "y": -200})).unwrap();
+    });
+    let app = panel.app();
+    assert_eq!(picked_corner(&app), 1, "the first subpath's corner stays picked");
+    let radii = corner_radii(&app, id);
+    assert_eq!(radii[1], 4.0, "the picked corner takes 3+1");
+    assert!(radii[..4].iter().enumerate().all(|(index, &radius)| index == 1 || radius == 0.0), "the other corners of the first subpath stay sharp");
+}
+
+/// Moving, rotating or scaling a live shape keeps an unfinished Corner Radius: Enter gives 3+1.
+/// Moving a path keeps its corner target, and scaling a path drops it.
+#[test]
+fn an_unfinished_corner_radius_stays_while_the_shape_moves_rotates_or_scales() {
+    let mut app = new_app();
+    let p = app.run("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 40, "sides": 5})).unwrap()["id"].as_u64().unwrap();
+    let r = rect(&mut app, 200.0, 20.0, 60.0, 40.0).as_u64().unwrap();
+    let path = square_path(&mut app, 300.0);
+    let slanted = app.run("path.create", json!({"d": "M300 50 L360 70 L340 130 L290 110 Z"})).unwrap()["id"].as_u64().unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(420.0, 920.0));
+    let cases: [(&str, u64, usize, &str, Value); 4] = [
+        ("polygon moved", p, 5, "object.move", json!({"dx": 12.25, "dy": -5})),
+        ("polygon rotated", p, 5, "object.rotate", json!({"angle": 30})),
+        ("rectangle scaled", r, 4, "object.scale", json!({"sx": 200, "sy": 100})),
+        ("rectangle rotated", r, 4, "object.rotate", json!({"angle": 30})),
+    ];
+    for (case, id, corners, command, params) in cases {
+        panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+        panel.frame();
+        finish_after_change(&mut panel, case, "Corner Radius", "3+", |app| {
+            app.run(command, params).unwrap();
+        });
+        assert_eq!(corner_radii(&panel.app(), id), vec![4.0; corners], "{case}: every corner takes 3+1");
+        panel.app().run("object.setLiveShape", json!({"ids": [id], "radius": 0})).unwrap();
+        panel.frame();
+    }
+    // Moving a path keeps its Direct-Selected corner target; scaling the path drops it.
+    let mut app = panel.app();
+    for path in [path, slanted] {
+        let target = |app: &mut VectorcraftApp| {
+            app.select_tool("directSelection");
+            app.run("select.anchors", json!({"id": path, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+            let picked = crate::panels::picked_corners(app).unwrap();
+            crate::panels::corner_target(app, &picked.corners)
+        };
+        let before = target(&mut app);
+        let case = "path moved";
+        app.select_tool("selection");
+        app.run("select.set", json!({"ids": [path]})).unwrap();
+        app.run("object.move", json!({"dx": 12.25, "dy": -5})).unwrap();
+        assert_eq!(target(&mut app), before, "{case}: the same corner is the target");
+        for (case, params) in [("path scaled", json!({"sx": 200, "sy": 200})), ("path scaled unevenly", json!({"sx": 200, "sy": 100}))] {
+            let before = target(&mut app);
+            app.select_tool("selection");
+            app.run("select.set", json!({"ids": [path]})).unwrap();
+            app.run("object.scale", params).unwrap();
+            assert_ne!(target(&mut app), before, "{case}: scaling the path drops the value");
+        }
+    }
+}
+
+/// A Direct-Selected live star corner keeps an unfinished radius while the star rotates.
+#[test]
+fn an_unfinished_corner_radius_stays_while_a_star_rotates() {
+    let mut app = new_app();
+    let id = app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 40, "radius2": 20, "points": 5})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(420.0, 920.0));
+    panel.frame();
+    finish_after_change(&mut panel, "star rotated", "Corner Radius", "3+", |app| {
+        app.select_tool("selection");
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("object.rotate", json!({"angle": 30})).unwrap();
+        app.select_tool("directSelection");
+        app.run("select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    });
+    let app = panel.app();
+    let picked = picked_corner(&app);
+    assert_eq!(picked, 0, "the same star corner stays selected");
+    assert_eq!(corner_radii(&app, id)[picked], 4.0, "the picked corner takes 3+1");
+}
+
+/// Selecting the same rectangles in another order keeps an unfinished radius for all their corners.
+#[test]
+fn an_unfinished_corner_radius_stays_when_the_same_objects_are_selected_in_another_order() {
+    let mut app = new_app();
+    let a = rect(&mut app, 20.0, 20.0, 60.0, 40.0).as_u64().unwrap();
+    let b = rect(&mut app, 200.0, 20.0, 60.0, 40.0).as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(420.0, 920.0));
+    finish_after_change(&mut panel, "selection order", "Corner Radius", "3+", |app| {
+        app.run("select.set", json!({"ids": [b, a]})).unwrap();
+    });
+    assert_eq!(corner_radii(&panel.app(), a), [4.0; 4], "every corner of the first rectangle takes 3+1");
+    assert_eq!(corner_radii(&panel.app(), b), [4.0; 4], "every corner of the second rectangle takes 3+1");
+}
+
+/// A live polygon's Corner Radius typed and not yet entered is dropped when the polygon gains a
+/// side, since Enter would then set a corner the value was not typed for.
+#[test]
+fn an_unfinished_corner_radius_is_dropped_when_a_polygon_gains_a_side() {
+    let mut app = new_app();
+    let p = app.run("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 40, "sides": 5})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [p]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(420.0, 920.0));
+    finish_after_change(&mut panel, "sides", "Corner Radius", "0 pt", |app| {
+        app.run("object.setLiveShape", json!({"ids": [p], "sides": 6})).unwrap();
+    });
+    assert_eq!(corner_radii(&panel.app(), p), [1.0; 6], "every corner of the six takes 1 pt, not 3+1");
+
+    let p = panel.app().run("shape.polygon", json!({"cx": 200, "cy": 100, "radius": 40, "sides": 5})).unwrap()["id"].as_u64().unwrap();
+    panel.app().select_tool("directSelection");
+    panel.app().run("select.anchors", json!({"id": p, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    panel.frame();
+    finish_after_change(&mut panel, "Direct-Selected vertex", "Corner Radius", "0 pt", |app| {
+        app.run("object.setLiveShape", json!({"ids": [p], "sides": 6})).unwrap();
+        app.run("select.anchors", json!({"id": p, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    });
+    assert_eq!(picked_corner(&panel.app()), 2, "the same anchor index stays selected");
+    assert!(corner_radii(&panel.app(), p).iter().all(|&radius| radius != 4.0), "no corner takes the unfinished 3+1 draft");
+}
+
+/// A live shape's Corner Radius typed and not yet entered is dropped when Direct Selection moves
+/// to another corner of the same shape: the selected objects stay the same, and the corner the
+/// field sets changes.
+#[test]
+fn an_unfinished_live_shape_corner_radius_is_dropped_when_another_corner_is_direct_selected() {
+    let mut app = new_app();
+    let a = rect(&mut app, 20.0, 20.0, 60.0, 40.0).as_u64().unwrap();
+    let p = app.run("shape.polygon", json!({"cx": 200, "cy": 150, "radius": 40, "sides": 5})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": a, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(420.0, 920.0));
+    panel.frame();
+    finish_after_change(&mut panel, "rectangle corner", "Corner Radius", "0 pt", |app| {
+        app.run("select.anchors", json!({"id": a, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    });
+    assert_eq!(corner_radii(&panel.app(), a), [0.0, 1.0, 0.0, 0.0], "rectangle corner: the second corner takes 1 pt, not 3+1");
+
+    panel.app().run("select.anchors", json!({"id": p, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    panel.frame();
+    finish_after_change(&mut panel, "polygon corner", "Corner Radius", "0 pt", |app| {
+        app.run("select.anchors", json!({"id": p, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    });
+    assert_eq!(corner_radii(&panel.app(), p), [0.0, 0.0, 1.0, 0.0, 0.0], "polygon corner: the third corner takes 1 pt, not 3+1");
+}
+
+/// With Single Corner Radius off, a Top Left radius typed and not yet entered stays while Direct
+/// Selection moves to another anchor of the same live rectangle: the field sets the top left
+/// corner whichever anchors are selected.
+#[test]
+fn an_unfinished_rectangle_corner_radius_stays_while_its_anchors_change() {
+    let mut app = new_app();
+    let a = rect(&mut app, 20.0, 20.0, 60.0, 40.0).as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(420.0, 920.0));
+    crate::panels::transform::set_pref(&mut panel.app(), "singleCornerRadius", false);
+    panel.app().select_tool("directSelection");
+    panel.app().run("select.anchors", json!({"id": a, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    panel.frame();
+    finish_after_change(&mut panel, "anchors", "Top Left", "3+", |app| {
+        app.run("select.anchors", json!({"id": a, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    });
+    assert_eq!(corner_radii(&panel.app(), a), [4.0, 0.0, 0.0, 0.0], "the typed value is kept: 3+1 gives 4");
+}
+
+/// A corner radius typed and not yet entered is dropped when File › Revert replaces the document,
+/// even where the same rectangle is selected again with the same radius.
+#[test]
+fn an_unfinished_corner_radius_is_dropped_by_file_revert() {
+    let mut app = new_app();
+    let id = rect(&mut app, 20.0, 20.0, 60.0, 40.0).as_u64().unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("corner-radius-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Corners.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo, leaving the rectangle as saved.
+    rect(&mut app, 200.0, 200.0, 20.0, 20.0);
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(420.0, 920.0));
+    finish_after_change(&mut panel, "File Revert", "Corner Radius", "0 pt", |app| {
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+    });
+    assert_eq!(corner_radii(&panel.app(), id), [1.0; 4], "Revert drops the unfinished value");
+}
+
+/// A corner radius typed and not yet entered is dropped when Undo or Redo restores the document,
+/// even where the same rectangle is selected again with the same radius.
+#[test]
+fn an_unfinished_corner_radius_is_dropped_by_undo_and_redo() {
+    for command in ["edit.undo", "edit.redo"] {
+        let mut app = new_app();
+        let id = rect(&mut app, 20.0, 20.0, 60.0, 40.0).as_u64().unwrap();
+        // A step for Undo to take back and Redo to make again, leaving the rectangle as it is.
+        rect(&mut app, 200.0, 200.0, 20.0, 20.0);
+        if command == "edit.redo" {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(420.0, 920.0));
+        finish_after_change(&mut panel, command, "Corner Radius", "0 pt", |app| {
+            app.run(command, json!({})).unwrap();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+        });
+        assert_eq!(corner_radii(&panel.app(), id), [1.0; 4], "{command} drops the unfinished value");
+    }
 }
 
 /// One effect on the one selected object shows its name and a Delete icon beside the fx button,
@@ -1480,7 +2152,7 @@ fn properties_and_transform(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// A panel (or panels) drawn in a test frame.
 type Draw = fn(&mut VectorcraftApp, &mut Ui);
 
-fn near(a: vectorcraft_geom::Point, b: vectorcraft_geom::Point) -> bool {
+fn near(a: craft_geom::Point, b: craft_geom::Point) -> bool {
     (a - b).hypot() < 1e-6
 }
 
@@ -1535,7 +2207,20 @@ fn a_symbol_instance_turns_about_its_registration_point() {
     let mut app = panel.app();
     let bx = app.selection_box().unwrap();
     assert!((bx.angle - 45.0).abs() < 1e-6, "turned to {}", bx.angle);
-    assert!(near(bx.reference_point(8), vectorcraft_geom::Point::new(200.0, 160.0)), "the registration point moved to {:?}", bx.reference_point(8));
+    assert!(near(bx.reference_point(8), craft_geom::Point::new(200.0, 160.0)), "the registration point moved to {:?}", bx.reference_point(8));
+}
+
+/// With nothing selected the panel's heading is No Selection and "Document" appears once, as the
+/// Document section's title, not also as the heading above it.
+#[test]
+fn nothing_selected_shows_document_once() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert!(panel.shows("No Selection"));
+    let documents = panel.texts().iter().filter(|(text, _)| text == "Document").count();
+    assert_eq!(documents, 1, "\"Document\" is shown once");
 }
 
 /// Ruler guides selected on their own (a click on one) show a Guides heading and a Transform
@@ -1653,6 +2338,157 @@ fn objects_on_path_options_set_pivot_and_rotate_in_one_undo_step() {
         "both groups' Pivot"
     );
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step for both groups");
+}
+
+/// Clicks Rotate, selects its text and types `3+`, leaving the value unfinished.
+fn unfinished_rotate(panel: &mut Panel) {
+    use craft::ui::contract::Role;
+    panel.click_role("Rotate", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("3+");
+}
+
+/// Types `1` into the focused field and presses Enter.
+fn finish_with_one(panel: &mut Panel) {
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+}
+
+/// A Rotate value typed for one Objects on Path group and not yet entered stays with that group:
+/// with the selection unchanged, `3+` then `1` and Enter gives 4°. After another group with the
+/// same Rotate is selected, the field shows that group's value and `1` and Enter gives it 1°. The
+/// same groups selected in another order keep the value.
+#[test]
+fn an_unfinished_rotate_value_does_not_reach_another_group() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    let a = objects_on_path(&mut app, 150.0, 0.0);
+    let b = objects_on_path(&mut app, 250.0, 0.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, objects_on_path_options);
+    let rotates = |panel: &Panel| {
+        let app = panel.app();
+        (pivot_rotate(&app, &a).1, pivot_rotate(&app, &b).1)
+    };
+    unfinished_rotate(&mut panel);
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(rotates(&panel), (4.0, 0.0), "an unchanged target keeps the typed value");
+    panel.app().run("object.objectsOnPath.options", json!({"ids": [a], "rotate": 0})).unwrap();
+    panel.frame();
+
+    unfinished_rotate(&mut panel);
+    panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+    panel.frame();
+    assert_ne!(panel.value_role("Rotate", Role::SPIN_BUTTON).as_deref(), Some("3+"), "the field drops the value typed for a");
+    finish_with_one(&mut panel);
+    assert_eq!(rotates(&panel), (0.0, 1.0), "b takes 1°, not 3+1");
+
+    // The same groups selected in another order keep the value typed so far.
+    panel.app().run("object.objectsOnPath.options", json!({"ids": [b], "rotate": 0})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    panel.frame();
+    unfinished_rotate(&mut panel);
+    panel.app().run("select.set", json!({"ids": [b, a]})).unwrap();
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(rotates(&panel), (4.0, 4.0), "the same groups in another order keep the typed value");
+}
+
+/// A Rotate value typed and not yet entered is dropped when another document becomes active, even
+/// where its group has the same id and Rotate.
+#[test]
+fn an_unfinished_rotate_value_is_dropped_by_another_document() {
+    let mut app = new_app();
+    let first = objects_on_path(&mut app, 150.0, 0.0);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let second = objects_on_path(&mut app, 150.0, 0.0);
+    assert_eq!(first, second, "both documents' groups have the same id");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let mut panel = Panel::new(app, objects_on_path_options);
+    let rotate = |panel: &mut Panel, index: u64| {
+        panel.app().run("document.activate", json!({"index": index})).unwrap();
+        pivot_rotate(&panel.app(), &first).1
+    };
+
+    unfinished_rotate(&mut panel);
+    panel.app().run("document.activate", json!({"index": 1})).unwrap();
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!((rotate(&mut panel, 0), rotate(&mut panel, 1)), (0.0, 1.0), "the other document takes 1°");
+}
+
+/// A Rotate value typed and not yet entered is dropped when File › Revert replaces the document's
+/// content, even where the restored group, selected again, has the same id and Rotate.
+#[test]
+fn an_unfinished_rotate_value_is_dropped_by_file_revert() {
+    let mut app = new_app();
+    let group = objects_on_path(&mut app, 150.0, 0.0);
+    let dir = vectorcraft_testkit::TempDir::new("objects-on-path-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Objects on Path.vectorcraft")})).unwrap();
+    // An unsaved change for Revert to undo, leaving the group as saved.
+    rect(&mut app, 300.0, 20.0, 20.0, 20.0);
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    let mut panel = Panel::new(app, objects_on_path_options);
+    unfinished_rotate(&mut panel);
+
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [group]})).unwrap();
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(pivot_rotate(&panel.app(), &group).1, 1.0, "Revert drops the unfinished value");
+}
+
+/// A Rotate value typed and not yet entered is dropped when Undo takes its group away and a new group with the same
+/// Rotate takes the undone group's id.
+#[test]
+fn an_unfinished_rotate_value_does_not_reach_a_group_that_takes_an_undone_groups_id() {
+    let mut app = new_app();
+    let line = app.run("shape.line", json!({"x1": 20, "y1": 150, "x2": 380, "y2": 150})).unwrap()["id"].clone();
+    let objects = [rect(&mut app, 40.0, 90.0, 20.0, 20.0), rect(&mut app, 80.0, 90.0, 20.0, 20.0)];
+    let attach = |app: &mut VectorcraftApp| {
+        app.run("select.set", json!({"ids": objects})).unwrap();
+        let group = app.run("object.objectsOnPath.attach", json!({"path": line, "rotate": 0})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [group]})).unwrap();
+        group
+    };
+    let group = attach(&mut app);
+    let mut panel = Panel::new(app, objects_on_path_options);
+    unfinished_rotate(&mut panel);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    let again = attach(&mut panel.app());
+    assert_eq!(again, group, "the new group takes the undone group's id");
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(pivot_rotate(&panel.app(), &again).1, 1.0, "the new group takes 1°, not 3+1");
+}
+
+/// A Rotate value typed for a duplicated group in a preview and not yet entered is dropped when canceling the preview
+/// takes the copy away and a new copy with the same Rotate takes its id.
+#[test]
+fn an_unfinished_rotate_value_does_not_reach_a_group_that_takes_a_canceled_previews_group_id() {
+    let mut app = new_app();
+    let group = objects_on_path(&mut app, 150.0, 0.0);
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    app.session.begin_interaction("Duplicate").unwrap();
+    app.session.preview("edit.duplicate", &json!({})).unwrap();
+    let copy = app.session.active().unwrap().selection.objects.clone();
+    assert!(copy.len() == 1 && copy[0].0 != group.as_u64().unwrap(), "the preview selects the copy");
+    let mut panel = Panel::new(app, objects_on_path_options);
+    unfinished_rotate(&mut panel);
+    {
+        let mut app = panel.app();
+        let rollbacks = app.session.active().unwrap().rollbacks;
+        app.session.cancel_interaction().unwrap();
+        assert!(app.session.active().unwrap().rollbacks > rollbacks, "canceling the preview advances the rollback count");
+        app.run("edit.duplicate", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().selection.objects, copy, "the new copy takes the canceled copy's id");
+    }
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(pivot_rotate(&panel.app(), &json!(copy[0].0)).1, 1.0, "the new copy takes 1°, not 3+1");
 }
 
 /// The objects of the Objects on Path group `id`, in their order along the path.
@@ -1789,6 +2625,211 @@ fn dynamic_text_rows_follow_the_selected_area_type() {
     // A threaded frame turns the checkbox off.
     panel.app().run("text.thread.create", json!({})).unwrap();
     assert_eq!(dynamic_text::shown(&panel.app()).map(|s| (s.on, s.enabled)), Some((Some(false), false)));
+}
+
+/// Two area type frames at `x` 10 and 200 with Dynamic Text on, Word Gap 100% and Line Gap 2 pt, in a new document →
+/// their ids.
+fn dynamic_text_frames(app: &mut VectorcraftApp) -> (u64, u64) {
+    app.run("file.new", json!({"width": 500, "height": 400})).unwrap();
+    let mut make = |x: f64| {
+        let id = app.run("text.create", json!({"x": x, "y": 10, "text": "Panel\ntext", "area": {"width": 100, "height": 120}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("type.dynamicText", json!({"ids": [id], "on": true, "lineGap": 2})).unwrap();
+        id
+    };
+    (make(10.0), make(200.0))
+}
+
+/// The Word Gap and Line Gap of area type `id` in the active document.
+fn block_gaps(app: &VectorcraftApp, id: u64) -> (f64, f64) {
+    match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.area.block_gaps(),
+        _ => panic!("object {id} is not type"),
+    }
+}
+
+/// Selects all of the field `name`'s value and types `3+`, leaving it unfinished.
+fn type_unfinished(panel: &mut Panel, name: &str) {
+    use craft::ui::contract::Role;
+    panel.click_role(name, Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("3+");
+}
+
+/// A Word Gap or Line Gap typed for one frame and not yet entered is dropped when another frame with the same gap is
+/// selected, so it does not reach that frame. With the selection unchanged, the value typed so far is kept.
+#[test]
+fn dynamic_text_gaps_drop_an_unfinished_value_when_the_selection_changes() {
+    use craft::ui::contract::Role;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, b) = dynamic_text_frames(&mut app);
+    let mut panel = Panel::new(app, type_sections);
+    for (name, gap) in [("Word Gap", 0), ("Line Gap", 1)] {
+        let at = |panel: &Panel, id| {
+            let gaps = block_gaps(&panel.app(), id);
+            [gaps.0, gaps.1][gap]
+        };
+        let before = (at(&panel, a), at(&panel, b));
+        panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+        panel.frame();
+        type_unfinished(&mut panel, name);
+        panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+        panel.frame();
+        assert_ne!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some("3+"), "{name} drops the value typed for a");
+        panel.type_text("1");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((at(&panel, a), at(&panel, b)), (before.0, 1.0), "{name}: a keeps its gap, b takes 1, not 3+1");
+
+        // With the selection unchanged, 3+ then 1 gives 4.
+        type_unfinished(&mut panel, name);
+        panel.frame();
+        panel.type_text("1");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(at(&panel, b), 4.0, "{name}: an unchanged selection keeps the typed value");
+        panel.app().run("type.dynamicText", json!({"ids": [b], "wordGap": 100, "lineGap": 2})).unwrap();
+    }
+}
+
+/// The gap fields' unfinished value follows the area type frames Dynamic Text changes, not the selected objects: a
+/// rectangle added to the selection keeps it, and a frame moved into a selected group drops it.
+#[test]
+fn dynamic_text_gaps_keep_an_unfinished_value_while_the_frames_stay_the_same() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, b) = dynamic_text_frames(&mut app);
+    let square = app.run("shape.rectangle", json!({"x": 10, "y": 300, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, type_sections);
+    type_unfinished(&mut panel, "Word Gap");
+    panel.app().run("select.set", json!({"ids": [a, square]})).unwrap();
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(block_gaps(&panel.app(), a).0, 4.0, "the same frame keeps the typed value: 3+1");
+
+    // b and a group holding a, selected; a third frame moved into the group while a value is typed.
+    let c = {
+        let mut app = panel.app();
+        app.run("type.dynamicText", json!({"ids": [a], "wordGap": 100})).unwrap();
+        let c = app.run("text.create", json!({"x": 10, "y": 150, "text": "Panel\ntext", "area": {"width": 100, "height": 120}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("type.dynamicText", json!({"ids": [c], "on": true, "lineGap": 2})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let group = app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [b, group]})).unwrap();
+        c
+    };
+    panel.frame();
+    type_unfinished(&mut panel, "Word Gap");
+    let selected = panel.app().session.active().unwrap().selection.objects.clone();
+    let group = selected[1].0;
+    panel.app().run("layer.move", json!({"id": c, "target": group, "place": "inside"})).unwrap();
+    assert_eq!(panel.app().session.active().unwrap().selection.objects, selected, "b and the group stay selected");
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let gaps = [a, b, c].map(|id| block_gaps(&panel.app(), id).0);
+    assert_eq!(gaps, [1.0; 3], "all three frames take 1%, not 3+1");
+}
+
+/// A Word Gap typed in one document and not yet entered is dropped when another document whose frame has the same id
+/// and the same gap becomes active, and when File › Revert restores the frame.
+#[test]
+fn dynamic_text_gaps_drop_an_unfinished_value_in_another_document_or_after_revert() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, _) = dynamic_text_frames(&mut app);
+    let (other, _) = dynamic_text_frames(&mut app);
+    assert_eq!(other, a, "both documents' first frames have the same id");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, type_sections);
+    type_unfinished(&mut panel, "Word Gap");
+    panel.app().run("document.activate", json!({"index": 1})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let word_gap = |panel: &mut Panel, index: u64| {
+        panel.app().run("document.activate", json!({"index": index})).unwrap();
+        block_gaps(&panel.app(), a).0
+    };
+    assert_eq!((word_gap(&mut panel, 0), word_gap(&mut panel, 1)), (100.0, 1.0), "the other document's frame takes 1%, not 3+1");
+
+    // The second document, saved, then changed so that Revert has something to undo.
+    let dir = vectorcraft_testkit::TempDir::new("dynamic-text-revert");
+    {
+        let mut app = panel.app();
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("type.dynamicText", json!({"ids": [a], "wordGap": 100})).unwrap();
+        app.run("file.saveAs", json!({"path": dir.join("Dynamic Text.vectorcraft")})).unwrap();
+        app.run("shape.rectangle", json!({"x": 100, "y": 300, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+    }
+    panel.frame();
+    type_unfinished(&mut panel, "Word Gap");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(block_gaps(&panel.app(), a).0, 1.0, "Revert drops the unfinished value");
+}
+
+/// A Word Gap typed and not yet entered is dropped when Undo takes its frame away and a new frame with the same gap
+/// takes the undone frame's id.
+#[test]
+fn dynamic_text_gaps_drop_an_unfinished_value_when_a_new_frame_takes_an_undone_frames_id() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (_, b) = dynamic_text_frames(&mut app);
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let mut panel = Panel::new(app, type_sections);
+    type_unfinished(&mut panel, "Word Gap");
+    let again = {
+        let mut app = panel.app();
+        // Undo Dynamic Text, then the frame itself.
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        let id = app.run("text.create", json!({"x": 200, "y": 10, "text": "Panel\ntext", "area": {"width": 100, "height": 120}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("type.dynamicText", json!({"ids": [id], "on": true, "lineGap": 2})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        id
+    };
+    assert_eq!(again, b, "the new frame takes the undone frame's id");
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(block_gaps(&panel.app(), again).0, 1.0, "the new frame takes 1%, not 3+1");
+}
+
+/// A Word Gap typed for a duplicated frame in a preview and not yet entered is dropped when canceling the preview
+/// takes the copy away and a new copy with the same gap takes its id.
+#[test]
+fn dynamic_text_gaps_drop_an_unfinished_value_when_a_new_frame_takes_a_canceled_previews_frame_id() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (_, b) = dynamic_text_frames(&mut app);
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.begin_interaction("Duplicate").unwrap();
+    app.session.preview("edit.duplicate", &json!({})).unwrap();
+    let copy = app.session.active().unwrap().selection.objects.clone();
+    assert!(copy.len() == 1 && copy[0].0 != b, "the preview selects the copy");
+    let mut panel = Panel::new(app, type_sections);
+    type_unfinished(&mut panel, "Word Gap");
+    {
+        let mut app = panel.app();
+        let rollbacks = app.session.active().unwrap().rollbacks;
+        app.session.cancel_interaction().unwrap();
+        assert!(app.session.active().unwrap().rollbacks > rollbacks, "canceling the preview advances the rollback count");
+        app.run("edit.duplicate", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().selection.objects, copy, "the new copy takes the canceled copy's id");
+    }
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(block_gaps(&panel.app(), copy[0].0).0, 1.0, "the new copy takes 1%, not 3+1");
 }
 
 /// A document with a graph of `kind` and three series, selected → the graph's id.
@@ -1963,8 +3004,8 @@ fn type_quick_actions_show_text_commands_and_create_outlines() {
 #[test]
 fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
     use craft::ui::contract::Role;
+    use craft_geom::shapes::CornerKind;
     use vectorcraft_doc::{LiveCorners, NodeId};
-    use vectorcraft_geom::shapes::CornerKind;
 
     let mut app = new_app();
     let id = app.run("shape.star", json!({"cx": 200, "cy": 150, "radius1": 80, "radius2": 40})).unwrap()["id"].as_u64().unwrap();

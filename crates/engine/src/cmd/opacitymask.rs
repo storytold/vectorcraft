@@ -185,14 +185,27 @@ fn can_change_mask(s: &Session) -> std::result::Result<(), String> {
 /// most one outermost object, which it masks with `ids` (a call's `ids` stand in for the selection
 /// here). A targeted layer is one subject root however many objects it selects. `make` itself
 /// refuses any single target in those modes, a layer included, so a selection with a target counts
-/// as one object.
+/// as one object. The check sorts the selection into paint order for its outermost objects only when it has one
+/// subject root and no target.
 fn can_make(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     let Some(st) = s.active() else { return Ok(()) };
     let roots = super::appearance::subject_roots(s).map_or(0, |r| r.len());
-    let outermost = super::edit::outermost(&st.doc, st.selection.in_paint_order(&st.doc)).len();
-    let targeted = st.selection.target.is_some();
-    if roots == 1 && (outermost <= 1 || targeted) { super::maskedit::can_edit_mask(s) } else { Ok(()) }
+    if roots != 1 {
+        return Ok(());
+    }
+    let one = st.selection.target.is_some() || {
+        #[cfg(test)]
+        OUTERMOST_FOUND.set(OUTERMOST_FOUND.get() + 1);
+        super::edit::outermost(&st.doc, st.selection.in_paint_order(&st.doc)).len() <= 1
+    };
+    if one { super::maskedit::can_edit_mask(s) } else { Ok(()) }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`can_make`] found the selection's outermost objects on this thread.
+    static OUTERMOST_FOUND: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
@@ -485,6 +498,12 @@ impl Session {
             _ => TransparencyInfo::default(),
         }
     }
+
+    /// The first of the objects the Transparency panel shows ([`TransparencyInfo::ids`]), without comparing their
+    /// values.
+    pub fn transparency_target(&self) -> Option<NodeId> {
+        transparency_targets(self, &Value::Null).ok()?.first().copied()
+    }
 }
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
@@ -758,5 +777,23 @@ mod tests {
         let bytes = vectorcraft_format::save(&d, false);
         let back = vectorcraft_format::load(&bytes).unwrap();
         assert_eq!(back.node(NodeId(a)).unwrap().extras().mask, d.node(NodeId(a)).unwrap().extras().mask);
+    }
+
+    /// Make Opacity Mask's check sorts the selection for its outermost objects only when the selection has one
+    /// subject root; with several roots it is enabled without that sort.
+    #[test]
+    fn the_make_check_sorts_only_a_selection_with_one_root() {
+        let (mut s, a, b) = session_with_two();
+        let found = || OUTERMOST_FOUND.get();
+        select(&mut s, &[a, b]);
+        let before = found();
+        assert_eq!(can_make(&s), Ok(()));
+        assert_eq!(found(), before, "two roots: no paint-order sort");
+        select(&mut s, &[a]);
+        assert_eq!(can_make(&s), Ok(()));
+        assert_eq!(found(), before + 1, "one root: the outermost objects are found");
+        s.execute("select.none", &json!({})).unwrap();
+        assert_eq!(can_make(&s), Ok(()));
+        assert_eq!(found(), before + 1, "no roots: no sort");
     }
 }

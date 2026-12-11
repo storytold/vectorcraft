@@ -36,7 +36,7 @@ pub fn open(app: &mut VectorcraftApp, swatches: Vec<String>) -> Result<Value, St
         Param::new("toGlobal", tl!("Convert Process to Global").to_owned(), ParamKind::bool(true)).enabled_when("from", "artwork"),
         Param::new("includeTints", tl!("Include Swatches for Tints").to_owned(), ParamKind::bool(false)).enabled_when("from", "artwork"),
     ];
-    let dialog = hosted(&ctx, KIND, tl!("New Color Group"), fields, rows, false);
+    let dialog = hosted(&ctx, KIND, tl!("New Color Group"), fields, rows, false, None);
     let ok = move |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         let Some(source) = app.session.active().filter(|active| active.uid == document) else {
             return Err(tl!("Create this color group in the document that opened the dialog.").to_owned());

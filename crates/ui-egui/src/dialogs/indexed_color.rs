@@ -103,7 +103,11 @@ pub fn open(app: &mut VectorcraftApp) {
     if let Some(old) = app.object_dialogs.indexed.take() {
         old.cancel_preview(app);
     }
-    let dialog = HostedParamDialog::new(&ctx, KIND, DialogFields::new(), build);
+    let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
+    let dialog = HostedParamDialog::new(&ctx, KIND, DialogFields::new(), move |fields| match canvas {
+        Some(canvas) => build(fields).canvas(canvas),
+        None => build(fields),
+    });
     let opening = Arc::new(());
     let cancelled = Arc::clone(&opening);
     let ok = |app: &mut VectorcraftApp, r: &ParamResult| {

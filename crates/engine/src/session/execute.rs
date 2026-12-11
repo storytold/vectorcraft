@@ -24,7 +24,23 @@ fn with_settled_warnings(mut r: Value, settled: &[String]) -> Value {
     r
 }
 
+/// What [`Session::execute`] compares to tell that a command changed the selection: the counts of
+/// what is selected and the first and last object, guide and slice, read in constant time.
+type SelectionSummary = ([usize; 5], [Option<NodeId>; 6], bool);
+
+fn selection_summary(s: &Selection) -> SelectionSummary {
+    let counts = [s.objects.len(), s.anchors.len(), s.segments.len(), s.guides.len(), s.slices.len()];
+    let ends = [s.objects.first(), s.objects.last(), s.guides.first(), s.guides.last(), s.slices.first(), s.slices.last()].map(|id| id.copied());
+    (counts, ends, s.symbol_part.is_some())
+}
+
 impl Session {
+    /// Run a command callback and keep warnings from every preview it settles or restores.
+    pub(crate) fn command_with_settled_warnings(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        let (r, settled) = self.collect_settled_warnings(f);
+        r.map(|v| with_settled_warnings(v, &settled))
+    }
+
     /// `spec`'s `enabled` with `ids` selected instead of the selection, which is then put back.
     fn enabled_with_selection(&mut self, spec: &CommandSpec, ids: Vec<NodeId>) -> std::result::Result<(), String> {
         let Some(d) = self.active_mut() else { return (spec.enabled)(self) };
@@ -66,7 +82,22 @@ impl Session {
         if self.plugins_loading() && crate::waits_for_plugin_loads(id) {
             self.finish_plugin_loads();
         }
-        self.revealing(|s| s.execute_unwatched(id, params))
+        // A command, a step of a batch included, that leaves the active document with another
+        // selection counts as a selection change ([`crate::DocState::selections`]), whichever way
+        // it wrote the selection. The selections are compared by a summary that takes constant time.
+        let before = self.active().map(|st| (st.uid, st.selections, selection_summary(&st.selection)));
+        // A document measured before the fonts changed (in another session, or brought back by a
+        // canceled preview) is laid out in the fonts now before the command reads it.
+        self.poll_fonts();
+        let r = self.revealing(|s| s.execute_unwatched(id, params));
+        if let Some((uid, selections, summary)) = before
+            && let Some(st) = self.document_mut(uid)
+            && st.selections == selections
+            && selection_summary(&st.selection) != summary
+        {
+            st.selections = st.selections.wrapping_add(1);
+        }
+        r
     }
 
     /// Run `f`, a top-level entry that changes the active document's rows, current layer or
@@ -104,7 +135,7 @@ impl Session {
             return Err(EngineError::PluginBusy);
         }
         // A step of a batch a script runs is held to the same rule as the script's own commands.
-        if self.script_in_run && crate::script::refused_to_scripts(id) {
+        if self.script_in_run && crate::script::refused_to_scripts(id) && self.script_unfenced != Some(id) {
             return Err(EngineError::Other(crate::script::refused_text(id)));
         }
         // An edit the active tool is computing on another thread (a Shape Builder merge) is
@@ -121,16 +152,18 @@ impl Session {
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
         let r = if self.depth == 0 {
-            let (r, settled) = self.collect_settled_warnings(|s| {
+            self.command_with_settled_warnings(|s| {
                 if outside { s.outside_interaction(id, params, |s| s.execute_spec(spec, id, params)) } else { s.execute_spec(spec, id, params) }
-            });
-            r.map(|v| with_settled_warnings(v, &settled))
+            })
         } else {
             self.execute_spec(spec, id, params)
         };
         self.reading = outer;
         if self.script_in_run && self.depth > 0 && r.is_ok() {
             crate::script::note_style_lists(self);
+        }
+        if self.depth == 0 {
+            self.plugin_events_after_command();
         }
         r
     }
@@ -222,7 +255,7 @@ impl Session {
                 params.get("ids").filter(|v| !v.is_null()).cloned().or_else(|| given.map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
             })
             .flatten();
-        let selected_before = select_first.as_ref().and(self.active()).map(|d| (d.uid, d.selection.clone(), d.active_layer));
+        let selected_before = select_first.as_ref().and(self.active()).map(|d| (d.uid, d.selection.clone(), d.active_layer, d.selections));
         // Only a selection command that changes the selection loads its paints for new art: other
         // commands, and clicking what is already selected, keep a sampled paint in the proxies.
         let selection_was = (id.starts_with("select.") || id == "layer.target").then(|| self.active().map(|d| d.selection.clone())).flatten();
@@ -232,11 +265,12 @@ impl Session {
             }
             let r = cmd::run_spec(s, spec, run_params);
             if r.is_err()
-                && let Some((uid, selection, layer)) = selected_before
+                && let Some((uid, selection, layer, selections)) = selected_before
                 && let Some(st) = s.docs.iter_mut().find(|d| d.uid == uid)
             {
                 st.selection = selection;
                 st.active_layer = layer;
+                st.selections = selections;
                 st.revision += 1;
             }
             r
@@ -250,6 +284,10 @@ impl Session {
         // after an undone or redone Assign Profile, a failed or panicked command's documents put
         // back, and a batch step, before the next step converts through them.
         self.sync_front_profiles();
+        if self.depth != 0 {
+            // The next batch step can measure/outline definitions this step adopted.
+            cmd::compositefonts::sync(self);
+        }
         if r.is_err() && self.depth == 0 {
             self.batch_paint_docs.clear();
             // A failed or panicked command's documents are put back: type is drawn in their
@@ -287,6 +325,14 @@ impl Session {
             // Type is drawn in the composite fonts of the documents open now, an undone or opened
             // document's included.
             cmd::compositefonts::sync(self);
+            // A document the command brought back measured in other fonts (Undo, Redo, leaving
+            // symbol editing, New Document from State) is laid out in the fonts now, in those
+            // composite fonts, also where no frame polls for it (the automation interface), and
+            // before the active tool hears of the command below. The Type tool keeps its caret within
+            // the text that flowed; Undo and Redo place it by the text as it ends.
+            if self.poll_fonts_quietly().0 && !matches!(id, "edit.undo" | "edit.redo") {
+                self.notify_text_tool("text.relayoutAfterCommand");
+            }
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         if journaled && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
@@ -404,6 +450,40 @@ impl Session {
             .collect()
     }
 
+    /// Journals command `id` with `params` for a file the frontend wrote itself rather than through
+    /// [`Session::execute`] (a save or an export through a save panel, an options dialog or a
+    /// background write), so an action that records around it writes the file again when it plays.
+    /// The entry goes in the open undo groups as [`Session::execute`] puts it there, and the undo
+    /// history is left as it is. Only a command that [`Session::execute`] journals is journaled, and
+    /// not while a command runs → whether it was journaled.
+    pub fn journal_written(&mut self, id: &str, params: &Value) -> bool {
+        if self.depth != 0 || !find_command(id).is_some_and(|c| c.journal) {
+            return false;
+        }
+        let (doc, from, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
+        self.journal.push((id.to_string(), params.clone()));
+        self.journal_in_undo_groups(doc, &grouped, from);
+        true
+    }
+
+    /// Takes back the last journal entry when it is number `at` or later and command `id` journaled
+    /// it: a frontend that ran `id` for its bytes, before it knows the file they go to, journals it
+    /// with that file once written ([`Session::journal_written`]). Entries the command journaled
+    /// before its own (a pending tool edit it committed first) stay. The open undo groups forget the
+    /// entry too → the params it was journaled with, None when it was not taken back.
+    pub fn take_back_journaled(&mut self, at: usize, id: &str) -> Option<Value> {
+        let last = self.journal.len().checked_sub(1).filter(|&last| last >= at)?;
+        self.journal.get(last).filter(|(entry, _)| entry == id)?;
+        let (_, params) = self.journal.pop_provisional()?;
+        for st in &mut self.docs {
+            if let Some(g) = &mut st.undo_group {
+                g.journal.retain(|&(n, _)| n < last);
+                g.steps.retain(|&(n, _)| n < last);
+            }
+        }
+        Some(params)
+    }
+
     /// `params` with the noted values added (see [`Session::note_journal`]).
     pub(super) fn noted(&mut self, params: &Value) -> Value {
         let mut note = std::mem::take(&mut self.journal_note);
@@ -461,6 +541,9 @@ impl Session {
                 for (uid, doc, selection, interaction, history) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
+                    if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
+                        st.rollbacks += 1;
+                    }
                     st.doc = doc;
                     st.selection = selection;
                     st.interaction = interaction;
@@ -506,5 +589,20 @@ mod tests {
         assert_eq!(with_settled_warnings(json!(null), &settled[..1]), json!({"warning": "a", "previewWarning": "a"}));
         assert_eq!(with_settled_warnings(json!([1]), &settled), json!([1]));
         assert_eq!(with_settled_warnings(json!({"ran": 1}), &[]), json!({"ran": 1}));
+    }
+
+    /// The last journal entry is taken back when its command made it, also after entries the
+    /// command journaled before it (a pending tool edit it committed first), which stay; an entry
+    /// before `at` or of another command is not.
+    #[test]
+    fn take_back_journaled_takes_the_last_entry_after_earlier_ones() {
+        let mut s = super::Session::new();
+        let at = s.journal.len();
+        s.journal.push(("object.group".into(), json!({})));
+        s.journal.push(("document.exportPdf".into(), json!({"preset": "a"})));
+        assert_eq!(s.take_back_journaled(at, "document.export"), None);
+        assert_eq!(s.take_back_journaled(at, "document.exportPdf"), Some(json!({"preset": "a"})));
+        assert_eq!(s.journal.since(at), [("object.group".to_string(), json!({}))]);
+        assert_eq!(s.take_back_journaled(at + 1, "object.group"), None, "an entry before at stays");
     }
 }

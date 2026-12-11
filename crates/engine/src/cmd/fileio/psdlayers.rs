@@ -73,13 +73,13 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use image::RgbaImage;
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_color::blend::{blend_rgb, composite};
 use vectorcraft_color::cms::{Lab, lab::lab_to_srgb};
 use vectorcraft_doc::{Document, ImageObject, LAYER_COLORS, LayerColor, Node, NodeKind, OpacityMask};
-use vectorcraft_geom::Affine;
 
 use super::load::{RasterImage, as_png};
 use super::psdread::{Header, Reader, byte, header, layer_channel, layer_info, long_key, row_bytes, sample, to_rgb};

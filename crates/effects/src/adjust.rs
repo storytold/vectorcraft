@@ -552,9 +552,9 @@ pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::{Rect, shapes};
     use serde_json::json;
     use vectorcraft_doc::{Appearance, NodeId};
-    use vectorcraft_geom::{Rect, shapes};
 
     fn map(id: &str, params: Value) -> ColorMap {
         color_map(&[Effect { id: id.into(), params, visible: true }]).unwrap()

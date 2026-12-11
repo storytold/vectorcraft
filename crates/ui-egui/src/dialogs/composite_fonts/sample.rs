@@ -24,11 +24,11 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::Revision;
+use craft_geom::kurbo::BezPath;
+use craft_geom::{Affine, Point};
 use egui::{Color32, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{CharClass, CharStyle, CompositeClass, CompositeFont, FontHeightReference, TextObject};
-use vectorcraft_geom::kurbo::BezPath;
-use vectorcraft_geom::{Affine, Point};
 use vectorcraft_text::FontDb;
 
 /// The text the sample sets: two Kanji, two kana, two punctuation marks, a symbol, Roman letters
@@ -353,18 +353,17 @@ fn image(f: &CompositeFont, zoom: u64, marks: &[Mark], ppp: f32, ink: Color32) -
 }
 
 /// Draws a horizontal line `thickness` pixels thick from row `y` across `image`; a row outside it draws nothing.
-fn mark_line(image: &mut vectorcraft_render::Rendered, y: f32, thickness: usize, color: Color32) {
+fn mark_line(image: &mut vectorcraft_render::Rendered<Vec<u32>>, y: f32, thickness: usize, color: Color32) {
     if !y.is_finite() || y < 0.0 {
         return;
     }
     let (width, height) = (image.width as usize, image.height as usize);
     let first = y as usize;
+    let word = u32::from_ne_bytes(color.to_array());
     for row in first..first.saturating_add(thickness).min(height) {
-        let start = row.saturating_mul(width).saturating_mul(4);
-        if let Some(line) = image.pixels.get_mut(start..start.saturating_add(width.saturating_mul(4))) {
-            for pixel in line.as_chunks_mut::<4>().0 {
-                pixel.copy_from_slice(&color.to_array());
-            }
+        let start = row.saturating_mul(width);
+        if let Some(line) = image.pixels.get_mut(start..start.saturating_add(width)) {
+            line.fill(word);
         }
     }
 }
@@ -372,7 +371,7 @@ fn mark_line(image: &mut vectorcraft_render::Rendered, y: f32, thickness: usize,
 /// The sample of `f` set at `size` points in `ink`, its baseline `baseline` points down from the
 /// top, drawn by the renderer as the canvas draws type (color and bitmap glyphs in their own
 /// colors) into `px` pixels at `ppp` pixels per point.
-pub(super) fn draw(f: &CompositeFont, size: f64, baseline: f64, px: (u16, u16), ppp: f32, ink: Color32) -> vectorcraft_render::Rendered {
+pub(super) fn draw(f: &CompositeFont, size: f64, baseline: f64, px: (u16, u16), ppp: f32, ink: Color32) -> vectorcraft_render::Rendered<Vec<u32>> {
     let (w, h) = px;
     let mut doc = vectorcraft_doc::Document::new(f64::from(w) / f64::from(ppp), f64::from(h) / f64::from(ppp));
     let font = sample_font(f);
@@ -384,8 +383,8 @@ pub(super) fn draw(f: &CompositeFont, size: f64, baseline: f64, px: (u16, u16), 
     let t = TextObject::point(Point::new(INSET, baseline), &sample, style);
     let node = std::sync::Arc::new(vectorcraft_doc::Node::new(doc.alloc_id(), vectorcraft_doc::NodeKind::Text(Box::new(t))));
     let view = Affine::scale(f64::from(ppp));
-    let empty = || vectorcraft_render::Rendered { width: u32::from(w), height: u32::from(h), pixels: vec![0; usize::from(w) * usize::from(h) * 4] };
-    RENDERER.with(|r| r.borrow_mut().render_node(&doc, &node, w, h, view)).unwrap_or_else(empty)
+    let empty = || vectorcraft_render::Rendered { width: u32::from(w), height: u32::from(h), pixels: vec![0; usize::from(w) * usize::from(h)] };
+    RENDERER.with(|r| r.borrow_mut().render_node_words(&doc, &node, w, h, view)).unwrap_or_else(empty)
 }
 
 #[cfg(test)]
@@ -476,5 +475,17 @@ mod zoom_tests {
         panel.key(Key::Escape, Modifiers::NONE);
         assert_eq!(fields(&panel)["zoom"], json!(400), "canceling an older popup must not undo the later automation edit");
         assert_eq!(panel.value_role("Zoom", Role::COMBO_BOX).as_deref(), Some("400%"));
+    }
+
+    /// The sample's image holds the pixels the sample was rendered into, with its lines drawn in.
+    #[test]
+    fn the_sample_image_is_handed_over_with_its_lines_drawn_in() {
+        let f = CompositeFont::new("Sample draft", "Source Sans 3", "Regular");
+        crate::canvas::clear_handed_over();
+        let image = image(&f, 100, &[Mark::Baseline], 1.0, Color32::BLACK);
+        crate::canvas::assert_handed_over(&image, "the sample");
+        let [w, _] = image.size;
+        let line = image.pixels.chunks(w).any(|row| row.iter().all(|p| *p == Mark::Baseline.color()));
+        assert!(line, "the baseline is drawn across the sample");
     }
 }

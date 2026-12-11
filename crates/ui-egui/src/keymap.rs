@@ -30,6 +30,7 @@ pub const TOGGLES: &[&str] = &[
     "view.rulers",
     "view.boundingBox",
     "view.transparencyGrid",
+    "view.showMissingLinks",
     "view.guides",
     "view.grid",
     "view.slices.hide",
@@ -227,6 +228,8 @@ fn default_aliases(key: &str, p: Platform) -> &'static [&'static str] {
         "paint.lastColor" => &["Shift+,"],
         "paint.lastGradient" => &["Shift+."],
         "edit.clear" => &["Backspace"],
+        // Superscript has the same default: the keymap runs Superscript while type is selected and Zoom In otherwise.
+        "view.zoomIn" => &["Cmd+Shift+="],
         _ => &[],
     }
 }
@@ -263,7 +266,7 @@ pub fn note_os(ctx: &egui::Context) {
 /// `shortcut_holds`), in VectorCraft's own spelling. Loading never fails: what cannot be used is
 /// dropped or kept for `Keymap::problems`, and only an entry's first text is kept.
 pub(crate) mod stored {
-    use craft::keymap::{Binding, Chord, Key, Mods, Overrides, Platform, Profiles};
+    use craft::keymap::{Binding, Chord, CommandRef, Key, Mods, Overrides, Platform, Profiles, Scope};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_json::{Map, Value};
 
@@ -279,7 +282,8 @@ pub(crate) mod stored {
             profiles.serialize(s)
         }
 
-        /// Reads the sets.
+        /// Reads the sets. Zoom In's primary shortcut is pinned when a set is used
+        /// ([`crate::shortcut_editor::use_active_set`]), with the keymap's own command scopes.
         pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Profiles, D::Error> {
             Profiles::deserialize(d)
         }
@@ -294,6 +298,7 @@ pub(crate) mod stored {
     /// [`legacy`] on platform `p`.
     pub(super) fn legacy_on(overrides: &Value, set: Option<&str>, holds: &Value, p: Platform) -> Profiles {
         let mut ov = from_value(overrides.clone());
+        // A hold on Zoom In expands its defaults without the shifted alias, which this old set never had.
         add_holds(&mut ov, holds);
         pin_edit_primaries(&mut ov, p);
         let mut profiles = Profiles::default();
@@ -317,7 +322,17 @@ pub(crate) mod stored {
             let key = stored_key(entry);
             let mut texts: Vec<String> = match overrides.get(&key) {
                 Some(t) => t.to_vec(),
-                None => super::defaults_of(entry, super::platform()).iter().map(ToString::to_string).collect(),
+                None => {
+                    // A set from before Zoom In gained Cmd+Shift+= expands its old defaults: the alias is not the
+                    // hold's to take.
+                    let p = super::platform();
+                    let shifted = vc_binding("Cmd+Shift+=").map(|b| b.trigger.effective(p));
+                    super::defaults_of(entry, p)
+                        .into_iter()
+                        .filter(|b| entry != "view.zoomIn" || Some(b.trigger.effective(p)) != shifted)
+                        .map(|b| b.to_string())
+                        .collect()
+                }
             };
             texts.push(format!("Hold {}", parse_vc(text).map_or_else(|| text.to_string(), |c| c.to_string())));
             // Refused only over the crate's limits.
@@ -345,6 +360,49 @@ pub(crate) mod stored {
                 let _ = overrides.insert(key, vec![vc_to_crate(primary)]);
             }
         }
+    }
+
+    /// What [`pin_zoom_primary`] did.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ZoomPin {
+        /// Zoom In already had an entry, or no other command took the shifted chord.
+        Nothing,
+        /// Zoom In's Cmd+= entry was added.
+        Added,
+        /// The set is full: the entry could not be added.
+        Full,
+    }
+
+    /// Whether `key` names command `id`: `view.zoomIn {}` is the same command as `view.zoomIn` to the keymap.
+    fn same_command(key: &str, id: &str) -> bool {
+        CommandRef::parse_key(key).is_some_and(|command| command.key() == id)
+    }
+
+    /// A set saved before Zoom In gained Cmd+Shift+= may give that chord to Fit All and leave Zoom In on its
+    /// defaults. Pin Zoom In to Cmd+= so the saved assignment keeps the shifted chord. `p` compares chords as the
+    /// platform matches them: outside macOS Control is Command, and macOS keeps the two apart. Superscript's own
+    /// default is not a reassignment: it shares the chord by design. `is_app` says whether a command competes on the
+    /// document canvas (an app-scope command, a dynamic menu row) rather than in a panel, context or dialog.
+    pub(crate) fn pin_zoom_primary(overrides: &mut Overrides, p: Platform, is_app: &dyn Fn(&str) -> bool) -> ZoomPin {
+        if overrides.iter().any(|(key, _)| same_command(key, "view.zoomIn")) {
+            return ZoomPin::Nothing;
+        }
+        let Some(shifted) = vc_binding("Cmd+Shift+=").map(|b| b.trigger.effective(p)) else { return ZoomPin::Nothing };
+        let assigned = overrides.iter().any(|(other, texts)| {
+            !same_command(other, "view.zoomIn")
+                && !same_command(other, "type.superscript")
+                && texts.iter().any(|text| {
+                    Binding::parse(text).is_ok_and(|b| {
+                        let chord = b.trigger.effective(p);
+                        b.scope.as_ref().is_none_or(Scope::is_app) && chord == shifted
+                    })
+                })
+                && is_app(other)
+        });
+        if !assigned {
+            return ZoomPin::Nothing;
+        }
+        if overrides.insert("view.zoomIn", vec![vc_to_crate("Cmd+=")]) { ZoomPin::Added } else { ZoomPin::Full }
     }
 
     /// Reads VectorCraft chord text. `~` is the backtick key; `+` and `=` are one key: Plus alone,
@@ -423,6 +481,11 @@ mod tests {
     use super::*;
     use crate::state::UiState;
     use craft::keymap::{Active, Keymap, Lookup, Scopes, Trigger};
+
+    /// Every command these tests name runs on the document canvas.
+    fn app_scope(_: &str) -> bool {
+        true
+    }
 
     /// The settings of an earlier version: the three old keys in place of `shortcut_sets`.
     fn old_file(keys: Value, set: Option<&str>) -> UiState {
@@ -515,7 +578,16 @@ mod tests {
         let snapshot = shortcut_editor::snapshot();
         for p in [Platform::Windows, Platform::Linux, Platform::Mac] {
             let km = Keymap::new(catalog_defs(p, &snapshot), Scopes::new(), p).with_reserved(craft::keymap::reserved::system(p));
-            assert_eq!(km.conflicts(), vec![], "{p:?}");
+            // The one shared default: Superscript and Zoom In both have Cmd+Shift+=, and the keymap runs the one that
+            // is enabled. Any other shared default between them is a conflict.
+            let shifted = Trigger::single(stored::parse_vc("Cmd+Shift+=").unwrap()).effective(p);
+            let shared_zoom = |c: &craft::keymap::Conflict| {
+                c.chord == shifted
+                    && matches!((c.a.0.id.as_str(), c.b.0.id.as_str()), ("type.superscript", "view.zoomIn") | ("view.zoomIn", "type.superscript"))
+                    && km.twins_in(c)
+            };
+            let conflicts: Vec<_> = km.conflicts().into_iter().filter(|c| !shared_zoom(c)).collect();
+            assert_eq!(conflicts, vec![], "{p:?}");
             assert_eq!(km.problems(), vec![], "{p:?}");
             assert_eq!(km.catalog().len(), snapshot.entries.len(), "{p:?}: every entry is bindable");
             for e in snapshot.entries.iter() {
@@ -564,5 +636,56 @@ mod tests {
         assert!(pen.len() > 1, "the single binding stays beside the hold: {pen:?}");
         assert_eq!(pen.last(), Some(&"Hold P"));
         assert!(Trigger::parse("Hold P").is_ok_and(|t| t.is_hold()));
+    }
+
+    /// A saved set that gave Cmd+Shift+= to Fit All keeps that assignment and gets Zoom In on Cmd+=; the comparison
+    /// follows the platform's modifiers, so Windows' and Linux's Control is Command while macOS keeps it distinct.
+    #[test]
+    fn the_zoom_pin_follows_the_platform_and_keeps_explicit_overrides() {
+        for (p, saved) in [(Platform::Windows, "Ctrl+Shift+="), (Platform::Linux, "Ctrl+Shift+="), (Platform::Mac, "Cmd+Shift+=")] {
+            let mut ov = stored::from_value(json!({"view.fitAll": saved}));
+            stored::pin_zoom_primary(&mut ov, p, &app_scope);
+            assert_eq!(texts(&ov, "view.zoomIn"), Some(vec!["Cmd+="]), "{p:?}");
+            assert_eq!(texts(&ov, "view.fitAll"), Some(vec![saved]), "{p:?}: the saved assignment stays");
+        }
+        let mut mac = stored::from_value(json!({"view.fitAll": "Ctrl+Shift+="}));
+        stored::pin_zoom_primary(&mut mac, Platform::Mac, &app_scope);
+        assert!(mac.get("view.zoomIn").is_none(), "on macOS Control is not Command");
+        let mut explicit = stored::from_value(json!({"view.zoomIn": "", "view.fitAll": "Cmd+Shift+="}));
+        stored::pin_zoom_primary(&mut explicit, Platform::Windows, &app_scope);
+        assert_eq!(texts(&explicit, "view.zoomIn"), Some(vec![]), "an explicit no-shortcut entry stays");
+    }
+
+    /// `view.zoomIn {}` is Zoom In to the keymap: the pin adds no canonical entry that would shadow its saved F8.
+    #[test]
+    fn an_equivalent_zoom_in_key_keeps_its_saved_binding() {
+        let mut ov = stored::from_value(json!({"view.zoomIn {}": "F8", "view.fitAll": "Cmd+Shift+="}));
+        assert_eq!(stored::pin_zoom_primary(&mut ov, Platform::Windows, &app_scope), stored::ZoomPin::Nothing);
+        assert_eq!(texts(&ov, "view.zoomIn {}"), Some(vec!["F8"]));
+        assert!(ov.get("view.zoomIn").is_none(), "no canonical entry is added");
+    }
+
+    /// Superscript's own Cmd+Shift+=, which a hold shortcut writes beside the hold, is not a reassignment: Zoom In
+    /// keeps its shifted default.
+    #[test]
+    fn a_superscript_hold_does_not_unpin_zoom() {
+        let mut ov = stored::from_value(json!({"type.superscript": "Cmd+Shift+="}));
+        stored::add_holds(&mut ov, &json!({"type.superscript": "P"}));
+        assert!(texts(&ov, "type.superscript").is_some_and(|t| t.contains(&"Cmd+Shift+=")));
+        assert_eq!(stored::pin_zoom_primary(&mut ov, Platform::Windows, &app_scope), stored::ZoomPin::Nothing, "nothing to pin");
+        assert!(ov.get("view.zoomIn").is_none(), "Zoom In keeps its shared default");
+    }
+
+    /// A legacy set that gave Zoom In a hold and Cmd+Shift+= to Fit All keeps both: the hold expands Zoom In's old
+    /// defaults, without the shifted alias.
+    #[test]
+    fn a_legacy_zoom_hold_keeps_fit_alls_shifted_chord() {
+        let sets = stored::legacy_on(&json!({"view.fitAll": "Cmd+Shift+="}), None, &json!({"view.zoomIn": "P"}), Platform::Windows);
+        let ov = sets.active_overrides(&shortcut_editor::BUILTINS);
+        assert_eq!(texts(ov, "view.fitAll"), Some(vec!["Cmd+Shift+="]));
+        let zoom = texts(ov, "view.zoomIn").unwrap();
+        assert!(zoom.contains(&"Cmd+="), "Zoom In keeps Cmd+=: {zoom:?}");
+        assert!(!zoom.contains(&"Cmd+Shift+="), "and not the shifted alias: {zoom:?}");
+        assert!(zoom.iter().any(|t| t.starts_with("Hold ")), "and keeps the hold: {zoom:?}");
     }
 }

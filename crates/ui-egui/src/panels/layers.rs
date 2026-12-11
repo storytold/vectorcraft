@@ -76,8 +76,8 @@ mod thumbs;
 pub use controls::{delete, expand, set_filter};
 // PLAN: the sheet's `pub use` of these cannot work: document-panels-w8 declares them `pub(crate)`, which `pub use` cannot re-export.
 pub(crate) use controls::{menu_rows, menu_states, new_layer_unlisted, run};
-pub(crate) use model::shown_name;
 use model::{DocLayers, LayerRows, RowId, isolated_root};
+pub(crate) use model::{by_xml_id, rows_differ, shown_name};
 pub(crate) use thumbs::{NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
 
 /// Layers panel options (≡ › Panel Options…), kept with the UI state.
@@ -182,8 +182,9 @@ pub struct LayersUi {
     /// The selection square clicked last in each open document, by the document's `uid`: where a Shift-click on another
     /// square starts.
     pub art_anchors: HashMap<u64, NodeId>,
-    /// The active document's rows with the [`LayerRows::key`] they were listed at.
-    rows: Option<(u64, Tracked<LayerRows>)>,
+    /// The active document's rows with the [`LayerRows::key`] they were listed at and the document's `uid` and
+    /// `reverts`.
+    rows: Option<(u64, (u64, u64), Tracked<LayerRows>)>,
 }
 
 impl Default for LayersUi {
@@ -223,9 +224,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     thumbnails.hold(app.session.active().is_some_and(|st| st.interaction.is_some()) || app.session.tool_busy());
     let settings = app.ui.layers_panel.settings();
     refresh_rows(app);
-    let (Some(st), Some((_, kept))) = (app.session.active(), &app.ui.layers_ui.rows) else { return };
+    let (Some(st), Some((_, _, kept))) = (app.session.active(), &app.ui.layers_ui.rows) else { return };
     let tree = DocLayers::of(st, kept);
-    let source = thumbs::LayerThumbs { doc: &st.doc };
+    let source = thumbs::LayerThumbs { doc: &st.doc, paper: thumbs::layer_paper(st) };
     let mut panel = LayersPanel::new(kept)
         .settings(&settings)
         .thumbnails(&thumbnails, &source)
@@ -294,13 +295,23 @@ fn unrevealed<T>(app: &mut VectorcraftApp, f: impl FnOnce(&mut VectorcraftApp) -
     r
 }
 
-/// Lists the active document's rows again when what they are listed from changed.
+/// Lists the active document's rows again when what they are listed from changed. The new rows go into the kept
+/// [`Tracked`] while the document is the same, so the panel keeps its display order when the
+/// [order revision](LayerRows::order_of) stays; another document, or the same one after File › Revert, gets a new one.
 fn refresh_rows(app: &mut VectorcraftApp) {
     let Some(st) = app.session.active() else { return };
     let key = LayerRows::key(app, st);
-    if app.ui.layers_ui.rows.as_ref().is_none_or(|(kept, _)| *kept != key) {
-        let rows = Tracked::new(LayerRows::new(app, st));
-        app.ui.layers_ui.rows = Some((key, rows));
+    let doc = (st.uid, st.reverts);
+    if app.ui.layers_ui.rows.as_ref().is_some_and(|(kept, _, _)| *kept == key) {
+        return;
+    }
+    let new = LayerRows::new(app, st);
+    match &mut app.ui.layers_ui.rows {
+        Some((kept, of, rows)) if *of == doc => {
+            rows.edit(|rows| *rows = new);
+            *kept = key;
+        }
+        slot => *slot = Some((key, doc, Tracked::new(new))),
     }
 }
 

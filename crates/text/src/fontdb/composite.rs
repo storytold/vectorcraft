@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use unicode_segmentation::UnicodeSegmentation;
 use vectorcraft_doc::text::CompositeClasses;
-use vectorcraft_doc::{CharClass, CompositeClass, CompositeFont, CompositePart, TextObject, TextRun};
+use vectorcraft_doc::{CharClass, CompositeClass, CompositeFont, CompositePart, Digits, TextObject, TextRun};
 
 use super::face::FALLBACK_FAMILY;
 use super::{Arc, FontDb, FontFace, FontMatch};
@@ -242,6 +242,24 @@ impl FontDb {
     /// match, and the characters (neither whitespace nor control characters, sorted, each once)
     /// that their part's face lacks. `None` when `name` is no composite font.
     pub fn composite_coverage(&self, name: &str, texts: &[&str]) -> Option<CompositeCoverage> {
+        self.coverage_of(name, texts, None)
+    }
+
+    /// [`FontDb::composite_coverage`] of the characters layout draws in numeral system `digits`:
+    /// each grapheme cluster's part is chosen by its own first character, and the part's face is
+    /// checked for the cluster's drawn characters ([`crate::drawn_chars`]).
+    pub fn composite_drawn_coverage(&self, name: &str, texts: &[&str], digits: Digits) -> Option<CompositeCoverage> {
+        self.coverage_of(name, texts, Some((digits, false)))
+    }
+
+    /// [`FontDb::composite_drawn_coverage`] of type set in All Caps when `all_caps` is on: each
+    /// cluster's part is still chosen by its own first character, and the part's face is also
+    /// checked for the capitals layout draws.
+    pub fn composite_cased_coverage(&self, name: &str, texts: &[&str], digits: Digits, all_caps: bool) -> Option<CompositeCoverage> {
+        self.coverage_of(name, texts, Some((digits, all_caps)))
+    }
+
+    fn coverage_of(&self, name: &str, texts: &[&str], digits: Option<(Digits, bool)>) -> Option<CompositeCoverage> {
         let f = self.composite_font(name)?;
         let rank = |m: FontMatch| match m {
             FontMatch::Exact => 0,
@@ -272,7 +290,18 @@ impl FontDb {
             if worst.as_ref().is_none_or(|(w, _)| rank(m) > rank(*w)) {
                 worst = Some((m, found.as_ref().map(|(face, _)| face.clone())));
             }
-            lacking.extend(g.chars().filter(|c| !c.is_whitespace() && !c.is_control() && !found.as_ref().is_some_and(|(face, _)| face.covers(*c))));
+            match digits {
+                Some((d, caps)) => {
+                    let missing = |c: &char| !found.as_ref().is_some_and(|(face, _)| face.covers(*c));
+                    lacking.extend(crate::drawn_chars(g, d).filter(missing));
+                    if caps {
+                        let upper: String = g.chars().flat_map(char::to_uppercase).collect();
+                        lacking.extend(crate::drawn_chars(&upper, d).filter(missing));
+                    }
+                }
+                None => lacking
+                    .extend(g.chars().filter(|c| !c.is_whitespace() && !c.is_control() && !found.as_ref().is_some_and(|(face, _)| face.covers(*c)))),
+            }
         }
         lacking.sort_unstable();
         lacking.dedup();

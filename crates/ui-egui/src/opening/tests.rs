@@ -4,6 +4,75 @@ use super::*;
 use crate::Services;
 use crate::tests::picks::{cancel_dialog, close_shown, draw_dialogs, open_dialogs, show_question};
 
+/// #9286: both real open consumers apply the same preference/explicit-option precedence and bind
+/// the carried program to rendered text, rather than merely storing the requested option.
+#[test]
+fn synchronous_and_background_pdf_open_honor_embedded_font_preferences_and_overrides() {
+    use std::fmt::Write as _;
+    use vectorcraft_doc::{FILE_FONT_MIME, NodeKind};
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let mut glyph = FileGlyph { ch: 'x', outline: Default::default(), advance: 600.0 };
+    glyph.outline.move_to((0.0, 0.0));
+    glyph.outline.line_to((500.0, 0.0));
+    glyph.outline.line_to((500.0, 700.0));
+    glyph.outline.line_to((0.0, 700.0));
+    glyph.outline.close_path();
+    let info = FileFontInfo { family: "VectorCraftUIOpenPreference".into(), style: "Regular".into(), ..Default::default() };
+    let font_bytes = build_file_font(&info, &[glyph]).unwrap();
+    let mut hex = String::with_capacity(font_bytes.len() * 2);
+    for b in font_bytes {
+        write!(hex, "{b:02x}").unwrap();
+    }
+    let n = first_extra(1);
+    let page = PdfPage { resources: format!("/Font << /F1 {n} 0 R >>"), ..PdfPage::new(100.0, 100.0, "BT /F1 24 Tf 10 40 Td (x) Tj ET") };
+    let font = format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+VectorCraftUIOpenPreference /FirstChar 120 /LastChar 120 /Widths [600] /Encoding /WinAnsiEncoding /FontDescriptor {} 0 R >>",
+        n + 1
+    );
+    let descriptor = format!(
+        "<< /Type /FontDescriptor /FontName /ABCDEF+VectorCraftUIOpenPreference /Flags 34 /FontBBox [0 -200 500 900] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 {} 0 R >>",
+        n + 2
+    );
+    let program = format!("<< /Length {} /Filter /ASCIIHexDecode >>\nstream\n{hex}>\nendstream", hex.len() + 1);
+    let bytes = pdf_with(&[page], &[&font, &descriptor, &program], None);
+    for background in [false, true] {
+        for (preference, explicit, expected) in [(false, None, false), (true, None, true), (false, Some(true), true), (true, Some(false), false)] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+            app.session.prefs.pdf_import_embedded_fonts = preference;
+            let mut params = json!({"textAs": "text"});
+            if let Some(value) = explicit {
+                params["embeddedFonts"] = json!(value);
+            }
+            if background {
+                start_with(&mut app, "embedded-preference.pdf", bytes.clone(), params);
+                open_ready(&mut app);
+            } else {
+                crate::io::open_document(&mut app, "embedded-preference.pdf", &bytes, None, &params).unwrap();
+            }
+            let doc = &app.session.doc().unwrap().doc;
+            let db = vectorcraft_text::FontDb::global();
+            let mut text_count = 0;
+            let mut carries_font = false;
+            doc.walk(|node| {
+                if let NodeKind::Text(text) = &node.kind {
+                    assert_eq!(text.plain_text(), "x", "imported text content");
+                    text_count += 1;
+                    carries_font |= vectorcraft_text::layout(db, text).glyphs.iter().any(|glyph| db.is_file_font(glyph.font_id));
+                }
+            });
+            assert_eq!(text_count, 1, "text survives: background={background}, preference={preference}, explicit={explicit:?}");
+            assert_eq!(carries_font, expected, "rendered font: background={background}, preference={preference}, explicit={explicit:?}");
+            assert_eq!(
+                doc.images.values().any(|blob| blob.mime == FILE_FONT_MIME),
+                expected,
+                "owned font program: background={background}, preference={preference}, explicit={explicit:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn long_operation_busy_while_a_file_opens_or_a_background_save_runs() {
     let mut app = VectorcraftApp::new(Session::new(), Services::default());
@@ -439,7 +508,9 @@ fn a_file_opened_under_automation_roots_finishes_under_them() {
         start(&mut app, "/art/Scoped.vectorcraft", vectorcraft_format::save(&vectorcraft_doc::Document::new(10.0, 10.0), false))
     });
     let scope = app.opening.pending[0].scope.clone();
-    assert!(scope.run(file_access::current).is_some(), "the roots go with the open");
+    assert!(file_access::current().is_none(), "the desktop has no roots here");
+    let (given, kept) = (roots.expect("roots for the folder"), scope.run(file_access::current).expect("the roots go with the open"));
+    assert!(std::sync::Arc::ptr_eq(&given, &kept), "the open keeps the roots it started under");
 }
 
 /// A file asked for again while it is still being read is not read a second time (#3455).
@@ -545,16 +616,20 @@ fn a_file_that_takes_a_while_to_open_shows_a_progress_window() {
     // The app's clock stands still: a read is only old enough for its window after `age`.
     app.now_override = Some(0.0);
     let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
     assert_eq!(progress(&mut app, &ctx), "", "nothing opening");
     start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
     assert_eq!(progress(&mut app, &ctx), "", "not at once");
     age(&mut app);
     progress(&mut app, &ctx); // a new window measures itself unseen first
-    let texts = progress(&mut app, &ctx);
-    for want in ["Opening Big.vectorcraft…", "Reading the file…", "Cancel", "Continue in Background"] {
-        assert!(texts.contains(want), "{want} in {texts}");
+    for _ in 0..6 {
+        let texts = progress(&mut app, &ctx);
+        for want in ["Opening Big.vectorcraft…", "Reading the file…", "Cancel", "Continue in Background"] {
+            assert!(texts.contains(want), "{want} in {texts}");
+        }
+        assert!(!texts.contains("waiting"), "{texts}");
+        assert!(app.any_dialog_open(), "progress remains modal for input");
     }
-    assert!(!texts.contains("waiting"), "{texts}");
     start(&mut app, "/art/Next.vectorcraft", bytes("Next"));
     let texts = progress(&mut app, &ctx);
     assert!(texts.contains("Opening Big.vectorcraft…") && texts.contains("waiting"), "{texts}");
@@ -569,6 +644,24 @@ fn a_file_that_takes_a_while_to_open_shows_a_progress_window() {
     assert_eq!(app.session.documents().len(), before + 2);
 }
 
+#[test]
+fn a_file_ready_while_progress_is_visible_opens_without_hiding_progress() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
+    age(&mut app);
+    progress(&mut app, &ctx);
+    assert!(progress(&mut app, &ctx).contains("Opening Big.vectorcraft"));
+    assert!(app.any_dialog_open());
+
+    open_ready(&mut app);
+    assert!(app.opening.pending.is_empty());
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/Big.vectorcraft"));
+    assert_eq!(progress(&mut app, &ctx), "", "completion closes progress");
+}
+
 /// #5930: the progress window's Cancel (`file.cancelOpen`): the file doesn't open, even once it
 /// has been read, and the status bar no longer says it is opening.
 #[test]
@@ -578,11 +671,143 @@ fn cancelling_an_open_opens_nothing() {
     let before = app.session.documents().len();
     start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
     assert!(crate::menus::enabled(&app, "file.cancelOpen"));
+    // The file has been read and its result waits for the next frame when Cancel is pressed.
+    wait_read(&mut app);
     assert_eq!(app.run("file.cancelOpen", json!({})).unwrap()["cancelled"], 1);
     assert!(app.opening.pending.is_empty() && !long_operation_busy(&app));
     assert!(!app.ui.status.starts_with("Opening"), "{}", app.ui.status);
-    std::thread::sleep(std::time::Duration::from_millis(50));
     poll(&mut app);
     assert_eq!(app.session.documents().len(), before);
     assert_ne!(app.ui.recent_files.first().map(String::as_str), Some("/art/Big.vectorcraft"));
+}
+
+/// A file opened while a panel shows in its icon column's flyout opens while the flyout stays open: the flyout asks
+/// nothing, so the status bar does not stay at "Opening" (#11312).
+#[test]
+fn a_file_opened_while_a_panel_shows_in_its_flyout_opens() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let mut time = 0.0;
+    let mut frame = move |app: &mut VectorcraftApp| {
+        time += 0.05;
+        crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), ..Default::default() });
+    };
+    frame(&mut app);
+    app.run("window.panel.dock", json!({"panel": "imageTrace", "onto": "gradient"})).unwrap();
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the panel shows in its icon column's flyout");
+    let before = app.session.documents().len();
+    start(&mut app, "/art/Second.vectorcraft", bytes("Second"));
+    wait_read(&mut app);
+    frame(&mut app);
+    assert!(app.opening.pending.is_empty(), "the file was opened");
+    assert_eq!(app.session.documents().len(), before + 1);
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/Second.vectorcraft"));
+    assert!(!app.ui.status.starts_with("Opening"), "{}", app.ui.status);
+}
+
+/// A window with a document and the Image Trace panel showing in its icon column's flyout → the app and a runner of
+/// whole app frames.
+pub(crate) fn with_panel_in_flyout() -> (VectorcraftApp, impl FnMut(&mut VectorcraftApp)) {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let mut time = 0.0;
+    let mut frame = move |app: &mut VectorcraftApp| {
+        time += 0.05;
+        crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), ..Default::default() });
+    };
+    frame(&mut app);
+    app.run("window.panel.dock", json!({"panel": "imageTrace", "onto": "gradient"})).unwrap();
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the panel shows in its icon column's flyout");
+    assert_only_the_flyout(&app);
+    (app, frame)
+}
+
+/// The flyout is open as a popup layer, and nothing else that takes the keys is.
+pub(crate) fn assert_only_the_flyout(app: &VectorcraftApp) {
+    assert!(app.any_dialog_open(), "the flyout is open as a popup");
+    assert!(!app.dialog_has_keys(), "no modal dialog or other popup is open");
+}
+
+/// The keys of the open dialogs.
+fn dialog_keys(app: &VectorcraftApp) -> Vec<String> {
+    open_dialogs(app).into_iter().filter_map(|d| d.key).collect()
+}
+
+/// A document that opens while a panel shows in its icon column's flyout and uses a font that isn't available asks
+/// about it at once. A file read after it waits for that answer, not for the flyout to close, and opens once it is
+/// given (#11411: the next file stayed at "Opening" with no dialog shown).
+#[test]
+fn a_document_opened_while_a_panel_shows_in_its_flyout_asks_about_its_fonts() {
+    let mut maker = VectorcraftApp::new(Session::new(), Services::default());
+    maker.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    maker.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "No Such Font Family"})).unwrap();
+    let asks = vectorcraft_format::save(&maker.session.doc().unwrap().doc, false);
+    let (mut app, mut frame) = with_panel_in_flyout();
+    start(&mut app, "/art/Asks.vectorcraft", asks);
+    wait_read(&mut app);
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/Asks.vectorcraft"));
+    assert_eq!(dialog_keys(&app), [crate::dialogs::missing_fonts::KIND], "the Missing Fonts dialog asks");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+
+    start(&mut app, "/art/Second.vectorcraft", bytes("Second"));
+    wait_read(&mut app);
+    frame(&mut app);
+    assert_eq!(app.opening.pending.len(), 1, "the next file waits for the question");
+    let question = open_dialogs(&app).pop().expect("the Missing Fonts dialog").id;
+    cancel_dialog(&mut app, question);
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.opening.pending.is_empty(), "the next file opened once the question was answered");
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/Second.vectorcraft"));
+}
+
+/// A text file File › Open opens while a panel shows in its icon column's flyout asks for its Text Import Options at
+/// once. One opened while a question is open waits for the question, asks once it is answered while the flyout still
+/// shows, and opens on OK.
+#[test]
+fn a_text_file_opened_while_a_panel_shows_in_its_flyout_asks_for_its_options() {
+    let (mut app, mut frame) = with_panel_in_flyout();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let before = app.session.documents().len();
+    let open = |app: &mut VectorcraftApp| crate::io::open_bytes(app, "/art/notes.txt", b"one two", Some("/art/notes.txt".into())).unwrap();
+    open(&mut app);
+    assert_eq!(dialog_keys(&app), [crate::dialogs::text_import::KIND], "Text Import Options asks at once");
+    assert!(app.ui.text_opens.is_empty(), "the file does not wait");
+    assert_eq!(app.session.documents().len(), before, "nothing opens before the answer");
+    let options = open_dialogs(&app).pop().expect("Text Import Options").id;
+    cancel_dialog(&mut app, options);
+    frame(&mut app);
+    assert_only_the_flyout(&app);
+
+    let question = show_question(&mut app);
+    frame(&mut app);
+    open(&mut app);
+    assert_eq!(app.ui.text_opens.len(), 1, "the file waits for the question");
+    assert!(app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, question)), "the question closed");
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(dialog_keys(&app), [crate::dialogs::text_import::KIND], "Text Import Options asks once the question is answered");
+    assert!(app.ui.text_opens.is_empty());
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+    let options = open_dialogs(&app).pop().expect("Text Import Options").id;
+    crate::tests::picks::answer_dialog(&mut app, options, &[], true);
+    frame(&mut app);
+    assert_eq!(app.session.documents().len(), before + 1, "OK opens the text file");
+    let mut texts = Vec::new();
+    app.session.doc().unwrap().doc.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+            texts.push(t.plain_text());
+        }
+    });
+    assert_eq!(texts, ["one two"], "the new document holds the file's text");
 }

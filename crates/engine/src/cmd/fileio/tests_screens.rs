@@ -73,6 +73,17 @@ fn sizes_parse_as_factor_width_height_or_resolution() {
 }
 
 #[test]
+fn sizes_read_digits_of_other_scripts() {
+    assert_eq!(ScreenSize::parse("२x"), Some(ScreenSize::Scale(2.0)));
+    assert_eq!(ScreenSize::parse("૧૦૦W"), Some(ScreenSize::Width(100.0)));
+    assert_eq!(ScreenSize::parse("१४४ppi"), Some(ScreenSize::Ppi(144.0)));
+    // One digit set per number, and the same grammar as ASCII digits.
+    for bad in ["1२x", "१.5x", "-२x", "०w"] {
+        assert_eq!(ScreenSize::parse(bad), None, "{bad}");
+    }
+}
+
+#[test]
 fn a_width_or_height_row_gives_that_many_pixels() {
     let mut s = session(1);
     let r = export(
@@ -1511,4 +1522,40 @@ fn each_piece_writes_its_own_native_document() {
         let board = doc.artboards[0].name.clone();
         assert!(name.contains(&board), "{name} holds the artboard {board}");
     }
+}
+
+/// With Include Bleed, a native, `.ai` or EPS file of an artboard holds the artboard grown by the
+/// bleed, and no bleed of its own: opened again, a PDF with the document's bleed has the same page
+/// as the export's own PDF row, not one grown by the bleed twice. A Full Document file keeps the
+/// document's bleed around its art's bounds, which Include Bleed doesn't grow.
+#[test]
+fn include_bleed_native_files_hold_the_bleed_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    s.execute("document.setup", &json!({"bleed": 9})).unwrap();
+    let r = export(&mut s, json!({"includeBleed": true, "artboard": 0, "formats": [{"format": "pdf"}]}));
+    let [(_, pdf)] = &files(&r)[..] else { panic!("one PDF: {r}") };
+    let [(media, bleed, ..)] = page_sizes(pdf)[..] else { panic!("one page") };
+    let reopened = |name: &str, bytes: &[u8]| -> (Session, Vec<PageSizes>) {
+        let mut t = Session::new();
+        t.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)})).unwrap();
+        let r = t.execute("document.exportPdf", &json!({"bleed": {"useDocument": true}, "preserveEditing": false})).unwrap();
+        let pages = page_sizes(&b64(&r));
+        (t, pages)
+    };
+    for format in ["vectorcraft", "ai", "eps"] {
+        let r = export(&mut s, json!({"includeBleed": true, "artboard": 0, "formats": [{"format": format}]}));
+        let [(name, bytes)] = &files(&r)[..] else { panic!("one {format} file: {r}") };
+        let (t, pages) = reopened(name, bytes);
+        let [(m, b, trim, _)] = pages[..] else { panic!("{format}: one page") };
+        assert_eq!((m, b), (media, bleed), "{format}: the page of the PDF row");
+        assert_eq!(trim, bleed, "{format}: the artboard holds the bleed");
+        assert_eq!(t.doc().unwrap().doc.setup.bleed, [0.0; 4], "{format}: no second bleed");
+    }
+    // Full Document: the art's bounds, with the document's bleed around them.
+    let r = export(&mut s, json!({"includeBleed": true, "fullDocument": true, "formats": [{"format": "vectorcraft"}]}));
+    let [(name, bytes)] = &files(&r)[..] else { panic!("one file: {r}") };
+    let (t, _) = reopened(name, bytes);
+    assert_eq!(t.doc().unwrap().doc.setup.bleed, [9.0; 4]);
 }

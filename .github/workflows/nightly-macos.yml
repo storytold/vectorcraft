@@ -47,7 +47,7 @@ jobs:
       - name: Check out craft-fonts
         uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
         with:
-          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       - id: rust
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:

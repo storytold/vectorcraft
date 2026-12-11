@@ -17,13 +17,13 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Rect};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
 };
-use vectorcraft_geom::{Affine, FillRule, PathData, Rect};
 use vectorcraft_render::effects::{self, RasterFx};
 use vectorcraft_render::{AntiAlias, RenderOptions};
 
@@ -71,7 +71,11 @@ fn resolution(v: &Value) -> Result<f64> {
             "screen" => 72.0,
             "medium" => 150.0,
             "high" => 300.0,
-            other => other.trim_end_matches("ppi").trim().parse::<f64>().map_err(|_| bad(C, format!("unknown resolution `{v}`")))?,
+            // Digits of other scripts read as ASCII digits do (`"३००"` is 300), as number fields read them,
+            // with one digit set for the whole value, exponent included (`"१e2"` is refused).
+            other => vectorcraft_doc::ascii_digits_one_number(other.trim_end_matches("ppi").trim())
+                .and_then(|n| n.parse::<f64>().ok())
+                .ok_or_else(|| bad(C, format!("unknown resolution `{v}`")))?,
         },
         v => v.as_f64().ok_or_else(|| bad(C, "resolution must be a number or screen|medium|high"))?,
     };
@@ -149,17 +153,30 @@ pub(crate) fn clip_group(d: &mut Document, path: PathData, rule: FillRule, art: 
 }
 
 /// Render `nodes` alone over transparency: (premultiplied pixels, width, height).
-fn render(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_alias: AntiAlias) -> vectorcraft_render::Rendered {
-    let mut tmp = doc.clone();
+fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_alias: AntiAlias) -> vectorcraft_render::Rendered {
+    struct RestoreLayers<'a> {
+        doc: &'a mut Document,
+        original: Vec<Arc<Node>>,
+    }
+
+    impl Drop for RestoreLayers<'_> {
+        fn drop(&mut self) {
+            std::mem::swap(&mut self.doc.layers, &mut self.original);
+        }
+    }
+
     let mut layer = Node::layer(NodeId(u64::MAX), "raster", vectorcraft_doc::LayerColor::Preset(0));
     if let Some(ch) = layer.children_mut() {
         *ch = nodes.into_iter().map(Arc::new).collect();
     }
-    tmp.layers = vec![Arc::new(layer)];
+    // Keep the same resource tables, including images made by earlier effects, without
+    // copying them for each render. Restore the original layers even if rendering unwinds.
+    let original = std::mem::replace(&mut doc.layers, vec![Arc::new(layer)]);
+    let scoped = RestoreLayers { doc, original };
     let mut r = vectorcraft_render::Renderer::new();
     r.threads = 0;
     // Art Optimized is supersampled, as in exports: shapes meeting edge to edge leave no seam.
-    r.render_region_with(&tmp, region, scale, &RenderOptions { skip_templates: true, anti_alias, supersample: true, ..Default::default() })
+    r.render_region_with(scoped.doc, region, scale, &RenderOptions { skip_templates: true, anti_alias, supersample: true, ..Default::default() })
 }
 
 /// The note for pixels drawn since [`vectorcraft_render::decode_failures`] stood at `failed`, when
@@ -804,7 +821,15 @@ fn staged_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenRepor
 /// type, images, symbol instances, live objects) and on single fills and strokes, in the layers,
 /// opacity masks, symbol definitions and pattern tiles.
 pub fn flatten_raster_effects(doc: &Document) -> Option<Document> {
+    #[cfg(test)]
+    FLATTENED.with(|n| n.set(n.get() + 1));
     flatten(doc, &mut FlattenReport::new(Which::All, doc))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread called [`flatten_raster_effects`].
+    pub(crate) static FLATTENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A copy of `doc` in which the objects with Photoshop-style raster effects (Radial Blur, Unsharp

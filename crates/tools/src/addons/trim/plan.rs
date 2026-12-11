@@ -5,10 +5,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use craft_geom::kurbo::{Line, PathSeg};
+use craft_geom::{PathData, Point, Rect, SubPath, hit};
+use craft_pathops::addons::pathtools as pt;
 use vectorcraft_doc::{Document, NodeId, NodeKind};
-use vectorcraft_geom::kurbo::{Line, PathSeg};
-use vectorcraft_geom::{PathData, Point, Rect, SubPath, hit};
-use vectorcraft_pathops::addons::pathtools as pt;
 
 /// What picks the stretches to remove.
 #[derive(Clone, Debug, PartialEq)]
@@ -165,9 +165,21 @@ fn touches(piece: &SubPath, pick: &Pick, budget: &mut usize) -> Result<bool, Too
 /// What a trim leaves of a path: its subpaths, the stretches removed and how many.
 type Cut = (Vec<SubPath>, Vec<SubPath>, usize);
 
+/// `sp` without the stretches of `stretches` that `remove` marks, each stretch left a piece of its
+/// own: what [`pt::without_spans`] leaves, divided at every place the subpath is crossed. `None`
+/// when no stretch is marked.
+fn apart(sp: &SubPath, stretches: &[pt::Span], remove: &[bool]) -> Option<Vec<SubPath>> {
+    if !remove.iter().any(|m| *m) {
+        return None;
+    }
+    let left = stretches.iter().zip(remove).filter(|(_, m)| !**m).map(|(s, _)| pt::slice(sp, *s));
+    Some(left.filter(|p| p.anchors.len() >= 2).collect())
+}
+
 /// What trimming `path` by `pick` leaves (`on`: the place of `Pick::At` on it): its subpaths then,
 /// the stretches removed and how many. `None` when none goes. A rectangle or a line that touches
-/// no part of `path` leaves it out before its crossings are looked for.
+/// no part of `path` leaves it out before its crossings are looked for. With `join` the stretches
+/// left side by side stay one subpath; without it each is a subpath of its own.
 #[allow(clippy::too_many_arguments)]
 fn trimmed<'a>(
     id: NodeId,
@@ -175,6 +187,7 @@ fn trimmed<'a>(
     others: &dyn Fn() -> Vec<&'a PathData>,
     pick: &Pick,
     on: Option<pt::Place>,
+    join: bool,
     budget: &mut usize,
     work: &mut pt::Work,
     stretches: &mut Stretches,
@@ -236,7 +249,8 @@ fn trimmed<'a>(
             }
             _ => spans.iter().map(|s| touches(&pt::slice(sp, *s), pick, budget)).collect::<Result<_, _>>()?,
         };
-        match pt::without_spans(sp, spans, &marks) {
+        let left = if join { pt::without_spans(sp, spans, &marks) } else { apart(sp, spans, &marks) };
+        match left {
             Some(pieces) => {
                 count += marks.iter().filter(|m| **m).count();
                 removed.extend(spans.iter().zip(&marks).filter(|(_, m)| **m).map(|(s, _)| pt::slice(sp, *s)).filter(|p| p.anchors.len() >= 2));
@@ -251,8 +265,22 @@ fn trimmed<'a>(
 /// What `pick` removes from the document's paths, bottom to top. With `isolation` (the isolated
 /// object in isolation mode, see [`crate::ordinary_isolation`]) only paths inside it are trimmed;
 /// paths outside it still cross them. `stretches` must hold only what it learned from this
-/// document as it is.
+/// document as it is. The stretches a trimmed path keeps side by side stay joined, as
+/// [`plan_joined`] with `join` leaves them.
 pub fn plan(d: &Document, isolation: Option<NodeId>, pick: &Pick, limits: Limits, stretches: &mut Stretches) -> Result<Vec<Trimmed>, TooMuch> {
+    plan_joined(d, isolation, pick, limits, stretches, true)
+}
+
+/// [`plan`], with `join` saying whether the stretches a trimmed path keeps side by side stay one
+/// piece (true) or each becomes a piece of its own (false). What is removed is the same either way.
+pub fn plan_joined(
+    d: &Document,
+    isolation: Option<NodeId>,
+    pick: &Pick,
+    limits: Limits,
+    stretches: &mut Stretches,
+    join: bool,
+) -> Result<Vec<Trimmed>, TooMuch> {
     let parts = parts(d);
     let in_scope = |id: NodeId| isolation.is_none_or(|r| id == r || d.ancestry(id).is_some_and(|a| a.contains(&r)));
     // The paths to trim, each with the place `at` falls on.
@@ -298,7 +326,7 @@ pub fn plan(d: &Document, isolation: Option<NodeId>, pick: &Pick, limits: Limits
         let Some((id, path, b)) = parts.get(i) else { continue };
         let reach = b.inflate(1e-3, 1e-3);
         let others = || parts.iter().enumerate().filter(|(j, (_, _, ob))| *j != i && reach.overlaps(*ob)).map(|(_, (_, o, _))| *o).collect();
-        let Some((subs, removed, count)) = trimmed(*id, path, &others, pick, on, &mut budget, &mut work, stretches)? else { continue };
+        let Some((subs, removed, count)) = trimmed(*id, path, &others, pick, on, join, &mut budget, &mut work, stretches)? else { continue };
         // A path of one subpath becomes a path per piece; the pieces of one with more stay its subpaths.
         let pieces = match (path.subpaths.len(), subs.is_empty()) {
             (_, true) => vec![],

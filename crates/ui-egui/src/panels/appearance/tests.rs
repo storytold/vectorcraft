@@ -2,6 +2,15 @@ use super::*;
 use crate::i18n::LangExt as _;
 use crate::tests::panel_harness::Panel;
 
+#[test]
+fn halftone_inline_editor_normalizes_stored_style_case() {
+    let mut app = app_with_a_selected_rectangle();
+    let effect = vectorcraft_effects::addons::halftone::HALFTONE;
+    app.run("effect.apply", json!({"effect": effect, "item": null, "params": {"style": "GRIDDOTS"}})).unwrap();
+    let n = node(&app);
+    assert_eq!(editor_params(&n.appearance.effects[0])["style"], json!("gridDots"));
+}
+
 /// A selected rectangle, for the panel's rows and footer.
 fn app_with_a_selected_rectangle() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
@@ -21,6 +30,21 @@ fn picked(panel: &Panel) -> (Vec<RowKey>, Option<RowKey>, Option<RowKey>) {
     let app = panel.app();
     let s = &app.ui.appearance_panel.selection;
     (s.items.clone(), s.lead, s.anchor)
+}
+
+/// Every footer action is announced as a button named by its label, and none announces a pressed state: they are
+/// plain actions. Add New Effect announces the menu it opens.
+#[test]
+fn the_footer_actions_are_buttons_without_a_pressed_state() {
+    use craft::ui::contract::{PopupKind, Role};
+
+    let panel = Panel::new(app_with_a_selected_rectangle(), show);
+    for name in ["Add New Stroke", "Add New Fill", "Add New Effect", "Delete Selected Item", "Duplicate Selected Item", "Clear Appearance"] {
+        assert!(panel.shows_role(name, Role::BUTTON), "{name} is a button");
+        assert_eq!(panel.toggled(name), None, "{name} announces no pressed state");
+    }
+    assert_eq!(panel.popup_kind("Add New Effect"), Some(PopupKind::Menu));
+    assert_eq!(panel.popup_kind("Clear Appearance"), None);
 }
 
 /// Duplicating rows picks the copies, each right above its original, as the Layers panel does:
@@ -128,6 +152,9 @@ fn the_effect_editor_sets_what_its_dialog_rows_change() {
         ("stylize.dropShadow", None, "Darkness", "shade", "darkness"),
         ("distort.roughen", Some("Points"), "Corner", "points", "corner"),
         ("path.offsetPath", Some("Joins"), "Round", "joins", "round"),
+        // Rows of dialogs that hold a field the effect does not store: Warp's Style, Rasterize's Resolution preset.
+        ("warp.flag", None, "Vertical", "orientation", "vertical"),
+        ("rasterize", Some("Color Model"), "Grayscale", "colorModel", "grayscale"),
     ] {
         let mut app = app_with_a_selected_rectangle();
         app.run("effect.apply", json!({ "effect": effect })).unwrap();
@@ -203,7 +230,7 @@ fn a_plug_in_effect_s_editor_follows_its_manifest() {
     }
     assert!(!panel.shows("spacing") && !panel.shows("width"), "the labels replace the names");
     let spacing = panel.value_role("Spacing", craft::ui::contract::Role::SPIN_BUTTON);
-    assert!(spacing.as_deref().is_some_and(|v| v.contains("1.5") && v.contains("mm")), "{spacing:?}");
+    assert!(spacing.as_deref().is_some_and(|v| v.contains(&crate::tests::regional_text("1.5")) && v.contains("mm")), "{spacing:?}");
     assert!(panel.value("Angles").is_some_and(|v| v.contains("45, 135")), "{:?}", panel.value("Angles"));
     // Without the outline, its width isn't shown.
     panel.app().run("effect.setParams", json!({"item": null, "index": 0, "params": {"outline": false}})).unwrap();
@@ -317,7 +344,7 @@ fn drops_pick_the_command() {
     let effects = |p: Value| Some(("effect.move", p));
 
     // A path [F0, S1 (twist, roughen), F2] with a Drop Shadow, the stroke open.
-    let mut path = Node::path(NodeId(1), vectorcraft_geom::PathData::default(), Appearance::default_art());
+    let mut path = Node::path(NodeId(1), craft_geom::PathData::default(), Appearance::default_art());
     path.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::None)));
     path.appearance.items[1].effects_mut().extend([fx("distort.twist"), fx("distort.roughen")]);
     path.appearance.effects.push(fx("stylize.dropShadow"));
@@ -329,6 +356,8 @@ fn drops_pick_the_command() {
         (mv(&[item(1)], 3, false, None), None),
         (mv(&[item(1)], 3, false, Some(ItemEffect(1, 0))), None),
         (mv(&[ItemEffect(1, 0)], 5, false, None), effects(json!({"from": 0, "fromItem": 1, "to": 1, "toItem": 1, "copy": false}))),
+        (mv(&[ItemEffect(1, 1)], 4, false, Some(item(1))), effects(json!({"from": 1, "fromItem": 1, "to": 0, "toItem": 1, "copy": false}))),
+        (mv(&[ItemEffect(1, 0)], 3, false, Some(item(1))), effects(json!({"from": 0, "fromItem": 1, "to": 1, "toItem": 1, "copy": false}))),
         (mv(&[ItemEffect(1, 0)], 4, false, None), None),
         (mv(&[ItemEffect(1, 1)], 5, true, Some(item(0))), effects(json!({"from": 1, "fromItem": 1, "to": 0, "toItem": 0, "copy": true}))),
         (mv(&[ItemEffect(1, 1)], 7, false, None), effects(json!({"from": 1, "fromItem": 1, "to": 1, "toItem": null, "copy": false}))),
@@ -338,8 +367,8 @@ fn drops_pick_the_command() {
         assert_eq!(reorder_command(&path, &order, &moved), want, "{moved:?}");
     }
     let drag = |keys: &[RowKey]| ListDrag::new(egui::Id::NULL, keys.to_vec(), keys[0]);
-    assert!(accepts(&path, &order, &drag(&[effect(0)]), Some(&item(0)), 2, false), "into a fill's row");
-    assert!(!accepts(&path, &order, &drag(&[effect(0)]), Some(&Object), 1, false), "where it is");
+    assert!(accepts(&path, &order, None, &drag(&[effect(0)]), Some(&item(0)), 2, false), "into a fill's row");
+    assert!(!accepts(&path, &order, None, &drag(&[effect(0)]), Some(&Object), 1, false), "where it is");
 
     // A group listed top-down S3, FA*, Contents, S1*, F0 (paint order F0 S1 FA S3, Contents above
     // two), FA and S1 dragged together.
@@ -363,7 +392,7 @@ fn drops_pick_the_command() {
     }
 
     // Effects a, b, c of a path, a and c dragged together.
-    let mut abc = Node::path(NodeId(2), vectorcraft_geom::PathData::default(), Appearance::default_art());
+    let mut abc = Node::path(NodeId(2), craft_geom::PathData::default(), Appearance::default_art());
     abc.appearance.effects.extend([fx("a"), fx("b"), fx("c")]);
     let order = [Object, item(1), item(0), effect(0), effect(1), effect(2), Opacity];
     let ac = [effect(0), effect(2)];
@@ -395,7 +424,7 @@ fn drops_pick_the_command() {
     ] {
         assert_eq!(reorder_command(&group, &order, &moved), want, "{moved:?}");
     }
-    assert!(!accepts(&group, &order, &drag(&[Contents]), Some(&Contents), 3, false), "where it is");
+    assert!(!accepts(&group, &order, None, &drag(&[Contents]), Some(&Contents), 3, false), "where it is");
 }
 
 #[test]
@@ -424,6 +453,68 @@ fn groups_show_a_contents_row_and_type_a_characters_row_in_their_slot() {
     panel.app().run("appearance.addFill", json!({})).unwrap();
     panel.frame();
     assert!(top(&panel, "Fill:") < top(&panel, "Characters"));
+}
+
+#[test]
+fn the_characters_fill_chip_applies_a_swatch_to_the_text_or_active_range_and_undo_restores_it() {
+    use craft::ui::contract::Role;
+
+    fn runs(node: &Node) -> Vec<(&str, String, String, f64)> {
+        let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected text") };
+        text.runs
+            .iter()
+            .map(|run| {
+                (run.text.as_str(), run.style.fill.color().unwrap().to_hex(), run.style.stroke.color().unwrap().to_hex(), run.style.stroke_width)
+            })
+            .collect()
+    }
+
+    for active_range in [false, true] {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
+        let id = app.run("text.create", json!({"x": 0, "y": 60, "text": "AAA BBB"})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 7, "fill": "#6224ad", "stroke": "#20a46d", "strokeWidth": 2})).unwrap();
+        app.run("appearance.addFill", json!({})).unwrap();
+        let object_fill = node(&app).appearance.items.iter().rposition(AppearanceItem::is_fill).expect("the new object fill");
+        app.run("appearance.setItem", json!({"id": id, "index": object_fill, "color": "#ec8010"})).unwrap();
+        app.run("swatch.new", json!({"name": "Character blue", "color": "#2979ff"})).unwrap();
+        if active_range {
+            app.select_tool("type");
+            app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+            app.session.set_tool_option("select", &json!({"start": 4, "end": 7}));
+            assert_eq!(super::super::character::text_editing(&app), Some((NodeId(id.as_u64().unwrap()), 4, 7)));
+        }
+
+        let before = node(&app);
+        assert_eq!(runs(&before), [("AAA BBB", "#6224ad".into(), "#20a46d".into(), 2.0)]);
+        assert_eq!(before.appearance.items[object_fill].paint().color().unwrap().to_hex(), "#ec8010");
+        let steps = undo_steps(&app);
+        let mut panel = Panel::new(app, show);
+        assert!(panel.shows_role("Characters", Role::LINK));
+        assert!(panel.shows_role("Characters fill swatch", Role::COLOR_WELL));
+        assert!(panel.shows_role("Fill swatch", Role::COLOR_WELL));
+        assert!(!panel.shows("Character blue"));
+        if active_range {
+            panel.click("Characters fill swatch");
+        } else {
+            panel.double_click("Characters fill swatch");
+        }
+        panel.click("Character blue");
+
+        let mut app = panel.app();
+        let after = node(&app);
+        assert_eq!(after.appearance, before.appearance, "the object fill is unchanged");
+        let expected = if active_range {
+            vec![("AAA ", "#6224ad".into(), "#20a46d".into(), 2.0), ("BBB", "#2979ff".into(), "#20a46d".into(), 2.0)]
+        } else {
+            vec![("AAA BBB", "#2979ff".into(), "#20a46d".into(), 2.0)]
+        };
+        assert_eq!(runs(&after), expected);
+        assert_eq!(undo_steps(&app), steps + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(node(&app), before);
+    }
 }
 
 /// Add New Fill (button, menu or shortcut) with rows picked: the copy of the active row lands
@@ -580,6 +671,74 @@ fn a_mixed_selection_lists_what_its_objects_share() {
     assert!(panel.shows("Mixed Objects"));
 }
 
+#[test]
+fn a_mixed_selection_reorders_its_identical_object_effect_lists() {
+    let mut app = app_with_a_selected_rectangle();
+    let a = node(&app).id;
+    let b = app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [b], "color": "#ff0000"})).unwrap();
+    app.run("select.set", json!({"ids": [a.0, b]})).unwrap();
+    for effect in ["distort.twist", "distort.roughen"] {
+        app.run("effect.apply", json!({"effect": effect, "item": null})).unwrap();
+    }
+    let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+    let order = |app: &VectorcraftApp| {
+        [a, NodeId(b)]
+            .map(|id| app.session.active().unwrap().doc.node(id).unwrap().appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>())
+    };
+    let before = order(&app);
+    let undo = steps(&app);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Mixed Appearances"));
+    let drag = |panel: &mut Panel| {
+        let from = crate::panels::tests_appearance::row_spot(panel, &effect_row_label("distort.roughen"));
+        let above = panel.rect(&effect_row_label("distort.twist"));
+        panel.drag_between(from, egui::pos2(from.x, above.top() + 1.0), egui::Modifiers::NONE);
+    };
+    drag(&mut panel);
+    {
+        let mut app = panel.app();
+        assert_eq!(order(&app), [vec!["distort.roughen", "distort.twist"], vec!["distort.roughen", "distort.twist"]]);
+        assert_eq!(steps(&app), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(order(&app), before);
+        app.run("effect.apply", json!({"ids": [b], "effect": "stylize.feather", "item": null})).unwrap();
+    }
+    let before = order(&panel.app());
+    drag(&mut panel);
+    assert_eq!(order(&panel.app()), before, "a common prefix does not make both lists reorderable");
+}
+
+#[test]
+fn a_mixed_selection_reorders_shared_stroke_effects_at_different_item_indices() {
+    let mut app = app_with_a_selected_rectangle();
+    let a = node(&app).id;
+    let b = app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.run("appearance.addFill", json!({})).unwrap();
+    app.run("appearance.moveItem", json!({"from": 2, "to": 0})).unwrap();
+    app.run("appearance.setItem", json!({"index": 0, "color": "#ff0000"})).unwrap();
+    for (id, item) in [(a.0, 1), (b, 2)] {
+        for effect in ["distort.twist", "distort.roughen"] {
+            app.run("effect.apply", json!({"ids": [id], "item": item, "effect": effect})).unwrap();
+        }
+    }
+    app.run("select.set", json!({"ids": [b, a.0]})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Item(2));
+
+    let mut panel = Panel::new(app, show);
+    let from = crate::panels::tests_appearance::row_spot(&mut panel, &effect_row_label("distort.roughen"));
+    let above = panel.rect(&effect_row_label("distort.twist"));
+    panel.drag_between(from, egui::pos2(from.x, above.top() + 1.0), egui::Modifiers::NONE);
+    let app = panel.app();
+    let doc = &app.session.active().unwrap().doc;
+    for (id, item) in [(a, 1), (NodeId(b), 2)] {
+        let effects = doc.node(id).unwrap().appearance.effects_at(Some(item)).unwrap();
+        assert_eq!(effects.iter().map(|effect| effect.id.as_str()).collect::<Vec<_>>(), ["distort.roughen", "distort.twist"]);
+    }
+    assert_eq!(app.ui.appearance_panel.selection.lead, Some(RowKey::ItemEffect(2, 0)));
+}
+
 /// The [`summary`] the canvas cache holds for the active document, checked field by field against
 /// what [`object_label`] and [`mixed`] work out from scratch.
 fn fresh_summary(app: &mut VectorcraftApp) -> Arc<Summary> {
@@ -727,4 +886,274 @@ fn first_subject_is_the_node_the_document_holds() {
     assert!(std::sync::Arc::ptr_eq(&n, &held(&app)), "the targeted layer");
     app.run("select.none", json!({})).unwrap();
     assert!(first_subject(&app).is_none(), "nothing selected");
+}
+
+/// The effects of the selected objects, by object.
+fn effects_of_selection(app: &VectorcraftApp) -> Vec<Vec<Effect>> {
+    let st = app.session.active().unwrap();
+    st.selection.subjects().iter().map(|id| st.doc.node(*id).unwrap().appearance.effects.clone()).collect()
+}
+
+/// The undo steps of the active document.
+fn undo_steps(app: &VectorcraftApp) -> usize {
+    app.session.active().unwrap().history.undo.len()
+}
+
+/// A Style picked in a Warp effect's editor changes the applied Warp to that style in place, as its dialog's OK does:
+/// the style is the effect's id, which the editor sends as `warpStyle`, not as a parameter.
+#[test]
+fn a_style_picked_in_a_warp_effect_s_editor_changes_the_applied_warp() {
+    let mut app = app_with_a_selected_rectangle();
+    app.run("effect.apply", json!({"effect": "warp.flag", "params": {"bend": 30}})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+    let mut panel = Panel::new(app, show);
+    let undo = undo_steps(&panel.app());
+    assert_eq!(panel.value("Style").as_deref(), Some("Flag"));
+    panel.click("Style");
+    panel.click("Arch");
+    panel.frame();
+    let e = node(&panel.app()).appearance.effects[0].clone();
+    assert_eq!((e.id.as_str(), e.params["bend"].as_f64()), ("warp.arch", Some(30.0)), "the style changes and the bend stays");
+    assert_eq!(undo_steps(&panel.app()), undo + 1, "one undo step");
+    assert_eq!(panel.value("Style").as_deref(), Some("Arch"));
+}
+
+/// A Warp row that several objects share takes the Style picked in its editor in each object, wherever the Warp is in
+/// that object's list, and their other effects stay as they are.
+#[test]
+fn a_style_picked_for_a_shared_warp_row_changes_each_object_s_warp() {
+    let mut app = app_with_a_selected_rectangle();
+    let a = node(&app).id;
+    let b = app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"ids": [b], "effect": "stylize.feather", "item": null})).unwrap();
+    app.run("effect.apply", json!({"ids": [a.0, b], "effect": "warp.flag", "item": null})).unwrap();
+    app.run("select.set", json!({"ids": [a.0, b]})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Mixed Appearances"));
+    let undo = undo_steps(&panel.app());
+    panel.click("Style");
+    panel.click("Arch");
+    panel.frame();
+    let ids: Vec<Vec<String>> = effects_of_selection(&panel.app()).iter().map(|fx| fx.iter().map(|e| e.id.clone()).collect()).collect();
+    assert_eq!(ids, [vec!["warp.arch"], vec!["stylize.feather", "warp.arch"]]);
+    assert_eq!(undo_steps(&panel.app()), undo + 1, "one undo step");
+}
+
+/// A Rasterize effect's editor shows the resolution the effect has as its dialog does, as the preset that names it, and
+/// a preset picked there sets the effect's resolution, or has it use the document's.
+#[test]
+fn a_rasterize_effect_s_editor_shows_its_resolution_and_sets_the_one_picked() {
+    let mut app = app_with_a_selected_rectangle();
+    app.run("effect.apply", json!({"effect": "rasterize", "params": {"resolution": 300, "useDocumentResolution": false}})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+    let mut panel = Panel::new(app, show);
+    let resolution = |panel: &Panel| {
+        let p = node(&panel.app()).appearance.effects[0].params.clone();
+        (p["resolution"].as_f64(), p["useDocumentResolution"].as_bool())
+    };
+    let undo = undo_steps(&panel.app());
+    assert_eq!(panel.value("Resolution").as_deref(), Some("High (300 ppi)"));
+    panel.click("Resolution");
+    panel.click("Medium (150 ppi)");
+    panel.frame();
+    assert_eq!(resolution(&panel), (Some(150.0), Some(false)));
+    assert_eq!(undo_steps(&panel.app()), undo + 1, "one undo step");
+    assert_eq!(panel.value("Resolution").as_deref(), Some("Medium (150 ppi)"));
+    panel.click("Resolution");
+    panel.click("Use Document Raster Effects Resolution");
+    panel.frame();
+    assert_eq!(resolution(&panel).1, Some(true));
+    assert_eq!(panel.value("Resolution").as_deref(), Some("Use Document Raster Effects Resolution"));
+}
+
+/// Picks `choice` as the Resolution of the Rasterize editor the panel shows.
+fn pick_resolution(panel: &mut Panel, choice: &str) {
+    panel.click("Resolution");
+    panel.click(choice);
+    panel.frame();
+}
+
+/// Other picked as a Rasterize effect's Resolution stays picked in its editor, where the effect stores only a
+/// resolution, and shows the field that takes any resolution, also through the editor's own edits; a preset picked
+/// after it puts the field away.
+#[test]
+fn other_picked_in_a_rasterize_effect_s_editor_shows_the_field_for_any_resolution() {
+    let mut app = app_with_a_selected_rectangle();
+    app.run("effect.apply", json!({"effect": "rasterize"})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+    let mut panel = Panel::new(app, show);
+    let spin = craft::ui::contract::Role::SPIN_BUTTON;
+    let params = |panel: &Panel| node(&panel.app()).appearance.effects[0].params.clone();
+    assert!(!panel.shows_role("Resolution", spin), "no field while the document's resolution is used");
+    pick_resolution(&mut panel, "Other");
+    assert_eq!(params(&panel)["useDocumentResolution"], json!(false));
+    assert!(panel.shows_role("Resolution", spin), "the field of the effect's own resolution");
+    // Another setting changed in the editor, and the effect hidden, leave Other picked.
+    panel.click("White");
+    panel.frame();
+    assert_eq!(params(&panel)["background"], json!("white"));
+    panel.app().run("effect.setParams", json!({"item": null, "index": 0, "visible": false})).unwrap();
+    panel.frame();
+    assert!(panel.shows_role("Resolution", spin), "Other stays through the editor's own edit and the eye");
+    panel.type_into("Resolution", "200");
+    panel.frame();
+    assert_eq!(params(&panel)["resolution"].as_f64(), Some(200.0));
+    pick_resolution(&mut panel, "High (300 ppi)");
+    assert_eq!(params(&panel)["resolution"].as_f64(), Some(300.0));
+    assert!(!panel.shows_role("Resolution", spin), "a preset needs no field");
+}
+
+/// Other and the preset that names the same resolution are one resolution: going from one to the other leaves the
+/// effect as it is stored, a resolution written as 300.0 included, and adds no undo step.
+#[test]
+fn other_over_a_preset_s_resolution_leaves_the_effect_as_stored() {
+    let mut app = app_with_a_selected_rectangle();
+    app.run("effect.apply", json!({"effect": "rasterize", "params": {"resolution": 300.0, "useDocumentResolution": false}})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+    let mut panel = Panel::new(app, show);
+    let undo = undo_steps(&panel.app());
+    let stored = node(&panel.app()).appearance.effects.clone();
+    assert!(stored[0].params["resolution"].is_f64(), "stored as a float");
+    pick_resolution(&mut panel, "Other");
+    assert_eq!(panel.value("Resolution").as_deref(), Some("Other"));
+    pick_resolution(&mut panel, "High (300 ppi)");
+    assert_eq!(panel.value("Resolution").as_deref(), Some("High (300 ppi)"));
+    let after = node(&panel.app()).appearance.effects.clone();
+    assert_eq!((undo_steps(&panel.app()), after), (undo, stored));
+}
+
+/// Other belongs to the effect it was picked for while its editor stays shown: another Rasterize effect that takes the
+/// row, a change made to the effect elsewhere, an editor closed and opened again, and another object's Rasterize effect
+/// each show the preset that names their resolution.
+#[test]
+fn other_ends_with_its_effect_s_editor() {
+    let mut app = app_with_a_selected_rectangle();
+    let a = node(&app).id;
+    app.run("effect.apply", json!({"effect": "rasterize", "params": {"resolution": 300, "useDocumentResolution": false, "background": "white"}}))
+        .unwrap();
+    app.run("effect.apply", json!({"effect": "rasterize", "params": {"resolution": 300, "useDocumentResolution": false}})).unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"ids": [b], "effect": "rasterize", "item": null, "params": {"resolution": 300, "useDocumentResolution": false}}))
+        .unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+    let mut panel = Panel::new(app, show);
+    let shown = |panel: &Panel| panel.value("Resolution");
+    let high = Some("High (300 ppi)".to_string());
+    // The other Rasterize effect moved into the row.
+    pick_resolution(&mut panel, "Other");
+    assert_eq!(shown(&panel).as_deref(), Some("Other"));
+    panel.app().run("effect.move", json!({"from": 0, "to": 1, "fromItem": null})).unwrap();
+    panel.frame();
+    assert_eq!(shown(&panel), high, "another effect in the row");
+    // The effect changed and changed back by a command.
+    pick_resolution(&mut panel, "Other");
+    for resolution in [150, 300] {
+        panel.app().run("effect.setParams", json!({"item": null, "index": 0, "params": {"resolution": resolution}})).unwrap();
+        panel.frame();
+    }
+    assert_eq!(shown(&panel), high, "the effect changed elsewhere");
+    // The editor closed and opened again.
+    pick_resolution(&mut panel, "Other");
+    panel.app().ui.appearance_panel.open.remove(&RowKey::Effect(0));
+    panel.frame();
+    panel.app().ui.appearance_panel.open.insert(RowKey::Effect(0));
+    panel.frame();
+    assert_eq!(shown(&panel), high, "the editor was closed");
+    // Another object's effect in the same row, and back.
+    pick_resolution(&mut panel, "Other");
+    for id in [b, a.0] {
+        panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+        panel.frame();
+        assert_eq!(shown(&panel), high, "another selection");
+    }
+    // A second object with an equal effect added to the selection, the first object still first.
+    panel.app().run("effect.remove", json!({"item": null, "index": 1})).unwrap();
+    panel.frame();
+    pick_resolution(&mut panel, "Other");
+    assert_eq!(shown(&panel).as_deref(), Some("Other"));
+    panel.app().run("select.set", json!({"ids": [a.0, b]})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Mixed Appearances"), "the two objects are alike");
+    assert_eq!(shown(&panel), high, "a wider selection");
+}
+
+/// A plug-in effect's parameter that has the name of a field of another effect's dialog (a Warp's `style` and
+/// `styleChosen`, Rasterize's `resolutionPreset`) is the plug-in's parameter: its editor sets it.
+#[test]
+fn a_plug_in_parameter_named_as_another_dialog_s_field_is_set() {
+    use vectorcraft_plugins::wat as tpl;
+    let params = r#"{"styleChosen":{"type":"bool","default":false,"label":"Chosen"},
+        "style":{"type":"choice","options":["plain","fancy"],"default":"plain","label":"Look"},
+        "resolutionPreset":{"type":"choice","options":["low","high"],"default":"low","label":"Quality"}}"#;
+    let src = tpl::module(&tpl::manifest("test.ui.rowonlykeys", "effect", params), tpl::ECHO, "", 1);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap())})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("effect.apply", json!({"effect": "plugin.test.ui.rowonlykeys"})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+    let mut panel = Panel::new(app, show);
+    panel.click("Chosen");
+    panel.click("Look");
+    panel.click("fancy");
+    panel.click("Quality");
+    panel.click("high");
+    let p = node(&panel.app()).appearance.effects[0].params.clone();
+    panel.app().run("plugin.remove", json!({"id": "test.ui.rowonlykeys"})).unwrap();
+    assert_eq!((&p["styleChosen"], &p["style"], &p["resolutionPreset"]), (&json!(true), &json!("fancy"), &json!("high")), "{p}");
+}
+
+/// The rows of an effect's editor fill in a default for each field the effect's values lack and report that as an
+/// edit, so a field of a dialog's rows that the effect does not store (a Warp's Style, Rasterize's resolution preset)
+/// must not reach `effect.setParams`, which refuses the whole edit for it. For every built-in effect that has settings
+/// (Free Distort aside, whose editor is a button), with the values the app applies it with, the editor has rows and
+/// [`editor_edit`] sends nothing for the defaults alone. This checks what the editor would send, not the panel's
+/// events.
+#[test]
+fn an_effect_s_editor_sends_nothing_for_the_defaults_its_rows_fill_in() {
+    let mut app = app_with_a_selected_rectangle();
+    for info in vectorcraft_effects::effect_catalog() {
+        let defaults = vectorcraft_effects::default_params(info.id).unwrap_or_default();
+        if info.id == crate::dialogs::free_distort::FREE_DISTORT || defaults.as_object().is_none_or(serde_json::Map::is_empty) {
+            continue;
+        }
+        // An effect that takes more than its defaults to apply (an SVG filter's XML) is checked over its defaults.
+        let e = match app.run("effect.apply", json!({"effect": info.id, "item": null})) {
+            Ok(_) => {
+                let e = node(&app).appearance.effects[0].clone();
+                app.run("effect.remove", json!({"item": null, "index": 0})).unwrap();
+                e
+            }
+            Err(_) => Effect { id: info.id.to_string(), params: defaults, visible: true },
+        };
+        let values = editor_params(&e);
+        let rows = editor_rows(&app, &e, &values);
+        assert!(!rows.is_empty(), "{}: no rows", e.id);
+        let shown = fields_of(&rows, &values);
+        let mut filled = shown.clone();
+        craft::ui::patterns::form_dialogs::open_fields(&rows, &mut filled);
+        assert_eq!(editor_edit(&e.id, &rows, &shown, &filled), (serde_json::Map::new(), None), "{}", e.id);
+    }
+}
+
+/// A plug-in effect's parameter named `texturePath`, a texture effect's Load Texture… field, is the plug-in's: its
+/// editor lists it.
+#[test]
+fn a_plug_in_parameter_named_texture_path_has_an_editor_row() {
+    use vectorcraft_plugins::wat as tpl;
+    let params = r#"{"texturePath":{"type":"string","default":"x","label":"Path"},
+        "on":{"type":"bool","default":false,"label":"On"}}"#;
+    let src = tpl::module(&tpl::manifest("test.ui.pathkey", "effect", params), tpl::ECHO, "", 1);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap())})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("effect.apply", json!({"effect": "plugin.test.ui.pathkey"})).unwrap();
+    let e = node(&app).appearance.effects[0].clone();
+    let keys: Vec<String> = editor_rows(&app, &e, &editor_params(&e)).iter().map(|row| row.key.to_string()).collect();
+    app.run("plugin.remove", json!({"id": "test.ui.pathkey"})).unwrap();
+    assert!(keys.iter().any(|k| k == "on"), "{keys:?}");
+    assert!(keys.iter().any(|k| k == "texturePath"), "{keys:?}");
 }

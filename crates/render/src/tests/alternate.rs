@@ -9,9 +9,9 @@ use crate::*;
 /// it; off, it does not.
 #[test]
 fn highlight_substituted_fonts_follows_the_preference_in_every_document() {
+    use craft_geom::Point;
     use vectorcraft_doc::text::{CharStyle, TextObject};
     use vectorcraft_doc::{Node, NodeKind};
-    use vectorcraft_geom::Point;
 
     let on = RenderOptions { background: Some([255, 255, 255, 255]), highlight_substitutions: true, ..Default::default() };
     assert!(on.highlight_substituted_fonts, "on by default");
@@ -42,9 +42,9 @@ fn is_opentype_alternate_marks_ligatures_and_forms() {
 
 #[test]
 fn highlight_alternate_glyphs_paints_pink_behind_a_ligature() {
+    use craft_geom::Point;
     use vectorcraft_doc::text::{CharStyle, TextObject};
     use vectorcraft_doc::{Node, NodeKind};
-    use vectorcraft_geom::Point;
 
     // Source Serif 4 ships with standard ligatures for "fi".
     let mut d = Document::new(200.0, 100.0);
@@ -97,7 +97,7 @@ fn arabic_style(test: &str) -> Option<vectorcraft_doc::text::CharStyle> {
 }
 
 fn text(s: &str, style: vectorcraft_doc::text::CharStyle) -> vectorcraft_doc::text::TextObject {
-    vectorcraft_doc::text::TextObject::point(vectorcraft_geom::Point::ZERO, s, style)
+    vectorcraft_doc::text::TextObject::point(craft_geom::Point::ZERO, s, style)
 }
 
 /// The glyphs of `t` by cluster, as the layout shapes them.

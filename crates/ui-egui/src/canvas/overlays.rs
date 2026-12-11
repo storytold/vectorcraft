@@ -25,17 +25,18 @@ const TIP: PartKey = PartKey::new("tip");
 const CHIP: f32 = 5.0;
 const CHIP_RIM: f32 = 6.0;
 const CHIP_RING: f32 = 8.0;
-/// Where the Selection tool's rule badge sits from the pointer, in points.
-const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
+/// Where the Selection tool's rule badge and the loaded place cursor's file sit from the pointer, in points.
+pub(super) const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
 
 /// Shows `overlays` (the session's list, read after the tool host ran) over `extra` (the thread and gap overlays),
 /// on the canvas of `space`. The extras lie under the tool's own marks.
 pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, overlays: &[Overlay], extra: &[Overlay]) {
     let rect = space.view.rect;
-    let options = super::selection::path_options(&app.session.prefs);
+    let options = super::selection::path_options(&app.session.prefs, app.session.tool_id());
     let quiet = tool_adapter::in_gesture(app, ui.ctx()) || tool_adapter::view_tool_held(app);
     let lists = [extra, overlays];
-    for (i, o) in extra.iter().chain(overlays).enumerate() {
+    // Only the overlays that are controls get a child `Ui`: a list of 10,000 path marks makes none.
+    for (i, o) in extra.iter().chain(overlays).enumerate().filter(|(_, o)| is_control(o)) {
         ui.push_id(("tool-control", i), |ui| show_control(ui, rect, o));
     }
     for (i, list) in lists.into_iter().enumerate() {
@@ -46,6 +47,26 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     ui.push_id("tool-tips", |ui| {
         HoverTips { common: Common::new(), lists, quiet }.show_at(ui, rect);
     });
+}
+
+/// Whether `o` is shown as a framework control of its own ([`show_control`]) rather than painted by [`ToolMarks`].
+fn is_control(o: &Overlay) -> bool {
+    match o {
+        Overlay::Marquee(_) | Overlay::SelectionMarquee { .. } | Overlay::SharedPath { .. } | Overlay::Outlines { .. } | Overlay::Distance { .. } => {
+            true
+        }
+        Overlay::Path { .. }
+        | Overlay::Line { .. }
+        | Overlay::Anchor { .. }
+        | Overlay::CurvePoint { .. }
+        | Overlay::Handle { .. }
+        | Overlay::Label { .. }
+        | Overlay::Measure { .. }
+        | Overlay::Highlight { .. }
+        | Overlay::Swatch { .. }
+        | Overlay::GridLine { .. }
+        | Overlay::HoverText { .. } => false,
+    }
 }
 
 /// The framework control `o` stands for, if it is one: a marquee, a settled outline, a set of outlines or a distance.
@@ -97,7 +118,7 @@ fn badge_rule(enclosed: bool) -> (String, String) {
 }
 
 /// Where the rule badge of a marquee whose pointer is at `pointer` is placed: beside it, kept inside the canvas.
-fn badge_at(view: &CanvasView, pointer: vectorcraft_geom::Point) -> Pos2 {
+fn badge_at(view: &CanvasView, pointer: craft_geom::Point) -> Pos2 {
     let wanted = view.to_screen(pointer) + BADGE_OFFSET;
     let rect = view.rect;
     Pos2::new(wanted.x.clamp(rect.min.x, rect.max.x), wanted.y.clamp(rect.min.y, rect.max.y))
@@ -126,8 +147,10 @@ pub struct ToolMarksStyle {
     /// Around a measure's text.
     pad: Vec2,
     radius: CornerRadius,
-    /// A direction handle's end radius when the preferences give no anchor size.
-    handle: f32,
+    /// The theme's small handle end: a handle end's side when the preferences give no anchor size.
+    small: f32,
+    /// The theme's large handle end: Large handle ends are bigger than the anchors as this is than `small`.
+    large: f32,
 }
 
 /// The marks a tool draws over the document: paths, lines, anchors, handles, labels, highlights, measures and stop
@@ -160,7 +183,8 @@ impl Component for ToolMarks<'_> {
             accent: cx.color(tokens.color.accent.solid),
             pad: Vec2::new(tokens.space.pad.control, tokens.space.gap.tight),
             radius: UiTokens::corner(tokens.shape.radius.control),
-            handle: tokens.space.gap.tight,
+            small: tokens.size.handle.sm,
+            large: cx.handle().side,
         }
     }
 
@@ -278,13 +302,13 @@ fn stroke_run(
 /// The part inside `clip` of the screen line that `view` draws from document point `a` to `b`, with how far along the
 /// whole line that part starts, in points. The line is clipped in `f64`, so a line millions of points long keeps its
 /// part on the canvas. None when no part of it is inside `clip`, or when an end does not map to a finite point.
-fn visible_run(view: &CanvasView, a: vectorcraft_geom::Point, b: vectorcraft_geom::Point, clip: ScreenRect) -> Option<([Pos2; 2], f64)> {
+fn visible_run(view: &CanvasView, a: craft_geom::Point, b: craft_geom::Point, clip: ScreenRect) -> Option<([Pos2; 2], f64)> {
     let affine = view.affine();
     let (a, b) = (affine * a, affine * b);
     if !(a.is_finite() && b.is_finite()) {
         return None;
     }
-    let screen = |p: vectorcraft_geom::Point| Pos2::new(p.x as f32, p.y as f32);
+    let screen = |p: craft_geom::Point| Pos2::new(p.x as f32, p.y as f32);
     // Halved, so ends near the largest `f64` do not overflow.
     let half = b.to_vec2() * 0.5 - a.to_vec2() * 0.5;
     let length = half.hypot();
@@ -297,9 +321,9 @@ fn visible_run(view: &CanvasView, a: vectorcraft_geom::Point, b: vectorcraft_geo
     // precision when the line's ends are far off.
     // That point is found from the line's distance to the middle, taken from the cross product of its ends, so a line
     // whose ends are far off and not on one diagonal keeps its place on the canvas.
-    let c = vectorcraft_geom::Point::new(f64::from(clip.center().x), f64::from(clip.center().y));
+    let c = craft_geom::Point::new(f64::from(clip.center().x), f64::from(clip.center().y));
     let offset = (half.cross(c.to_vec2()) + 2.0 * exact_cross(a.to_vec2() * 0.5, b.to_vec2() * 0.5)) / length;
-    let origin = if offset.is_finite() { c - vectorcraft_geom::Vec2::new(-u.y, u.x) * offset } else { a + u * (c - a).dot(u) };
+    let origin = if offset.is_finite() { c - craft_geom::Vec2::new(-u.y, u.x) * offset } else { a + u * (c - a).dot(u) };
     let (mut s0, mut s1) = ((a - origin).dot(u), (b - origin).dot(u));
     let start = s0;
     let axes = [(origin.x, u.x, f64::from(clip.left()), f64::from(clip.right())), (origin.y, u.y, f64::from(clip.top()), f64::from(clip.bottom()))];
@@ -322,7 +346,7 @@ fn visible_run(view: &CanvasView, a: vectorcraft_geom::Point, b: vectorcraft_geo
 
 /// `p.x * q.y - p.y * q.x`, with the rounding error of the second product added back (Kahan's method), so two far-off
 /// points whose products nearly cancel keep the small difference between them.
-fn exact_cross(p: vectorcraft_geom::Vec2, q: vectorcraft_geom::Vec2) -> f64 {
+fn exact_cross(p: craft_geom::Vec2, q: craft_geom::Vec2) -> f64 {
     let w = p.y * q.x;
     let error = (-p.y).mul_add(q.x, w);
     p.x.mul_add(q.y, -w) + error
@@ -346,12 +370,13 @@ fn marker(draw: &Draw<'_>, shape: &PaintShape, color: DataColor, filled: bool) {
     }
 }
 
-/// A direction handle's end at `c`: a solid dot, a hollow one or a larger solid one.
+/// A direction handle's end at `c`: a solid dot, a hollow one or a larger solid one, sized with the anchors
+/// ([`handle_end_side`](super::selection::handle_end_side)).
 fn handle_end(draw: &Draw<'_>, c: Pos2, color: DataColor, options: &PathOptionsSettings, style: &ToolMarksStyle) {
-    let r = options.anchor_size.map_or(style.handle, |size| size / 2.0);
+    let anchor = options.anchor_size.unwrap_or(style.small);
+    let r = super::selection::handle_end_side(options.handles, anchor, style.small, style.large) / 2.0;
     match options.handles {
         HandleStyle::Hollow => marker(draw, &PaintShape::Circle(c, r), color, false),
-        HandleStyle::Large => draw.data_fill(&PaintShape::Circle(c, r * 1.5), color),
         _ => draw.data_fill(&PaintShape::Circle(c, r), color),
     }
 }

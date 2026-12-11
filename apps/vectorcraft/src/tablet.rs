@@ -41,7 +41,7 @@
 //! the rotation's range is 0°, and an axis a pen lacks reads nothing.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use craft::behavior::PointerSample;
 use craft::ui::runtime::pen::PenSource;
@@ -189,6 +189,8 @@ enum Update {
 struct Pens {
     devices: HashMap<u16, Device>,
     last: HashMap<u16, [Option<f32>; 5]>,
+    /// The pens an event has come from, for the log.
+    heard: HashSet<u16>,
 }
 
 impl Pens {
@@ -197,8 +199,35 @@ impl Pens {
     /// same id starts without them.
     fn set_devices(&mut self, devices: impl IntoIterator<Item = Device>) {
         let devices: HashMap<u16, Device> = devices.into_iter().take(MAX_DEVICES).map(|d| (d.id, d)).collect();
-        self.last.retain(|id, _| devices.get(id).is_some_and(|d| self.devices.get(id) == Some(d)));
+        let unchanged = |id: &u16| devices.get(id).is_some_and(|d| self.devices.get(id) == Some(d));
+        self.last.retain(|id, _| unchanged(id));
+        self.heard.retain(|id| unchanged(id));
         self.devices = devices;
+    }
+
+    /// The names of the pens listed, by device id, for the log.
+    fn pen_names(&self) -> Vec<&str> {
+        let mut pens: Vec<&Device> = self.devices.values().filter(|d| d.is_pen()).collect();
+        pens.sort_by_key(|d| d.id);
+        pens.into_iter().map(|d| d.name.as_str()).collect()
+    }
+
+    /// The pens listed, as the log line says it: under XWayland on a Wayland session this tells
+    /// whether XWayland lists the pen at all (#5622).
+    fn summary(&self) -> String {
+        let names = self.pen_names();
+        if names.is_empty() {
+            "the X server lists no pen (a pointer device with an \"Abs Pressure\" valuator): a pen draws at full pressure".to_string()
+        } else {
+            format!("pens listed: {}", names.join(", "))
+        }
+    }
+
+    /// The name of pen `id` when this is the first event from it since it was listed, for the log:
+    /// it tells whether the pen's events reach the app at all.
+    fn first_event(&mut self, id: u16) -> Option<&str> {
+        let device = self.devices.get(&id).filter(|d| d.is_pen())?;
+        self.heard.insert(id).then_some(device.name.as_str())
     }
 
     /// A raw motion or button event of device `id`, with the valuators that changed.
@@ -231,6 +260,9 @@ impl Pens {
     /// A raw event as the X server sends it: its valuator mask and the values of the valuators
     /// set in it. A pen's sample or another pointer's `None` goes into `pen`.
     fn raw_event(&mut self, pen: &PenSource, id: u16, mask: &[u32], values: &[f64]) {
+        if let Some(name) = self.first_event(id) {
+            log::info!("tablet: events arrive from the pen {name:?}");
+        }
         if let Update::Set(sample) = self.handle(id, valuators(mask, values)) {
             pen.set(sample);
         }
@@ -304,6 +336,7 @@ mod x11 {
             .map_err(|e| format!("XISelectEvents failed: {e}"))?;
         let mut pens = Pens::default();
         pens.set_devices(query_devices(&conn));
+        log::info!("tablet: {}", pens.summary());
         std::thread::Builder::new()
             .name("vectorcraft-tablet-x11".into())
             .spawn(move || run(&conn, &mut pens, &pen))
@@ -321,7 +354,14 @@ mod x11 {
                     let values: Vec<f64> = e.axisvalues.iter().map(|v| fp3232(v.integral, v.frac)).collect();
                     pens.raw_event(pen, e.deviceid, &e.valuator_mask, &values);
                 }
-                Event::XinputHierarchy(_) | Event::XinputDeviceChanged(_) => pens.set_devices(query_devices(conn)),
+                Event::XinputHierarchy(_) | Event::XinputDeviceChanged(_) => {
+                    let before = pens.summary();
+                    pens.set_devices(query_devices(conn));
+                    let after = pens.summary();
+                    if after != before {
+                        log::info!("tablet: {after}");
+                    }
+                }
                 _ => {}
             }
         }
@@ -621,6 +661,31 @@ mod tests {
             panic!("the pen gave no pressure")
         };
         assert!(s.pressure < 0.001, "{}", s.pressure);
+    }
+
+    /// #5622: the log names the pens the X server lists (XWayland's included) and the first event
+    /// from each, once, again after the pen is listed anew, and never for a mouse.
+    #[test]
+    fn the_log_names_the_pens_listed_and_the_first_event_from_each() {
+        let stylus = Device::new(11, "xwayland-tablet stylus:16", Some("xwayland-tablet stylus"), pen_valuators());
+        let eraser = Device::new(12, "xwayland-tablet eraser:16", Some("xwayland-tablet eraser"), pen_valuators());
+        let mut pens = Pens::default();
+        assert!(pens.summary().contains("lists no pen"), "{}", pens.summary());
+        pens.set_devices([eraser.clone(), mouse(4), stylus.clone()]);
+        assert_eq!(pens.summary(), "pens listed: xwayland-tablet stylus:16, xwayland-tablet eraser:16");
+        assert_eq!(pens.first_event(11), Some("xwayland-tablet stylus:16"));
+        assert_eq!(pens.first_event(11), None, "once");
+        assert_eq!(pens.first_event(4), None, "a mouse");
+        assert_eq!(pens.first_event(99), None, "a device not listed");
+        // Listed again unchanged: still heard. Another device under the same id: heard anew.
+        pens.set_devices([eraser.clone(), mouse(4), stylus]);
+        assert_eq!(pens.first_event(11), None);
+        pens.set_devices([eraser, mouse(4), pen(11)]);
+        assert_eq!(pens.first_event(11), Some("Wacom Intuos Pro M Pen stylus"));
+        // The events go into the feed as before.
+        let source = PenSource::default();
+        pens.raw_event(&source, 12, &[0b100], &[65535.0]);
+        assert_eq!(source.current().map(|s| (s.eraser, s.pressure)), Some((true, 1.0)));
     }
 
     #[test]

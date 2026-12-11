@@ -8,8 +8,8 @@ use super::{
     Action, Arc, BezPath, CLICK_TOL_PX, Cursor, Document, EDGE_NAME, FACE_NAME, FillRule, Mods, Node, NodeId, Overlay, Point, PointerEvent,
     PointerKind, Rect, Tool, ToolContext, ToolKey, Value, color_swatches, json, json_ids, path_contains, pick_swatch, plain, swatch_chips,
 };
+use craft_pathops as po;
 use vectorcraft_color::Paint;
-use vectorcraft_pathops as po;
 
 // ---------- Live Paint Bucket ----------
 
@@ -340,7 +340,7 @@ fn made_leaves(doc: &Document, roots: &[NodeId]) -> LpMade {
 fn made_face_fill(made: &LpMade, p: Point) -> Paint {
     let holds = |l: &Node| {
         node_outline(l).is_some_and(|(path, rule)| {
-            let closed = vectorcraft_geom::PathData::new(path.subpaths.into_iter().filter(|sp| sp.closed && sp.anchors.len() >= 2).collect());
+            let closed = craft_geom::PathData::new(path.subpaths.into_iter().filter(|sp| sp.closed && sp.anchors.len() >= 2).collect());
             !closed.is_empty() && path_contains(&closed, rule, p)
         })
     };
@@ -1082,7 +1082,7 @@ fn lp_parts_in(cx: &ToolContext, r: Rect, faces: bool, edges: bool) -> Vec<NodeI
             let Some(pd) = c.path_data() else { continue };
             let face = faces && c.name.as_deref() == Some(FACE_NAME);
             let edge = edges && c.name.as_deref() == Some(EDGE_NAME);
-            let touched = vectorcraft_geom::hit::intersects_rect(pd, r) || (face && path_contains(pd, FillRule::NonZero, r.center()));
+            let touched = craft_geom::hit::intersects_rect(pd, r) || (face && path_contains(pd, FillRule::NonZero, r.center()));
             if (face || edge) && touched {
                 out.push(c.id);
             }

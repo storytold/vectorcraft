@@ -658,7 +658,7 @@ impl<'a> Reader<'a> {
             self.unsupported.insert(what.into());
             return Ok(None);
         }
-        let path = vectorcraft_geom::shapes::rectangle(bounds);
+        let path = craft_geom::shapes::rectangle(bounds);
         let gs = self.gs.clone();
         let node = self.new_node(NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false }, &gs);
         let id = node.id;

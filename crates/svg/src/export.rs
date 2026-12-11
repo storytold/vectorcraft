@@ -5,14 +5,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use craft_geom::shapes::KAPPA;
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject,
 };
 use vectorcraft_doc::{CharStyle, ImageBlob, Justify};
 use vectorcraft_effects::stroke::{self, Written, WrittenShape};
-use vectorcraft_geom::shapes::KAPPA;
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath};
 
 use vectorcraft_text::{FontDb, FontFace};
 
@@ -85,9 +85,8 @@ fn physical_num(v: f64) -> String {
         return "0".into();
     }
     let leading_zeros = (-v.log10().floor() as i32).max(0);
-    let decimals = (leading_zeros + 3).clamp(3, 14) as u8;
-    let s = fmt_num(v, decimals);
-    if s == "0" && v > 0.0 { format!("{v:.16}").trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+    let decimals = (leading_zeros + 3).max(3);
+    if decimals > 14 { format!("{v:e}") } else { fmt_num(v, decimals as u8) }
 }
 
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
@@ -186,7 +185,9 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
             .join(nl);
         svg.doctype_internal("svg", &entities, nl);
     }
-    let (ww, hh) = (w.num(rect.width()), w.num(rect.height()));
+    // A positive pixel size that the chosen decimals round to 0 is written with enough digits to stay positive.
+    let nonzero = |v: f64, s: String| if v > 0.0 && s == "0" { physical_num(v) } else { s };
+    let (ww, hh) = (nonzero(rect.width(), w.num(rect.width())), nonzero(rect.height(), w.num(rect.height())));
     let mut root = svg.root().attr("xmlns:xlink", "http://www.w3.org/1999/xlink");
     for (ns, prefix) in &w.foreign_ns {
         root = root.attr(&format!("xmlns:{prefix}"), ns);
@@ -195,7 +196,13 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         root = root.attr("version", "1.2").attr("baseProfile", "tiny");
     }
     if !opts.responsive {
-        if let Some((unit, suffix)) = doc.units.svg_unit().and_then(|u| Some((u, u.svg_suffix()?))) {
+        // Explicit SVG Options override the document unit; absence keeps its native save behavior.
+        if let Some(unit) = opts.units {
+            // Pixels are written bare at one per point.
+            let (width, height) =
+                (nonzero(rect.width(), unit.length(rect.width(), opts.decimals)), nonzero(rect.height(), unit.length(rect.height(), opts.decimals)));
+            root = root.attr("width", &width).attr("height", &height);
+        } else if let Some((unit, suffix)) = doc.units.svg_unit().and_then(|u| Some((u, u.svg_suffix()?))) {
             let w_val = physical_num(unit.from_pt(rect.width()));
             let h_val = physical_num(unit.from_pt(rect.height()));
             root = root.attr("width", format_args!("{w_val}{suffix}")).attr("height", format_args!("{h_val}{suffix}"));
@@ -203,9 +210,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
             root = root.attr("width", &ww).attr("height", &hh);
         }
     }
-    let vb_w = if rect.width() > 0.0 && ww == "0" { physical_num(rect.width()) } else { ww.clone() };
-    let vb_h = if rect.height() > 0.0 && hh == "0" { physical_num(rect.height()) } else { hh.clone() };
-    root.attr("viewBox", format_args!("0 0 {vb_w} {vb_h}")).open();
+    root.attr("viewBox", format_args!("0 0 {ww} {hh}")).open();
     let mut out = svg.as_str().to_string();
     out.push_str(nl);
     let css = opts.styling == Styling::InternalCss && !w.classes.is_empty();

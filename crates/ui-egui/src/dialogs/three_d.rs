@@ -197,9 +197,11 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
     let footer_effect = effect.clone();
     // The canvas of the current window: the gizmo and the droppers work there while the dialog is open.
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
-    // At the window's right edge from the canvas's top, where the 3D panel docks, so the dialog leaves the art the
-    // gizmo turns in view.
-    let beside = app.canvas_view().map(|v| egui::pos2(ctx.content_rect().right(), v.rect.top()));
+    // At the window's end edge from the canvas's top (the right edge, or the left one in a right-to-left interface),
+    // where the 3D panel docks, so the dialog leaves the art the gizmo turns in view.
+    let rtl = app.ui_direction().is_rtl();
+    let (edge, align) = if rtl { (ctx.content_rect().left(), egui::Align2::LEFT_TOP) } else { (ctx.content_rect().right(), egui::Align2::RIGHT_TOP) };
+    let beside = app.canvas_view().map(|v| egui::pos2(edge, v.rect.top()));
     let dialog = HostedParamDialog::new(&ctx, "effect.dialog", fields, move |f| {
         let rows = revolve::params(&read(&build_data), f, Place::Dialog);
         let reset = revolve::reset_all_button(&footer_effect, f).or_else(|| super::three_d_classic::map_done_button(f));
@@ -210,9 +212,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
             None => dialog,
         };
         let dialog = match beside {
-            Some(corner) => {
-                dialog.shaped(move |d| d.overlay(|o| o.place(OverlayPlace::Float(FloatPlace::corner_at(corner, egui::Align2::RIGHT_TOP)))))
-            }
+            Some(corner) => dialog.shaped(move |d| d.overlay(|o| o.place(OverlayPlace::Float(FloatPlace::corner_at(corner, align))))),
             None => dialog,
         };
         match canvas {
@@ -755,6 +755,30 @@ mod drawing_tests {
     }
 
     #[test]
+    fn three_d_ownership_new_graphics_context_rolls_back_the_old_preview_and_keeps_the_new_opening() {
+        let (mut app, original) = drawing();
+        open_effect(&mut app, true);
+        frame(&mut app);
+        assert_eq!(applied(&app, original), [EXTRUDE]);
+
+        app.adopt_context(&crate::testing::ui_context());
+        frame(&mut app);
+        assert!(!app.session.in_interaction(), "the old context's 3D preview is still running");
+        assert!(app.three_d_dialog.is_none());
+        assert!(applied(&app, original).is_empty());
+
+        open_effect(&mut app, true);
+        frame(&mut app);
+        assert!(app.three_d_dialog.is_some(), "the old opening's Cancel removed the new opening");
+        assert_eq!(applied(&app, original), [EXTRUDE]);
+        let history = app.session.active().unwrap().history.undo.len();
+        hold_ok(&app);
+        frame(&mut app);
+        assert_eq!(applied(&app, original), [EXTRUDE]);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), history + 1);
+    }
+
+    #[test]
     fn three_d_ownership_ok_refuses_the_reloaded_drawing() {
         let (mut app, original) = drawing();
         app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
@@ -781,5 +805,36 @@ mod drawing_tests {
         hold_ok(&app);
         frame(&mut app);
         assert_eq!(applied(&app, original), [EXTRUDE]);
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::tests_support::ThreeD;
+    use super::*;
+    use serde_json::json;
+
+    /// The dialog opens at the window's end edge, where the 3D panel docks: the right edge, or the left one in a
+    /// right-to-left interface.
+    #[test]
+    fn the_dialog_opens_at_the_end_edge_of_the_window() {
+        for rtl in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.session.prefs.ui_direction = if rtl { "rtl" } else { "ltr" }.to_owned();
+            app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+            app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+            let mut h = ThreeD::new(app);
+            h.settle();
+            h.open(json!({"effect": vectorcraft_effects::EXTRUDE, "item": null}));
+            h.settle();
+            let window = h.fixture.ctx().content_rect();
+            let (ok, cancel) = (h.target("OK").rect, h.target("Cancel").rect);
+            let middle = window.center().x;
+            if rtl {
+                assert!(ok.right() < middle && cancel.right() < middle, "rtl: OK {ok:?} and Cancel {cancel:?} are in the left half of {window:?}");
+            } else {
+                assert!(ok.left() > middle && cancel.left() > middle, "ltr: OK {ok:?} and Cancel {cancel:?} are in the right half of {window:?}");
+            }
+        }
     }
 }

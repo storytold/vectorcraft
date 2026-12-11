@@ -510,7 +510,7 @@ fn all_on_artboard(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Is `n` on the artboard at `r`, as All on Active Artboard takes it: its geometric bounds (a
 /// symbol instance's measured by its art) overlap the artboard, or its center is on it.
-pub(crate) fn on_artboard(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, r: vectorcraft_geom::Rect) -> bool {
+pub(crate) fn on_artboard(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, r: craft_geom::Rect) -> bool {
     n.geometric_bounds_with(symbols).is_some_and(|b| b.intersect(r).area() > 0.0 || vectorcraft_doc::artboard_holds(r, b.center()))
 }
 
@@ -969,14 +969,15 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
         // A path selected as a whole has every anchor selected: toggle and add start from them all,
         // but only when no partial anchor selection is active and only on a single isolated object.
         // A toggle on a path inside a selected group selects the path itself in the group's place,
-        // beside the group's other objects, and starts from all its anchors. A toggle on a group
+        // beside the group's other objects, and starts from all its anchors, unless some of its own
+        // anchors are already selected: then only the clicked anchors change. A toggle on a group
         // member that is itself selected whole (as an earlier toggle in the group leaves the other
         // members) starts from all its anchors whatever else is selected.
         let toggle = mode == "toggle";
         let inside = toggle && sel.expand_to(d, id);
         let own = sel.contains(id) && sel.partial(id).is_none();
         let in_group = || d.ancestry(id).is_some_and(|c| c.len() >= 2 && d.node(c[c.len() - 2]).is_some_and(|n| !n.is_layer()));
-        let whole = inside || (own && ((sel.anchors.is_empty() && sel.objects.len() <= 1) || (toggle && in_group())));
+        let whole = (inside && sel.partial(id).is_none()) || (own && ((sel.anchors.is_empty() && sel.objects.len() <= 1) || (toggle && in_group())));
         sel.add(id);
         // A segment pick's endpoints aren't selected anchors: start from none of them.
         if sel.segments.remove(&id).is_some() {
@@ -1034,8 +1035,7 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
     }
     let mut members = Members::of(sel);
     for (id, refs) in items {
-        // A segment pick's endpoints aren't selected anchors: start from none of them.
-        let segment_pick = sel.segments.remove(&id).is_some();
+        let endpoints = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, "select.anchorsMany").ok());
         let all: BTreeSet<AnchorRef> =
             d.node(id).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, i, _)| (s, i)).collect()).unwrap_or_default();
         // Anything but a path is selected, toggled or deselected as a whole.
@@ -1049,8 +1049,10 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
         }
         // From the anchors selected now (all of them for a path selected as a whole).
         let now = match sel.partial(id) {
-            _ if segment_pick => BTreeSet::new(),
-            Some(a) => a.clone(),
+            Some(a) => match &endpoints {
+                Some(endpoints) => a.difference(endpoints).copied().collect(),
+                None => a.clone(),
+            },
             None if members.contains(id) => all.clone(),
             None => BTreeSet::new(),
         };

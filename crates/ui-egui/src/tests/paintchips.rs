@@ -78,6 +78,56 @@ fn the_properties_panel_has_the_control_bars_fill_and_stroke() {
     assert_eq!(panel.app().session.doc().unwrap().history.undo.last().unwrap().label, "Fill Color");
 }
 
+/// The fill's gradient stop colors, or `None` when the fill is not a gradient.
+fn fill_stops(app: &VectorcraftApp) -> Option<Vec<String>> {
+    match panels::current_paints(app).0 {
+        vectorcraft_color::Paint::Gradient(g) => Some(g.gradient.stops.iter().map(|s| s.color.to_hex()).collect()),
+        _ => None,
+    }
+}
+
+/// On a gradient fill the Fill chip opens the Gradient panel on its stops: a stop picked there is the one the mixer
+/// recolors, and the gradient keeps its other stop. Opening and closing the popover changes nothing.
+#[test]
+fn a_gradient_fills_chip_edits_its_stops() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let mut panel = Panel::new(app, panels::properties::show);
+    panel.click("Fill");
+    assert!(panel.shows("Color stop 2 of 2"), "the gradient's stops");
+    assert!(!panel.shows(RED), "not the swatches");
+    panel.click_at(outside());
+    assert!(!panel.shows("Color stop 2 of 2"), "closed");
+    assert_eq!(fill_stops(&panel.app()), Some(vec!["#ff0000".to_string(), "#0000ff".to_string()]));
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo, "no step for opening and closing it");
+
+    panel.click("Fill");
+    panel.click("Color stop 2 of 2");
+    assert_eq!(panel.app().session.shown_stop(), Some(1));
+    panel.click("Color Mixer (Shift-click the chip)");
+    panel.click("Black");
+    assert_eq!(fill_stops(&panel.app()), Some(vec!["#ff0000".to_string(), "#000000".to_string()]), "the second stop takes the color");
+    // The toggle still reaches the swatches.
+    panel.click("Swatches");
+    assert!(panel.shows(RED));
+}
+
+/// A solid fill's chip still opens the swatches; its Gradient view applies a gradient only when asked.
+#[test]
+fn a_solid_fills_chip_opens_the_swatches() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    let mut panel = Panel::new(app, panels::properties::show);
+    panel.click("Fill");
+    assert!(panel.shows(RED));
+    panel.click("Gradient");
+    assert_eq!(fill_hex(&panel.app()), "#336699", "showing the Gradient panel changes no paint");
+}
+
 #[test]
 fn the_transform_link_opens_the_transform_panel() {
     let mut app = app();

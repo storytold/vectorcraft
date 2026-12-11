@@ -672,8 +672,8 @@ fn thumbnail(doc: &Document, art: &Node) -> egui::ColorImage {
         static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
     }
     RENDERER
-        .with(|r| r.borrow_mut().render_node_thumbnail(doc, art, PREVIEW_PX, Some([255, 255, 255, 255])))
-        .map_or_else(blank, |img| crate::canvas::color_image(&img))
+        .with(|r| r.borrow_mut().render_node_thumbnail_words(doc, art, PREVIEW_PX, Some([255, 255, 255, 255])))
+        .map_or_else(blank, crate::canvas::color_image_owned)
 }
 
 /// The designs among `selection`'s rows.
@@ -907,6 +907,18 @@ mod tests {
     fn select_graph(app: &mut VectorcraftApp, kind: &str) {
         let g = app.run("graph.create", json!({"type": kind, "x": 100, "y": 100, "width": 200, "height": 100})).unwrap()["id"].as_u64().unwrap();
         app.run("select.set", json!({"ids": [g]})).unwrap();
+    }
+
+    /// A design's preview holds the pixels it was rendered into.
+    #[test]
+    fn a_designs_preview_is_handed_to_its_image_without_a_copy() {
+        let (app, _ctx) = app_with_design();
+        let doc = &app.session.active().unwrap().doc;
+        let design = doc.graph_designs.first().expect("the new design");
+        crate::canvas::clear_handed_over();
+        let image = super::thumbnail(doc, &design.art);
+        assert_eq!(image.size, [super::PREVIEW_PX as usize; 2], "the preview's size");
+        crate::canvas::assert_handed_over(&image, "the design's preview");
     }
 
     /// The open dialog's fields, as automation lists them.

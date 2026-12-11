@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect};
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect};
 
 use super::*;
 use crate::{Bevel, BevelProfile, BevelShape, Edge};

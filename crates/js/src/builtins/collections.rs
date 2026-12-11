@@ -250,7 +250,7 @@ fn fill(interp: &mut Interp, target: ObjId, list: &Value, adder: &str, pairs: bo
 }
 
 /// A new collection object of `class` with `proto`, filled from `args[0]`.
-fn construct(interp: &mut Interp, args: &[Value], constructing: bool, name: &str, class: Class, proto: ObjId) -> JsResult<Value> {
+pub(crate) fn construct(interp: &mut Interp, args: &[Value], constructing: bool, name: &str, class: Class, proto: ObjId) -> JsResult<Value> {
     if !constructing {
         return Err(interp.type_error(&format!("{name} must be called with new")));
     }
@@ -262,6 +262,21 @@ fn construct(interp: &mut Interp, args: &[Value], constructing: bool, name: &str
     };
     fill(interp, o, &arg(args, 0), adder, pairs)?;
     Ok(Value::Object(o))
+}
+
+pub(crate) fn constructor_class(interp: &Interp, proto: ObjId) -> Option<(&'static str, Class)> {
+    let i = &interp.intrinsics.es2015;
+    if proto == i.map_proto {
+        Some(("Map", Class::Map(Box::default())))
+    } else if proto == i.set_proto {
+        Some(("Set", Class::Set(Box::default())))
+    } else if proto == i.weak_map_proto {
+        Some(("WeakMap", Class::WeakMap(Box::default())))
+    } else if proto == i.weak_set_proto {
+        Some(("WeakSet", Class::WeakSet(Box::default())))
+    } else {
+        None
+    }
 }
 
 fn map_ctor(interp: &mut Interp, _: Value, args: &[Value], constructing: bool) -> JsResult<Value> {

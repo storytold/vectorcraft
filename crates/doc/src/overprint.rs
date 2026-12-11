@@ -242,16 +242,24 @@ pub fn refuses_colorize(n: &Node, images: &BTreeMap<String, ImageBlob>) -> bool 
 /// overprints that way too. A colorized image's color is not a fill row, so the whole node
 /// overprints or none of it does.
 pub fn image_overprints_whole(n: &Node, discard_white: &DiscardWhite, images: &BTreeMap<String, ImageBlob>) -> bool {
-    let row = |i: &crate::AppearanceItem| match i {
-        crate::AppearanceItem::Fill(l) => darkens(l.overprint, l.blend, &l.paint, discard_white),
-        crate::AppearanceItem::Stroke(l) => darkens(l.overprint, l.blend, &l.paint, discard_white),
-    };
     let paints_past = n.appearance.effects.iter().any(|e| e.visible && !reshapes_only(&e.id));
     n.colorize_overprints()
         && n.extras().colorize.as_deref().is_some_and(|p| darkens(true, n.blend, p, discard_white))
         && !paints_past
-        && n.appearance.items.iter().filter(|i| image_row_draws(i)).all(row)
+        && image_rows_overprint(n, discard_white)
         && !refuses_colorize(n, images)
+}
+
+/// Whether each fill and stroke row of image `n` that draws ([`image_row_draws`]) overprints with
+/// the Normal blend and is not a white `discard_white` knocks out. One that knocks out keeps the
+/// whole image from overprinting ([`image_overprints_whole`]), also after the rows become paths of
+/// their own.
+pub fn image_rows_overprint(n: &Node, discard_white: &DiscardWhite) -> bool {
+    let row = |i: &crate::AppearanceItem| match i {
+        crate::AppearanceItem::Fill(l) => darkens(l.overprint, l.blend, &l.paint, discard_white),
+        crate::AppearanceItem::Stroke(l) => darkens(l.overprint, l.blend, &l.paint, discard_white),
+    };
+    n.appearance.items.iter().filter(|i| image_row_draws(i)).all(row)
 }
 
 /// Draw the overprinting fills and strokes of `a`'s subtree with Darken (those with a blend
@@ -368,18 +376,29 @@ impl Document {
     }
 }
 
-/// Whether any fill or stroke of `n`'s subtree overprints, characters' too.
-fn overprints_anywhere(n: &Node) -> bool {
+/// Whether any fill or stroke of `n`'s subtree overprints, characters' too, and with `images` an
+/// image's color.
+fn overprints_anywhere(n: &Node, images: bool) -> bool {
     n.appearance.items.iter().any(|i| i.overprint())
-        || n.extras().colorize_overprint
+        || (images && n.extras().colorize_overprint)
         || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
-        || n.children().is_some_and(|c| c.iter().any(|c| overprints_anywhere(c)))
+        || n.children().is_some_and(|c| c.iter().any(|c| overprints_anywhere(c, images)))
 }
 
 /// Stop every fill and stroke of `a`'s subtree overprinting (characters' too), copying only the
 /// nodes on the way to them.
 pub fn clear_overprints(a: &mut Arc<Node>) {
-    if !overprints_anywhere(a) {
+    clear(a, true);
+}
+
+/// [`clear_overprints`] for fills, strokes and characters only: the colors of images keep their
+/// overprint ([`crate::NodeExtras::colorize_overprint`]).
+pub fn clear_paint_overprints(a: &mut Arc<Node>) {
+    clear(a, false);
+}
+
+fn clear(a: &mut Arc<Node>, images: bool) {
+    if !overprints_anywhere(a, images) {
         return;
     }
     let n = Arc::make_mut(a);
@@ -392,11 +411,11 @@ pub fn clear_overprints(a: &mut Arc<Node>) {
         }
     }
     // Also the flag an image keeps after its color is removed.
-    if n.extras().colorize_overprint {
+    if images && n.extras().colorize_overprint {
         n.extras_mut().colorize_overprint = false;
     }
     for c in n.children_mut().into_iter().flatten() {
-        clear_overprints(c);
+        clear(c, images);
     }
 }
 
@@ -404,7 +423,7 @@ pub fn clear_overprints(a: &mut Arc<Node>) {
 mod tests {
     use super::*;
     use crate::{Appearance, CharStyle, TextObject};
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
 
     fn cmyk(c: f32, m: f32, y: f32, k: f32) -> Paint {
         Paint::solid(Color::cmyk(c, m, y, k))
@@ -574,7 +593,7 @@ mod tests {
             key: "pic".into(),
             width: 1,
             height: 1,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link: None,
             placement: Default::default(),
             pixels: None,

@@ -82,6 +82,18 @@ pub fn with_field(module: &str, field: &str) -> Option<String> {
 /// A `vc_run` body returning the input unchanged.
 pub const ECHO: &str = "(i64.or (i64.shl (i64.extend_i32_u (local.get $il)) (i64.const 32)) (i64.extend_i32_u (local.get $in)))";
 
+/// A plug-in that reacts to events ([`crate::events`]): `manifest` (JSON that lists `events`), the
+/// module fields `imports` before the others, a `vc_event` whose body is `handler` (parameters
+/// `$ep $el`, result i32) and a `vc_run` that returns its input.
+pub fn reacting(manifest: &str, imports: &str, handler: &str) -> String {
+    let extra = format!(r#"{imports} (func (export "vc_event") (param $ep i32) (param $el i32) (result i32) {handler})"#);
+    module(manifest, ECHO, &extra, 1)
+}
+
+/// A `vc_event` body that writes the event it is given as an information log line (with
+/// [`HOST_IMPORTS`]) and returns 0.
+pub const LOG_EVENT: &str = "(drop (call $vc_log (i32.const 2) (local.get $ep) (local.get $el))) (i32.const 0)";
+
 /// A plug-in that always returns `output` (whatever it is given).
 pub fn returning(manifest: &str, output: &str) -> String {
     then_returning(manifest, "", output)
@@ -229,6 +241,25 @@ fn given_or(manifest: &str, given: Given, needle: &str, output: &str, otherwise:
 /// The manifest of a test plug-in `id` of `kind` with `params` (a JSON object of specs).
 pub fn manifest(id: &str, kind: &str, params: &str) -> String {
     format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"{kind}","params":{params}}}"#)
+}
+
+/// The manifest of a test live effect `id` without parameters, at the API level that lets it show
+/// an overlay ([`crate::permissions::OVERLAY_API`]).
+pub fn showing_effect(id: &str) -> String {
+    let api = crate::permissions::OVERLAY_API;
+    format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":{api},"params":{{}}}}"#)
+}
+
+/// The permissions a test panel lists ([`panel`]), which installing it has to grant: its panel,
+/// the objects and data it is given, and the commands its answers run.
+pub const PANEL_PERMISSIONS: &str = r#"["ui.panel","doc.read","state","commands"]"#;
+
+/// The manifest of a test panel `id` whose answers may run the commands `allowlist` names (a
+/// non-empty JSON list), asking for `panel_events` (a JSON list).
+pub fn panel(id: &str, allowlist: &str, panel_events: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"panel","api":2,"permissions":{PANEL_PERMISSIONS},"commandAllowlist":{allowlist},"panelEvents":{panel_events},"params":{{}}}}"#
+    )
 }
 
 /// The manifest of a test exporter `id` writing `extensions` (a JSON list) with `params`.

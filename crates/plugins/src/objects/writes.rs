@@ -5,11 +5,11 @@
 
 use std::collections::HashSet;
 
+use craft_geom::Affine;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use vectorcraft_doc::text::{AttrRangeError, INLINE_CHAR};
 use vectorcraft_doc::{CharStyle, Document, JustificationOptions, KinsokuSet, Node, NodeKind, ParaStyle, TextObject, TextRun};
-use vectorcraft_geom::Affine;
 
 use super::{
     MAX_COORD, MAX_INPUT_RUNS, MAX_INPUT_TEXT, MAX_INPUT_TEXT_TOTAL, admit_paint, decode_name, decode_paint, first_difference, out_err,

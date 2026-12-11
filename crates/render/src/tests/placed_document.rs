@@ -1,25 +1,47 @@
 //! Placed documents on screen: drawn from bitmaps made in the background (a placeholder until
 //! then), the same as drawn exactly; exports draw them exactly at once.
 
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
-use vectorcraft_geom::shapes;
 
 use crate::*;
 
 /// Every file reads as a 40×20 artboard filled blue; a file whose bytes start with `loop` also
 /// places itself (the same key) in its middle, one whose bytes start with `cut` also shows an
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
-/// shows a linked red image over its left half (its own Show Images in Outline Mode off), and one
-/// whose bytes start with `bad` can't be read.
+/// shows a linked red image over its left half (its own Show Images in Outline Mode off), one
+/// whose bytes start with `checker` also shows a 2×2 black and white checker image over all of it,
+/// one whose bytes start with `missing-type` also shows type in a family no font has, one whose
+/// bytes start with `plugin` also shows a 20×20 black square at its top left with live-effect
+/// plug-in [`PLACED_PLUGIN`] as its effect, one whose bytes start with `type ` also shows black
+/// 16 pt type in the family named by the rest of its first line, one whose bytes start with
+/// `extrude-low` or `extrude-high` gives the blue a rendered Extrude at that quality, and one whose
+/// bytes start with
+/// `bad` can't be read.
+/// A file starting with `torn` reads as a 400×300 page with a Torn Edges rectangle.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"bad") {
         return None;
     }
+    if bytes.starts_with(b"torn") {
+        let d = Document::new(400.0, 300.0);
+        let appearance = Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0);
+        let mut art = Node::path(NodeId(1), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)), appearance);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "sketch.tornEdges".into(), params: serde_json::json!({}), visible: true });
+        return Some((d, art, Rect::new(0.0, 0.0, 400.0, 300.0)));
+    }
     let mut d = Document::new(40.0, 20.0);
     d.layers.clear();
     let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
-    let mut children = vec![Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), blue))];
+    let mut page = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), blue);
+    for quality in ["low", "high"] {
+        if bytes.starts_with(format!("extrude-{quality}").as_bytes()) {
+            let params = serde_json::json!({"render": {"mode": "rendered", "quality": quality}});
+            page.appearance.effects.push(vectorcraft_doc::Effect { id: vectorcraft_effects::EXTRUDE.into(), params, visible: true });
+        }
+    }
+    let mut children = vec![Arc::new(page)];
     if bytes.starts_with(b"cut") {
         d.images.insert("cut-image".into(), ImageBlob::new("image/png", b"not a PNG: placed document".to_vec()));
         let im = vectorcraft_doc::ImageObject {
@@ -49,6 +71,46 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         };
         children.push(Arc::new(Node::new(NodeId(4), NodeKind::Image(Box::new(im)))));
     }
+    if bytes.starts_with(b"checker") {
+        let raw: Vec<u8> = (0..4).flat_map(|i| if i == 0 || i == 3 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }).collect();
+        let checker =
+            craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).ok()?;
+        let png = craft_image_codecs::encode(&checker, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;
+        d.images.insert("checker-image".into(), ImageBlob::new("image/png", png.to_vec()));
+        let im = vectorcraft_doc::ImageObject {
+            key: "checker-image".into(),
+            width: 2,
+            height: 2,
+            xf: Affine::scale_non_uniform(20.0, 10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        children.push(Arc::new(Node::new(NodeId(5), NodeKind::Image(Box::new(im)))));
+    }
+    if bytes.starts_with(b"missing-type") {
+        use vectorcraft_doc::text::{CharStyle, TextObject};
+        let style = CharStyle { size: 12.0, font_family: "No Such Family".into(), ..Default::default() };
+        let t = TextObject::point(craft_geom::Point::new(2.0, 14.0), "Hamburg", style);
+        children.push(Arc::new(Node::new(NodeId(6), NodeKind::Text(Box::new(t)))));
+    }
+    if bytes.starts_with(b"plugin") {
+        let mut square = Node::path(
+            NodeId(7),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        square.appearance.effects =
+            vec![vectorcraft_doc::Effect { id: format!("plugin.{PLACED_PLUGIN}"), params: serde_json::json!({}), visible: true }];
+        children.push(Arc::new(square));
+    }
+    if let Some(family) = bytes.strip_prefix(b"type ") {
+        use vectorcraft_doc::text::{CharStyle, TextObject};
+        let family = String::from_utf8_lossy(family.split(|&b| b == b'\n').next().unwrap_or_default()).into_owned();
+        let style = CharStyle { size: 16.0, font_family: family, ..Default::default() };
+        let t = TextObject::point(craft_geom::Point::new(2.0, 16.0), "Hamburg", style);
+        children.push(Arc::new(Node::new(NodeId(8), NodeKind::Text(Box::new(t)))));
+    }
     if bytes.starts_with(b"loop") {
         d.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
         let me = PlacedDocument { xf: Affine::translate((10.0, 5.0)) * Affine::scale(0.5), ..p.clone() };
@@ -57,8 +119,11 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     Some((d, Node::new(NodeId(0), NodeKind::Group { children, clip: false }), Rect::new(0.0, 0.0, 40.0, 20.0)))
 }
 
+/// The live-effect plug-in that files read by [`blue_page`] whose bytes start with `plugin` use.
+const PLACED_PLUGIN: &str = "test.render.placed-art";
+
 /// A 100×100 document showing one placed file (`bytes` under `key`) in the box (10, 10)–(90, 50).
-fn doc_with(key: &str, bytes: &[u8]) -> Document {
+pub(crate) fn doc_with(key: &str, bytes: &[u8]) -> Document {
     vectorcraft_doc::placed_document::set_loader(gated_blue_page);
     let mut d = Document::new(100.0, 100.0);
     d.images.insert(key.into(), ImageBlob::new("application/json", bytes.to_vec()));
@@ -147,12 +212,147 @@ fn settle() {
     assert!(!placed_document::busy(), "bitmaps still coming");
 }
 
+/// A draft ([`RenderOptions::three_d_draft`]) draws a placed document's rendered 3D at Low quality,
+/// not from the progressive bitmap made at the effect's own quality.
+#[test]
+fn a_draft_draws_a_placed_documents_3d_at_low_quality() {
+    let _serial = serial();
+    let opts = |progressive: bool, three_d_draft: bool| RenderOptions {
+        background: Some([255, 255, 255, 255]),
+        progressive_placed: progressive,
+        three_d_draft,
+        ..Default::default()
+    };
+    let low = Renderer::new().render(&doc_with("draft-3d-low", b"extrude-low"), 100, 100, Affine::IDENTITY, &opts(false, false)).pixels;
+    let high_doc = doc_with("draft-3d-high", b"extrude-high");
+    let high = Renderer::new().render(&high_doc, 100, 100, Affine::IDENTITY, &opts(false, false)).pixels;
+    assert!(low != high, "Low and High draw differently");
+    let mut r = Renderer::new();
+    r.render(&high_doc, 100, 100, Affine::IDENTITY, &opts(true, false));
+    settle();
+    assert!(r.render(&high_doc, 100, 100, Affine::IDENTITY, &opts(true, false)).pixels != low, "the bitmap does not draw Low");
+    assert!(r.render(&high_doc, 100, 100, Affine::IDENTITY, &opts(true, true)).pixels == low, "a draft draws Low");
+}
+
+/// A draft of a document opened with only a placed document's preview draws its rendered 3D at
+/// Low quality in the frame whose bitmap job first reads the file, not from that bitmap.
+#[test]
+fn a_draft_draws_low_quality_when_its_bitmap_first_reads_the_file() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let low = Renderer::new().render(&doc_with("draft-3d-cold-low", b"extrude-low"), 100, 100, Affine::IDENTITY, &draft_opts(false, false)).pixels;
+    let d = preview_only_doc("draft-3d-cold");
+    placed_document::make_here_for("draft-3d-cold");
+    let drawn = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
+    assert_eq!(placed_document::scheduled("draft-3d-cold"), 1, "the frame asks for the bitmap");
+    assert!(drawn == low, "the draft draws Low");
+}
+
+/// A draft of a placed document known to change in drafts, whose file is no longer kept read,
+/// reads the file again and draws it at Low quality instead of drawing only the preview.
+#[test]
+fn a_draft_reads_a_file_no_longer_kept_again() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let low = Renderer::new().render(&doc_with("draft-3d-evicted-low", b"extrude-low"), 100, 100, Affine::IDENTITY, &draft_opts(false, false)).pixels;
+    let d = preview_only_doc("draft-3d-evicted");
+    placed_document::mark_draft_sensitive("draft-3d-evicted");
+    let drawn = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
+    assert!(drawn == low, "the draft draws Low");
+}
+
+/// A draft whose file cannot be read again tries it once, draws the preview in the later frames of
+/// the same draft without reading the file, and tries again in the next draft.
+#[test]
+fn a_draft_tries_a_file_it_cannot_read_once() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let d = preview_only_doc("draft-3d-missing");
+    placed_document::mark_draft_sensitive("draft-3d-missing");
+    let reads = || MISSING_READS.load(std::sync::atomic::Ordering::SeqCst);
+    let before = reads();
+    let mut r = Renderer::new();
+    let first = r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
+    assert_eq!(reads(), before + 1, "the first draft frame tries the file");
+    let second = r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
+    assert_eq!(reads(), before + 1, "a later frame of the draft does not read it again");
+    assert!(first == second, "both frames draw the preview");
+    Renderer::new().render(&preview_only_doc("draft-3d-other"), 100, 100, Affine::IDENTITY, &draft_opts(false, false));
+    r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true));
+    assert_eq!(reads(), before + 1, "a frame of another document does not end this draft");
+    Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true));
+    assert_eq!(reads(), before + 1, "another renderer drawing the same draft does not read it again");
+    Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(false, false));
+    r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true));
+    assert_eq!(reads(), before + 2, "the next draft tries the file again, after another renderer drew the end");
+}
+
+/// How many times the draft tests tried to read `draft-3d-missing` again.
+static MISSING_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The files the draft tests read again; `draft-3d-missing` cannot be read.
+fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+    if p.key == "draft-3d-missing" {
+        MISSING_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return None;
+    }
+    matches!(p.key.as_str(), "draft-3d-cold" | "draft-3d-evicted").then(|| b"extrude-high".to_vec())
+}
+
+/// Options with a white background, progressive placed documents and a 3D draft as given.
+fn draft_opts(progressive: bool, three_d_draft: bool) -> RenderOptions {
+    RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: progressive, three_d_draft, ..Default::default() }
+}
+
+/// A document showing the placed document under `key` with only a white preview of its file.
+fn preview_only_doc(key: &str) -> Document {
+    let mut d = doc_with(key, b"extrude-high");
+    let white = craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 4])
+        .expect("a 1×1 image");
+    let png = craft_image_codecs::encode(&white, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
+    let mut blob = ImageBlob::new("image/png", png.to_vec());
+    blob.proxy = Some(blob.bytes.clone());
+    d.images.insert(key.into(), blob);
+    d
+}
+
 #[test]
 fn a_placed_document_draws_exactly_with_its_own_art() {
     let d = doc("exact-1");
     let r = render(&d, false);
     assert_eq!(&r.pixel(50, 30)[..3], &[0, 0, 255], "blue inside the box");
     assert_eq!(&r.pixel(95, 95)[..3], &[255, 255, 255], "nothing outside");
+}
+
+/// Two vector placements of one document filter its effect at their own device pixel phases.
+#[test]
+fn placed_vector_art_filters_kept_rasters_at_each_placements_pixel_phase() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "torn-vector-placements";
+    let mut d = Document::new(400.0, 300.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"torn vector placements".to_vec()));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, placed_node(50, key, 400.0, 300.0, Affine::IDENTITY)).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, progressive_placed: false, ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let first = r.render(&d, 1280, 800, view, &opts);
+    assert!(first.pixels.as_chunks::<4>().0.iter().any(|pixel| *pixel != first.pixel(0, 0)), "the view shows the torn edge");
+    assert_eq!(r.pixel_fx.len(), 1);
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    assert!(
+        image.width() > 1280 && image.height() > 800 && f64::from(image.width()) < 200.0 * 64.0,
+        "the placed object keeps a lower-resolution whole-object raster"
+    );
+    let shifted = Affine::translate((0.5 / 64.0, 0.0));
+    d.insert(Some(layer), 1, placed_node(51, key, 400.0, 300.0, shifted)).unwrap();
+    let pixels = r.render(&d, 1280, 800, view, &opts).pixels;
+    assert!(
+        !r.pixel_fx.values().any(|e| Arc::ptr_eq(&image, &e.image)),
+        "the second placement filters at its own phase instead of resampling the first placement's raster"
+    );
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view, &opts).pixels, "the placements match a fresh renderer");
 }
 
 #[test]
@@ -557,6 +757,360 @@ fn on_screen_a_placed_document_shows_a_placeholder_then_its_bitmap() {
     }
 }
 
+/// A group with a whole-object effect drawn while its placed document showed a placeholder
+/// filters its content again with the bitmap after a pan by whole pixels.
+#[test]
+fn a_ready_placed_bitmap_filters_the_whole_object_raster_again_after_a_pan() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut d = Document::new(100.0, 100.0);
+    let key = "whole-object-preview-1";
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"blue whole-object preview".to_vec()));
+    let white = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((280.0, 170.0)) * Affine::scale(0.5));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(white), Arc::new(placed)]);
+    group.appearance.effects =
+        vec![vectorcraft_doc::Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 1, "quality": "draft"}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-290.0, -175.0));
+    let gate = shut_gate();
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let image = &r.pixel_fx.values().next().unwrap().image;
+    assert!(
+        image.width() > 1280 && image.height() > 800 && f64::from(image.width()) < 200.0 * 64.0,
+        "the group keeps a lower-resolution whole-object effect raster"
+    );
+    let placeholder = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    drop(gate);
+    settle();
+    let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(fresh != placeholder, "the ready placed bitmap changes the effect's pixels");
+    let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(pixels == fresh, "a ready placed bitmap filters the content again after a whole-pixel pan");
+}
+
+/// A group with a whole-object effect that holds a placed document's placeholder filters its
+/// content again when Overprint Preview turns on and the view pans by whole pixels before the
+/// bitmap is ready.
+#[test]
+fn overprint_preview_filters_the_whole_object_raster_again_after_a_pan() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut d = Document::new(100.0, 100.0);
+    let key = "whole-object-overprint-preview-1";
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"blue whole-object overprint preview".to_vec()));
+    let white = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((280.0, 170.0)) * Affine::scale(0.5));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(white), Arc::new(placed)]);
+    group.appearance.effects =
+        vec![vectorcraft_doc::Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 1, "quality": "draft"}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, ..Default::default() };
+    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-290.0, -175.0));
+    let gate = shut_gate();
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+    let placeholder = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    let opts = RenderOptions { overprint_preview: true, ..opts };
+    let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(fresh != placeholder, "Overprint Preview draws the placed art before its bitmap is ready");
+    let pixels = r.render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(pixels == fresh, "Overprint Preview filters the content again after a whole-pixel pan");
+    drop(gate);
+    settle();
+}
+
+/// A 100×100 document showing one placed file (`bytes` under `key`) in the box (10, 10)–(90, 50),
+/// in a group with a Gaussian blur.
+fn blurred_placed(key: &str, bytes: &[u8]) -> Document {
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", bytes.to_vec()));
+    let placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(placed)]);
+    group.appearance.effects = vec![vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    d
+}
+
+/// A group with a whole-object effect whose only type is in a placed document filters its content
+/// again when Highlight Substituted Fonts turns off and the view pans by whole pixels.
+#[test]
+fn turning_off_substitution_highlights_filters_a_placed_documents_raster_again_after_a_pan() {
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    let d = blurred_placed("whole-object-highlights-1", b"missing-type whole-object highlights");
+    let on = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, highlight_substitutions: true, ..Default::default() };
+    let off = RenderOptions { highlight_substituted_fonts: false, ..on.clone() };
+    // The first lookup of the missing family catalogs the installed fonts, which changes the font
+    // generation: a frame drawn first does that.
+    Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &on);
+    for _ in 0..5 {
+        let mut r = Renderer::new();
+        let before = vectorcraft_text::layout_inputs();
+        let _ = r.render(&d, 100, 100, Affine::IDENTITY, &on);
+        let view = Affine::translate((4.0, 0.0));
+        let highlighted = Renderer::new().render(&d, 100, 100, view, &on).pixels;
+        let pixels = r.render(&d, 100, 100, view, &off).pixels;
+        let fresh = Renderer::new().render(&d, 100, 100, view, &off).pixels;
+        if before != vectorcraft_text::layout_inputs() {
+            continue;
+        }
+        assert!(fresh != highlighted, "the highlight shows on the placed type");
+        assert!(pixels == fresh, "turning off the highlight filters the content again after a whole-pixel pan");
+        return;
+    }
+    panic!("the fonts changed during all 5 placed document highlight attempts");
+}
+
+/// A group with a whole-object effect that holds a placed document filters its content again when
+/// a plug-in used only in the placed art is installed and the view pans by whole pixels.
+#[test]
+fn installing_a_plugin_used_in_a_placed_document_filters_its_raster_again_after_a_pan() {
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let d = blurred_placed("whole-object-plugin-1", b"plugin whole-object");
+    installing_the_placed_plugin_filters_again(&d, "a placed document");
+}
+
+/// A group with a whole-object effect that shows a symbol whose art holds a placed document filters
+/// its content again when a plug-in used only in the placed art is installed and the view pans by
+/// whole pixels.
+#[test]
+fn installing_a_plugin_used_in_a_placed_document_in_symbol_art_filters_its_raster_again_after_a_pan() {
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "whole-object-plugin-symbol-1";
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"plugin whole-object symbol".to_vec()));
+    let placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::scale(2.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: Arc::new(placed) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((10.0, 10.0)) });
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    group.appearance.effects = vec![vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    installing_the_placed_plugin_filters_again(&d, "a placed document in symbol art");
+}
+
+/// A stroke with a whole-object effect whose scatter brush shows a placed document filters its
+/// content again when a plug-in used only in the placed art is installed and the view pans by
+/// whole pixels.
+#[test]
+fn installing_a_plugin_used_in_a_placed_document_in_brush_art_filters_its_raster_again_after_a_pan() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "whole-object-plugin-brush-1";
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"plugin whole-object brush".to_vec()));
+    let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((-20.0, -10.0)));
+    vectorcraft_brush::store(
+        &mut d,
+        &[Brush { name: "Cards".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) }],
+    );
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    if let Some(s) = appearance.stroke_mut() {
+        s.brush = Some("Cards".into());
+    }
+    let mut n = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance);
+    n.appearance.effects = vec![vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    installing_the_placed_plugin_filters_again(&d, "a placed document in brush art");
+}
+
+/// A path with a whole-object effect filled with a pattern whose art is a placed document filters
+/// its content again when a plug-in used only in the placed art is installed and the view pans by
+/// whole pixels.
+#[test]
+fn installing_a_plugin_used_in_a_placed_document_in_pattern_art_filters_its_raster_again_after_a_pan() {
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "whole-object-plugin-pattern-1";
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"plugin whole-object pattern".to_vec()));
+    let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::IDENTITY);
+    let mut def = vectorcraft_doc::pattern::PatternDef::new("Cards", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 50.0, 30.0);
+    d.patterns.push(def);
+    let fill = vectorcraft_doc::pattern::pattern_paint("Cards");
+    let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), Appearance::basic(fill, Paint::None, 0.0));
+    n.appearance.effects = vec![vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    installing_the_placed_plugin_filters_again(&d, "a placed document in pattern art");
+}
+
+/// Draws `d` (100×100), whose only plug-in effect is [`PLACED_PLUGIN`] in the art of a placed
+/// document it shows somewhere (`what`), installs that plug-in and draws it again after a 4 px pan
+/// with the same renderer. Checks that the plug-in changes the pixels and that the renderer draws
+/// what a new renderer draws.
+fn installing_the_placed_plugin_filters_again(d: &Document, what: &str) {
+    use craft_geom::{PathData, Point, SubPath};
+    use vectorcraft_plugins::wat as tpl;
+
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(0.0, 20.0)], true));
+    let output = serde_json::json!({"objects": [{"path": triangle}]}).to_string();
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), &output)).unwrap();
+    for _ in 0..5 {
+        let mut r = Renderer::new();
+        let before = vectorcraft_text::layout_inputs();
+        let _ = r.render(d, 100, 100, Affine::IDENTITY, &opts);
+        let view = Affine::translate((4.0, 0.0));
+        let without = Renderer::new().render(d, 100, 100, view, &opts).pixels;
+        vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+        let pixels = r.render(d, 100, 100, view, &opts).pixels;
+        let fresh = Renderer::new().render(d, 100, 100, view, &opts).pixels;
+        assert!(vectorcraft_plugins::registry::remove(PLACED_PLUGIN), "the plug-in was installed");
+        if before != vectorcraft_text::layout_inputs() {
+            continue;
+        }
+        assert!(fresh != without, "the plug-in changes {what} through the effect");
+        assert!(pixels == fresh, "installing the plug-in used in {what} filters the content again after a whole-pixel pan");
+        return;
+    }
+    panic!("the fonts changed during all 5 attempts with {what}");
+}
+
+/// A group with a whole-object effect that holds only an ordinary image keeps its raster after a
+/// placed document's bitmap in another document is ready and the view pans by whole pixels.
+#[test]
+fn an_ordinary_image_keeps_its_whole_object_raster_when_a_placed_bitmap_elsewhere_is_ready() {
+    let _serial = serial();
+    let elsewhere = doc("ordinary-image-unrelated-preview-1");
+    let mut d = Document::new(100.0, 100.0);
+    let raw = [0u8, 0, 255, 255].repeat(40 * 20);
+    let blue = craft_image_codecs::Image::from_raw(40, 20, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let png = craft_image_codecs::encode(&blue, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let key = "whole-object-ordinary-image-1";
+    d.images.insert(key.into(), ImageBlob::new("image/png", png.to_vec()));
+    let image = vectorcraft_doc::ImageObject {
+        key: key.into(),
+        width: 40,
+        height: 20,
+        xf: Affine::translate((10.0, 10.0)) * Affine::scale(2.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(image)]);
+    group.appearance.effects =
+        vec![vectorcraft_doc::Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 1, "quality": "draft"}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, ..Default::default() };
+    let gate = shut_gate();
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    let kept = r.pixel_fx.values().next().unwrap().image.clone();
+    let _ = r.render(&d, 100, 100, Affine::translate((8.0, 0.0)), &opts);
+    assert!(Arc::ptr_eq(&kept, &r.pixel_fx.values().next().unwrap().image), "a whole-pixel pan keeps the ordinary image's effect raster");
+    let generation = placed_document::generation();
+    render(&elsewhere, true);
+    assert!(placed_document::pending_for("ordinary-image-unrelated-preview-1"), "the unrelated placed bitmap waits for the gate");
+    drop(gate);
+    settle();
+    assert!(placed_document::generation() > generation, "the unrelated placed bitmap becomes ready");
+    let _ = r.render(&d, 100, 100, Affine::translate((16.0, 0.0)), &opts);
+    assert!(
+        Arc::ptr_eq(&kept, &r.pixel_fx.values().next().unwrap().image),
+        "an unrelated ready placed bitmap preserves the ordinary image's effect raster after a whole-pixel pan"
+    );
+}
+
+/// A duplicate request while a bitmap is being made leaves it made once when its inputs stay
+/// current, queues no new job, and stops being pending after the make.
+#[test]
+fn a_duplicate_bitmap_request_with_unchanged_inputs_makes_it_once() {
+    let _serial = serial();
+    settle();
+    let d = doc("inline-retry-1");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let Some(blob) = d.images.get("inline-retry-1") else { panic!("the file's bytes") };
+    let during = d.clone();
+    let generation = placed_document::generation();
+    placed_document::make_here(
+        p,
+        blob.clone(),
+        2.0,
+        Box::new(move |make| {
+            render(&during, true);
+            assert!(placed_document::pending_for("inline-retry-1"), "the first make is still pending");
+            make();
+        }),
+    );
+    assert_eq!(placed_document::generation(), generation.wrapping_add(1), "the duplicate request makes the bitmap once");
+    assert_eq!(placed_document::scheduled("inline-retry-1"), 0, "the pending request queues no job");
+    assert!(!placed_document::pending_for("inline-retry-1"), "the make finishes before the job stops being pending");
+}
+
+/// A bitmap asked for again after its drawn inputs become stale is made again before it stops
+/// being pending, queues no new job, and keeps the art drawn with the current plug-in.
+#[test]
+fn a_bitmap_out_of_date_when_made_and_asked_for_meanwhile_is_made_again() {
+    use craft_geom::{PathData, Point, SubPath};
+    use vectorcraft_plugins::wat as tpl;
+
+    let _serial = serial();
+    settle();
+    // Another test's install or removal would make the bitmap stale once more, or not stale.
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    let d = doc_with("inline-stale-retry-1", b"plugin stale retry");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let Some(blob) = d.images.get("inline-stale-retry-1") else { panic!("the file's bytes") };
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(0.0, 20.0)], true));
+    let output = serde_json::json!({"objects": [{"path": triangle}]}).to_string();
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), &output)).unwrap();
+    let during = d.clone();
+    let generation = placed_document::generation();
+    placed_document::make_here(
+        p,
+        blob.clone(),
+        2.0,
+        Box::new(move |make| {
+            placed_document::after_draw(move || {
+                vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+                render(&during, true);
+                assert!(placed_document::pending_for("inline-stale-retry-1"), "the first make is still pending");
+            });
+            make();
+        }),
+    );
+    let made_generation = placed_document::generation();
+    let pending = placed_document::pending_for("inline-stale-retry-1");
+    // (40, 40) is inside the original square, past the installed triangle's long side.
+    let kept = render(&d, true).pixel(40, 40)[..3].to_vec();
+    let scheduled = placed_document::scheduled("inline-stale-retry-1");
+    let was_installed = vectorcraft_plugins::registry::remove(PLACED_PLUGIN);
+    assert!(was_installed, "the plug-in was installed");
+    assert_eq!(made_generation, generation.wrapping_add(2), "the stale bitmap is made again before the job finishes");
+    assert_eq!(scheduled, 0, "the pending request and the current bitmap queue no job");
+    assert!(!pending, "both makes finish before the job stops being pending");
+    let near = |a: u8, b: u8| a.abs_diff(b) <= 24;
+    assert!(near(kept[0], 0) && near(kept[1], 0) && near(kept[2], 255), "the kept bitmap draws the installed triangle: {kept:?}");
+}
+
 #[test]
 fn a_bitmap_that_panics_while_made_on_the_drawing_thread_stops_being_pending() {
     let _serial = serial();
@@ -676,6 +1230,254 @@ fn bitmaps_with_and_without_undecoded_marks_are_asked_for_apart() {
     assert_eq!(placed_document::scheduled("marks-1"), 2, "one for each");
 }
 
+/// A placed file's bitmap draws its images as the frame does (File Handling › Display Bitmaps as
+/// Anti-aliased Images, #10712): smoothed, a scaled-up 2×2 checker shows greys between its
+/// squares; not smoothed, every pixel is one of its own colors. Frames with and without smoothing
+/// ask for bitmaps of their own.
+#[test]
+fn a_bitmap_smooths_its_images_when_the_frame_does() {
+    let _serial = serial();
+    let d = doc_with("checker-1", b"checker");
+    let greys = |smooth_images: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, smooth_images, ..Default::default() };
+        Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        settle();
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        // The placed box spans x 10 to 90; the checker's squares meet at x = 50.
+        (12..88).filter(|x| (16..240).contains(&r.pixel(*x, 20)[0])).count()
+    };
+    assert_eq!(greys(false), 0, "not smoothed: black, then white");
+    assert!(greys(true) >= 4, "smoothed: a ramp from black to white");
+    assert_eq!(greys(false), 0, "not smoothed again: the smoothed bitmap is not shown");
+    assert_eq!(placed_document::scheduled("checker-1"), 2, "one for each");
+}
+
+/// On screen, a placed document whose file uses a plug-in shows a bitmap made again once that
+/// plug-in is installed, and again once it is removed. The plug-in draws a triangle in place of
+/// the file's black square, leaving its lower right corner to the blue page.
+#[test]
+fn a_placed_bitmap_is_made_again_when_a_plugin_its_file_uses_is_installed_or_removed() {
+    use craft_geom::{PathData, Point, SubPath};
+    use vectorcraft_plugins::wat as tpl;
+
+    let _serial = serial();
+    // Another test's install or removal would make the bitmap again between the frames compared.
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    let d = doc_with("plugin-bitmap-1", b"plugin bitmap");
+    // (40, 40) shows (15, 15) of the file: in the square, and past the triangle's long side.
+    let shown = |d: &Document| {
+        render(d, true);
+        settle();
+        render(d, true).pixel(40, 40)[..3].to_vec()
+    };
+    let near = |got: &[u8], want: [u8; 3]| got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 24);
+    let without = shown(&d);
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(0.0, 20.0)], true));
+    let output = serde_json::json!({"objects": [{"path": triangle}]}).to_string();
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), &output)).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let installed = shown(&d);
+    let was_installed = vectorcraft_plugins::registry::remove(PLACED_PLUGIN);
+    let removed = shown(&d);
+    assert!(was_installed, "the plug-in was installed");
+    assert!(near(&without, [0, 0, 0]), "without the plug-in the square draws as it is: {without:?}");
+    assert!(near(&installed, [0, 0, 255]), "installing the plug-in makes the bitmap again with its triangle: {installed:?}");
+    assert!(near(&removed, [0, 0, 0]), "removing the plug-in makes the bitmap again without it: {removed:?}");
+}
+
+/// On screen, a placed bitmap drawn from its file stays when a plug-in its file uses changes and
+/// the file can no longer be read: it is not replaced by the saved preview, and it is not asked
+/// for again while nothing else changes.
+#[test]
+fn a_placed_bitmap_stays_when_its_file_cant_be_read_to_make_it_again() {
+    use vectorcraft_plugins::wat as tpl;
+
+    let _serial = serial();
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    const KEY: &str = "unread-bitmap-1";
+    let mut d = doc_with(KEY, b"plugin unread");
+    let shown = |d: &Document| {
+        render(d, true);
+        settle();
+        render(d, true).pixel(40, 40)[..3].to_vec()
+    };
+    let near = |got: &[u8], want: [u8; 3]| got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 24);
+    let drawn = shown(&d);
+    assert!(near(&drawn, [0, 0, 0]), "drawn from the file: {drawn:?}");
+    // The file now can't be read; its saved preview is green.
+    let raw = [0u8, 200, 0, 255].repeat(16);
+    let green = craft_image_codecs::Image::from_raw(4, 4, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let png = craft_image_codecs::encode(&green, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let mut blob = ImageBlob::new("application/json", b"bad plugin".to_vec());
+    blob.proxy = Some(Arc::new(png.to_vec()));
+    d.images.insert(KEY.into(), blob);
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), "{\"objects\": []}")).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let generation = placed_document::generation();
+    let after = shown(&d);
+    let made_again = placed_document::generation();
+    let scheduled = placed_document::scheduled(KEY);
+    let again = shown(&d);
+    let removed = vectorcraft_plugins::registry::remove(PLACED_PLUGIN);
+    assert!(removed, "the plug-in was installed");
+    assert!(near(&after, [0, 0, 0]), "the bitmap drawn from the file stays: {after:?}");
+    assert_eq!(made_again, generation, "keeping the bitmap is not a new one");
+    assert!(near(&again, [0, 0, 0]), "{again:?}");
+    assert_eq!(placed_document::scheduled(KEY), scheduled, "the kept bitmap is not asked for again");
+}
+
+/// A bitmap drawn from its file stays when neither the file nor a saved preview can be read.
+#[test]
+fn a_placed_bitmap_stays_when_its_file_cant_be_read_and_has_no_preview() {
+    use vectorcraft_plugins::wat as tpl;
+
+    let _serial = serial();
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    const KEY: &str = "unread-bitmap-no-preview-1";
+    let mut d = doc_with(KEY, b"plugin unread without preview");
+    let shown = |d: &Document| {
+        render(d, true);
+        settle();
+        render(d, true).pixel(40, 40)[..3].to_vec()
+    };
+    let black = |got: &[u8]| got.iter().all(|&c| c <= 24);
+    let drawn = shown(&d);
+    assert!(black(&drawn), "drawn from the file: {drawn:?}");
+    d.images.insert(KEY.into(), ImageBlob::new("application/json", b"bad plugin without preview".to_vec()));
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), "{\"objects\": []}")).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let generation = placed_document::generation();
+    let after = shown(&d);
+    let made_again = placed_document::generation();
+    let scheduled = placed_document::scheduled(KEY);
+    let again = shown(&d);
+    let final_generation = placed_document::generation();
+    let removed = vectorcraft_plugins::registry::remove(PLACED_PLUGIN);
+    assert!(removed, "the plug-in was installed");
+    assert!(black(&after), "the bitmap drawn from the file stays: {after:?}");
+    assert_eq!(made_again, generation, "keeping the bitmap is not a new one");
+    assert!(black(&again), "{again:?}");
+    assert_eq!(final_generation, generation, "the further frame keeps the same bitmap");
+    assert_eq!(placed_document::scheduled(KEY), scheduled, "the kept bitmap is not asked for again");
+    d.images.insert(KEY.into(), ImageBlob::new("application/json", b"plugin readable again".to_vec()));
+    let recovered = shown(&d);
+    assert!(black(&recovered), "the readable file draws again: {recovered:?}");
+    assert!(placed_document::generation() > generation, "removing the plug-in refreshes the readable file instead of leaving it failed");
+}
+
+/// On screen, a saved preview with enough pixels for the zoom replaces the bitmap drawn from the
+/// file when a plug-in the file uses changes.
+#[test]
+fn a_preview_used_on_purpose_replaces_the_bitmap_drawn_from_the_file() {
+    use vectorcraft_plugins::wat as tpl;
+
+    let _serial = serial();
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    const KEY: &str = "plugin-preview-on-purpose-1";
+    let mut d = doc_with(KEY, b"plugin preview on purpose");
+    let shown = |d: &Document| {
+        render(d, true);
+        settle();
+        render(d, true).pixel(40, 40)[..3].to_vec()
+    };
+    let near = |got: &[u8], want: [u8; 3]| got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 24);
+    let drawn = shown(&d);
+    assert!(near(&drawn, [0, 0, 0]), "drawn from the file: {drawn:?}");
+    // The 80 by 40 pixel preview covers the 40 by 20 point box at the on-screen scale of 2.
+    let raw = [0u8, 200, 0, 255].repeat(80 * 40);
+    let green =
+        craft_image_codecs::Image::from_raw(80, 40, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let png = craft_image_codecs::encode(&green, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let mut blob = ImageBlob::new("image/png", png.to_vec());
+    blob.proxy = Some(blob.bytes.clone());
+    d.images.insert(KEY.into(), blob);
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), "{\"objects\": []}")).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let generation = placed_document::generation();
+    let after = shown(&d);
+    let made_again = placed_document::generation();
+    let removed = vectorcraft_plugins::registry::remove(PLACED_PLUGIN);
+    assert!(removed, "the plug-in was installed");
+    assert!(near(&after, [0, 200, 0]), "a preview used on purpose replaces the bitmap drawn from the file");
+    assert!(made_again > generation, "the preview makes a new bitmap");
+}
+
+/// On screen, a placed document whose file shows type in a missing font shows a bitmap made again
+/// once that font arrives.
+#[test]
+fn a_placed_bitmap_is_made_again_when_the_font_its_type_uses_arrives() {
+    let _serial = serial();
+    let _adding = crate::tests_fontchange::adding_fonts();
+    // A family no other test adds: the fonts are shared by every test in the process.
+    const FAMILY: &str = "Remade Serif 4";
+    let d = doc_with("type-bitmap-1", format!("type {FAMILY}").as_bytes());
+    let shown = |d: &Document| {
+        for _ in 0..10 {
+            let scheduled = placed_document::scheduled("type-bitmap-1");
+            let frame = render(d, true);
+            settle();
+            if placed_document::scheduled("type-bitmap-1") == scheduled {
+                return frame.pixels;
+            }
+        }
+        panic!("the bitmap did not settle within 10 rounds");
+    };
+    let before = shown(&d);
+    assert!(vectorcraft_text::FontDb::global().add_font(crate::tests_fontchange::serif_as(FAMILY)) > 0);
+    let after = shown(&d);
+    assert!(before != after, "the font that arrived makes the bitmap again with the type set in it");
+}
+
+/// A placed document whose file shows type keeps its bitmap in a document with a composite font
+/// of its own, which the frame lends while it draws: the bitmap is not asked for again. Each
+/// attempt uses a file of its own, and one in which the fonts changed is not counted.
+#[test]
+fn a_placed_bitmap_of_type_is_kept_in_a_document_with_its_own_composite_font() {
+    use vectorcraft_doc::{CompositeFont, CompositePart, CompositeParts};
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    for attempt in 0..5 {
+        let key = format!("type-lent-{attempt}");
+        let mut d = doc_with(&key, b"type Source Sans 3");
+        let parts = CompositeParts::all(CompositePart::new("Source Sans 3", "Regular"));
+        d.composite_fonts.push(CompositeFont { name: "CF Placed Host".into(), parts, custom: Vec::new() });
+        let before = vectorcraft_text::layout_inputs();
+        for _ in 0..3 {
+            render(&d, true);
+            settle();
+        }
+        if before != vectorcraft_text::layout_inputs() {
+            continue;
+        }
+        assert_eq!(placed_document::scheduled(&key), 1, "the bitmap is asked for once");
+        return;
+    }
+    panic!("the fonts changed during all 5 attempts");
+}
+
+/// A bitmap made on the thread drawing a document draws its file's type with the file's own
+/// composite fonts, not with those the document lends meanwhile: the file sets its type in a name
+/// only that document defines, which the file draws as a missing font in any case.
+#[test]
+fn a_bitmap_made_while_a_document_lends_its_composite_fonts_draws_the_files_own() {
+    use vectorcraft_doc::{CompositeFont, CompositePart, CompositeParts};
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let d = doc_with("type-lent-host-1", b"type CF Placed Host Only");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let Some(blob) = d.images.get("type-lent-host-1") else { panic!("the file's bytes") };
+    let made =
+        || crate::tests_fontchange::with_fonts_unchanged(|| placed_document::bitmap(p, blob, 2.0, false).map(|pm| pm.data_as_u8_slice().to_vec()));
+    let alone = made();
+    let parts = CompositeParts::all(CompositePart::new("JetBrains Mono", "Regular"));
+    let host = [CompositeFont { name: "CF Placed Host Only".into(), parts, custom: Vec::new() }];
+    let lent = {
+        let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&host);
+        made()
+    };
+    assert!(alone.is_some(), "a bitmap");
+    assert!(lent == alone, "the document's composite font does not reach the file's type");
+}
+
 /// Once bitmaps are ready, drawing again where [`placed_area`] says gives what drawing the whole
 /// frame again gives. The area of a file covers every object showing it (a group's member and
 /// an object with a drop shadow too) and no object showing another file; art of a brush or a
@@ -714,7 +1516,7 @@ fn a_ready_bitmap_draws_again_where_its_file_shows() {
     let only_a = files(&["area-a"]);
     let Changed::Area(a) = placed_area(&d, &only_a) else { panic!("an area") };
     for (x, y) in [(6.0, 6.0), (24.0, 14.0), (31.0, 41.0), (53.0, 53.0), (6.0, 81.0), (24.0, 89.0)] {
-        assert!(a.contains(vectorcraft_geom::Point::new(x, y)), "({x}, {y}) in {a:?}");
+        assert!(a.contains(craft_geom::Point::new(x, y)), "({x}, {y}) in {a:?}");
     }
     assert!(a.x1 < 75.0, "not B: {a:?}");
     // Drawn again only there, it is what the whole frame drawn again shows.

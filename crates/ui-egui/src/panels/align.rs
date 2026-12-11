@@ -3,11 +3,11 @@
 //! artboard). With the Artboard tool chosen, the buttons align and distribute the artboards the
 //! tool has selected.
 
-use craft::behavior::IconId;
+use craft::behavior::{IconId, Proposal};
 use craft::keymap::CommandRef;
 use craft::ui::bars::{BarItem, BarItems};
 use craft::ui::buttons::{IconButton, PopupMark, ToggleButton};
-use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, Trigger};
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
@@ -541,9 +541,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut edited = None;
     // With one object selected the buttons align it to the artboard, and Align To shows Artboard.
     let anchor = key_is_anchor(app);
-    // Distribute Spacing and Align To share a line, a rule between them, as the reference app had them.
-    Row::new().gap(Gap::Section).show(ui, |ui, _| {
-        crate::panels::subheading(tl!("Distribute Spacing:")).show(ui, |ui, _| {
+    // Distribute Spacing and Align To share a line, a rule between them, as the reference app had them. In a panel
+    // too narrow for that line, Align To goes on the next line and the rule is left out (#11169).
+    let mut groups = |ui: &mut Ui, ruled: bool| {
+        crate::panels::subheading(tl!("Distribute Spacing:")).sizing(Sizing::Content).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
                 command_button(ui, "dc-dist-vspace", Button::Spacing("vertical"));
                 command_button(ui, "dc-dist-hspace", Button::Spacing("horizontal"));
@@ -555,8 +556,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 edited = field.show(ui).edit.events.landed().cloned().flatten();
             });
         });
-        Divider::vertical().show(ui);
-        crate::panels::subheading(tl!("Align To:")).show(ui, |ui, _| {
+        if ruled {
+            Divider::vertical().show(ui);
+        }
+        crate::panels::subheading(tl!("Align To:")).sizing(Sizing::Content).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
                 for (id, v) in ALIGN_TO_COMMANDS {
                     let (icon, _) = align_to_icon_name(v, anchor);
@@ -564,15 +567,23 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             });
         });
-    });
+    };
+    // The line is measured in an invisible room as large as the window: measured in the panel, it is never wider than
+    // the panel.
+    let window = egui::Rect::from_min_size(ui.max_rect().min, ui.ctx().content_rect().size());
+    let room = ui.new_child(egui::UiBuilder::new().max_rect(window).sizing_pass().invisible());
+    let line = Row::new().id_salt("align-spacing-line").gap(Gap::Section).measure_in(&room, Proposal::Ideal, |ui, _| groups(ui, true));
+    let fits = line.x <= ui.available_width();
+    Row::new().gap(Gap::Section).wrap(!fits).show(ui, |ui, _| groups(ui, fits));
     if let Some(v) = edited {
         app.ui.align_spacing = v;
     }
 }
 
-/// The command buttons of `groups` on one line, a section gap between the groups.
+/// The command buttons of `groups` on one line, a section gap between the groups; a group that does not fit goes on
+/// the next line.
 fn button_groups(ui: &mut Ui, groups: &[&[(&'static str, Button)]]) {
-    Row::new().gap(Gap::Section).show(ui, |ui, _| {
+    Row::new().gap(Gap::Section).wrap(true).show(ui, |ui, _| {
         for group in groups {
             Row::new().show(ui, |ui, _| {
                 for (icon, b) in *group {

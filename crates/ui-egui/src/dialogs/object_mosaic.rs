@@ -148,7 +148,7 @@ impl MosaicSource {
             return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         if st.history_restores != self.history_restores {
-            return Err(tl!("Reopen Create Object Mosaic after Undo or Redo.").to_owned());
+            return Err(tl!("Reopen Create Object Mosaic after Undo, Redo or a canceled edit.").to_owned());
         }
         match selected_image(app) {
             Some((source, size)) if source == self => Ok(size),

@@ -53,12 +53,24 @@ fn browser_picks_load_and_replace_action_sets_without_a_file_reader() {
     }
 }
 
+/// Each built-in action plays on a selection it applies to (text for Outline Text, two
+/// overlapping rectangles otherwise) and edits the drawing, so its commands and their
+/// parameters are ones the engine accepts.
 #[test]
-fn defaults_are_valid_commands() {
-    for a in default_sets().actions {
-        for step in a.steps {
-            assert!(vectorcraft_engine::find_command(&step.command).is_some(), "{}", step.command);
-        }
+fn built_in_actions_play_and_edit_the_drawing() {
+    for (idx, a) in default_sets().actions.iter().enumerate() {
+        let mut app = new_app();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let ids: Vec<Value> = if a.steps.iter().any(|s| s.command.starts_with("type.")) {
+            vec![app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab"})).unwrap()["id"].clone()]
+        } else {
+            [10, 30].iter().map(|x| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap()["id"].clone()).collect()
+        };
+        app.run("select.set", json!({ "ids": ids })).unwrap();
+        app.ui.actions = default_list();
+        let before = undo_steps(&app);
+        play(&mut app, 0, idx).unwrap_or_else(|e| panic!("{}: {e}", a.name));
+        assert!(undo_steps(&app) > before, "{} edits the drawing", a.name);
     }
 }
 
@@ -254,7 +266,7 @@ fn replace_actions_refuses_bad_params_bad_files_and_a_running_action() {
 
     let text = set_file(&app, 1);
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    app.run(START_RECORDING, json!({})).unwrap();
+    app.run(START_RECORDING, json!({"set": 1, "action": 0})).unwrap();
     assert_eq!(app.run(REPLACE_SET, json!({ "data": text })).unwrap_err(), "an action is already recording");
     assert_eq!(saved_sets(&app), before, "a recording keeps its set");
     app.run(STOP_RECORDING, json!({})).unwrap();

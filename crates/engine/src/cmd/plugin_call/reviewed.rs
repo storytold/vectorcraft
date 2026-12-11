@@ -4,8 +4,11 @@
 
 /// Commands a plug-in may call when its manifest lists them, in order.
 pub(super) const ALLOWED: &[&str] = &[
+    "addon.arrange.artboardGuides",
     "addon.arrange.grid",
     "addon.arrange.groupOverlapping",
+    "addon.arrange.groupRows",
+    "addon.arrange.markBounds",
     "addon.arrange.match",
     "addon.arrange.offset",
     "addon.arrange.randomizeOpacity",
@@ -21,6 +24,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.cleanup.fix",
     "addon.cleanup.joinText",
     "addon.cleanup.rejoin",
+    "addon.cleanup.releaseAll",
     "addon.cleanup.removeBreaks",
     "addon.cleanup.replaceFonts",
     "addon.cleanup.resetTextTransform",
@@ -30,6 +34,8 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.color.fillToStroke",
     "addon.color.filter",
     "addon.color.nearestSwatch",
+    "addon.color.randomFill",
+    "addon.color.screenMarks",
     "addon.color.select",
     "addon.color.strokeToFill",
     "addon.color.swatchLegend",
@@ -83,6 +89,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.pen.segment",
     "addon.pen.togglePoint",
     "addon.select.byArtboards",
+    "addon.select.editPointsOnly",
     "addon.shapes.box3d",
     "addon.shapes.configure",
     "addon.shapes.ellipse",
@@ -161,6 +168,10 @@ pub(super) const ALLOWED: &[&str] = &[
     "color.parse",
     "color.plates",
     "color.used",
+    "cut.dryRun",
+    "cut.machines",
+    "cut.marks",
+    "cut.preview",
     "dataset.capture",
     "dataset.delete",
     "dataset.list",
@@ -199,6 +210,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "effect.remove",
     "effect.setParams",
     "flattener.preview",
+    "gradient.selectMidpoint",
     "gradient.selectStop",
     "graph.column",
     "graph.create",
@@ -342,6 +354,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "object.mesh.movePoints",
     "object.mesh.setPointColor",
     "object.move",
+    "object.newGroup",
     "object.nudge",
     "object.objectsOnPath.attach",
     "object.objectsOnPath.detach",
@@ -409,6 +422,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "object.slice.release",
     "object.slice.select",
     "object.slice.setRect",
+    "object.stepAndRepeat",
     "object.tag.add",
     "object.tag.remove",
     "object.tag.removeAll",
@@ -753,13 +767,21 @@ pub(super) const ALLOWED: &[&str] = &[
 
 /// Commands a plug-in may not call although no rule refuses them, in order: they change the
 /// preferences, a tool's options, a drag's state or the font names the whole app knows, list the
-/// fonts installed on the system as `text.fontList` does, run plug-ins again, or read a file and
-/// report where it is on disk.
+/// fonts installed on the system as `text.fontList` does, run plug-ins again, read a file and
+/// report where it is on disk, edit text once per match with no limit on the matches in one call,
+/// or hand an image to a Concept to Vector provider and its results.
 pub(super) const DENIED: &[&str] = &[
     "addon.cleanup.splitText",
     "addon.pathtools.movePointsTogether",
     "addon.pen.nextSegment",
+    "addon.type.fontSheet",
+    "addon.type.numbers",
     "color.contrast",
+    "conceptVector.cancel",
+    "conceptVector.generate",
+    "conceptVector.insert",
+    "conceptVector.providers",
+    "conceptVector.results",
     "effect.refreshDeferred",
     "graphicStyle.setOptions",
     "object.blend.createSpine",

@@ -49,7 +49,7 @@ pub fn open(app: &mut VectorcraftApp, spot: bool, global: bool, group: Option<&s
         other => (vec![name_row()], Some(crate::panels::swatch_paint_params(other))),
     };
     let ctx = app.ui_ctx.clone().ok_or(NO_WINDOW)?;
-    let dialog = hosted(&ctx, KIND, tl!("New Swatch"), fields, rows, false);
+    let dialog = hosted(&ctx, KIND, tl!("New Swatch"), fields, rows, false, None);
     let group = group.unwrap_or_default().to_owned();
     let ok = move |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         let active =

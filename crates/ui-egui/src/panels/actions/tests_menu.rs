@@ -56,6 +56,8 @@ fn the_panel_menu_states_follow_selection_recording_and_playback() {
     }
 
     let mut app = with_sets();
+    // Replace Actions… asks for a file: the app has a picker.
+    crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
     for (command, want) in [(C::Batch, true), (C::Play, true), (C::InsertStop, true), (C::Duplicate, true), (C::Replace, true), (C::ClearAll, true)] {
         assert_eq!(enabled(&app, command), want, "an action selected: {command:?}");
     }

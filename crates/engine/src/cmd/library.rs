@@ -110,6 +110,16 @@ pub struct LibraryColor {
     pub tint: f32,
 }
 
+/// Color `c` in words: its hex value for an RGB color, else its values in its own model
+/// ("C=10 M=20 Y=30 K=0", "Gray K=40", "L=52 a=70 b=-30"), as a new swatch of it is named. A
+/// library color without a swatch is named this, and the Libraries panel shows it beside a name.
+pub fn color_values(c: Color) -> String {
+    match c {
+        Color::Rgb { .. } => c.to_hex(),
+        _ => vectorcraft_doc::swatches::color_name(c),
+    }
+}
+
 fn full_tint() -> f32 {
     1.0
 }
@@ -703,7 +713,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Library",
             [],
             None,
-            "{library?: id or name (default: the current library, made when there is none), kind: graphic|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle, ids?: objects (default: the selection), name?, color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the spot swatch it is, kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects with every resource they use; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's)}",
+            "{library?: id or name (default: the current library, made when there is none), kind: graphic|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle, ids?: objects (default: the selection), name?, color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects with every resource they use; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's)}",
             has_doc,
             add
         ),
@@ -1036,27 +1046,28 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
         _ => String::new(),
     };
     let name = if name.trim().is_empty() || name.starts_with('<') { "Graphic".to_string() } else { name };
-    let thumbnail = super::fileio::preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
+    let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(LibraryGraphic { id: String::new(), name, width: bounds.width(), height: bounds.height(), data, thumbnail })
 }
 
-/// The first selected object's solid fill (`stroke`: stroke) colour, else the default one, with a
-/// name: its swatch's, else its hex. A colour linked to a spot swatch keeps the ink (the swatch's
-/// name and full-strength colour) and its tint.
+/// The first selected object's solid fill (`stroke`: stroke) color, else the default one, with a
+/// name: its swatch's, else its values ([`color_values`]). A color linked to a spot swatch keeps
+/// the ink (the swatch's name and full-strength color) and its tint.
 fn color_of(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<NewColor> {
-    // A colour given (a swatch dropped on the panel), with its spot swatch's name when it has one.
+    // A color given (a swatch dropped on the panel), with its swatch's name when it has one.
     if let Some(c) = p.get("color").filter(|v| !v.is_null()) {
         let color = color_value(c).ok_or_else(|| bad(cmd, "bad colour"))?;
-        let swatch = str_param(p, "swatch").map(str::to_string);
+        let swatch = str_param(p, "swatch").filter(|n| !n.is_empty()).map(str::to_string);
         let tint = super::paint::tint_param(p, cmd)?.unwrap_or(1.0);
-        let given = NewColor { name: color.to_hex(), color, spot: None, tint: 1.0 };
+        let name = swatch.clone().unwrap_or_else(|| color_values(color));
+        let given = NewColor { name, color, spot: None, tint: 1.0 };
         return Ok(spot_color(s, given, swatch, tint));
     }
     match selected_paint(s, p, stroke, cmd)? {
         Paint::Solid { color, swatch, tint } => {
             let swatch = swatch.filter(|n| !n.is_empty());
-            let name = swatch.clone().unwrap_or_else(|| color.to_hex());
+            let name = swatch.clone().unwrap_or_else(|| color_values(color));
             Ok(spot_color(s, NewColor { name, color, spot: None, tint: 1.0 }, swatch, tint))
         }
         Paint::None => Err(bad(cmd, if stroke { "the selection has no stroke colour" } else { "the selection has no fill colour" })),
@@ -1092,7 +1103,7 @@ fn selected_paint(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Pai
         // Type's characters paint in its own space: a gradient there takes its placement in the
         // document, so that it keeps the direction it shows.
         match paint {
-            Paint::Gradient(g) if to_doc != vectorcraft_geom::Affine::IDENTITY => {
+            Paint::Gradient(g) if to_doc != craft_geom::Affine::IDENTITY => {
                 let mut geom = g.resolve(bounds);
                 geom.transform(to_doc, g.gradient.kind);
                 Some(Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..(**g).clone() })))
@@ -1148,16 +1159,16 @@ fn pattern_of(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Library
     };
     let def = d.pattern(&name).ok_or_else(|| bad(cmd, format!("no pattern swatch `{name}`")))?;
     let (w, h) = def.period();
-    let r = vectorcraft_geom::Rect::from_origin_size((0.0, 0.0), (w, h));
+    let r = craft_geom::Rect::from_origin_size((0.0, 0.0), (w, h));
     let paint = vectorcraft_doc::pattern::pattern_paint(&name);
-    let node = Node::path(NodeId(1), vectorcraft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
+    let node = Node::path(NodeId(1), craft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
     let mut doc = Clipboard::gather(d, vec![node]).to_document();
     doc.artboards.truncate(1);
     match doc.artboards.first_mut() {
         Some(a) => a.rect = r,
         None => return Err(bad(cmd, "the graphic's document has no artboard")),
     }
-    let thumbnail = super::fileio::preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
+    let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(LibraryPattern { name: name.clone(), pattern: name, data, thumbnail })
 }

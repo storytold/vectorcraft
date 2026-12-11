@@ -9,7 +9,7 @@ description = "VectorCraft Image Trace: raster to vector tracing (quantize, boun
 workspace = true
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 kurbo = { workspace = true }
 craft-image-codecs = { workspace = true }
 serde = { workspace = true }

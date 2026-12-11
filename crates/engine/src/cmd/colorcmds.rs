@@ -160,7 +160,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Contrast",
             [],
             None,
-            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs a selection), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB: normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; the unrounded ratio is compared → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits, so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or the measured row is translucent or blends over rows below it, since a given background stands for the art below each such level), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
+            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs a selection), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB: normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits, so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or the measured row is translucent or blends over rows below it, since a given background stands for the art below each such level), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
             always,
             contrast
         ),
@@ -1173,6 +1173,13 @@ impl Backdrop {
         wcag::contrast_ratio(painted(front), against)
     }
 
+    /// The ratio AA and AAA are rated on: the lower of [`Backdrop::ratio`] and
+    /// [`Backdrop::ratio_at_eight_bits`], so a color passes a level only when the canvas also
+    /// meets it with 8 bits per channel.
+    pub fn rated(&self, shown: [f32; 3]) -> f64 {
+        self.ratio(shown).min(self.ratio_at_eight_bits(shown))
+    }
+
     /// The background as `#rrggbb` in working RGB, the form a color param takes.
     pub fn against_hex(&self) -> String {
         let [r, g, b] = self.written;
@@ -1211,16 +1218,12 @@ fn in_model_of(cms: &vectorcraft_color::cms::Cms, srgb: [f32; 3], like: &Color) 
 
 /// The closest color in the model of `color` whose contrast against `backdrop` meets `minimum`
 /// ([`wcag::closest_passing`]), checked as the canvas shows it once stored (a symbol's stain
-/// included). A candidate meets it by [`Backdrop::ratio`] and also with its values rounded to 8
-/// bits per channel ([`Backdrop::ratio_at_eight_bits`]). None when `color` already meets it by
-/// [`Backdrop::ratio`], or when no lightness of its hue does.
+/// included), by [`Backdrop::rated`]. None when `color` already meets it by [`Backdrop::rated`], or
+/// when no lightness of its hue does.
 fn closest_passing(backdrop: &Backdrop, color: &Color, minimum: f64) -> Option<Color> {
     let cms = vectorcraft_color::cms::active();
-    let ratio = |srgb: [f32; 3]| {
-        let shown = backdrop.shown(&cms, &in_model_of(&cms, srgb, color));
-        backdrop.ratio(shown).min(backdrop.ratio_at_eight_bits(shown))
-    };
-    if backdrop.ratio(backdrop.shown(&cms, color)) >= minimum {
+    let ratio = |srgb: [f32; 3]| backdrop.rated(backdrop.shown(&cms, &in_model_of(&cms, srgb, color)));
+    if backdrop.rated(backdrop.shown(&cms, color)) >= minimum {
         return None;
     }
     let fix = wcag::closest_passing(shown_rgb(&cms, backdrop.rich_black, color), minimum, &ratio)?;
@@ -1243,9 +1246,10 @@ pub fn contrast_measure(s: &Session, p: &Value) -> Result<(Value, Backdrop)> {
         }
     };
     let (color, backdrop) = contrast_backdrop(s, p)?;
-    let ratio = backdrop.ratio(backdrop.shown(&vectorcraft_color::cms::active(), &color));
+    let shown = backdrop.shown(&vectorcraft_color::cms::active(), &color);
+    let (ratio, rated) = (backdrop.ratio(shown), backdrop.rated(shown));
     let levels = |c: Category| {
-        let (aa, aaa) = c.passes(ratio);
+        let (aa, aaa) = c.passes(rated);
         match aaa {
             Some(aaa) => json!({ "aa": aa, "aaa": aaa }),
             None => json!({ "aa": aa }),
@@ -1593,12 +1597,12 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Re
     let found = match if stroke { stroke_paint } else { fill } {
         Paint::Solid { color, .. } => Some((color, drawing.clone())),
         Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Freeform => {
-            let f = g.freeform_on(vectorcraft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
+            let f = g.freeform_on(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
             let i = s.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
             f.points.get(i).map(|pt| (pt.color, at(&drawing, pt.opacity)))
         }
         Paint::Gradient(g) => {
-            let i = s.selected_stop().unwrap_or(0).min(g.gradient.stops.len().saturating_sub(1));
+            let i = s.shown_stop().unwrap_or(0).min(g.gradient.stops.len().saturating_sub(1));
             g.gradient.stops.get(i).map(|st| (st.color, at(&drawing, st.opacity)))
         }
         Paint::None | Paint::Pattern { .. } => None,
@@ -1858,7 +1862,7 @@ fn color_below(
         }
     }
     let h = BELOW_SIDE / 2.0;
-    let region = vectorcraft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
+    let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
     // Template layers and guides are aids to drawing, not artwork: left out as exports leave them.
     let opts = vectorcraft_render::RenderOptions {
         background: scope.is_none().then_some([255, 255, 255, 255]),

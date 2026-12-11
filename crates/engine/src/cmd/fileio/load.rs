@@ -1,14 +1,14 @@
 //! `document.open`: every readable format into a new document.
 
+use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::Affine;
 use vectorcraft_render::effects::pixel::LoadedTexture;
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
 use super::pdfimport::LoadOptions;
-use super::{Format, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file, readable_format_for_name};
+use super::{Format, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file};
 use crate::cmd::links::Resolved;
 use crate::{EngineError, Prefs};
 
@@ -47,12 +47,14 @@ impl Loaded {
     /// PDF, an EPS or `.ai` without ruler units, a raster image, a metafile, an Affinity file or
     /// what an importer plug-in reads, as the reference app opens such files (#5820). A native
     /// document (also one that an SVG, PDF, `.ai` or EPS file carries, `restored`), an SVG (the
-    /// units of its root's size, pixels when it gives none), a DXF drawing (the unit it was read
-    /// in) and a `.ai` or EPS with ruler units keep theirs. Only the units the document shows
-    /// change, not its art.
+    /// units of its root's size, pixels when it gives none), a DXF or DWG drawing (also a DWG
+    /// template; the unit it was read in) and a `.ai` or EPS with ruler units keep theirs. Only the
+    /// units the document shows change, not its art.
     pub(crate) fn with_unit_prefs(mut self, prefs: &Prefs) -> Self {
-        let records_units =
-            self.restored || self.doc.units_from_file || matches!(self.format.id, "vectorcraft" | "template" | "svg" | "svgz" | "dxf");
+        let records_units = self.restored
+            || self.doc.units_from_file
+            || matches!(self.format.id, "vectorcraft" | "template" | "svg" | "svgz" | "dxf")
+            || super::reads_as_dwg(self.format.id);
         if !records_units {
             self.doc.units = crate::units::pref_unit(&prefs.units_general);
         }
@@ -73,7 +75,7 @@ pub struct RasterImage {
     /// The clipping path its file draws it through, in the image's pixel space, with its fill rule:
     /// a DCS file's (nonzero, [`crate::cmd::place::dcs`]), or a PSD or PSB file's (even-odd,
     /// [`psdread::clipping_path`]).
-    pub clip: Option<(vectorcraft_geom::PathData, vectorcraft_geom::FillRule)>,
+    pub clip: Option<(craft_geom::PathData, craft_geom::FillRule)>,
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
     /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]).
     pub note: Option<String>,
@@ -91,7 +93,7 @@ pub fn file_name(name: &str) -> String {
 /// The readable format of a file: from its content (magic bytes) when that tells, else from the
 /// extension of `name`.
 pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
-    let by_name = readable_format_for_name(name);
+    let by_name = super::formats::recognized_format(&super::extension(name));
     if vectorcraft_affinity::is_affinity(bytes) {
         return format("affinity");
     }
@@ -125,8 +127,15 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     if vectorcraft_cad::is_dxf(bytes) {
         return format("dxf");
     }
+    if vectorcraft_cad::is_dwg(bytes) {
+        // A template keeps its meaning from the extension.
+        return by_name.filter(|f| f.id == "dwt").or_else(|| format("dwg"));
+    }
     if let Some(kind) = vectorcraft_metafile::sniff(bytes) {
         return format(kind.id());
+    }
+    if vectorcraft_metafile::is_cgm(bytes) {
+        return format("cgm");
     }
     if psdread::is_psd(bytes) {
         return format(if psdread::is_psb(bytes) { "psb" } else { "psd" });
@@ -302,10 +311,12 @@ fn reads_editing_copy(opts: &LoadOptions) -> bool {
 
 /// May a file opened with `opts` open from the editor's own copy of its art without its PDF part
 /// being imported ([`vectorcraft_eps::ai_layers_alone`]): it reads the editor's copy, on the pages'
-/// trim boxes (the crop box asked for, as a file with the editor's copy opens on them), with its
-/// type as text?
+/// trim boxes by default, with its type as text?
 fn reads_layers_alone(opts: &LoadOptions) -> bool {
-    reads_editing_copy(opts) && opts.crop == vectorcraft_pdf::CropTo::Crop && opts.text_as != vectorcraft_pdf::TextAs::Outlines
+    reads_editing_copy(opts)
+        && !opts.explicit_crop_box
+        && opts.crop == vectorcraft_pdf::CropTo::Crop
+        && opts.text_as != vectorcraft_pdf::TextAs::Outlines
 }
 
 /// The editor's own copy of its art that `opened` carries, decoded ([`decoded_copy`]), when `opts`
@@ -424,6 +435,9 @@ pub(crate) fn page_or_editing_data(
 
 /// [`load`] with `document.open` options (the PDF pages, box and password; the DXF options).
 pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded> {
+    // The fonts the file is read in, read first: importers measure type as they read it, and a
+    // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
+    let fonts_generation = crate::cmd::fonts::generation();
     let format = detect(name, bytes).ok_or_else(|| match super::unsupported(&super::extension(name)) {
         Some(u) => err(format!("can't open `{}`: {}", file_name(name), u.hint)),
         None => err(format!("can't open `{name}`: not a format VectorCraft reads (see document.formats)")),
@@ -461,16 +475,21 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         "svg" | "svgz" => {
             let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
             let editing = vectorcraft_svg::editing(&text).map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
-            // Relative links are found in the SVG's folder (when `name` is a path).
-            let folder = std::path::Path::new(name).parent().map(|f| f.to_string_lossy()).filter(|f| !f.is_empty()).map(|f| absolute_path(&f));
+            // Relative links are found in the SVG's folder (when it has a path, or `name` is one).
+            let file = opts.path.as_deref().map(absolute_path);
+            let folder = std::path::Path::new(file.as_deref().unwrap_or(name))
+                .parent()
+                .map(|f| f.to_string_lossy())
+                .filter(|f| !f.is_empty())
+                .map(|f| absolute_path(&f));
             restore_or_import(editing, || open_svg(&text, folder.as_deref()))?
         }
         "pdf" | "ai" | "ait" => {
             // The file is read and checked once, for the document it carries, its pages, the
             // editor's copy and its File Info.
             let opened = vectorcraft_pdf::open_pdf(bytes, opts.password.as_deref());
-            // Saved with Preserve Editing: the document it carries, unless some pages are picked.
-            let editing = (opts.pages.is_none() && opts.native)
+            // Restore the preserved document when opening all pages at their original size.
+            let editing = (opts.pages.is_none() && opts.native && !opts.explicit_crop_box)
                 .then(|| opened.as_ref().ok().and_then(|o| o.editing()))
                 .flatten()
                 .map(|e| (e.intact, move || Some(e.data)));
@@ -518,7 +537,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             }
                             None => None,
                         };
-                        let alone = (r.only_text || empty)
+                        let alone = (!opts.explicit_crop_box && (r.only_text || empty))
                             .then(copy_alone)
                             .flatten()
                             .and_then(|read| read.ok())
@@ -526,7 +545,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         let (doc, warnings, read) = match alone {
                             Some((doc, warnings)) => (doc, warnings, true),
                             None => {
-                                let layers = layers.or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())));
+                                let layers = layers
+                                    .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
+                                    .map(|layers| layers.with_bounding_source(r.bounding_source));
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)
                             }
                         };
@@ -560,8 +581,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             }
             read
         }
-        "dxf" => {
-            let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf)?;
+        // A DWG drawing (or template) is read as the DXF craft-dwg converts it to. External
+        // references are found from the drawing's folder (when it has a path).
+        "dxf" | "dwg" | "dwt" => {
+            let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf, opts.path.as_deref())?;
             (doc, warnings, false)
         }
         "emf" | "wmf" => {
@@ -570,6 +593,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         }
         "pict" => {
             let (doc, warnings) = super::metafile::import_pict(bytes)?;
+            (doc, warnings, false)
+        }
+        "cgm" => {
+            let (doc, warnings) = super::metafile::import_cgm(bytes)?;
             (doc, warnings, false)
         }
         "hpgl" => {
@@ -627,6 +654,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     {
         super::super::fileinfo::read_pdf(&mut doc.metadata, info);
     }
+    doc.type_measured.set(fonts_generation);
     // Threaded type read from a file flows through its frames (the threaded type of a restored
     // document keeps its text as saved), and every frame of a thread takes its first frame's
     // Optical Margin Alignment setting and writing direction. When that changes the direction of a
@@ -799,6 +827,14 @@ pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, 
     read_for_open_asking(name, bytes, path, p, update_links, low_res_proxy_eps, false)
 }
 
+/// A text, RTF or Word file as a new document of its text, decoded with the `text` options of
+/// `document.open`'s params `p` ([`crate::cmd::place::text_document`]); any other file as
+/// [`load_with`] reads it with `opts`.
+fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Result<Loaded> {
+    let Some((doc, format, warnings)) = crate::cmd::place::text_document(name, bytes, p)? else { return load_with(name, bytes, opts) };
+    Ok(Loaded { doc, format, warnings, restored: false, converted: false, preview_only: false, editing_data: false, native_pdf_compatible: None })
+}
+
 /// [`read_for_open`]; with `ask` (the desktop app's File › Open), a document whose profile
 /// question ([`ReadFile::question`]) Edit › Color Settings asks, and that `p` gives no
 /// `profileChoice` for, stops after it is decoded: the app asks, and [`ReadFile::answer`] (or
@@ -812,16 +848,16 @@ pub fn read_for_open_asking(
     low_res_proxy_eps: bool,
     ask: bool,
 ) -> Result<ReadFile> {
-    let opts = LoadOptions::from_params("document.open", p)?;
+    let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
     let (loaded, color_mode) = if opts.link_pages {
         (linked_pages(name, bytes, path.as_deref(), &opts)?, None)
     } else {
         match super::importer::pick(name, bytes, p)? {
-            Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, None),
+            Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, opts.color_mode),
             // The color mode `p` asks for converts the colors after the policies did, through the
             // profiles the document keeps.
-            None => (load_with(name, bytes, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
+            None => (text_or_load(name, bytes, p, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
         }
     };
     let mut file = ReadFile {
@@ -911,6 +947,9 @@ impl ReadFile {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
         self.links = crate::cmd::links::resolve(&mut self.loaded.doc, base, update_links, low_res_proxy_eps);
+        if matches!(self.loaded.format.id, "dxf" | "dwg") {
+            self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
+        }
         for note in Session::refresh_text_bounds(&mut self.loaded.doc) {
             if !self.loaded.warnings.contains(&note) {
                 self.loaded.warnings.push(note);
@@ -1017,9 +1056,9 @@ fn open_loaded(
         .cloned()
         .collect();
     let source_path = path.clone().filter(|_| !losses.is_empty());
-    // A template (saved by Save as Template, or an .ait, .vctemplate or .cdt file) opens as a new
-    // untitled document.
-    let template = as_template || doc.template || matches!(format.id, "ait" | "template" | "cdt");
+    // A template (saved by Save as Template, or an .ait, .vctemplate, .cdt or .dwt file) opens as a
+    // new untitled document.
+    let template = as_template || doc.template || matches!(format.id, "ait" | "template" | "cdt" | "dwt");
     if template {
         doc.template = false;
         doc.title = s.next_untitled();
@@ -1060,7 +1099,8 @@ fn open_loaded(
     st.import_losses = losses;
     st.links_from = read_from;
     let opened = &s.documents()[index];
-    let (title, file_info_title) = (opened.title(), opened.doc.info_title().to_string());
+    let (title, file_info_title, uid) = (opened.title(), opened.doc.info_title().to_string(), opened.uid);
+    s.note_plugin_event(vectorcraft_plugins::Event::DocumentOpened, uid);
     Ok(super::merge(
         json!({ "index": index, "title": title, "fileInfoTitle": file_info_title, "format": format.id, "warnings": warnings, "restored": restored }),
         links.to_json(),
@@ -1096,6 +1136,21 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
             source(p, "document.open")?
         }
     };
+    let given = |keys: &[&str]| keys.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let (options, aliases) = (given(&["page", "cropTo"]), given(&["pages", "crop"]));
+    if crate::file_access::in_script_command() && (options || aliases) {
+        // An importer plug-in receives only the params, so it cannot apply the pages or the crop
+        // box; `linkPages` reads the file with the built-in reader before any importer.
+        let link_pages = p.get("linkPages").and_then(Value::as_bool) == Some(true);
+        let built_in = link_pages || super::importer::pick(src.name, &src.bytes, p)?.is_none();
+        let pdf = built_in
+            && (!options
+                || (detect(src.name, &src.bytes).is_some_and(|f| matches!(f.id, "pdf" | "ai" | "ait"))
+                    && !vectorcraft_pdf::is_postscript(&src.bytes)));
+        if !pdf {
+            return Err(bad("document.open", "PDF open options require a PDF file"));
+        }
+    }
     // A relative path is the file in the working directory: its folder is where relative links
     // are found (a bare file name has no folder of its own).
     let path = src.path.map(super::absolute_path);
@@ -1142,6 +1197,20 @@ pub(crate) fn size_note(bytes: &[u8]) -> Option<String> {
     let Some(drawn) = vectorcraft_render::reduced_size(bytes) else { return Some(note) };
     let (w, h) = vectorcraft_doc::header_size(bytes)?;
     (drawn != (w, h)).then(|| format!("an image of {w} × {h} pixels is shown at reduced size"))
+}
+
+/// Whether `bytes` start as a file in a format [`raster_image`] reads, whether or not the rest of
+/// it can be decoded.
+pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
+    super::pcraftread::is_pcraft(bytes)
+        || psdread::is_psd(bytes)
+        || jxlread::is_jxl(bytes)
+        || super::jp2read::is_jpeg2000(bytes)
+        || super::heifread::is_heif(bytes)
+        || super::pxrread::is_pxr(bytes)
+        || craft_image_codecs::detect(bytes).is_some()
+        || super::tgaread::is_targa(bytes)
+        || super::pcxread::is_pcx(bytes)
 }
 
 /// Decode an image's header (and, for formats stored as PNG, its pixels). CMYK TIFFs are kept as
@@ -1191,7 +1260,7 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
             let clip = psdread::clipping_path(bytes).and_then(|path| {
                 let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
                 native.meta.text.push(("Description".into(), format!("{CLIP_KEYWORD}\n{json}")));
-                Some((path, vectorcraft_geom::FillRule::EvenOdd))
+                Some((path, craft_geom::FillRule::EvenOdd))
             });
             let data =
                 craft_image_codecs::encode(&native, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default()).map_err(err)?;
@@ -1322,6 +1391,18 @@ pub(super) fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, 
     stored(png, "image/png", size, ppi)
 }
 
+/// Decoded pixels `img` stored as a PNG, without a resolution or an ICC profile. An image whose
+/// pixels as RGBA need more than [`MAX_RASTER_ALLOC`] is refused as too large to draw.
+pub(crate) fn pixels_png(img: &image::DynamicImage) -> Result<RasterImage> {
+    let (w, h) = (img.width(), img.height());
+    if u64::from(w) * u64::from(h) * 4 > MAX_RASTER_ALLOC {
+        return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
+    }
+    let mut png = Vec::new();
+    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).map_err(err)?;
+    stored(png, "image/png", (w, h), None)
+}
+
 /// Effect › Distort › Glass › Load Texture…: encoded image `bytes`, in any format [`raster_image`]
 /// reads, as the `textureImage` Glass stores ([`LoadedTexture::to_stored`]). The pixels are decoded
 /// within [`MAX_RASTER_ALLOC`], counted as RGBA, as the renderer decodes them (#1717); a CMYK image
@@ -1358,12 +1439,12 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
 
 /// An image's encoded `bytes`, `width` × `height` pixels, ready to embed, with the clipping path a
 /// PNG or TIFF made from a PSD or PSB file keeps ([`image_clip`]).
-fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, u32), ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+pub(super) fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, u32), ppi: Option<(f64, f64)>) -> Result<RasterImage> {
     if width == 0 || height == 0 {
         return Err(err("the image is empty"));
     }
     let blob = ImageBlob::new(mime, bytes);
-    let clip = image_clip(&blob).map(|path| (path, vectorcraft_geom::FillRule::EvenOdd));
+    let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
     Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None })
 }
 
@@ -1378,35 +1459,51 @@ const MAX_PNG_CLIP: usize = 16 << 20;
 /// image's pixel space (even-odd): the image keeps it, and its PNG keeps it in a text chunk, so the
 /// Links commands know a clip group of that path as the file's ([`png_clip`]). A path whose JSON is
 /// longer than [`MAX_PNG_CLIP`] is left out, and the image comes in unclipped.
-fn png_with_clip(mut img: RasterImage, clip: Option<vectorcraft_geom::PathData>) -> RasterImage {
+fn png_with_clip(mut img: RasterImage, clip: Option<craft_geom::PathData>) -> RasterImage {
     let Some(clip) = clip else { return img };
     let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP) else { return img };
     let png = vectorcraft_render::encode::png::with_text(img.blob.bytes.to_vec(), &[(CLIP_KEYWORD, json.into())]);
     img.blob = ImageBlob::new("image/png", png);
     img.key = img.blob.content_key();
-    img.clip = Some((clip, vectorcraft_geom::FillRule::EvenOdd));
+    img.clip = Some((clip, craft_geom::FillRule::EvenOdd));
     img
 }
 
 /// The clipping path a PNG made from a PSD or PSB file keeps ([`png_with_clip`]), in its pixel
 /// space; `None` for other images, and for a text chunk longer than [`MAX_PNG_CLIP`] or a path
-/// past [`vectorcraft_geom::path::MAX_READ_ANCHORS`]. Reads only the chunks before the image data.
-pub(crate) fn png_clip(png: &[u8]) -> Option<vectorcraft_geom::PathData> {
+/// past [`craft_geom::path::MAX_READ_ANCHORS`]. Reads only the chunks before the image data.
+pub(crate) fn png_clip(png: &[u8]) -> Option<craft_geom::PathData> {
+    png_text_clip(png, CLIP_KEYWORD)
+}
+
+/// The keyword of the PNG text chunk in which a linked DCS image's preview keeps the clipping path
+/// of its file ([`preview_with_clip`]), drawn under the nonzero rule. Place and Open do not read it.
+const DCS_CLIP_KEYWORD: &str = "VectorCraft DCS clip";
+
+/// The clipping path a linked DCS image's preview keeps ([`preview_with_clip`]), in the file's
+/// pixel space, while `blob` is that preview; `None` for other images, and past the limits
+/// [`png_clip`] reads within.
+pub(crate) fn preview_dcs_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
+    (blob.is_proxy() && blob.mime == "image/png").then(|| png_text_clip(&blob.bytes, DCS_CLIP_KEYWORD)).flatten()
+}
+
+/// The clipping path in PNG `png`'s text chunk of `keyword`, as [`png_clip`] reads it.
+fn png_text_clip(png: &[u8], keyword: &str) -> Option<craft_geom::PathData> {
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
-    let keyword = [CLIP_KEYWORD.as_bytes(), &[0]].concat();
+    let keyword = [keyword.as_bytes(), &[0]].concat();
     let json = super::ppi::png_chunks(png)
         .take_while(|(ty, _)| *ty != b"IDAT")
         .find_map(|(ty, data)| data.strip_prefix(keyword.as_slice()).filter(|_| ty == b"tEXt"))?;
     if json.len() > MAX_PNG_CLIP {
         return None;
     }
-    vectorcraft_geom::path::with_anchor_budget(vectorcraft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
+    craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
 }
 
 /// The imported clipping-path marker in a stored PNG or CMYK TIFF, within the path budget.
-pub(crate) fn image_clip(blob: &ImageBlob) -> Option<vectorcraft_geom::PathData> {
+pub(crate) fn image_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
     if blob.mime == "image/png" {
         return png_clip(&blob.bytes);
     }
@@ -1427,19 +1524,25 @@ pub(crate) fn image_clip(blob: &ImageBlob) -> Option<vectorcraft_geom::PathData>
     if json.len() > MAX_PNG_CLIP {
         return None;
     }
-    vectorcraft_geom::path::with_anchor_budget(vectorcraft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
+    craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
 }
 
 /// `blob` with its preview keeping the clipping path its PNG or TIFF keeps ([`image_clip`]), in a
-/// text chunk of the preview PNG as [`png_with_clip`] writes it: a document saved without its
-/// linked files holds the preview alone, and the Links commands then still know a clip group of
-/// that path as the file's. Unchanged without a preview or a clipping path.
+/// text chunk of the preview PNG as [`png_with_clip`] writes it, or the clipping path of the DCS
+/// file it was read from ([`ImageBlob::separated_clip`]), in a text chunk of
+/// [`DCS_CLIP_KEYWORD`]: a document saved without its linked files holds the preview alone, and
+/// the Links commands then still know a clip group of that path as the file's. Unchanged without a
+/// preview or a clipping path, and for a preview that keeps the path already.
 pub(crate) fn preview_with_clip(mut blob: ImageBlob) -> ImageBlob {
-    let Some(proxy) = blob.proxy.clone().filter(|p| !std::sync::Arc::ptr_eq(p, &blob.bytes) && png_clip(p).is_none()) else { return blob };
-    let Some(json) = image_clip(&blob).and_then(|clip| serde_json::to_string(&clip).ok()).filter(|j| j.len() <= MAX_PNG_CLIP) else {
+    let Some(proxy) = blob.proxy.clone().filter(|p| !std::sync::Arc::ptr_eq(p, &blob.bytes)) else { return blob };
+    let Some((keyword, clip)) = blob.separated_clip().map(|c| (DCS_CLIP_KEYWORD, c)).or_else(|| image_clip(&blob).map(|c| (CLIP_KEYWORD, c))) else {
         return blob;
     };
-    let png = vectorcraft_render::encode::png::with_text(proxy.to_vec(), &[(CLIP_KEYWORD, json.into())]);
+    if png_text_clip(&proxy, keyword).is_some() {
+        return blob;
+    }
+    let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP) else { return blob };
+    let png = vectorcraft_render::encode::png::with_text(proxy.to_vec(), &[(keyword, json.into())]);
     blob.proxy = Some(std::sync::Arc::new(png));
     blob
 }
@@ -1472,14 +1575,14 @@ fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
 /// Image `image` of `d` clipped by `clip`, the clipping path its file names in the image's pixel
 /// space (a PSD or PSB file's, [`psdread::clipping_path`]): a clip group of that path (even-odd,
 /// with no paint) and the image. Without one the image stays as it is.
-pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<vectorcraft_geom::PathData>) -> Node {
+pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geom::PathData>) -> Node {
     let (Some(mut path), NodeKind::Image(im)) = (clip, &image.kind) else { return image };
     path.transform(im.xf);
     let none = vectorcraft_color::Paint::None;
     let mut clip = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::basic(none.clone(), none, 0.0));
     if let NodeKind::Path { clipping, rule, .. } = &mut clip.kind {
         *clipping = true;
-        *rule = vectorcraft_geom::FillRule::EvenOdd;
+        *rule = craft_geom::FillRule::EvenOdd;
     }
     Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(clip), std::sync::Arc::new(image)], clip: true })
 }
@@ -1545,10 +1648,29 @@ pub fn losses_summary(losses: &[String]) -> String {
     what
 }
 
-/// Do `a` and `b` name one file (spelled differently, or through a link)?
+/// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
 fn same_file(a: &str, b: &str) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
+        (Ok(a), Ok(b)) => a == b || same_identity(&a, &b),
         _ => a == b,
+    }
+}
+
+/// Are the existing files `a` and `b` one file under two names (hard links)? On Unix by device
+/// and inode, on Windows by volume and file index.
+fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(windows)]
+    {
+        ::same_file::is_same_file(a, b).unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        false
     }
 }

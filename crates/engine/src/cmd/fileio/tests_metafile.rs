@@ -100,7 +100,7 @@ fn raster_effects_are_written_as_images() {
 /// that goes ahead does so once, and writes what `document.export` writes.
 #[test]
 fn a_refused_export_turns_no_raster_effects_into_images() {
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
     use vectorcraft_metafile::Kind;
     let mut s = two_boards();
     let id = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 30, "height": 30})).unwrap()["id"].clone();

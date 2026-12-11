@@ -13,11 +13,11 @@
 //! Selection and Direct Selection tools share this, and the canvas draws the widgets from the same
 //! geometry.
 
+use craft_geom::corners::{Corner, cut_corners};
+use craft_geom::shapes::CornerKind;
+use craft_geom::{Affine, BezPath, PathData, Point, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, LiveCorners, LiveShape, NodeId, NodeKind, Selection};
-use vectorcraft_geom::corners::{Corner, cut_corners};
-use vectorcraft_geom::shapes::CornerKind;
-use vectorcraft_geom::{Affine, BezPath, PathData, Point, Vec2};
 
 use crate::{Action, Overlay, PointerEvent, ToolContext};
 

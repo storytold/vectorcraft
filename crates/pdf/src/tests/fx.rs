@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, Effect, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 use crate::*;
 

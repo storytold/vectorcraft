@@ -785,6 +785,17 @@ mod tests {
         }
     }
 
+    /// A row of patches with as many columns as a mesh keeps is stitched into one mesh; one more
+    /// column is not.
+    #[test]
+    fn a_mesh_with_more_lines_than_are_kept_is_not_stitched() {
+        for (n, kept) in [(MAX_LINES, true), (MAX_LINES + 1, false)] {
+            let r = Grid::new(n, 1).read([n as f64, 1.0]);
+            let at: Vec<(usize, usize)> = (0..n).map(|i| (0, i)).collect();
+            assert_eq!(stitch(&r.cells, &at, 1, n).is_some(), kept, "{n} columns");
+        }
+    }
+
     /// A 2 × 2 mesh comes in as one mesh of 9 shared points, each where the patches put it, with
     /// the colours the separate patches had at every place.
     #[test]
@@ -873,6 +884,7 @@ mod tests {
         }
         r.entry(&[V::Num(0.0), name("E")], Affine::IDENTITY);
         let mesh = r.one_mesh().unwrap();
+        assert_eq!(mesh.points.len(), 9, "{mesh:?}");
         assert!(mesh.points.iter().all(|q| q.p.x.is_finite() && q.p.y.is_finite() && q.handles.iter().all(|h| h.x.is_finite() && h.y.is_finite())));
     }
 
@@ -962,6 +974,7 @@ mod tests {
             assert!(!reader.unread, "{with_opacity} {data_first}");
             let mesh = reader.one_mesh().unwrap();
             let want = if with_opacity { 0.25 } else { 1.0 };
+            assert_eq!(mesh.points.len(), 4, "{with_opacity} {data_first}: {mesh:?}");
             assert!(mesh.points.iter().all(|p| p.opacity == want), "{with_opacity} {data_first}: {mesh:?}");
         }
     }

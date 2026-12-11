@@ -3,9 +3,9 @@
 //! other kind (Type › Convert To Area Type / Convert To Point Type), keeping its text and styles.
 //! The Selection tool hits it and the canvas draws it from the same geometry.
 
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_doc::{Document, NodeId, NodeKind, OrientedBox, Selection, TextKind};
-use vectorcraft_geom::Point;
 
 use crate::select::selection_box;
 use crate::{Action, ToolContext};
@@ -116,7 +116,7 @@ mod tests {
             for k in [PointerKind::Down, PointerKind::Up, PointerKind::Down, PointerKind::Up] {
                 assert_eq!(t.pointer(&c, &ev(k, w.at)), vec![], "{k:?}");
             }
-            let a = t.pointer(&c, &ev(PointerKind::DoubleClick, w.at + vectorcraft_geom::Vec2::new(2.0, 0.0)));
+            let a = t.pointer(&c, &ev(PointerKind::DoubleClick, w.at + craft_geom::Vec2::new(2.0, 0.0)));
             assert_eq!(a, vec![Action::Exec(cmd.into(), json!({ "ids": [id.0] }))]);
             assert_eq!(t.cursor(&c, w.at, Mods::default()), Cursor::TypeWidget);
             // A double-click on the type itself still edits it.

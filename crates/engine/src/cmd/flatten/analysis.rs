@@ -658,7 +658,7 @@ mod tests {
             vectorcraft_color::Paint::None,
             0.0,
         );
-        Node::path(vectorcraft_doc::NodeId(id), vectorcraft_geom::shapes::rectangle(r), look)
+        Node::path(vectorcraft_doc::NodeId(id), craft_geom::shapes::rectangle(r), look)
     }
 
     /// The antialiasing margin goes around the outermost group once, not once per group.

@@ -17,6 +17,8 @@ struct Harness {
     ctx: egui::Context,
     time: f64,
     nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
+    /// The node with key focus in the last frame's accessibility update.
+    focus: Option<egui::accesskit::NodeId>,
     shapes: Vec<egui::epaint::ClippedShape>,
 }
 
@@ -27,7 +29,7 @@ impl Harness {
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         let ctx = crate::testing::ui_context();
         ctx.enable_accesskit();
-        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), shapes: Vec::new() };
+        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new() };
         h.frames(3);
         h
     }
@@ -47,7 +49,9 @@ impl Harness {
     /// Draw one application frame and retain its accessibility output and shapes for assertions.
     fn run(&mut self, input: egui::RawInput) {
         let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
-        self.nodes = out.platform_output.accesskit_update.map_or_else(Vec::new, |update| update.nodes);
+        let update = out.platform_output.accesskit_update;
+        self.focus = update.as_ref().map(|update| update.focus);
+        self.nodes = update.map_or_else(Vec::new, |update| update.nodes);
         self.shapes = out.shapes;
     }
 
@@ -90,6 +94,39 @@ impl Harness {
         self.frame(vec![Event::PointerMoved(at), button(at, true)]);
         self.frame(vec![button(at, false)]);
         self.frame(vec![]);
+    }
+
+    /// Click `at` the way [`Self::click`] does, and discard the first pass of the release frame.
+    /// That is the pass the Stroke link click is handled in, and the release is not replayed.
+    /// The harness keeps the rerun pass's output, so a check right after reads that frame.
+    fn click_in_discarded_pass(&mut self, at: Pos2) -> usize {
+        let flag = egui::Id::unique("panel_docking_discard_next_pass");
+        let hook = egui::Id::unique("panel_docking_discard_hook");
+        if !self.ctx.data(|d| d.get_temp::<bool>(hook).unwrap_or(false)) {
+            self.ctx.data_mut(|d| d.insert_temp(hook, true));
+            self.ctx.on_begin_pass(
+                "panel docking test discard",
+                std::sync::Arc::new(move |ui: &mut egui::Ui| {
+                    let ctx = ui.ctx();
+                    let armed = ctx.data(|d| d.get_temp::<bool>(flag).unwrap_or(false));
+                    if armed && ctx.current_pass_index() == 0 {
+                        ctx.request_discard("stroke link click");
+                        ctx.data_mut(|d| d.insert_temp(flag, false));
+                    }
+                }),
+            );
+        }
+        self.frame(vec![Event::PointerMoved(at), button(at, true)]);
+        self.ctx.data_mut(|d| d.insert_temp(flag, true));
+        self.time += 0.05;
+        let input = egui::RawInput { time: Some(self.time), events: vec![button(at, false)], screen_rect: Some(SCREEN), ..Default::default() };
+        let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
+        let passes = out.platform_output.num_completed_passes;
+        let update = out.platform_output.accesskit_update;
+        self.focus = update.as_ref().map(|update| update.focus);
+        self.nodes = update.map_or_else(Vec::new, |update| update.nodes);
+        self.shapes = out.shapes;
+        passes
     }
 
     fn press(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
@@ -785,6 +822,24 @@ fn independently_reopened_tab_is_not_restored_by_the_group_key() {
 }
 
 #[test]
+fn new_window_panels_cascade_and_reopened_panels_keep_their_positions() {
+    let mut h = Harness::new();
+    let show = |h: &mut Harness, panel: &str| {
+        h.app.run("window.panel", json!({"panel": panel, "toggle": true})).unwrap();
+        floating_window(&h.layout(), panel).unwrap().rect
+    };
+    let trace = show(&mut h, "imageTrace");
+    let preview = show(&mut h, "separations");
+    assert_ne!(trace.min, preview.min, "the second panel must leave the first title bar visible");
+
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 180, "y": 100})).unwrap();
+    let moved = floating_window(&h.layout(), "imageTrace").unwrap().rect;
+    assert_ne!(moved.min, trace.min);
+    h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+    assert_eq!(show(&mut h, "imageTrace"), moved, "reopening a placed panel restores its chosen position");
+}
+
+#[test]
 fn showing_a_hidden_floating_group_returns_its_window_panels() {
     let mut h = Harness::new();
     h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
@@ -1107,6 +1162,239 @@ fn a_docked_column_is_never_narrower_than_the_panel_minimum() {
     assert!(body_width(&h, "Properties") >= PANEL_MIN_WIDTH - 0.5, "saved 100 pt wide: {}", body_width(&h, "Properties"));
 }
 
+/// The opaque rects the last frame painted inside `cell`.
+fn opaque_rects_in(shapes: &[egui::epaint::ClippedShape], cell: Rect) -> Vec<egui::epaint::RectShape> {
+    crate::tests_labels::painted_shapes(shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, _)| match shape {
+            egui::Shape::Rect(r) if r.fill.a() == 255 => {
+                let mut r = r.clone();
+                r.rect = transform * r.rect;
+                cell.expand(0.75).contains_rect(r.rect).then_some(r)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The docked Tools card, in each color scheme and at UI Scaling 100% and 200%: its bar and its body keep to the
+/// card's rounded top corners. Every opaque surface that reaches a top corner of the card is rounded there at least as
+/// much as the card's foot is, so no square corner shows past the bar's rounded one.
+#[test]
+fn the_docked_tools_card_keeps_its_rounded_top_corners() {
+    let near = |a: f32, b: f32| (a - b).abs() <= 0.75;
+    for scheme in ["classic", "modern"] {
+        for scaling in [1.0, 2.0] {
+            let case = format!("{scheme} at {scaling}");
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.session.prefs.ui_color_scheme = scheme.into();
+            app.session.prefs.ui_scaling = scaling;
+            Arc::make_mut(&mut app.ui.dock_workspace).replace(builtin_workspace(&[], 2));
+            let ctx = crate::testing::ui_context();
+            let mut shapes = Vec::new();
+            for frame in 0..4 {
+                let input = egui::RawInput { time: Some(f64::from(frame) * 0.05), screen_rect: Some(SCREEN), ..Default::default() };
+                shapes = crate::testing::app_frame(&mut app, &ctx, input).shapes;
+            }
+            let cell = app.dock_rt.columns.iter().find(|(panel, _)| panel == crate::toolbar::TOOLS).map(|(_, rect)| *rect);
+            let cell = cell.unwrap_or_else(|| panic!("{case}: the Tools column is docked"));
+            let rects = opaque_rects_in(&shapes, cell);
+            // The card's foot: the largest surface in the column with rounded lower corners.
+            let foot = rects
+                .iter()
+                .filter(|r| r.corner_radius.sw > 0 && r.corner_radius.se > 0)
+                .max_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+                .unwrap_or_else(|| panic!("{case}: the Tools card is painted: {rects:?}"));
+            let spans = |r: &&egui::epaint::RectShape| near(r.rect.left(), foot.rect.left()) && near(r.rect.right(), foot.rect.right());
+            let top = rects.iter().filter(spans).map(|r| r.rect.top()).fold(foot.rect.top(), f32::min);
+            let at_top: Vec<_> = rects.iter().filter(|r| near(r.rect.top(), top)).collect();
+            let left: Vec<_> = at_top.iter().filter(|r| near(r.rect.left(), foot.rect.left())).collect();
+            let right: Vec<_> = at_top.iter().filter(|r| near(r.rect.right(), foot.rect.right())).collect();
+            assert!(!left.is_empty() && !right.is_empty(), "{case}: the card's top is painted: {at_top:?}");
+            for r in left {
+                assert!(r.corner_radius.nw >= foot.corner_radius.sw, "{case}: a square corner shows at the card's top left: {r:?}");
+            }
+            for r in right {
+                assert!(r.corner_radius.ne >= foot.corner_radius.se, "{case}: a square corner shows at the card's top right: {r:?}");
+            }
+        }
+    }
+}
+
+impl Harness {
+    /// The node with key focus in the last frame.
+    fn focused_node(&self) -> Option<&egui::accesskit::Node> {
+        let focus = self.focus?;
+        self.nodes.iter().find(|(id, _)| *id == focus).map(|(_, node)| node)
+    }
+
+    /// The first node named `label` in the last frame.
+    fn node_named(&self, label: &str) -> Option<&egui::accesskit::Node> {
+        self.nodes.iter().map(|(_, node)| node).find(|node| node.label() == Some(label))
+    }
+
+    /// Whether key focus is on the tab strip of a panel group: the strip or one of its tabs.
+    fn strip_has_focus(&self) -> bool {
+        use egui::accesskit::Role;
+        self.focused_node().is_some_and(|node| node.role() == Role::Tab && !node.label().is_some_and(|l| l.starts_with("Untitled")))
+            || self.focused_node().is_some_and(|node| node.role() == Role::TabList && node.label() == Some("Panels"))
+    }
+
+    /// A point on the empty part of the body of the group whose tab strip is `strip`: halfway between the lowest
+    /// control the body shows and the body's bottom edge, where a press reaches the group and no control.
+    fn empty_body_point(&self, strip: Rect) -> Pos2 {
+        use egui::accesskit::Role;
+        let bounds =
+            |node: &egui::accesskit::Node| node.bounds().map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)));
+        let under_strip = |r: &Rect| r.top() >= strip.bottom() - 0.5 && r.left() < strip.right() && r.right() > strip.left();
+        let groups: Vec<Rect> =
+            self.nodes.iter().filter(|(_, n)| n.role() == Role::Group).filter_map(|(_, n)| bounds(n)).filter(under_strip).collect();
+        let top = groups.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+        let body = groups.iter().filter(|r| r.top() - top < 0.5).copied().max_by(|a, b| a.height().total_cmp(&b.height())).expect("the group's body");
+        let lowest = self
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| bounds(n))
+            .filter(|r| body.contains_rect(*r) && r.height() < body.height() - 1.0)
+            .map(|r| r.bottom())
+            .fold(body.top(), f32::max);
+        assert!(lowest < body.bottom() - 1.0, "the group's body has room under its controls: {body:?}, lowest control ends at {lowest}");
+        pos2(body.center().x, (lowest + body.bottom()) / 2.0)
+    }
+}
+
+/// The tabs of a docked group that does not fit them are reached from the keyboard through the strip's More tabs menu:
+/// Tab moves key focus onto the strip, Alt+Down opens the menu with the focus on its first row, the arrow keys move
+/// through its rows, Escape closes it and gives the focus back to the strip, and Enter shows the picked panel, with
+/// the focus still on the strip. More tabs is announced as a button that opens a menu, expanded only while the menu is
+/// open, and Alt+Down opens this menu and not the group's other menus.
+#[test]
+fn the_overflow_menu_of_a_docked_group_is_reached_and_used_from_the_keyboard() {
+    use egui::accesskit::Role;
+    use egui::{Key, Modifiers};
+
+    let mut h = Harness::new();
+    let panels =
+        "swatches stroke color gradient character paragraph appearance align pathfinder brushes symbols transparency graphicStyles transform";
+    for panel in panels.split(' ') {
+        h.app.run("window.panel.dock", json!({"panel": panel, "onto": "layers"})).unwrap();
+    }
+    h.frames(3);
+    assert!(showing(&h.app.ui, "transform"), "the last panel docked onto the group shows");
+    let more = h.node_named("More tabs").expect("the group's tabs do not fit, so the strip has a More tabs button");
+    assert_eq!(more.role(), Role::Button, "More tabs is a button");
+    assert_eq!(more.has_popup(), Some(egui::accesskit::HasPopup::Menu), "More tabs announces the menu it opens");
+    assert_eq!(more.is_expanded(), Some(false), "More tabs starts collapsed");
+    assert!(h.tab("swatches").is_none(), "Swatches is one of the tabs that do not fit");
+    let expanded = |h: &Harness| h.node_named("More tabs").and_then(|node| node.is_expanded());
+    let menu_focus = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::MenuItem).and_then(|node| node.label()).map(str::to_owned);
+
+    // A press inside the group gives its strip key focus; Shift+Tab leaves the strip and Tab comes back to it.
+    let strip = h.named("Panels", Role::TabList).expect("the group's tab strip");
+    h.click(h.empty_body_point(strip));
+    assert!(h.strip_has_focus(), "a press in the group focuses its strip: {:?}", h.focused_node().map(|n| (n.role(), n.label())));
+    h.press(Key::Tab, Modifiers::SHIFT);
+    assert!(!h.strip_has_focus(), "Shift+Tab moves the focus off the strip");
+    h.press(Key::Tab, Modifiers::NONE);
+    assert!(h.strip_has_focus(), "Tab moves the focus back onto the strip");
+
+    // Alt+Down opens the overflow menu, listing the tabs that do not fit, with the focus on a row.
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    assert_eq!(expanded(&h), Some(true), "More tabs is expanded while its menu is open");
+    let first = menu_focus(&h).expect("the focus enters the overflow menu");
+    let rows: Vec<&str> = h.nodes.iter().filter(|(_, n)| n.role() == Role::MenuItem).filter_map(|(_, n)| n.label()).collect();
+    assert!(rows.contains(&"Swatches"), "the menu lists a tab that does not fit: {rows:?}");
+    assert!(first != "Transform" && h.tab(&first).is_none(), "the focused row names a panel whose tab does not fit: {first}");
+    h.press(Key::ArrowDown, Modifiers::NONE);
+    let second = menu_focus(&h).expect("the focus stays in the menu");
+    assert_ne!(second, first, "Down moves the focus to the next row");
+    h.press(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(menu_focus(&h).as_deref(), Some(first.as_str()), "Up moves it back");
+
+    // Escape closes the menu and gives the focus back to the strip, with the shown panel unchanged.
+    h.press(Key::Escape, Modifiers::NONE);
+    assert_eq!(expanded(&h), Some(false), "Escape closes the overflow menu");
+    assert!(h.strip_has_focus(), "Escape gives the focus back to the strip");
+    assert!(showing(&h.app.ui, "transform"), "Escape picks nothing");
+
+    // Enter on a row shows that panel; its tab is drawn and selected, and the focus stays on the strip.
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    h.press(Key::ArrowDown, Modifiers::NONE);
+    let picked = menu_focus(&h).expect("a row has the focus");
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(1);
+    assert_eq!(expanded(&h), Some(false), "Enter closes the overflow menu");
+    assert!(!showing(&h.app.ui, "transform"), "the picked panel replaces Transform");
+    let tab = h.nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Tab && n.label() == Some(picked.as_str()));
+    assert_eq!(tab.and_then(|n| n.is_selected()), Some(true), "the picked panel's tab, {picked}, is drawn and selected");
+    assert!(h.strip_has_focus(), "the focus stays on the strip after the pick");
+}
+
+/// A panel picked from a docked group's More tabs menu takes the strip's keyboard focus: the picked tab is the focused
+/// node, Space on the strip keeps that panel shown, and Escape from the menu leaves the focus on the picked tab. A tab
+/// a command shows takes the focus the same way.
+#[test]
+fn a_panel_picked_from_more_tabs_takes_the_strips_keyboard_focus() {
+    use egui::accesskit::Role;
+    use egui::{Key, Modifiers};
+
+    let mut h = Harness::new();
+    let panels =
+        "swatches stroke color gradient character paragraph appearance align pathfinder brushes symbols transparency graphicStyles transform";
+    for panel in panels.split(' ') {
+        h.app.run("window.panel.dock", json!({"panel": panel, "onto": "layers"})).unwrap();
+    }
+    h.frames(3);
+    assert!(showing(&h.app.ui, "transform"), "the last panel docked onto the group shows");
+    let focused_tab = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::Tab).and_then(|node| node.label()).map(str::to_owned);
+    let menu_focus = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::MenuItem).and_then(|node| node.label()).map(str::to_owned);
+    let strip = h.named("Panels", Role::TabList).expect("the group's tab strip");
+    h.click(h.empty_body_point(strip));
+    assert!(h.strip_has_focus(), "a press in the group focuses its strip");
+
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    h.press(Key::ArrowDown, Modifiers::NONE);
+    let picked = menu_focus(&h).expect("a row has the focus");
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(1);
+    assert!(!showing(&h.app.ui, "transform"), "the picked panel replaces Transform");
+    assert_eq!(focused_tab(&h), Some(picked.clone()), "the picked panel's tab has the focus");
+    h.press(Key::Space, Modifiers::NONE);
+    h.frames(1);
+    assert!(!showing(&h.app.ui, "transform"), "Space on the strip does not show Transform again");
+    let tab = h.nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::Tab && n.label() == Some(picked.as_str()));
+    assert_eq!(tab.and_then(|n| n.is_selected()), Some(true), "Space on the strip keeps {picked} selected");
+
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    assert!(menu_focus(&h).is_some(), "a More tabs menu row has the focus before Escape");
+    h.press(Key::Escape, Modifiers::NONE);
+    h.frames(1);
+    assert_eq!(focused_tab(&h), Some(picked), "Escape leaves the focus on the picked tab");
+
+    h.app.run("window.panel.activate", json!({"panel": "transform"})).unwrap();
+    h.frames(1);
+    assert!(showing(&h.app.ui, "transform"), "the command shows Transform");
+    h.press(Key::ArrowDown, Modifiers::ALT);
+    assert!(menu_focus(&h).is_some(), "a More tabs menu row has the focus before Escape");
+    h.press(Key::Escape, Modifiers::NONE);
+    h.frames(1);
+    assert_eq!(focused_tab(&h).as_deref(), Some("Transform"), "Escape leaves the focus on the tab a command showed");
+}
+
+/// A key that a panel's control takes builds the menus' states again: the control can change what a panel menu row
+/// reads without running a command.
+#[test]
+fn a_key_a_panel_control_takes_rebuilds_the_menus() {
+    let mut h = Harness::new();
+    let strip = h.named("Panels", egui::accesskit::Role::TabList).expect("a group's tab strip");
+    h.click(h.empty_body_point(strip));
+    assert!(h.strip_has_focus(), "a press in the group focuses its strip");
+    let before = h.app.menus.rebuilds;
+    h.press(egui::Key::F20, egui::Modifiers::NONE);
+    h.frames(2);
+    assert!(h.app.menus.rebuilds > before, "the key the strip took rebuilds the menus");
+}
+
 /// A tab group dragged out of the icon column by its grip floats as an expanded panel: its tabs show
 /// in the window, and a click on each tab shows that panel.
 #[test]
@@ -1137,5 +1425,131 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
             h.frames(1);
             assert!(showing(&h.app.ui, panel), "{icon}: a click on the {panel} tab shows it");
         }
+    }
+}
+
+/// Right-click `panel`'s tab and return the label of each menu row drawn with the x of its first
+/// glyph, on the screen and within the row's bounds.
+fn tab_menu_texts(h: &mut Harness, panel: &str) -> Vec<(String, f32, f32)> {
+    let tab = h.tab(panel).expect("the tab is drawn").center();
+    let secondary = |pressed| Event::PointerButton { pos: tab, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    h.frame(vec![Event::PointerMoved(tab), secondary(true)]);
+    h.frame(vec![secondary(false)]);
+    h.frames(2);
+    // Each menu row's label with the x of its first glyph, and that x within the row's bounds.
+    let shown = crate::tests_labels::painted_shapes(&h.shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, _)| {
+            let egui::Shape::Text(t) = shape else { return None };
+            let text = t.galley.text().to_string();
+            let first = t.galley.rows.first().and_then(|r| Some(r.pos.x + r.row.glyphs.first()?.pos.x))?;
+            let x = (transform * t.pos).x + first * transform.scaling;
+            let row = h
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some(text.as_str()))
+                .find_map(|(_, n)| n.bounds())?;
+            Some((text, x, x - row.x0 as f32))
+        })
+        .collect();
+    h.press(egui::Key::Escape, Default::default());
+    shown
+}
+
+#[test]
+fn a_tab_menus_stock_items_start_at_the_panel_items_check_column() {
+    let mut h = Harness::new();
+    let find = |shown: &[(String, f32, f32)], label: &str| {
+        shown.iter().find(|(t, ..)| t == label).map(|(_, x, within)| (*x, *within)).unwrap_or_else(|| panic!("{label} missing from {shown:?}"))
+    };
+    let shown = tab_menu_texts(&mut h, "layers");
+    let (panel_item, stock) = (find(&shown, "New Layer…"), find(&shown, "Float"));
+    assert!((panel_item.0 - stock.0).abs() < 0.5, "\"Float\" starts at {}, the panel's \"New Layer…\" at {}", stock.0, panel_item.0);
+    // With no document the Layers menu has no rows of its own, so nothing is indented for them.
+    h.app.run("file.close", json!({})).unwrap();
+    h.frame(vec![]);
+    let shown = tab_menu_texts(&mut h, "layers");
+    assert!(!shown.iter().any(|(t, ..)| t == "New Layer…"), "no Layers rows without a document");
+    let within = find(&shown, "Float").1;
+    assert!(within < stock.1 - 0.5, "\"Float\" starts {within} into its row with no rows before it, as far as {} after them", stock.1);
+}
+
+/// With Auto-Collapse Iconic Panels on, the popover the Gradient panel's stop chip opens from the panel's flyout leaves
+/// the flyout open while it shows; once it closes, a click away from the flyout still closes it, and a press away from
+/// both closes the popover and the flyout together.
+#[test]
+fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
+    let mut h = Harness::new();
+    h.app.session.prefs.auto_collapse_icon_panels = true;
+    h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#2468ac"}, {"offset": 1, "color": "#e09020"}]);
+    h.app.run("paint.setFill", json!({"keepModel": true, "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    h.app.run("paint.setStroke", json!({"none": true, "focus": false})).unwrap();
+    h.app.select_tool("directSelection");
+    h.app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    h.app.run("window.panel", json!({"panel": "gradient"})).unwrap();
+    h.frames(3);
+    let flyout = h.app.ui.open_panel.clone();
+    assert!(flyout.is_some(), "the Gradient panel opens in its icon column's flyout");
+    let popover = craft::ui::dialog::dialog_id(crate::dialogs::gradient_stop::KIND);
+    let popover_open = |h: &Harness| h.app.dialogs().unwrap().with(|host| host.stack().contains(popover));
+    let chip = h
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Edit the stop"))
+        .find_map(|(_, node)| node.bounds())
+        .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+        .expect("the flyout's stop chip");
+    h.click(chip.center());
+    h.frames(3);
+    assert!(popover_open(&h), "the chip opens the stop popover");
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout stays open while its panel's popover shows");
+    h.press(egui::Key::Escape, Default::default());
+    h.frames(2);
+    assert!(!popover_open(&h), "Escape closes the popover");
+    assert_eq!(h.app.ui.open_panel, flyout, "closing the popover leaves the flyout open");
+    h.click(h.canvas().center());
+    assert_eq!(h.app.ui.open_panel, None, "a click away from the flyout still closes it");
+
+    // With the popover open again, one press away from both closes the popover and the flyout.
+    h.app.run("window.panel", json!({"panel": "gradient"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout opens again");
+    h.click(chip.center());
+    h.frames(3);
+    assert!(popover_open(&h), "the chip opens the stop popover again");
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout stays open while the popover shows");
+    h.click(h.canvas().center());
+    h.frames(2);
+    assert!(!popover_open(&h), "a press away closes the popover");
+    assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
+}
+
+/// A Stroke link click in a pass egui discards still opens Stroke Options. The click is not
+/// replayed, so the rerun reads the open state saved on the discarded pass; the save runs on
+/// every pass. A closed popover's body still runs through its exit fade, so the last check is
+/// made a second later, after any fade has ended.
+#[test]
+fn a_discarded_stroke_link_click_opens_stroke_options() {
+    for (control_bar, label) in [(true, "Stroke:"), (false, "Stroke")] {
+        let mut h = Harness::new();
+        h.app.ui.control_bar = control_bar;
+        h.app.run("shape.line", json!({"x1": 50, "y1": 50, "x2": 200, "y2": 120})).unwrap();
+        h.app.select_tool("selection");
+        h.frames(3);
+        let link = h
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Link && n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("{label} link is shown"));
+        let pos = pos2(((link.x0 + link.x1) / 2.0) as f32, ((link.y0 + link.y1) / 2.0) as f32);
+        let has_stroke_options = |h: &Harness| h.nodes.iter().any(|(_, n)| n.label() == Some("Stroke Options"));
+        let passes = h.click_in_discarded_pass(pos);
+        assert!(passes > 1, "{label}: the click's pass was discarded and run again");
+        assert!(has_stroke_options(&h), "{label}: Stroke Options opens after the discarded click");
+        h.time += 1.0;
+        h.frames(2);
+        assert!(has_stroke_options(&h), "{label}: Stroke Options is still open once any exit fade has ended");
     }
 }

@@ -1,20 +1,31 @@
 //! A running script, advanced one slice per frame: `script.run` starts it and [`poll`] takes it to
 //! its end, while the app goes on drawing the documents as they were before the run. The status bar
 //! shows it with a Stop button; a run that has added a great deal, or that opened a dialog with
-//! `alert`, `confirm`, `prompt`, a ScriptUI dialog's `show()` or a `File` or `Folder` file dialog,
-//! waits for the person's answer.
+//! `alert`, `confirm`, `prompt`, `app.showColorPicker`, a ScriptUI dialog's `show()` or a `File` or
+//! `Folder` file dialog, waits for the person's answer. A run that prepared jobs for a printer ends
+//! with the question before they are sent. With no run going, the oldest event a ScriptUI palette
+//! waits with starts its run ([`crate::script_palettes`]).
 
 use serde_json::{Value, json};
 use vectorcraft_engine::WindowView;
+use vectorcraft_engine::script::DialogKind;
 
 use crate::VectorcraftApp;
+use crate::dialogs::color_picker;
 use crate::dialogs::script_run::{self, GrowthQuestion, ScriptFiles, ScriptNotice};
 use crate::dialogs::script_window;
+
+/// Between two queued runs, the next one waits until the last run's print jobs are approved or canceled.
+pub(crate) fn waiting_for_print(app: &VectorcraftApp) -> bool {
+    app.session.script_name().is_none() && (app.session.script_prints_waiting() || script_run::asking_to_print(app))
+}
 
 /// Advances the running script by one slice, or asks what its growth needs asked.
 pub fn poll(app: &mut VectorcraftApp) {
     startup_failures(app);
-    if !app.session.script_running() {
+    script_run::ask_print(app);
+    // With no run going, a waiting palette event starts its run.
+    if !app.session.script_running() && !crate::script_palettes::start_next(app) {
         return;
     }
     script_run::settle_close(app);
@@ -25,10 +36,26 @@ pub fn poll(app: &mut VectorcraftApp) {
     if app.session.script_name().is_none() && (script_run::asking_to_close(app) || script_run::answer_close_between_runs(app)) {
         return;
     }
+    if waiting_for_print(app) {
+        return;
+    }
     let name = app.session.script_name().unwrap_or_default();
     let startup = app.session.startup_script_running();
     let shared = share_views(app);
+    // A slice may delete an artboard; the one an open Create Font Sheet dialog uses is refused.
+    let guard = crate::addons::dialogs::artboard_deletion_guard(app);
+    let previous_guard = std::mem::replace(&mut app.session.artboard_deletion_guard, guard);
+    // Between two queued runs, this pump starts the next one: it lists the printers listed when the
+    // runs were queued.
+    if app.session.script_name().is_none() {
+        app.session.script_printers = app.queued_script_printers.clone();
+    }
     let pumped = app.session.script_pump();
+    app.session.script_printers = None;
+    app.session.artboard_deletion_guard = previous_guard;
+    if !app.session.script_running() {
+        app.queued_script_printers = None;
+    }
     take_views(app, &shared);
     let Some(result) = pumped else {
         // A pump that started the next queued run shows the runs before it that could not start
@@ -41,17 +68,60 @@ pub fn poll(app: &mut VectorcraftApp) {
     script_run::forget::<GrowthQuestion>(app);
     script_run::settle_close(app);
     script_window::sync(app);
+    let boards = result.as_ref().ok().and_then(|r| r["activeArtboards"].as_array().cloned()).unwrap_or_default();
     match result {
         // The commands it ran are journaled now: a recording they no longer fit in names its limit.
-        Ok(_) => {
-            if !crate::panels::actions::after_journaled_edit(app) {
+        Ok(report) => {
+            let limited = crate::panels::actions::after_journaled_edit(app);
+            if !limited {
                 app.status(format!("Ran {name}"));
             }
+            // What the script's Copy or Cut left on the clipboard is offered to other apps, as
+            // Edit › Copy does.
+            if report["copied"] == true {
+                let limit = limited.then(|| app.ui.status.clone());
+                app.publish_clipboard(false);
+                // The limit's message is set again, so the notes of the Copy's formats do not
+                // replace it, whether they are written later or at once (while the worker has a
+                // save, an export, a print or a recovery copy to finish). A write failure reported
+                // at once stays on the status bar.
+                if let Some(limit) = limit
+                    && (app.ui.status == limit || app.clipboard_publishing.shows_notes(&app.ui))
+                {
+                    app.status(limit);
+                    app.ui.status_notes = None;
+                }
+            }
+            // The jobs it prepared for a printer wait for the person's answer.
+            script_run::ask_print(app);
         }
         Err(e) => ended_with_error(app, startup, e.to_string()),
     }
     startup_failures(app);
     app.sync_views();
+    show_artboards(app, &boards);
+}
+
+/// Makes each artboard a run's `setActiveArtboardIndex` chose the active one of its document's view
+/// (`activeArtboards` in the run's report: `{document, artboard}`, both indexes). The end of a run
+/// starts the tool afresh, so the Artboard tool then takes the active document's active artboard as
+/// its only selected one, as choosing it in the Artboards panel does.
+fn show_artboards(app: &mut VectorcraftApp, boards: &[serde_json::Value]) {
+    for b in boards {
+        let index = |k: &str| b[k].as_u64().and_then(|i| usize::try_from(i).ok());
+        let (Some(doc), Some(board)) = (index("document"), index("artboard")) else { continue };
+        let count = app.session.documents().get(doc).map_or(0, |d| d.doc.artboards.len());
+        if let Some(view) = app.views.get_mut(doc)
+            && board < count
+        {
+            view.artboard = board;
+        }
+    }
+    if app.session.tool_id() == "artboard"
+        && let Some(n) = app.session.active().map(|d| d.doc.artboards.len()).filter(|n| *n > 0)
+    {
+        crate::panels::artboards::select(app, crate::panels::artboards::selected(app, n));
+    }
 }
 
 /// The running script reads each drawn window in `Document.views`, with its last drawn area.
@@ -134,13 +204,23 @@ fn end_round(app: &mut VectorcraftApp) {
         return;
     }
     let mut notes = std::mem::take(&mut app.ui.startup_notes);
+    let mut failures = Vec::new();
     match app.ui.status_notes.take() {
-        Some((status, more)) if status == app.ui.status && more == notes => {}
-        Some((status, more)) if status == app.ui.status && !more.is_empty() => notes.extend(more),
+        Some((status, more)) if status == app.ui.status && more == notes => {
+            failures = std::mem::take(&mut app.ui.script_print_failure_notes);
+        }
+        Some((status, more)) if status == app.ui.status && !more.is_empty() => {
+            failures = std::mem::take(&mut app.ui.script_print_failure_notes);
+            for (_, i) in &mut failures {
+                *i += notes.len();
+            }
+            notes.extend(more);
+        }
         _ if app.ui.status.is_empty() || notes.contains(&app.ui.status) => {}
         _ => notes.push(app.ui.status.clone()),
     }
     show_notes(app, notes);
+    app.ui.script_print_failure_notes = failures;
 }
 
 /// Shows the first of `notes` in the status bar, and keeps them all for its hover, which lists
@@ -165,13 +245,22 @@ fn ask(app: &mut VectorcraftApp) -> bool {
     }
     script_run::forget::<ScriptFiles>(app);
     if let Some(dialog) = app.session.script_dialog() {
-        if script_run::can_ask(app) {
+        if dialog.kind == DialogKind::ColorPicker {
+            // A picker that closed this frame answers the run in its own pump.
+            if color_picker::script_picker(app).is_none()
+                && !script_run::busy(app)
+                && let Some(color) = dialog.color
+            {
+                color_picker::open_for_script(app, color, dialog.cmyk_document, dialog.profiles.clone());
+            }
+        } else if script_run::can_ask(app) {
             script_run::open_notice(app, &dialog);
         }
         return true;
     }
     // A run asked to stop no longer waits at its dialog.
     script_run::forget::<ScriptNotice>(app);
+    script_run::forget_color_picker(app);
     // A run past its growth allowance asks about it first, also when its ScriptUI dialog waits
     // again.
     if app.session.script_waiting() {

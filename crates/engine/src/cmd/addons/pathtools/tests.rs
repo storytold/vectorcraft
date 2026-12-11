@@ -3,10 +3,10 @@
 
 use std::collections::BTreeSet;
 
+use craft_geom::shapes::CornerKind;
+use craft_geom::{AnchorKind, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveCorners, LiveShape, NodeId};
-use vectorcraft_geom::shapes::CornerKind;
-use vectorcraft_geom::{AnchorKind, PathData, Point, SubPath};
 use vectorcraft_tools::{Action, Overlay, PointerEvent, PointerKind};
 
 use crate::{Session, ViewInfo};
@@ -237,6 +237,7 @@ fn add_points_splits_selected_segments_evenly() {
     let n = steps(&s);
     assert_eq!(s.execute("addon.pathtools.addPoints", &json!({"count": 3})).unwrap()["added"], json!(3));
     let xs: Vec<f64> = path(&s, l).anchors().map(|(_, _, a)| a.p.x).collect();
+    assert_eq!(xs.len(), 5, "{xs:?}");
     assert!(xs.iter().zip([0.0, 25.0, 50.0, 75.0, 100.0]).all(|(x, w)| (x - w).abs() < 1e-3), "{xs:?}");
     assert_eq!(steps(&s), n + 1);
     refuses(&mut s, "addon.pathtools.addPoints", &[json!({"count": 0}), json!({"count": 101}), json!({"count": 1.5})]);
@@ -424,7 +425,7 @@ fn crossings_add_anchors_on_each_subpath_of_a_compound_path() {
 // ---------- Parametric Shape Tool ----------
 
 /// The parametric shape object `id` is now, as the tool reads it.
-fn shape_of(s: &Session, id: NodeId) -> Option<vectorcraft_pathops::addons::pathtools::shapes::ParametricShape> {
+fn shape_of(s: &Session, id: NodeId) -> Option<craft_pathops::addons::pathtools::shapes::ParametricShape> {
     vectorcraft_tools::addons::parametric_shape::read(s.doc().unwrap().doc.node(id).unwrap())
 }
 
@@ -575,7 +576,7 @@ fn set_takes_a_linked_mask_and_placed_gradient_with_the_shape() {
     let local = |s: &Session| {
         let n = s.doc().unwrap().doc.node(id).unwrap().clone();
         let frame = shape_of(s, id).unwrap();
-        let to_local = vectorcraft_geom::Affine::scale_non_uniform(1.0 / frame.width, 1.0 / frame.height) * frame.frame().inverse();
+        let to_local = craft_geom::Affine::scale_non_uniform(1.0 / frame.width, 1.0 / frame.height) * frame.frame().inverse();
         let mask = n.extras().mask.as_deref().unwrap().art.geometric_bounds().unwrap();
         let vectorcraft_color::Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("a gradient fill") };
         let geom = g.geom.unwrap();

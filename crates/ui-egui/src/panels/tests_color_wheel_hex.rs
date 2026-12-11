@@ -452,7 +452,7 @@ fn an_opacity_click_in_one_frame_keeps_its_opacity_over_a_typed_alpha() {
     quick_click(&mut p, rail.rect.center());
     let (hex, opacity) = first_stop(&p);
     assert_eq!(hex, "#336699", "the text applies");
-    assert!(opacity > 0.2 && opacity < 0.8, "the press sets the opacity: {opacity}");
+    assert!((opacity - 0.5).abs() < 0.005, "the press sets the opacity: {opacity}");
 }
 
 /// A press on the opacity slider that takes the focus from an edited field applies the text and

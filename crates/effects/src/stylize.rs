@@ -1,9 +1,9 @@
 //! Convert to Shape, Round Corners and Scribble.
 
+use craft_geom::kurbo;
+use craft_geom::shapes::{self, KAPPA};
+use craft_geom::{Affine, Anchor, PathData, Point, Rect, SubPath, corners};
 use serde_json::{Value, json};
-use vectorcraft_geom::kurbo;
-use vectorcraft_geom::shapes::{self, KAPPA};
-use vectorcraft_geom::{Affine, Anchor, PathData, Point, Rect, SubPath, corners};
 
 use crate::util::{catmull_rom, flag, noise, num, seed};
 

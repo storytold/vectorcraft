@@ -24,9 +24,9 @@ use craft::ui::popover::Popover;
 use craft::ui::runtime::env::{Direction, Env, Label};
 use craft::ui::style::SurfaceKind;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
+use craft_geom::Point;
 use egui::{Pos2, Rect, Ui};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::Point;
 use vectorcraft_text::FontDb;
 
 use super::CanvasSpace;

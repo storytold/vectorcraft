@@ -63,6 +63,24 @@ fn generate_css_shows_the_document_while_nothing_is_selected() {
     assert!(text.contains(".rectangle {") && text.contains(".ellipse {") && text.contains("border-radius: 50%;"), "{text}");
 }
 
+/// In a panel as narrow as a docked one, the empty state's hint wraps inside the code well, and its
+/// title is centered on the well.
+#[test]
+fn the_empty_state_wraps_inside_the_well() {
+    let hint = "Select objects to see their CSS, or Generate CSS for the whole document.";
+    let (mut app, _) = app();
+    app.run("select.none", json!({})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    let well = panel.rect("CSS Properties");
+    let runs = panel.painted(hint);
+    assert_eq!(runs.len(), 1, "the empty state paints its hint once");
+    assert!(runs[0].max.x <= well.max.x, "the hint {:?} ends inside the well {well:?}", runs[0]);
+    let title = panel.painted("No selection");
+    assert_eq!(title.len(), 1, "the empty state paints its title once");
+    assert!((title[0].center().x - well.center().x).abs() < 1.0, "the title {:?} is centered on the well {well:?}", title[0]);
+}
+
 #[test]
 fn copy_and_export_go_through_the_ui_commands() {
     let (mut app, log) = app();
@@ -75,13 +93,13 @@ fn copy_and_export_go_through_the_ui_commands() {
     app.run("shape.star", json!({"cx": 100, "cy": 50, "radius1": 30, "radius2": 15})).unwrap();
     let r = app.run("css.exportFile", json!({"path": "/tmp/site/site.css", "scope": "all", "rasterize": true})).unwrap();
     assert_eq!(r["rules"], json!(2));
-    let png = std::path::Path::new("/tmp/site").join("path.png").to_string_lossy().into_owned();
+    let png = std::path::Path::new("/tmp/site").join("star.png").to_string_lossy().into_owned();
     assert_eq!(r["images"], json!([png]));
     let log = log.borrow();
     let names: Vec<&str> = log.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(names, ["/tmp/site/site.css", png.as_str()]);
     let css = String::from_utf8(log[0].1.clone()).unwrap();
-    assert!(css.contains(".rectangle {") && css.contains("background-image: url(path.png);"), "{css}");
+    assert!(css.contains(".rectangle {") && css.contains("background-image: url(star.png);"), "{css}");
     assert!(log[1].1.starts_with(b"\x89PNG"));
 }
 

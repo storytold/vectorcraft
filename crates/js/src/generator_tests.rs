@@ -254,6 +254,23 @@ fn bad_generators_are_syntax_errors() {
 }
 
 #[test]
+fn a_class_extends_generator_function_and_function() {
+    // CreateDynamicFunction takes the prototype from `new.target` (ECMA-262 2015 section
+    // 19.2.1.1.1).
+    truth(
+        "var GF = Object.getPrototypeOf(function* () {}).constructor;\n\
+         class G extends GF { tag() { return 'g'; } }\n\
+         var g = new G('yield 7');\n\
+         Object.getPrototypeOf(g) === G.prototype && g instanceof GF && g.tag() === 'g' && g().next().value === 7",
+    );
+    truth(
+        "class F extends Function { tag() { return 'f'; } }\n\
+         var f = new F('a', 'return a * 2');\n\
+         Object.getPrototypeOf(f) === F.prototype && f.tag() === 'f' && f(3) === 6",
+    );
+}
+
+#[test]
 fn realms_without_es2015_have_no_generators() {
     let es5 = Options::default();
     let extendscript = Options { e4x: true, preprocessor_lines: true, ..Options::default() };

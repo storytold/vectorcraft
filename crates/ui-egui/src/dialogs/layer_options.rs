@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 
+use craft::behavior::CancelReason;
 // PLAN: `craft::color_ui` and `craft::theme` need the `craft` facade (feature `color-ui`) in ui-egui's Cargo.toml, which has only `craft-ui`; the owner of the craft-libs pin adds it.
 use craft::color_ui::ui::{ChosenColor, ColorChoice, NamedColor};
 use craft::theme::Srgba;
@@ -72,6 +73,8 @@ pub(crate) struct LayerOptionsValue {
     ids: Vec<u64>,
     /// The fields set in the dialog, by its controls or `ui.dialog.set`.
     set: Vec<&'static str>,
+    /// While a typed percentage runs: whether the percentage was set in the dialog when the typing began.
+    dim_set_before_typing: Option<bool>,
     opened: Option<Opened>,
 }
 
@@ -93,6 +96,7 @@ impl Default for LayerOptionsValue {
             mode: "edit",
             ids: Vec::new(),
             set: Vec::new(),
+            dim_set_before_typing: None,
             opened: None,
         }
     }
@@ -362,9 +366,21 @@ fn body(ui: &mut egui::Ui, v: &mut LayerOptionsValue, requested: &RefCell<Option
                         .unit_kind(UnitKind::Percent)
                         .enabled(v.dim_images)
                         .show(ui);
-                    if let Some(Some(percent)) = field.edit.value().copied() {
+                    let events = &field.edit.events;
+                    if events.began() {
+                        v.dim_set_before_typing = Some(v.is_set("dimPercent"));
+                    }
+                    if let Some(Some(percent)) = events.landed().copied() {
                         v.dim_percent = percent;
                         v.mark("dimPercent");
+                    }
+                    // A user rollback restores the percentage's mark; other cancels keep the host's mark.
+                    if events.ended().is_some() {
+                        if matches!(events.cancel_reason(), Some(CancelReason::Escape | CancelReason::Blur)) && v.dim_set_before_typing == Some(false)
+                        {
+                            v.set.retain(|field| *field != "dimPercent");
+                        }
+                        v.dim_set_before_typing = None;
                     }
                 });
             }
@@ -898,6 +914,72 @@ mod tests {
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
     }
 
+    /// Leaving the Dim Images percentage on text that is not a number cancels the typing: the field goes back to the
+    /// percentage it had before it, and for several layers OK still leaves each layer's own percentage alone.
+    #[test]
+    fn a_canceled_dim_percentage_restores_it_and_sends_nothing_for_several_layers() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+        for many in [false, true] {
+            let mut app = app();
+            app.run("layer.new", json!({})).unwrap();
+            let ids: Vec<u64> = app.session.active().unwrap().doc.layers.iter().map(|l| l.id.0).collect();
+            for (id, percent) in ids.iter().zip([30, 70]) {
+                app.run("layer.setProps", json!({"ids": [id], "dimImages": percent})).unwrap();
+            }
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(800.0, 900.0));
+            let edited = if many { ids.clone() } else { vec![ids[0]] };
+            panel.app().run("ui.layerOptions", json!({"ids": edited})).unwrap();
+            panel.frame();
+            let state = |panel: &Panel| {
+                let app = panel.app();
+                (fields(&app), current_params(&app))
+            };
+            let before = state(&panel);
+            panel.click_role("Dim Images to:", Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("45");
+            assert_ne!(state(&panel).0, before.0, "typing proposes a percentage");
+            panel.type_text("x");
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.frame();
+            assert!(panel.app().any_dialog_open(), "leaving the field keeps the dialog open");
+            assert_eq!(state(&panel), before, "leaving the field on text that is not a number restores the percentage, several layers: {many}");
+        }
+    }
+
+    /// An outside percentage replaces a running edit and stays marked for every layer on OK.
+    #[test]
+    fn an_outside_dim_percentage_survives_a_running_edit() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        let mut app = app();
+        app.run("layer.new", json!({})).unwrap();
+        let ids: Vec<u64> = app.session.active().unwrap().doc.layers.iter().map(|l| l.id.0).collect();
+        for (id, percent) in ids.iter().zip([30, 70]) {
+            app.run("layer.setProps", json!({"ids": [id], "dimImages": percent})).unwrap();
+        }
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(800.0, 900.0));
+        panel.app().run("ui.layerOptions", json!({"ids": ids})).unwrap();
+        panel.frame();
+        panel.click_role("Dim Images to:", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("45");
+        set(&mut panel.app(), "dimPercent", json!(60));
+        let assigned = current_params(&panel.app());
+        panel.frame();
+        assert_eq!(current_params(&panel.app()), assigned, "the host's percentage stays marked after cancellation");
+        ok(&mut panel.app());
+        for id in ids {
+            assert!(matches!(layer(&panel.app(), NodeId(id)).kind, NodeKind::Layer { dim_images: Some(60), .. }), "OK applies the host's percentage");
+        }
+    }
+
     #[test]
     fn layer_options_and_new_layers_follow_their_document() {
         for (command, arguments) in [("ui.layerOptions", json!({})), ("ui.newLayer", json!({})), ("ui.newLayer", json!({"sublayer": true}))] {
@@ -1184,5 +1266,21 @@ mod tests {
         set(&mut app, "name", json!("Fresh Draft"));
         ok(&mut app);
         assert_eq!(app.session.active().unwrap().doc.node(layer).unwrap().display_name(), "Fresh Draft");
+    }
+
+    /// `ui.layerOptions` and `ui.newLayer` open the dialog whose `key` their params text names, as `ui.inspect`
+    /// lists it.
+    #[test]
+    fn layer_options_params_text_names_the_dialog_key_ui_inspect_lists() {
+        for (command, arguments) in [("ui.layerOptions", json!({})), ("ui.newLayer", json!({})), ("ui.newLayer", json!({"sublayer": true}))] {
+            let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == command).expect("registered").3;
+            let mut app = app();
+            app.run(command, arguments).unwrap();
+            let ctx = app.ui_ctx.clone().unwrap();
+            let ui = crate::control::inspect(&app, &ctx);
+            let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+            assert_eq!(key, KEY);
+            assert!(doc.contains(&format!("dialog `{key}`")), "{command} opens `{key}`, which its params text does not name");
+        }
     }
 }

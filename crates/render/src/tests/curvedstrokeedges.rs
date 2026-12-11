@@ -47,7 +47,7 @@ fn circle(c: (f64, f64), r: f64) -> BezPath {
 /// `paint` at `opacity`. A gradient is laid along the stroke.
 fn ring(paint: Paint, opacity: f32) -> Document {
     let mut d = Document::new(1200.0, 1200.0);
-    let path = vectorcraft_geom::PathData::from_bezpath(&circle((600.0, 600.0), 400.0));
+    let path = craft_geom::PathData::from_bezpath(&circle((600.0, 600.0), 400.0));
     let mut node = Node::path(d.alloc_id(), path, Appearance::basic(Paint::None, paint, 80.0));
     for item in &mut node.appearance.items {
         if let AppearanceItem::Stroke(st) = item {

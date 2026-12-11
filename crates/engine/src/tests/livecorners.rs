@@ -4,12 +4,57 @@
 
 use std::collections::BTreeSet;
 
+use craft_geom::shapes::CornerKind;
+use craft_geom::{Affine, ParamCurve, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, LiveCorners, LiveShape, NodeKind};
-use vectorcraft_geom::shapes::CornerKind;
-use vectorcraft_geom::{Affine, Point};
 
 use crate::*;
+
+#[test]
+fn an_edge_length_sizes_every_polygon_or_star_edge() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    for align in [false, true] {
+        s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": align})).unwrap();
+        for (command, params) in [
+            ("shape.polygon", json!({"cx": 100, "cy": 100, "sides": 5, "edgeLength": 24})),
+            ("shape.star", json!({"cx": 200, "cy": 200, "points": 6, "radius1": 30, "radius2": 10, "edgeLength": 24})),
+        ] {
+            let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+            let (path, live) = node_path(&s, id);
+            let anchors = &path.subpaths[0].anchors;
+            for (a, b) in anchors.iter().zip(anchors.iter().cycle().skip(1)) {
+                assert!((a.p.distance(b.p) - 24.0).abs() < 1e-9, "{command} with pixel alignment {align}: {a:?} to {b:?}");
+            }
+            if let Some(LiveShape::Star { r1, r2, .. }) = live {
+                assert!((r1 / r2 - 3.0).abs() < 1e-9);
+            }
+            assert!(!s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned);
+            assert!(s.execute(command, &json!({"cx": 0, "cy": 0, "edgeLength": 0})).is_err());
+        }
+    }
+}
+
+#[test]
+fn optional_edge_length_parameters_accept_null_as_omitted() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    for (command, mut params) in [
+        ("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 30, "edgeLength": null})),
+        ("shape.star", json!({"cx": 100, "cy": 100, "radius1": 30, "edgeLength": null})),
+    ] {
+        let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+        assert!(s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned);
+        params["edgeLength"] = json!("24");
+        assert!(s.execute(command, &params).is_err());
+    }
+
+    let id = NodeId(s.execute("shape.star", &json!({"cx": 100, "cy": 100, "edgeLength": 24, "radius1": null})).unwrap()["id"].as_u64().unwrap());
+    let (_, Some(LiveShape::Star { r1, r2, .. })) = node_path(&s, id) else { panic!("expected a live star") };
+    assert!((r1 / r2 - 2.0).abs() < 1e-9);
+}
 
 /// A 100 × 60 pt live rectangle at (10, 10), selected.
 fn session() -> (Session, NodeId) {
@@ -334,12 +379,12 @@ fn corners_of_a_non_square_rectangle_are_alike_circles() {
     assert_spans(&s, id, [8.0; 4]);
 }
 
-/// A selected five-pointed star at (200, 200) of radii 60 and 30: a plain path.
+/// A selected five-pointed live star at (200, 200) of radii 60 and 30.
 fn star(s: &mut Session) -> NodeId {
     NodeId(s.execute("shape.star", &json!({"cx": 200, "cy": 200, "radius1": 60, "radius2": 30})).unwrap()["id"].as_u64().unwrap())
 }
 
-fn node_path(s: &Session, id: NodeId) -> (vectorcraft_geom::PathData, Option<LiveShape>) {
+fn node_path(s: &Session, id: NodeId) -> (craft_geom::PathData, Option<LiveShape>) {
     let NodeKind::Path { path, live, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("not a path") };
     (path.clone(), live.as_deref().cloned())
 }
@@ -357,8 +402,8 @@ fn radii<const N: usize>(s: &Session, id: NodeId) -> [f64; N] {
     std::array::from_fn(|k| c.radius(k))
 }
 
-/// #511: a star (a plain path) rounds all ten corners as one step, keeps them editable (a new
-/// radius cuts the outline again rather than the cut path), and is the plain star again at 0.
+/// #511: a live star rounds all ten corners as one step, keeps them editable (a new radius cuts
+/// the outline again rather than the cut path), and is the sharp star again at 0.
 #[test]
 fn a_star_rounds_its_corners_and_keeps_them_live() {
     let (mut s, _) = session();
@@ -370,15 +415,100 @@ fn a_star_rounds_its_corners_and_keeps_them_live() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
     let (path, live) = node_path(&s, id);
     assert_eq!(path.anchor_count(), 20);
-    assert!(matches!(&live, Some(LiveShape::Path { base, .. }) if *base == sharp), "{live:?}");
+    assert!(matches!(&live, Some(l @ LiveShape::Star { points: 5, .. }) if l.polygon_outline() == sharp), "{live:?}");
     assert_eq!(style(&s, id), (Some(4.0), Some(CornerKind::Round), 10));
-    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().kind_label(), "Path");
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().kind_label(), "Star");
     run(&mut s, json!({"radius": 6, "kind": "chamfer"}));
     assert_eq!((node_path(&s, id).0.anchor_count(), style(&s, id)), (20, (Some(6.0), Some(CornerKind::Chamfer), 10)));
     run(&mut s, json!({"radius": 0, "kind": "round"}));
-    assert_eq!(node_path(&s, id), (sharp, None));
+    let (path, live) = node_path(&s, id);
+    assert_eq!(path, sharp);
+    assert!(matches!(&live, Some(LiveShape::Star { radii, kinds, .. }) if radii.is_empty() && kinds.is_empty()), "{live:?}");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(style(&s, id).0, Some(6.0));
+}
+
+/// #4339: a live star takes a new point count and ratio from `object.setLiveShape` in one undo
+/// step each, keeps the corner radius its corners shared, and records nothing when the values
+/// are the ones it has. A count or ratio out of range is an error that changes nothing.
+#[test]
+fn a_live_star_takes_a_new_point_count_and_ratio() {
+    let (mut s, _) = session();
+    let id = star(&mut s);
+    assert_eq!(node_path(&s, id).0.anchor_count(), 10);
+    let undo = s.doc().unwrap().history.undo.len();
+    run(&mut s, json!({"points": 8}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let (path, live) = node_path(&s, id);
+    assert_eq!(path.anchor_count(), 16);
+    assert_eq!(live.as_ref().and_then(LiveShape::star_points), Some(8));
+    // The same count again: no undo step.
+    run(&mut s, json!({"points": 8}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    run(&mut s, json!({"ratio": 0.25}));
+    let (_, live) = node_path(&s, id);
+    assert!(matches!(live, Some(LiveShape::Star { r1, r2, .. }) if r1 == 60.0 && (r2 - 15.0).abs() < 1e-9));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 2);
+    // The shared corner radius spreads to the new corners.
+    run(&mut s, json!({"radius": 3}));
+    run(&mut s, json!({"points": 6}));
+    assert_eq!(style(&s, id), (Some(3.0), Some(CornerKind::Round), 12));
+    for bad in [
+        json!({"points": 1}),
+        json!({"points": 1001}),
+        json!({"points": 5.5}),
+        json!({"ratio": 1.5}),
+        json!({"ratio": -0.1}),
+        json!({"ratio": 0}),
+        json!({"points": 7, "radius": 2}),
+    ] {
+        let before = node_path(&s, id);
+        assert!(s.execute("object.setLiveShape", &bad).is_err(), "{bad}");
+        assert_eq!(node_path(&s, id), before, "{bad}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (path, live) = node_path(&s, id);
+    assert_eq!(path.anchor_count(), 10);
+    assert_eq!(live.as_ref().and_then(LiveShape::star_points), Some(5));
+    // Anchors selected on the old layout are dropped with a new point count.
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 8]], "mode": "set"})).unwrap();
+    run(&mut s, json!({"id": id.0, "points": 3}));
+    assert_eq!(selected_anchors(&s, id), None);
+    // A star whose outer radius is 0 has no ratio to set.
+    let flat = NodeId(s.execute("shape.star", &json!({"cx": 50, "cy": 50, "radius1": 0, "radius2": 10})).unwrap()["id"].as_u64().unwrap());
+    let before = node_path(&s, flat);
+    assert!(s.execute("object.setLiveShape", &json!({"id": flat.0, "ratio": 0.5})).is_err());
+    assert_eq!(node_path(&s, flat), before);
+}
+
+/// A ratio that changes how many anchors a rounded star draws can't come with a radius: the
+/// corners selected before it would no longer name the same corners. A ratio alone still drops
+/// the stale anchor selection.
+#[test]
+fn a_ratio_that_relays_a_rounded_star_is_not_set_with_a_radius() {
+    let (mut s, _) = session();
+    // At this ratio the inner points lie on the lines between the outer ones.
+    let flat = 36f64.to_radians().cos();
+    let id = star(&mut s);
+    run(&mut s, json!({"id": id.0, "radius": 4}));
+    let rounded = node_path(&s, id).0.anchor_count();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    let before = (node_path(&s, id), selected_anchors(&s, id));
+    let err = s.execute("object.setLiveShape", &json!({"id": id.0, "ratio": flat, "radius": 6})).unwrap_err();
+    assert!(err.to_string().contains("`ratio`"), "{err}");
+    assert_eq!((node_path(&s, id), selected_anchors(&s, id)), before);
+    // The same ratio alone lays the anchors out again and drops the selection.
+    run(&mut s, json!({"id": id.0, "ratio": flat}));
+    assert_ne!(node_path(&s, id).0.anchor_count(), rounded);
+    assert_eq!(selected_anchors(&s, id), None);
+    // A ratio that keeps the anchors still goes with a radius.
+    let other = star(&mut s);
+    run(&mut s, json!({"id": other.0, "radius": 4}));
+    run(&mut s, json!({"id": other.0, "ratio": 0.4, "radius": 5}));
+    assert_eq!(style(&s, other).0, Some(5.0));
 }
 
 /// Each corner stops at its own limit: its cut reaches halfway along its shorter side, so a
@@ -389,7 +519,8 @@ fn star_corners_stop_at_their_own_limit() {
     let id = star(&mut s);
     run(&mut s, json!({"radius": 1000}));
     let (path, live) = node_path(&s, id);
-    let Some(LiveShape::Path { base, .. }) = live else { panic!("live corners") };
+    let Some(l @ LiveShape::Star { .. }) = live else { panic!("live corners") };
+    let base = l.polygon_outline();
     // Every cut ends at the middle of a side: each side's two cuts meet there.
     let sp = &base.subpaths[0];
     for (i, a) in sp.anchors.iter().enumerate() {
@@ -705,7 +836,7 @@ fn a_rectangle_and_an_ellipse_take_their_angle() {
     let angle = |s: &Session, id: NodeId| live(s, id).0.shape_angle().unwrap();
     // The ellipse's center: the middle of its untransformed box, wherever its pie leaves the path.
     let ellipse_center = |s: &Session| match live(s, ellipse).0 {
-        LiveShape::Ellipse { w, h, xf, .. } => xf * vectorcraft_geom::Point::new(w / 2.0, h / 2.0),
+        LiveShape::Ellipse { w, h, xf, .. } => xf * craft_geom::Point::new(w / 2.0, h / 2.0),
         l => panic!("{l:?}"),
     };
     let center = ellipse_center(&s);
@@ -1240,4 +1371,430 @@ fn a_double_click_on_a_corner_widget_with_the_selection_tool_asks_for_the_transf
     // Direct Selection opens Corners for the corner it picked with the first click.
     let asked = double_click(&mut s, "directSelection");
     assert!(matches!(asked.as_slice(), [UiRequest::Dialog(k, _)] if k == vectorcraft_tools::corners::DIALOG), "{asked:?}");
+}
+
+/// Live radii of every corner of path `id`, or `None` when it has no Live Corners left.
+fn live_radii(s: &Session, id: NodeId) -> Option<Vec<f64>> {
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    let lc = LiveCorners::of(n)?;
+    let all = lc.all();
+    Some(all.iter().map(|k| lc.drawn_radius(*k)).collect())
+}
+
+/// #10545: moving an anchor of a rounded rectangle moves its corner and keeps every corner live
+/// at its radius, in one undo step.
+#[test]
+fn moving_an_anchor_keeps_the_corners_live() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 0, "x": 0, "y": 25})).unwrap();
+    assert_eq!(live_radii(&s, id), Some(vec![10.0; 4]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    assert_eq!(n.path_data().unwrap().anchor_count(), 8);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(corners(&s, id), ([10.0; 4], [CornerKind::Round; 4], 8));
+}
+
+/// #10545: dragging direct-selected anchors of a rounded rectangle keeps its corners live, and
+/// the corner they belong to moves by the drag.
+#[test]
+fn dragging_selected_anchors_keeps_the_corners_live() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let before = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    // The two ends of the top-left corner's arc.
+    let arc: Vec<[usize; 2]> = {
+        let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        lc.anchors_of(&BTreeSet::from([0])).into_iter().map(|(si, ai)| [si, ai]).collect()
+    };
+    assert_eq!(arc.len(), 2);
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": arc, "mode": "set"})).unwrap();
+    s.execute("path.moveAnchors", &json!({"dx": -20, "dy": 0})).unwrap();
+    assert_eq!(live_radii(&s, id), Some(vec![10.0; 4]));
+    let after = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    assert!(after.x0 < before.x0 - 10.0 && (after.x1 - before.x1).abs() < 1e-6, "{before:?} -> {after:?}");
+}
+
+#[test]
+fn moving_an_anchor_of_a_distorted_rectangle_edits_the_drawn_path() {
+    for xf in [Affine::scale_non_uniform(2.0, 1.0), Affine::new([1.0, 0.0, 0.5, 1.0, 10.0, 10.0])] {
+        for command in ["path.moveAnchor", "path.moveAnchors"] {
+            let (mut s, id) = session();
+            let live = LiveShape::Rectangle { w: 50.0, h: 60.0, radii: [10.0; 4], kinds: Default::default(), radii_relative: false, xf };
+            let mut expected = live.to_path();
+            {
+                let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let NodeKind::Path { path, live: slot, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("not a path") };
+                *path = expected.clone();
+                *slot = Some(Box::new(live));
+            }
+            let delta = craft_geom::Vec2::new(-20.0, 5.0);
+            let a = expected.anchor_mut(0, 0).unwrap();
+            *a = a.transform(Affine::translate(delta));
+            let target = a.p;
+            s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+            let params = if command == "path.moveAnchor" {
+                json!({"id": id.0, "anchor": 0, "x": target.x, "y": target.y})
+            } else {
+                json!({"dx": delta.x, "dy": delta.y, "interpolate": false})
+            };
+            s.execute(command, &params).unwrap();
+            let n = s.doc().unwrap().doc.node(id).unwrap();
+            assert!(n.live_shape().is_none(), "{command}: {xf:?}");
+            assert_eq!(n.path_data().unwrap(), &expected, "{command}: {xf:?}");
+        }
+    }
+}
+
+#[test]
+fn a_recut_remaps_the_whole_anchor_selection() {
+    for command in ["path.moveAnchor", "path.moveAnchors"] {
+        let (mut s, id) = session();
+        run(&mut s, json!({"radius": 10}));
+        let (selected, moved, target, sources) = {
+            let n = s.doc().unwrap().doc.node(id).unwrap();
+            let lc = LiveCorners::of(n).unwrap();
+            let selected: BTreeSet<_> = [0, 2].into_iter().map(|k| *lc.anchors_of(&BTreeSet::from([k])).first().unwrap()).collect();
+            let moved = *lc.anchors_of(&BTreeSet::from([0])).first().unwrap();
+            let target = n.path_data().unwrap().subpaths[moved.0].anchors[moved.1].p + craft_geom::Vec2::new(50.0, 30.0);
+            (selected, moved, target, lc.sources().to_vec())
+        };
+        s.doc_mut().unwrap().selection.anchors.insert(id, selected);
+        s.doc_mut().unwrap().selection.segments.insert(id, BTreeSet::from([(0, 0)]));
+        let before = s.doc().unwrap().selection.clone();
+        let params = if command == "path.moveAnchor" {
+            json!({"id": id.0, "subpath": moved.0, "anchor": moved.1, "x": target.x, "y": target.y})
+        } else {
+            json!({"dx": 50, "dy": 30, "interpolate": false})
+        };
+        s.execute(command, &params).unwrap();
+        let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        assert_ne!(lc.sources(), sources, "{command}: the corner becomes straight");
+        assert_eq!(selected_anchors(&s, id), Some(lc.anchors_of(&BTreeSet::from([0, 2]))), "{command}");
+        assert!(!s.doc().unwrap().selection.segments.contains_key(&id), "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection, before, "{command}");
+    }
+}
+
+#[test]
+fn a_recut_clears_segments_even_when_selected_anchor_indices_stay_the_same() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let (selected, moved, target, sources) = {
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        let lc = LiveCorners::of(n).unwrap();
+        let selected = lc.anchors_of(&BTreeSet::from([1]));
+        let moved = *lc.anchors_of(&BTreeSet::from([2])).first().unwrap();
+        let target = n.path_data().unwrap().subpaths[moved.0].anchors[moved.1].p + craft_geom::Vec2::new(-50.0, -30.0);
+        (selected, moved, target, lc.sources().to_vec())
+    };
+    s.doc_mut().unwrap().selection.anchors.insert(id, selected.clone());
+    s.doc_mut().unwrap().selection.segments.insert(id, BTreeSet::from([(0, 1)]));
+    s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": moved.1, "x": target.x, "y": target.y})).unwrap();
+    let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    assert_ne!(lc.sources(), sources);
+    assert_eq!(lc.anchors_of(&BTreeSet::from([1])), selected);
+    assert_eq!(selected_anchors(&s, id), Some(selected));
+    assert!(!s.doc().unwrap().selection.segments.contains_key(&id));
+}
+
+#[test]
+fn an_unchanged_corner_layout_keeps_the_selection() {
+    for command in ["path.moveAnchor", "path.moveAnchors"] {
+        let (mut s, id) = session();
+        run(&mut s, json!({"radius": 10}));
+        s.doc_mut().unwrap().selection.anchors.insert(id, anchors(&[0, 1, 2]));
+        s.doc_mut().unwrap().selection.segments.insert(id, BTreeSet::from([(0, 1)]));
+        let before = s.doc().unwrap().selection.clone();
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        let sources = LiveCorners::of(n).unwrap().sources().to_vec();
+        let target = n.path_data().unwrap().subpaths[0].anchors[4].p + craft_geom::Vec2::new(-20.0, 0.0);
+        let params = if command == "path.moveAnchor" {
+            json!({"id": id.0, "anchor": 4, "x": target.x, "y": target.y})
+        } else {
+            json!({"dx": -20, "dy": 0, "interpolate": false})
+        };
+        s.execute(command, &params).unwrap();
+        assert_eq!(LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().sources(), sources);
+        assert_eq!(s.doc().unwrap().selection, before, "{command}");
+    }
+}
+
+#[test]
+fn a_recut_keeps_the_key_anchor_on_its_corner() {
+    for command in ["path.moveAnchor", "path.moveAnchors"] {
+        let (mut s, id) = session();
+        run(&mut s, json!({"radius": 10}));
+        let (selected, moved, key, target, sources) = {
+            let n = s.doc().unwrap().doc.node(id).unwrap();
+            let lc = LiveCorners::of(n).unwrap();
+            // The top right corner moves to the middle of the rectangle.
+            let moved = *lc.anchors_of(&BTreeSet::from([1])).first().unwrap();
+            let key = *lc.anchors_of(&BTreeSet::from([3])).first().unwrap();
+            let target = n.path_data().unwrap().subpaths[moved.0].anchors[moved.1].p + craft_geom::Vec2::new(-50.0, 30.0);
+            (BTreeSet::from([moved, key]), moved, key, target, lc.sources().to_vec())
+        };
+        let sel = &mut s.doc_mut().unwrap().selection;
+        sel.anchors.insert(id, selected);
+        sel.key_anchor = Some((id, key));
+        let params = if command == "path.moveAnchor" {
+            json!({"id": id.0, "subpath": moved.0, "anchor": moved.1, "x": target.x, "y": target.y})
+        } else {
+            json!({"dx": -50, "dy": 30, "interpolate": false})
+        };
+        s.execute(command, &params).unwrap();
+        let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        assert_ne!(lc.sources(), sources, "{command}: the corner becomes straight");
+        let now = s.doc().unwrap().selection.key_anchor;
+        assert_eq!(now, lc.anchors_of(&BTreeSet::from([3])).first().map(|r| (id, *r)), "{command}");
+        assert_ne!(now, Some((id, key)), "{command}: the key anchor's index changed with the recut");
+    }
+}
+
+/// A nudge of a pixel-aligned rounded rectangle's edge that the pixel-grid snap takes back
+/// changes nothing and records no undo step.
+#[test]
+fn a_nudge_the_pixel_grid_takes_back_records_no_undo_step() {
+    let (mut s, id) = session();
+    s.execute("object.setPixelAligned", &json!({"ids": [id.0]})).unwrap();
+    run(&mut s, json!({"radius": 10}));
+    let left: Vec<[usize; 2]> = {
+        let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        lc.anchors_of(&BTreeSet::from([0, 3])).into_iter().map(|(si, ai)| [si, ai]).collect()
+    };
+    assert_eq!(left.len(), 4);
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": left, "mode": "set"})).unwrap();
+    // A first move by a whole point makes the rectangle a live path; the snap keeps that move.
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("path.moveAnchors", &json!({"dx": 1, "dy": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let doc = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("path.moveAnchors", &json!({"dx": 0.2, "dy": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, doc);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// The same nudge on a rounded rectangle that no anchor edit has touched yet records no undo
+/// step and leaves it a live rectangle.
+#[test]
+fn a_nudge_the_pixel_grid_takes_back_keeps_a_live_rectangle() {
+    for x in [10, 50, 137] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let id = NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.setPixelAligned", &json!({"ids": [id.0]})).unwrap();
+        run(&mut s, json!({"radius": 10}));
+        let left: Vec<[usize; 2]> = {
+            let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+            lc.anchors_of(&BTreeSet::from([0, 3])).into_iter().map(|(si, ai)| [si, ai]).collect()
+        };
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": left, "mode": "set"})).unwrap();
+        let doc = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("path.moveAnchors", &json!({"dx": 0.2, "dy": 0})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "x = {x}");
+        assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().live_shape(), Some(LiveShape::Rectangle { .. })), "x = {x}");
+        assert_eq!(s.doc().unwrap().doc, doc, "x = {x}");
+    }
+}
+
+/// The same nudge with a second pixel-aligned rectangle selected whole, which the snap also takes
+/// back, records no undo step and leaves the rounded rectangle a live rectangle.
+#[test]
+fn a_nudge_the_pixel_grid_takes_back_with_an_object_selected_whole_records_no_undo_step() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.setPixelAligned", &json!({"ids": [id.0]})).unwrap();
+    run(&mut s, json!({"radius": 10}));
+    let whole = NodeId(s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.setPixelAligned", &json!({"ids": [whole.0]})).unwrap();
+    let left: Vec<[usize; 2]> = {
+        let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        lc.anchors_of(&BTreeSet::from([0, 3])).into_iter().map(|(si, ai)| [si, ai]).collect()
+    };
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": left, "mode": "set"})).unwrap();
+    s.execute("select.add", &json!({"ids": [whole.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.whole(), vec![whole]);
+    let doc = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("path.moveAnchors", &json!({"dx": 0.2, "dy": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().live_shape(), Some(LiveShape::Rectangle { .. })));
+    assert_eq!(s.doc().unwrap().doc, doc);
+}
+
+/// The segment of path `id` as drawn that runs from a cut of corner `a` of its uncut outline to
+/// a cut of corner `b` (the same corner twice: that corner's curve).
+fn segment_between(s: &Session, id: NodeId, a: usize, b: usize) -> usize {
+    let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    let from = &lc.sources()[0];
+    (0..from.len()).find(|&i| from[i] == a && from[(i + 1) % from.len()] == b).unwrap_or_else(|| panic!("no segment {a} -> {b} in {from:?}"))
+}
+
+/// The anchors of path `id` as drawn that come from `corners` of its uncut outline.
+fn corner_anchors(s: &Session, id: NodeId, corners: &[usize]) -> BTreeSet<AnchorRef> {
+    let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    lc.anchors_of(&corners.iter().copied().collect())
+}
+
+/// Adding an anchor point on a side of a rounded rectangle puts it on that side and keeps every
+/// corner live at its radius, in one undo step, with the direct-selected anchors still on their
+/// corner. Delete Anchor Point on it leaves the rectangle's outline with its corners still live.
+#[test]
+fn adding_and_deleting_an_anchor_on_a_side_keeps_the_corners_live() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let before = node_path(&s, id).0;
+    let picked: Vec<[usize; 2]> = corner_anchors(&s, id, &[2]).into_iter().map(|(si, ai)| [si, ai]).collect();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": picked, "mode": "set"})).unwrap();
+    let seg = segment_between(&s, id, 0, 1);
+    let want = before.subpaths[0].segment(seg).eval(0.3);
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("path.insertAnchor", &json!({"id": id.0, "segment": seg, "t": 0.3})).unwrap();
+    assert!(r.get("warning").is_none(), "{r}");
+    let ai = usize::try_from(r["anchor"].as_u64().unwrap()).unwrap();
+    let (path, live) = node_path(&s, id);
+    assert!(matches!(live, Some(LiveShape::Path { .. })), "{live:?}");
+    assert_eq!(live_radii(&s, id), Some(vec![10.0; 4]));
+    assert_eq!(path.anchor_count(), 9);
+    assert!(path.subpaths[0].anchors[ai].p.distance(want) < 1e-9, "{:?} vs {want:?}", path.subpaths[0].anchors[ai].p);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    // The new anchor is the outline's anchor 1, so the corner that was 2 is 3 now.
+    assert_eq!(selected_anchors(&s, id), Some(corner_anchors(&s, id, &[3])));
+
+    let r = s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": ai})).unwrap();
+    assert_eq!(r["removedObject"], false);
+    assert_eq!(live_radii(&s, id), Some(vec![10.0; 4]));
+    let after = node_path(&s, id).0;
+    assert_eq!(after.anchor_count(), 8);
+    for (_, _, a) in before.anchors() {
+        assert!(after.anchors().any(|(_, _, b)| b.p.distance(a.p) < 1e-9), "{:?} is still drawn", a.p);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(corners(&s, id), ([10.0; 4], [CornerKind::Round; 4], 8));
+}
+
+/// Selected segments of a rounded rectangle stay selected when an anchor point is added on a
+/// side: a selected side that is split gives both its halves and the new anchor, and the other
+/// selected segments stay on the same sides and curves.
+#[test]
+fn adding_an_anchor_keeps_the_selected_segments_on_their_sides() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let (top, curve, bottom) = (segment_between(&s, id, 0, 1), segment_between(&s, id, 2, 2), segment_between(&s, id, 2, 3));
+    s.execute("select.segments", &json!({"id": id.0, "segments": [[0, top], [0, curve], [0, bottom]], "mode": "set"})).unwrap();
+    let r = s.execute("path.insertAnchor", &json!({"id": id.0, "segment": top, "t": 0.5})).unwrap();
+    let ai = usize::try_from(r["anchor"].as_u64().unwrap()).unwrap();
+    // The new anchor is the outline's anchor 1, so corners 1, 2 and 3 are 2, 3 and 4 now.
+    let want: BTreeSet<_> =
+        [segment_between(&s, id, 0, 1), segment_between(&s, id, 1, 2), segment_between(&s, id, 3, 3), segment_between(&s, id, 3, 4)]
+            .map(|g| (0, g))
+            .into();
+    let st = s.doc().unwrap();
+    assert_eq!(st.selection.segments.get(&id), Some(&want));
+    assert!(st.selection.anchors.get(&id).is_some_and(|a| a.contains(&(0, ai))), "{:?}", st.selection.anchors);
+}
+
+/// The anchors selected as the ends of selected segments stay just those ends when an anchor
+/// point is added on another side: the far anchors of the corners at a selected side's ends are
+/// not selected, so an arrow-key nudge does not move them.
+#[test]
+fn adding_an_anchor_selects_only_the_ends_of_the_selected_segments() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let (top, curve, bottom) = (segment_between(&s, id, 0, 1), segment_between(&s, id, 2, 2), segment_between(&s, id, 2, 3));
+    s.execute("select.segments", &json!({"id": id.0, "segments": [[0, top], [0, curve]], "mode": "set"})).unwrap();
+    s.execute("path.insertAnchor", &json!({"id": id.0, "segment": bottom, "t": 0.5})).unwrap();
+    let n = node_path(&s, id).0.subpaths[0].anchors.len();
+    // The new anchor is the outline's anchor 3, after the corners at the selected segments' ends.
+    let (top, curve) = (segment_between(&s, id, 0, 1), segment_between(&s, id, 2, 2));
+    let want: BTreeSet<AnchorRef> = [top, (top + 1) % n, curve, (curve + 1) % n].map(|a| (0, a)).into();
+    let st = s.doc().unwrap();
+    assert_eq!(st.selection.anchors.get(&id), Some(&want));
+    assert_eq!(st.selection.segments.get(&id), Some(&[(0, top), (0, curve)].into()));
+}
+
+/// An anchor point added on a corner's curve turns the corners into plain anchor points, as
+/// before, and the status bar says so.
+#[test]
+fn adding_an_anchor_on_a_corners_curve_expands_the_corners_and_warns() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let seg = segment_between(&s, id, 1, 1);
+    let r = s.execute("path.insertAnchor", &json!({"id": id.0, "segment": seg, "t": 0.5})).unwrap();
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("Live Corners")), "{r}");
+    let (path, live) = node_path(&s, id);
+    assert_eq!((path.anchor_count(), live), (9, None));
+}
+
+/// Delete Anchor Point on either anchor of a cut corner removes that corner from the outline, and
+/// the other corners stay live at their radii.
+#[test]
+fn deleting_an_anchor_of_a_cut_corner_removes_the_corner_and_keeps_the_rest_live() {
+    for end in 0..2 {
+        let (mut s, id) = session();
+        run(&mut s, json!({"radius": 10}));
+        let (_, ai) = corner_anchors(&s, id, &[1]).into_iter().nth(end).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": ai})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+        let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        assert_eq!(lc.base.anchor_count(), 3, "end {end}");
+        assert!(lc.corners.iter().all(|c| c.at.distance(Point::new(110.0, 10.0)) > 1.0), "the top-right corner went");
+        assert_eq!(live_radii(&s, id), Some(vec![10.0; 3]), "end {end}");
+        assert_eq!(node_path(&s, id).0.anchor_count(), 6);
+    }
+}
+
+/// Remove Anchor Points on a cut corner of a rounded rectangle keeps the other corners live and
+/// selects an anchor of the next corner along, so the next Remove Anchor Points goes on there.
+#[test]
+fn remove_anchor_points_on_a_cut_corner_selects_the_next_corner() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let picked: Vec<[usize; 2]> = corner_anchors(&s, id, &[1]).into_iter().map(|(si, ai)| [si, ai]).collect();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": picked, "mode": "set"})).unwrap();
+    s.execute("path.removeAnchors", &json!({})).unwrap();
+    assert_eq!(live_radii(&s, id), Some(vec![10.0; 3]));
+    let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    // The bottom-right corner, which followed the removed one, is the outline's anchor 1 now.
+    assert!(lc.base.subpaths[0].anchors[1].p.distance(Point::new(110.0, 70.0)) < 1e-9);
+    assert_eq!(selected_anchors(&s, id), lc.drawn_anchor((0, 1)).map(|a| BTreeSet::from([a])));
+}
+
+/// Remove Anchor Points with one anchor of every cut corner selected removes every corner, so the
+/// path goes, as a plain path with all its anchors removed does.
+#[test]
+fn removing_an_anchor_of_every_corner_removes_the_path() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"radius": 10}));
+    let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    let picked: Vec<[usize; 2]> = (0..4).filter_map(|k| lc.drawn_anchor((0, k))).map(|(si, ai)| [si, ai]).collect();
+    assert_eq!(picked.len(), 4);
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": picked, "mode": "set"})).unwrap();
+    assert_eq!(s.execute("path.removeAnchors", &json!({})).unwrap()["removedObjects"], 1);
+    assert!(s.doc().unwrap().doc.node(id).is_none());
+}
+
+/// A relative radius keeps the length it is drawn at when an added anchor shortens the side its
+/// corner's largest radius depends on.
+#[test]
+fn an_added_anchor_keeps_a_relative_radius_at_its_length() {
+    let (mut s, id) = session();
+    run(&mut s, json!({"relativeRadii": true}));
+    let max = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().corner(0).unwrap().max_radius();
+    run(&mut s, json!({"radius": 0.25 * max}));
+    let drawn = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap().drawn_radius(0);
+    let seg = segment_between(&s, id, 0, 1);
+    s.execute("path.insertAnchor", &json!({"id": id.0, "segment": seg, "t": 0.5})).unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    assert!(matches!(n.live_shape(), Some(LiveShape::Path { radii_relative: true, .. })), "{:?}", n.live_shape());
+    let lc = LiveCorners::of(n).unwrap();
+    assert!((lc.drawn_radius(0) - drawn).abs() < 1e-9, "{} vs {drawn}", lc.drawn_radius(0));
 }

@@ -69,10 +69,12 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
         return load(app, p).map(|_| Value::Null);
     }
     // A PDF with several pages or a password asks first (the Import PDF dialog), and so do a DXF
-    // drawing (DXF Import Options) and a PSD file with several layers or with slices (PSD Import
-    // Options), unless `p` says how its layers come in.
+    // drawing (DXF Import Options), a text file (Text Import Options, unless `p` gives `text`) and
+    // a PSD file with several layers or with slices (PSD Import Options), unless `p` says how its
+    // layers come in.
     if crate::dialogs::import_pdf::offer(app, name, bytes, path.clone(), None)
         || crate::dialogs::dxf_import::offer(app, name, bytes, path.clone(), None)
+        || crate::dialogs::text_import::offer_open(app, name, bytes, path.clone(), p)
         || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, name, bytes, path.clone(), None))
     {
         return Ok(Value::Null);
@@ -150,9 +152,10 @@ pub fn opens_as(name: &str) -> Option<OpensAs> {
 /// Open a document through the engine loader with the `document.open` options in `p` →
 /// `document.open`'s result, or `{dialog}` when Edit › Color Settings asks about its profile first
 /// ([`dialogs::profile_mismatch::open_or_ask`]): the document then opens, and goes on the recent
-/// files, once the question is answered. A PDF opens with the `pdfTextAs` preference unless `p`
-/// gives `textAs` ([`dialogs::import_pdf::with_preferred_text_as`]).
+/// files, once the question is answered. PDF font and Text As preferences supply missing options;
+/// explicit `embeddedFonts` and `textAs` choices keep their precedence.
 pub fn open_document(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value, String> {
+    let p = app.session.prefs.with_pdf_font_choice(p);
     let p = &dialogs::import_pdf::with_preferred_text_as(app, name, bytes, p);
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
@@ -177,7 +180,7 @@ pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
     if let Some(st) = index.and_then(|i| app.session.documents().get(i))
         && let Some(path) = &st.path
     {
-        app.saves.watch.known_now(st.uid, Path::new(path));
+        app.saves.known_now(st.uid, Path::new(path));
     }
     let notes = open_notes(app, r);
     crate::dialogs::missing_links::after_open(app, r, notes);
@@ -233,13 +236,19 @@ fn open_request<'a>(purpose: &str, folder: Option<String>, filters: impl IntoIte
 
 /// Asks for a file to open with `request`; `then` gets its path. The web answers with the file's
 /// bytes, which open as File › Open opens them (the extension decides). A cancelled picker runs
-/// nothing. While it is open the reply is `{pending: "fileDialog"}`.
+/// nothing, and a picker that failed (the browser could not read the file) reports why. While it is
+/// open the reply is `{pending: "fileDialog"}`. While another file dialog is still open, which can
+/// be a window the system placed out of sight, the reply is an error saying so (#6160): a second
+/// picker would only wait behind the first.
 fn ask_open(
     app: &mut VectorcraftApp,
     request: PickRequest,
     owner: Owner,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    if app.file_dialog_open() {
+        return Err(file_asks::busy().into());
+    }
     Ok(file_asks::ask(app, request, owner, move |app, picked| match picked {
         Picked::Contents(files) => {
             for (name, bytes) in &files {
@@ -247,6 +256,7 @@ fn ask_open(
             }
             Ok(Value::Null)
         }
+        Picked::Failed(error) => Err(error),
         picked => match picked.first_path() {
             Some(path) => then(app, path.to_string_lossy().into_owned()),
             None => Err("cancelled".into()),
@@ -287,6 +297,8 @@ fn permission_words(name: &str, commands: &[String], context: bool) -> String {
         Some(permissions::Permission::Progress) => tl!("Show its progress, see Cancel and write log lines"),
         Some(permissions::Permission::Settings) => tl!("Keep settings of its own"),
         Some(permissions::Permission::Cache) => tl!("Keep a cache of its own, which you can clear"),
+        Some(permissions::Permission::Events) => tl!("Run on its own when the selection, a document or a layer changes"),
+        Some(permissions::Permission::UiPanel) => tl!("Show a panel of its own in Window › Plug-ins"),
         None => return permissions::display_text(name, permissions::MAX_SHOWN_FIELD),
     };
     words.to_string()
@@ -504,7 +516,9 @@ fn check_import_size(path: &str, explicit: bool) -> Result<(), String> {
     use std::io::Read as _;
     use vectorcraft_plugins::import;
     let ext = fileio::extension(path);
-    if !explicit && (fileio::readable_format(&ext).is_some() || import::for_extension(&ext).is_empty()) {
+    if !explicit
+        && (fileio::readable_format(&ext).is_some() || fileio::TEXT_DOCUMENT_EXTS.contains(&ext.as_str()) || import::for_extension(&ext).is_empty())
+    {
         return Ok(());
     }
     if std::fs::metadata(path).map_or(true, |m| m.len() <= import::MAX_INPUT_BYTES as u64) {
@@ -632,7 +646,11 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
         return Ok(r);
     }
-    if app.opening.pending.iter().any(|p| same(&p.path)) {
+    // A file that waits for its profile question, asked or queued, is being read too.
+    if app.opening.pending.iter().any(|p| same(&p.path))
+        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(&same))
+        || dialogs::profile_mismatch::waits_for(app, same)
+    {
         return Ok(Value::Null);
     }
     // A shortcut set is read by Import Shortcut Set, up to its reader's cap.
@@ -663,16 +681,21 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     check_import_size(path, false)?;
     let bytes = read(app, path)?;
     if background && opens_as(path).is_none() {
-        // A PDF with several pages or a password, a DXF drawing, or a PSD file with several layers
-        // or with slices asks first, as at once.
+        // A DWG drawing is converted off the UI thread too, before its import options open.
+        if crate::dialogs::dxf_import::convert_in_background(app, path, &bytes, Some(path.to_string()), None) {
+            return Ok(Value::Null);
+        }
+        // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
+        // several layers or with slices asks first, as at once.
         if crate::dialogs::import_pdf::offer(app, path, &bytes, Some(path.to_string()), None)
             || crate::dialogs::dxf_import::offer(app, path, &bytes, Some(path.to_string()), None)
+            || crate::dialogs::text_import::offer_open(app, path, &bytes, Some(path.to_string()), p)
             || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, path, &bytes, Some(path.to_string()), None))
         {
             note_recent(app, path);
             return Ok(Value::Null);
         }
-        let params = crate::dialogs::import_pdf::with_preferred_text_as(app, path, &bytes, &Value::Null);
+        let params = crate::dialogs::import_pdf::with_preferred_text_as(app, path, &bytes, Value::Null);
         return Ok(crate::opening::start_with(app, path, bytes, params));
     }
     let r = open_bytes_with(app, path, &bytes, Some(path.to_string()), p)?;

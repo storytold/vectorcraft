@@ -220,13 +220,13 @@ fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Docu
     st.rotation = Some(AngleProfile::sample());
     st.wheel = Some(PressureProfile::sample());
     // A gentle S-curve across the swatch (square tiles keep a quarter of it either side).
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     let margin = (h * 0.5).min(w * 0.25);
     let (x0, x1) = (margin, w - margin);
     bp.move_to((x0, h * 0.5));
     bp.curve_to((x0 + (x1 - x0) * 0.35, h * 0.1), (x0 + (x1 - x0) * 0.65, h * 0.9), (x1, h * 0.5));
     let id = doc.alloc_id();
-    doc.insert(Some(layer), 0, Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), ap)).ok()?;
+    doc.insert(Some(layer), 0, Node::path(id, craft_geom::PathData::from_bezpath(&bp), ap)).ok()?;
     Some(doc)
 }
 
@@ -883,6 +883,9 @@ impl LibraryKind for BrushLibraries {
     }
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.brush_libraries.path(id).map(str::to_string)
+    }
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        Rc::ptr_eq(a, b)
     }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibBrush>> {
         lib.iter().map(|b| Row { name: b.name(), item: Some(b) }).collect()

@@ -131,7 +131,7 @@ mod tests {
                 for (label, text) in [("Value", typed), ("Variation:", variation)] {
                     panel.click_role(label, Role::SPIN_BUTTON);
                     panel.key(Key::A, Modifiers::COMMAND);
-                    panel.type_text(text);
+                    panel.type_text(&crate::tests::regional_text(text));
                     panel.key(Key::Escape, Modifiers::NONE);
                     assert!(!panel.app().dialogs().unwrap().with(|host| host.is_open::<HostedParamDialog>()));
                     assert_eq!(panel.app().session.tool_options_of(tool), original, "the canceled {label} leaves the tool unchanged");
@@ -143,7 +143,7 @@ mod tests {
                     for (label, text) in [("Value", typed), ("Variation:", variation)] {
                         panel.click_role(label, Role::SPIN_BUTTON);
                         panel.key(Key::A, Modifiers::COMMAND);
-                        panel.type_text(text);
+                        panel.type_text(&crate::tests::regional_text(text));
                         panel.key(Key::Tab, Modifiers::NONE);
                     }
                     panel.click_role("Mode", Role::COMBO_BOX);

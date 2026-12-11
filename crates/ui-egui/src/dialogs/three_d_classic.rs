@@ -20,7 +20,7 @@ use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamKind};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::ContentPainterCx;
-use craft::ui::runtime::env::{Env, UnitKind};
+use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::style::DataColor;
 use craft::ui::text::NumberField;
@@ -50,13 +50,23 @@ const MAP_SYMBOL: &str = "mapSymbol";
 /// The Map Art page's rows of the shown surface's map: views of `mapArt`, never effect parameters.
 pub(super) const MAP_ROWS: [&str; 6] = [MAP_SYMBOL, MAP_KEYS[0], MAP_KEYS[1], MAP_KEYS[2], MAP_KEYS[3], MAP_KEYS[4]];
 
-/// The unit shown after a 3D length row, whose slider shows the number of points it holds: the general `unit` when
-/// that counts the same number (points, or pixels at 72 per inch), and points otherwise.
-pub(super) fn length_unit(unit: Unit) -> UnitKind {
-    match crate::canvas::rulers::unit_kind(unit) {
-        UnitKind::Pixels => UnitKind::Pixels,
-        _ => UnitKind::Points,
-    }
+/// The lengths of a 3D length row: stored in points and shown in the general `unit` (a pixel is a point, as the rulers
+/// count it), a bare number read as Numbers Without Units Are Points (`bare_points`) says.
+pub(super) fn length_units(unit: Unit, bare_points: bool) -> LengthUnits {
+    crate::fields::bare_points(LengthUnits::new(UnitKind::Points, crate::canvas::rulers::unit_kind(unit), 72.0), bare_points)
+}
+
+/// `row`, a range row of points with no decimals set, as a length shown in `lengths.shown`. Without set decimals the
+/// field keeps the shown unit's own places and step, and the points are kept unrounded, so a value typed in
+/// millimeters or inches reads back as typed.
+pub(super) fn as_length(row: Param, lengths: LengthUnits) -> Param {
+    row.unit(lengths.shown).length(lengths)
+}
+
+/// A length row over `range` points with the effect's default, shown as [`as_length`] says.
+fn length_row(effect: &str, key: &str, label: &'static str, range: (f64, f64), lengths: LengthUnits) -> Param {
+    let default = vectorcraft_effects::default_params(effect).and_then(|p| p.get(key).and_then(Value::as_f64)).unwrap_or(range.0);
+    as_length(Param::new(key, label, ParamKind::range(range.0, range.1, default, SliderScale::Linear)).resettable(), lengths)
 }
 
 /// Where the rows show: the 3D and Materials panel marks its fields with `__panel`.
@@ -120,15 +130,15 @@ fn map_art_button(fields: &DialogFields) -> Option<Param> {
 /// Extrude & Bevel (Classic)'s Object page: depth and cap, then the bevel: its shape (a custom one included), its
 /// height and whether it is added around the shape or carved into it.
 pub(crate) fn object_params(data: &Data, fields: &DialogFields, effect: &str) -> Vec<Param> {
-    let unit = Some(length_unit(data.unit));
+    let lengths = length_units(data.unit, data.bare_points);
     let shaped: Vec<&str> = options_of(effect, "bevel").into_iter().map(|(value, _)| value).filter(|v| *v != "none").collect();
     let mut rows = vec![
         Param::section(tl!("Object")),
-        range_row(effect, "depth", tl!("Depth"), (0.0, 2000.0), unit, 1),
+        length_row(effect, "depth", tl!("Depth"), (0.0, 2000.0), lengths),
         cap_row(effect),
         Param::section(c3("Bevel")),
         bevel_row(data, CLASSIC_EXTRUDE, place_of(fields)),
-        range_row(effect, "bevelHeight", tl!("Height"), (1.0, 100.0), unit, 1).enabled_when_in("bevel", shaped.clone()),
+        length_row(effect, "bevelHeight", tl!("Height"), (1.0, 100.0), lengths).enabled_when_in("bevel", shaped.clone()),
         toggle_row(effect, "bevelInside", tl!("Bevel Inside")).enabled_when_in("bevel", shaped),
     ];
     rows.extend(map_art_button(fields));
@@ -141,7 +151,7 @@ pub(crate) fn revolve_params(data: &Data, fields: &DialogFields, effect: &str) -
         Param::section(tl!("Object")),
         range_row(effect, "angle", tl!("Angle"), (0.0, 360.0), Some(UnitKind::Degrees), 1),
         cap_row(effect),
-        range_row(effect, "offset", tl!("Offset"), (0.0, 1000.0), Some(length_unit(data.unit)), 1),
+        length_row(effect, "offset", tl!("Offset"), (0.0, 1000.0), length_units(data.unit, data.bare_points)),
         choice_row(effect, "edge", tl!("Axis side")),
     ];
     rows.extend(map_art_button(fields));
@@ -272,8 +282,9 @@ fn set_map_value(fields: &mut DialogFields, key: &str, value: Value) -> Result<(
         let n = value.as_f64().filter(|n| n.is_finite()).ok_or("not a number")?;
         let mut m = old.ok_or("the surface has no map")?;
         match key {
-            "mapX" => m.x = round_clamp(n, 2, -GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET),
-            "mapY" => m.y = round_clamp(n, 2, -GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET),
+            // X and Y arrive in points converted from the document's unit: rounding them would move a typed 10 mm.
+            "mapX" => m.x = n.clamp(-GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET),
+            "mapY" => m.y = n.clamp(-GRAPHIC_MAX_OFFSET, GRAPHIC_MAX_OFFSET),
             "mapScaleX" => m.scale_x = round_clamp(n, 2, GRAPHIC_SCALE_RANGE.0, GRAPHIC_SCALE_RANGE.1),
             "mapScaleY" => m.scale_y = round_clamp(n, 2, GRAPHIC_SCALE_RANGE.0, GRAPHIC_SCALE_RANGE.1),
             "mapRotation" => m.rotation = n.clamp(-360.0, 360.0),
@@ -370,12 +381,18 @@ fn map_of_box(state: &BoxState, rect: Rect, base: &SurfaceMap) -> SurfaceMap {
     }
 }
 
+/// The map a box edit leaves, or none while the box is still the one `map` drew (`drawn`), so a frame without an edit
+/// keeps the map's numbers exactly as typed.
+fn map_after_edit(state: &BoxState, drawn: &BoxState, rect: Rect, map: &SurfaceMap) -> Option<SurfaceMap> {
+    (state != drawn).then(|| map_of_box(state, rect, map)).filter(|moved| moved != map)
+}
+
 /// The id of Map Art's Done, in the footer as Reset all is on the other pages.
 pub(crate) const MAP_DONE: &str = "mapDone";
 
 /// Map Art's Done, in the footer so it stays in view however long the page; none on the other pages.
 pub(crate) fn map_done_button(fields: &DialogFields) -> Option<(String, FooterButton)> {
-    (fields.text(PAGE) == Some(MAP_PAGE)).then(|| (MAP_DONE.to_owned(), FooterButton::new(tl!("Done"), DialogRole::Other)))
+    (fields.text(PAGE) == Some(MAP_PAGE)).then(|| (MAP_DONE.to_owned(), FooterButton::new(tl!("Done"), DialogRole::Other).stays_open(true)))
 }
 
 /// Done's press: back to the effect's first page.
@@ -406,12 +423,13 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
         }
         let (Some(m), Some(rect)) = (map.as_ref(), rect) else { return };
         let mut state = map_box(m, rect);
+        let drawn = state;
         if m.rotation.abs() < 0.01
             && let (Some(doc), Some((w, h))) = (flat.doc.as_ref(), flat.art)
         {
             let keys = crate::panels::symbols::document_symbols(doc, flat.revision);
             let at = egui::Rect::from_two_pos(view.to_screen(state.quad[0]), view.to_screen(state.quad[2]));
-            let art = vectorcraft_geom::Rect::new(0.0, 0.0, w, h);
+            let art = craft_geom::Rect::new(0.0, 0.0, w, h);
             let paint = |cx: &ContentPainterCx<'_>, rect: egui::Rect| crate::panels::symbols::paint_symbol_art(cx, rect, doc, &keys, &m.symbol, art);
             // Decorative: the Art box below is the surface's accessible control.
             Picture::painter("", ThumbAspect::SQUARE, paint).show_at(ui, at);
@@ -422,8 +440,7 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
             .reference_point(false)
             .rotate_zone(RotateZone::border(18.0))
             .show_at(ui, body.rect);
-        let moved = map_of_box(&state, rect, m);
-        if moved != *m {
+        if let Some(moved) = map_after_edit(&state, &drawn, rect, m) {
             edited = Some(moved);
         }
     });
@@ -446,7 +463,7 @@ fn map_actions(flat: Flat, has_map: bool, any_map: bool) -> Param {
             clear_all = Button::new(tl!("Clear All")).enabled(any_map).show(ui).clicked();
         });
         if let (true, Some(m), Some(art)) = (fit, map.as_ref(), flat.art) {
-            let art = vectorcraft_geom::Rect::new(0.0, 0.0, art.0, art.1);
+            let art = craft_geom::Rect::new(0.0, 0.0, art.0, art.1);
             let (scale_x, scale_y) = m.fitting_scales(art, (flat.width, flat.height)).unwrap_or((m.scale_x, m.scale_y));
             store_map(fields, surface, Some(&SurfaceMap { x: 0.0, y: 0.0, scale_x, scale_y, ..m.clone() }));
         }
@@ -505,7 +522,7 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
     let flat_row = flat.clone();
     rows.push(Param::custom("__mapFlat", "", move |ui, fields, _| flat_view(ui, fields, &flat_row)).full_width());
     if let Some(m) = &map {
-        let unit = Some(length_unit(data.unit));
+        let lengths = length_units(data.unit, data.bare_points);
         let values = [m.x, m.y, m.scale_x, m.scale_y, m.rotation];
         let labels = ["X", "Y", tl!("Horizontal Scale"), tl!("Vertical Scale"), tl!("Rotation")];
         let bounds = [
@@ -515,14 +532,14 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
             GRAPHIC_SCALE_RANGE,
             (-360.0, 360.0),
         ];
-        let kinds = [unit, unit, Some(UnitKind::Percent), Some(UnitKind::Percent), Some(UnitKind::Degrees)];
+        // X and Y are lengths in points; the scales are shares and the rotation an angle.
+        let kinds = [None, None, Some(UnitKind::Percent), Some(UnitKind::Percent), Some(UnitKind::Degrees)];
         for i in 0..MAP_KEYS.len() {
-            let row = Param::new(MAP_KEYS[i], labels[i], ParamKind::range(bounds[i].0, bounds[i].1, values[i], SliderScale::Linear))
-                .decimals(2)
-                .on_set(set_map_value);
+            let row =
+                Param::new(MAP_KEYS[i], labels[i], ParamKind::range(bounds[i].0, bounds[i].1, values[i], SliderScale::Linear)).on_set(set_map_value);
             rows.push(match kinds[i] {
-                Some(kind) => row.unit(kind),
-                None => row,
+                Some(kind) => row.decimals(2).unit(kind),
+                None => as_length(row, lengths),
             });
         }
     }
@@ -574,5 +591,27 @@ mod tests {
 
         let turned = map(190.0);
         assert_eq!(map_of_box(&map_box(&turned, rect), rect, &turned).rotation, -170.0, "a turn wraps to ±180");
+    }
+
+    #[test]
+    fn map_offsets_keep_the_points_a_document_unit_converts_to() {
+        // 10 mm, as the X and Y rows hand it over in points.
+        let ten_mm = 10.0 * 72.0 / 25.4;
+        let mut fields = DialogFields::new();
+        store_map(&mut fields, 1, Some(&map(0.0)));
+        assert_eq!(set_map_value(&mut fields, "mapX", json!(ten_mm)), Ok(()));
+        assert_eq!(set_map_value(&mut fields, "mapY", json!(-ten_mm)), Ok(()));
+        let stored = maps_of(&fields).into_iter().find(|m| m.surface == 1).map(|m| (m.x, m.y));
+        assert_eq!(stored, Some((ten_mm, -ten_mm)), "the typed offset is stored unrounded");
+        assert_eq!(set_map_value(&mut fields, "mapX", json!(GRAPHIC_MAX_OFFSET * 2.0)), Ok(()));
+        assert_eq!(maps_of(&fields).first().map(|m| m.x), Some(GRAPHIC_MAX_OFFSET), "the offset still keeps to its bounds");
+
+        // A frame without a box edit leaves those numbers as they are.
+        let rect = art_rect((20.0, 10.0));
+        let typed = SurfaceMap { x: ten_mm, y: -ten_mm, ..map(0.0) };
+        let drawn = map_box(&typed, rect);
+        assert_eq!(map_after_edit(&drawn, &drawn, rect, &typed), None);
+        let dragged = drawn.moved(Vec2::new(1.0, 0.0));
+        assert!(map_after_edit(&dragged, &drawn, rect, &typed).is_some(), "a drag still edits the map");
     }
 }

@@ -36,9 +36,9 @@ use craft::ui::runtime::focus::{ActivateKeys, KeepKeys, KeyUse};
 use craft::ui::runtime::keys;
 use craft::ui::style::{ComponentStyle, FocusLook, StyleCx, SurfaceKind};
 use craft::ui::value_drag::SliderScale;
+use craft_geom::{Point, Rect as DRect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Rect as DRect};
 use vectorcraft_three_d::fold::raster::{self, Camera, Image, MAX_PIXELS, MAX_SIDE, Print};
 use vectorcraft_three_d::fold::{Blank, Folded, fold, pick};
 

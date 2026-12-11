@@ -13,6 +13,7 @@ fn extras_are_written_flat_in_order() {
         e.mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(8), vec![]), true)));
         e.trace = Some(Box::new(serde_json::json!({"preset": "p"})));
         e.series_index = Some(2);
+        e.graph_design_art = true;
         e.type_outlines = true;
         e.graphic_style = Some(3);
         e.attrs = Some(Box::default());
@@ -59,6 +60,7 @@ fn extras_are_written_flat_in_order() {
         "mask",
         "trace",
         "series_index",
+        "graph_design_art",
         "type_outlines",
         "kind",
         "graphic_style",
@@ -154,6 +156,77 @@ fn a_polygon_from_a_file_has_3_to_1000_sides() {
     assert_eq!([0, 5, 1000].map(|n| sides_of(&read(n))), [3, 5, 1000]);
     assert_eq!(sides_of(&huge), 1000);
     assert_eq!(huge.polygon_outline().anchor_count(), 1000);
+}
+
+/// A live star saves and reads back as it was, and one read from a file has 2 to 1000 points.
+#[test]
+fn a_star_round_trips_and_its_file_count_is_clamped() {
+    let star = LiveShape::Star {
+        r1: 40.0,
+        r2: 20.0,
+        points: 7,
+        xf: Affine::translate((10.0, 20.0)),
+        radii: vec![2.0; 14],
+        kinds: vec![],
+        radii_relative: false,
+    };
+    let text = serde_json::to_string(&star).unwrap();
+    assert_eq!(serde_json::from_str::<LiveShape>(&text).unwrap(), star);
+    assert_eq!(star.label(), "Star");
+    let read = |points: u64| {
+        let json = serde_json::json!({"shape": "star", "r1": 10.0, "r2": 5.0, "points": points, "xf": [1, 0, 0, 1, 0, 0]});
+        serde_json::from_value::<LiveShape>(json).unwrap().star_points().unwrap()
+    };
+    assert_eq!([0, 2, 5, 1000, 4_000_000_000].map(read), [2, 2, 5, 1000, 1000]);
+    // Points and ratio change; the outer radius stays.
+    let mut s = star.clone();
+    s.set_points(9);
+    s.set_star_ratio(0.25);
+    assert!(matches!(&s, LiveShape::Star { r1, r2, points: 9, radii, .. } if *r1 == 40.0 && *r2 == 10.0 && *radii == vec![2.0; 18]));
+    assert_eq!(s.polygon_outline().anchor_count(), 18);
+}
+
+/// A corner list shorter than the corners holds sharp corners past its end, so a new point or
+/// side count does not give those corners the first corner's radius.
+#[test]
+fn a_short_corner_list_keeps_its_missing_corners_sharp() {
+    let mut star = LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf: Affine::IDENTITY, radii: vec![2.0], kinds: vec![], radii_relative: false };
+    star.set_points(6);
+    let mut want = vec![0.0; 12];
+    want[0] = 2.0;
+    assert!(matches!(&star, LiveShape::Star { radii, .. } if *radii == want), "{star:?}");
+    let mut polygon = LiveShape::Polygon { radius: 40.0, sides: 5, xf: Affine::IDENTITY, radii: vec![2.0], kinds: vec![], radii_relative: false };
+    polygon.set_sides(6);
+    let mut want = vec![0.0; 6];
+    want[0] = 2.0;
+    assert!(matches!(&polygon, LiveShape::Polygon { radii, .. } if *radii == want), "{polygon:?}");
+}
+
+/// A corner list longer than the corners drops its entries past the old last corner, so the
+/// corners a new point count adds are sharp and keep the default kind.
+#[test]
+fn a_long_corner_list_drops_its_entries_past_the_corners() {
+    let mut radii = vec![0.0; 12];
+    radii[0] = 2.0;
+    radii[10] = 7.0;
+    radii[11] = 7.0;
+    let mut kinds = vec![CornerKind::Round; 12];
+    kinds[0] = CornerKind::Chamfer;
+    kinds[10] = CornerKind::Chamfer;
+    kinds[11] = CornerKind::Chamfer;
+    let mut star = LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf: Affine::IDENTITY, radii, kinds, radii_relative: false };
+    star.set_points(6);
+    let mut want_radii = vec![0.0; 12];
+    want_radii[0] = 2.0;
+    let mut want_kinds = vec![CornerKind::Round; 12];
+    want_kinds[0] = CornerKind::Chamfer;
+    assert!(matches!(&star, LiveShape::Star { radii, .. } if *radii == want_radii), "{star:?}");
+    assert!(matches!(&star, LiveShape::Star { kinds, .. } if *kinds == want_kinds), "{star:?}");
+    // A complete list that all corners share still fills the new corners.
+    let mut star =
+        LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf: Affine::IDENTITY, radii: vec![3.0; 10], kinds: vec![], radii_relative: false };
+    star.set_points(6);
+    assert!(matches!(&star, LiveShape::Star { radii, .. } if *radii == vec![3.0; 12]), "{star:?}");
 }
 
 #[test]
@@ -274,7 +347,7 @@ fn objects_on_a_live_rectangle_follow_its_regenerated_path() {
     use crate::objects_on_path::{CENTER, ObjectsOnPath, stops};
     let path = live_rect(100.0, 100.0, 20.0, Affine::IDENTITY);
     let objects: Vec<Node> =
-        (2..5).map(|i| Node::path(NodeId(i), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default())).collect();
+        (2..5).map(|i| Node::path(NodeId(i), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default())).collect();
     let members: Vec<&Node> = objects.iter().collect();
     let rec = ObjectsOnPath { spacing: Some(20.0), start: 10.0, ..ObjectsOnPath::new(NodeId(1), &members, CENTER, 0.0) };
     let mut children = vec![Arc::new(path)];
@@ -397,7 +470,7 @@ fn transform_group_recurses() {
 /// projection when no invertible map of finite numbers draws the moved picture.
 #[test]
 fn a_projection_follows_the_transform_or_is_removed() {
-    use vectorcraft_geom::{Homography, Point};
+    use craft_geom::{Homography, Point};
     let instance = |h: Homography| {
         let mut n = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
         n.extras_mut().perspective =
@@ -475,7 +548,7 @@ fn visual_bounds_include_stroke() {
 #[test]
 fn a_lone_anchor_widens_the_visual_box_only_where_its_cap_draws_a_dot() {
     use crate::appearance::LineCap;
-    use vectorcraft_geom::{Point, SubPath};
+    use craft_geom::{Point, SubPath};
     let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
     let node = |closed: bool, cap: LineCap| {
         let mut subpaths = square.subpaths.clone();
@@ -504,7 +577,7 @@ fn a_lone_anchor_widens_the_visual_box_only_where_its_cap_draws_a_dot() {
 #[test]
 fn a_lone_anchors_dot_reaches_half_the_stroke_width_under_every_join() {
     use crate::appearance::{LineCap, LineJoin};
-    use vectorcraft_geom::{Point, SubPath};
+    use craft_geom::{Point, SubPath};
     let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
     for join in [LineJoin::Miter, LineJoin::Bevel, LineJoin::Round] {
         for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
@@ -590,7 +663,7 @@ fn type_visual_bounds_grow_with_the_character_stroke() {
     use crate::appearance::StrokeAlign;
     use crate::text::{CharStyle, TextObject};
     let style = CharStyle { stroke: vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), stroke_width: 4.0, ..Default::default() };
-    let mut t = TextObject::point(vectorcraft_geom::Point::new(0.0, 0.0), "Ab", style);
+    let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style);
     t.xf = Affine::scale(2.0) * t.xf;
     let node = |t: &TextObject| Node::new(NodeId(1), NodeKind::Text(Box::new(t.clone())));
     let g = node(&t).geometric_bounds().unwrap();
@@ -666,7 +739,7 @@ fn objects_are_read_within_the_node_budget() {
 #[test]
 fn intertwine_tiers_are_read_within_the_node_budget() {
     let mut n = Node::group(NodeId(1), vec![]);
-    let area = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let area = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     n.extras_mut().intertwine_tiers = vec![PathData::default(), area];
     let json = serde_json::to_string(&n).unwrap();
     assert!(json.contains("\"intertwine_tiers\""), "{json}");
@@ -700,17 +773,17 @@ fn fields_before_the_type_are_buffered_within_the_value_budget() {
 /// members and single anchors included.
 #[test]
 fn compound_stroke_path_is_its_members_in_order() {
-    use vectorcraft_geom::{Anchor, PathData, SubPath};
+    use craft_geom::{Anchor, PathData, SubPath};
     let open = PathData::single(SubPath::new([(0.0, 0.0), (5.0, 1.0), (9.0, 7.0)].map(|(x, y)| Anchor::corner(Point::new(x, y))).to_vec(), false));
     let lone = PathData::single(SubPath::new(vec![Anchor::corner(Point::new(3.0, 3.0))], false));
     let members =
         [shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), open, PathData::default(), lone, shapes::ellipse(Rect::new(10.0, 10.0, 20.0, 16.0))];
-    let mut expected = vectorcraft_geom::BezPath::new();
+    let mut expected = craft_geom::BezPath::new();
     for pd in &members {
         expected.extend(pd.to_bezpath());
     }
     let children = members.iter().enumerate().map(|(i, pd)| Arc::new(Node::path(NodeId(i as u64 + 1), pd.clone(), Appearance::default()))).collect();
-    let n = Node::new(NodeId(99), NodeKind::Compound { children, rule: vectorcraft_geom::FillRule::EvenOdd });
+    let n = Node::new(NodeId(99), NodeKind::Compound { children, rule: craft_geom::FillRule::EvenOdd });
     let bp = n.stroke_path().unwrap();
     assert_eq!(bp.elements(), expected.elements());
     assert!(!bp.elements().is_empty());
@@ -946,4 +1019,38 @@ fn try_walk_ends_at_the_break() {
     });
     assert_eq!(flow, ControlFlow::Break(NodeId(3)));
     assert_eq!(seen, [NodeId(1), NodeId(2), NodeId(3)]);
+}
+
+/// After an edit of one node in a list of 1,000, `changed_nodes` gives that node and a new one
+/// with their counterparts, and looks a counterpart up for those two only: the 999 nodes that are
+/// the same nodes in the same places are passed over by their pointers.
+#[test]
+fn changed_nodes_looks_up_only_the_nodes_that_changed() {
+    let leaf = |id| Arc::new(Node::group(NodeId(id), vec![]));
+    let before: Vec<Arc<Node>> = (0..1000).map(leaf).collect();
+    let mut after = before.clone();
+    let mut edited = (*after[500]).clone();
+    edited.name = Some("edited".into());
+    after[500] = Arc::new(edited);
+    after.push(leaf(5000));
+    COUNTERPART_LOOKUPS.with(|c| c.set(0));
+    let changed: Vec<_> = changed_nodes(&before, &after).map(|(i, a, b)| (i, a.id, b.map(|b| b.id))).collect();
+    assert_eq!(changed, [(500, NodeId(500), Some(NodeId(500))), (1000, NodeId(5000), None)]);
+    assert_eq!(COUNTERPART_LOOKUPS.with(|c| c.get()), 2);
+}
+
+/// A node that moved to another place in the list is paired with itself by its id and left out
+/// when it is the same node; a changed node that moved is paired with its old node, and a node
+/// that is gone from the list gives nothing.
+#[test]
+fn changed_nodes_pairs_moved_nodes_by_id() {
+    let leaf = |id| Arc::new(Node::group(NodeId(id), vec![]));
+    let before = vec![leaf(1), leaf(2), leaf(3), leaf(4)];
+    let mut edited = (*before[0]).clone();
+    edited.locked = true;
+    let after = vec![Arc::clone(&before[2]), Arc::clone(&before[1]), Arc::new(edited)];
+    let changed: Vec<_> = changed_nodes(&before, &after).map(|(i, a, b)| (i, a.id, b.map(|b| b.id))).collect();
+    assert_eq!(changed, [(2, NodeId(1), Some(NodeId(1)))]);
+    assert!(changed_nodes(&[], &after).map(|(_, _, b)| b).all(|b| b.is_none()), "every node is new against an empty list");
+    assert_eq!(changed_nodes(&[], &after).count(), 3);
 }

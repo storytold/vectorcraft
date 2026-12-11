@@ -9,12 +9,12 @@ use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
 use craft::ui::testing::{Fixture, Target};
+use craft_geom::Point;
 use egui::{Key, Modifiers, Pos2, Rect, Ui, Vec2, vec2};
 use serde_json::json;
 use vectorcraft_doc::text::TextKind;
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::canvas::task_bar::{Offer, chip_paints, images_with_other_art, offered};
 use crate::dialogs::simplify_slider::StripKind;
@@ -364,7 +364,7 @@ fn set_selection(app: &mut VectorcraftApp, ids: &[u64], anchors: &[u64]) {
 }
 
 /// The path's anchors (its first subpath).
-fn anchors(app: &VectorcraftApp, id: u64) -> Vec<vectorcraft_geom::Anchor> {
+fn anchors(app: &VectorcraftApp, id: u64) -> Vec<craft_geom::Anchor> {
     match kind(app, id) {
         NodeKind::Path { path, .. } => path.subpaths[0].anchors.to_vec(),
         k => panic!("not a path: {k:?}"),
@@ -546,7 +546,7 @@ fn selection_kinds_offer_their_actions() {
                 let s = id(app.run("shape.star", json!({"cx": 300, "cy": 150, "radius1": 40})).unwrap());
                 select(app, &[s]);
                 app.run("object.setLiveShape", json!({"radius": 4})).unwrap();
-                assert!(matches!(live(app, s), vectorcraft_doc::LiveShape::Path { .. }));
+                assert!(matches!(live(app, s), vectorcraft_doc::LiveShape::Star { radii, .. } if !radii.is_empty()));
             },
             &["lock"],
             &["shapeProperties"],
@@ -875,7 +875,7 @@ fn rearrange_app(selected: serde_json::Value) -> VectorcraftApp {
     app
 }
 
-fn artboard_rects(app: &VectorcraftApp) -> Vec<vectorcraft_geom::Rect> {
+fn artboard_rects(app: &VectorcraftApp) -> Vec<craft_geom::Rect> {
     app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect()
 }
 
@@ -1356,7 +1356,7 @@ fn the_shape_properties_popup_keeps_its_corner_dropdown() {
         rig.click_text("Chamfer", false);
     });
     let vectorcraft_doc::LiveShape::Polygon { kinds, .. } = live(&app, polygon) else { panic!("not a polygon") };
-    assert!(!kinds.is_empty() && kinds.iter().all(|k| *k == vectorcraft_geom::shapes::CornerKind::Chamfer), "{kinds:?}");
+    assert!(!kinds.is_empty() && kinds.iter().all(|k| *k == craft_geom::shapes::CornerKind::Chamfer), "{kinds:?}");
 }
 
 /// A rectangle's Corner menu in the popup sets the kind of all four corners in one undo step while
@@ -1364,7 +1364,7 @@ fn the_shape_properties_popup_keeps_its_corner_dropdown() {
 /// menu sets that corner alone.
 #[test]
 fn the_shape_properties_popup_changes_a_rectangle_corner_type() {
-    use vectorcraft_geom::shapes::CornerKind::{Chamfer, Round};
+    use craft_geom::shapes::CornerKind::{Chamfer, Round};
     let mut app = app();
     app.run("tool.select", json!({"tool": "selection"})).unwrap();
     app.run("prefs.set", json!({"key": "singleCornerRadius", "value": true})).unwrap();
@@ -1420,7 +1420,7 @@ fn on_transform<R>(app: &mut VectorcraftApp, width: f32, f: impl FnOnce(&mut Rig
 /// them, also when the rectangle the panel shows already has it, and leaves a selected polygon as it is.
 #[test]
 fn the_linked_corner_menu_sets_every_selected_rectangle() {
-    use vectorcraft_geom::shapes::CornerKind::{Chamfer, Round};
+    use craft_geom::shapes::CornerKind::{Chamfer, Round};
     let mut app = app();
     app.run("prefs.set", json!({"key": "singleCornerRadius", "value": true})).unwrap();
     let a = id(app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 60, "radius": 8})).unwrap());
@@ -1501,7 +1501,7 @@ fn shape_tools_show_edit_path_paint_and_properties_after_drawing() {
             assert!(!offers(&o, what), "{tool}: {what} is left out of {:?}", names_of(&o));
         }
         on_canvas(&mut app, |rig| {
-            assert!(rig.target("More options").is_some(), "{tool}: More options");
+            assert!(rig.target("More Options").is_some(), "{tool}: More Options");
             if let Some(heading) = heading {
                 rig.click("Shape Properties");
                 assert!(rig.has_text(heading), "{tool}: {heading}");
@@ -1570,7 +1570,7 @@ fn the_smooth_tool_shows_fidelity_and_tool_options_for_a_path() {
     select(&mut app, &[path]);
     app.run("tool.select", json!({"tool": "smooth"})).unwrap();
     on_canvas(&mut app, |rig| {
-        assert!(rig.target("Tool Options…").is_some() && rig.target("More options").is_some());
+        assert!(rig.target("Tool Options…").is_some() && rig.target("More Options").is_some());
         let field = rig.field_after("Fidelity:");
         rig.enter_value(field, "7");
     });
@@ -1624,7 +1624,7 @@ fn the_smooth_tools_fidelity_label_is_one_line_beside_its_field() {
         let labels = tree.with_role(craft::ui::contract::Role::LABEL);
         assert!(labels.iter().any(|key| tree.name_of(*key) == Some("Fidelity:")), "the label is in the access tree");
         let run = |text: &str| fx.texts().iter().find(|t| t.text == text).cloned().unwrap_or_else(|| panic!("no `{text}` painted"));
-        let (label, value) = (run("Fidelity:"), run("2.50 px"));
+        let (label, value) = (run("Fidelity:"), run(&crate::tests::regional_text("2.50 px")));
         assert!(label.rect.height() < 2.0 * value.rect.height(), "the label is one line: {:?}", label.rect);
         assert!((label.baseline - value.baseline).abs() <= 1.0, "the label sits on the field's baseline: {label:?} {value:?}");
     });
@@ -1967,12 +1967,58 @@ fn more_options_bar_actions_turns_an_action_off_and_on() {
     show_action(&mut app, "offsetPath", false);
     assert!(!shows(&offer(&mut app).unwrap(), "Offset Path"));
     on_canvas(&mut app, |rig| {
-        rig.click("More options");
+        rig.click("More Options");
         assert!(rig.target("Bar Actions").is_some(), "More lists Bar Actions");
         rig.click("Reset Bar Actions");
     });
     assert!(app.ui.task_bar_hidden_actions.is_empty(), "{:?}", app.ui.task_bar_hidden_actions);
     assert!(shows(&offer(&mut app).unwrap(), "Offset Path"));
+}
+
+/// The title of the command `id`.
+pub(crate) fn command_title(id: &str) -> &'static str {
+    crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or_else(|| panic!("no command {id}"))
+}
+
+/// The bar's More Options button, its grip and its menu's rows read in title case, as the rows of the
+/// bar's own Bar Actions and the commands Pin and Reset run do, and Pin Bar Position pins the bar.
+#[test]
+fn more_options_rows_read_as_their_commands() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let line = id(app.run("shape.line", json!({"x1": 50, "y1": 50, "x2": 200, "y2": 120})).unwrap());
+    select(&mut app, &[line]);
+    on_canvas(&mut app, |rig| {
+        assert!(rig.target("Move Bar").is_some(), "the grip");
+        rig.click("More Options");
+        let (pin, reset) = (command_title("window.taskBar.pin"), command_title("window.taskBar.reset"));
+        for row in ["Hide Bar", pin, reset] {
+            assert!(rig.target(row).is_some(), "More Options lists {row}");
+        }
+        rig.click(pin);
+    });
+    assert!(app.ui.task_bar_place.place.pinned, "Pin Bar Position pins the bar");
+}
+
+/// Outside English, a bar's word takes VectorCraft's translation where its catalog has one and the framework's
+/// otherwise; a command that does not exist leaves its row to the framework.
+#[test]
+fn bar_words_keep_the_framework_translation_without_a_catalog_row() {
+    use crate::i18n::LangExt as _;
+    use craft::i18n::WordSet as _;
+    use craft::ui::canvas_controls::CanvasControlWords;
+    let word = |id: &str| CanvasControlWords::word(id).unwrap_or_else(|| panic!("no word {id}"));
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    let rows = canvas::task_bar::bar_words(de, "Move Bar", "Hide Bar", "window.taskBar.pin", "no.such.command");
+    let german = crate::i18n::tr(de, "More Options");
+    assert_ne!(german, "More Options", "the German catalog translates More Options");
+    assert_eq!(rows.text(word("taskBar.more")), Some(german));
+    assert_eq!(rows.text(word("taskBar.pin")), Some(crate::i18n::tr_id(de, "window.taskBar.pin", command_title("window.taskBar.pin"))));
+    assert_eq!(rows.text(word("taskBar.move")), None, "no German row for Move Bar");
+    assert_eq!(rows.text(word("taskBar.reset")), None, "no such command");
+    let english = canvas::task_bar::bar_words(crate::i18n::Lang::EN, "Move Bar", "Hide Bar", "window.taskBar.pin", "window.taskBar.reset");
+    assert_eq!(english.text(word("taskBar.move")), Some("Move Bar"));
+    assert_eq!(english.text(word("taskBar.reset")), Some(command_title("window.taskBar.reset")));
 }
 
 /// Every action and chip the bar offers, for every kind of selection and tool, has an id in Bar
@@ -2154,8 +2200,78 @@ fn every_action_the_bar_offers_can_be_turned_off() {
         let off = offer(&mut app).unwrap_or_else(|| panic!("{case}: the bar still shows"));
         assert!(off.actions.is_empty() && off.chips.is_empty(), "{case}: every action is off: {:?}", names_of(&off));
         assert_eq!(off.listed.len(), o.listed.len(), "{case}: Bar Actions still lists them");
-        // The bar still shows, with More options, where Bar Actions turns them back on.
-        let more = on_canvas(&mut app, |rig| rig.target(BAR).is_some() && rig.target("More options").is_some());
-        assert!(more, "{case}: the bar still shows its More options");
+        // The bar still shows, with More Options, where Bar Actions turns them back on.
+        let more = on_canvas(&mut app, |rig| rig.target(BAR).is_some() && rig.target("More Options").is_some());
+        assert!(more, "{case}: the bar still shows its More Options");
     }
+}
+
+/// The bar's edge is the framework's accent edge: one outline in the accent border color on the floating surface's
+/// corners, in place of the surface's own border.
+#[test]
+fn the_bar_is_outlined_in_the_accent_on_its_surface() {
+    use craft::theme::Tokens;
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::{UiTokens, rgba_color};
+
+    let mut tokens = None;
+    crate::testing::ui_context().run_ui(Default::default(), |ui| tokens = Some(Tokens::clone(Env::of(ui).tokens.tokens()))).textures_delta.clear();
+    let tokens = tokens.expect("the frame ran");
+    let accent = rgba_color(tokens.color.accent.border);
+    let corners = UiTokens::corner(tokens.shape.radius.window);
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let ids = two_shapes(&mut app);
+    select(&mut app, &ids);
+    let (bar, outlines) = on_canvas(&mut app, |rig| {
+        let bar = rig.target(BAR).expect("the bar shows").rect;
+        let around = |r: Rect| r.expand(1.0).contains_rect(bar) && bar.expand(1.0).contains_rect(r);
+        let outlines: Vec<_> = rig
+            .fx
+            .frame_shapes()
+            .into_iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(drawn) if drawn.stroke.width > 0.0 && around(drawn.rect) => {
+                    Some((drawn.rect, drawn.stroke.color, drawn.corner_radius))
+                }
+                _ => None,
+            })
+            .collect();
+        (bar, outlines)
+    });
+    assert!(corners.nw > 0, "the floating surface has rounded corners: {corners:?}");
+    let edged = outlines.iter().find(|o| o.1 == accent).unwrap_or_else(|| panic!("the bar at {bar:?} has an accent outline: {outlines:?}"));
+    assert_eq!(edged.2, corners, "the accent outline takes the floating surface's corners");
+    // The outline lies on the bar's surface rect, which the surface rounds to whole pixels.
+    let off = (edged.0.min - bar.min).abs().max_elem().max((edged.0.max - bar.max).abs().max_elem());
+    assert!(off <= 0.5, "the accent outline {:?} lies on the bar's surface {bar:?}, off by {off}", edged.0);
+    assert_eq!(outlines.len(), 1, "the accent outline replaces the surface's own border, so the bar has one edge: {outlines:?}");
+}
+
+/// The Contextual Task Bar's Shape Properties popover anchors to its Shape Properties button rather than opening
+/// on the left side of the window.
+#[test]
+fn the_task_bar_shape_properties_popover_anchors_to_its_button() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let rect = id(app.run("shape.rectangle", json!({"x": 240, "y": 120, "width": 120, "height": 80, "radius": 10})).unwrap());
+    select(&mut app, &[rect]);
+    on_canvas(&mut app, |rig| {
+        let button = rig.target("Shape Properties").expect("Shape Properties button");
+        assert!(button.rect.left() > 100.0, "taskbar button {:?} sits past the left edge", button.rect);
+        rig.click("Shape Properties");
+        let headings = rig.painted("Rectangle Properties:");
+        assert_eq!(headings.len(), 1, "Rectangle Properties heading appears once: {headings:?}");
+        let heading = headings[0];
+        assert!(
+            heading.bottom() <= button.rect.top() + 2.0 || heading.top() >= button.rect.bottom() - 2.0,
+            "popover {heading:?} opens above or below {:?}",
+            button.rect
+        );
+        assert!(
+            (heading.center().x - button.rect.center().x).abs() < 200.0 && heading.left() > 40.0,
+            "popover {heading:?} anchors horizontally near {:?}, not on the left side",
+            button.rect
+        );
+    });
 }

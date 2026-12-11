@@ -24,6 +24,9 @@
 //! selected, a drag from its fill or one of its anchors moves the group whole, and a click on an
 //! anchor or a segment selects that anchor or segment alone. With Group Selection a click there
 //! adds the next group up, if any.
+//! A Cmd/Ctrl pressed during an anchor or object move suspends its snapping until it is let go
+//! (a Cmd/Ctrl already held at the press does not); handle drags keep snapping, since Cmd/Ctrl
+//! there mirrors the opposite handle.
 //! Both move objects selected as a whole as the Selection tool does, snapping alike. When the
 //! selection also holds direct-selected anchors or segments, a drag from an object moves those
 //! anchors and the objects selected whole, as an anchor drag does, and while Alt is held it
@@ -61,10 +64,10 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use craft_geom::{Anchor, PathData, PathSeg, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, selected_hidden_at, symbol_part_at, symbol_part_outline_in_view};
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, symbol_overrides};
-use vectorcraft_geom::{Anchor, PathData, PathSeg, Point, Rect, Vec2};
 
 use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
@@ -73,7 +76,7 @@ use crate::meshedit::{MeshEdit, grid_of};
 use crate::pathtype::{self, BracketDrag, near_bracket};
 use crate::rulerguide::GuideEdit;
 use crate::select::{MoveSnap, held_on_path, hit_center, hold_point, is_area_type, is_path_type, matrix_json, release_guide_at, selection_bounds};
-use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, Tool, ToolContext, ToolKey};
 
 /// An ordinary path's handle drag keeps its owner across previews, which each start at Begin.
 #[derive(Clone, Debug)]
@@ -110,6 +113,8 @@ struct HandlePress {
     moved: bool,
     /// The picked handles when the press began.
     picked: PickedHandles,
+    /// A mirroring Cmd/Ctrl press on one of several picked handles: they stay picked after its drag.
+    keeps_picks: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -314,7 +319,8 @@ pub struct DirectSelectionTool {
     bracket_hover: Option<Point>,
     /// The Cmd/Ctrl press that lent this tool for one gesture (`lentByCmd`) is still
     /// held: it does not mirror a dragged handle. Once Cmd/Ctrl is let go, pressing it again does.
-    lent_cmd: bool,
+    /// A Cmd/Ctrl held since the press, lent or not, does not suspend a move's snapping either.
+    cmd: PressCmd,
 }
 
 impl DirectSelectionTool {
@@ -322,15 +328,7 @@ impl DirectSelectionTool {
     /// without Alt, unless it is still the press that lent this tool for one gesture while another
     /// tool, such as the Pen, is chosen.
     fn mirrors(&self, ev: &PointerEvent) -> bool {
-        ev.mods.cmd && !ev.mods.alt && !self.lent_cmd
-    }
-
-    /// Forget the lending Cmd/Ctrl once an event comes without it. The session takes Cmd/Ctrl off
-    /// the press it lends the tool for, while the drags after it still carry it.
-    fn track_lent_cmd(&mut self, ev: &PointerEvent) {
-        if ev.kind != PointerKind::Down {
-            self.lent_cmd &= ev.mods.cmd;
-        }
+        ev.mods.cmd && !ev.mods.alt && !self.cmd.lent
     }
 
     pub fn new(group: bool) -> Self {
@@ -363,7 +361,7 @@ impl DirectSelectionTool {
             handles_revision: (0, 0),
             handle_press: None,
             bracket_hover: None,
-            lent_cmd: false,
+            cmd: PressCmd::default(),
         }
     }
 
@@ -541,7 +539,7 @@ fn hit_spine_handle(cx: &ToolContext, sel: (NodeId, usize), p: Point, tol: f64) 
 }
 
 /// Anchor `sel.1` of blend `sel.0`'s spine.
-fn spine_anchor(cx: &ToolContext, (id, ai): (NodeId, usize)) -> Option<vectorcraft_geom::Anchor> {
+fn spine_anchor(cx: &ToolContext, (id, ai): (NodeId, usize)) -> Option<craft_geom::Anchor> {
     spine_path(cx, id)?.subpaths.first()?.anchors.get(ai).copied()
 }
 
@@ -549,7 +547,7 @@ fn spine_anchor(cx: &ToolContext, (id, ai): (NodeId, usize)) -> Option<vectorcra
 /// `symmetric`: the opposite handle mirrors the dragged one ([`DirectSelectionTool::mirrors`]).
 fn drag_spine_handle(cx: &ToolContext, ev: &PointerEvent, (id, anchor, out): (NodeId, usize, bool), p: Point, symmetric: bool) -> Vec<Action> {
     let q = if symmetric && ev.mods.shift {
-        spine_anchor(cx, (id, anchor)).map_or(p, |a| a.p + vectorcraft_geom::constrain_angle_from(p - a.p, 45.0, cx.constrain_angle))
+        spine_anchor(cx, (id, anchor)).map_or(p, |a| a.p + craft_geom::constrain_angle_from(p - a.p, 45.0, cx.constrain_angle))
     } else {
         p
     };
@@ -576,6 +574,11 @@ fn editable_path(n: &Node) -> Option<Cow<'_, PathData>> {
         NodeKind::Text(t) => t.area_frame().or_else(|| t.type_path()).map(Cow::Owned),
         _ => None,
     }
+}
+
+/// Whether Direct Selection takes the anchors of `n`: a path, area type or type on a path.
+fn edits_anchors_of(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. }) || is_area_type(n) || is_path_type(n)
 }
 
 /// The editable objects `f` accepts, topmost first.
@@ -630,7 +633,7 @@ fn line_end_leave(cx: &ToolContext, grab: Point) -> Option<Leave> {
 /// [`hovered_anchor`] marks it. In normal viewmode, an opaque fill in front occludes unselected
 /// objects behind it (#3405).
 fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, Point)> {
-    let mut owners = anchor_owners(cx, |n| matches!(n.kind, NodeKind::Path { .. }) || is_area_type(n) || is_path_type(n));
+    let mut owners = picked_anchor_owners(cx);
     // The members of a selected group count as selected.
     let selected = in_selection_all(cx);
     owners.sort_by_key(|id| !selected.contains(id));
@@ -712,7 +715,7 @@ pub fn over_selected_part(cx: &ToolContext, p: Point) -> bool {
 /// their control bounds, topmost first across the whole document: the order [`hit_anchor`] tries
 /// them in. The list is made once per document state and selection; a hover measures only the
 /// paths whose bounds it is near.
-fn selected_part_boxes(cx: &ToolContext) -> std::sync::Arc<[(NodeId, vectorcraft_geom::Rect)]> {
+fn selected_part_boxes(cx: &ToolContext) -> std::sync::Arc<[(NodeId, craft_geom::Rect)]> {
     crate::select::selected_part_boxes(cx, || {
         let editable = cx.doc.editable();
         let mut v = vec![];
@@ -832,9 +835,23 @@ fn type_path_handles(cx: &ToolContext) -> Vec<Overlay> {
     out
 }
 
-/// The end of a shown direction handle ([`handle_anchors`]) nearest to `p` within `tol`, and
-/// nearer to it than the handle's anchor (a short handle leaves its anchor to be picked): (path,
-/// subpath, anchor, is_out).
+/// The anchors and direction handles of selected, editable type on a path's path, for the tools
+/// that edit them besides Direct Selection (the Anchor Point, Add and Delete Anchor Point tools and
+/// the Pen, #10862): the canvas draws only a path's own.
+pub(crate) fn type_path_overlays(cx: &ToolContext) -> Vec<Overlay> {
+    let editable = cx.doc.editable();
+    let mut out = vec![];
+    for &id in &cx.selection.objects {
+        let Some(path) = cx.doc.node(id).filter(|n| is_path_type(n) && editable(id)).and_then(editable_path) else { continue };
+        let color = cx.doc.layer_color(id);
+        out.extend(path.anchors().map(|(_, _, a)| Overlay::Anchor { p: a.p, color, filled: false, size: 5.0 }));
+    }
+    if !out.is_empty() {
+        out.extend(type_path_handles(cx));
+    }
+    out
+}
+
 /// A press at `p` on a corner widget centered at `widget` whose corner is not picked goes to a
 /// direction handle end within point tolerance, or to an anchor no farther from `p` than the
 /// widget's center, instead; so do the cursor and a double-click (#1232).
@@ -842,7 +859,25 @@ fn yields_to_point(cx: &ToolContext, p: Point, widget: Point) -> bool {
     hit_handle(cx, p, cx.point_tol()).is_some() || hit_anchor(cx, p, cx.point_tol().min(widget.distance(p))).is_some()
 }
 
+/// The end of a shown direction handle ([`handle_anchors`]) nearest to `p` within `tol`, and
+/// nearer to it than the handle's anchor (a short handle leaves its anchor to be picked): (path,
+/// subpath, anchor, is_out). The canvas paints the anchors of the selected objects over the
+/// handle ends, so an end with one of those anchors that [`hit_anchor`] picks no farther from
+/// `p` is left to the anchor; a press nearer to the end than to that anchor still takes the end.
 pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, bool)> {
+    hit_handle_over(cx, p, tol, || picked_anchor_owners(cx))
+}
+
+/// The objects whose anchors [`hit_anchor`] picks, topmost first: the editable paths, area type
+/// frames and type on a path within isolation mode's scope.
+fn picked_anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
+    anchor_owners(cx, edits_anchors_of)
+}
+
+/// [`hit_handle`] for a tool whose anchor hit takes the anchors of the objects `owners` lists:
+/// only the anchors of those among the selected objects (members of a selected group included)
+/// leave a handle end to the anchor. `owners` runs only when a handle end is within reach.
+pub(crate) fn hit_handle_over(cx: &ToolContext, p: Point, tol: f64, owners: impl FnOnce() -> Vec<NodeId>) -> Option<(NodeId, usize, usize, bool)> {
     let mut best: Option<((NodeId, usize, usize, bool), f64)> = None;
     for (id, si, ai, a) in handle_anchors(cx) {
         for (out, has, h) in [(true, a.has_out(), a.h_out), (false, a.has_in(), a.h_in)] {
@@ -852,7 +887,18 @@ pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId
             }
         }
     }
-    best.map(|b| b.0)
+    let (handle, d) = best?;
+    (!selected_anchor_within(cx, p, d, owners())).then_some(handle)
+}
+
+/// Whether an anchor of one of `owners` that is selected (a member of a selected group included)
+/// lies no farther than `d` from `p`.
+fn selected_anchor_within(cx: &ToolContext, p: Point, d: f64, owners: Vec<NodeId>) -> bool {
+    let selected = in_selection_all(cx);
+    owners
+        .into_iter()
+        .filter(|id| selected.contains(id))
+        .any(|id| cx.doc.node(id).and_then(editable_path).is_some_and(|pd| pd.anchors().any(|(.., a)| a.p.distance(p) <= d)))
 }
 
 fn anchors_json(v: &[AnchorRef]) -> Value {
@@ -867,10 +913,10 @@ fn anchors_json(v: &[AnchorRef]) -> Value {
 fn crossed_segments(path: &PathData, r: Rect) -> Vec<AnchorRef> {
     let (x0, x1, y0, y1) = (r.min_x(), r.max_x(), r.min_y(), r.max_y());
     let edges = [
-        vectorcraft_geom::Line::new((r.x0, r.y0), (r.x1, r.y0)),
-        vectorcraft_geom::Line::new((r.x1, r.y0), (r.x1, r.y1)),
-        vectorcraft_geom::Line::new((r.x1, r.y1), (r.x0, r.y1)),
-        vectorcraft_geom::Line::new((r.x0, r.y1), (r.x0, r.y0)),
+        craft_geom::Line::new((r.x0, r.y0), (r.x1, r.y0)),
+        craft_geom::Line::new((r.x1, r.y0), (r.x1, r.y1)),
+        craft_geom::Line::new((r.x1, r.y1), (r.x0, r.y1)),
+        craft_geom::Line::new((r.x0, r.y1), (r.x0, r.y0)),
     ];
     let degenerate = |x: Rect| x.width() == 0.0 || x.height() == 0.0;
     let mut out = vec![];
@@ -891,11 +937,11 @@ fn crossed_segments(path: &PathData, r: Rect) -> Vec<AnchorRef> {
                 continue;
             }
             let piece = if line {
-                PathSeg::Line(vectorcraft_geom::Line::new(a.p, b.p))
+                PathSeg::Line(craft_geom::Line::new(a.p, b.p))
             } else {
-                PathSeg::Cubic(vectorcraft_geom::CubicBez::new(a.p, a.h_out, b.h_in, b.p))
+                PathSeg::Cubic(craft_geom::CubicBez::new(a.p, a.h_out, b.h_in, b.p))
             };
-            let bounds = vectorcraft_geom::path::segment_bounds(piece);
+            let bounds = craft_geom::path::segment_bounds(piece);
             if bounds.intersect(r).area() <= 0.0 && !degenerate(bounds) && !degenerate(r) {
                 continue;
             }
@@ -1037,14 +1083,41 @@ impl Tool for DirectSelectionTool {
     /// Direct Selection picks the gradient mesh points the tool chosen before held (`meshPoints`); Group
     /// Selection, which selects whole objects, does not.
     /// The session sets `lentByCmd` on the tool Cmd/Ctrl lends for one gesture
-    /// ([`DirectSelectionTool::mirrors`]).
+    /// ([`DirectSelectionTool::mirrors`], [`PressCmd`]).
     fn set_option(&mut self, key: &str, value: &Value) {
         if key == "meshPoints" && !self.group {
             self.mesh.set_options(value);
         }
         if key == "lentByCmd" {
-            self.lent_cmd = value.as_bool().unwrap_or(false);
+            self.cmd.lent = value.as_bool().unwrap_or(false);
         }
+    }
+    /// A Cmd/Ctrl press without Alt on the end of a shown direction handle (a path's, type on a
+    /// path's or a selected blend spine anchor's) stays with Direct Selection, so the drag mirrors
+    /// the opposite handle ([`DirectSelectionTool::mirrors`]). A press on a handle of the bounding
+    /// box the lent Selection tool shows still goes to that tool, and so does a press anywhere else,
+    /// including one that a press of the tool gives to something it checks before the handles (a
+    /// corner widget, a bracket of type on a path, a gradient mesh point).
+    fn keeps_cmd_press(&self, cx: &ToolContext, p: Point, mods: Mods) -> bool {
+        if self.group || mods.alt || crate::select::bbox_handle_at(cx, p) {
+            return false;
+        }
+        let point = cx.point_tol();
+        // The order of the checks is the order `pointer` tries them in on a press.
+        let ev = PointerEvent::new(PointerKind::Down, p.x, p.y).with_mods(mods);
+        if CornerDrag::hit(cx, &ev, true).is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w)))) {
+            return false;
+        }
+        if !over_path_type_anchor(cx, p) && BracketDrag::hit_any(cx, &ev).is_some() {
+            return false;
+        }
+        if self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, p, point)).is_some() {
+            return true;
+        }
+        if self.mesh.hit(cx, &cx.selection.objects, p).is_some() {
+            return false;
+        }
+        hit_handle(cx, p, point).is_some()
     }
     /// Escape during a drag (anchors, handles, segments, objects, type areas, blend spines, mesh
     /// points, corner widgets, the brackets of type on a path, a marquee) cancels it: what it moved
@@ -1087,13 +1160,16 @@ impl Tool for DirectSelectionTool {
         self.mesh.cancel();
         // The frame anchors or handles a cancelled drag held stay selected.
         let frame = matches!(self.state, State::TypeArea { .. }) && !self.frame.is_empty();
-        let handles = matches!(self.state, State::Handles { .. });
+        let kept = self.handle_press.take().filter(|press| press.keeps_picks && matches!(self.state, State::Handle { .. }));
+        let handles = matches!(self.state, State::Handles { .. }) || kept.is_some();
+        if let Some(press) = kept {
+            self.handles = press.picked;
+        }
         self.state = State::Idle;
         self.guides.clear();
         (self.anchor_snap, self.copy_snap, self.move_snap) = (None, None, None);
         self.last_location = None;
         (self.click, self.click_segment, self.click_group, self.frame_click) = (None, None, None, None);
-        self.handle_press = None;
         match (frame, handles) {
             (true, _) => vec![Action::Cancel, Action::Notify(FRAME_PICKED.into())],
             (_, true) => vec![Action::Cancel, Action::Notify(HANDLES_PICKED.into())],
@@ -1116,9 +1192,15 @@ impl Tool for DirectSelectionTool {
             self.handles_revision = cx.revision;
         }
     }
+    fn pointer_cmd_released(&mut self) {
+        self.cmd.release();
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         self.bracket_hover = (ev.kind == PointerKind::Move).then_some(ev.pos);
-        self.track_lent_cmd(ev);
+        // The session takes Cmd/Ctrl off the press it lends the tool for, while the drags after it
+        // still carry it.
+        self.cmd.note(ev);
         if let Some(out) = self.guide.pointer(cx, ev) {
             return out;
         }
@@ -1896,9 +1978,11 @@ impl DirectSelectionTool {
         self.state = State::Handle { id, si, ai, out, drag: Some(drag) };
         vec![Action::Preview("path.setHandle".into(), params)]
     }
-    /// A press on the end of the direction handle `(id, si, ai, out)`. Without Shift on one of two or
-    /// more picked handles (`picks`, as they were before the press), a drag moves them all; any
-    /// other press drags that handle alone, as before handles could be picked.
+    /// A press on the end of the direction handle `(id, si, ai, out)`. Without Shift or a mirroring
+    /// Cmd/Ctrl ([`Self::mirrors`]) on one of two or more picked handles (`picks`, as they were
+    /// before the press), a drag moves them all; any other press drags that handle alone, as before
+    /// handles could be picked, so a Cmd/Ctrl drag mirrors its opposite handle. The picked handles
+    /// stay picked after such a Cmd/Ctrl or Cmd/Ctrl+Shift drag of one of them.
     fn press_handle(
         &mut self,
         cx: &ToolContext,
@@ -1931,8 +2015,11 @@ impl DirectSelectionTool {
         };
         let handle = (id, (si, ai, out));
         let on = picks.get(&id).is_some_and(|set| set.contains(&handle.1));
-        let several = on && !ev.mods.shift && picks.values().map(BTreeSet::len).sum::<usize>() > 1;
-        let begin = if several {
+        let one_of_several = on && picks.values().map(BTreeSet::len).sum::<usize>() > 1;
+        let among_several = one_of_several && !ev.mods.shift;
+        // A mirroring drag keeps the picks with Shift held too.
+        let keeps_picks = one_of_several && self.mirrors(ev);
+        let begin = if among_several && !keeps_picks {
             let items = picks.iter().flat_map(|(id, set)| set.iter().map(|h| (*id, *h))).collect();
             self.state = State::Handles { handle, from, start: p, items, began: false };
             self.handles = picks.clone();
@@ -1942,7 +2029,7 @@ impl DirectSelectionTool {
             self.state = State::Handle { id, si, ai, out, drag };
             vec![Action::Begin("Reshape".into())]
         };
-        self.handle_press = Some(HandlePress { handle, at: p, shift: ev.mods.shift, moved: false, picked: picks });
+        self.handle_press = Some(HandlePress { handle, at: p, shift: ev.mods.shift, moved: false, picked: picks, keeps_picks });
         begin
     }
     /// The release of a press on one of several picked handles: a drag commits, and the picked
@@ -1957,10 +2044,18 @@ impl DirectSelectionTool {
         self.handles = BTreeMap::from([(handle.0, BTreeSet::from([handle.1]))]);
         vec![Action::Notify(HANDLES_PICKED.into())]
     }
-    /// After the release of a press on a handle that did not drag: a click picks the handle alone,
-    /// and a Shift-click adds it to the picked handles or takes it away.
+    /// After the release of a press on a handle: a click picks the handle alone, and a Shift-click
+    /// adds it to the picked handles or takes it away. A mirroring drag of one of several picked
+    /// handles leaves them all picked.
     fn pick_clicked_handle(&mut self) -> Option<Action> {
-        let press = self.handle_press.take().filter(|press| !press.moved)?;
+        let press = self.handle_press.take()?;
+        if press.moved {
+            if !press.keeps_picks {
+                return None;
+            }
+            self.handles = press.picked;
+            return Some(Action::Notify(HANDLES_PICKED.into()));
+        }
         let (id, h) = press.handle;
         let mut picked = if press.shift { press.picked } else { BTreeMap::new() };
         let set = picked.entry(id).or_default();
@@ -2044,11 +2139,16 @@ impl DirectSelectionTool {
         let mut d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
         let unsnapped = d;
         // The grabbed anchor snaps and the others follow it. Shift keeps the move at its
-        // angle, and the anchor slides along it onto what Smart Guides find there (#886).
+        // angle, and the anchor slides along it onto what Smart Guides find there (#886). A
+        // Cmd/Ctrl pressed during the drag suspends snapping until it is let go.
         self.guides.clear();
-        if segment && let Some(grid) = &mut self.partial_grid {
+        let free = self.cmd.suspends_snapping(ev.mods);
+        if !free
+            && segment
+            && let Some(grid) = &mut self.partial_grid
+        {
             (d, self.guides) = if ev.mods.shift { grid.snap_along(cx, grab, d, false) } else { grid.snap(cx, grab, d, false) };
-        } else if let Some(snap) = &self.anchor_snap {
+        } else if !free && let Some(snap) = &self.anchor_snap {
             let shift = ev.mods.shift.then(|| Leave::segment(cx, grab, true));
             let (q, guides) = snap.snap_from(cx, grab + (p - start), shift.as_ref().or(self.line_end.as_ref()));
             (d, self.guides) = (q - grab, guides);
@@ -2102,13 +2202,16 @@ impl DirectSelectionTool {
         let mut d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
         let unsnapped = d;
         self.guides.clear();
+        // A Cmd/Ctrl pressed during the drag suspends snapping until it is let go: the grid, Smart
+        // Guides, Snap to Point and Snap to Last Location alike.
+        let free = self.cmd.suspends_snapping(ev.mods);
         if !ev.mods.alt
             && let Some(snap) = &self.partial_snap
         {
             let held = grab.unwrap_or(hold);
-            if let Some(grid) = &mut self.partial_grid {
+            if !free && let Some(grid) = &mut self.partial_grid {
                 (d, self.guides) = if ev.mods.shift { grid.snap_along(cx, held, d, false) } else { grid.snap(cx, held, d, false) };
-            } else {
+            } else if !free {
                 let shift = ev.mods.shift.then(|| Leave::segment(cx, held, true));
                 let (q, guides) = snap.snap_from(cx, held + (p - start), shift.as_ref());
                 (d, self.guides) = (q - held, guides);
@@ -2119,19 +2222,19 @@ impl DirectSelectionTool {
             return out;
         }
         let snap = if ev.mods.alt { &self.copy_snap } else { &self.anchor_snap };
-        let back = self.last_location.as_ref().filter(|_| !ev.mods.alt).and_then(|(t, from)| t.snap_back(*from, d, cx.snap_tol()));
+        let back = self.last_location.as_ref().filter(|_| !ev.mods.alt && !free).and_then(|(t, from)| t.snap_back(*from, d, cx.snap_tol()));
         if let (Some(_), Some(ov)) = (grab, back) {
             (d, self.guides) = (Vec2::ZERO, ov);
-        } else if let (Some(grab), Some(snap)) = (grab, snap) {
+        } else if !free && let (Some(grab), Some(snap)) = (grab, snap) {
             let shift = ev.mods.shift.then(|| Leave::segment(cx, grab, true));
             let (q, guides) = snap.snap_from(cx, grab + (p - start), shift.as_ref());
             (d, self.guides) = (q - grab, guides);
-        } else if let Some(snap) = &mut self.move_snap {
+        } else if !free && let Some(snap) = &mut self.move_snap {
             (d, self.guides) = if ev.mods.shift { snap.snap_along(cx, hold, d, ev.mods.alt) } else { snap.snap(cx, hold, d, ev.mods.alt) };
         }
         self.snapped = snapped(d, unsnapped, ev.mods.shift, &self.guides);
         self.moved = Some(d);
-        let mut params = json!({"matrix": matrix_json(vectorcraft_geom::Affine::translate(d)), "copy": ev.mods.alt});
+        let mut params = json!({"matrix": matrix_json(craft_geom::Affine::translate(d)), "copy": ev.mods.alt});
         // An Alt-drag copy follows Draw Behind.
         if ev.mods.alt {
             params["drawBehind"] = json!(true);

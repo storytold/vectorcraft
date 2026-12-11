@@ -3,10 +3,10 @@
 //! relinked when the file changes, and turned into an editable copy (Break Link, Expand). A PDF
 //! or `.ai` page places the same way.
 
+use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PlacedDocument};
-use vectorcraft_geom::{Rect, shapes};
 
 use crate::tests_links::{BLUE, Folder, RED, centre_colour, near, open, save, session, write};
 use crate::*;
@@ -34,7 +34,7 @@ fn star_source(path: &str, title: &str) {
     let art = Node::path(vectorcraft_doc::NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look(BLUE));
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Star".into(), art: std::sync::Arc::new(art) });
     let id = d.alloc_id();
-    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Star".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
     write(path, &vectorcraft_format::save_file(&d));
 }
 
@@ -573,6 +573,74 @@ fn relink_points_a_placed_document_at_another_file() {
     assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
 }
 
+/// The linear part of `xf` (its scale, turn and skew).
+fn linear(xf: craft_geom::Affine) -> [f64; 4] {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    [a, b, c, d]
+}
+
+fn same_linear(a: [f64; 4], b: [f64; 4]) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6)
+}
+
+fn same_point(a: craft_geom::Point, b: craft_geom::Point) -> bool {
+    (a - b).hypot() < 1e-6
+}
+
+/// Replace swaps a placed document that was scaled out of proportion and turned for each kind of
+/// art (a raster image, another placed page, vector art): the new art takes the old box's center,
+/// scale and turn relative to its 100% size, the stacking place, and one Undo brings the old
+/// object back (#11329).
+#[test]
+fn replace_keeps_a_placed_documents_scale_and_turn() {
+    let dir = Folder::new("placed-replace");
+    let (page, other) = (dir.file("page.vectorcraft"), dir.file("other.vectorcraft"));
+    source(&page, 200.0, 100.0, RED, 0);
+    source(&other, 60.0, 40.0, BLUE, 0);
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20"><path d="M0 0 L40 0 L40 20 L0 20 Z" fill="#00f"/></svg>"##;
+    let data = |name: &str, bytes: &[u8]| json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)});
+    let replacements = [data("dot.png", &crate::tests_links::png(20, 10, BLUE)), json!({"path": other}), data("art.svg", svg)];
+    for with in replacements {
+        let mut s = session();
+        let old = place(&mut s, &page);
+        s.execute("object.scale", &json!({"sx": 50, "sy": 150})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        let before = placed(&s, old);
+        let (turn, centre) = (linear(before.xf), before.xf * before.natural().center());
+        assert!(turn[1].abs() > 0.1 && (turn[0].hypot(turn[1]) - turn[2].hypot(turn[3])).abs() > 0.1, "turned and out of proportion: {turn:?}");
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        s.execute("select.set", &json!({"ids": [old.0]})).unwrap();
+        let mut params = with.clone();
+        params["replace"] = json!(true);
+        let r = s.execute("file.place", &params).unwrap();
+        let id = NodeId(r["ids"][0].as_u64().unwrap());
+        let doc = &s.doc().unwrap().doc;
+        let top = doc.layers[0].children().unwrap();
+        assert_eq!((top.len(), top[0].id), (2, id), "{with}: same place in the stacking order");
+        let n = doc.node(id).unwrap();
+        match &n.kind {
+            NodeKind::Image(im) => {
+                assert!(same_linear(linear(im.xf), turn), "{with}: {:?} vs {turn:?}", im.xf);
+                assert!(same_point(im.xf * craft_geom::Point::new(10.0, 5.0), centre), "{with}");
+            }
+            NodeKind::PlacedDocument(p) => {
+                assert!(same_linear(linear(p.xf), turn), "{with}: {:?} vs {turn:?}", p.xf);
+                assert!(same_point(p.xf * p.natural().center(), centre), "{with}");
+            }
+            _ => {
+                // The 40×20 square under the same scale and turn.
+                let want =
+                    craft_geom::Affine::new([turn[0], turn[1], turn[2], turn[3], 0.0, 0.0]).transform_rect_bbox(Rect::new(0.0, 0.0, 40.0, 20.0));
+                let got = n.geometric_bounds().unwrap();
+                assert!(same_point(got.center(), centre), "{with}: {got:?}");
+                assert!((got.width() - want.width()).abs() < 1e-6 && (got.height() - want.height()).abs() < 1e-6, "{with}: {got:?} vs {want:?}");
+            }
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(placed(&s, old), before, "{with}: one Undo brings the placed document back");
+    }
+}
+
 /// Missing Links from This Folder finds a missing placed document by name, except with copy, which
 /// takes images only: the placed document then stays as it is.
 #[test]
@@ -732,6 +800,68 @@ fn linked_pages_share_one_copy_of_the_file_and_open_in_the_pages_color_mode() {
 }
 
 #[test]
+fn linked_pages_of_a_file_with_editing_data_keep_an_explicit_crop_box() {
+    let dir = Folder::new("open-pdf-link-pages-explicit-crop");
+    let src = dir.file("editable.ai");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    s.execute(
+        "file.saveAs",
+        &json!({"path": src, "format": "ai", "preserveEditing": true,
+            "bleed": {"useDocument": false, "top": 10, "bottom": 10, "left": 10, "right": 10}}),
+    )
+    .unwrap();
+    assert!(vectorcraft_pdf::has_illustrator_data(&std::fs::read(&src).unwrap(), None));
+    let board = |s: &Session| {
+        let r = s.doc().unwrap().doc.artboards[0].rect;
+        (r.width(), r.height())
+    };
+    // No box named: the trim box, as the file opens as art.
+    s.execute("document.open", &json!({"path": src, "linkPages": true})).unwrap();
+    assert_eq!(board(&s), (100.0, 50.0));
+    s.execute("document.open", &json!({"path": src, "linkPages": true, "cropTo": "trim"})).unwrap();
+    assert_eq!(board(&s), (100.0, 50.0));
+    // An explicit crop box is the crop box, which takes in the bleed.
+    s.execute("document.open", &json!({"path": src, "linkPages": true, "cropTo": "crop"})).unwrap();
+    let (w, h) = board(&s);
+    assert!(w > 100.0 && h > 50.0, "{w} x {h}");
+    s.execute("document.open", &json!({"path": src, "linkPages": true, "crop": "crop"})).unwrap();
+    assert_eq!(board(&s), (w, h));
+}
+
+#[test]
+fn linked_pages_with_only_a_native_attachment_default_to_crop_boxes() {
+    let dir = Folder::new("open-pdf-link-pages-native-crop");
+    let src = dir.file("editable.pdf");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    s.execute(
+        "document.exportPdf",
+        &json!({"path": src, "preserveEditing": true,
+            "bleed": {"useDocument": false, "top": 10, "bottom": 10, "left": 10, "right": 10}}),
+    )
+    .unwrap();
+    let bytes = std::fs::read(&src).unwrap();
+    assert!(vectorcraft_pdf::editing(&bytes).is_some_and(|e| e.intact));
+    assert!(!vectorcraft_pdf::has_illustrator_data(&bytes, None));
+    let board = |s: &Session| {
+        let r = s.doc().unwrap().doc.artboards[0].rect;
+        (r.width(), r.height())
+    };
+    s.execute("document.open", &json!({"path": src, "linkPages": true})).unwrap();
+    let (w, h) = board(&s);
+    assert!(w > 100.0 && h > 50.0, "{w} x {h}");
+    for key in ["cropTo", "crop"] {
+        let mut params = json!({"path": src, "linkPages": true});
+        params[key] = json!("crop");
+        s.execute("document.open", &params).unwrap();
+        assert_eq!(board(&s), (w, h), "{key}");
+    }
+    s.execute("document.open", &json!({"path": src, "linkPages": true, "cropTo": "trim"})).unwrap();
+    assert_eq!(board(&s), (100.0, 50.0));
+}
+
+#[test]
 fn linked_pages_read_the_file_once_and_a_blank_page_keeps_its_crop_box() {
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
     let dir = Folder::new("open-pdf-link-pages-blank");
@@ -739,6 +869,8 @@ fn linked_pages_read_the_file_once_and_a_blank_page_keeps_its_crop_box() {
     let art = || PdfPage::new(100.0, 50.0, "1 0 0 rg 10 10 20 20 re f");
     write(&src, &pdf(&[art(), PdfPage::new(80.0, 40.0, ""), art()], None));
     let mut s = Session::new();
+    // A freed buffer that had the blob's address may have been read before, in another test.
+    let mark = vectorcraft_pdf::read_mark();
     s.execute("document.open", &json!({"path": src, "linkPages": true, "cropTo": "bounding"})).unwrap();
     let d = &s.doc().unwrap().doc;
     let boards: Vec<Rect> = d.artboards.iter().map(|a| a.rect).collect();
@@ -748,7 +880,7 @@ fn linked_pages_read_the_file_once_and_a_blank_page_keeps_its_crop_box() {
     // The pages are read from the one copy every page's blob keeps: a page that read the file
     // again would count here.
     let blob = d.images.values().next().map(|b| b.bytes.clone()).unwrap();
-    assert_eq!(vectorcraft_pdf::reads_of(&blob), 0, "the pages are read from the file read once");
+    assert_eq!(vectorcraft_pdf::reads_of_since(&blob, mark), 0, "the pages are read from the file read once");
 }
 
 #[test]
@@ -1353,8 +1485,8 @@ fn saved_for_older_apps_with_a_precision_the_placed_art_is_rounded_too() {
     let mut d = Document::new(100.0, 100.0);
     let layer = d.layers[0].id;
     let id = d.alloc_id();
-    let points = [(3.4876474632797176, 1.0), (90.0, 2.123456789), (40.0, 80.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let path = vectorcraft_geom::PathData::single(vectorcraft_geom::path::SubPath::polyline(&points, true));
+    let points = [(3.4876474632797176, 1.0), (90.0, 2.123456789), (40.0, 80.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let path = craft_geom::PathData::single(craft_geom::path::SubPath::polyline(&points, true));
     d.insert(Some(layer), 0, Node::path(id, path, look(BLUE))).unwrap();
     write(&src, &vectorcraft_format::save_file(&d));
     let mut s = session();
@@ -1407,9 +1539,9 @@ fn saved_for_older_apps_placed_documents_in_brush_art_become_their_art() {
     let star = Node::path(vectorcraft_doc::NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(BLUE));
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Star".into(), art: std::sync::Arc::new(star) });
     let id = d.alloc_id();
-    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Star".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
-    let points = [(3.4876474632797176, 10.5), (96.5, 2.4876), (40.4876, 97.5)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let path = vectorcraft_geom::PathData::single(vectorcraft_geom::path::SubPath::polyline(&points, true));
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
+    let points = [(3.4876474632797176, 10.5), (96.5, 2.4876), (40.4876, 97.5)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let path = craft_geom::PathData::single(craft_geom::path::SubPath::polyline(&points, true));
     let id = d.alloc_id();
     d.insert(Some(layer), 1, Node::path(id, path, look(RED))).unwrap();
     write(&src, &vectorcraft_format::save_file(&d));
@@ -1443,7 +1575,7 @@ fn saved_for_older_apps_placed_documents_in_brush_art_become_their_art() {
         n
     };
     let prefix = vectorcraft_doc::placed_document::RESOURCE_PREFIX;
-    let older = vectorcraft_format::VERSION - 1;
+    let older = vectorcraft_format::PLACED_SINCE - 1;
     let old =
         vectorcraft_format::load(&decode(&s.execute("document.serialize", &json!({"format": "vectorcraft", "version": older})).unwrap())).unwrap();
     assert_eq!(placed_in_brushes(&old), 0, "{}", old.unknown[vectorcraft_brush::DOC_KEY]);
@@ -1455,6 +1587,8 @@ fn saved_for_older_apps_placed_documents_in_brush_art_become_their_art() {
     let current = vectorcraft_format::load(&decode(&s.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap())).unwrap();
     assert_eq!(placed_in_brushes(&current), 2, "the current version keeps them placed");
     assert!(current.symbols.iter().all(|s| !s.name.starts_with(prefix)));
+    let v4 = vectorcraft_format::load(&decode(&s.execute("document.serialize", &json!({"format": "vectorcraft", "version": 4})).unwrap())).unwrap();
+    assert_eq!(placed_in_brushes(&v4), 2, "version 4 keeps them placed too");
     // With a precision, the preview shows the brushes' art as the file holds it, rounded.
     let file = decode(&s.execute("file.saveCopy", &json!({"version": older, "precision": 0, "preview": true})).unwrap());
     let saved = vectorcraft_format::load(&file).unwrap();
@@ -1818,7 +1952,11 @@ fn native_save_catalog_defaults_keep_placed_documents_editable() {
         // Native saves record a sibling link relative to the destination as well as its
         // absolute path. This is relocation metadata, not a change to the placed object.
         written.link.relative = Some("logo.vectorcraft".into());
-        assert!(matches!(&native.node(id).unwrap().kind, NodeKind::PlacedDocument(p) if **p == written), "source missing: {missing}");
+        assert!(
+            matches!(native.node(id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(p)) if **p == written),
+            "source missing: {missing}; saved: {:?}; expected: {written:?}",
+            native.node(id)
+        );
         assert_eq!(file_json(&bytes)["version"], vectorcraft_format::VERSION);
         assert_eq!(placed(&s, id), original, "saving does not rewrite the live link");
         let mut reopened = Session::new();

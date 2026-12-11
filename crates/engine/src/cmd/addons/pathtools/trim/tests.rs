@@ -1,9 +1,9 @@
 //! Trim at Crossings: the stretch at a point, the stretches a rectangle touches or a line crosses,
 //! one undo step, and what takes no part.
 
+use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, Selection};
-use vectorcraft_geom::{PathData, Point};
 use vectorcraft_tools::addons::trim::plan::{self, Limits, Stretches};
 
 use crate::Session;
@@ -208,7 +208,7 @@ fn locked_and_hidden_paths_are_not_trimmed_and_do_not_count_as_crossing() {
 fn a_path_of_two_subpaths_loses_the_stretch_on_the_subpath_under_the_point() {
     let mut s = session();
     // Lines of different lengths, so the places on one fall at other parameters than on the other.
-    let line_at = |x0: f64, x1: f64, y: f64| vectorcraft_geom::SubPath::polyline(&[Point::new(x0, y), Point::new(x1, y)], false);
+    let line_at = |x0: f64, x1: f64, y: f64| craft_geom::SubPath::polyline(&[Point::new(x0, y), Point::new(x1, y)], false);
     let two = s
         .edit("two", |d, _| {
             let layer = d.layers[0].id;
@@ -304,7 +304,7 @@ fn a_rectangle_over_too_many_paths_to_check_is_refused() {
         let layer = d.layers[0].id;
         for i in 0..7072 {
             let (x, y) = ((i % 100) as f64 * 3.0, (i / 100) as f64 * 3.0);
-            let sp = vectorcraft_geom::SubPath::polyline(&[Point::new(x, y), Point::new(x + 1.0, y)], false);
+            let sp = craft_geom::SubPath::polyline(&[Point::new(x, y), Point::new(x + 1.0, y)], false);
             let id = d.alloc_id();
             let top = d.node(layer).unwrap().children().unwrap().len();
             d.insert(Some(layer), top, vectorcraft_doc::Node::path(id, PathData::single(sp), Default::default()))?;
@@ -564,7 +564,7 @@ fn many_paths_far_from_the_trimmed_one_cost_no_crossing_search() {
         for i in 0..3000 {
             let x = (i % 100) as f64 * 3.0;
             let y = 1000.0 + (i / 100) as f64 * 3.0;
-            let sp = vectorcraft_geom::SubPath::polyline(
+            let sp = craft_geom::SubPath::polyline(
                 &[Point::new(x, y), Point::new(x + 5.0, y + 5.0), Point::new(x + 5.0, y), Point::new(x, y + 5.0)],
                 false,
             );
@@ -593,30 +593,170 @@ fn the_tool_trims_on_release_as_one_step_and_escape_drops_a_drag() {
     s.select_tool("trimAtCrossings", view).unwrap();
     assert_eq!(s.tool_id(), "trimAtCrossings");
     let n = steps(&s);
-    // A drag over the middle of both lines across: nothing changes until the release.
-    s.pointer(&PointerEvent::new(PointerKind::Down, 140.0, 90.0), view).unwrap();
-    s.pointer(&PointerEvent::new(PointerKind::Drag, 160.0, 130.0), view).unwrap();
+    let ev = |kind, x, y| PointerEvent::new(kind, x, y);
+    let alt = Mods { alt: true, ..Mods::default() };
+    // A freehand drag down through the middle of the first line across and then right through the
+    // right upright, between the two lines across: nothing changes until the release.
+    s.pointer(&ev(PointerKind::Down, 150.0, 90.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 150.0, 110.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 250.0, 110.0), view).unwrap();
     assert!(near(ends(&s, h).1, 300.0, 100.0));
-    s.pointer(&PointerEvent::new(PointerKind::Up, 160.0, 130.0), view).unwrap();
-    assert!(near(ends(&s, h).1, 100.0, 100.0) && near(ends(&s, h2).1, 100.0, 120.0));
+    s.pointer(&ev(PointerKind::Up, 250.0, 110.0), view).unwrap();
     assert_eq!(steps(&s), n + 1, "one undo step for the drag");
+    // The two stretches it crossed are gone. The line's box also touches the first line's right
+    // end and the upright's top, which stay.
+    let pieces: Vec<(Point, Point)> = stack(&s).into_iter().map(|id| ends(&s, id)).collect();
+    let has = |a: (f64, f64), b: (f64, f64)| pieces.iter().any(|(p, q)| near(*p, a.0, a.1) && near(*q, b.0, b.1));
+    assert!(has((0.0, 100.0), (100.0, 100.0)) && has((200.0, 100.0), (300.0, 100.0)), "{pieces:?}");
+    assert!(has((200.0, 50.0), (200.0, 100.0)) && has((200.0, 120.0), (200.0, 150.0)), "{pieces:?}");
+    assert!(!has((100.0, 100.0), (200.0, 100.0)) && !has((200.0, 100.0), (200.0, 120.0)), "{pieces:?}");
+    assert!(near(ends(&s, h2).1, 300.0, 120.0) && near(ends(&s, v1).0, 100.0, 50.0));
+    // A drag that crosses nothing removes nothing and leaves no undo step.
+    let before = s.doc().unwrap().doc.clone();
+    s.pointer(&ev(PointerKind::Down, 250.0, 200.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 280.0, 240.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Up, 280.0, 240.0), view).unwrap();
+    assert_eq!(steps(&s), n + 1);
+    assert!(*s.doc().unwrap().doc == *before);
     // Escape during a drag: the release removes nothing.
-    s.pointer(&PointerEvent::new(PointerKind::Down, 90.0, 40.0), view).unwrap();
-    s.pointer(&PointerEvent::new(PointerKind::Drag, 110.0, 60.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Down, 90.0, 40.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 110.0, 60.0), view).unwrap();
     s.tool_key(ToolKey::Escape, Mods::default(), view).unwrap();
-    s.pointer(&PointerEvent::new(PointerKind::Up, 110.0, 60.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Up, 110.0, 60.0), view).unwrap();
     assert_eq!(steps(&s), n + 1);
     assert!(near(ends(&s, v1).0, 100.0, 50.0));
-    // A click on the upright's top stretch removes it.
-    s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 70.0), view).unwrap();
-    s.pointer(&PointerEvent::new(PointerKind::Up, 100.0, 70.0), view).unwrap();
-    assert!(near(ends(&s, v1).0, 100.0, 100.0));
+    // An Alt-drag removes what its rectangle touches: the second line across, between the uprights.
+    s.pointer(&ev(PointerKind::Down, 140.0, 115.0).with_mods(alt), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 160.0, 125.0).with_mods(alt), view).unwrap();
+    s.pointer(&ev(PointerKind::Up, 160.0, 125.0).with_mods(alt), view).unwrap();
+    assert!(near(ends(&s, h2).1, 100.0, 120.0));
     assert_eq!(steps(&s), n + 2);
+    // A click on the upright's top stretch removes it.
+    s.pointer(&ev(PointerKind::Down, 100.0, 70.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Up, 100.0, 70.0), view).unwrap();
+    assert!(near(ends(&s, v1).0, 100.0, 100.0));
+    assert_eq!(steps(&s), n + 3);
+}
+
+/// The tool's Join option is on by default and keeps what a click leaves of the line across one path; off, the click
+/// leaves each stretch between two crossings a path of its own, with the line's appearance and in its place in the
+/// stacking order, as one undo step. The option is kept while another tool is active, and a value that is not true
+/// or false is refused.
+#[test]
+fn with_join_off_the_tool_leaves_each_stretch_between_crossings_a_path_of_its_own() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    let (h, v1, v2) = across_and_uprights(&mut s);
+    s.execute("select.set", &json!({"ids": [h.0]})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 5})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let look = s.doc().unwrap().doc.node(h).unwrap().appearance.clone();
+    let view = crate::ViewInfo { smart_guides: false, ..crate::ViewInfo::default() };
+    s.select_tool("trimAtCrossings", view).unwrap();
+    assert_eq!(s.tool_options_of("trimAtCrossings")["join"], json!(true));
+    let click = |s: &mut Session| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, 40.0, 100.0), view).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 40.0, 100.0), view).unwrap();
+    };
+    // On: the line keeps 100 to 300 as one path, running through the crossing at 200.
+    let n = steps(&s);
+    click(&mut s);
+    assert_eq!(stack(&s), vec![h, v1, v2]);
+    assert!(near(ends(&s, h).0, 100.0, 100.0) && near(ends(&s, h).1, 300.0, 100.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.set_tool_option_cmd(&json!({"key": "join", "value": "no"})).is_err());
+    s.set_tool_option_cmd(&json!({"key": "join", "value": false})).unwrap();
+    // Kept while another tool is active.
+    s.select_tool("selection", view).unwrap();
+    assert_eq!(s.tool_options_of("trimAtCrossings")["join"], json!(false));
+    s.select_tool("trimAtCrossings", view).unwrap();
+    // Off: 100 to 200 and 200 to 300, the first in the line's place and the second right above it.
+    click(&mut s);
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    let after = stack(&s);
+    assert_eq!(after.len(), 4, "{after:?}");
+    assert_eq!((after[0], after[2], after[3]), (h, v1, v2));
+    assert!(near(ends(&s, h).0, 100.0, 100.0) && near(ends(&s, h).1, 200.0, 100.0));
+    assert!(near(ends(&s, after[1]).0, 200.0, 100.0) && near(ends(&s, after[1]).1, 300.0, 100.0));
+    for id in [h, after[1]] {
+        assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance, look);
+    }
+    // One undo puts the line back whole.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(stack(&s), vec![h, v1, v2]);
+    assert!(near(ends(&s, h).0, 0.0, 100.0) && near(ends(&s, h).1, 300.0, 100.0));
+}
+
+/// `join: false` on closed paths, paths of several subpaths, compound path members and grouped paths: each stretch
+/// left is a piece of its own, in the same container; with `join` left out the stretches left side by side stay
+/// one piece.
+#[test]
+fn join_false_divides_what_is_left_at_every_crossing_in_closed_compound_and_grouped_paths() {
+    // A square crossed by a line across and a line down: four stretches. Removing the top-left one leaves three,
+    // joined into one open path by default and three paths without join.
+    for join in [true, false] {
+        let mut s = session();
+        let sq = NodeId(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.none", &json!({})).unwrap();
+        line(&mut s, &[(50.0, 150.0), (250.0, 150.0)], false);
+        line(&mut s, &[(150.0, 50.0), (150.0, 250.0)], false);
+        let mut p = json!({"at": [125, 100]});
+        if !join {
+            p["join"] = json!(false);
+        }
+        let r = s.execute(TRIM, &p).unwrap();
+        assert_eq!(r["removed"], json!(1));
+        let pieces = ids(&r);
+        assert_eq!(pieces.len(), if join { 1 } else { 3 }, "join {join}: {pieces:?}");
+        assert_eq!(pieces[0], sq);
+        assert!(pieces.iter().all(|id| path(&s, *id).subpaths.iter().all(|sp| !sp.closed)));
+        // What is left is the same length either way: three quarters of the outline.
+        let left: f64 = pieces.iter().map(|id| path_length(&s, *id)).sum();
+        assert!((left - 300.0).abs() < 1e-6, "join {join}: {left}");
+    }
+
+    // A path of two subpaths, each a line across that an upright crosses twice: the pieces stay the path's subpaths.
+    let mut s = session();
+    let line_at = |y: f64| craft_geom::SubPath::polyline(&[Point::new(0.0, y), Point::new(300.0, y)], false);
+    let two = s
+        .edit("two", |d, _| {
+            let layer = d.layers[0].id;
+            let id = d.alloc_id();
+            d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, PathData::new(vec![line_at(100.0), line_at(200.0)]), Default::default()))?;
+            Ok(id)
+        })
+        .unwrap();
+    line(&mut s, &[(100.0, 50.0), (100.0, 250.0)], false);
+    line(&mut s, &[(200.0, 50.0), (200.0, 250.0)], false);
+    assert_eq!(ids(&s.execute(TRIM, &json!({"at": [40, 100], "join": false})).unwrap()), vec![two]);
+    assert_eq!(path(&s, two).subpaths.len(), 3, "100 to 200, 200 to 300, and the other subpath whole");
+
+    // Compound path members and grouped paths: the pieces stay in the compound path or the group.
+    let mut s = session();
+    let a = line(&mut s, &[(0.0, 100.0), (300.0, 100.0)], false);
+    let b = line(&mut s, &[(0.0, 200.0), (300.0, 200.0)], false);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    line(&mut s, &[(100.0, 50.0), (100.0, 250.0)], false);
+    line(&mut s, &[(200.0, 50.0), (200.0, 250.0)], false);
+    let r = s.execute(TRIM, &json!({"rect": [20, 90, 20, 120], "join": false})).unwrap();
+    assert_eq!(r["removed"], json!(2));
+    let children = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().children().unwrap().len();
+    assert_eq!((children(&s, compound), children(&s, group)), (2, 2));
+}
+
+/// The length of the path's outline.
+fn path_length(s: &Session, id: NodeId) -> f64 {
+    use craft_geom::kurbo::ParamCurveArclen;
+    path(s, id).to_bezpath().segments().map(|seg| seg.arclen(1e-9)).sum()
 }
 
 /// The ends of each red path the tool shows.
 fn highlighted(s: &mut Session, view: crate::ViewInfo) -> Vec<(Point, Point)> {
-    use vectorcraft_geom::kurbo::ParamCurve;
+    use craft_geom::kurbo::ParamCurve;
     s.overlays(view)
         .into_iter()
         .filter_map(|o| match o {
@@ -661,7 +801,7 @@ fn hovering_with_the_tool_shows_the_stretch_its_click_removes() {
 }
 
 /// The red paths the tool shows.
-fn red(s: &mut Session, view: crate::ViewInfo) -> Vec<vectorcraft_geom::BezPath> {
+fn red(s: &mut Session, view: crate::ViewInfo) -> Vec<craft_geom::BezPath> {
     s.overlays(view)
         .into_iter()
         .filter_map(|o| match o {
@@ -673,14 +813,14 @@ fn red(s: &mut Session, view: crate::ViewInfo) -> Vec<vectorcraft_geom::BezPath>
 
 /// The length of every path in the first layer.
 fn total_length(s: &Session) -> f64 {
-    use vectorcraft_geom::kurbo::ParamCurveArclen;
+    use craft_geom::kurbo::ParamCurveArclen;
     stack(s).into_iter().flat_map(|id| path(s, id).to_bezpath().segments().collect::<Vec<_>>()).map(|seg| seg.arclen(1e-9)).sum()
 }
 
 /// `act` removes exactly the red paths shown before it: the paths lose their length, and nothing
 /// is left on the middle of any of them.
 fn removes_what_was_shown(s: &mut Session, view: crate::ViewInfo, act: &dyn Fn(&mut Session)) {
-    use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveArclen};
+    use craft_geom::kurbo::{ParamCurve, ParamCurveArclen};
     let shown = red(s, view);
     assert!(!shown.is_empty());
     let shown_length: f64 = shown.iter().flat_map(|p| p.segments().collect::<Vec<_>>()).map(|seg| seg.arclen(1e-9)).sum();
@@ -720,20 +860,20 @@ fn what_the_tool_shows_before_a_click_or_a_release_is_what_the_command_removes()
             s.pointer(&ev(PointerKind::Up, x, y), view).unwrap();
         });
     }
-    // A rectangle over the ellipse's left side and the line.
+    // An Alt rectangle over the ellipse's left side and the line.
     let mut s = setup();
-    s.pointer(&ev(PointerKind::Down, 90.0, 90.0), view).unwrap();
-    s.pointer(&ev(PointerKind::Drag, 120.0, 110.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Down, 90.0, 90.0).with_mods(alt), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 120.0, 110.0).with_mods(alt), view).unwrap();
     removes_what_was_shown(&mut s, view, &|s| {
-        s.pointer(&ev(PointerKind::Up, 120.0, 110.0), view).unwrap();
+        s.pointer(&ev(PointerKind::Up, 120.0, 110.0).with_mods(alt), view).unwrap();
     });
-    // An Alt line through the ellipse's bottom and the Z's tail.
+    // A freehand line through the ellipse's bottom and the Z's tail.
     let mut s = setup();
-    s.pointer(&ev(PointerKind::Down, 200.0, 140.0).with_mods(alt), view).unwrap();
-    s.pointer(&ev(PointerKind::Drag, 200.0, 170.0).with_mods(alt), view).unwrap();
-    s.pointer(&ev(PointerKind::Drag, 10.0, 250.0).with_mods(alt), view).unwrap();
+    s.pointer(&ev(PointerKind::Down, 200.0, 140.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 200.0, 170.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 10.0, 250.0), view).unwrap();
     removes_what_was_shown(&mut s, view, &|s| {
-        s.pointer(&ev(PointerKind::Up, 10.0, 250.0).with_mods(alt), view).unwrap();
+        s.pointer(&ev(PointerKind::Up, 10.0, 250.0), view).unwrap();
     });
 }
 
@@ -776,6 +916,8 @@ fn bad_params_are_refused_and_change_nothing() {
         json!({"points": [[150, 80], [150]]}),
         json!({"points": "x"}),
         json!({"points": [[150, 80], [150, 130]], "at": [1, 2]}),
+        json!({"at": [150, 100], "join": "no"}),
+        json!({"rect": [140, 90, 20, 40], "join": 0}),
     ] {
         assert!(s.execute(TRIM, &bad).is_err(), "{bad}");
     }

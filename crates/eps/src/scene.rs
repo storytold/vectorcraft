@@ -7,13 +7,13 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, Document, Effect, ImageBlob, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 
 use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
 use crate::ps::{self, clip_op, fill_op, push_nums, push_path};
@@ -579,6 +579,10 @@ impl<'a> Scene<'a> {
         if !force && !n.visible {
             return;
         }
+        // An object at opacity 0 draws nothing; EPS has no opacity, so writing it would paint it.
+        if n.opacity.is_nan() || n.opacity <= 0.0 {
+            return;
+        }
         if let NodeKind::Layer { template: true, .. } = n.kind {
             return;
         }
@@ -744,13 +748,13 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// A path's fills and strokes, in paint order.
+    /// A path's fills and strokes, in paint order; those at opacity 0 draw nothing and are left out.
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
         if bp.elements().is_empty() {
             return;
         }
         let bounds = bp.bounding_box();
-        for item in &n.appearance.items {
+        for item in n.appearance.items.iter().filter(|i| i.opacity() > 0.0) {
             match item {
                 AppearanceItem::Fill(fl) if fl.visible && !fl.paint.is_none() => {
                     self.note_item(fl.opacity, fl.blend);
@@ -1036,9 +1040,10 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Some of a type object's own fills and strokes on its glyph outlines `bp` (bounds `tb`).
+    /// Some of a type object's own fills and strokes on its glyph outlines `bp` (bounds `tb`);
+    /// those at opacity 0 draw nothing and are left out.
     fn text_items(&mut self, items: &[AppearanceItem], bp: &BezPath, tb: Rect) {
-        for item in items {
+        for item in items.iter().filter(|i| i.opacity() > 0.0) {
             match item {
                 AppearanceItem::Fill(fl) if fl.visible && !fl.paint.is_none() => {
                     self.note_item(fl.opacity, fl.blend);

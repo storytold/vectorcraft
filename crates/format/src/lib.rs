@@ -13,7 +13,7 @@
 //! It is lossless for everything in the document model; foreign data lives in `document.unknown`
 //! and document keys a newer version added are kept (`Document::extra`). Only the images the
 //! document uses are written. `preview` (optional) is a PNG of the first artboard, at most
-//! [`PREVIEW_MAX`] pixels on its longer side, for file browsers. `profiles` (optional, Embed ICC
+//! [`PREVIEW_SIDE`] pixels on its longer side, for file browsers. `profiles` (optional, Embed ICC
 //! Profiles) holds the ICC files of colour profiles the document is tagged with, for machines that
 //! don't have them ([`load_file`] returns them). `pdf` (optional, Create PDF-Compatible File) is a
 //! PDF of every artboard for apps that read PDF ([`pdf_content`]). An image only linked images
@@ -33,10 +33,11 @@
 //! The document has a version of its own (`document.version`, [`vectorcraft_doc::FORMAT_VERSION`]),
 //! which readers do not check. A version 2 document's Twist effects turn clockwise for a positive
 //! angle. A version 1 document's Twist angles are negated when it opens, unless the file is of
-//! [`VERSION`] and its `generator` is VectorCraft 0.21.0 or later, which turned them clockwise
-//! already; [`save_with`] writes a version 1 document with them negated back for an older file
-//! version ([`vectorcraft_doc::twist`]).
+//! [`PLACED_SINCE`] or later and its `generator` is VectorCraft 0.21.0 or later, which turned them
+//! clockwise already; [`save_with`] writes a version 1 document with them negated back for a file
+//! version older than [`PLACED_SINCE`] ([`vectorcraft_doc::twist`]).
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 #[cfg(not(target_arch = "wasm32"))]
 mod atomic;
@@ -58,15 +59,25 @@ use vectorcraft_doc::{Document, ImageBlob};
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
-pub use atomic::{keep_permissions, read_only_location, sync_file, write_atomic, write_atomic_with, write_new_with};
+pub use atomic::{keep_permissions, read_only_location, sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_with};
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
 use craft_vectorcraft_format::stream::{FileHeader, Indent, KeyScan, write_file_json};
 pub use craft_vectorcraft_format::{
-    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INLINE_MAX, LEGACY_EXTENSION, MIN_VERSION, PREVIEW_MAX, VERSION, is_compressed, json_part,
-    sniff,
+    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION, PREVIEW_MAX, VERSION,
+    is_compressed, json_part, sniff,
 };
 use stream::Out;
+
+/// The first version whose files keep placed documents, Color Halftone's Max Radius in pixels and
+/// Twist angles as they are. A save for an older version writes placed documents as the art they
+/// show, the radius in points and Twist angles negated back, as apps of those versions read them.
+pub const PLACED_SINCE: u32 = 4;
+
+/// The most pixels on the longer side of the preview VectorCraft embeds ([`SaveOptions::preview`]):
+/// the largest thumbnail size of the freedesktop.org thumbnail specification (xx-large). Files saved
+/// before kept at most [`PREVIEW_MAX`] pixels, and readers take a preview of any size.
+pub const PREVIEW_SIDE: u32 = 1024;
 
 /// Most bytes the JSON of a compressed file may unpack to (a guard against decompression bombs,
 /// as are [`MAX_BLOB`] and [`MAX_BLOBS`]). A compressed save refuses a document past any of them,
@@ -84,6 +95,33 @@ pub const MAX_BLOBS: u64 = if cfg!(target_arch = "wasm32") { 1 << 30 } else { 4 
 /// Most bytes a compressed file whose JSON isn't followed by the marker where VectorCraft puts it
 /// (hand-made or damaged files) may unpack to: it is unpacked whole.
 const MAX_UNPACKED: u64 = 512 << 20;
+
+/// How much reading a native file may unpack: a reader that needs less than [`load`] (a thumbnail
+/// read from the embedded preview) gives smaller caps, so a file past them is refused
+/// ([`FormatError::TooBig`]) before that much is unpacked or read. A cap larger than its default
+/// ([`MAX_JSON`], [`MAX_BLOBS`]) counts as the default. The default caps apply to compressed files
+/// only (an uncompressed file is in memory already); tighter ones apply to both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadCaps {
+    /// Most bytes the JSON may unpack to.
+    pub json: u64,
+    /// Most bytes the entries after the JSON (images, profiles, the PDF) may have together; each
+    /// one is also at most [`MAX_BLOB`].
+    pub blobs: u64,
+}
+
+impl Default for ReadCaps {
+    fn default() -> Self {
+        Self { json: MAX_JSON, blobs: MAX_BLOBS }
+    }
+}
+
+impl ReadCaps {
+    /// Each cap at most its default.
+    fn within_defaults(self) -> Self {
+        Self { json: self.json.min(MAX_JSON), blobs: self.blobs.min(MAX_BLOBS) }
+    }
+}
 
 /// Is `ext` (without the dot, any case) a native document extension?
 pub fn is_native_ext(ext: &str) -> bool {
@@ -145,7 +183,7 @@ pub struct SaveOptions {
     pub compress: bool,
     /// The version to write ([`MIN_VERSION`]`..=`[`VERSION`]): older ones for older apps.
     pub version: u32,
-    /// A PNG preview to embed (at most [`PREVIEW_MAX`] pixels on its longer side).
+    /// A PNG preview to embed (at most [`PREVIEW_SIDE`] pixels on its longer side).
     pub preview: Option<Vec<u8>>,
     /// Include Linked Files: linked images keep the file's own bytes, not just their preview.
     pub include_linked: bool,
@@ -251,7 +289,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     // resources. Otherwise resources only exporting adds are never saved. The images and placed
     // documents in the stored brushes' art count as those in the layers do.
     let linked = with_brush_art(&mut d, |d| {
-        if version < VERSION {
+        if version < PLACED_SINCE {
             placed_as_groups(d);
         } else {
             d.drop_placed_resources();
@@ -267,12 +305,16 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     if version < 3 {
         d.store_legacy_color_profiles();
     }
-    // Apps before this one's version take Color Halftone's Max Radius in points (#3260), and
-    // predate 0.21.0, turning Twist the other way. The radii first: their conversion runs only on
-    // a document of version 3 or later, and the Twist one then marks it version 1.
-    if version < VERSION {
+    // Apps before version 4 take Color Halftone's Max Radius in points (#3260), and predate
+    // 0.21.0, turning Twist the other way. The radii first: their conversion runs only on a
+    // document of version 3 or later, and the Twist one then marks it version 1.
+    if version < PLACED_SINCE {
         d.halftone_radii_to_points();
         d.store_legacy_twist_angles();
+    }
+    // Older apps don't know live stars: they get the outline a star draws as a plain path.
+    if version < LIVE_STAR_SINCE {
+        d.live_stars_to_paths();
     }
     let v1 = if version == 1 {
         let mut v = serde_json::to_value(&d).map_err(encode_err)?;
@@ -304,7 +346,7 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
 
 /// Every placed document in `d`'s art, the art of its stored brushes included, replaced by a group
 /// of the art it shows, with the resources that art uses, as a save for a version older than
-/// [`VERSION`] writes it. Without a placed document, the resources only exporting adds are dropped
+/// [`PLACED_SINCE`] writes it. Without a placed document, the resources only exporting adds are dropped
 /// ([`Document::drop_placed_resources`]).
 pub fn placed_as_groups(d: &mut Document) {
     with_brush_art(d, |d| {
@@ -528,7 +570,7 @@ pub fn load_file_capped(bytes: &[u8], max: u64) -> Result<NativeFile, FormatErro
 /// before objects' types, so a test can exercise the budgets without documents that large
 /// ([`vectorcraft_doc::node::MAX_READ_NODES`], [`vectorcraft_doc::node::MAX_BUFFERED_VALUES`]).
 fn load_file_within(bytes: &[u8], max_nodes: usize, max_values: usize) -> Result<NativeFile, FormatError> {
-    load_unpacked(unpack::Unpacked::new(bytes)?, max_nodes, max_values)
+    load_unpacked(unpack::Unpacked::open(bytes, ReadCaps::default())?, max_nodes, max_values)
 }
 
 /// The document of `file`, within the budgets of [`load_file_within`].
@@ -571,7 +613,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // version): its Twist angles turned the other way. The app that wrote it is read from the JSON
     // before the data after it is taken; the walk's depth is bounded by the JSON reader's nesting
     // limit.
-    let current_file = f.version >= VERSION;
+    let current_file = f.version >= PLACED_SINCE;
     f.document.migrate_twist_angles(|| current_file && vectorcraft_doc::twist::written_clockwise(generator(file.json()).as_deref()));
     // The bytes after the JSON, read in one pass: the images' first, then the profiles'.
     let entries: Vec<[u64; 2]> = f.images.values().chain(f.profiles.values()).filter_map(|i| i.blob).collect();
@@ -845,7 +887,7 @@ fn generator(json: &[u8]) -> Option<String> {
 /// The bytes of the member of the file's head `pick` picks (only that entry of the data after
 /// the JSON is kept).
 fn head_member(bytes: &[u8], pick: impl FnOnce(Head) -> Option<Image>) -> Option<Vec<u8>> {
-    let file = unpack::Unpacked::new(bytes).ok()?;
+    let file = unpack::Unpacked::open(bytes, ReadCaps::default()).ok()?;
     let head: Head = serde_json::from_slice(file.json()).ok()?;
     let img = pick(head)?;
     match img.blob {
@@ -857,6 +899,102 @@ fn head_member(bytes: &[u8], pick: impl FnOnce(Head) -> Option<Image>) -> Option
 /// The preview PNG embedded in a native file (`None`: it has none, or isn't a native file).
 pub fn preview(bytes: &[u8]) -> Option<Vec<u8>> {
     head_member(bytes, |h| h.preview)
+}
+
+/// The preview PNG embedded in a native file, after checking its format, version and document field:
+/// `Ok(None)` when a file this version reads has no preview; an error when the bytes aren't a
+/// native file, were written by a newer version ([`FormatError::TooNew`]), unpack past
+/// [`MAX_JSON`], [`MAX_BLOB`] or [`MAX_BLOBS`] ([`FormatError::TooBig`]), or the preview's bytes
+/// are missing. The document itself is not read (Finder's thumbnails, #663).
+pub fn preview_checked(bytes: &[u8]) -> Result<Option<Vec<u8>>, FormatError> {
+    preview_checked_within(bytes, ReadCaps::default())
+}
+
+/// [`preview_checked`] unpacking no more than `caps` allow ([`FormatError::TooBig`] past them):
+/// the JSON within `caps.json`, and the data after it (read only when the preview is kept there)
+/// within `caps.blobs`.
+pub fn preview_checked_within(bytes: &[u8], caps: ReadCaps) -> Result<Option<Vec<u8>>, FormatError> {
+    let caps = caps.within_defaults();
+    let file = unpack::Unpacked::open(bytes, caps)?;
+    let Some(img) = checked_preview_member(file.json())? else { return Ok(None) };
+    let png = match img.blob {
+        Some([offset, length]) => {
+            if offset.saturating_add(length) > caps.blobs {
+                return Err(FormatError::TooBig);
+            }
+            file.entries(&[[offset, length]])?.pop().flatten().map(Arc::unwrap_or_clone)
+        }
+        None => base64_decode(&img.data),
+    };
+    png.map(Some).ok_or_else(|| FormatError::BadImage("preview".into()))
+}
+
+/// Scan just the envelope and preview member. Like the document reader, accept either envelope
+/// layout and use the last preview, treating an incompatible preview value as absent.
+fn checked_preview_member(json: &[u8]) -> Result<Option<Image>, FormatError> {
+    use serde::de::{Error as _, value::SeqAccessDeserializer};
+    use serde_json::value::RawValue;
+
+    struct Envelope;
+
+    impl<'de> Visitor<'de> for Envelope {
+        type Value = (String, u32, Option<&'de RawValue>);
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a native document envelope")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let (mut format, mut version, mut document, mut preview) = (None, None, false, None);
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "format" if format.is_none() => format = Some(map.next_value()?),
+                    "version" if version.is_none() => version = Some(map.next_value()?),
+                    "document" if !document => {
+                        map.next_value::<IgnoredAny>()?;
+                        document = true;
+                    }
+                    "preview" => preview = Some(map.next_value()?),
+                    "format" => return Err(A::Error::duplicate_field("format")),
+                    "version" => return Err(A::Error::duplicate_field("version")),
+                    "document" => return Err(A::Error::duplicate_field("document")),
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            let format = format.ok_or_else(|| A::Error::missing_field("format"))?;
+            let version = version.ok_or_else(|| A::Error::missing_field("version"))?;
+            if !document {
+                return Err(A::Error::missing_field("document"));
+            }
+            Ok((format, version, preview))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            // The native array layout carries the document at index 2 and has no preview.
+            #[derive(serde::Deserialize)]
+            struct ArrayHead {
+                format: String,
+                version: u32,
+                _document: IgnoredAny,
+                #[serde(default)]
+                _images: Option<IgnoredAny>,
+                #[serde(default)]
+                _profiles: Option<IgnoredAny>,
+            }
+            let head = serde::Deserialize::deserialize(SeqAccessDeserializer::new(seq))?;
+            let ArrayHead { format, version, .. } = head;
+            Ok((format, version, None))
+        }
+    }
+
+    let invalid = |e: serde_json::Error| FormatError::NotVectorcraft(e.to_string());
+    let mut de = serde_json::Deserializer::from_slice(json);
+    let (format, version, preview) = de.deserialize_any(Envelope).map_err(invalid)?;
+    de.end().map_err(invalid)?;
+    craft_vectorcraft_format::check(&format, version)?;
+    Ok(preview.and_then(|value| serde_json::from_str(value.get()).ok()))
 }
 
 /// The PDF a native file saved with Create PDF-Compatible File carries (`None`: it has none, or
@@ -878,6 +1016,165 @@ mod tests {
         assert_eq!(load(legacy.as_bytes()).unwrap().artboards[0].rect, d.artboards[0].rect);
         assert!(is_native_name("old/Poster.DrawCraft") && is_native_name("new.vectorcraft") && !is_native_name("x.svg"));
         assert!(load(br#"{"format":"other","version":1,"document":{}}"#).is_err());
+    }
+
+    #[test]
+    fn preview_checked_reads_only_files_this_version_reads() {
+        let d = Document::new(10.0, 10.0);
+        let small = vec![7u8; 100];
+        // Past INLINE_MAX (the writer keeps a preview in the JSON whatever its size).
+        let big: Vec<u8> = (0..INLINE_MAX + 100).map(|i| (i % 251) as u8).collect();
+        for compress in [false, true] {
+            for png in [&small, &big] {
+                let o = SaveOptions { compress, preview: Some(png.clone()), ..SaveOptions::default() };
+                let bytes = save_with(&d, &o).unwrap();
+                assert_eq!(preview_checked(&bytes).unwrap().as_ref(), Some(png), "compress {compress}, {} bytes", png.len());
+                assert_eq!(preview(&bytes).as_ref(), Some(png));
+            }
+        }
+        let plain = save(&d, false);
+        assert!(preview_checked(&plain).unwrap().is_none(), "no preview is no error");
+        let text = String::from_utf8(save_with(&d, &SaveOptions { preview: Some(small.clone()), ..SaveOptions::default() }).unwrap()).unwrap();
+        let legacy = text.replacen("\"format\":\"vectorcraft\"", "\"format\":\"drawcraft\"", 1);
+        assert_eq!(preview_checked(legacy.as_bytes()).unwrap(), Some(small.clone()), "the former name");
+        let newer = text.replacen(&format!("\"version\":{VERSION}"), "\"version\":99", 1);
+        assert!(matches!(preview_checked(newer.as_bytes()), Err(FormatError::TooNew(99))));
+        assert!(preview(newer.as_bytes()).is_some(), "the unchecked read doesn't look");
+        let other = text.replacen("\"format\":\"vectorcraft\"", "\"format\":\"other\"", 1);
+        assert!(matches!(preview_checked(other.as_bytes()), Err(FormatError::NotVectorcraft(_))));
+        for junk in [&b""[..], b"{", b"\x1f\x8b\x08garbage", b"{\"format\":\"vectorcraft\"}", b"[1,2]"] {
+            assert!(preview_checked(junk).is_err(), "{junk:?}");
+        }
+        // A cut file.
+        let o = SaveOptions { preview: Some(big.clone()), ..SaveOptions::default() };
+        let whole = save_with(&d, &o).unwrap();
+        let cut = &whole[..whole.len() - 50];
+        assert!(preview_checked(cut).is_err());
+    }
+
+    #[test]
+    fn checked_preview_accepts_native_array_envelopes_without_a_preview() {
+        let document = serde_json::to_value(Document::new(10.0, 10.0)).unwrap();
+        let file = serde_json::json!(["vectorcraft", 3, document, {}, {}]);
+        let bytes = serde_json::to_vec(&file).unwrap();
+        assert!(load(&bytes).is_ok());
+        assert_eq!(preview_checked(&bytes).unwrap(), None);
+
+        let newer = serde_json::json!(["vectorcraft", 99, document]);
+        let bytes = serde_json::to_vec(&newer).unwrap();
+        assert!(matches!(preview_checked(&bytes), Err(FormatError::TooNew(99))));
+    }
+
+    #[test]
+    fn checked_preview_uses_the_last_preview_and_requires_a_document() {
+        let d = Document::new(10.0, 10.0);
+        let png = vec![7u8; 100];
+        let text = String::from_utf8(save_with(&d, &SaveOptions { preview: Some(png.clone()), ..SaveOptions::default() }).unwrap()).unwrap();
+        let body = text.strip_prefix('{').unwrap();
+        let valid_last = format!("{{\"preview\":7,{body}");
+        let invalid_last = format!("{},\"preview\":7}}", text.strip_suffix('}').unwrap());
+        assert_eq!(preview_checked(valid_last.as_bytes()).unwrap(), Some(png));
+        assert_eq!(preview_checked(invalid_last.as_bytes()).unwrap(), None);
+
+        let mut without_document = serde_json::from_str::<serde_json::Value>(&text).unwrap();
+        without_document.as_object_mut().unwrap().remove("document");
+        let bytes = serde_json::to_vec(&without_document).unwrap();
+        assert!(matches!(preview_checked(&bytes), Err(FormatError::NotVectorcraft(message)) if message.contains("missing field `document`")));
+    }
+
+    /// A v4 file whose preview is kept after the JSON (as another writer may keep it): `d` saved
+    /// without one, with `preview` naming `png` placed after `before` bytes of other data.
+    fn with_preview_after_the_json(d: &Document, before: usize, png: &[u8], compress: bool) -> Vec<u8> {
+        let text = String::from_utf8(save_with(d, &SaveOptions { version: 4, ..SaveOptions::default() }).unwrap()).unwrap();
+        let body = text.strip_prefix('{').unwrap();
+        let json = format!("{{\"preview\":{{\"mime\":\"image/png\",\"blob\":[{before},{}]}},{body}", png.len());
+        let mut file = json.into_bytes();
+        file.extend_from_slice(BLOB_MAGIC);
+        file.extend(std::iter::repeat_n(0x55u8, before));
+        file.extend_from_slice(png);
+        if !compress {
+            return file;
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &file).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn previews_after_the_json_are_read_within_the_caps() {
+        use std::io::Read as _;
+        let d = Document::new(10.0, 10.0);
+        let png: Vec<u8> = (0..INLINE_MAX + 100).map(|i| (i % 251) as u8).collect();
+        for compress in [false, true] {
+            let file = with_preview_after_the_json(&d, 1000, &png, compress);
+            assert_eq!(preview_checked(&file).unwrap(), Some(png.clone()), "compress {compress}");
+            assert_eq!(preview(&file), Some(png.clone()));
+            assert!(load(&file).is_ok(), "the document reads too");
+            // Past the end of the data.
+            let cut = &file[..file.len() - 50];
+            assert!(preview_checked(cut).is_err(), "cut, compress {compress}");
+        }
+        // Compressed, the caps apply as the file is unpacked.
+        let file = with_preview_after_the_json(&d, 1 << 20, &png, true);
+        let json_len = {
+            let mut all = Vec::new();
+            flate2::read::GzDecoder::new(file.as_slice()).read_to_end(&mut all).unwrap();
+            all.windows(BLOB_MAGIC.len()).position(|w| w == BLOB_MAGIC).unwrap() as u64
+        };
+        let roomy = ReadCaps { json: json_len, blobs: (1 << 20) + png.len() as u64 };
+        assert_eq!(preview_checked_within(&file, roomy).unwrap(), Some(png.clone()));
+        let short_json = ReadCaps { json: json_len - 1, ..roomy };
+        assert!(matches!(preview_checked_within(&file, short_json), Err(FormatError::TooBig)));
+        // Room for the preview itself, not for the data before it.
+        let short_blobs = ReadCaps { blobs: png.len() as u64, ..roomy };
+        assert!(matches!(preview_checked_within(&file, short_blobs), Err(FormatError::TooBig)));
+        // A tighter JSON cap applies to an uncompressed file too; the default one doesn't.
+        let plain = with_preview_after_the_json(&d, 1000, &png, false);
+        let plain_json = plain.windows(BLOB_MAGIC.len()).position(|w| w == BLOB_MAGIC).unwrap() as u64;
+        let fits = ReadCaps { json: plain_json, ..ReadCaps::default() };
+        assert_eq!(preview_checked_within(&plain, fits).unwrap(), Some(png.clone()));
+        let tight = ReadCaps { json: plain_json - 1, ..ReadCaps::default() };
+        assert!(matches!(preview_checked_within(&plain, tight), Err(FormatError::TooBig)));
+        // So does a tighter cap on the data after the JSON.
+        let room = ReadCaps { blobs: 1000 + png.len() as u64, ..ReadCaps::default() };
+        assert_eq!(preview_checked_within(&plain, room).unwrap(), Some(png.clone()));
+        let short = ReadCaps { blobs: room.blobs - 1, ..ReadCaps::default() };
+        assert!(matches!(preview_checked_within(&plain, short), Err(FormatError::TooBig)));
+        let mut trailing = plain;
+        trailing.push(0);
+        assert!(matches!(preview_checked_within(&trailing, room), Err(FormatError::TooBig)));
+        assert_eq!(preview_checked(&trailing).unwrap(), Some(png));
+        // Caps past the defaults are the defaults.
+        let huge = ReadCaps { json: u64::MAX, blobs: u64::MAX };
+        assert_eq!(huge.within_defaults(), ReadCaps::default());
+    }
+
+    /// A preview as large as [`PREVIEW_SIDE`] gives stays in the JSON, so reading it unpacks none of
+    /// the images, profiles or PDF saved after the JSON.
+    #[test]
+    fn large_previews_stay_in_the_json() {
+        let mut d = Document::new(10.0, 10.0);
+        let l = d.layers[0].id;
+        let image: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 241) as u8).collect();
+        d.images.insert("photo".into(), ImageBlob::new("image/png", image.clone()));
+        let id = d.alloc_id();
+        let im =
+            ImageObject { key: "photo".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        d.insert(Some(l), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        // About the size of a 1024-pixel preview of detailed art.
+        let png: Vec<u8> = (0..(400u32 << 10)).map(|i| (i % 251) as u8).collect();
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        pdf.resize(INLINE_MAX + 1, b' ');
+        for compress in [false, true] {
+            let o = SaveOptions { compress, preview: Some(png.clone()), pdf: Some(pdf.clone()), ..SaveOptions::default() };
+            let bytes = save_with(&d, &o).unwrap();
+            let head: serde_json::Value = serde_json::from_slice(unpack::Unpacked::new(&bytes).unwrap().json()).unwrap();
+            assert!(head["preview"]["blob"].is_null() && head["preview"]["data"].is_string(), "compress {compress}: in the JSON");
+            let nothing_after_the_json = ReadCaps { blobs: 0, ..ReadCaps::default() };
+            assert_eq!(preview_checked_within(&bytes, nothing_after_the_json).unwrap(), Some(png.clone()), "compress {compress}");
+            let file = load_file(&bytes).unwrap();
+            assert_eq!(file.doc.images["photo"].bytes.as_slice(), image.as_slice(), "the image after the JSON still reads");
+        }
     }
 
     #[test]
@@ -1123,7 +1420,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 20);
+        // Four for each version, and two compressed for each version from 3.
+        assert_eq!(checked, 4 * (VERSION - MIN_VERSION + 1) + 2 * (VERSION - COMPRESSED_SINCE + 1));
     }
 
     /// Files are read through the crate's `Contents` with the messages VectorCraft gave before,
@@ -1143,7 +1441,10 @@ mod tests {
         let doc = v["document"].to_string();
         let file = |format: &str, version: u32| format!(r#"{{"format":"{format}","version":{version},"document":{doc}}}"#);
         assert_eq!(message(&file("svg", 4)).as_deref(), Some("not a VectorCraft file: format is `svg`"));
-        assert_eq!(message(&file("vectorcraft", 9)).as_deref(), Some("file version 9 is newer than this VectorCraft supports (4)"));
+        assert_eq!(
+            message(&file("vectorcraft", 9)).as_deref(),
+            Some(format!("file version 9 is newer than this VectorCraft supports ({VERSION})").as_str())
+        );
         // A document that does not read is reported first, as before.
         assert!(
             message(r#"{"format":"vectorcraft","version":9,"document":7}"#).is_some_and(|m| m.starts_with("not a VectorCraft file: invalid type"))
@@ -1153,8 +1454,8 @@ mod tests {
         }
         assert!(load(format!(r#"["vectorcraft",3,{{}},{doc},{{}}]"#).as_bytes()).is_err());
     }
+    use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_doc::{Appearance, ImageObject, Node, NodeKind};
-    use vectorcraft_geom::{Affine, Rect, shapes};
 
     /// Color Halftone's Max Radius is in pixels of the raster effects resolution since document
     /// version 3 (#3260): a file from before (version 1, or version 2 from 0.21.0 on) opens with
@@ -1183,15 +1484,16 @@ mod tests {
             let old = load(&save(&d, false)).unwrap();
             assert_eq!(old.version, vectorcraft_doc::FORMAT_VERSION);
             assert!((radius(&old) - 8.0 * ppi / 72.0).abs() < 1e-9, "8 pt at {ppi} ppi: {}", radius(&old));
-            // Saved for an older app, in every older version: the radius in points, which opens
-            // here in pixels again.
+            // Saved for an older app, in every version before 4: the radius in points, which opens
+            // here in pixels again. Version 4 and later keep it in pixels.
             let px = radius(&old);
-            for version in MIN_VERSION..VERSION {
+            for version in MIN_VERSION..=VERSION {
                 let bytes = save_with(&old, &SaveOptions { version, ..SaveOptions::default() }).unwrap();
                 let json = String::from_utf8(unpack::Unpacked::new(&bytes).unwrap().json().to_vec()).unwrap();
                 let at = json.find("\"maxRadius\":").unwrap() + "\"maxRadius\":".len();
                 let saved: f64 = json[at..].split([',', '}']).next().unwrap().trim().parse().unwrap();
-                assert!((saved - 8.0).abs() < 1e-9, "{ppi} ppi, version {version} holds 8 pt: {saved}");
+                let want = if version < 4 { 8.0 } else { px };
+                assert!((saved - want).abs() < 1e-9, "{ppi} ppi, version {version} holds {want}: {saved}");
                 let back = load(&bytes).unwrap();
                 assert!((radius(&back) - px).abs() < 1e-9, "{ppi} ppi, version {version}: {}", radius(&back));
             }
@@ -1405,15 +1707,20 @@ mod tests {
         let again = load(&save(&old, false)).unwrap();
         assert_eq!((again.version, angle(&again)), (now, Some(-30.0)), "saved again, it is the current version");
         // Saved for an older file version (apps before 0.21.0): version 1 with the angle negated
-        // back, whatever the generator, and it reopens as it was.
-        for version in MIN_VERSION..VERSION {
+        // back, whatever the generator, and it reopens as it was. Version 4 and later keep it.
+        for version in MIN_VERSION..=VERSION {
             let bytes = save_with(&d, &SaveOptions { version, ..SaveOptions::default() }).unwrap();
             let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(v["document"]["version"], 1, "file version {version}");
-            assert!(String::from_utf8_lossy(&bytes).contains(r#""angle":-30.0"#), "file version {version}");
+            let (document, saved) = if version < 4 { (1, r#""angle":-30.0"#) } else { (now, r#""angle":30.0"#) };
+            assert_eq!(v["document"]["version"], document, "file version {version}");
+            assert!(String::from_utf8_lossy(&bytes).contains(saved), "file version {version}");
             let back = load(&bytes).unwrap();
             assert_eq!((back.version, angle(&back)), (now, Some(30.0)), "file version {version}");
         }
+        // A version 4 file from 0.21.0 or later turned its version 1 document's angles already.
+        let mut v4: serde_json::Value = serde_json::from_slice(&current).unwrap();
+        (v4["version"], v4["document"]["version"], v4["generator"]) = (4.into(), 1.into(), "VectorCraft 0.25.2".into());
+        assert_eq!(angle(&load(&serde_json::to_vec(&v4).unwrap()).unwrap()), Some(30.0));
     }
 
     #[test]

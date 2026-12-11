@@ -26,11 +26,11 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use craft_geom::kurbo::{CubicBez, ParamCurve, PathEl, Shape};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol};
-use vectorcraft_geom::kurbo::{CubicBez, ParamCurve, PathEl, Shape};
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use vectorcraft_three_d::{DepthPlane, FaceMap, Facet, PlanarFace};
 
 /// The effect parameter that holds the graphics.
@@ -392,7 +392,7 @@ fn map_path(path: &PathData, map: &FaceMap, affine: Option<Affine>, room: usize)
                 at = p;
             }
             PathEl::QuadTo(c, p) => {
-                cubic_to(&mut out, vectorcraft_geom::kurbo::QuadBez::new(at, c, p).raise(), map).ok_or(NotMapped::Behind)?;
+                cubic_to(&mut out, craft_geom::kurbo::QuadBez::new(at, c, p).raise(), map).ok_or(NotMapped::Behind)?;
                 at = p;
             }
             PathEl::CurveTo(c1, c2, p) => {
@@ -450,7 +450,8 @@ fn piece_to(out: &mut BezPath, s: CubicBez, map: &FaceMap, splits: usize) -> Opt
 
 /// The graphics `graphics` lists for `face`, drawn on caps `caps` (the faces of that end of the
 /// object's solids that the viewer sees) through `map`, for an object whose bounds have
-/// center `center`: one clipping group of every such graphic, shaded with the first cap's light.
+/// center `center`: one clipping group of every such graphic, shaded with the first cap's light
+/// and material highlight.
 /// Pattern tiles keep their colors: the document's pattern draws them. A graphic whose symbol
 /// `doc` does not have draws nothing. `elements` counts the path elements
 /// the effect's graphics have drawn so far, after a perspective cuts their curves, and is shared by
@@ -467,6 +468,7 @@ pub(super) fn face_art(
 ) -> Option<Node> {
     let doc = doc?;
     let light = caps.first()?.illumination;
+    let highlight = caps.first()?.highlight.map(|h| h.flat.map(|v| v.clamp(0.0, 1.0) as f32));
     let affine = map.local_affine(center).filter(|_| map.is_affine());
     let mut children = vec![];
     for g in graphics.iter().filter(|g| g.face == face) {
@@ -507,12 +509,12 @@ pub(super) fn face_art(
                     front.move_to(first);
                     part.iter().skip(1).for_each(|p| front.line_to(*p));
                     front.close_path();
-                    let cut = vectorcraft_pathops::boolean(
+                    let cut = craft_pathops::boolean(
                         &placed,
                         piece.rule,
                         &PathData::from_bezpath(&front),
                         FillRule::NonZero,
-                        vectorcraft_pathops::BoolOp::Intersect,
+                        craft_pathops::BoolOp::Intersect,
                     );
                     rule = FillRule::NonZero;
                     map_path(&cut, map, affine, room)
@@ -526,7 +528,12 @@ pub(super) fn face_art(
             };
             *elements = before.saturating_add(mapped.elements().len());
             let mut paint = piece.paint;
-            vectorcraft_doc::recolor::map_paint(&mut paint, &|c| crate::lighting::shade(c, light));
+            vectorcraft_doc::recolor::map_paint(&mut paint, &|c| {
+                let shaded = crate::lighting::shade(c, light);
+                let Some([hr, hg, hb]) = highlight else { return shaded };
+                let [r, g, b] = shaded.to_rgb();
+                vectorcraft_doc::color::Color::rgb(1.0 - (1.0 - r) * (1.0 - hr), 1.0 - (1.0 - g) * (1.0 - hg), 1.0 - (1.0 - b) * (1.0 - hb))
+            });
             // A pattern's tiles follow the graphic onto the face, as its gradients do below.
             if let Paint::Pattern { xf, .. } = &mut paint {
                 *xf = gradient_map * *xf;
@@ -710,7 +717,7 @@ fn straight_pieces(path: &BezPath, points: &mut usize) -> Option<Vec<Vec<Point>>
                 if ![last, first, a, p].iter().all(near) {
                     return None;
                 }
-                vectorcraft_geom::kurbo::flatten([PathEl::MoveTo(last), *el], SURFACE_TOLERANCE, |cut| {
+                craft_geom::kurbo::flatten([PathEl::MoveTo(last), *el], SURFACE_TOLERANCE, |cut| {
                     if let PathEl::LineTo(q) = cut {
                         current.push(q);
                         *points += 1;
@@ -906,7 +913,7 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
             let rim = curved.as_deref().map(|outline| match (own, cell.page.first(), cell.page.get(2)) {
                 (Some(&toward), Some(&a), Some(&b)) => {
                     let side = side_of(a, b, toward);
-                    vectorcraft_pathops::boolean(outline, FillRule::NonZero, &side, FillRule::NonZero, vectorcraft_pathops::BoolOp::Intersect)
+                    craft_pathops::boolean(outline, FillRule::NonZero, &side, FillRule::NonZero, craft_pathops::BoolOp::Intersect)
                 }
                 _ => outline.clone(),
             });
@@ -943,12 +950,12 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                 }
                 let (path, rule) = match rim {
                     Some(outline) => {
-                        let cut = vectorcraft_pathops::boolean(
+                        let cut = craft_pathops::boolean(
                             &PathData::from_bezpath(&path),
                             piece.rule,
                             outline,
                             FillRule::NonZero,
-                            vectorcraft_pathops::BoolOp::Intersect,
+                            craft_pathops::BoolOp::Intersect,
                         );
                         (cut.to_bezpath(), FillRule::NonZero)
                     }
@@ -995,8 +1002,8 @@ fn surface_piece<F: SurfaceFace>(
         };
         let mut group = clipped(&path, rule);
         if takes_seam(piece) {
-            let style = vectorcraft_geom::kurbo::Stroke::new(SURFACE_SEAM).with_join(vectorcraft_geom::kurbo::Join::Round);
-            let band = vectorcraft_geom::kurbo::stroke(path.iter(), &style, &vectorcraft_geom::kurbo::StrokeOpts::default(), SURFACE_TOLERANCE);
+            let style = craft_geom::kurbo::Stroke::new(SURFACE_SEAM).with_join(craft_geom::kurbo::Join::Round);
+            let band = craft_geom::kurbo::stroke(path.iter(), &style, &craft_geom::kurbo::StrokeOpts::default(), SURFACE_TOLERANCE);
             group = Node::group(id, vec![Arc::new(group), Arc::new(clipped(&band, FillRule::NonZero))]);
         }
         group.opacity = piece.opacity;

@@ -1,8 +1,8 @@
 //! Symbol editing mode (`symbol.edit`, `symbol.exitEditing`).
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 

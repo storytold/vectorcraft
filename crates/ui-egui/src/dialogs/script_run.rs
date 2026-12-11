@@ -39,11 +39,25 @@
 //! allows are the ones Choose… picked, at most 2,048; no field sets them. Escape, `ui.dialog.cancel`
 //! and `ui.dialog.confirm` without an `answer` give Deny. Enter allows nothing: both Allow buttons
 //! are not the dialog's default. `selectDlg` opens the host's folder picker in its own folder.
+//!
+//! The jobs a script prepared for a printer (`Document.print` without a file) wait for the dialog of
+//! kind `scriptPrint`, which opens once the run has ended and its changes are kept, when no question
+//! or popup is open and no text field or text being typed on the canvas has the keyboard. Its fields
+//! are `jobs` (each job's `document`, `printer` and `pages`, read from the jobs when it opens; no
+//! field sets them) and `answer`. Only the person at the keyboard prints them, with a click on its
+//! Print button or Space once Tab gave it the focus: the button takes no click for
+//! [`PRINT_ENABLE_DELAY_SECS`] after the dialog is first drawn, and Enter does not print.
+//! `ui.dialog.set` refuses `answer: "print"`, `ui.dialog.confirm` without `answer: "cancel"` is
+//! refused, and a click made by automation is refused and the dialog opens again. Cancel, Escape,
+//! `ui.dialog.cancel` and `answer: "cancel"` drop the jobs, from anyone; the script's changes stay
+//! either way.
 
 use std::path::Path;
 use std::sync::Arc;
 
+use craft::color_ui::ui::ColorPickerDialog;
 use craft::host::{PickRequest, Picked};
+use craft::keymap::Key;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Outcome as _, Props as _, Scroll, Show as _, ShowContainer as _};
@@ -52,6 +66,8 @@ use craft::ui::dialog::{
 };
 use craft::ui::display::Text;
 use craft::ui::layout_components::Stack;
+use craft::ui::runtime::keys;
+use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::TextField;
 use egui::Ui;
@@ -60,8 +76,10 @@ use vectorcraft_engine::cmd::scripts::{RUN_EXTS, TOO_LARGE, runs};
 use vectorcraft_engine::file_access::ScopeHandle;
 use vectorcraft_engine::script::dialogs::{MAX_PROMPT_BYTES, cut_to, shown_text};
 use vectorcraft_engine::script::files::{MAX_ENTRIES, PickAnswer, PickerKind, ScriptPicker};
+use vectorcraft_engine::script::printing::PreparedPrint;
 use vectorcraft_engine::script::{DialogAnswer, MAX_SOURCE_BYTES, ScriptDialog};
 
+use super::color_picker;
 use super::script_window::{self, ScriptWindow};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
@@ -76,9 +94,13 @@ pub const CLOSE_KIND: &str = "scriptClose";
 pub const NOTICE_KIND: &str = "scriptDialog";
 /// The dialog kind of a script's file dialogs.
 pub const PICKER_KIND: &str = "scriptFiles";
+/// The dialog kind of the question before the jobs a script prepared for a printer are sent.
+pub const PRINT_KIND: &str = "scriptPrint";
 
 /// Why Allow Once and Always Allow are refused to automation.
 pub(crate) const BY_PERSON: &str = "Only the person at the keyboard can allow a script's file access";
+/// Why Yes to turning off the external script warning is refused to automation.
+pub(crate) const WARNING_BY_PERSON: &str = "Only the person at the keyboard can turn off the external script warning";
 
 /// The note the file dialog shows when the person picked more files than a script is given.
 const PICKED_LEFT_OUT: &str = "A script is given at most 2,048 files: the files picked after them were left out";
@@ -164,6 +186,8 @@ pub(crate) struct ScriptAnswer {
     pub(crate) answer: &'static str,
     /// The text of a prompt.
     pub(crate) value: String,
+    /// Automation gave the answer: `ui.dialog.confirm`, or a click in a pass automation drove.
+    pub(crate) automated: bool,
 }
 
 /// What a script's file dialog answers with.
@@ -206,11 +230,15 @@ pub(crate) struct ScriptNotice {
     no_as_default: bool,
     value: String,
     answer: Option<&'static str>,
+    /// The confirm is the app's own question before the external script warning turns off
+    /// ([`vectorcraft_engine::Session::script_dialog_turns_warning_off`]), not a script's.
+    warning_off: bool,
 }
 
 impl ScriptNotice {
-    fn new(d: &ScriptDialog) -> Self {
+    fn new(d: &ScriptDialog, warning_off: bool) -> Self {
         Self {
+            warning_off,
             kind: d.kind.id().to_string(),
             message: d.message.clone(),
             title: d.title.clone(),
@@ -256,6 +284,12 @@ impl ScriptNotice {
     }
 }
 
+/// The dialog's message: a script's own text as it is, and the question the app asks before a
+/// script turns off the external script warning in the current language.
+fn notice_message(message: &str, warning_off: bool) -> String {
+    if warning_off { crate::i18n::msg(message) } else { message.to_string() }
+}
+
 impl StackDialog for ScriptNotice {
     type Result = ScriptAnswer;
 
@@ -269,7 +303,7 @@ impl StackDialog for ScriptNotice {
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<ScriptAnswer>> {
         let (answers, buttons): (Vec<&'static str>, Vec<FooterButton>) = self.choices().into_iter().unzip();
-        let message = shown_text(&self.message, true);
+        let message = shown_text(&notice_message(&self.message, self.warning_off), true);
         let mut prompt = Prompt::new(self.heading(), message.clone()).answers(buttons);
         if self.error_icon {
             prompt = prompt.tone(Tone::Bad, tl!("The script reports an error."));
@@ -290,12 +324,13 @@ impl StackDialog for ScriptNotice {
             self.value = cut_to(&self.value, MAX_PROMPT_BYTES).to_string();
         }
         let answer = *answers.get(picked?)?;
-        Some(DialogResult::Ok(ScriptAnswer { kind: self.kind.clone(), answer, value: self.value.clone() }))
+        let automated = WindowHost::of(ui.ctx()).injected_pass();
+        Some(DialogResult::Ok(ScriptAnswer { kind: self.kind.clone(), answer, value: self.value.clone(), automated }))
     }
 
     fn confirm(&mut self, _: &egui::Context) -> Option<ScriptAnswer> {
         let answer = self.answer.unwrap_or_else(|| self.default_answer());
-        Some(ScriptAnswer { kind: self.kind.clone(), answer, value: self.value.clone() })
+        Some(ScriptAnswer { kind: self.kind.clone(), answer, value: self.value.clone(), automated: true })
     }
 
     fn json_fields(&self) -> Option<Value> {
@@ -327,6 +362,9 @@ impl StackDialog for ScriptNotice {
                 let Some(answer) = answers_for(&self.kind).split(", ").find(|answer| *answer == wanted) else {
                     return Err(format!("`answer` for this {} dialog must be one of: {}", self.kind, answers_for(&self.kind)));
                 };
+                if answer == "yes" && self.warning_off {
+                    return Err(WARNING_BY_PERSON.into());
+                }
                 self.answer = Some(answer);
             }
             _ => return Err(FieldRefusal::Unknown.message(field)),
@@ -491,9 +529,20 @@ pub(crate) fn asking_to_close(app: &VectorcraftApp) -> bool {
     with_host(app, |host, _| host.is_open::<CloseQuestion>()).unwrap_or(false)
 }
 
-/// Whether a dialog is open or waits to open: a script's dialog opens only over nothing.
+/// Whether the question before a script's print jobs are sent is open.
+pub(crate) fn asking_to_print(app: &VectorcraftApp) -> bool {
+    with_host(app, |host, _| host.is_open::<ScriptPrint>()).unwrap_or(false)
+}
+
+/// Whether a dialog is open or waits to open: a script's dialog opens only over nothing. A
+/// script's palettes ([`crate::script_palettes`]) stay open beside the documents and are not
+/// counted.
 pub(crate) fn busy(app: &VectorcraftApp) -> bool {
-    app.any_dialog_open() || with_host(app, |host, _| !host.is_empty()).unwrap_or(false)
+    let other = |host: &mut DialogHost| {
+        let open = host.open_dialogs();
+        !host.is_empty() && (open.is_empty() || open.iter().any(|d| d.key.as_deref() != Some(crate::script_palettes::KIND)))
+    };
+    app.any_dialog_open() || with_host(app, |host, _| other(host)).unwrap_or(false)
 }
 
 /// Whether the run's question can open now: over nothing, or over the script's ScriptUI dialog
@@ -531,6 +580,22 @@ pub(crate) fn forget<D: StackDialog>(app: &VectorcraftApp) {
             host.open(close_question());
         }
     });
+}
+
+/// [`forget`] for the Color Picker a script's `app.showColorPicker` opened.
+pub(crate) fn forget_color_picker(app: &mut VectorcraftApp) {
+    let Some(ctx) = app.ui_ctx.clone() else { return };
+    if color_picker::script_picker(app).is_none() {
+        return;
+    }
+    let asking = with_host(app, |host, _| host.is_open::<CloseQuestion>()).unwrap_or(false);
+    color_picker::forget_script(app, &ctx);
+    if asking {
+        with_host(app, |host, _| {
+            let _ = host.take::<CloseQuestion>();
+            host.open(close_question());
+        });
+    }
 }
 
 /// `ui.runScript`: the script at `path` or given as `source`; without either, pick a file.
@@ -701,7 +766,7 @@ pub(crate) fn open_growth(app: &VectorcraftApp) {
 
 /// Shows the dialog the running script waits at.
 pub(crate) fn open_notice(app: &VectorcraftApp, d: &ScriptDialog) {
-    open_over_window(app, ScriptNotice::new(d));
+    open_over_window(app, ScriptNotice::new(d, app.session.script_dialog_turns_warning_off()));
 }
 
 /// Shows the file dialog the running script waits at.
@@ -713,17 +778,20 @@ pub(crate) fn open_picker(app: &VectorcraftApp, p: ScriptPicker) {
 /// Cancel shows again as it was, with the events a ScriptUI dialog has not given the script yet and
 /// the text typed in its fields. Any other open dialog stays, and quitting asks nothing yet.
 pub(crate) fn ask_to_close(app: &mut VectorcraftApp) {
+    let picker = color_picker::script_picker(app);
     with_host(app, |host, _| {
         let own = [
             host.get::<ScriptNotice>().map(StackDialog::id),
             host.get::<ScriptFiles>().map(StackDialog::id),
             host.get::<ScriptWindow>().map(StackDialog::id),
+            picker.filter(|&id| host.get_by_id::<ColorPickerDialog>(id).is_some()),
         ];
         match own.into_iter().flatten().find(|id| host.stack().is_top(*id)) {
             Some(parent) => {
                 host.open_child(close_question(), parent);
             }
-            None if host.is_empty() => {
+            // The script's palettes stay open beside the question.
+            None if host.is_empty() || host.open_dialogs().iter().all(|d| d.key.as_deref() == Some(crate::script_palettes::KIND)) => {
                 host.open(close_question());
             }
             None => {}
@@ -744,17 +812,21 @@ pub(crate) fn settle_close(app: &mut VectorcraftApp) {
 
 /// Takes the answers of the script's dialogs, once per frame, and gives them to the run.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
-    let Some((notice, files, run, growth, close)) = with_host(app, |host, _| {
+    let Some((notice, files, run, growth, close, print)) = with_host(app, |host, _| {
         (
             host.take::<ScriptNotice>(),
             host.take::<ScriptFiles>(),
             host.take::<RunQuestion>(),
             host.take::<GrowthQuestion>(),
             host.take::<CloseQuestion>(),
+            host.take::<ScriptPrint>(),
         )
     }) else {
         return;
     };
+    if let Some(result) = print {
+        settle_print(app, result);
+    }
     if let Some(result) = notice {
         settle_notice(app, result);
     }
@@ -835,6 +907,7 @@ fn answer_close(app: &mut VectorcraftApp, close: Option<DialogResult<<CloseQuest
         forget::<ScriptNotice>(app);
         forget::<ScriptFiles>(app);
         forget::<ScriptWindow>(app);
+        forget_color_picker(app);
         app.sync_views();
     }
 }
@@ -852,9 +925,20 @@ pub(crate) fn settle_notice(app: &mut VectorcraftApp, result: DialogResult<Scrip
                 "confirm" => "no",
                 _ => "stop",
             };
-            ScriptAnswer { kind, answer, value: String::new() }
+            ScriptAnswer { kind, answer, value: String::new(), automated: false }
         }
     };
+    // Only the person at the keyboard turns off the external script warning: Yes that automation
+    // gave, or taken in a pass automation drives, is refused, the warning stays on, and the
+    // question opens again.
+    let warning_off = app.session.script_dialog_turns_warning_off();
+    if warning_off && answer.answer == "yes" && (answer.automated || app.automation_is_acting()) {
+        app.status(WARNING_BY_PERSON);
+        if let Some(d) = app.session.script_dialog() {
+            open_notice(app, &d);
+        }
+        return;
+    }
     if let Err(e) = give(app, &answer) {
         app.status(e);
         if let Some(d) = app.session.script_dialog() {
@@ -962,4 +1046,191 @@ fn choose(app: &mut VectorcraftApp) {
         });
         Ok(Value::Null)
     });
+}
+
+/// How long the print question's Print button takes no click after the dialog is first drawn, in
+/// seconds: VectorCraft's own value, so a click or key meant for what was there before does not
+/// send a job.
+pub(crate) const PRINT_ENABLE_DELAY_SECS: f64 = 1.0;
+
+/// Opens the question before the jobs a script prepared for a printer are sent, once the run has
+/// ended, no question or popup is open and nothing is being typed: while a text field or text on the
+/// canvas has the keyboard it waits, and a later poll opens it.
+pub(crate) fn ask_print(app: &mut VectorcraftApp) {
+    // Between two queued runs, the jobs the ended run prepared are asked about before the next starts.
+    let between_runs = app.session.script_name().is_none();
+    let blocked = app.asking_dialog_open() || with_host(app, |host, _| !host.is_empty()).unwrap_or(false);
+    if (app.session.script_running() && !between_runs) || !app.session.script_prints_waiting() || blocked {
+        return;
+    }
+    let typing = app.ui_ctx.as_ref().is_some_and(egui::Context::text_edit_focused) || app.session.tool_wants_text();
+    if typing {
+        return;
+    }
+    let dialog = ScriptPrint::new(app.session.script_prints());
+    with_host(app, |host, _| host.open(dialog));
+}
+
+/// One job as the print question lists it.
+#[derive(Clone)]
+struct PrintRow {
+    document: String,
+    printer: String,
+    pages: u64,
+}
+
+/// What the print question answers with: whether Print was clicked.
+pub(crate) struct PrintAnswer {
+    pub(crate) print: bool,
+}
+
+/// The question before the jobs a script prepared for a printer are sent. It lists the jobs as they
+/// were when it opened, so no field of the dialog changes what the person reads.
+pub(crate) struct ScriptPrint {
+    jobs: Vec<PrintRow>,
+    /// When the dialog was first drawn, on egui's clock.
+    shown_at: Option<f64>,
+    answer: Option<&'static str>,
+}
+
+impl ScriptPrint {
+    fn new(jobs: &[PreparedPrint]) -> Self {
+        let jobs = jobs.iter().map(|j| PrintRow { document: j.title.clone(), printer: j.printer.clone(), pages: j.sheets }).collect();
+        Self { jobs, shown_at: None, answer: None }
+    }
+}
+
+impl StackDialog for ScriptPrint {
+    type Result = PrintAnswer;
+
+    fn id(&self) -> DialogId {
+        dialog_id(PRINT_KIND)
+    }
+
+    fn key(&self) -> Option<&str> {
+        Some(PRINT_KIND)
+    }
+
+    /// Print takes no click until [`PRINT_ENABLE_DELAY_SECS`] after the dialog was first drawn, and
+    /// is not the dialog's default: Enter never prints, also on the focused button.
+    fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<PrintAnswer>> {
+        let now = ui.input(|i| i.time);
+        // A focused button takes Enter as a click: an Enter held, or pressed in this pass and let go in it too, refuses Print.
+        let pressed = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. });
+        let enter = keys::held(ui.ctx()).contains(&Key::Enter) || ui.input(|i| i.raw.events.iter().any(pressed));
+        let wait = (*self.shown_at.get_or_insert(now) + PRINT_ENABLE_DELAY_SECS - now).max(0.0);
+        if wait > 0.0 {
+            ui.ctx().request_repaint_after_secs(wait as f32);
+        }
+        // Print pressed with Enter is refused and leaves the question open. As an answer that closes the question
+        // and is not the default, Print stands before Cancel on every OS, so the first Tab reaches it everywhere.
+        let buttons = [
+            FooterButton::new(tl!("Print"), DialogRole::Alternate).enabled(wait <= 0.0).stays_open(enter),
+            FooterButton::new(tl!("Cancel"), DialogRole::Cancel),
+        ];
+        let jobs = &self.jobs;
+        let prompt =
+            Prompt::new(tl!("Print"), tl!("The script asks to print these jobs. Its changes to the documents are kept whether or not you print."))
+                .answers(buttons)
+                .extras(move |ui| {
+                    egui::ScrollArea::vertical().id_salt("script-print-jobs").max_height(200.0).show(ui, |ui| {
+                        egui::Grid::new("script-print-jobs").num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
+                            for head in [tl!("Document"), tl!("Printer"), tl!("Pages")] {
+                                Text::new(head).show(ui);
+                            }
+                            ui.end_row();
+                            for job in jobs {
+                                Text::new(shown_text(&job.document, false)).show(ui);
+                                Text::new(shown_text(&job.printer, false)).show(ui);
+                                Text::new(job.pages.to_string()).show(ui);
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+        match prompt.show(ui).picked? {
+            0 if wait <= 0.0 && !enter => Some(DialogResult::Ok(PrintAnswer { print: true })),
+            0 => None,
+            _ => Some(DialogResult::Cancel),
+        }
+    }
+
+    /// `ui.dialog.confirm` takes only Cancel.
+    fn confirm(&mut self, _: &egui::Context) -> Option<PrintAnswer> {
+        (self.answer == Some("cancel")).then_some(PrintAnswer { print: false })
+    }
+
+    fn json_fields(&self) -> Option<Value> {
+        let jobs: Vec<Value> = self.jobs.iter().map(|j| json!({"document": j.document, "printer": j.printer, "pages": j.pages})).collect();
+        Some(json!({ "jobs": jobs, "answer": self.answer }))
+    }
+
+    fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
+        if field != "answer" {
+            return Err(FieldRefusal::Unknown.message(field));
+        }
+        self.answer = Some(match value.as_str() {
+            Some("cancel") => "cancel",
+            Some("print") => return Err(PRINT_BY_PERSON.into()),
+            _ => return Err("`answer` for the print question must be one of: print, cancel".into()),
+        });
+        Ok(())
+    }
+}
+
+/// Sends the jobs when the person at the keyboard clicked Print; drops them on Cancel, from anyone.
+/// Print from a pass automation drove is refused and the question opens again.
+pub(crate) fn settle_print(app: &mut VectorcraftApp, result: DialogResult<PrintAnswer>) {
+    let print = result.ok().is_some_and(|a| a.print);
+    if print && app.automation_asked() {
+        app.status(PRINT_BY_PERSON);
+        ask_print(app);
+        return;
+    }
+    let jobs = app.session.take_script_prints();
+    if jobs.is_empty() {
+        return;
+    }
+    if !print {
+        app.status(PRINTS_DROPPED);
+        return;
+    }
+    // The dialog is closed and the jobs are taken: a failure is reported in the status bar.
+    if let Err(e) = crate::print::send_script_prints(app, jobs) {
+        app.status(e);
+    }
+}
+
+/// Print's refusal when automation asked for it.
+pub(crate) const PRINT_BY_PERSON: &str = "Only the person at the keyboard can print a script's print jobs";
+/// The status after Cancel.
+pub(crate) const PRINTS_DROPPED: &str = "The script's print jobs were not sent";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_engine::script::DialogKind;
+    use vectorcraft_engine::script::dom::preferences::WARNING_OFF_QUESTION;
+
+    #[test]
+    fn automation_answers_yes_by_the_confirm_origin_not_its_text() {
+        let d = ScriptDialog {
+            kind: DialogKind::Confirm,
+            message: WARNING_OFF_QUESTION.into(),
+            title: None,
+            error_icon: false,
+            no_as_default: true,
+            preset: String::new(),
+            color: None,
+            cmyk_document: false,
+            profiles: (None, None),
+        };
+        let ctx = egui::Context::default();
+        // A script's own confirm with the same text takes Yes.
+        let mut script = ScriptNotice::new(&d, false);
+        assert!(script.set_json_field(&ctx, "answer", json!("yes")).is_ok());
+        // The app's question before the warning turns off does not.
+        let mut app = ScriptNotice::new(&d, true);
+        assert_eq!(app.set_json_field(&ctx, "answer", json!("yes")), Err(WARNING_BY_PERSON.to_string()));
+    }
 }

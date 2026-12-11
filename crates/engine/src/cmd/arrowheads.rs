@@ -12,11 +12,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Point, SubPath};
+use craft_pathops::BoolOp;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CustomArrowhead, Document, Node, NodeId, NodeKind, Symbol, SymbolRegistration};
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, SubPath};
-use vectorcraft_pathops::BoolOp;
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd};
 
@@ -196,7 +196,7 @@ impl Shapes {
     /// The shapes united, or `None` when one of them could not be (the union would miss it).
     fn united(&self) -> Option<PathData> {
         let refs: Vec<(&PathData, FillRule)> = self.list.iter().map(|(p, r)| (p, *r)).collect();
-        vectorcraft_pathops::try_unite_all(&refs).ok()
+        craft_pathops::try_unite_all(&refs).ok()
     }
     /// The shapes of `inside` clipped to `outline` (filled under `rule`), added as one.
     fn push_clipped(&mut self, inside: Shapes, outline: &PathData, rule: FillRule) {
@@ -206,7 +206,7 @@ impl Shapes {
         }
         self.failed |= inside.failed;
         let clip = |art: PathData| {
-            vectorcraft_pathops::try_boolean(&art, FillRule::NonZero, outline, rule, BoolOp::Intersect, vectorcraft_pathops::DEFAULT_PRECISION).ok()
+            craft_pathops::try_boolean(&art, FillRule::NonZero, outline, rule, BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION).ok()
         };
         let Some(clipped) = inside.united().and_then(clip) else {
             self.failed = true;

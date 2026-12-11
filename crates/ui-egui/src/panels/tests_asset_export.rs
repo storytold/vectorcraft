@@ -11,7 +11,7 @@ use craft::ui::runtime::commands::CommandStates;
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
-use super::asset_export::{menu_rows, menu_states};
+use super::asset_export::{menu_rows, menu_states, thumb_image};
 use crate::dialogs::ExportForScreensDialog;
 use crate::tests::panel_harness::Panel;
 use crate::{Services, VectorcraftApp};
@@ -274,6 +274,29 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
         (Some(&json!("mobile")), Some(&json!("none")), Some(&json!(false))),
         "{again:?}"
     );
+}
+
+/// With the framework's comfortable gaps between items on a line and between stacked rows, the panel's format rows
+/// and its Save As Preset name field stay inside the panel, and the name typed there saves the preset.
+#[test]
+fn save_as_preset_stays_in_the_panel_with_the_comfortable_gaps() {
+    use crate::tests::panel_harness::ROOM;
+    use craft::ui::contract::Role;
+    crate::theme::with_comfortable_gaps(|| {
+        let (mut app, _, [a, _]) = app(true);
+        app.run("assets.add", json!({"ids": [a]})).unwrap();
+        let mut p = panel(app);
+        apply_preset(&p, "Logo Package");
+        let applied = settings(&p);
+        run(&p, "ui.assetExport.savePresetAs", json!({}));
+        p.frame();
+        let name = p.rect_role("Name:", Role::TEXT_INPUT);
+        assert!(name.right() <= ROOM.x, "the name field {name:?} runs past the panel");
+        let format = p.rect_role("Format", Role::COMBO_BOX);
+        assert!(format.right() <= ROOM.x, "the first format row's Format {format:?} runs past the panel");
+        save_preset_as(&mut p, "Mine");
+        assert_eq!(saved_preset(&p, "Mine")["formats"], applied["formats"]);
+    });
 }
 
 #[test]
@@ -987,6 +1010,90 @@ fn tile_menu_rename_opens_the_clicked_assets_inline_field() {
     assert_eq!(assets(&mut p.app())[0]["name"], "Renamed");
 }
 
+#[test]
+fn save_as_preset_scrolls_to_its_name_field_in_a_short_panel() {
+    let (app, _, _) = app(true);
+    let mut p = Panel::new(app, art_and_assets);
+    p.room(egui::vec2(244.0, 280.0));
+    p.frame();
+    p.frame();
+    run(&p, "ui.assetExport.savePresetAs", json!({}));
+    for _ in 0..60 {
+        p.frame();
+    }
+    let label = p.painted("Name:");
+    assert_eq!(label.len(), 1, "the name row is drawn once");
+    let clips = p.painted_clips("Name:");
+    assert_eq!(clips.len(), 1, "the name label has one paint clip");
+    assert!(clips[0].contains_rect(label[0]), "the name row {:?} is scrolled inside the column's clip {:?}", label[0], clips[0]);
+    p.type_text("Mine");
+    p.frame();
+    let (typed, reveal) = crate::panels::asset_export::doc_panel(&mut p.app()).map(|d| (d.saving.clone(), d.reveal_save)).unwrap_or_default();
+    assert_eq!(typed.as_deref(), Some("Mine"), "the name field has the focus, so typing goes into it");
+    assert_eq!(reveal, (false, false), "the scroll and focus requests end once the field has the focus");
+}
+
+#[test]
+fn the_empty_panel_accepts_artwork_below_the_notice() {
+    let (app, _, [_, b]) = app(true);
+    let mut p = Panel::new(app, art_and_assets);
+    p.room(egui::vec2(244.0, 700.0));
+    p.frame();
+    p.frame();
+    let hint = p.painted("Drag art here, or select it and click +. Hold Alt for one asset of several objects.");
+    assert_eq!(hint.len(), 1);
+    let settings = p.painted("Export Settings");
+    assert_eq!(settings.len(), 1);
+    let to = egui::pos2(122.0, settings[0].top() - 40.0);
+    assert!(to.y > hint[0].bottom() + 40.0, "the drop at {to:?} is well below the notice {:?}", hint[0]);
+    p.drag_to("Dragged artwork", to, egui::Modifiers::NONE);
+    let list = assets(&mut p.app());
+    assert_eq!(list.len(), 1, "dropping below the notice collects artwork");
+    assert_eq!(list[0]["nodes"], json!([b]));
+}
+
+/// With no assets, a panel too short for the empty state and the settings under it draws the whole hint, above the
+/// settings, and scrolls; at the floating panel's first-open size and in a narrow panel alike.
+#[test]
+fn the_empty_state_hint_is_whole_in_a_short_panel() {
+    const HINT: &str = "Drag art here, or select it and click +. Hold Alt for one asset of several objects.";
+    for room in [egui::vec2(244.0, 280.0), egui::vec2(214.0, 360.0), egui::vec2(244.0, 600.0)] {
+        let (app, _, _) = app(true);
+        let mut p = panel(app);
+        p.room(room);
+        p.frame();
+        p.frame();
+        assert!(p.shows_role("Asset Export", craft::ui::contract::Role::GROUP), "the scroll region is named at {room:?}");
+        p.scroll_at(egui::pos2(room.x / 2.0, 60.0), 2000.0);
+        p.frame();
+        let hint = p.painted(HINT);
+        assert_eq!(hint.len(), 1, "the hint is drawn once at {room:?}: {:?}", p.texts());
+        let viewport = p.painted_clips(HINT);
+        assert_eq!(viewport.len(), 1, "the hint has one paint clip at {room:?}");
+        assert!(viewport[0].contains_rect(hint[0]), "the whole hint {:?} is inside the column's clip {:?} at {room:?}", hint[0], viewport[0]);
+        assert_eq!(p.painted("No assets").len(), 1, "the title is drawn at {room:?}");
+        let settings = p.painted("Export Settings");
+        assert_eq!(settings.len(), 1, "the settings heading is drawn at {room:?}");
+        assert!(hint[0].bottom() <= settings[0].top(), "the hint {:?} ends above the settings {:?} at {room:?}", hint[0], settings[0]);
+        if room.y < 300.0 {
+            // The column is taller than the panel: the wheel brings Export into view, and the footer bar stays put.
+            let bar = p.rect("Export for Screens…");
+            assert!(p.rect("Export").bottom() > bar.top(), "Export starts under the footer bar at {room:?}");
+            let viewport = p.painted_clips("Export");
+            assert_eq!(viewport.len(), 1, "the Export label is drawn once at {room:?}");
+            assert!(!viewport[0].contains_rect(p.rect("Export")), "the column's viewport cuts Export at {room:?}");
+            p.scroll_at(egui::pos2(room.x / 2.0, 60.0), -2000.0);
+            p.frame();
+            let viewport = p.painted_clips("Export");
+            assert!(viewport[0].contains_rect(p.rect("Export")), "the wheel scrolls all of Export into the viewport at {room:?}");
+            assert!(p.rect("Export").bottom() <= bar.top(), "Export ends above the footer bar at {room:?}");
+            assert!(p.painted("Export Settings")[0].top() < settings[0].top(), "the settings scroll up at {room:?}");
+            assert!(p.in_view("Export for Screens…"), "the footer bar stays in view at {room:?}");
+            assert_eq!(p.rect("Export for Screens…"), bar, "the footer bar does not scroll at {room:?}");
+        }
+    }
+}
+
 /// In a panel narrower than the scale row's fields at their full length, the row's Scale, Suffix, Format and Remove
 /// share the panel's width, and the Save As Preset row under them stays inside it too.
 #[test]
@@ -1016,6 +1123,42 @@ fn the_scale_row_fits_the_panel_width() {
     }
 }
 
+/// In a short panel with many format rows, the Export Settings heading and the first row stay inside the panel, and
+/// the settings scroll above Export and the footer bar.
+#[test]
+fn the_settings_scroll_inside_a_short_panel() {
+    use craft::ui::contract::Role;
+    let (mut app, _, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    p.room(egui::vec2(300.0, 1600.0));
+    p.frame();
+    for _ in 0..7 {
+        p.click("+ Add Scale");
+    }
+    assert_eq!(settings(&p)["formats"].as_array().unwrap().len(), 8);
+    p.room(egui::vec2(300.0, 280.0));
+    p.frame();
+    p.frame();
+    let heading = p.painted("Export Settings");
+    assert!(!heading.is_empty(), "the Export Settings heading is painted");
+    for rect in heading {
+        assert!(rect.top() >= -0.5 && rect.bottom() <= 280.5, "the Export Settings heading at {rect:?} is outside a 280 pt panel");
+    }
+    let scale = p.rect_role("Scale", Role::COMBO_BOX);
+    assert!(p.in_view("Scale") && scale.top() >= -0.5, "the first format row at {scale:?} is outside the panel");
+    let export = p.rect("Export");
+    assert!(export.top() >= -0.5 && export.bottom() <= 280.5, "Export at {export:?} is outside a 280 pt panel");
+    // The wheel over the settings brings the last row's Add Scale into view, and Export stays where it was.
+    for _ in 0..20 {
+        p.scroll_at(scale.center(), -120.0);
+        p.frame();
+    }
+    let add = p.rect("+ Add Scale");
+    assert!(p.in_view("+ Add Scale") && add.bottom() <= 280.5, "Add Scale at {add:?} is not reachable");
+    assert_eq!(p.rect("Export"), export, "Export moved while the settings scrolled");
+}
+
 /// The menu adds the selected artwork as one asset or one per object (an object that is an asset already keeps its
 /// asset), and is off with no artwork selected.
 #[test]
@@ -1036,5 +1179,21 @@ fn tile_menu_collects_canvas_art_as_one_or_multiple_assets_and_disables_empty_se
         assert_eq!(list.len(), 2);
         assert_eq!(list[1]["nodes"], if single { json!([a, b]) } else { json!([b]) });
         assert_eq!(picked(&p).len(), if single { 1 } else { 2 });
+    }
+}
+
+/// A tile's image is made in the words its objects were rendered into, for one object and for several.
+#[test]
+fn an_assets_tile_image_holds_the_rendered_words_without_a_copy() {
+    let (app, _, [a, b]) = app(false);
+    let doc = &app.session.active().unwrap().doc;
+    let node = |id: u64| doc.node(vectorcraft_doc::NodeId(id)).expect("the square");
+    let mut r = vectorcraft_render::Renderer::new();
+    for (what, art) in [("one object", vec![node(a)]), ("two objects", vec![node(a), node(b)])] {
+        crate::canvas::clear_handed_over();
+        let image = thumb_image(&mut r, doc, &art, 40).expect("the squares draw");
+        assert_eq!(image.size, [40, 40], "{what}: the tile's size");
+        assert!(image.pixels.iter().any(|p| p.a() > 0), "{what}: the tile shows the art");
+        crate::canvas::assert_handed_over(&image, what);
     }
 }

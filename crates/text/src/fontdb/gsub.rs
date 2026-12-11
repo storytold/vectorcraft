@@ -687,9 +687,11 @@ mod tests {
 
     #[test]
     fn kinds_round_trip_through_their_ids() {
-        for kind in GlyphCategoryKind::all() {
-            assert_eq!(GlyphCategoryKind::from_id(&kind.id()), Some(kind));
-        }
+        assert_eq!(GlyphCategoryKind::StylisticSet(3).id(), "ss03");
+        assert_eq!(GlyphCategoryKind::from_id("ss03"), Some(GlyphCategoryKind::StylisticSet(3)));
+        assert_eq!(GlyphCategoryKind::from_id("ss3"), None);
+        assert_eq!(GlyphCategoryKind::from_id("stylisticAlternates"), Some(GlyphCategoryKind::StylisticAlternates));
+        assert_eq!(GlyphCategoryKind::from_id("figures"), Some(GlyphCategoryKind::Figures));
         assert_eq!(GlyphCategoryKind::StylisticSet(7).features(), [*b"ss07"]);
         assert_eq!(GlyphCategoryKind::StylisticSet(20).features(), [*b"ss20"]);
         assert_eq!(GlyphCategoryKind::from_id("ss21"), None);

@@ -5,7 +5,7 @@
 // PLAN: this file needs the `craft` facade (feature `behavior`) in crates/ui-egui/Cargo.toml (not in this set's Files table).
 
 use craft::behavior as cb;
-use craft::behavior::{CountMark, CursorBadge, CursorIcon, CursorPriority, IconId, PaintedCursor, PointerGlyph};
+use craft::behavior::{CursorBadge, CursorIcon, CursorPriority, IconId, PaintedCursor, PointerGlyph};
 use craft::ui::primitives::AppIcons;
 use egui::Vec2;
 use vectorcraft_tools::Cursor;
@@ -29,11 +29,22 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
         ("cursor-mark-ring", include_bytes!("../../../assets/cursors/cursor-mark-ring.svg")),
         ("cursor-mark-square", include_bytes!("../../../assets/cursors/cursor-mark-square.svg")),
         ("cursor-mark-star", include_bytes!("../../../assets/cursors/cursor-mark-star.svg")),
+        ("cursor-move", include_bytes!("../../../assets/cursors/cursor-move.svg")),
+        ("cursor-not-allowed", include_bytes!("../../../assets/cursors/cursor-not-allowed.svg")),
         ("cursor-pen-convert", include_bytes!("../../../assets/cursors/cursor-pen-convert.svg")),
         ("cursor-pen-curvature", include_bytes!("../../../assets/cursors/cursor-pen-curvature.svg")),
         ("cursor-pen-join", include_bytes!("../../../assets/cursors/cursor-pen-join.svg")),
         ("cursor-pen-new", include_bytes!("../../../assets/cursors/cursor-pen-new.svg")),
         ("cursor-reshape-segment", include_bytes!("../../../assets/cursors/cursor-reshape-segment.svg")),
+        ("cursor-resize-h", include_bytes!("../../../assets/cursors/cursor-resize-h.svg")),
+        ("cursor-resize-nesw", include_bytes!("../../../assets/cursors/cursor-resize-nesw.svg")),
+        ("cursor-resize-nwse", include_bytes!("../../../assets/cursors/cursor-resize-nwse.svg")),
+        ("cursor-resize-v", include_bytes!("../../../assets/cursors/cursor-resize-v.svg")),
+        ("cursor-select-by-path", include_bytes!("../../../assets/cursors/cursor-select-by-path.svg")),
+        ("cursor-type-vertical", include_bytes!("../../../assets/cursors/cursor-type-vertical.svg")),
+        ("cursor-width", include_bytes!("../../../assets/cursors/cursor-width.svg")),
+        ("cursor-width-add", include_bytes!("../../../assets/cursors/cursor-width-add.svg")),
+        ("cursor-width-point", include_bytes!("../../../assets/cursors/cursor-width-point.svg")),
     ],
 );
 
@@ -45,6 +56,8 @@ const PIPETTE_TIP: Vec2 = Vec2::new(2.0, 22.0);
 const CARET: Vec2 = Vec2::new(12.0, 6.0);
 /// The blade's point of the knife, at the box's upper right.
 const BLADE_POINT: Vec2 = Vec2::new(20.0, 4.0);
+/// The middle of the box: the crossing of the move, resize and not-allowed glyphs and the vertical I-beam's center.
+const CENTER: Vec2 = Vec2::new(12.0, 12.0);
 /// The bottom of the drop below the paint bucket.
 const BUCKET_DROP: Vec2 = Vec2::new(20.0, 22.0);
 /// The bottom of the drop beside the Live Paint diamond.
@@ -89,13 +102,15 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::DirectAnchorSelected => tool("cursor-direct-anchor-selected", TIP, None),
         Cursor::ReshapeSegment => tool("cursor-reshape-segment", TIP, None),
         Cursor::GroupSelection => badged(CursorBadge::Add),
+        Cursor::SelectByPath => tool("cursor-select-by-path", TIP, None),
+        Cursor::SelectionMove => badged(CursorBadge::Move),
         Cursor::SelectionCopy => badged(CursorBadge::Copy),
-        Cursor::Move => system(CursorIcon::Move),
+        Cursor::Move => tool("cursor-move", CENTER, None),
         Cursor::Crosshair => PaintedCursor::Crosshair.into(),
-        Cursor::ResizeH => system(CursorIcon::ResizeHorizontal),
-        Cursor::ResizeV => system(CursorIcon::ResizeVertical),
-        Cursor::ResizeNwSe => system(CursorIcon::ResizeNwSe),
-        Cursor::ResizeNeSw => system(CursorIcon::ResizeNeSw),
+        Cursor::ResizeH => tool("cursor-resize-h", CENTER, None),
+        Cursor::ResizeV => tool("cursor-resize-v", CENTER, None),
+        Cursor::ResizeNwSe => tool("cursor-resize-nwse", CENTER, None),
+        Cursor::ResizeNeSw => tool("cursor-resize-nesw", CENTER, None),
         Cursor::ShearH => PaintedCursor::skew(Vec2::new(1.0, 0.0)).into(),
         Cursor::ShearV => PaintedCursor::skew(Vec2::new(0.0, -1.0)).into(),
         Cursor::Rotate => turn_toward(0),
@@ -111,24 +126,26 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::PenConvert => tool("cursor-pen-convert", TIP, None),
         Cursor::Curvature => tool("cursor-pen-curvature", TIP, None),
         Cursor::AnchorPoint => tool("cursor-anchor-point", CARET, None),
-        Cursor::Text => system(CursorIcon::Text),
-        Cursor::TypeVertical | Cursor::TypeAreaVertical | Cursor::TypeOnPathVertical => system(CursorIcon::VerticalText),
+        Cursor::Text => PaintedCursor::IBeam.into(),
+        Cursor::TypeVertical | Cursor::TypeAreaVertical | Cursor::TypeOnPathVertical => tool("cursor-type-vertical", CENTER, None),
         Cursor::TypeArea => PaintedCursor::type_on(false).into(),
         Cursor::TypeOnPath => PaintedCursor::type_on(true).into(),
         Cursor::Hand => PaintedCursor::Hand.into(),
-        Cursor::HandGrab => system(CursorIcon::Grabbing),
+        // The framework draws the hand closed while the primary button is down.
+        Cursor::HandGrab => PaintedCursor::Hand.into(),
         Cursor::ZoomIn => PaintedCursor::zoom(false).into(),
         Cursor::ZoomOut => PaintedCursor::zoom(true).into(),
         Cursor::Eyedropper => tool("pipette", PIPETTE_TIP, None),
-        Cursor::NotAllowed => system(CursorIcon::NotAllowed),
+        Cursor::NotAllowed => tool("cursor-not-allowed", CENTER, None),
+        // The window-wide wait pointer of a long operation, not a canvas tool's cursor.
         Cursor::Busy => system(CursorIcon::Progress),
         Cursor::AddStop => badged(CursorBadge::Add),
         Cursor::RemoveStop => badged(CursorBadge::Subtract),
         Cursor::Slice => marked(Crosshair, "slice"),
         Cursor::SliceSelect => marked(Arrow, "slice"),
-        Cursor::Width => marked(Arrow, "dc-width"),
-        Cursor::WidthAdd => badged(CursorBadge::Count(CountMark::Add)),
-        Cursor::WidthPoint => badged(CursorBadge::Count(CountMark::Move)),
+        Cursor::Width => marked(Arrow, "cursor-width"),
+        Cursor::WidthAdd => marked(Arrow, "cursor-width-add"),
+        Cursor::WidthPoint => marked(Arrow, "cursor-width-point"),
         Cursor::Blend => marked(Crosshair, "square"),
         Cursor::BlendObject => marked(Crosshair, "cursor-mark-square"),
         Cursor::BlendAnchor => marked(Crosshair, "circle"),
@@ -193,9 +210,78 @@ pub(crate) fn request_busy(app: &crate::VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// Makes the window cursor images the app's own size: from the next pass on, every image the
+/// framework hands to the window is cut down to its drawn pixels ([`TrimCursorImages`]).
+pub(crate) fn trim_window_images(ctx: &egui::Context) {
+    if ctx.plugin_opt::<TrimCursorImages>().is_none() {
+        ctx.add_plugin(TrimCursorImages::default());
+    }
+}
+
+/// Cuts each window cursor image down to its drawn pixels before the window takes it. The
+/// framework centers the hotspot in a square image, so a pen drawn 24 by 23 pixels comes as a
+/// 49 by 49 image, mostly transparent. The trimmed image is about the drawing's size, at the
+/// display's scale, with the hotspot on the same pixel of the drawing.
+#[derive(Default)]
+struct TrimCursorImages {
+    /// The last image the framework handed over and its trimmed copy. The window keys its cursor
+    /// on the pixel buffer, so the same image keeps the same trimmed buffer from pass to pass.
+    last: Option<(egui::CustomCursorImage, egui::CustomCursorImage)>,
+    /// The image of the last pass egui presented and its trimmed copy, which the window shows. It stays alive while discarded passes trim other images, so no new buffer takes the
+    /// address the window keys its cursor on.
+    shown: Option<(egui::CustomCursorImage, egui::CustomCursorImage)>,
+}
+
+impl egui::Plugin for TrimCursorImages {
+    fn debug_name(&self) -> &'static str {
+        "TrimCursorImages"
+    }
+
+    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+        // egui discards a pass that asks for it unless the pass is the last one it allows.
+        let passes = output.platform_output.num_completed_passes;
+        let discarded = output.platform_output.requested_discard() && passes < ctx.options(|o| o.max_passes.get());
+        let Some(image) = output.platform_output.cursor_image.as_mut() else { return };
+        let same = |pair: &&(egui::CustomCursorImage, egui::CustomCursorImage)| std::sync::Arc::ptr_eq(&pair.0.rgba, &image.rgba);
+        let pair = match self.last.as_ref().filter(same).or(self.shown.as_ref().filter(same)) {
+            Some(pair) => pair.clone(),
+            None => (image.clone(), trimmed_image(image).unwrap_or_else(|| image.clone())),
+        };
+        if !discarded {
+            self.shown = Some(pair.clone());
+        }
+        *image = pair.1.clone();
+        self.last = Some(pair);
+    }
+}
+
+/// `image` cut down to the smallest box that holds every pixel with any alpha and the hotspot,
+/// with the hotspot moved by the cut; `None` when no row or column can go, or when the buffer
+/// does not match the size.
+pub(crate) fn trimmed_image(image: &egui::CustomCursorImage) -> Option<egui::CustomCursorImage> {
+    let [w, h] = image.size.map(usize::from);
+    let [hx, hy] = image.hotspot.map(usize::from);
+    if image.rgba.len() != w * h * 4 || hx >= w || hy >= h {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (hx, hy, hx, hy);
+    for (i, px) in image.rgba.as_chunks::<4>().0.iter().enumerate() {
+        if px[3] > 0 {
+            let (x, y) = (i % w, i / w);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    if (x0, y0, x1 + 1, y1 + 1) == (0, 0, w, h) {
+        return None;
+    }
+    let rgba: Vec<u8> = (y0..=y1).flat_map(|y| image.rgba[(y * w + x0) * 4..(y * w + x1 + 1) * 4].iter().copied()).collect();
+    let side = |n: usize| u16::try_from(n).ok();
+    Some(egui::CustomCursorImage { rgba: rgba.into(), size: [side(x1 + 1 - x0)?, side(y1 + 1 - y0)?], hotspot: [side(hx - x0)?, side(hy - y0)?] })
+}
+
 /// Every cursor with a look: its own, or the one it borrows.
 #[cfg(test)]
-const GLYPHS: [Cursor; 99] = [
+const GLYPHS: [Cursor; 101] = [
     Cursor::Hand,
     Cursor::HandGrab,
     Cursor::ZoomIn,
@@ -206,7 +292,9 @@ const GLYPHS: [Cursor; 99] = [
     Cursor::DirectAnchorSelected,
     Cursor::ReshapeSegment,
     Cursor::GroupSelection,
+    Cursor::SelectByPath,
     Cursor::SelectionCopy,
+    Cursor::SelectionMove,
     Cursor::Move,
     Cursor::Crosshair,
     Cursor::ResizeH,

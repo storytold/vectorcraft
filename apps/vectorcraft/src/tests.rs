@@ -1,5 +1,39 @@
 use super::*;
 
+#[test]
+fn desktop_shell_reports_the_backend_selected_for_docking() {
+    let wayland = desktop_shell_info(Backend::Wayland, false);
+    assert_eq!(wayland.backend, Backend::Wayland);
+    assert!(!wayland.window_positions(), "native Wayland keeps palettes inside the window");
+
+    for (detected, force_x11) in [(Backend::Wayland, true), (Backend::X11, false)] {
+        let x11 = desktop_shell_info(detected, force_x11);
+        assert_eq!(x11.backend, Backend::X11);
+        assert!(x11.window_positions(), "X11 and XWayland can place native palettes");
+    }
+}
+
+/// The main window's install spec hands each link the app opens to the link opener once: Help › Discord reaches it,
+/// and the window integration does not get the same request as well.
+#[test]
+fn help_links_open_through_the_main_windows_link_opener() {
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&opened);
+    let spec = main_window_spec(desktop_shell_info(Backend::X11, false), Arc::new(craft::window::system::NoWindows), move |url: &str| {
+        seen.lock().unwrap().push(url.to_owned());
+        Ok(())
+    });
+    let mut frames = craft::ui::testing::Frames::uninstalled();
+    craft::ui::install(&frames.ctx, spec).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    frames.idle(2, |ui| app.tick(ui.ctx()));
+
+    app.open_link("help.discord");
+    frames.idle(2, |ui| app.tick(ui.ctx()));
+    assert_eq!(*opened.lock().unwrap(), ["https://discord.gg/artcraft"], "the opener gets the link once");
+    assert!(frames.opened().is_empty(), "the integration is not asked to open it too");
+}
+
 /// The saved UI state of an old `ui.json`, as the legacy import reads it.
 fn legacy_ui(bytes: &[u8]) -> Option<vectorcraft_ui_egui::UiState> {
     vectorcraft_ui_egui::parse_legacy(bytes).ok().map(|(settings, _)| settings.ui)
@@ -178,6 +212,13 @@ const LINUX_TYPES: &[(&str, &str)] = &[
     ("af", "application/x-affinity"),
     ("afdesign", "application/x-affinity"),
     ("afpub", "application/x-affinity"),
+    ("dwg", "image/vnd.dwg"),
+    ("dws", "image/x-dwg-standards"),
+    ("dwt", "image/x-dwg-template"),
+    ("hpgl", "application/vnd.hp-hpgl"),
+    ("plt", "application/x-hpgl-plot"),
+    ("hgl", "application/x-hpgl-plot"),
+    ("hpg", "application/x-hpgl-plot"),
 ];
 
 /// The types in `LINUX_TYPES` that shared-mime-info defines. The MIME package declares every
@@ -197,6 +238,8 @@ const LINUX_SHARED_TYPES: &[&str] = &[
     "image/emf",
     "image/wmf",
     "image/x-eps",
+    "image/vnd.dwg",
+    "application/vnd.hp-hpgl",
 ];
 
 /// Extensions in `LINUX_TYPES` whose type the MIME package matches by file content and not by a
@@ -206,6 +249,43 @@ const LINUX_BY_CONTENT: &[(&str, &str)] = &[(
     // `MAGIC` at offset 0 and `DOCUMENT_KIND` at offset 8 (crates/affinity/src/container.rs).
     r#"<magic><match type="string" offset="0" value="\x00\xff\x4b\x41"><match type="string" offset="8" value="nsrP"/></match></magic>"#,
 )];
+
+/// The FreeBSD aarch64 package has no DWG decoder (`vectorcraft_cad::dwg::DECODES`), so its copy of
+/// the desktop entry drops the MIME types of the DWG extensions.
+#[test]
+fn the_freebsd_aarch64_desktop_entry_does_not_list_dwg_types() {
+    let package = include_str!("../../../packaging/freebsd/package.sh");
+    let Some(branch) = package.split("if [[ \"$ARCH\" = aarch64 ]]; then").nth(1) else {
+        panic!("package.sh has no aarch64 branch for the desktop entry")
+    };
+    // The branch's command without comment lines, its continuation lines joined.
+    let lines: Vec<&str> =
+        branch.split("\nfi").next().unwrap_or_default().lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).collect();
+    let Some((last, rest)) = lines.split_last() else { panic!("the aarch64 branch is empty") };
+    for l in rest {
+        assert!(l.ends_with('\\'), "the aarch64 branch runs more than one command: {l}");
+    }
+    assert!(!last.ends_with('\\'), "the aarch64 command continues past the branch: {last}");
+    let command: String = lines.iter().map(|l| l.trim_end_matches('\\')).collect::<Vec<_>>().join(" ");
+    assert!(command.trim_start().starts_with("sed "), "the aarch64 branch doesn't run sed: {command}");
+    assert!(command.contains(" \"$LINUX/$APP_ID.desktop\" "), "the aarch64 branch doesn't read the Linux desktop entry: {command}");
+    assert!(command.contains(">\"$STAGE/share/applications/$APP_ID.desktop\""), "the aarch64 branch doesn't write the staged desktop entry");
+    // Applies each `-e 's#<type>;##'` expression to the desktop entry, as sed does.
+    let desktop = include_str!("../../../packaging/linux/ai.storyteller.vectorcraft.desktop");
+    let staged =
+        command.split("-e 's#").skip(1).filter_map(|e| e.split_once("##'")).fold(desktop.to_owned(), |text, (from, _)| text.replace(from, ""));
+    let types = |text: &str| -> Vec<String> {
+        text.lines().find_map(|l| l.strip_prefix("MimeType=")).unwrap_or_default().split(';').filter(|t| !t.is_empty()).map(str::to_owned).collect()
+    };
+    let (full, aarch64) = (types(desktop), types(&staged));
+    let dwg: Vec<&str> = LINUX_TYPES.iter().filter(|(e, _)| ["dwg", "dws", "dwt"].contains(e)).map(|(_, t)| *t).collect();
+    assert_eq!(dwg.len(), 3, "a MIME type for each DWG extension");
+    for t in &dwg {
+        assert!(full.iter().any(|f| f == t), "the desktop entry other builds install lists {t}");
+    }
+    let kept: Vec<String> = full.iter().filter(|t| !dwg.contains(&t.as_str())).cloned().collect();
+    assert_eq!(aarch64, kept, "the aarch64 desktop entry lists every type but the DWG ones");
+}
 
 /// The desktop entry lists a MIME type for every extension in `OPEN_EXTS` but
 /// `UNASSOCIATED_EXTS`, and the app's MIME package declares the types shared-mime-info doesn't

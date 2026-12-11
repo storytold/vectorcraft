@@ -1,4 +1,4 @@
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect};
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect};
 
 use super::super::{Extrude, Facet, PlanarFace, View, extrude, plane};
 use super::{FaceMap, MeshFace, NEAREST, extrude_face_map, extrude_mesh_face, plane_face_map, plane_mesh_face};
@@ -77,7 +77,8 @@ fn a_plane_has_only_a_front_and_a_hollow_solid_none() {
     let hollow = Extrude { cap: false, ..Extrude::default() };
     assert_eq!(extrude_face_map(bounds, hollow, view, PlanarFace::Front), None);
     let facets = extrude(&path, FillRule::NonZero, bounds, hollow, view).unwrap();
-    assert!(facets.iter().all(|f| f.end.is_none()));
+    // A hollow extrusion still draws its sides, and none of them is an end.
+    assert!(!facets.is_empty() && facets.iter().all(|f| f.end.is_none()));
 }
 
 #[test]
@@ -189,7 +190,7 @@ fn a_caps_mesh_corners_go_back_to_the_art_they_were_made_from() {
 #[test]
 fn a_cap_far_from_the_page_origin_takes_none_of_a_step_bevels_treads() {
     let (path, bounds) = square();
-    let far = vectorcraft_geom::kurbo::Affine::translate((1e7, 1e7));
+    let far = craft_geom::kurbo::Affine::translate((1e7, 1e7));
     let path = PathData::from_bezpath(&(far * path.to_bezpath()));
     let bounds = far.transform_rect_bbox(bounds);
     let bevel = crate::Bevel { width: 4.0, height: 4.0, shape: crate::BevelShape::Step, ..Default::default() };

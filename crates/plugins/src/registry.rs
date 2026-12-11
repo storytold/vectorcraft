@@ -279,9 +279,20 @@ pub fn remove(id: &str) -> bool {
     let mut plugins = PLUGINS.write().unwrap_or_else(|e| e.into_inner());
     let gone = plugins.remove(id).is_some();
     if gone {
-        note_change(id, REVISION.fetch_add(1, Ordering::Relaxed) + 1);
+        let rev = REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+        note_change(id, rev);
+        REMOVED.write().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), rev);
     }
     gone
+}
+
+/// The [`revision`] of each id's last removal ([`removed_at`]).
+static REMOVED: RwLock<BTreeMap<String, u64>> = RwLock::new(BTreeMap::new());
+
+/// The [`revision`] at which plug-in `id` was last removed, in any session of the process; 0 when
+/// it never was. Installing it again, or replacing it, leaves this as it is.
+pub fn removed_at(id: &str) -> u64 {
+    REMOVED.read().unwrap_or_else(|e| e.into_inner()).get(id).copied().unwrap_or(0)
 }
 
 /// Changes whenever a plug-in is installed or removed (for caches such as menus).

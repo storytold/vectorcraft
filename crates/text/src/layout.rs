@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use craft_geom::{ArcPath, PathData};
 use kurbo::{Affine, BezPath, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use unicode_bidi::{BidiInfo, Level};
 use vectorcraft_doc::text::{Kashida, ListAlign};
@@ -10,7 +11,6 @@ use vectorcraft_doc::{
     Burasagari, CharStyle, HyphenationOptions, InlineArt, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection, ParaStyle,
     PathAlign, PathEffect, RubyAlign, RubyPosition, SingleWordJustify, TextKind, TextObject,
 };
-use vectorcraft_geom::{ArcPath, PathData};
 
 use crate::GlyphBend;
 use crate::composer::{Breakpoint, Params, compose};
@@ -47,7 +47,7 @@ pub(crate) use driver::{fit_passes, layout_faces_per_call};
 pub(crate) use on_path::{layout_trying_each_start, path_arrangements};
 use vertical::{TcyStyle, stands_upright, tate_chu_yoko, upright_cell, upright_centre, upright_extent, whole_character_widths};
 
-pub use driver::{envelope_ink, layout_inputs, register_envelope_ink};
+pub use driver::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
 
 const EPS: f64 = 1e-6;
 

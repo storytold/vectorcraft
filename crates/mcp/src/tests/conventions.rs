@@ -418,6 +418,22 @@ fn alias_tools_name_their_pair() {
     assert!(description("ui_screenshot").contains("window:true"));
 }
 
+/// answer_dialog's description gives the save-changes answers that docs/mcp.md gives: Don't Save
+/// sets `choice` and confirms in a second call, and `applyToAll` answers every waiting document.
+#[test]
+fn answer_dialog_describes_the_save_changes_answers() {
+    let tools = tool_definitions();
+    let description = tools.iter().find(|t| t["name"] == "answer_dialog").unwrap()["description"].as_str().unwrap().to_string();
+    for snippet in [
+        "app.quit, file.close or file.closeAll",
+        r#"{set:[{field:"choice",value:"dontSave"}]} followed by a second call with {action:"confirm"}"#,
+        r#"{field:"applyToAll",value:true}"#,
+    ] {
+        assert!(description.contains(snippet), "answer_dialog's description is missing {snippet}: {description}");
+    }
+    assert!(!description.contains("discard"), "the save-changes dialog takes choice, not discard: {description}");
+}
+
 #[test]
 fn conventions_tool_panics_are_tool_errors() {
     let mut s = Server::new(Box::new(Panics));
