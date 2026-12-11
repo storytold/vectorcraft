@@ -98,9 +98,10 @@ impl RootUnits {
 /// arithmetic as usvg, including rounded rectangle edges, so metadata and art share a mapping.
 /// Missing or invalid view boxes use the viewport itself and therefore the identity mapping.
 pub(super) fn root_viewport(root: XNode, size: usvg::Size) -> Affine {
-    let rect = root.attribute("viewBox").and_then(|v| svgtypes::ViewBox::from_str(v).ok()).and_then(|v| {
-        usvg::tiny_skia_path::NonZeroRect::from_xywh(v.x as f32, v.y as f32, v.w as f32, v.h as f32)
-    });
+    let rect = root
+        .attribute("viewBox")
+        .and_then(|v| svgtypes::ViewBox::from_str(v).ok())
+        .and_then(|v| usvg::tiny_skia_path::NonZeroRect::from_xywh(v.x as f32, v.y as f32, v.w as f32, v.h as f32));
     let Some(rect) = rect else { return Affine::IDENTITY };
     let aspect = root.attribute("preserveAspectRatio").and_then(|v| svgtypes::AspectRatio::from_str(v).ok()).unwrap_or_default();
     use svgtypes::Align;

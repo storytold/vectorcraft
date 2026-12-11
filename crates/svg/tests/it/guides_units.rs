@@ -98,9 +98,8 @@ fn a_transformed_art_group_leaves_the_guides_in_place() {
 #[test]
 fn settings_guides_follow_the_root_viewport_mapping() {
     for view_box in ["", "0 0 0 100", "0 0 -100 100", "0 0 1e300 100", "invalid", "10.1 20.2 100.1 80.2"] {
-        for aspect in [
-            "none", "xMinYMin", "xMidYMin", "xMaxYMin", "xMinYMid", "xMidYMid", "xMaxYMid", "xMinYMax", "xMidYMax", "xMaxYMax", "invalid",
-        ] {
+        for aspect in ["none", "xMinYMin", "xMidYMin", "xMaxYMin", "xMinYMid", "xMidYMid", "xMaxYMid", "xMinYMax", "xMidYMax", "xMaxYMax", "invalid"]
+        {
             for mode in ["meet", "slice"] {
                 let svg = format!(
                     r#"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160" viewBox="{view_box}" preserveAspectRatio="{aspect} {mode}">

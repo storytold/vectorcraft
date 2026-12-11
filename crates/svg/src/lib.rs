@@ -288,10 +288,11 @@ pub struct ExportOptions {
     /// Embed the native document (passed to [`export_full`]) in `<metadata>` so VectorCraft
     /// reopens the SVG with nothing lost (see [`editing`]). `<metadata>` then also holds the
     /// document's units and ruler guides in a `<vectorcraft:settings>` element, which an import
-    /// of the SVG as plain art (markup outside metadata changed, or the native document cannot
-    /// be read) restores. Pixel documents with no retained guides omit the settings when the root
-    /// reopens in pixels. An artboard export omits guides on other artboards; an all-art export
-    /// restores artboard guides as canvas guides when the document has multiple artboards.
+    /// of the SVG as plain art (edits outside metadata invalidate the native document's hash, or
+    /// the native document cannot be read) restores. Pixel documents with no retained guides omit
+    /// the settings when the root reopens in pixels. An artboard export omits guides on other
+    /// artboards; an all-art export restores artboard guides as canvas guides when the document
+    /// has multiple artboards.
     pub preserve_editing: bool,
     /// Write `<metadata>` with the document's title, format and File Info (Dublin Core).
     pub metadata: bool,
