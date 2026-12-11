@@ -22,6 +22,13 @@ use vectorcraft_engine::cmd::clipboard::{
 use crate::VectorcraftApp;
 use crate::background::{self, Writer};
 
+/// Notify clipboard bookkeeping after a host publishes an editor copy directly.
+/// This carries no output command: the host has already written the clipboard.
+pub fn editor_copy_published(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("clipboard.editor-copy-published"), true));
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
 /// What the system clipboard's text was when the formats of a Copy or Cut were about to be written
 /// or could not be: a later copy in another app changes it.
 type Held = Option<Vec<u8>>;
@@ -871,7 +878,16 @@ impl VectorcraftApp {
     /// dropped, and the system clipboard keeps that copy.
     pub(crate) fn drop_formats_after_egui_copy(&mut self, ctx: &egui::Context) {
         let copied = ctx.output(|o| o.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_))));
+        self.drop_formats_after_direct_editor_copy(ctx);
         if copied {
+            self.drop_unwritten_formats();
+        }
+    }
+
+    /// Consume direct publications before background results or a subsequent paste can use
+    /// an earlier copy. A child viewport may publish after the main window's end of frame.
+    pub(crate) fn drop_formats_after_direct_editor_copy(&mut self, ctx: &egui::Context) {
+        if ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique("clipboard.editor-copy-published"))).unwrap_or(false) {
             self.drop_unwritten_formats();
         }
     }
@@ -894,6 +910,7 @@ impl VectorcraftApp {
     /// text for pastes their text, while the system clipboard still holds them. On the canvas the app does not wait
     /// for them: Paste takes the internal clipboard ([`Self::adopt_system_clipboard`]).
     pub(crate) fn write_formats_before_text_input(&mut self, ctx: &egui::Context) {
+        self.drop_formats_after_direct_editor_copy(ctx);
         if !self.pastes_into_text(ctx) {
             return;
         }

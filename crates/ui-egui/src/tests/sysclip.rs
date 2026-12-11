@@ -462,6 +462,28 @@ fn paste_closed_paths(app: &mut VectorcraftApp, board: &Arc<Mutex<Board>>) -> us
     objects
 }
 
+#[test]
+fn a_direct_editor_copy_replaces_a_failed_art_copy_with_identical_system_text() {
+    for next_tick in [false, true] {
+        let (mut app, board) = app();
+        paste_closed_paths(&mut app, &board);
+        copy_elsewhere(&board, vec![(TEXT, b"foo".to_vec())]);
+        refuse_writes(&board, true);
+        run(&mut app, "edit.copy", json!({}));
+        background::wait_all(&mut app);
+        refuse_writes(&board, false);
+        assert_ne!(app.written_clipboard_text().as_deref(), Some("foo"), "failed art copy substitutes its own text");
+        let ctx = egui::Context::default();
+        crate::sysclip::editor_copy_published(&ctx);
+        if next_tick {
+            app.tick(&ctx);
+        } else {
+            app.drop_formats_after_egui_copy(&ctx);
+        }
+        assert_eq!(app.written_clipboard_text().as_deref(), Some("foo"), "direct Cut owns the same text bytes");
+    }
+}
+
 /// A Copy or Cut whose formats can't be written to the system clipboard (another app holds it
 /// open, or refuses the write) stays what every Paste command takes while nothing else is copied,
 /// also when its formats have no text; the clipboard's older text does not replace it, and a paste

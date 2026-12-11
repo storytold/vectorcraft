@@ -11,20 +11,31 @@ use super::host_services::{CLIPBOARD_KEYS, KeyReceipts};
 #[derive(Default)]
 pub(crate) struct Hooks {
     contexts: Mutex<egui::ViewportIdMap<Context>>,
+    owners: Arc<Mutex<egui::ViewportIdMap<usize>>>,
 }
 
 impl ViewportHooks for Hooks {
-    #[cfg(feature = "wgpu")]
     fn window_created(&self, viewport: ViewportId, window: &Window) {
+        #[cfg(feature = "wgpu")]
         super::window_frame::Hooks.window_created(viewport, window);
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(handle) = handle.as_raw()
+        {
+            self.owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(viewport, handle.hwnd.get() as usize);
+        }
     }
 
     fn window_destroyed(&self, viewport: ViewportId) {
         #[cfg(feature = "wgpu")]
         super::window_frame::Hooks.window_destroyed(viewport);
+        self.owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&viewport);
         let context = self.contexts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&viewport);
         if let Some(ctx) = context {
             super::host_services::forget_clipboard_focus(&ctx, viewport);
+            if self.contexts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
+                ctx.set_text_cut_publisher(None);
+            }
         }
         CLIPBOARD_KEYS.with_borrow_mut(|keys| keys.window_destroyed(viewport));
     }
@@ -39,6 +50,17 @@ impl ViewportHooks for Hooks {
         super::window_frame::Hooks.raw_input(ctx, raw);
         self.contexts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(raw.viewport_id).or_insert_with(|| ctx.clone());
         CLIPBOARD_KEYS.with_borrow_mut(|keys| keys.receive_native(raw, tokens));
+        let owners = Arc::clone(&self.owners);
+        let context = ctx.clone();
+        ctx.set_text_cut_publisher(Some(Arc::new(move |viewport, text| {
+            let owner = owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&viewport).copied();
+            let result = owner
+                .ok_or_else(|| io::Error::other("Missing Windows clipboard owner"))
+                .and_then(|owner| clipboard::publish_editor_clipboard_owner(owner, WindowsClipboardOutput::Text(text)));
+            let success = super::host_services::editor_cut_publication(&context, &result);
+            Publisher.publication_finished(viewport, result);
+            success
+        })));
     }
 
     fn windows_clipboard_publisher(&self) -> Option<Arc<dyn WindowsClipboardPublisher>> {

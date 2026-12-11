@@ -593,6 +593,7 @@ impl VectorcraftApp {
 
     /// [`Self::tick`]'s work.
     fn tick_frame(&mut self, ctx: &egui::Context) {
+        self.drop_formats_after_direct_editor_copy(ctx);
         self.ticked_pass = Some(ctx.cumulative_pass_nr());
         if ctx.current_pass_index() == 0 {
             self.perf.early_events_ms = 0.0;

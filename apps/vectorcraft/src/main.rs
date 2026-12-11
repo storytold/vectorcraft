@@ -1035,7 +1035,7 @@ fn main() -> std::process::ExitCode {
                 load_prefs(&mut app, &settings);
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
                 #[cfg(windows)]
-                ctx.add_plugin(host_services::WindowsClipboardRouting);
+                ctx.add_plugin(host_services::WindowsClipboardRouting::default());
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
                 #[cfg(windows)]
                 host_services::install_clipboard_focus(ctx);

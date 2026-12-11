@@ -13331,7 +13331,9 @@ into a text field or type takes the copy's text, or nothing when the formats hav
 copy only when it changes the clipboard's text, so Paste reads the system clipboard when it held only a picture, or
 nothing that could be read, at the failed write. Once a paste has read the changed text, the older text coming back
 does not restore the copy. While a
-text field or the Type tool has the keyboard, the app waits for them. On Windows, a Paste on the canvas that reads
+text field or the Type tool has the keyboard, the app waits for them. On Windows, editor paste shortcuts read
+Unicode text on a worker and insert it only while the requesting editor retains focus and no later input has changed
+its insertion point. A failed editor Cut keeps the selection and reports the clipboard error. On Windows, a Paste on the canvas that reads
 the system clipboard while another app holds it open pastes nothing, and the status bar says "Couldn't paste from the
 clipboard: the clipboard is busy". Windows carries every format both ways and pastes a bitmap from PNG, else
 from the device-independent bitmap screenshots copy (`CF_DIBV5`, then `CF_DIB`; alpha kept, opaque when it is zero
@@ -13365,7 +13367,7 @@ If the shortcut comes first, Paste uses the existing focus and the click waits f
 When an editor successfully writes text or a picture for Cut or Copy, a deferred plain text paste in the same
 window checks the clipboard identity recorded during that write. If another app replaces that offer before
 the paste reads it, VectorCraft asks you to paste again. A failed or empty write keeps the paste's original offer.
-Starting or queuing a worker paste sets
+Starting or queuing a canvas worker paste sets
 the status bar to "Pasting…". Finishing an earlier paste can clear that message while a later paste remains queued
 or running. If an offer queued for a system read changes outside VectorCraft's reads, the status bar asks you to paste again. This
 includes changes caused by another app requesting a delayed format.

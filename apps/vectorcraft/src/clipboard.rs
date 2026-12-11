@@ -60,12 +60,14 @@ pub fn system_clipboard(window: Option<std::sync::Arc<winit::window::Window>>) -
 }
 
 #[cfg(windows)]
-pub(crate) use win::{capture_native_offer, capture_offer, prepare_shortcut_paste, publish_editor_clipboard, shortcut_text};
+pub(crate) use win::{
+    capture_native_offer, capture_offer, prepare_shortcut_paste, publish_editor_clipboard, publish_editor_clipboard_owner, shortcut_text,
+};
 #[cfg(windows)]
 pub use win::{prepare_paste, written_sequence};
 
 #[cfg(any(windows, test))]
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ClipboardStamp {
     pub(crate) sequence: u32,
     pub(crate) owner: Option<usize>,
@@ -946,7 +948,11 @@ mod win {
         let RawWindowHandle::Win32(handle) = handle.as_raw() else {
             return Err(io::Error::other("Missing Windows clipboard owner"));
         };
-        let owner = handle.hwnd.get() as *mut std::ffi::c_void;
+        publish_editor_clipboard_owner(handle.hwnd.get() as usize, output)
+    }
+
+    pub(crate) fn publish_editor_clipboard_owner(owner: usize, output: WindowsClipboardOutput<'_>) -> io::Result<WindowsClipboardPublication> {
+        let owner = owner as *mut std::ffi::c_void;
         let write_error = |error: clipboard_win::ErrorCode| io::Error::from_raw_os_error(error.raw_code());
         let open_for_write = || {
             let open = OpenClipboard::with_owner(OpenMode::Try, owner).map_err(|error| io::Error::other(error.to_string()))?;
