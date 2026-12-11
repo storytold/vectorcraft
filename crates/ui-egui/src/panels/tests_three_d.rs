@@ -738,6 +738,40 @@ fn graphics(app: &VectorcraftApp) -> Value {
 }
 
 #[test]
+fn effect_menu_materials_opens_and_focuses_the_materials_page() {
+    let (mut app, ctx) = materials_app();
+    ctx.enable_accesskit();
+    let entry = crate::menus::menu_entries(&app)
+        .into_iter()
+        .find(|entry| entry.path == ["Effect", "3D and Materials"] && entry.label == "Materials…")
+        .expect("Materials menu entry");
+    assert!(entry.enabled);
+    let command = entry.command.as_deref().expect("Materials command");
+    let history = undo_len(&app);
+
+    for _ in 0..2 {
+        app.three_d.page = "rotation".into();
+        app.run(command, entry.params.clone()).unwrap();
+        assert!(crate::panel_docking::visible(&app, super::ID));
+        assert_eq!(app.three_d.page, "materials");
+    }
+    named(&controls(&mut app, &ctx), "Add as Single Graphic");
+    assert_eq!(undo_len(&app), history);
+
+    app.run("shape.rectangle", json!({"x": 8, "y": 8, "width": 12, "height": 12})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null})).unwrap();
+    app.three_d.page = "object".into();
+    app.run(command, entry.params.clone()).unwrap();
+    let classic = controls(&mut app, &ctx);
+    named(&classic, "Add as Single Graphic");
+    assert!(!classic.iter().any(|node| node.label() == Some("Roughness")));
+
+    app.ui.screen_mode = 3;
+    assert!(!crate::menus::menu_entries(&app).into_iter().any(|entry| entry.command.as_deref() == Some(command) && entry.enabled));
+    assert!(app.run(command, entry.params).is_err());
+}
+
+#[test]
 fn the_materials_tab_lists_the_graphics_and_maps_one_in_one_undo_step() {
     let (mut app, ctx) = materials_app();
     ctx.enable_accesskit();

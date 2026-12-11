@@ -950,7 +950,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `export` | `{path?, format?, scale?, artboard?, range?, selection?, outlineText?, options?}` | `svg`, `svgz`, `pdf`, `ai` (the PDF-compatible `.ai` that Save writes, which carries the document when every artboard is written in order), `eps`, `dxf`, `emf`, `wmf`, `pict` (a QuickDraw `.pct` picture), `hpgl` (a `.plt` plot file for plotters and cutters), `png`, `jpg`, `webp`, `gif`, `png8` (an indexed `.png`), `tiff`, `bmp`, `tga`, `psd` (layered), `txt` (the document's text), `vectorcraft` or `template` (a native template). The tool's `format` enum and `document.formats` list them, generated from the engine's format table. When `format` is omitted, it comes from the path's extension. PDF and `.ai` write one page per artboard: all of them, or `artboard` (0-based) / `range` (`"1-3, 5"`, 1-based). SVG and SVGZ write one file per chosen artboard. EPS writes one file of the visible art; with `artboard`, `range`, `options.artboards` or `options: {"useArtboards": true}` it writes one file per chosen artboard, after a central file of the visible art when there are two or more, and `useArtboards: false` keeps the one file. Rasters, DXF, EMF, WMF, PICT and HP-GL write one artboard, or one file per chosen artboard with `options: {"useArtboards": true}`. Rasters also take `options: {"rect": [x, y, width, height]}` (page points, y down): that area of the page at the given `ppi`/`scale`, without an artboard and without changing the document; it is refused with `artboard`, `artboards`, `range` or `useArtboards`, with a non-positive or non-finite size, and for non-raster formats. `options` carries more format options (e.g. `{"quality": 80}` for JPEG). `selection: true` exports the selected objects cropped to their bounds (the reply adds their `bounds`, and reports `format` and the encoder's `warnings` as a whole-document export does); `outlineText: true` writes SVG text as paths. Template layers are left out, live effects are kept, and exporting `vectorcraft` never changes the document's path. Without `path` the bytes come back as `dataBase64`. Both backends run the same `document.export` call. |
 | `add_text` | `{text, x?, y?, width?, height?, fit?, fitMinPercent?, path?, mode?, pathEffect?, size?, font?, color?, justify?, vertical?}` | Point type at (x, y) (`justify`: `left`, `center` or `right` starts, centres or ends each line on x); area type with `width`/`height` (`fit`: `none`, `autoHeight`, `shrinkText`, as `text.areaOptions`); or `path` + `mode` (`area`/`onPath`) to flow text in or along a path, with `pathEffect` for type on a path (`rainbow`, `skew`, `3dRibbon`, `stairStep`, `gravity`; SVG export writes type on a path with any effect other than `rainbow` as outlines, with a warning). An invalid effect is rejected before editing. `justify` (also `auto`, `justifyAll`) aligns the paragraphs of every kind, as `text.setStyle` does later. `vertical: true` uses the existing vertical writing mode for every kind (default `false`, horizontal). Returns `{id}`, with `overflow: true` when the text doesn't fit its frame or path. |
 | `apply_effect` | `{effect?, params?, ids?}` | Appends a live effect. Without `effect`, returns the effect catalogue with parameters and defaults. |
-| `pathfinder` | `{operation, ids?}` | `unite`, `minusFront`, `intersect`, `exclude`, `divide`, `trim`, `merge`, `crop`, `outline`, `minusBack`. For a live version, apply the `pathfinder.*` effect to a group (`effect.apply` groups several loose selected objects first). In remote desktop mode, `run_command` and `invoke_menu` can both call `pathfinder.repeat` with `{}`. Successful panel operations, direct `object.pathfinder.*` commands, and `command.batch` steps (including Actions panel playback) set its history. Repeat applies it to the current selection using current Pathfinder Options. Trap, compound-shape edits, live effects and `action.batch` do not set history. With no history it returns "no Pathfinder operation applied yet". |
+| `pathfinder` | `{operation, ids?}` | `unite`, `minusFront`, `intersect`, `exclude`, `divide`, `trim`, `merge`, `crop`, `outline`, `minusBack`. The Pathfinder panel's Unite button also combines overlapping contours of a single path or compound path in one Undo step. For a live version, apply the `pathfinder.*` effect to a group (`effect.apply` groups several loose selected objects first). In remote desktop mode, `run_command` and `invoke_menu` can both call `pathfinder.repeat` with `{}`. Successful panel operations, direct `object.pathfinder.*` commands, and `command.batch` steps (including Actions panel playback) set its history. Repeat applies it to the current selection using current Pathfinder Options. Trap, compound-shape edits, live effects and `action.batch` do not set history. With no history it returns "no Pathfinder operation applied yet". |
 | `transform` | `{ids?, dx?, dy?, rotate?, scale?, scaleX?, scaleY?, reflect?, shear?, origin?, copy?}` | Runs move, rotate, scale, reflect, shear in that order. `rotate` is in degrees counter-clockwise; a positive `shear` moves the top to the right. With `copy`, the first step duplicates. A `scale`, `reflect` or `shear` that its command would refuse returns that error before any step runs; nothing changes and no undo step is recorded. The same holds for a step that is neither a number nor null, a `reflect` that is not a string, a `copy` that is not true or false, and an `origin` that is not two numbers. A null `rotate`, `scale`, `scaleX`, `scaleY`, `shear`, `reflect`, `copy` or `origin` is left out; a null `dx` or `dy` counts as 0, so it still runs the move. |
 | `create_graph` | `{type?, x, y, width, height, csv? \| series?, categories?, rows?}` | The nine Illustrator graph types: column, stacked column, bar, stacked bar, line, area, scatter, pie and radar. An empty CSV cell or a `null` in `rows` is a blank value; a number in straight quotes is a label. Edit later with `graph.setData` / `graph.setType` via `run_command`. `graph.column {design, columnType: vertical\|uniform\|repeating\|sliding, each, fractions: chop\|scale}` draws the columns or bars of the series picked with Group Selection (or `seriesIndexes`, or all of them) with a graph design saved by `graph.design`; with no `design` it returns the series' current design and options. Type in the design that holds a `%` followed by two digits shows each column's value, with at least the first digit's places before the decimal point and the second digit's places after it. |
 | `text_wrap` | `{ids?, offset?, invert?, release?}` | Area type below the objects (same layer) flows around them. A type object in `ids` with another of them above it in its layer is the text to wrap, not a wrap object, so the objects and the type can be selected together. The reply has a `warning` when no area type lies below any of the wrap objects. `offset` is in points, from -1000 to 1000 (default 6). An offset outside that range or not a number, or an `invert` or `release` that is not true or false, is an error and changes nothing; `object.textWrap.make` and `object.textWrap.options` refuse the same values. |
@@ -1965,12 +1965,24 @@ their stop opacity and stop where the shading doesn't extend. Text becomes point
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, and
 every export that draws that type — PDF, EPS, EMF/WMF, raster images, SVG with outlined or embedded fonts — says in
 its `warnings` that it wrote the fallback font) — `textAs: "outlines"` keeps the glyph outlines the file draws instead
-(its embedded fonts, installed or not). In the app, the Import PDF and Place PDF dialogs' Text choice (Editable or
-Outlines) sends `textAs`; for a PDF it starts from the `pdfTextAs` preference and OK keeps the choice there (a
-`.ai` or `.ait` file starts from Editable). Outlines clears
-Import PDF pages as links, and a linked place dims the choice: a linked page shows the file's own text. A PDF that opens
-or is placed embedded without the dialog (one page, or Show Import Options off) takes `pdfTextAs` when its params
-give no `textAs`; a `.ai` or `.ait` file, and an open with `linkPages`, open as their params say. Lines wrapped in a frame (each wrapped line ending in a space, sharing a left
+(its embedded fonts, installed or not). Without `textAs`, `textAsDefault` (`text` or `outlines`) decides the text of
+a PDF that carries neither an editor's copy of its art nor a VectorCraft document and is not opened with `linkPages`
+or placed linked; a `.ai` or `.ait` file, a PDF saved with an editor's copy of its art (which `textAs: "outlines"`
+would open from its PDF content) or with Preserve Editing, an open with `linkPages` and a linked place read `textAs`
+only. `document.open` and `file.place` tell a PDF by its
+content, not its name. In the app, a PDF the user opens or places, and `file.place` run as a command, send the
+`pdfTextAs` preference as `textAsDefault` when no `textAs` is given; `document.open` run as a command does not read
+the preference. The Import PDF and Place PDF dialogs' Text choice (Editable or Outlines) sends `textAs`. It starts
+from the `textAs` a place gives; else a `.ai` or `.ait` file and a PDF saved with an editor's copy of its art or with
+Preserve Editing start from Editable (an encrypted one once it is unlocked), and another PDF starts from the
+`textAsDefault` a place gives, else from `pdfTextAs`. OK keeps a PDF's choice in
+`pdfTextAs` only when it was picked in the dialog or set with `ui.dialog.set`. Outlines clears Import PDF pages as
+links, and a linked place dims the choice: a linked page shows the file's own text. `file.revert` reads a PDF with the
+text choice it was opened with (its `warnings` include the notes of reading the file, as `document.open` gives them),
+until the document is saved; a recovered document keeps that choice. When a PDF read from its PDF content with its
+text as type misses fonts, the app's Missing Fonts dialog says that it can open with its text as outlines, which keep
+the shapes of the fonts it embeds, and names the PDF Text preference (field `pdfOutlines`). A PDF that carries an
+editor's copy of its art or a VectorCraft document, and a document opened with `linkPages`, do not show this line. Lines wrapped in a frame (each wrapped line ending in a space, sharing a left
 edge, font and leading) come back as one area type object, left aligned or justified, where laying it out breaks the
 lines where the file does; a stroke written as each glyph's outline stroked is the type object's stroke; glyphs set
 apart by gaps wider than a space keep their places. Strokes stay live strokes (width, cap, join, miter limit, dash and paint), and
@@ -2584,6 +2596,9 @@ and `rotate` in `object.transformEach`; `ppi` in `object.rasterize`; `width`, `h
 `artboard.rearrange`. A null is read as a key left out. `object.cropImage` refuses a `rect` that is not an array of
 four numbers, such as a string, with `rect must be [x, y, width, height]`; a null `rect` crops to the artboard, as a
 missing one does.
+
+`object.cropImage`, with `trim` or without, refuses a linked image that shows its preview, such as one whose file is
+missing, with `the linked image shows its preview: embed or relink it first`, and changes nothing.
 
 `object.cropImage {ppi}` sets the cropped image's resolution in pixels per inch: the cut pixels are resampled to it,
 and the image keeps the size of the crop box. A `rect` over the whole image with a new `ppi` only resamples the image.
@@ -7867,6 +7882,11 @@ a Redo or a canceled edit that put back an earlier state, if one of those object
 
 ## 3D material
 
+`ui.threeDMaterials {}` (**Effect › 3D and Materials › Materials…**) opens the 3D and Materials
+panel. If the first selected object has a 3D effect, the command brings the Materials page
+forward. Otherwise the panel shows the graphics library and explains how to add a 3D effect. Opening the
+panel makes no document edit. The command is unavailable during Presentation Mode.
+
 Revolve, Extrude & Bevel, Inflate and Rotate take `material`, an object with `roughness` (0..1, default 1) and
 `metallic` (0..1, default 0), the Roughness and Metallic of **Window › 3D and Materials** › Materials › Properties,
 set with `effect.apply` or `effect.setParams` in one undo step. A key left out takes its default. The default
@@ -11637,7 +11657,8 @@ within the display's texture limit; off, placed and embedded bitmaps drawn large
 as a hard-edged square. Both preferences also cover images inside pattern tiles and placed documents. An image marked
 pixelated is never softened.
 `pdfTextAs` (Preferences › File Handling › PDF Text, `text` by default; `text` or `outlines`): what the text of a PDF
-opened or placed embedded from the app becomes when the open or place gives no `textAs` (see `document.open`).
+the user opens or places embedded in the app, or that `file.place` run in the app places embedded, becomes when no
+`textAs` is given: the app sends it as `textAsDefault` (see `document.open`).
 `disableAutoAddDelete` (off by default): on, the Pen no longer adds or deletes an anchor when a click lands on a
 segment or an anchor of a selected path.
 

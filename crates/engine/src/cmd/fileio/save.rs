@@ -14,7 +14,7 @@ use vectorcraft_doc::Document;
 
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, clock_date, cmd, date_param, has_doc, str_param};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, Loaded, encode_all, file_stem, format, format_for_name, load, read_file, with_compression_pref,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, Loaded, encode_all, file_stem, format, format_for_name, read_file, with_compression_pref,
     write_encoded,
 };
 use crate::{DocState, Prefs};
@@ -1253,6 +1253,10 @@ impl SaveJob {
             st.save_artboards = self.snapshot.artboards.iter().map(|a| a.id).collect();
             st.converted = false;
             st.recovered = false;
+            // The document's file is now the one written, by this app: File › Revert reads it as it
+            // opens by default.
+            st.opened_text_as = Default::default();
+            st.opened_from_pdf_content = false;
             if let Some(at) = self.stamped {
                 if Arc::ptr_eq(&st.doc, &self.source) {
                     st.doc = self.snapshot.clone();
@@ -1378,19 +1382,27 @@ fn can_revert(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// File → Revert: read and decode the saved file first (on any failure the document is left as it
-/// is), then replace the document in its tab.
+/// is), then replace the document in its tab. A PDF's text is read as it was when the document
+/// opened (`textAs`).
 fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let index = s.active_index().ok_or(crate::EngineError::NoDocument)?;
     let path = s.doc()?.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
+    let text_as = s.doc()?.opened_text_as;
     let bytes = read_file(&path).map_err(|e| super::access::naming_in_error(e, &path))?;
-    let Loaded { mut doc, native_pdf_compatible, .. } = load(&path, &bytes)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    let opts = super::LoadOptions { text_as, ..Default::default() };
+    let Loaded { mut doc, native_pdf_compatible, format, restored, editing_data, editor_copy, warnings, .. } =
+        super::load_with(&path, &bytes, &opts)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     doc.template = false;
-    // The color management policies apply as when the file is opened.
-    let (notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);
+    // The color management policies apply as when the file is opened, after the notes of reading it.
+    let (policy_notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);
+    let notes: Vec<String> = warnings.into_iter().chain(policy_notes).collect();
     // Back to the saved file: its recovery copy has nothing left to recover.
     let uid = s.doc()?.uid;
     crate::cmd::recovery::forget(s, uid);
     s.replace_document(index, doc);
+    let st = s.doc_mut()?;
+    st.opened_text_as = text_as;
+    st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy;
     if policy_changed {
         s.doc_mut()?.mark_unsaved();
     }
@@ -1517,7 +1529,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Revert",
             ["File"],
             Some("F12"),
-            "{confirmed?: bool (the app's own: it asks first, then runs the command with it)} discard the changes: reload the saved file into the same tab (history cleared; the tab keeps its place and view). Saved, modified documents only; if the file can't be read the document is left as it is → {path, warnings?: the notes of the color management policies of edit.colorSettings, which apply as at document.open}. The app asks first (a confirm dialog) unless confirmed: true",
+            "{confirmed?: bool (the app's own: it asks first, then runs the command with it)} discard the changes: reload the saved file into the same tab (history cleared; the tab keeps its place and view; a PDF's text is read with the text choice it was opened with, until the document is saved). Saved, modified documents only; if the file can't be read the document is left as it is → {path, warnings?: the notes of reading the file, as document.open gives them, then those of the color management policies of edit.colorSettings, which apply as at document.open}. The app asks first (a confirm dialog) unless confirmed: true",
             can_revert,
             revert
         ),
