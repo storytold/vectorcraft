@@ -238,4 +238,4 @@ egui_glow = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a
 egui_extras = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
 egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
 eframe = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
-winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "20c0a89af0e53491cb3d3d2aa6017e6a44d178ee" }
