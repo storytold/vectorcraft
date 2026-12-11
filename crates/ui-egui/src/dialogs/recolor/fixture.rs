@@ -296,9 +296,15 @@ impl Recolor {
         self.fixture.by_label(label)
     }
 
-    /// The open dialogs' rects, from their nodes in the access tree.
-    pub(crate) fn dialog_rects(&self) -> Vec<Rect> {
-        self.fixture.by_role(Role::DIALOG).into_iter().map(|t| t.rect).collect()
+    /// The rect of the one open dialog named `name` in the access tree; `None` when no dialog or
+    /// more than one has that name.
+    pub(crate) fn dialog_rect(&self, name: &str) -> Option<Rect> {
+        let tree = self.fixture.tree();
+        let mut named = self.fixture.by_role(Role::DIALOG).into_iter().filter(|t| tree.name_of(t.node) == Some(name));
+        match (named.next(), named.next()) {
+            (Some(only), None) => Some(only.rect),
+            _ => None,
+        }
     }
 
     /// The slider named `label`: a channel's rail, not the number field that shares its name.

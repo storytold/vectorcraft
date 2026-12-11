@@ -1556,8 +1556,7 @@ fn a_long_library_wraps_inside_the_picker_and_its_last_swatch_picks() {
     right_click(&mut r, at);
     tap(&mut r, "Pick from Swatches");
     let (first, last) = (rect(&r, "Lib 0"), rect(&r, &format!("Lib {}", COUNT - 1)));
-    let dialog =
-        r.dialog_rects().into_iter().filter(|d| d.contains_rect(first)).min_by(|a, b| a.area().total_cmp(&b.area())).expect("the picker's dialog");
+    let dialog = r.dialog_rect("Color Picker").expect("one Color Picker dialog is open");
     let models = rect(&r, "Color Models");
     assert!(dialog.expand(0.5).contains_rect(models), "the Color Models button {models:?} lies inside the picker {dialog:?}");
     assert!(dialog.expand(0.5).contains_rect(last), "the last swatch {last:?} lies inside the picker {dialog:?}");
