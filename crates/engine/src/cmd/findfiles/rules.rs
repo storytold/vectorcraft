@@ -210,9 +210,23 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     }
     let (a, b) = (plain(a.to_path_buf()), plain(b.to_path_buf()));
     match (a.to_str(), b.to_str()) {
-        (Some(a), Some(b)) => Path::new(&a.to_lowercase()) == Path::new(&b.to_lowercase()),
+        (Some(a), Some(b)) => Path::new(&windows_upper(a)) == Path::new(&windows_upper(b)),
         _ => false,
     }
+}
+
+/// `path` with each character in upper case, except those whose upper case is several characters
+/// or is ASCII when they are not (`ı`, `ſ`).
+fn windows_upper(path: &str) -> String {
+    path.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) if c.is_ascii() || !u.is_ascii() => u,
+                _ => c,
+            }
+        })
+        .collect()
 }
 
 /// The Windows path `p` without its `\\?\` prefix, when it has one for a drive or a share: `C:\…`

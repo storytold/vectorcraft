@@ -9814,7 +9814,12 @@ fn attr_commas(s: &str) -> Vec<usize> {
 /// Whether a (whitespace-free) `cfg` predicate holds on `t`: `None` when it depends on something
 /// else (a feature, `debug_assertions`, an unknown key).
 fn cfg_value(p: &str, t: &Target) -> Option<bool> {
-    cfg_expr_value(p, &|atom| target_cfg_value(atom, t))
+    cfg_value_in_build(p, t, true)
+}
+
+/// [`cfg_value`] in a test build, or in the app's when `test` is false.
+fn cfg_value_in_build(p: &str, t: &Target, test: bool) -> Option<bool> {
+    cfg_expr_value(p, &|atom| if atom == "test" { Some(test) } else { target_cfg_value(atom, t) })
 }
 
 /// Evaluate boolean combinations without guessing the values of unknown atoms.
@@ -9957,6 +9962,11 @@ struct CfgSpan {
 /// Every `cfg` attribute in `src` ([`cfg_attrs`]) with the item it covers, read once per file and
 /// queried for each test or declaration with [`cfgs_at`].
 fn cfg_spans(m: &[u8], src: &[u8]) -> Vec<CfgSpan> {
+    cfg_spans_of(m, src, false)
+}
+
+/// [`cfg_spans`], and with `statements` the attributes on statements, each through its `;`.
+fn cfg_spans_of(m: &[u8], src: &[u8], statements: bool) -> Vec<CfgSpan> {
     let mut out = vec![];
     for CfgAttr { pred, at, end, inner } in cfg_attrs(m, src, 0, m.len()) {
         let span = if inner {
@@ -9969,6 +9979,10 @@ fn cfg_spans(m: &[u8], src: &[u8]) -> Vec<CfgSpan> {
             while m[skip_ws(m, after)..].starts_with(b"#[") {
                 let Some(close) = matching(m, skip_ws(m, after) + 1) else { break };
                 after = close + 1;
+            }
+            if statements && let Some(stop) = cfg_statement_end(m, after) {
+                out.push(CfgSpan { pred, at, end, span: (at, stop) });
+                continue;
             }
             let Some(stop) = m[after..].iter().position(|&c| c == b'{' || c == b';').map(|p| p + after) else { continue };
             // A function's signature can hold `;` (`-> [u8; 2]`), so its body is found as `fn_after` finds it.
@@ -9988,6 +10002,29 @@ fn cfg_spans(m: &[u8], src: &[u8]) -> Vec<CfgSpan> {
         out.push(CfgSpan { pred, at, end, span });
     }
     out
+}
+
+/// The `;` that ends the statement at `from`: `None` for a block or an item with a body.
+fn cfg_statement_end(m: &[u8], from: usize) -> Option<usize> {
+    let mut at = skip_ws(m, from);
+    let starts_with = |at: usize, word: &[u8]| m[at..].strip_prefix(word).is_some_and(|rest| rest.first().is_none_or(|&c| !is_ident(c) && c < 0x80));
+    let binding = starts_with(at, b"let");
+    while let Some(&c) = m.get(at) {
+        at = match c {
+            b';' => return Some(at),
+            b')' | b']' | b'}' => return None,
+            b'(' | b'[' => matching(m, at)? + 1,
+            b'{' => {
+                let next = skip_ws(m, matching(m, at)? + 1);
+                if !binding && !matches!(m.get(next), Some(b';' | b'.' | b'?')) && !starts_with(next, b"else") {
+                    return None;
+                }
+                next
+            }
+            _ => at + 1,
+        };
+    }
+    None
 }
 
 /// Whether the files directly in `dir` are crate target roots: `tests`, `benches` or `examples`

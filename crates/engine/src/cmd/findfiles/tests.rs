@@ -686,6 +686,17 @@ fn same_path_compares_names_as_the_system_does() {
 }
 
 #[test]
+fn same_path_compares_single_character_uppercase_forms() {
+    let same = |a: &str, b: &str| same_path(Path::new(a), Path::new(b));
+    assert_eq!(same(r"C:\work\Σ.png", r"C:\work\ς.png"), cfg!(windows));
+    for (a, b) in
+        [(r"C:\work\ß.png", r"C:\work\SS.png"), (r"C:\work\ı.png", r"C:\work\I.png"), (r"C:\work\ſ.png", r"C:\work\S.png")]
+    {
+        assert!(!same(a, b), "{a} and {b}");
+    }
+}
+
+#[test]
 fn same_path_keeps_a_required_verbatim_prefix() {
     let verbatim = Path::new(r"\\?\C:\work\report.ai.");
     let unprefixed = Path::new(r"C:\work\report.ai.");
