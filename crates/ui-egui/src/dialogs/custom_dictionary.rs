@@ -334,6 +334,43 @@ mod tests {
     }
 
     #[test]
+    fn a_dictionary_import_checks_the_combined_draft_limit() {
+        let _dictionary = crate::testing::custom_dictionary();
+        let mut panel = Panel::new(app(), draw);
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        crate::tests_picks::install_files(&mut panel.app(), files.clone());
+        super::open(&mut panel.app()).unwrap();
+        let ctx = panel.app().ui_ctx.clone().unwrap();
+        let original = ctx.data(|data| data.get_temp::<super::Draft>(super::state_id())).unwrap().words;
+        let mut full = original.clone();
+        let mut source = String::new();
+        for i in 0..10_000 {
+            let word = format!("zqvcombined{i:05}");
+            if full.len() < 10_000 && !full.contains(&word) {
+                source.push_str(&word);
+                source.push('\n');
+                full.push(word);
+            }
+        }
+        full.sort();
+        panel.click("Import…");
+        files.answer(Picked::Contents(vec![("words.txt".into(), source.into_bytes())]));
+        crate::file_asks::poll(&mut panel.app());
+        let draft = || ctx.data(|data| data.get_temp::<super::Draft>(super::state_id())).unwrap().words;
+        assert_eq!(draft(), full, "a combined draft at the word limit is accepted in full");
+        panel.click("Import…");
+        files.answer(Picked::Contents(vec![("words.txt".into(), b"zqvcombinedextra\n".to_vec())]));
+        crate::file_asks::poll(&mut panel.app());
+        assert_eq!(draft(), full, "an individually valid import cannot overflow the combined draft");
+        panel.click("Import…");
+        files.answer(Picked::Contents(vec![("words.txt".into(), format!("{}\n", full[0]).into_bytes())]));
+        crate::file_asks::poll(&mut panel.app());
+        assert_eq!(draft(), full, "a duplicate import remains valid at capacity");
+        panel.click("Cancel");
+        assert_eq!(super::dictionary(&mut panel.app()).unwrap(), original, "Cancel discards even a full imported draft");
+    }
+
+    #[test]
     fn a_late_dictionary_import_does_not_change_a_reopened_editor() {
         let _dictionary = crate::testing::custom_dictionary();
         let word = "zqvdictlateimport";

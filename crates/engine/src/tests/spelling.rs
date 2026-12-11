@@ -65,6 +65,56 @@ fn dictionary_import_validates_each_source_before_changing_saved_words() {
 }
 
 #[test]
+fn dictionary_transfers_reject_lists_that_cannot_round_trip_within_the_limits() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let before = craft_proof::user_dictionary();
+    let words: Vec<String> = (0..10_000).map(|i| format!("zqvbound{i:05}")).collect();
+    let exported = run(&mut s, "text.spelling.exportDictionary", json!({ "words": words }));
+    let preview = run(&mut s, "text.spelling.importDictionary", json!({ "data": exported["data"], "preview": true }));
+    assert_eq!(preview["words"], json!(words), "the maximum word count remains readable without losing entries");
+    let mut too_many = words;
+    too_many.push("zqvboundextra".into());
+    let too_large: Vec<String> = (0..10_000).map(|i| format!("zqv{i:05}{}", "é".repeat(56))).collect();
+    for params in [json!({ "words": too_many }), json!({ "words": too_large }), json!({ "words": null }), json!({ "words": ["not one word"] })] {
+        assert!(s.execute("text.spelling.exportDictionary", &params).is_err(), "invalid or oversized drafts cannot produce a partial export");
+    }
+    assert_eq!(craft_proof::user_dictionary(), before, "validation leaves the saved dictionary unchanged");
+}
+
+#[test]
+fn dictionary_transfers_refuse_overflow_of_the_saved_dictionary() {
+    let _guard = dictionary_lock();
+    let mut s = Session::new();
+    let before = craft_proof::user_dictionary();
+    let words: Vec<String> = (0..10_000)
+        .map(|i| format!("zqvsavedbound{i:05}"))
+        .filter(|word| !before.contains(word))
+        .take(10_000usize.saturating_sub(before.len()))
+        .collect();
+    let extra = (0..).map(|i| format!("zqvsavedextra{i}")).find(|word| !before.contains(word)).unwrap();
+    for word in &words {
+        craft_proof::add_word(word);
+    }
+    let full = craft_proof::user_dictionary();
+    let exported = s.execute("text.spelling.exportDictionary", &json!({}));
+    let imported = s.execute("text.spelling.importDictionary", &json!({ "data": format!("{extra}\n") }));
+    let after_import = craft_proof::user_dictionary();
+    craft_proof::add_word(&extra);
+    let oversized = s.execute("text.spelling.exportDictionary", &json!({}));
+    for word in &words {
+        craft_proof::remove_word(word);
+    }
+    craft_proof::remove_word(&extra);
+    assert_eq!(craft_proof::user_dictionary(), before, "the saved dictionary is restored after the capacity checks");
+    let preview = run(&mut s, "text.spelling.importDictionary", json!({ "data": exported.unwrap()["data"], "preview": true }));
+    assert_eq!(preview["words"], json!(full), "the saved dictionary at capacity exports every word");
+    assert!(imported.unwrap_err().to_string().contains("more than"), "a valid input cannot overflow the saved dictionary");
+    assert_eq!(after_import, full, "a rejected merge leaves every saved word intact");
+    assert!(oversized.unwrap_err().to_string().contains("too many words"), "an oversized saved dictionary cannot produce a partial export");
+}
+
+#[test]
 fn importing_a_dictionary_merges_words_only_after_a_validated_preview() {
     let _guard = dictionary_lock();
     let mut s = Session::new();
