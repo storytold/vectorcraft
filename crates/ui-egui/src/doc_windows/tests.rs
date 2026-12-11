@@ -804,8 +804,14 @@ fn a_floating_os_window_moves_by_the_room_past_its_tab() {
             let mut commands = std::mem::take(&mut host.borrow_mut().commands);
             commands.extend(out.viewport_output.values().flat_map(|v| v.commands.iter().cloned()));
             assert_eq!(commands.contains(&egui::ViewportCommand::StartDrag), starts_move, "{os:?}: press at {at:?}: {commands:?}");
-            host.borrow_mut().events = vec![button(at, false)];
-            frame(&mut app, &ctx, vec![]);
+            for events in [vec![button(at, false)], vec![]] {
+                host.borrow_mut().commands.clear();
+                host.borrow_mut().events = events;
+                let out = run_frame(&mut app, &ctx, vec![]);
+                let mut ended = std::mem::take(&mut host.borrow_mut().commands);
+                ended.extend(out.viewport_output.values().flat_map(|v| v.commands.iter().cloned()));
+                assert!(!ended.contains(&egui::ViewportCommand::StartDrag), "{os:?}: release or idle after {at:?}: {ended:?}");
+            }
         }
         let commands = drag_in_window(&mut app, &ctx, &host, room);
         assert!(commands.contains(&egui::ViewportCommand::StartDrag), "{os:?}: the drag of the room moves the window: {commands:?}");
