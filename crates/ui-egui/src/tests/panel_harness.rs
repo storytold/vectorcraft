@@ -514,6 +514,11 @@ impl Panel {
         self.fixture.texts().iter().filter(|t| t.text == text).map(|t| t.clip).collect()
     }
 
+    /// Whether the latest frame painted `text` cut short with an ellipsis in any of its runs.
+    pub(crate) fn elided(&self, text: &str) -> bool {
+        self.fixture.texts().iter().any(|t| t.text == text && t.elided)
+    }
+
     /// Where the control of `role` named `name` is, where nodes of other roles share the name.
     pub(crate) fn rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Rect {
         self.look_role(name, role).rect
