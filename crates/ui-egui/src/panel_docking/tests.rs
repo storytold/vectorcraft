@@ -1239,6 +1239,28 @@ impl Harness {
         self.focused_node().is_some_and(|node| node.role() == Role::Tab && !node.label().is_some_and(|l| l.starts_with("Untitled")))
             || self.focused_node().is_some_and(|node| node.role() == Role::TabList && node.label() == Some("Panels"))
     }
+
+    /// A point on the empty part of the body of the group whose tab strip is `strip`: halfway between the lowest
+    /// control the body shows and the body's bottom edge, where a press reaches the group and no control.
+    fn empty_body_point(&self, strip: Rect) -> Pos2 {
+        use egui::accesskit::Role;
+        let bounds =
+            |node: &egui::accesskit::Node| node.bounds().map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)));
+        let under_strip = |r: &Rect| r.top() >= strip.bottom() - 0.5 && r.left() < strip.right() && r.right() > strip.left();
+        let groups: Vec<Rect> =
+            self.nodes.iter().filter(|(_, n)| n.role() == Role::Group).filter_map(|(_, n)| bounds(n)).filter(under_strip).collect();
+        let top = groups.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+        let body = groups.iter().filter(|r| r.top() - top < 0.5).copied().max_by(|a, b| a.height().total_cmp(&b.height())).expect("the group's body");
+        let lowest = self
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| bounds(n))
+            .filter(|r| body.contains_rect(*r) && r.height() < body.height() - 1.0)
+            .map(|r| r.bottom())
+            .fold(body.top(), f32::max);
+        assert!(lowest < body.bottom() - 1.0, "the group's body has room under its controls: {body:?}, lowest control ends at {lowest}");
+        pos2(body.center().x, (lowest + body.bottom()) / 2.0)
+    }
 }
 
 /// The tabs of a docked group that does not fit them are reached from the keyboard through the strip's More tabs menu:
@@ -1269,7 +1291,7 @@ fn the_overflow_menu_of_a_docked_group_is_reached_and_used_from_the_keyboard() {
 
     // A press inside the group gives its strip key focus; Shift+Tab leaves the strip and Tab comes back to it.
     let strip = h.named("Panels", Role::TabList).expect("the group's tab strip");
-    h.click(pos2(strip.center().x, strip.bottom() + 25.0));
+    h.click(h.empty_body_point(strip));
     assert!(h.strip_has_focus(), "a press in the group focuses its strip: {:?}", h.focused_node().map(|n| (n.role(), n.label())));
     h.press(Key::Tab, Modifiers::SHIFT);
     assert!(!h.strip_has_focus(), "Shift+Tab moves the focus off the strip");
@@ -1327,7 +1349,7 @@ fn a_panel_picked_from_more_tabs_takes_the_strips_keyboard_focus() {
     let focused_tab = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::Tab).and_then(|node| node.label()).map(str::to_owned);
     let menu_focus = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::MenuItem).and_then(|node| node.label()).map(str::to_owned);
     let strip = h.named("Panels", Role::TabList).expect("the group's tab strip");
-    h.click(pos2(strip.center().x, strip.bottom() + 25.0));
+    h.click(h.empty_body_point(strip));
     assert!(h.strip_has_focus(), "a press in the group focuses its strip");
 
     h.press(Key::ArrowDown, Modifiers::ALT);
@@ -1365,7 +1387,7 @@ fn a_panel_picked_from_more_tabs_takes_the_strips_keyboard_focus() {
 fn a_key_a_panel_control_takes_rebuilds_the_menus() {
     let mut h = Harness::new();
     let strip = h.named("Panels", egui::accesskit::Role::TabList).expect("a group's tab strip");
-    h.click(pos2(strip.center().x, strip.bottom() + 25.0));
+    h.click(h.empty_body_point(strip));
     assert!(h.strip_has_focus(), "a press in the group focuses its strip");
     let before = h.app.menus.rebuilds;
     h.press(egui::Key::F20, egui::Modifiers::NONE);

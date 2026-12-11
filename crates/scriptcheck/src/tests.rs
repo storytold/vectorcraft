@@ -60,6 +60,12 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("e4x", "for each (var v in list) {}", "for (var k in list) {}"),
     ("e4x", "default xml namespace = ns;", "var namespace = ns;"),
     ("externalObject", "var lib = new ExternalObject('lib:' + name);", "var lib = new External(name);"),
+    ("externalObject", "var lib = new ExternalObject('lib:other');", "var lib = new ExternalObject('lib:AdobeXMPScript');"),
+    ("externalObject", "var lib = new ExternalObject('lib:AdobeXMPScript', 1);", "var lib = new ExternalObject(\"lib:AdobeXMPScript\");"),
+    ("externalObject", "var make = ExternalObject;", "var ok = ExternalObject.search('lib:x');"),
+    ("externalObject.xmp", "var lib = new ExternalObject('lib:AdobeXMPScript');", "var lib = new ExternalObject('lib:AdobeXMPScriptX');"),
+    ("externalObject.xmp", "if (!ExternalObject.AdobeXMPScript) {}", "if (!External.AdobeXMPScript) {}"),
+    ("externalObject.xmp", "var ok = ExternalObject['search']('lib:x');", "var ok = ExternalObject['call'](o, 'lib:x');"),
     ("file.dialog", "var f = File.openDialog('Pick');", "var f = picker.openDialog('Pick');"),
     ("file.dialog", "var d = Folder.selectDialog();", "var d = Folder.select();"),
     ("file.dialog", "var f = target.saveDlg('Save');", "var f = target.save('Save');"),
@@ -108,7 +114,79 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("unitValue", "var u = new UnitValue(1, 'in');", "var u = units.UnitValue;"),
     ("xml", "var x = new XML(s);", "var x = new Xml(s);"),
     ("xmp", "var m = new XMPMeta();", "var m = new Meta();"),
+    ("xmp", "var ns = XMPConst.NS_DC;", "var f = new XMPFile(p, 0, 0);"),
+    ("xmp.file", "var f = new XMPFile(p, 0, 0);", "var m = new XMPMeta();"),
+    ("xmp.other", "var d = new XMPDateTime();", "var m = new XMPMeta();"),
+    ("xmp.other", "var s = XMPUtils.catenateArrayItems(m, ns, 'a');", "var s = Utils.catenateArrayItems(m, ns, 'a');"),
 ];
+
+#[test]
+fn a_script_that_loads_the_xmp_library_needs_no_native_code() {
+    let r = report(concat!(
+        "if (ExternalObject.AdobeXMPScript == undefined) {\n",
+        "    ExternalObject.AdobeXMPScript = new ExternalObject('lib:AdobeXMPScript');\n",
+        "}\n",
+        "var m = new XMPMeta();\n",
+        "m.setProperty(XMPConst.NS_DC, 'title', 'T');\n",
+    ));
+    assert_eq!(feature(&r, "externalObject.xmp").map(|f| f.lines.as_slice()), Some(&[1, 2][..]), "{:?}", r.features);
+    assert_eq!(feature(&r, "xmp").map(|f| f.lines.as_slice()), Some(&[4, 5][..]), "{:?}", r.features);
+    assert!(feature(&r, "externalObject").is_none(), "{:?}", r.features);
+    assert_eq!(r.needs, [Need::Language]);
+    assert!(r.outside.is_empty(), "{:?}", r.outside);
+}
+
+#[test]
+fn any_other_use_of_external_object_needs_native_code() {
+    for src in [
+        "var lib = new ExternalObject('lib:Other');",
+        "var lib = new ExternalObject(name);",
+        "var lib = new ExternalObject('lib:AdobeXMPScript' + v);",
+        "var lib = new ExternalObject;",
+        "var t = typeof ExternalObject;",
+        "ExternalObject",
+        "var lib = ExternalObject.call(o, 'lib:Other');",
+        "var lib = ExternalObject.apply(o, ['lib:Other']);",
+        "var make = ExternalObject.bind(o);",
+        "var make = ExternalObject.prototype.constructor;",
+        "var lib = ExternalObject['call'](o, 'lib:Other');",
+        "var make = ExternalObject.valueOf(); new make('lib:Other');",
+        "var make = ExternalObject['valueOf']();",
+        "var b = ExternalObject['propertyIsEnumerable']('x');",
+        "var b = ExternalObject['value\\u004Ff']();",
+        "var v = ExternalObject[k];",
+        "var v = ExternalObject.",
+    ] {
+        let r = report(src);
+        assert!(feature(&r, "externalObject").is_some(), "{src}: {:?}", r.features);
+        assert!(feature(&r, "externalObject.xmp").is_none(), "{src}: {:?}", r.features);
+        assert!(r.needs.contains(&Need::HostOnly), "{src}: {:?}", r.needs);
+        assert!(r.outside.iter().any(|o| o.id == "nativeCode"), "{src}: {:?}", r.outside);
+    }
+}
+
+#[test]
+fn inherited_extendscript_external_members_keep_the_native_classification() {
+    for src in [
+        "ExternalObject.toSource();",
+        "ExternalObject['toSource']();",
+        "ExternalObject['to\\u0053ource']();",
+        "ExternalObject.reflect.properties;",
+        "ExternalObject['reflect'].properties;",
+        "ExternalObject['refl\\u0065ct'].properties;",
+    ] {
+        let r = report(src);
+        assert_eq!(feature(&r, "externalObject").map(|f| f.lines.as_slice()), Some(&[1][..]), "{src}: {:?}", r.features);
+        assert!(feature(&r, "externalObject.xmp").is_none(), "{src}: {:?}", r.features);
+        assert!(r.needs.contains(&Need::HostOnly), "{src}: {:?}", r.needs);
+        assert!(r.outside.iter().any(|o| o.id == "nativeCode"), "{src}: {:?}", r.outside);
+        let next = report("ExternalObject.search;\nExternalObject.AdobeXMPScript;");
+        assert_eq!(feature(&next, "externalObject.xmp").map(|f| f.lines.as_slice()), Some(&[1, 2][..]), "{:?}", next.features);
+        assert!(feature(&next, "externalObject").is_none(), "{:?}", next.features);
+        assert!(!next.needs.contains(&Need::HostOnly), "{:?}", next.needs);
+        assert!(!next.outside.iter().any(|o| o.id == "nativeCode"), "{:?}", next.outside);
+    }
+}
 
 #[test]
 fn each_feature_is_found_where_it_is_and_nowhere_else() {

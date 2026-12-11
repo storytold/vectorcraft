@@ -122,26 +122,69 @@ fn restore_main_window(
     legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>,
     wayland: bool,
 ) {
-    use craft::behavior::placement::{Defaults, Placement, place};
-    use winit::dpi::{LogicalSize, PhysicalPosition};
+    use winit::dpi::LogicalSize;
 
     let home = home_monitor(window, monitors);
+    let plan = restore_plan(window.scale_factor() as f32, monitors, home, store, legacy, wayland, craft::host::target::Os::current());
+    if let Some(position) = plan.position {
+        window.set_outer_position(position);
+    }
+    let [width, height] = plan.size;
+    let _ = window.request_inner_size(LogicalSize::new(width, height));
+    if plan.maximized {
+        window.set_maximized(true);
+    }
+}
+
+/// What [`restore_main_window`] does to the opened window, in this order: move it to `position` when one is known,
+/// give it `size` in points, then maximize it when `maximized` is set.
+#[derive(Debug)]
+struct RestorePlan {
+    position: Option<winit::dpi::Position>,
+    size: [f32; 2],
+    maximized: bool,
+}
+
+/// The main window's saved placement, else the one an earlier version saved (`legacy`, read at the window's `scale`),
+/// else the defaults, fitted to `monitors` with `home` as the display the window opened on. The position is in the
+/// space the window system on `os` moves windows in.
+fn restore_plan(
+    scale: f32,
+    monitors: &[craft::behavior::Monitor],
+    home: Option<usize>,
+    store: &Store,
+    legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>,
+    wayland: bool,
+    os: craft::host::target::Os,
+) -> RestorePlan {
+    use craft::behavior::placement::{Defaults, Placement, place};
+
     let defaults = Defaults::new(DEFAULT_SIZE, MIN_SIZE).with_no_position(wayland);
     let saved = store.get(craft::window::restore::MAIN).or_else(|| {
         let old = legacy?;
-        let mut placement = Placement::new(old.size, window.scale_factor() as f32);
+        let mut placement = Placement::new(old.size, scale);
         placement.position_px = old.pos;
         placement.maximized = old.maximized;
         placement.repaired()
     });
     let placement = place(saved.as_ref(), monitors, home, &defaults);
-    if let Some([x, y]) = placement.position_px {
-        window.set_outer_position(PhysicalPosition::new(x, y));
-    }
-    let [width, height] = placement.normal.size;
-    let _ = window.request_inner_size(LogicalSize::new(width, height));
-    if placement.maximized {
-        window.set_maximized(true);
+    RestorePlan { position: outer_position(&placement, os), size: placement.normal.size, maximized: placement.maximized }
+}
+
+/// The saved outer top-left corner of `placement` in the space the window system on `os` moves windows in: desktop
+/// points on macOS, desktop pixels elsewhere. `None` when no position is saved, or when the framework gives the
+/// position in a space this version does not know, which is logged.
+fn outer_position(placement: &craft::behavior::placement::Placement, os: craft::host::target::Os) -> Option<winit::dpi::Position> {
+    use craft::behavior::placement::OuterPosition;
+    use winit::dpi::{LogicalPosition, PhysicalPosition};
+
+    match placement.outer_position(os)? {
+        OuterPosition::Points([x, y]) => Some(LogicalPosition::new(x, y).into()),
+        OuterPosition::Pixels([x, y]) => Some(PhysicalPosition::new(x, y).into()),
+        other => {
+            log::warn!("the saved window position {other:?} is in a space this version cannot move windows in");
+            None
+        }
     }
 }
 
@@ -623,6 +666,22 @@ fn finish_pending_update(nightly: bool) {
     }
 }
 
+/// macOS: queues the files an earlier start was asked to open before it started this one on
+/// another renderer. Returns the error when they could not be read, for the window to report.
+#[cfg(all(target_os = "macos", feature = "wgpu"))]
+fn queue_open_handoff() -> Option<String> {
+    match gpu::take_open_handoff() {
+        Ok(paths) => {
+            open_documents::queue(paths);
+            None
+        }
+        Err(e) => {
+            log::warn!("the files the earlier start was asked to open could not be read ({e}): they won't open");
+            Some(e)
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
     // A copy of this program started with `--dwg-worker` alone converts one DWG drawing and exits,
     // before the launch profile, the logger or any window.
@@ -783,10 +842,10 @@ fn main() -> std::process::ExitCode {
     // framework decides the frame for that backend, from the platform, `VECTORCRAFT_TITLEBAR` and
     // Preferences › User Interface › System Title Bar.
     let shell_info = desktop_shell_info(Backend::from_env(), forced_to_x11);
-    // On Wayland with no cursor theme, the system pointer stays and no tool cursor is painted
-    // beside it (#2450, #5311).
+    // On Wayland with no cursor theme and no cursor-shape protocol, the system pointer stays and no
+    // tool cursor is painted beside it (#2450, #5311, #11557).
     let wayland = shell_info.backend == Backend::Wayland;
-    let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing);
+    let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing, cursor_theme::compositor_draws_shapes);
     let shell_info = shell_info.caps(caps);
     let titlebar_pref =
         if engine_pref("systemTitleBar").and_then(|v| v.as_bool()).unwrap_or(false) { TitleBarPref::System } else { TitleBarPref::Integrated };
@@ -893,16 +952,7 @@ fn main() -> std::process::ExitCode {
     open_documents::install();
     // Those an earlier start was asked to open before it started this one on another renderer.
     #[cfg(all(target_os = "macos", feature = "wgpu"))]
-    let handoff_error = match gpu::take_open_handoff() {
-        Ok(paths) => {
-            open_documents::queue(paths);
-            None
-        }
-        Err(e) => {
-            log::warn!("the files the earlier start was asked to open could not be read ({e}): they won't open");
-            Some(e)
-        }
-    };
+    let handoff_error = queue_open_handoff();
     #[cfg(feature = "wgpu")]
     let created = startup.clone();
     // For the hang report (`hang_watch`).

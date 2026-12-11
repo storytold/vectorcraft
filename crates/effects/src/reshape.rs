@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_doc::live::Hooks;
+use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, ImageObject, Node, NodeId, NodeKind};
 
 use crate::{Budget, GeomContext, OutlineHook, apply_one, is_geometry, merged_params};
@@ -1272,11 +1273,16 @@ fn as_art_opts(
             };
             let mut image = Node::new(n.id, n.kind.clone());
             // Its pixels draw as the image's do: colorized by a grayscale image's fill color,
-            // smoothed or not, with its color mask's masked pixels, and distorted.
+            // smoothed or not, with its color mask's masked pixels, and distorted. Its color
+            // overprints only when every fill and stroke that draws overprints too, as it does
+            // while they are the image's own rows.
             {
                 let mut e = image.extras_mut();
                 e.colorize = n.extras().colorize.clone();
-                e.colorize_overprint = n.extras().colorize_overprint;
+                e.colorize_overprint = n.extras().colorize_overprint && {
+                    let discard_white = paint_doc.map_or_else(|| DiscardWhite::new(false), DiscardWhite::of);
+                    image_rows_overprint(n, &discard_white)
+                };
                 e.colorize_opaque = n.extras().colorize_opaque;
                 e.pixelated = n.extras().pixelated;
                 e.color_mask = n.extras().color_mask.clone();

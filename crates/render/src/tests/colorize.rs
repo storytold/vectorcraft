@@ -254,7 +254,7 @@ fn kept_images_only_draw_the_colorized_pixels() {
     assert!(px[2] >= 250 && px[0] <= 5 && px[1] <= 5, "blue, got {px:?}");
 }
 
-/// Drawn as ink amounts (CMYK exports, CMYK documents that show transparency), a colorized image
+/// Drawn as ink amounts (CMYK exports, CMYK documents), a colorized image
 /// keeps its color's own inks, as a fill of that color does.
 #[test]
 fn ink_planes_keep_the_colors_own_inks() {

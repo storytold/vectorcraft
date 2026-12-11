@@ -41,7 +41,7 @@ pub(super) fn head(name: &str, art: &Node) -> Option<CustomArrowhead> {
         return None;
     }
     let refs: Vec<(&PathData, FillRule)> = parts.shapes.iter().map(|(p, r)| (p, *r)).collect();
-    let area = vectorcraft_pathops::try_unite_all(&refs).ok()?;
+    let area = craft_pathops::try_unite_all(&refs).ok()?;
     let b = area.bounds().filter(|b| b.is_finite() && b.height() > 1e-9)?;
     let tip = b.x1;
     // Head units: x back from the tip, y across to the right of the way the head points (down).

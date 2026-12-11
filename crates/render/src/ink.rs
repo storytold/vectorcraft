@@ -3,18 +3,21 @@
 //! In a CMYK document blend modes and opacity composite inks, not screen colours: Multiply of cyan
 //! over magenta prints both inks (blue, C100 M100 through the CMYK profile), where screen RGB would
 //! give the product of the two display colours. The renderer composites additive values, so a CMYK
-//! document that shows transparency is drawn twice, once per ink plane
+//! document is drawn twice, once per ink plane
 //! ([`vectorcraft_color::blend::cmyk_planes`]): every colour painted as its complemented C, M and
 //! Y ([`Ink::Cmy`]), then as its complemented K, a grey ([`Ink::K`]). Blend modes, opacity,
 //! groups, knockouts and effects composite the planes exactly as they composite RGB, which is CMYK
 //! blending. [`compose`] reads each pixel's inks back and shows them through the working CMYK
 //! profile (a cached 4-D lookup table). Opacity masks keep taking their luminance from screen
 //! colours; RGB colours and placed images are separated into the working CMYK space first.
+//! Rich Black adds a coverage pass for eligible vector black. Image pixels paint no eligibility,
+//! so identical inks from a placed image keep their profile color, including under transparency.
 //!
-//! RGB documents, and CMYK documents without transparency, draw screen colours ([`Ink::Display`]).
-//! A proof that preserves the colors' numbers draws each screen colour as the proof shows it
-//! ([`Ink::Proofed`]); a CMYK document that blends in CMYK keeps its ink planes, and [`compose`]
-//! shows their inks through the proof.
+//! A CMYK document is drawn by ink planes whether or not it shows transparency, so unrelated art
+//! cannot switch a color between screen rendering and ink composition. RGB documents, and CMYK documents
+//! in Outline view or Separations Preview, draw screen colours ([`Ink::Display`]). A proof that
+//! preserves the colors' numbers draws each screen colour as the proof shows it ([`Ink::Proofed`]);
+//! a CMYK document keeps its ink planes, and [`compose`] shows their inks through the proof.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -45,6 +48,8 @@ pub(crate) enum Ink {
     K,
     /// Screen colours, with pure CMYK black as RGB black ([`RenderOptions::rich_black`]).
     RichBlack,
+    /// Complemented coverage of eligible vector black; images paint white with their alpha.
+    BlackCoverage,
     /// Source-color adjustment before the display/ink conversion. Float bits keep cache keys exact.
     Darkened(InkSpace, u32, bool),
     /// Screen colours as a proof that preserves the colors' numbers shows them
@@ -59,6 +64,8 @@ pub(crate) enum InkSpace {
     Cmy,
     K,
     RichBlack,
+    /// Complemented coverage of eligible vector black; images paint white with their alpha.
+    BlackCoverage,
     Proofed(u32),
 }
 
@@ -130,6 +137,7 @@ impl Ink {
             Self::Darkened(InkSpace::Cmy, _, _) => Self::Cmy,
             Self::Darkened(InkSpace::K, _, _) => Self::K,
             Self::Darkened(InkSpace::RichBlack, _, _) => Self::RichBlack,
+            Self::Darkened(InkSpace::BlackCoverage, _, _) => Self::BlackCoverage,
             Self::Darkened(InkSpace::Proofed(n), _, _) => Self::Proofed(n),
             other => other,
         }
@@ -140,6 +148,7 @@ impl Ink {
             Self::Cmy => 1,
             Self::K => 2,
             Self::RichBlack => 3,
+            Self::BlackCoverage => 4,
             _ => 0,
         }
     }
@@ -171,6 +180,7 @@ impl Ink {
             Self::Cmy => InkSpace::Cmy,
             Self::K => InkSpace::K,
             Self::RichBlack => InkSpace::RichBlack,
+            Self::BlackCoverage => InkSpace::BlackCoverage,
             Self::Proofed(n) => InkSpace::Proofed(n),
             _ => InkSpace::Display,
         };
@@ -226,6 +236,13 @@ impl Ink {
         }
         match (self, *c) {
             (Ink::RichBlack, Color::Cmyk { c, m, y, k }) if is_pure_black([c, m, y, k]) => [0.0; 3],
+            (Ink::BlackCoverage, _) => {
+                if is_pure_black(inks(c)) {
+                    [0.0; 3]
+                } else {
+                    [1.0; 3]
+                }
+            }
             (Ink::Display | Ink::RichBlack, _) => c.to_rgb(),
             (Ink::Proofed(n), _) => proofed_rgb(n, c),
             _ => self.plane(inks(c)),
@@ -255,6 +272,7 @@ impl Ink {
 
     pub(crate) fn fixed8(self, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
         match self.base() {
+            Ink::BlackCoverage => [255, 255, 255, a],
             Ink::Display | Ink::RichBlack | Ink::Proofed(_) => [r, g, b, a],
             _ => {
                 let lab = lab::srgb_to_lab([r, g, b].map(|v| v as f32 / 255.0));
@@ -279,37 +297,11 @@ fn is_pure_black([c, m, y, k]: [f32; 4]) -> bool {
 }
 
 impl Renderer {
-    /// Whether `doc` is drawn by ink planes: a CMYK document that shows transparency or holds an
-    /// opaque colorized image ([`vectorcraft_doc::Node::colorize_opaque`], whose tints mix with
-    /// paper in its inks), unless drawn in Outline view or Separations Preview (which paints plates).
-    pub(crate) fn blends_in_cmyk(&mut self, doc: &Document, opts: &RenderOptions) -> bool {
-        doc.color_mode == ColorMode::Cmyk
-            && !opts.outline
-            && opts.proof.as_ref().is_none_or(|p| p.separations.is_none())
-            && self.shows_transparency(doc)
+    /// Whether `doc` is drawn by ink planes: a CMYK document, with or without transparency, unless
+    /// drawn in Outline view or Separations Preview (which paints plates).
+    pub(crate) fn blends_in_cmyk(doc: &Document, opts: &RenderOptions) -> bool {
+        doc.color_mode == ColorMode::Cmyk && !opts.outline && opts.proof.as_ref().is_none_or(|p| p.separations.is_none())
     }
-
-    /// Whether `doc`'s layers, symbol art or pattern art show transparency
-    /// ([`vectorcraft_doc::Node::shows_transparency`]) or hold an opaque colorized image. The
-    /// answer is kept with that art (see [`Self::transparency`]) and found again only when the
-    /// document holds other art.
-    fn shows_transparency(&mut self, doc: &Document) -> bool {
-        let art = || doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
-        if let Some((held, shows)) = &self.transparency
-            && held.len() == art().count()
-            && held.iter().zip(art()).all(|(h, a)| std::ptr::eq(h.as_ptr(), Arc::as_ptr(a)))
-        {
-            return *shows;
-        }
-        let shows = art().any(|a| a.shows_transparency() || holds_opaque_colorized(a));
-        self.transparency = Some((art().map(Arc::downgrade).collect(), shows));
-        shows
-    }
-}
-
-/// Whether `n` is or holds a shown opaque colorized image ([`vectorcraft_doc::Node::colorize_opaque`]).
-fn holds_opaque_colorized(n: &vectorcraft_doc::Node) -> bool {
-    n.visible && (n.colorize_opaque() || n.children().is_some_and(|ch| ch.iter().any(|c| holds_opaque_colorized(c))))
 }
 
 /// The inks of `c` in the working CMYK space: CMYK as it is, grey as black ink, RGB and Lab
@@ -432,15 +424,26 @@ fn proofed_lut(proof: &vectorcraft_color::cms::ProofSetup) -> Arc<InkLut> {
 /// [`compose`] puts at least this many pixels in each band but the last.
 const BAND_PIXELS: usize = 1 << 16;
 
+/// Proofs preserve their device's black instead of substituting vector black.
+pub(crate) fn needs_black_coverage(opts: &RenderOptions) -> bool {
+    opts.rich_black && crate::proof::preserving(opts).is_none()
+}
+
+/// The coverage pass paints complemented eligibility, with the same alpha and compositing as
+/// the artwork: black for vector paints with pure black ink, white for other paints and all image pixels.
+pub(crate) fn black_coverage(pixels: &[u8]) -> Vec<u8> {
+    pixels.as_chunks::<4>().0.iter().map(|p| p[3].saturating_sub(p[0])).collect()
+}
+
 /// The picture of a CMYK document from its ink planes (premultiplied RGBA8 drawn with
 /// [`Ink::Cmy`] and [`Ink::K`]): each pixel's inks shown through the working CMYK profile (pure
-/// black as RGB black with [`RenderOptions::rich_black`]). Where only the `background` of `opts`
+/// vector black as RGB black with [`RenderOptions::rich_black`]). Where only the `background` of `opts`
 /// shows it keeps its exact screen colour. The pixels are split into bands of one size (the last can
 /// be smaller): `threads` of them, or one per [`BAND_PIXELS`] pixels in the frame when that makes
 /// fewer, and at least one. This thread composes the first band, and a thread of its own composes
 /// each other band (this thread does when that one can't start). Returns the picture and the number
 /// of threads that composed it.
-pub(crate) fn compose(cmy: &[u8], k: &[u8], opts: &RenderOptions, threads: u16) -> (Vec<u8>, usize) {
+pub(crate) fn compose(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, threads: u16) -> (Vec<u8>, usize) {
     // With a proof that preserves the numbers, the inks show as the proof's device shows them,
     // and the background as it shows white paper.
     let lut = match crate::proof::preserving(opts) {
@@ -452,10 +455,12 @@ pub(crate) fn compose(cmy: &[u8], k: &[u8], opts: &RenderOptions, threads: u16) 
     let pixels = out.len() / 4;
     let bands = (pixels / BAND_PIXELS).clamp(1, usize::from(threads).max(1));
     // A proof shows its device's black, not Appearance of Black's rich black.
-    let rich_black = opts.rich_black && crate::proof::preserving(opts).is_none();
-    let band = |o: &mut [u8], p: &[u8], q: &[u8]| compose_band(o, p, q, &lut, bg, rich_black);
+    let rich_black = needs_black_coverage(opts);
+    let band = |o: &mut [u8], p: &[u8], q: &[u8], offset: usize| {
+        compose_band(o, p, q, &lut, bg, if rich_black { rich.get(offset..).unwrap_or_default() } else { &[] });
+    };
     if bands == 1 {
-        band(&mut out, cmy, k);
+        band(&mut out, cmy, k, 0);
         return (out, 1);
     }
     let size = pixels.div_ceil(bands).max(1) * 4;
@@ -465,20 +470,20 @@ pub(crate) fn compose(cmy: &[u8], k: &[u8], opts: &RenderOptions, threads: u16) 
         let first = parts.next();
         let mut used = 1;
         for (i, ((o, p), q)) in parts {
-            match std::thread::Builder::new().spawn_scoped(s, move || band(o, p, q)) {
+            match std::thread::Builder::new().spawn_scoped(s, move || band(o, p, q, i * size / 4)) {
                 Ok(_) => used += 1,
                 Err(_) => unstarted.push(i),
             }
         }
         if let Some((_, ((o, p), q))) = first {
-            band(o, p, q);
+            band(o, p, q, 0);
         }
         used
     });
     for at in unstarted.into_iter().map(|i| i * size) {
         let end = (at + size).min(out.len());
         if let (Some(o), Some(p), Some(q)) = (out.get_mut(at..end), cmy.get(at..end), k.get(at..end)) {
-            band(o, p, q);
+            band(o, p, q, at / 4);
         }
     }
     (out, used)
@@ -486,20 +491,22 @@ pub(crate) fn compose(cmy: &[u8], k: &[u8], opts: &RenderOptions, threads: u16) 
 
 /// [`compose`] for one band: the pixels of `cmy` and `k` into `out`. `bg` is the background as
 /// the [`Ink::Cmy`] and [`Ink::K`] planes paint it, and its screen color.
-fn compose_band(out: &mut [u8], cmy: &[u8], k: &[u8], lut: &InkLut, bg: Option<([u8; 4], [u8; 4], [u8; 4])>, rich_black: bool) {
+fn compose_band(out: &mut [u8], cmy: &[u8], k: &[u8], lut: &InkLut, bg: Option<([u8; 4], [u8; 4], [u8; 4])>, rich: &[u8]) {
     // Runs of one colour convert once.
-    let mut last: Option<([u8; 8], [u8; 4])> = None;
-    for ((o, p), q) in out.as_chunks_mut::<4>().0.iter_mut().zip(cmy.as_chunks::<4>().0).zip(k.as_chunks::<4>().0) {
-        let key = [p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]];
+    let mut last: Option<([u8; 9], [u8; 4])> = None;
+    for (i, ((o, p), q)) in out.as_chunks_mut::<4>().0.iter_mut().zip(cmy.as_chunks::<4>().0).zip(k.as_chunks::<4>().0).enumerate() {
+        let cover = rich.get(i).copied().unwrap_or(0);
+        let key = [p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3], cover];
         *o = match (&last, &bg) {
             _ if p[3] == 0 => [0; 4],
             (Some((k0, v)), _) if *k0 == key => *v,
-            (_, Some((bc, bk, b))) if p == bc && q == bk => *b,
+            (_, Some((bc, bk, b))) if cover == 0 && p == bc && q == bk => *b,
             _ => {
                 let un = |v: u8, a: u8| if a == 0 { 1.0 } else { (v as f32 / a as f32).min(1.0) };
                 let a = p[3];
                 let inks = planes_cmyk([un(p[0], a), un(p[1], a), un(p[2], a)], un(q[0], q[3]));
-                let rgb = if rich_black && is_pure_black(inks) { [0.0; 3] } else { lut.apply(inks) };
+                let rgb = lut.apply(inks);
+                let rgb = if is_pure_black(inks) && a > 0 { rgb.map(|v| v * (1.0 - f32::from(cover.min(a)) / f32::from(a))) } else { rgb };
                 let pm = |v: f32| (v.clamp(0.0, 1.0) * a as f32).round() as u8;
                 let v = [pm(rgb[0]), pm(rgb[1]), pm(rgb[2]), a];
                 last = Some((key, v));
@@ -642,6 +649,22 @@ fn darkened_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, amount: f32, blob:
 /// Image pixels `pm` (cached as `key`, from `blob` when it is a document's image as it is) as
 /// painted with `ink`, cached with the images, and their key.
 pub(crate) fn ink_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, blob: Option<&ImageBlob>, touch: bool) -> (ImageKey, Arc<Pixmap>) {
+    if ink.base() == Ink::BlackCoverage {
+        let want = ink_key(key, ink);
+        let hit = {
+            let mut store = images::store();
+            if touch { store.get(&want) } else { store.peek(&want) }
+        };
+        if let Some(pixels) = hit {
+            return (want, pixels);
+        }
+        let mut pixels = Pixmap::new(pm.width(), pm.height());
+        for (out, source) in pixels.data_mut().iter_mut().zip(pm.data()) {
+            *out = PremulRgba8 { r: source.a, g: source.a, b: source.a, a: source.a };
+        }
+        let pixels = images::store().insert(want.clone(), Arc::new(pixels));
+        return (want, pixels);
+    }
     if let Some(amount) = ink.darkness() {
         return darkened_image(key, pm, ink, amount, blob, touch);
     }
@@ -692,6 +715,55 @@ pub(crate) fn ink_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, blob: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Equal plane values do not make eligible vector ink part of the screen background.
+    #[test]
+    fn background_shortcut_keeps_vector_black_coverage() {
+        let cmy = [255; 4];
+        let k = [0, 0, 0, 255];
+        let background = [40, 40, 40, 255];
+        let lut = InkLut::build(&cms::active());
+        let mut out = vec![0; 12];
+        compose_band(&mut out, &cmy.repeat(3), &k.repeat(3), &lut, Some((cmy, k, background)), &[0, 255, 0]);
+        assert_eq!(&out[..4], &background, "screen background stays exact");
+        assert_eq!(&out[4..8], &[0, 0, 0, 255], "vector ink still gets rich black");
+        assert_eq!(&out[8..], &background, "the next background pixel keeps its own source");
+    }
+
+    #[test]
+    fn image_black_eligibility_preserves_alpha_without_claiming_vector_coverage() {
+        let key = ImageKey {
+            content: Arc::from("image-black-eligibility"),
+            adjust: None,
+            grey: false,
+            tint: None,
+            ink: Ink::Display,
+            luts: (0, 0),
+            plates: 0,
+            mip: 0,
+            tile: None,
+            stack: 0,
+        };
+        let source = Arc::new(Pixmap::from_parts(
+            vec![PremulRgba8 { r: 200, g: 80, b: 40, a: 255 }, PremulRgba8 { r: 100, g: 40, b: 20, a: 128 }, PremulRgba8 { r: 0, g: 0, b: 0, a: 0 }],
+            3,
+            1,
+        ));
+        for ink in [Ink::BlackCoverage, Ink::BlackCoverage.darkened(1.0)] {
+            let (cold_key, cold) = ink_image(&key, &source, ink, None, false);
+            let (warm_key, warm) = ink_image(&key, &source, ink, None, true);
+            assert_eq!(cold_key, warm_key);
+            assert!(Arc::ptr_eq(&cold, &warm), "cached eligibility is reused");
+            for (pixel, original) in cold.data().iter().zip(source.data()) {
+                assert_eq!(pixel.a, original.a, "image alpha survives");
+                assert_eq!([pixel.r, pixel.g, pixel.b], [original.a; 3], "an image never contributes eligible vector black");
+            }
+            let coverage = black_coverage(cold.data_as_u8_slice());
+            assert_eq!(coverage.len(), source.data().len(), "one coverage value per source pixel");
+            assert!(coverage.iter().all(|v| *v == 0));
+        }
+        assert_ne!(source.data()[0].r, source.data()[0].a, "the original pixels stay colored");
+    }
 
     #[test]
     fn darkness_image_cache_keeps_amount_and_coverage() {

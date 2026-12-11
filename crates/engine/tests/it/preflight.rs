@@ -214,6 +214,62 @@ fn preflight_resource_font_finding_locates_its_instance() {
     assert!(ids.iter().all(|id| s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).is_some()), "{r}");
 }
 
+/// The warnings that say an RGB image is written in RGB, from `warnings`.
+fn rgb_kept(warnings: &Value) -> Vec<&str> {
+    warnings.as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("written in RGB")).collect()
+}
+
+/// With PDF output, a CMYK document holding an RGB image gets the warning Save PDF gives for the
+/// default settings, which write the image in RGB and name the settings that write it in CMYK.
+/// Screen output, and an RGB document, get none.
+#[test]
+fn preflight_warns_that_a_cmyk_documents_rgb_image_is_written_in_rgb() {
+    let dir = Folder::new("preflight-cmyk-rgb");
+    let path = dir.file("red.png");
+    std::fs::write(&path, png(40, 40, [200, 50, 10])).unwrap();
+    let place = |s: &mut Session| {
+        s.execute("file.place", &json!({ "path": path, "link": false })).unwrap();
+    };
+    let mut cmyk = Session::new();
+    cmyk.execute("file.new", &json!({ "width": 500, "height": 400, "colorMode": "cmyk" })).unwrap();
+    assert!(rgb_kept(&check(&mut cmyk)["outputWarnings"]).is_empty(), "nothing placed yet");
+    place(&mut cmyk);
+    let report = check(&mut cmyk);
+    let warned = rgb_kept(&report["outputWarnings"]);
+    assert_eq!(warned.len(), 1, "{report}");
+    assert!(warned[0].contains("1 RGB image") && warned[0].contains("Convert to destination") && warned[0].contains("PDF/X-1a"), "{}", warned[0]);
+    let screen = cmyk.execute("document.preflight", &json!({ "output": "screen" })).unwrap();
+    assert!(rgb_kept(&screen["outputWarnings"]).is_empty(), "{screen}");
+    let mut rgb = new();
+    place(&mut rgb);
+    let report = check(&mut rgb);
+    assert!(rgb_kept(&report["outputWarnings"]).is_empty(), "{report}");
+}
+
+/// Save PDF's check of a CMYK document holding an RGB image warns that No conversion writes it in
+/// RGB; Convert to destination with a CMYK destination, and the PDF/X-1a preset, write it in CMYK.
+#[test]
+fn save_pdf_warns_only_while_a_cmyk_documents_rgb_image_stays_rgb() {
+    let dir = Folder::new("preflight-cmyk-save-pdf");
+    let path = dir.file("red.png");
+    std::fs::write(&path, png(40, 40, [200, 50, 10])).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({ "width": 500, "height": 400, "colorMode": "cmyk" })).unwrap();
+    s.execute("file.place", &json!({ "path": path, "link": false })).unwrap();
+    let mut warnings = |p: Value| {
+        let mut q = p;
+        q["includeDocument"] = json!(true);
+        s.execute("document.pdfSettings", &q).unwrap()["warnings"].clone()
+    };
+    let kept = warnings(json!({}));
+    assert_eq!(rgb_kept(&kept).len(), 1, "{kept}");
+    let destination = vectorcraft_color::cms::GENERIC_CMYK;
+    for p in [json!({ "output": { "conversion": "destination", "destination": destination } }), json!({ "preset": "PDF/X-1a:2001" })] {
+        let converted = warnings(p.clone());
+        assert!(rgb_kept(&converted).is_empty(), "{p}: {converted}");
+    }
+}
+
 struct Folder(std::path::PathBuf);
 impl Folder {
     fn new(name: &str) -> Self {

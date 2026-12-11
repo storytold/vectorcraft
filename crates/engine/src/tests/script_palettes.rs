@@ -219,7 +219,7 @@ fn a_handler_keeps_the_file_grants_of_the_script_that_showed_the_palette() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("picked")).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap());
     let data = base.join("picked/data.txt");
     std::fs::write(&data, "hello").unwrap();
     let path = serde_json::to_string(&data.to_string_lossy()).unwrap();
@@ -426,7 +426,7 @@ fn a_handler_keeps_the_file_access_scope_of_the_request_that_gave_its_event() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("other")).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap());
     std::fs::write(base.join("main/data.txt"), "hello").unwrap();
     let main = base.join("main/main.jsx");
     let path = serde_json::to_string(&base.join("main/data.txt").to_string_lossy()).unwrap();
@@ -861,7 +861,7 @@ fn a_handler_s_error_keeps_its_file_when_a_palette_getter_throws_after_it() {
     let base = std::env::temp_dir().join(format!("vc-script-palette-place-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap());
     let first = base.join("first.jsx");
     std::fs::write(
         &first,
