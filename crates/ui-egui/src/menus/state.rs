@@ -349,7 +349,7 @@ fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
 fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
     match id {
         // Presentation Mode shows no panel.
-        "window.panel" => app.ui.screen_mode < 3,
+        "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
         // Save is off for a clean document that already has its own file.
         "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || d.is_dirty()),
         "type.bold"
@@ -397,6 +397,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         }
         id if saved_selection_slot(id).is_some() => saved_selection_name(app, id).is_some(),
         id if saved_view_slot(id).is_some() => saved_view(app, id).is_some(),
+        "ui.livePaintGapOptions" => crate::dialogs::live_paint_gaps::can_open(app),
         "effect.dialog" => has_subject(app),
         "ui.recolorDialog" | "ui.effectGalleryDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.cropImage" => selected_image(app, |_| true),

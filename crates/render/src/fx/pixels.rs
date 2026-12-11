@@ -922,11 +922,12 @@ impl Renderer {
         }
     }
 
-    /// Run `draw`, which pushes filter layers. Single-threaded contexts draw directly and `draw`
-    /// applies `composite` (blend mode, opacity) on its filter layer. On a multithreaded context
-    /// the layer is drawn into an offscreen single-threaded context covering `reach` (document
-    /// space) plus the blur's spread, then composited back with `composite`.
-    /// While dragging, that context holds at most [`DRAG_PIXEL_BUDGET`] pixels.
+    /// Run `draw`, which pushes source filter layers. Single-threaded contexts draw directly
+    /// when the region fits at full resolution, and `draw` applies `composite` (blend mode,
+    /// opacity). Otherwise the source is drawn into a bounded offscreen single-threaded context
+    /// covering `reach` (document space) plus the blur's spread, then composited back.
+    /// Destination clips and alpha masks belong outside this call so they keep full resolution.
+    /// While dragging, an offscreen context holds at most [`DRAG_PIXEL_BUDGET`] pixels.
     pub(super) fn with_filters(
         &mut self,
         ctx: &mut RenderContext,
@@ -950,10 +951,10 @@ impl Renderer {
                 self.stats.view_sized += 1;
             }
         }
-        if !f.mt {
+        let Some((x0, y0, w, h, k)) = filter_region(f.view.transform_rect_bbox(reach), (ctx.width(), ctx.height()), blur / f.px) else { return };
+        if !f.mt && k == 1.0 {
             return self.inside_layer(|r| draw(r, ctx, f, composite));
         }
-        let Some((x0, y0, w, h, k)) = filter_region(f.view.transform_rect_bbox(reach), (ctx.width(), ctx.height()), blur / f.px) else { return };
         self.stats.view_sized += usize::from(k < 1.0);
         // During a drag, the region holds at most `DRAG_PIXEL_BUDGET` pixels (#2558).
         let drag = || filter_region_within(f.view.transform_rect_bbox(reach), (ctx.width(), ctx.height()), blur / f.px, DRAG_PIXEL_BUDGET);

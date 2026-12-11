@@ -1702,6 +1702,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} open Effect Gallery (dialog `effectGallery`: browse raster filters, build a stack, OK applies it as separate effects in one undo step). Effect → Effect Gallery… opens it too",
     ),
+    ("ui.threeDMaterials", "Materials…", "", "{} open or focus the 3D and Materials panel on its Materials page"),
     (
         "ui.pdfPresetsDialog",
         "PDF Presets…",
