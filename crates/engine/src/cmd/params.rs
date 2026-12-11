@@ -538,7 +538,7 @@ pub(crate) fn check_effect_halftone_style(id: &str, effect: &str, params: &Value
     if effect != HALFTONE || v.as_str().and_then(style).is_some() {
         return Ok(());
     }
-    Err(bad(id, "`style` must be one of custom, grid, gridAngle, gridDots, gridDotsAngle"))
+    Err(bad(id, "`style` must be one of custom, grid, gridAngle, gridDots, gridDotsAngle, mergingDots, mergingDotsAngle"))
 }
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given
