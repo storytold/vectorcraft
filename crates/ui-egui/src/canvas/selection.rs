@@ -150,6 +150,12 @@ pub(super) fn path_options(prefs: &Prefs, tool: &str) -> PathOptionsSettings {
     options
 }
 
+/// The side of the bounding box's corner and side handles: `theme_side` (the theme's `size.handle.md`) at the default
+/// Size, one point bigger or smaller per step of Selection & Anchor Display › Size, as the anchors grow.
+pub(super) fn box_handle_side(prefs: &Prefs, theme_side: f32) -> f32 {
+    theme_side + grow(prefs)
+}
+
 /// Points bigger (or smaller) than the default size, per step of Size.
 fn grow(prefs: &Prefs) -> f32 {
     prefs.anchor_size.clamp(1, 7) as f32 - DEFAULT_SIZE as f32
