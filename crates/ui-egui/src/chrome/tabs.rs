@@ -1,7 +1,7 @@
 use super::{Ui, VectorcraftApp, json, zoom_label};
 use crate::doc_windows::{self, GRAB, Win};
 use crate::panel_drag::PanelDrag;
-use craft::host::target::Caps;
+use craft::host::target::{Caps, Os};
 use craft::ui::bars::{Bar, BarKind, BreadcrumbBar};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _};
@@ -175,15 +175,17 @@ pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar
     out.events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w))
 }
 
-/// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). Tracked shells start on the
-/// press. Other shells start after the pointer passes a click's reach.
+/// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). On macOS, whose window drag takes the
+/// press event, the move starts on the press. Elsewhere it starts after the pointer passes a click's reach, so a click
+/// starts no system move.
 fn move_by_empty_room(ui: &Ui, strip: &egui::Response, on_tab: bool) {
     let key = strip.id.with("vectorcraft.movesWindow");
     let (pressed, down, dragging) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging()));
     if pressed {
         let on_room = strip.contains_pointer() && !on_tab;
-        let tracked = shell_of(ui.ctx(), ui.ctx().viewport_id()).caps.contains(Caps::OS_MOVES_TRACKED);
-        if on_room && tracked {
+        let shell = shell_of(ui.ctx(), ui.ctx().viewport_id());
+        let from_press = shell.caps.contains(Caps::OS_MOVES_TRACKED) && shell.os == Os::Mac;
+        if on_room && from_press {
             ui.data_mut(|d| d.remove::<bool>(key));
             WindowHost::of(ui.ctx()).act(ui.ctx().viewport_id(), WindowAction::StartMove);
         } else {
