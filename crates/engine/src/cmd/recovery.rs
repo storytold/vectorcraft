@@ -901,6 +901,10 @@ struct Meta {
     /// The tab used Standard SVG Open sizing; older copies keep Legacy sizing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     svg_open_standard_sizing: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_restored: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    svg_save_options: Option<serde_json::Map<String, Value>>,
 }
 
 /// One of a copy's images: its entry in the copy's area.
@@ -1230,6 +1234,8 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
             images: BTreeMap::new(),
             by_script: st.by_script.is_some(),
             svg_open_standard_sizing: st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard,
+            svg_open_restored: st.svg_open_restored,
+            svg_save_options: matches!(st.format, "svg" | "svgz").then(|| super::fileio::remembered_save_options(st)),
         };
         out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone() });
     }
@@ -1568,6 +1574,13 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
     st.format = SAVE_FORMATS.iter().copied().find(|f| *f == meta.format).unwrap_or("vectorcraft");
     if meta.svg_open_standard_sizing {
         st.svg_open_sizing = vectorcraft_svg::ImportSizing::Standard;
+    }
+    st.svg_open_restored = meta.svg_open_restored;
+    if matches!(st.format, "svg" | "svgz")
+        && let Some(options) = meta.svg_save_options
+    {
+        st.save_options = options;
+        st.save_artboards = st.doc.artboards.iter().map(|artboard| artboard.id).collect();
     }
     if meta.by_script {
         st.by_script = Some(crate::doc_state::ByScript::Opened);

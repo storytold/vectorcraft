@@ -1085,6 +1085,7 @@ fn open_loaded(
     }
     if matches!(format.id, "svg" | "svgz") {
         st.svg_open_sizing = opts.svg_sizing;
+        st.svg_open_restored = restored;
     }
     if saves_back {
         st.format = format.id;

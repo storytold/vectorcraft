@@ -122,8 +122,11 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>
             fields.insert("responsive".into(), json!(false));
         }
         if saved.as_ref().and_then(|o| o.get("units")).is_none() {
-            let unit = if st.doc.units.svg_unit().is_none() { "pt" } else { "document" };
+            let unit = if st.doc.units.svg_unit().is_none() && !st.svg_open_restored { "pt" } else { "document" };
             fields.insert("units".into(), json!(unit));
+        }
+        if saved.as_ref().and_then(|o| o.get("preserveEditing")).is_none() && st.svg_open_restored {
+            fields.insert("preserveEditing".into(), json!(true));
         }
     }
     if let Some(Value::Object(o)) = saved {
@@ -781,6 +784,49 @@ mod tests {
             set(&mut app, "units", json!("px"));
             confirm(&mut app);
             assert_eq!(vectorcraft_svg::import(&text(&written, 2)).unwrap().units, vectorcraft_doc::Unit::Pixels);
+        }
+    }
+
+    #[test]
+    fn restored_standard_svg_save_dialog_keeps_bare_units_after_an_export() {
+        for mode in [Mode::Save, Mode::SaveCopy] {
+            let (mut app, written) = app();
+            app.run("file.new", json!({"width": 96, "height": 48})).unwrap();
+            let source = std::env::temp_dir().join("vc-restored-source.svg").to_string_lossy().replace('\\', "/");
+            let path = std::env::temp_dir().join("vc-restored-saved.svg").to_string_lossy().replace('\\', "/");
+            app.run("document.setUnits", json!({"units": "pixels"})).unwrap();
+            let rect = app.session.doc().unwrap().doc.artboards[0].rect;
+            app.run("file.saveAs", json!({"path": source, "svg": {"preserveEditing": true}})).unwrap();
+            let svg = text(&written, 0);
+            let result = vectorcraft_engine::cmd::fileio::open_bytes_with(
+                &mut app.session,
+                &source,
+                svg.as_bytes(),
+                Some(source.clone()),
+                &json!({"svgSizing": "standard"}),
+            )
+            .unwrap();
+            assert_eq!(result["restored"], true);
+            app.ui.svg_options = json!({"responsive": true, "units": "pt"});
+            let history = app.session.doc().unwrap().history.undo.len();
+            for index in 1..=2 {
+                start(&mut app, mode, &path, false);
+                assert_eq!(fields(&app).text("units"), Some("document"));
+                assert_eq!(fields(&app).bool("preserveEditing"), Some(true));
+                let journal = app.session.journal.len();
+                confirm(&mut app);
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), history);
+                assert_eq!(app.session.journal.len(), journal + 1);
+                let svg = text(&written, index);
+                let (external, _, _) = vectorcraft_svg::import_finding_with_sizing(
+                    &svg,
+                    &Default::default(),
+                    &Default::default(),
+                    vectorcraft_svg::ImportSizing::Legacy,
+                )
+                .unwrap();
+                assert_eq!(external.artboards[0].rect, rect, "{mode:?}: {svg}");
+            }
         }
     }
 

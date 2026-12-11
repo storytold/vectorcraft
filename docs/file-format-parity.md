@@ -4,7 +4,7 @@
 >
 > SVG Options can write physical dimensions with Responsive off and a physical unit selected (#4462); pixel output remains bare numbers.
 > After Standard opens a plain SVG, Save, Save As and Save a Copy default to physical dimensions, even when other remembered options reset. Use Responsive or select another output unit to override that choice. Revert reuses the sizing chosen for the open tab. Place uses its existing sizing.
-> When opening an SVG or SVGZ, File Handling › Use standard sizing when opening SVG files uses 96 CSS pixels per inch. Pixel and unitless geometry opens at 75% of its legacy size. The preference is off by default; `document.open` can choose `svgSizing: "standard"` or `"legacy"` explicitly. Physically sized roots and restored native editing data keep their existing size.
+> When opening an SVG or SVGZ, File Handling › Use standard sizing when opening SVG files uses 96 CSS pixels per inch. Pixel and unitless geometry opens at 75% of its legacy size when neither root dimension is physical. A physical root dimension uses CSS-pixel sizing in both modes. The preference is off by default; `document.open` can choose `svgSizing: "standard"` or `"legacy"` explicitly. Physically sized roots and restored native editing data keep their existing size.
 >
 > **File-font integration status (2026-11-19, #4569):** 56 focused PDF/native-reopen, file-font, stroked-text and font-binding tests passed on the current-main integration candidate. Full workspace CI and hardening paths outside those suites remain pending. Scores and estimates unchanged.
 >

@@ -300,6 +300,16 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     // With no options given, use the ones the document was last saved with in this format if requested.
     let from_memory = use_remembered && given.is_empty() && format.id == st.format;
     let mut options = if from_memory { remembered_save_options(st) } else { given };
+    if is_svg(format)
+        && st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
+        && use_remembered
+        && matches!(st.format, "svg" | "svgz")
+        && options.get("preserveEditing").and_then(Value::as_bool) == Some(true)
+        && !options.contains_key("units")
+        && let Some(units) = st.save_options.get("units")
+    {
+        options.insert("units".into(), units.clone());
+    }
     // A plain Standard-open document defaults to physical sizing even when remembered
     // presentation options are reset. Explicit sizing choices override that default.
     if is_svg(format)
@@ -307,7 +317,7 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
         && st.doc.units.svg_unit().is_none()
         && !options.contains_key("units")
         && options.get("responsive").and_then(Value::as_bool) != Some(true)
-        && options.get("preserveEditing").and_then(Value::as_bool) != Some(true)
+        && !(st.svg_open_restored && options.get("preserveEditing").and_then(Value::as_bool) == Some(true))
     {
         options.insert("units".into(), json!("pt"));
     }
@@ -1395,7 +1405,8 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let svg_open_sizing = st.svg_open_sizing;
     let bytes = read_file(&path).map_err(|e| super::access::naming_in_error(e, &path))?;
     let opts = LoadOptions { svg_sizing: svg_open_sizing, ..Default::default() };
-    let Loaded { mut doc, native_pdf_compatible, .. } = load_with(&path, &bytes, &opts)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    let Loaded { mut doc, native_pdf_compatible, restored, format, .. } =
+        load_with(&path, &bytes, &opts)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     doc.template = false;
     // The color management policies apply as when the file is opened.
     let (notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);
@@ -1405,6 +1416,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     s.replace_document(index, doc);
     let st = s.doc_mut()?;
     st.svg_open_sizing = svg_open_sizing;
+    st.svg_open_restored = matches!(format.id, "svg" | "svgz") && restored;
     if policy_changed {
         st.mark_unsaved();
     }
