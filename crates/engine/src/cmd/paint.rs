@@ -2123,6 +2123,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
 /// Invert / Complement (`cmd`, undone as `label`): recolour the active proxy of the targets (or the
 /// default when there are none) and remember the first target's new paint. The Appearance panel's
 /// active item of the proxy's kind is recolored in each selected object's or selected type path's own stack instead.
+/// Type path edits validate `target` and `aligned` before changing paint.
 fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(Color) -> Color) -> Result<Value> {
     let stroke = stroke_param(s, p, cmd)?;
     let for_tool = tool_color_params(s, p, cmd, stroke)?;
@@ -2156,6 +2157,8 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
     // Selected type paths recolor their active or topmost fill or stroke.
     let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
     if !type_paths.is_empty() {
+        super::appearance::aligned(p, cmd)?;
+        super::appearance::targets_contents(p)?;
         let index = super::typepath::item(s, p, &type_paths, !stroke, cmd)?;
         let changed = super::typepath::edit(s, &type_paths, label, |ap, _, _| {
             let paint = if stroke { ap.stroke_at_mut(index).map(|l| &mut l.paint) } else { ap.fill_at_mut(index).map(|l| &mut l.paint) };

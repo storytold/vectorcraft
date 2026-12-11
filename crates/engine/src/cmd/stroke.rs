@@ -573,7 +573,8 @@ impl Session {
     /// a brush. Type without an active Appearance row is left out, since `stroke.set` gives its
     /// characters no profile. False with nothing selected, with an object inside a symbol instance
     /// selected, and with a target that has no stroke row, which a profile from `stroke.set` would
-    /// give a plain stroke. Selected type paths read their own top strokes.
+    /// give a plain stroke. Selected type paths prefer the active Appearance stroke row when it
+    /// applies to every selected type path, falling back to each path's topmost stroke otherwise.
     pub fn edited_strokes_profiled(&self) -> bool {
         self.edited_strokes(true)
             .and_then(|strokes| strokes.into_iter().collect::<Option<Vec<_>>>())

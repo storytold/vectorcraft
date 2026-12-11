@@ -1465,6 +1465,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Edit each target's fill or stroke row. Selected type paths match the first listed path's row
 /// by kind and rank, skipping paths without that row, and record all changes in one undo step.
+/// Invalid `target` and `aligned` parameters are refused for type paths too.
 pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
     let idx = index_param(p, "index", "appearance.setItem")?;
     super::paint::check_keep_model(p, "appearance.setItem")?;
@@ -1476,6 +1477,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
     let type_paths = super::typepath::targets(s, p)?;
     if !type_paths.is_empty() {
         aligned(p, "appearance.setItem")?;
+        targets_contents(p)?;
         let rows = super::typepath::rows(s, &type_paths, idx, "appearance.setItem")?;
         super::typepath::edit(s, &type_paths, "Appearance", |ap, id, bounds| {
             let Some(&idx) = rows.get(&id) else { return Ok(()) };

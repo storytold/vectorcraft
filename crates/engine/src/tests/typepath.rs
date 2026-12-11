@@ -275,6 +275,8 @@ fn transform_patterns_moves_the_type_paths_pattern() {
     assert!(vectorcraft_doc::pattern::uses_pattern(n, Some("Dots")));
 }
 
+/// Invalid type path requests leave selection and paint unchanged; ordinary selection still
+/// directs subsequent paint edits to whole objects.
 #[test]
 fn bad_type_path_requests_are_refused() {
     let mut s = session();
@@ -304,6 +306,88 @@ fn bad_type_path_requests_are_refused() {
     assert!(!s.doc().unwrap().selection.is_type_paths());
     s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
     assert!(text(&s, id).type_path_paint.is_none());
+}
+
+/// Type path appearance and recoloring routes reject invalid targeting parameters before
+/// changing the document, selection, or undo history.
+#[test]
+fn type_path_paint_routes_validate_target_and_aligned() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let n = undo_len(&s);
+    for cmd in ["appearance.setItem", "paint.invert", "paint.complement"] {
+        for (key, value) in [("target", json!("bogus")), ("target", json!(5)), ("aligned", json!("true")), ("aligned", json!(1))] {
+            let mut p = if cmd == "appearance.setItem" { json!({"index": 0, "color": "#00ff00"}) } else { json!({"stroke": false}) };
+            p[key] = value;
+            let err = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(err.contains(key), "{cmd} {p}: {err}");
+            assert_eq!(s.doc().unwrap().doc, before, "{cmd} {p}");
+            assert_eq!(s.doc().unwrap().selection, selection);
+            assert_eq!(undo_len(&s), n);
+        }
+    }
+}
+
+/// Perspective, hidden, and locked type paths are refused atomically, including after a valid
+/// ID and for each selection mode, without replacing a previous type path selection.
+#[test]
+fn uneditable_and_perspective_type_paths_preserve_selection() {
+    for reason in ["perspective", "hidden", "locked"] {
+        let mut s = session();
+        let previous = area(&mut s);
+        let valid = area(&mut s);
+        let invalid = area(&mut s);
+        s.edit("Prepare unselectable type", |d, _| {
+            let node = d.node_mut(invalid).unwrap();
+            match reason {
+                "perspective" => node.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 0.0))),
+                "hidden" => node.visible = false,
+                "locked" => node.locked = true,
+                _ => panic!("unknown reason {reason}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.typePath", &json!({"ids": [previous.0]})).unwrap();
+        let before = s.doc().unwrap().selection.clone();
+        for mode in ["set", "add", "toggle"] {
+            for ids in [vec![invalid.0], vec![valid.0, invalid.0]] {
+                let err = s.execute("select.typePath", &json!({"ids": ids, "mode": mode})).unwrap_err().to_string();
+                assert!(err.contains(reason), "{reason} {mode}: {err}");
+                assert_eq!(s.doc().unwrap().selection, before, "{reason} {mode}");
+            }
+        }
+    }
+}
+
+/// Group Selection adds another area frame with Shift, paints both type paths without changing
+/// characters, and removes one with Shift while retaining the other type path selection.
+#[test]
+fn group_selection_shift_click_keeps_type_path_paint_targets() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = id_of(&s.execute("text.create", &json!({"x": 20, "y": 150, "size": 12, "area": {"width": 160, "height": 40}, "text": "B"})).unwrap());
+    let runs = [text(&s, a).runs, text(&s, b).runs];
+    s.execute("select.none", &json!({})).unwrap();
+    let shift = Mods { shift: true, ..Mods::default() };
+    click(&mut s, "groupSelection", Point::new(180.0, 100.0), shift);
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+    assert!(s.doc().unwrap().selection.is_type_paths());
+    click(&mut s, "groupSelection", Point::new(180.0, 170.0), shift);
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a, b]);
+    assert!(s.doc().unwrap().selection.is_type_paths());
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    for (id, runs) in [a, b].into_iter().zip(runs) {
+        assert_eq!(type_path(&s, id).fill_paint(), solid("#ff0000"));
+        assert_eq!(text(&s, id).runs, runs);
+    }
+    click(&mut s, "groupSelection", Point::new(180.0, 100.0), shift);
+    assert_eq!(s.doc().unwrap().selection.objects, vec![b]);
+    assert!(s.doc().unwrap().selection.is_type_paths());
 }
 
 #[test]

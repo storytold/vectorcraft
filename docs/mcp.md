@@ -1005,8 +1005,9 @@ type path without that row is skipped. A missing first row is an error. `transpa
 edits only that row's `opacity` and `blend`, using `item` or the Appearance panel's active row and the same row
 matching, and the proxies and the Transparency panel read the type path's row. Object transparency (no row or `item:
 null`), object-only keys such as `isolate`, `knockout` and `knockoutShape`, and `target: "contents"` are refused; give
-the type object's id to edit its own transparency. Other `appearance.*` commands without `ids` are refused while type
-paths are selected. Create Outlines keeps a painted type path as a path behind the outlined characters. The type path
+the type object's id to edit its own transparency. `appearance.setActiveItem` also supports selected type paths and
+sets their active fill or stroke row. Other `appearance.*` commands without `ids` are refused while type paths are
+selected. Create Outlines keeps a painted type path as a path behind the outlined characters. The type path
 draws behind the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai`
 files write and read a solid fill and a plain stroke on the text object's frame or path, and write other fills and
 strokes as a path behind the type; the editing data of other `.ai` files leaves them out, with a warning. Selecting

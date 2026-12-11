@@ -527,6 +527,84 @@ fn unplaced_gradients_pin_only_when_a_refit_would_differ() {
     assert!((s.unwrap().length() - 102.0).abs() < 1e-9);
 }
 
+/// Area type or type on an open diagonal path, with gradient fill and stroke. With `placed`, both
+/// gradients are pinned to a box away from the type path.
+fn gradient_type_path_node(on_path: bool, placed: bool) -> Node {
+    use crate::TextKind;
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let mut t = TextObject::point(Point::new(20.0, 30.0), "Hi", Default::default());
+    t.kind = if on_path {
+        TextKind::OnPath {
+            path: PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 50.0)], false)),
+            start: 0.0,
+            end: None,
+        }
+    } else {
+        TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)) }
+    };
+    let grad = || Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut ap = Appearance::basic(grad(), grad(), 8.0);
+    if placed {
+        ap.pin_gradients(Rect::new(-80.0, -60.0, -10.0, -20.0));
+    }
+    t.type_path_paint = Some(Box::new(ap));
+    Node::new(NodeId(2), NodeKind::Text(Box::new(t)))
+}
+
+/// Rotation pins fitted type path gradients to the original frame and stroke bounds, then
+/// moves both gradients with the path. Gradients that were already placed keep their own vectors.
+#[test]
+fn type_path_gradients_follow_rotation() {
+    let a = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    for on_path in [false, true] {
+        for placed in [false, true] {
+            let mut n = gradient_type_path_node(on_path, placed);
+            let before = n.type_path_shape().unwrap();
+            let bounds = before.geometric_bounds().unwrap();
+            let stroke_bounds = before.appearance.stroke().unwrap().paint_bounds(bounds);
+            let geoms: Vec<_> = before.appearance.gradients().zip([bounds, stroke_bounds]).map(|(g, b)| g.resolve(b)).collect();
+            n.transform(a, false);
+            let after = n.type_path_shape().unwrap();
+            for (g, old) in after.appearance.gradients().zip(&geoms) {
+                let moved = g.geom.expect("rotation pins the gradient");
+                assert!(moved.start.distance(a * old.start) < 1e-9, "{on_path} {placed}: {moved:?}");
+                assert!(moved.end.distance(a * old.end) < 1e-9, "{on_path} {placed}: {moved:?}");
+            }
+            assert_eq!(after.appearance.gradients().count(), geoms.len());
+        }
+    }
+}
+
+/// Flattening leaves fitted type path gradients unplaced only when requested. Already placed
+/// gradients still follow the transform, and disabling the exception pins fitted gradients.
+#[test]
+fn flattening_type_paths_can_keep_gradient_fit() {
+    let a = Affine::new([1.0, 0.0, 0.0, 0.0, 7.0, 9.0]);
+    for on_path in [false, true] {
+        for placed in [false, true] {
+            for keep_fit_when_flat in [false, true] {
+                let mut n = gradient_type_path_node(on_path, placed);
+                let before = n.type_path_shape().unwrap();
+                let bounds = before.geometric_bounds().unwrap();
+                let stroke_bounds = before.appearance.stroke().unwrap().paint_bounds(bounds);
+                let geoms: Vec<_> = before.appearance.gradients().zip([bounds, stroke_bounds]).map(|(g, b)| g.resolve(b)).collect();
+                n.transform(a, Scaling { keep_fit_when_flat, ..Default::default() });
+                let after = n.type_path_shape().unwrap();
+                for (g, old) in after.appearance.gradients().zip(&geoms) {
+                    if keep_fit_when_flat && !placed {
+                        assert!(g.geom.is_none(), "a fitted gradient stays fitted on a flattened path");
+                    } else {
+                        let moved = g.geom.expect("a placed or pinned gradient stays placed");
+                        assert!(moved.start.distance(a * old.start) < 1e-9, "{on_path} {placed} {keep_fit_when_flat}: {moved:?}");
+                        assert!(moved.end.distance(a * old.end) < 1e-9, "{on_path} {placed} {keep_fit_when_flat}: {moved:?}");
+                    }
+                }
+                assert_eq!(after.appearance.gradients().count(), geoms.len());
+            }
+        }
+    }
+}
+
 #[test]
 fn display_names() {
     let p = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());

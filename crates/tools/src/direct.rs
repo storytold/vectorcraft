@@ -1719,6 +1719,8 @@ impl DirectSelectionTool {
         self.state = State::MoveObject { start: p, grab: None, hold: p, edge: false, began: false, deselect: None };
         Some(vec![])
     }
+    /// Pick a member or its enclosing group. Shift adds an area frame's type path among selected
+    /// type paths, or the whole type object among other selected objects.
     fn press_group(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point, tol: f64) -> Vec<Action> {
         self.click_group = None;
         if let Some(out) = self.guide.press(cx, ev) {
@@ -1747,6 +1749,10 @@ impl DirectSelectionTool {
             // not the next ancestor a plain click would add (#2441).
             if cx.selection.contains(h.leaf) {
                 deselect = Some(h.leaf);
+            } else if (cx.selection.is_empty() || cx.selection.is_type_paths())
+                && hit_frame_edge(cx, p, tol).is_some_and(|(id, _)| id == h.leaf)
+            {
+                out.push(select_type_path(h.leaf, "add"));
             } else {
                 out.push(Action::Exec("select.toggle".into(), json!({"id": h.leaf.0})));
             }
@@ -2262,6 +2268,7 @@ impl DirectSelectionTool {
         out.push(Action::Preview("object.transform".into(), params));
         out
     }
+    /// Commit a drag or finish a click, preserving type path selection when Shift removes a path.
     fn release_move(&mut self, cx: &ToolContext, began: bool) -> Vec<Action> {
         let deselect = match self.state {
             State::MoveObject { deselect, .. } => deselect,
@@ -2287,6 +2294,7 @@ impl DirectSelectionTool {
         match (began, deselect, self.click.take(), self.click_segment.take()) {
             (true, ..) if frame => vec![Action::Commit, Action::Notify(FRAME_PICKED.into())],
             (true, ..) => vec![Action::Commit],
+            (false, Some(id), _, _) if cx.selection.is_type_paths() => vec![select_type_path(id, "toggle")],
             (false, Some(id), _, _) => vec![Action::Exec("select.toggle".into(), json!({"id": id.0}))],
             (false, None, Some((id, si, ai)), _) => {
                 // The key anchor is on a path selected itself (`select.key`); a click on an anchor of
