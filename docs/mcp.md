@@ -15150,7 +15150,11 @@ and, with copies per sheet, each copy's artboard on the page (`copies`), plus `t
 sheet, tile, ink and copy); headless it answers `dataBase64`. With `maxPages`, the job is composed only when it
 prints at most that many pages, copies counted; with more, `file.print` composes and writes nothing and answers
 `{pages, format}`. A composite job without `skipBlank` that prints its artboards is counted on the artboards before
-its raster effects are rendered. In the app, `file.print` with no params opens the Print
+its raster effects are rendered. With `spoolerCopies`, for a PDF that goes to a print queue, the PDF holds one copy and
+the reply adds the `copies` and `collate` the queue is to make, while `pages` still counts every copy; it is an error
+with a `path` or PostScript. The desktop app prints to an installed printer this way: the print queue receives one copy
+with the number of copies, so the printer counts them. A saved file, a `directPdf` job and the browser's print dialog
+get every copy in the PDF. In the app, `file.print` with no params opens the Print
 dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
 default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its

@@ -1172,6 +1172,94 @@ impl PrintService for UprightQueue {
     }
 }
 
+/// What a queue that makes the copies was sent: each job's (copies, collate, pages in its PDF).
+type Copies = std::sync::Arc<std::sync::Mutex<Vec<(u32, bool, usize)>>>;
+
+/// A print queue that makes the copies; `shared` submits on the desktop's worker.
+struct CopyQueue {
+    sent: Copies,
+    shared: bool,
+}
+
+impl PrintService for CopyQueue {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Office").is_default(true)]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        self.sent.lock().unwrap().push((job.copies, job.collate, pages(job.pdf)));
+        Ok("Sent".into())
+    }
+
+    fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
+        let sent = self.sent.clone();
+        self.shared.then(|| {
+            let submit: crate::print::SharedPrintFn = std::sync::Arc::new(move |job| {
+                sent.lock().unwrap().push((job.copies, job.collate, pages(job.pdf)));
+                Ok("Sent".into())
+            });
+            submit
+        })
+    }
+
+    fn makes_copies(&self) -> bool {
+        true
+    }
+
+    fn scripts_may_print(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_queue_that_makes_the_copies_gets_one_with_their_number() {
+    for shared in [false, true] {
+        let sent = Copies::default();
+        let services = Services { print: Some(Box::new(CopyQueue { sent: sent.clone(), shared })), ..Default::default() };
+        let mut app = VectorcraftApp::new(Session::new(), services);
+        app.run("file.new", json!({"width": 120, "height": 90, "artboards": 3})).unwrap();
+        for collate in [true, false] {
+            let r = app.run("file.print", json!({"settings": {"copies": 148, "collate": collate}})).unwrap();
+            assert_eq!((r["pages"].clone(), r["copies"].clone(), r["collate"].clone()), (json!(444), json!(148), json!(collate)));
+            crate::background::wait_all(&mut app);
+        }
+        // The printer's own PDF interpreter gets every copy in the PDF.
+        app.run("file.print", json!({"settings": {"copies": 2, "collate": false}, "directPdf": true})).unwrap();
+        crate::background::wait_all(&mut app);
+        assert_eq!(*sent.lock().unwrap(), [(148, true, 3), (148, false, 3), (1, true, 6)], "shared: {shared}");
+        // A saved file holds every copy.
+        let written: Written = Rc::default();
+        let w = written.clone();
+        app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+            w.borrow_mut().push((p.to_string(), b.to_vec()));
+            Ok(())
+        }));
+        app.run("file.print", json!({"path": "/tmp/job.pdf", "settings": {"copies": 2}})).unwrap();
+        assert_eq!(pages(&written.borrow()[0].1), 6);
+    }
+}
+
+#[test]
+fn a_scripts_job_reaches_a_queue_that_makes_the_copies_with_their_number() {
+    let sent = Copies::default();
+    let services = Services { print: Some(Box::new(CopyQueue { sent: sent.clone(), shared: false })), ..Default::default() };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    assert!(crate::print::script_printers(&mut app).unwrap().spooler_copies);
+    let one = app.session.execute("file.print", &json!({"spoolerCopies": true})).unwrap();
+    let pdf = vectorcraft_format::base64_decode(one["dataBase64"].as_str().unwrap()).unwrap();
+    let job = vectorcraft_engine::script::printing::PreparedPrint {
+        printer: "Office".into(),
+        title: "Job".into(),
+        pdf,
+        copies: 7,
+        collate: false,
+        sheets: 7,
+    };
+    crate::print::send_script_prints(&mut app, vec![job]).unwrap();
+    assert_eq!(*sent.lock().unwrap(), [(7, false, 1)]);
+}
+
 /// The printers whose settings the setup service was asked to open.
 type Setups = Rc<RefCell<Vec<Option<String>>>>;
 

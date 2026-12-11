@@ -1103,10 +1103,12 @@ dialog retain their existing command results.
 
 Agents still get `{printers: [{name, default}], service, setup}` from `print.printers`;
 discovery failure yields an empty list. Print replies preserve `pages`, `bytes`, `format` and
-`warnings` alongside the pending fields above. Validation/start failures use the existing control
+`warnings`, and `copies` and `collate` when the print queue makes the copies (not with `directPdf`),
+alongside the pending fields above. Validation/start failures use the existing control
 reply `{ok: false, error: "…"}`; later spooler failures appear in `ui.inspect` → `ui.status`, with
 no second reply or structured backend error object. Headless MCP keeps its engine-only `file.print`
 result (`path` or `dataBase64`, plus the same print metadata); no spooler fields are added there.
+A headless `file.print` with `spoolerCopies` answers a one-copy PDF with `copies` and `collate`.
 
 Print presets: in the Print dialog, `preset` names the print preset whose settings were loaded last; setting it
 (`ui.dialog.set {field: "preset", value: "Posters"}`) loads that preset's settings, and the list reads `[Custom]` once

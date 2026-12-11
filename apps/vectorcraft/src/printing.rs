@@ -1,5 +1,6 @@
-//! Desktop printer transport. VectorCraft composes every page and copy before submission;
-//! craft-print owns discovery and spooling.
+//! Desktop printer transport. VectorCraft composes every page of one copy before submission;
+//! craft-print owns discovery, spooling and the copies. A job for a printer's own PDF
+//! interpreter holds every copy.
 use std::process::Command;
 use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer};
 
@@ -32,6 +33,9 @@ impl PrintService for SystemPrint {
         // macOS's `lp` doesn't turn a landscape page to the paper: it cuts it off on upright
         // paper. craft-print turns each sheet to its own orientation on Windows.
         !cfg!(target_os = "macos")
+    }
+    fn makes_copies(&self) -> bool {
+        true
     }
     fn has_setup(&self) -> bool {
         true
@@ -422,12 +426,19 @@ mod system {
         }
         craft::print::submit(job.pdf, &settings(job)).map_err(|e| e.to_string())
     }
-    /// The spooler's settings for `job`. Copies, layout, marks and colour management are already in the PDF. Preserve
-    /// its physical sheet size and the queue's duplex default without printing copies twice. The driver's paper
-    /// keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
+    /// The spooler's settings for `job`. Layout, marks and colour management are already in the PDF. Preserve
+    /// its physical sheet size and the queue's duplex default. The queue makes the copies `job` leaves out of the
+    /// PDF. The driver's paper keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
     pub(crate) fn settings(job: &PrintJob) -> craft::print::Job {
         let options = job.paper.map(|paper| ("media".to_string(), paper.to_string())).into_iter().collect();
-        craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), options, ..Default::default() }
+        craft::print::Job {
+            printer: job.printer.map(str::to_string),
+            copies: job.copies,
+            collate: job.collate,
+            title: job.title.into(),
+            options,
+            ..Default::default()
+        }
     }
     #[cfg(windows)]
     pub(crate) fn setup_command(printer: Option<&str>, default_printer: Option<&str>) -> Command {
@@ -870,7 +881,18 @@ mod job_settings_tests {
     use vectorcraft_ui_egui::print::PrintJob;
 
     fn job(paper: Option<&str>) -> PrintJob<'_> {
-        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", paper, direct_pdf: false }
+        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", copies: 1, collate: true, paper, direct_pdf: false }
+    }
+
+    #[test]
+    fn the_print_queue_makes_the_copies() {
+        for (collate, option) in [(true, "collate=true"), (false, "collate=false")] {
+            let sent = settings(&PrintJob { copies: 148, collate, ..job(None) });
+            assert_eq!((sent.copies, sent.collate), (148, collate));
+            let args = craft::print::lp_args(&sent);
+            assert!(args.windows(2).any(|w| w == ["-n", "148"]), "{args:?}");
+            assert!(args.windows(2).any(|w| w == ["-o", option]), "{args:?}");
+        }
     }
 
     #[test]
