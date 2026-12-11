@@ -164,6 +164,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
     p!("holdShortcuts", "General", "Options", "Hold Shortcuts", bool),
     p!("keyHoldDelay", "General", "Options", "Hold Shortcut Delay", num(0.2, 1.0, "s")),
+    p!("escapeDeselects", "General", "Options", "Escape Deselects", bool),
     p!("boundingBoxWhileMovingAndDrawing", "General", "Options", "Show Bounding Box While Moving and Drawing", bool),
     // Selection & Anchor Display
     p!("selectionTolerance", "Selection & Anchor Display", "Selection", "Tolerance", num(1.0, 8.0, "px")),

@@ -584,7 +584,7 @@ id = "Width"
 group = "Width, blend, slice and shape builder"
 shown_when = ["The Width tool away from strokes."]
 hotspot = "The arrow's tip."
-look = "ArrowHollow with a lens badge (a stroke that swells in the middle). WidthAdd and WidthPoint build on it."
+look = "Arrow with a wavy tapered-stroke badge and width handle across the swell. WidthAdd and WidthPoint build on it."
 
 [[cursor]]
 id = "WidthAdd"
@@ -598,7 +598,7 @@ id = "WidthPoint"
 group = "Width, blend, slice and shape builder"
 shown_when = ["The Width tool over a width point or a handle end, and during any Width drag."]
 hotspot = "The arrow's tip."
-look = "The Width cursor with a mark across the swell (the width being dragged)."
+look = "The Width cursor with a filled diamond on the handle."
 
 [[cursor]]
 id = "Blend"
