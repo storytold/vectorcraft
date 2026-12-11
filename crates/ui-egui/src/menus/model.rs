@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use craft::keymap::{Binding, CommandDef, CommandRef, Mods, Scope, TypingRule};
+use craft::keymap::{Binding, CommandDef, CommandRef, ModalRule, Mods, Scope, TypingRule};
 use craft::menu::{Item, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target, layout};
 use craft::tracked::Tracked;
 use craft::ui::list::ThumbAspect;
@@ -129,13 +129,13 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     app.last_filters.last_id().hash(&mut h);
     app.file_dialog_open().hash(&mut h);
     // What a click on the canvas or a key no field takes changes without a command: the tool (a tool's key, a held
-    // Space), the panels shown (Tab), the open panel flyout and the dock workspace's identity and revision (panels
-    // shown, hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard
-    // (a selection tool's press on one), and a dialog opened or closed (Escape, Enter).
+    // Space), the panels shown (Tab), the open panel flyout and what the menus read from the dock (panels shown,
+    // hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard (a
+    // selection tool's press on one), and a dialog opened or closed (Escape, Enter).
     (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
-    (&app.ui.open_panel, std::sync::Arc::as_ptr(&app.ui.dock_workspace).addr(), app.ui.dock_workspace.revision()).hash(&mut h);
+    (&app.ui.open_panel, crate::panel_docking::menu_key(&app.ui)).hash(&mut h);
     app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
-    (app.any_dialog_open(), recording_shortcut(app)).hash(&mut h);
+    (app.any_dialog_open(), recording_shortcut(app), app.ui.palette_open).hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
     hash_listed_names(&app.ui, &mut h);
     let fonts = vectorcraft_text::FontDb::global();
@@ -485,6 +485,18 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
 /// The catalog made from `defs`, or `None` when it refuses them.
 fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft::keymap::Chord)], defs: Vec<CommandDef>) -> Option<AppCatalog> {
     let type_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
+    let mut defs = defs;
+    // Zoom In and Zoom Out fire while a dialog holds the canvas open, as the canvas's own commands did. Whether a
+    // dialog covers the canvas or keeps it open is the framework's call: the zoom keys follow the canvas's own view
+    // commands (`shortcuts::run_fired`).
+    for id in ["view.zoomIn", "view.zoomOut"] {
+        if let Some(def) = defs.iter_mut().find(|d| d.command.id == id) {
+            def.modal = ModalRule::InDialogs;
+        }
+    }
+    // Cmd+Shift+= belongs to both Superscript and Zoom In: the keymap runs the one that is enabled, Superscript with
+    // type selected and Zoom In otherwise. Both defaults live in the catalog (`keymap::default_aliases`), so Keyboard
+    // Shortcuts shows them fixed.
     let (defs, linked_keys) = without_linked(defs);
     let generation = rows_generation(generation(listed, plays, &type_keys, ToolIcons::of(&app.session.prefs)), &defs);
     match AppCatalog::new(defs, generation) {
@@ -495,6 +507,11 @@ fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft:
             // Leave that chord to VectorCraft's Fit Artboard in Window.
             let fit_on_screen = CommandRef::from(craft::ui::canvas::ViewCommands::FitOnScreen);
             let catalog = catalog.typing_rule(TypingRule::AllWait).replace_defaults(fit_on_screen.id, Vec::new());
+            // The canvas's own Zoom In and Zoom Out zoom about its centre. VectorCraft's commands bring the selection
+            // to the middle (Selection & Anchor Display › Zoom to Selection), so they own Cmd+=, Cmd+- and Cmd+Shift+=.
+            let canvas_zoom =
+                [craft::ui::canvas::ViewCommands::ZoomIn, craft::ui::canvas::ViewCommands::ZoomOut].map(|command| CommandRef::from(command).id);
+            let catalog = canvas_zoom.into_iter().fold(catalog, |catalog, id| catalog.replace_defaults(id, Vec::new()));
             let catalog = linked_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys));
             let catalog = UNROUTED.iter().fold(catalog, |catalog, id| catalog.replace_defaults(id.as_str(), Vec::new()));
             Some(type_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys)))

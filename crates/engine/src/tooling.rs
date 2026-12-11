@@ -72,6 +72,10 @@ pub struct ViewInfo {
     /// Precise cursors in this call: the canvas's `CanvasSpace::precise`, the preference toggled by
     /// Caps Lock. The one source for the tools' crosshair and for hiding the brush tip.
     pub precise: bool,
+    /// The theme's standard handle side (screen points, `size.handle.md`) the canvas draws the
+    /// bounding box's handles from ([`vectorcraft_tools::box_handle_side`]); without a window,
+    /// [`vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE`].
+    pub theme_handle_side: f64,
 }
 
 impl Default for ViewInfo {
@@ -92,6 +96,7 @@ impl Default for ViewInfo {
             screen: None,
             artboard: 0,
             precise: false,
+            theme_handle_side: vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE,
         }
     }
 }
@@ -658,6 +663,7 @@ impl Session {
                 _ => vectorcraft_tools::MarqueeMode::Touching,
             },
             anchor_size: self.prefs.anchor_size,
+            theme_handle_side: view.theme_handle_side,
             path_only: self.prefs.object_selection_by_path_only,
             unfilled_interiors: self.prefs.select_inside_unfilled_shapes,
             type_path_only: self.prefs.type_selection_by_path_only,
@@ -2018,10 +2024,13 @@ impl Session {
                 Action::Begin(label) => {
                     // The snapshot of the interaction open before, which the tool's drag then joins.
                     let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
+                    // Beginning settles typing in progress and opens a new interaction, even when the
+                    // typing left the document as it was.
+                    let settles_typing = label != "Typing" && crate::cmd::typing_in_progress(self);
                     self.begin_interaction(&label)?;
                     if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
                         it.tool_joined = true;
-                        if open != Some(std::sync::Arc::as_ptr(&it.doc)) {
+                        if settles_typing || open != Some(std::sync::Arc::as_ptr(&it.doc)) {
                             it.tool = true;
                         }
                     }

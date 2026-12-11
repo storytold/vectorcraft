@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use craft::ui::dialog::{DialogHost, DialogId};
+use craft::ui::dialog::{DialogHost, DialogId, StackDialog};
 use craft::ui::patterns::form_dialogs::{
     HostedPdfExport, ParamResult, PdfArtboards, PdfExportAnswer, PdfExportMode, PdfExportWords, PdfPresetEvent, PresetDraft,
 };
@@ -60,6 +60,7 @@ pub(crate) struct SavePdfOpen {
     editing: String,
     /// The document check, with the key of everything it was computed from.
     checked: Option<(egui::Id, Result<Vec<String>, String>)>,
+    shown_warnings: Vec<String>,
     /// The flattener preset the dialog showed at the last pump: choosing another drops the Custom… options.
     flattener_preset: Option<String>,
 }
@@ -204,8 +205,10 @@ fn unit_kind(unit: Unit) -> UnitKind {
 /// Open `dialog` on the window's host, replacing an earlier Save PDF, and record it.
 fn open_dialog(app: &mut VectorcraftApp, dialog: HostedPdfExport, job: Option<SavePdfJob>, editing: String) -> Result<Value, String> {
     let dialogs = app.dialogs().ok_or("no window to show the dialog in")?;
+    // The flattener preset it opens with is the one a later choice is compared with, before any frame too.
+    let flattener_preset = Some(dialog.settings().flattener_preset.clone());
     let id = dialogs.with(|host| host.open(dialog));
-    app.save_pdf = Some(SavePdfOpen { id, job, editing, checked: None, flattener_preset: None });
+    app.save_pdf = Some(SavePdfOpen { id, job, editing, checked: None, shown_warnings: Vec::new(), flattener_preset });
     Ok(Value::Null)
 }
 
@@ -244,7 +247,8 @@ struct Filed {
     settings: Value,
     events: Vec<PdfPresetEvent>,
     custom: bool,
-    summary: Option<String>,
+    showing_summary: bool,
+    save_summary: bool,
     ok: Option<PdfExportAnswer>,
 }
 
@@ -257,7 +261,8 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
             settings: Value::Object(settings_json(d.settings())),
             events: d.take_preset_events(),
             custom: d.take_custom_flattener(),
-            summary: d.take_save_summary(),
+            showing_summary: d.json_fields().as_ref().and_then(|f| f["section"].as_str()) == Some("summary"),
+            save_summary: d.take_save_summary().is_some(),
             ok: d.take_ok(),
         })
     });
@@ -282,40 +287,37 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
             open_held_with(app, child, custom_ok, HeldOptions { parent: Some(id), ..HeldOptions::default() });
         }
     }
-    // A failed write is told over the dialog, which shows again when the message closes.
+    follow_flattener_preset(open, &filed.settings);
     let source = check_source(app, open);
-    if let Some(text) = filed.summary {
-        let saved = source.clone().and_then(|()| write_summary(app, Some(id), None, &text));
+    // Only Summary shows the document report, which generates a PDF in memory. Editing options
+    // uses the widget's own settings and range checks; Export reports its actual write result.
+    let warnings = if filed.save_summary || (filed.showing_summary && filed.ok.is_none()) {
+        match &source {
+            Ok(()) => {
+                let settings = with_custom(open, filed.settings);
+                worded(check(app, open, &settings))
+            }
+            Err(e) => worded(&Err(e.clone())),
+        }
+    } else {
+        Vec::new()
+    };
+    let words = filed.save_summary.then(|| app.host.words().set::<PdfExportWords>());
+    let summary = dialogs.with(|host| {
+        let d = host.get_mut_by_id::<HostedPdfExport>(id)?;
+        show_presets(app, open, d);
+        show_warnings(open, d, warnings, Some(ctx));
+        words.as_ref().map(|words| d.summary_text(words))
+    });
+    if filed.save_summary {
+        // The button is taken as a request; format its text with this frame's settings and warnings.
+        let saved = source.and_then(|()| write_summary(app, Some(id), None, &summary.ok_or(NOT_OPEN)?));
         if let Err(e) = saved
             && e != "cancelled"
         {
             app.status(crate::i18n::message(crate::i18n::current(), &e));
         }
     }
-    let preset = filed.settings.get("flattenerPreset").and_then(Value::as_str).map(str::to_owned);
-    if open.flattener_preset.is_some()
-        && open.flattener_preset != preset
-        && let Some(job) = open.job.as_mut()
-    {
-        job.flattener = None;
-    }
-    open.flattener_preset = preset;
-    let settings = with_custom(open, filed.settings);
-    let warnings = match source {
-        Ok(()) => worded(check(app, open, &settings)),
-        Err(e) => worded(&Err(e)),
-    };
-    let prefs = &app.session.prefs;
-    let (presets, names) = (prefs.pdf_presets.clone(), prefs.flattener_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
-    let custom = open.job.as_ref().is_some_and(|j| j.flattener.is_some());
-    dialogs.with(|host| {
-        if let Some(d) = host.get_mut_by_id::<HostedPdfExport>(id) {
-            d.set_saved_presets(presets);
-            d.set_flattener_presets(names);
-            d.set_custom_flattener(custom);
-            d.set_host_warnings(warnings);
-        }
-    });
     if let Some(answer) = filed.ok {
         let reply = match &open.job {
             Some(job) => check_source(app, open).and_then(|()| write(app, job, &answer)),
@@ -382,10 +384,18 @@ pub(crate) fn dialog_set(app: &mut VectorcraftApp, params: &Value) -> Option<Res
     let saved = app.session.prefs.flattener_presets.clone();
     let open = app.save_pdf.as_mut()?;
     let id = open.id;
-    let (named, name) = dialogs.with(|host| {
-        (craft::automation::dialogs::dialog_id(host, params) == Ok(id), host.get_by_id::<HostedPdfExport>(id).map(super::flatten::preset_name))
+    let (named, name, settings) = dialogs.with(|host| {
+        let d = host.get_by_id::<HostedPdfExport>(id);
+        (
+            craft::automation::dialogs::dialog_id(host, params) == Ok(id),
+            d.map(super::flatten::preset_name),
+            d.map(|d| Value::Object(settings_json(d.settings()))),
+        )
     });
-    let (true, Some(name), Some(job)) = (named, name, open.job.as_mut()) else { return None };
+    let (true, Some(name), Some(settings)) = (named, name, settings) else { return None };
+    // A flattener preset chosen since the last frame drops the old Custom… options before this one goes over it.
+    follow_flattener_preset(open, &settings);
+    let job = open.job.as_mut()?;
     let custom = job.flattener.as_ref().and_then(|f| serde_json::to_value(f).ok());
     let set = FlattenOptions::for_export(Some(&name), custom.as_ref(), &saved).and_then(|now| {
         let mut options = serde_json::to_value(now).map_err(|e| e.to_string())?;
@@ -514,6 +524,28 @@ fn restore_fields(host: &mut DialogHost, ctx: &egui::Context, id: DialogId, befo
     }
 }
 
+/// Drop the job's Custom… flattener options when the dialog's `settings` name another flattener preset than
+/// they did at the last call, and remember the one they name. When nothing was remembered yet (`None`), the call only remembers it.
+fn follow_flattener_preset(open: &mut SavePdfOpen, settings: &Value) {
+    let preset = settings.get("flattenerPreset").and_then(Value::as_str).map(str::to_owned);
+    if open.flattener_preset.is_some()
+        && open.flattener_preset != preset
+        && let Some(job) = open.job.as_mut()
+    {
+        job.flattener = None;
+    }
+    open.flattener_preset = preset;
+}
+
+/// Set on the dialog `d` the app's saved PDF presets and saved flattener preset names, and whether the
+/// job of `open` has Custom… flattener options, as they are now.
+fn show_presets(app: &VectorcraftApp, open: &SavePdfOpen, d: &mut HostedPdfExport) {
+    let prefs = &app.session.prefs;
+    d.set_saved_presets(prefs.pdf_presets.clone());
+    d.set_flattener_presets(prefs.flattener_presets.iter().map(|p| p.name.clone()).collect());
+    d.set_custom_flattener(open.job.as_ref().is_some_and(|j| j.flattener.is_some()));
+}
+
 /// The dialog's `settings` with the job's Custom… flattener options, as the export gets them.
 fn with_custom(open: &SavePdfOpen, mut settings: Value) -> Value {
     if let Some(options) = open.job.as_ref().and_then(|job| job.flattener.as_ref()).and_then(|f| serde_json::to_value(f).ok()) {
@@ -628,6 +660,17 @@ fn summary_key(app: &VectorcraftApp, settings: &Value) -> egui::Id {
     egui::Id::unique((settings.to_string(), document, presets, shared))
 }
 
+/// The pump runs after the dialog paints. Repaint when the next frame will show different warnings.
+fn show_warnings(open: &mut SavePdfOpen, dialog: &mut HostedPdfExport, warnings: Vec<String>, ctx: Option<&egui::Context>) {
+    if warnings != open.shown_warnings {
+        dialog.set_host_warnings(warnings.clone());
+        open.shown_warnings = warnings;
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    }
+}
+
 /// The host warnings of a document check: its warnings, or the error that refused it, in the
 /// interface language.
 fn worded(checked: &Result<Vec<String>, String>) -> Vec<String> {
@@ -656,7 +699,9 @@ pub(crate) fn summary_open(app: &VectorcraftApp) -> bool {
 
 /// `ui.pdfSummary.save {path}`: write the open Save PDF dialog's (or preset editor's) Summary as
 /// text to `path` (the web downloads it under the path's file name). The check of the document is
-/// the one the dialog shows, and a document that fails it refuses the write. The dialog stays open
+/// the one the dialog shows, and a document that fails it refuses the write. The Summary uses the
+/// dialog's flattener preset and the saved presets as they are now, as the next frame would show
+/// them, even when they changed since the last frame. The dialog stays open
 /// and the document is not changed → `{path, bytes}`. A missing, empty or non-string `path` is an
 /// error that writes nothing.
 pub(crate) fn save_summary(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
@@ -683,6 +728,8 @@ fn summary_of(app: &mut VectorcraftApp, open: &mut SavePdfOpen) -> Result<String
     let not_open = || NOT_OPEN.to_string();
     let settings =
         dialogs.with(|host| host.get_mut_by_id::<HostedPdfExport>(id).map(|d| Value::Object(settings_json(d.settings())))).ok_or_else(not_open)?;
+    // A flattener preset chosen, or a saved preset changed, since the last frame counts as the dialog's pump would count it.
+    follow_flattener_preset(open, &settings);
     let settings = with_custom(open, settings);
     let checked = check(app, open, &settings);
     if let Err(e) = checked {
@@ -693,7 +740,8 @@ fn summary_of(app: &mut VectorcraftApp, open: &mut SavePdfOpen) -> Result<String
     dialogs
         .with(|host| {
             host.get_mut_by_id::<HostedPdfExport>(id).map(|d| {
-                d.set_host_warnings(warnings);
+                show_presets(app, open, d);
+                show_warnings(open, d, warnings, app.ui_ctx.as_ref());
                 d.summary_text(&words)
             })
         })

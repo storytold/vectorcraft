@@ -38,10 +38,10 @@
 //! given in the dialog the tool's `radius`, are off by default.
 
 use craft_geom::{BezPath, ParamCurve, Point};
+use craft_pathops::addons::pathtools::{SegmentCircle, circles_of_radius, circles_through};
 use kurbo::{CubicBez, ParamCurveNearest, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_pathops::addons::pathtools::{SegmentCircle, circles_of_radius, circles_through};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 

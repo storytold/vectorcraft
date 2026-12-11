@@ -45,6 +45,19 @@ fn the_row_cuts_the_ratio_off_and_fails_aa_just_under_it() {
     assert!(shows(&p, "AA Fail") && shows(&p, "AAA Fail"));
 }
 
+/// A gray of 118.6/255 measures 4.5036:1 on white, but the canvas paints it as #777777 (4.478:1):
+/// the row shows the measured ratio and fails AA, as `color.contrast` rates it.
+#[test]
+fn the_row_fails_aa_for_a_color_that_passes_only_before_8_bit_rounding() {
+    let gray = 118.6 / 255.0;
+    let mut app = app("#000000");
+    app.run("paint.setFill", json!({"color": [gray, gray, gray]})).unwrap();
+    app.run("ui.colorWheel", json!({"contrastBackground": "#ffffff"})).unwrap();
+    let p = Panel::new(app);
+    assert!(shows(&p, "4.50:1"));
+    assert!(shows(&p, "AA Fail") && shows(&p, "AAA Fail"));
+}
+
 #[test]
 fn the_contrast_for_menu_shows_the_categories_in_the_interface_language() {
     use vectorcraft_color::wcag::Category;

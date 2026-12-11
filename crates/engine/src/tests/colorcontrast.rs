@@ -38,6 +38,22 @@ fn black_on_white_is_21_and_grays_fall_either_side_of_aa() {
     assert!((ratio(&fail) - 4.478).abs() < 1e-3 && fail["normalText"]["aa"] == false, "{fail}");
 }
 
+/// A gray of 118.6/255 measures 4.5036:1 on white, but the canvas paints it as #777777 (4.478:1),
+/// so it fails AA for normal text, and the fix is a color that passes as painted.
+#[test]
+fn a_color_that_passes_only_before_8_bit_rounding_fails() {
+    let mut s = Session::new();
+    let gray = 118.6 / 255.0;
+    let r = s.execute("color.contrast", &json!({"color": [gray, gray, gray], "against": "#ffffff"})).unwrap();
+    assert!((ratio(&r) - 4.5036).abs() < 1e-3, "the unrounded ratio is answered: {r}");
+    assert_eq!(r["normalText"], json!({"aa": false, "aaa": false}), "{r}");
+    assert_eq!(r["largeText"], json!({"aa": true, "aaa": false}), "{r}");
+    let fix = r["fix"]["aa"].clone();
+    assert!(!fix.is_null(), "a fix is offered for the AA the color fails: {r}");
+    let fixed = s.execute("color.contrast", &json!({"color": fix, "against": "#ffffff"})).unwrap();
+    assert_eq!(fixed["normalText"]["aa"], true, "{fixed}");
+}
+
 #[test]
 fn the_background_is_the_locked_art_behind_the_selected_type() {
     let mut s = session();

@@ -215,6 +215,36 @@ fn a_question_waits_for_an_open_dialog(app: &mut VectorcraftApp, tagged: &[u8]) 
     assert_eq!(app.session.documents().len(), docs + 1);
 }
 
+/// File › Open of a file that waits for its profile question, the one asked or one queued behind
+/// another dialog, does not read it again: no second question is queued, and one answer opens one
+/// document. `tagged` asks with the settings in force.
+fn a_file_waiting_for_its_question_is_not_read_again(app: &mut VectorcraftApp, tagged: &[u8]) {
+    let dir = crate::tests_folder::Folder::new("profile-mismatch-reopen");
+    let path = dir.file("waiting.vectorcraft", tagged);
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    let docs = app.session.documents().len();
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), json!({ "dialog": OPEN_KIND }));
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), Value::Null, "the asked file is not read again");
+    assert!(app.queued_profile_opens.is_empty(), "no second question");
+    let id = open_id::<ProfileMismatchDialog>(app);
+    answer_ok(app, id);
+    assert_eq!(app.session.documents().len(), docs + 1);
+    // Closed, so the next open reads the file again instead of bringing its tab to the front.
+    app.session.execute("file.close", &json!({})).unwrap();
+    app.sync_views();
+
+    crate::dialogs::confirm::tell(app, "Waiting", "");
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), json!({ "dialog": OPEN_KIND, "queued": true }));
+    assert_eq!(crate::io::open_path(app, &path).unwrap(), Value::Null, "the queued file is not read again");
+    assert_eq!(app.queued_profile_opens.len(), 1, "one question waits");
+    let id = open_id::<crate::dialogs::confirm::Message>(app);
+    answer_cancel(app, id);
+    let id = open_id::<ProfileMismatchDialog>(app);
+    answer_ok(app, id);
+    assert!(!is_open::<ProfileMismatchDialog>(app) && app.queued_profile_opens.is_empty(), "nothing else asks");
+    assert_eq!(app.session.documents().len(), docs + 1);
+}
+
 /// A file read off the UI thread waits for another file's question, and Color Settings change so
 /// that it has none any more: once the first question closes, the rest of its read is done off the
 /// UI thread too, and it opens when that is done. `tagged` asks with the settings in force, which
@@ -532,6 +562,7 @@ fn opening_and_pasting_ask_about_profiles() {
     links_read_under_the_roots_of_the_open(&mut app);
     files_opened_together_ask_in_turn(&mut app, &tagged);
     a_question_waits_for_an_open_dialog(&mut app, &tagged);
+    a_file_waiting_for_its_question_is_not_read_again(&mut app, &tagged);
     a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(&mut app, &tagged);
     files_picked_together_keep_background_visibility_through_profile_confirmation(&mut app, &tagged);
 
@@ -579,6 +610,53 @@ fn opening_and_pasting_ask_about_profiles() {
     // It changes the working space: last.
     app.run("edit.colorSettings", json!({"askMismatchOpen": true})).unwrap();
     an_answer_waits_for_the_question_it_answers(&mut app, &tagged);
+}
+
+/// While a panel shows in its icon column's flyout, a file opened with Ask When Opening on asks its profile question at
+/// once. A file opened while a message is open waits for the message, then asks while the flyout still shows (#11411).
+#[test]
+fn a_profile_question_asks_while_a_panel_shows_in_its_flyout() {
+    const CHILD: &str = "VECTORCRAFT_TEST_PROFILE_FLYOUT";
+    if std::env::var_os(CHILD).is_none() {
+        // Color settings are process-wide: change them in a separate test process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dialogs::profile_mismatch::tests::a_profile_question_asks_while_a_panel_shows_in_its_flyout", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated profile flyout test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    let (mut app, mut frame) = crate::opening::tests::with_panel_in_flyout();
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    app.run("edit.colorSettings", json!({"askMismatchOpen": true})).unwrap();
+    let tagged = file(Some(cms::WIDE_GAMUT_RGB));
+    let docs = app.session.documents().len();
+    let r = crate::io::open_bytes(&mut app, "tagged.vectorcraft", &tagged, None).unwrap();
+    assert_eq!(r, json!({ "dialog": OPEN_KIND }), "asked at once");
+    let id = open_id::<ProfileMismatchDialog>(&app);
+    answer_cancel(&mut app, id);
+    frame(&mut app);
+    crate::opening::tests::assert_only_the_flyout(&app);
+
+    crate::dialogs::confirm::tell(&mut app, "Waiting", "");
+    frame(&mut app);
+    let r = crate::io::open_bytes(&mut app, "tagged.vectorcraft", &tagged, None).unwrap();
+    assert_eq!(r, json!({ "dialog": OPEN_KIND, "queued": true }), "waits for the message");
+    let message = open_id::<crate::dialogs::confirm::Message>(&app);
+    assert!(host(&app, |h| h.cancel_by_id(&ctx, message)), "the message closed");
+    frame(&mut app);
+    frame(&mut app);
+    assert!(is_open::<ProfileMismatchDialog>(&app) && app.pending_profile_open.is_some(), "then it asks");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+    let id = open_id::<ProfileMismatchDialog>(&app);
+    answer_ok(&mut app, id);
+    assert_eq!(app.session.documents().len(), docs + 1, "OK opens the file");
 }
 
 /// Convert is offered only for a model whose colors can convert (`convertible`).

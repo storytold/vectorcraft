@@ -20,7 +20,7 @@ vectorcraft-doc = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vectorcraft-text = { workspace = true }
-vectorcraft-pathops = { workspace = true }
+craft-pathops = { workspace = true }
 # Installed memory (cgroup limits included), which sizes the element limit.
 vectorcraft-render = { workspace = true }
 kurbo = { workspace = true }
