@@ -1240,6 +1240,12 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
     LineJustification { per_space, per_gap, per_cjk, squeeze, fit, start_x, after, begun, kashidas, last_tab, trailing, fixed }
 }
 
+/// Indices of measured glyphs after a tab, in drawing order. An all-whitespace line has
+/// no measured glyphs, so do not scan its remaining spaces and tabs for every tab stop.
+fn measured_tab_remainder(order: impl Iterator<Item = usize>, index: usize, trimmed: usize) -> impl Iterator<Item = usize> {
+    order.take(if index == trimmed { 0 } else { usize::MAX }).map(move |offset| index + offset).filter(move |&j| j < trimmed)
+}
+
 /// The advance and leader of tab `glyph_index` of `line`, drawn at `order_index` of
 /// [`LineGeometry::order`], at pen position `x`: up to its stop ([`tab_advance`], measured from
 /// `tab_origin` less `tab_shift`, aligning the glyphs drawn after it), or, for the last tab of
@@ -1260,7 +1266,7 @@ fn tab_glyph<'p>(
     if !sg.get(glyph_index).is_some_and(|g| g.len > 0) {
         return (advance, "");
     }
-    let rest = line.order.iter().skip(order_index + 1).map(|&offset| line.index + offset).filter(|&j| j < line.trimmed).filter_map(|j| sg.get(j));
+    let rest = measured_tab_remainder(line.order.iter().skip(order_index + 1).copied(), line.index, line.trimmed).filter_map(|j| sg.get(j));
     let (advance, leader) = tab_advance(&paragraph.para.tabs, tab_origin, x - tab_shift, rest);
     if justification.last_tab != Some(glyph_index) {
         return (advance, leader);
@@ -1509,5 +1515,24 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         for queued in &mut pen.queued {
             queued.0 = position.baseline;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::measured_tab_remainder;
+    use std::cell::Cell;
+
+    #[test]
+    fn whitespace_tab_remainders_do_not_visit_unmeasured_glyphs() {
+        let visits = Cell::new(0);
+        let order = [2, 1, 3, 4];
+        let observed = || order.iter().copied().inspect(|_| visits.set(visits.get() + 1));
+        assert_eq!(measured_tab_remainder(observed(), 7, 7).next(), None);
+        assert_eq!(visits.get(), 0, "a whitespace-only line must not scan its remainder");
+        // A line with content retains drawing order and excludes trailing whitespace.
+        assert_eq!(measured_tab_remainder(observed(), 7, 10).collect::<Vec<_>>(), [9, 8]);
+        assert_eq!(visits.get(), order.len(), "content still needs its alignment measurement");
+        assert_eq!(measured_tab_remainder(std::iter::empty(), 7, 10).next(), None, "a tab ending a content line has no remainder");
     }
 }

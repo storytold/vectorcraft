@@ -597,6 +597,26 @@ fn a_tab_on_an_empty_line_moves_to_the_next_stop() {
     assert!((caret_position(&vertical, 3).0.y - 150.0).abs() < 1e-6, "vertical caret: {:?}", caret_position(&vertical, 3));
 }
 
+/// Empty aligned tab segments still use explicit stops and leaders, then default stops after
+/// the explicit stops are exhausted. Content after a tab must still participate in alignment.
+#[test]
+fn whitespace_tabs_keep_aligned_stops_and_leaders() {
+    use vectorcraft_doc::text::DEFAULT_TAB_INTERVAL;
+    for align in [TabAlign::Right, TabAlign::Center, TabAlign::Decimal] {
+        let mut t = point("a\n \t\t", no_ranges());
+        t.para.tabs = vec![TabStop { position: 100.0, align, leader: ".".into(), align_on: '.' }];
+        let empty = layout(db(), &t);
+        assert!((end(&empty, 3) - 100.0).abs() < 1e-6, "{align:?}: empty segment reaches the explicit stop");
+        assert!(!at(&empty, 3).outline.is_empty(), "{align:?}: the explicit stop keeps its leader");
+        assert!(end(&empty, 4) > end(&empty, 3), "{align:?}: a passed explicit stop falls back to the next default stop");
+        assert!((end(&empty, 4) % DEFAULT_TAB_INTERVAL).abs() < 1e-6, "{align:?}: fallback lands on the default grid");
+        assert!(at(&empty, 4).outline.is_empty(), "{align:?}: the fallback stop has no leader");
+        t.runs[0].text = "a\n\t12.5".into();
+        let content = layout(db(), &t);
+        assert!(end(&content, 2) < end(&empty, 3), "{align:?}: measured content shifts the aligned segment before the stop");
+    }
+}
+
 /// A right-to-left line that holds only spaces still draws them before the aligned text: aligned
 /// right, they end on the right edge.
 #[test]
