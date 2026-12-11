@@ -238,8 +238,8 @@ fn ok(app: &mut VectorcraftApp, kind: Kind, ctx: &egui::Context, result: &ParamR
         return Err(why.into());
     }
     open.cancel_preview(app);
-    // Another edit still in progress (a drag, or a value a panel has not entered) is left as it is and OK is
-    // refused, as `LivePreview::commit` does; the command would otherwise run inside that edit.
+    // Keep typing first, then refuse OK while another edit remains active, as `LivePreview::commit`
+    // does; the command would otherwise run inside that edit.
     let finished = if app.session.in_interaction() { app.keep_typing() } else { Ok(()) };
     if let Err(error) = finished {
         app.object_dialogs.transform = Some(open);
@@ -719,6 +719,60 @@ mod tests {
         assert_eq!((rig.size(), rig.undo_steps(), label(&rig).as_deref()), (newer, steps, Some("Rotate")), "Cancel");
         rig.app.session.commit_interaction().unwrap();
         assert_eq!((rig.size(), rig.undo_steps()), (newer, steps + 1));
+    }
+
+    /// With Preview off, OK keeps a pending typed value as its own undo step before transforming.
+    #[test]
+    fn transform_ok_keeps_typing_before_its_own_step() {
+        let mut rig = Rig::new();
+        rig.open("object.rotate");
+        rig.set("preview", json!(false));
+        rig.set("angle", json!(90));
+        let before = rig.bounds();
+        let steps = rig.undo_steps();
+        rig.app.session.begin_interaction("Typing").unwrap();
+        rig.app.session.preview("object.move", &json!({"dx": 15})).unwrap();
+        let typed = rig.bounds();
+        assert_ne!(typed, before);
+
+        rig.confirm();
+        assert!(rig.app.object_dialogs.transform.is_none());
+        assert!(!rig.app.session.in_interaction());
+        assert_eq!(rig.bounds().center(), typed.center());
+        assert_eq!(rig.size(), (20.0, 60.0));
+        assert_eq!(rig.undo_steps(), steps + 2);
+        rig.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(rig.bounds(), typed, "the first Undo keeps the typed value");
+        rig.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(rig.bounds(), before, "the next Undo takes back the typed value");
+    }
+
+    /// A failed transform after keeping typing leaves the dialog available for correction and retry.
+    #[test]
+    fn transform_ok_after_typing_can_retry_a_failed_command() {
+        let mut rig = Rig::new();
+        rig.open("object.scale");
+        rig.set("preview", json!(false));
+        rig.set("sx", json!(0));
+        let steps = rig.undo_steps();
+        rig.app.session.begin_interaction("Typing").unwrap();
+        rig.app.session.preview("object.move", &json!({"dx": 15})).unwrap();
+        let typed = rig.bounds();
+        let (id, dialogs) = (rig.id(), rig.app.dialogs().unwrap());
+
+        rig.confirm();
+        assert!(matches!(dialogs.with(|h| h.held_state(id)), Some(craft::ui::dialog::HeldOk::Refused(_))));
+        assert_eq!(rig.id(), id);
+        assert!(!rig.app.session.in_interaction());
+        assert_eq!((rig.bounds(), rig.undo_steps()), (typed, steps + 1));
+
+        rig.set("sx", json!(200));
+        rig.confirm();
+        assert!(rig.app.object_dialogs.transform.is_none());
+        assert_eq!(rig.size(), (120.0, 40.0));
+        assert_eq!(rig.undo_steps(), steps + 2);
+        rig.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(rig.bounds(), typed);
     }
 
     /// A transform dialog sends its command's params: Reflect and Shear by name and by angle, and
