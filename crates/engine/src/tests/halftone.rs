@@ -175,6 +175,8 @@ fn halftone_takes_hybrid_screening_and_refuses_bad_values() {
         json!({"screening": "hybrid", "minDot": 0.5}),
         json!({"screening": "hybrid", "minDot": 21}),
         json!({"minDot": "10"}),
+        json!({"minDot": 21}),
+        json!({"screening": "am", "minDot": 0.5}),
     ] {
         let mut s = session();
         let id = red_rect(&mut s);
