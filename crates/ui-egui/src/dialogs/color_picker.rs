@@ -602,6 +602,9 @@ fn finish(
                 app.status(rows_changed());
                 return;
             }
+            if r.swatch.is_none() && r.picked.color == open.start && super::recolor::is_recolor(dialogs, *parent) {
+                return;
+            }
             // Over Recolor Artwork, a colour picked from a swatch carries the swatch to the row.
             if let Some(swatch) = r.swatch.and_then(|p| picked_row_swatch(app, &open.view, p))
                 && super::recolor::is_recolor(dialogs, *parent)
