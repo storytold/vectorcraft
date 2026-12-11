@@ -464,12 +464,13 @@ impl DirectSelectionTool {
             return vec![];
         }
         let editable = cx.doc.editable();
+        let corner_preview = self.corner_preview(cx.doc);
         let v: FrameAnchors = self
             .frame
             .iter()
             .filter_map(|(id, set)| {
                 cx.doc.node(*id).filter(|n| cx.selection.contains(*id) && is_area_type(n) && editable(*id) && in_scope(cx.doc, cx.isolation, *id))?;
-                let v = self.preview_frame_picks(cx.doc, *id, set);
+                let v = self.preview_frame_picks(cx.doc, *id, set, &corner_preview);
                 (!v.is_empty()).then_some((*id, v))
             })
             .collect();
@@ -477,12 +478,22 @@ impl DirectSelectionTool {
     }
 
     /// Resolve drawn anchor references against the current preview without changing saved picks.
-    fn preview_frame_picks(&self, doc: &vectorcraft_doc::Document, id: NodeId, set: &BTreeSet<AnchorRef>) -> Vec<AnchorRef> {
-        if let State::Corner(corner) = &self.state
-            && corner.adjusting()
-            && let Some((_, refs)) = corner.frame_anchors(doc).into_iter().find(|(frame_id, _)| *frame_id == id)
-        {
-            return refs;
+    fn corner_preview(&self, doc: &vectorcraft_doc::Document) -> BTreeMap<NodeId, Vec<AnchorRef>> {
+        match &self.state {
+            State::Corner(corner) if corner.adjusting() => corner.frame_anchors(doc).into_iter().collect(),
+            _ => BTreeMap::new(),
+        }
+    }
+
+    fn preview_frame_picks(
+        &self,
+        doc: &vectorcraft_doc::Document,
+        id: NodeId,
+        set: &BTreeSet<AnchorRef>,
+        corner_preview: &BTreeMap<NodeId, Vec<AnchorRef>>,
+    ) -> Vec<AnchorRef> {
+        if let Some(refs) = corner_preview.get(&id) {
+            return refs.clone();
         }
         let Some(n) = doc.node(id) else { return vec![] };
         let Some(frame) = editable_path(n) else { return vec![] };
@@ -1203,6 +1214,23 @@ fn add_anchor_at(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Action
 }
 
 impl Tool for DirectSelectionTool {
+    fn interaction_abandoned(&mut self) {
+        // Commands outside a gesture can replace its contour. The session abandons that
+        // interaction; discard the tool's saved drawn indices with it.
+        let group = self.group;
+        *self = Self::new(group);
+    }
+
+    fn interaction_anchor_paths(&self) -> Vec<NodeId> {
+        match &self.state {
+            State::Handle { id, .. } => vec![*id],
+            State::Handles { items, .. } => items.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>().into_iter().collect(),
+            State::TypeArea { items, .. } => items.iter().map(|(id, _)| *id).collect(),
+            State::Corner(corner) => corner.anchor_paths(),
+            _ => vec![],
+        }
+    }
+
     /// The pointer hovers nothing for the tool: no bracket is highlighted.
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.bracket_hover = None;
@@ -1623,10 +1651,16 @@ impl Tool for DirectSelectionTool {
         if !self.frame_picks_valid(selection, revision) {
             return vec![];
         }
-        self.frame.iter().map(|(id, refs)| (*id, self.preview_frame_picks(doc, *id, refs))).collect()
+        let corner_preview = self.corner_preview(doc);
+        self.frame.iter().map(|(id, refs)| (*id, self.preview_frame_picks(doc, *id, refs, &corner_preview))).collect()
     }
 
     fn set_frame_corner_picks(&mut self, cx: &ToolContext, picks: Vec<(NodeId, Vec<(usize, usize)>)>) {
+        // A press on an anchor has saved indices even before it begins a host interaction.
+        // A property edit that restores picks must also discard that obsolete press.
+        if !matches!(self.state, State::Idle) && cx.interaction_doc.is_none() {
+            self.interaction_abandoned();
+        }
         if matches!(self.state, State::Idle) {
             self.frame = picks.into_iter().map(|(id, refs)| (id, refs.into_iter().collect())).collect();
             self.frame_revision = cx.revision;
@@ -1840,7 +1874,8 @@ impl DirectSelectionTool {
         self.state = if items.is_empty() {
             State::Idle
         } else {
-            self.remember_frame_layouts(cx);
+            self.frame_layouts =
+                items.iter().filter_map(|(id, _)| Some((*id, vectorcraft_doc::LiveCorners::of(cx.doc.node(*id)?)?.sources().to_vec()))).collect();
             let corners = frame_source_ids(cx, &items);
             State::TypeArea { items, corners, start: p, began: false }
         };
@@ -2453,8 +2488,11 @@ impl DirectSelectionTool {
         let mut out = vec![];
         if corner.adjusting() {
             self.pending_frame_sources = corner.frame_sources();
+            self.frame_layouts = corner.frame_layouts();
             let (frames, _) = replace_participating_frame_picks(before, corner.participating_frame_anchors(cx.doc));
-            self.frame = frames.into_iter().filter(|(id, _)| !self.pending_frame_sources.contains_key(id)).collect();
+            // Notify compares the committed layout with the saved one. Before Commit a deferred
+            // preview still shows the original contour, so it cannot decide whether to remap.
+            self.frame = frames;
         } else {
             let set_frame = corner.frame_set_selection();
             if let Some(id) = set_frame

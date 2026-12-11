@@ -1027,6 +1027,7 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 if !t.move_area_anchors(&[(si, ai)], pos - anchor.p) {
                     return Err(EngineError::Other("the area text frame could not be reshaped".into()));
                 }
+                t.close_area_frame();
                 super::typecmd::refresh_bounds(t);
                 let within = t
                     .area_frame()

@@ -1518,3 +1518,206 @@ fn corner_radius_preview_tracks_sources_and_escape_restores_exact_picks() {
         }
     }
 }
+
+#[test]
+fn overflowing_local_frame_radius_is_rejected_without_a_history_or_selection_change() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.edit("Scale fixture", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("area fixture") };
+        t.xf *= Affine::scale(0.1);
+        Ok(())
+    })
+    .unwrap();
+    sel(&mut s, &[id]);
+    drag(&mut s, "directSelection", Point::new(40.0, 40.0), Point::new(40.0, 40.0));
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let picks = s.frame_corner_picks();
+    let history = undo_len(&s);
+    assert!(s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 1e308})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(s.frame_corner_picks(), picks);
+    assert_eq!(undo_len(&s), history);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 1e100})).unwrap();
+    let t = text(&s, id);
+    let encoded = serde_json::to_string(&t).unwrap();
+    let restored = serde_json::from_str::<TextObject>(&encoded).unwrap();
+    assert_eq!(restored.frame_corners, t.frame_corners);
+    assert_eq!(restored.kind, t.kind);
+    assert_eq!(restored.xf, t.xf);
+    assert_eq!(restored.plain_text(), t.plain_text());
+}
+
+#[test]
+fn moving_an_anchor_closes_an_open_frame_and_history_restores_it() {
+    for radius in [0.0, 10.0] {
+        let mut s = session();
+        let path = s.execute("path.create", &json!({"d": "M40 40 L200 40 L200 140 L40 140"})).unwrap();
+        let id = id_of(&s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY, "fit": "none"})).unwrap());
+        s.execute("object.setLiveShape", &json!({"id": id.0, "radius": radius, "kind": "chamfer"})).unwrap();
+        let before = text(&s, id);
+        assert!(!before.area_frame().unwrap().is_closed());
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+        let old = before.area_frame().unwrap().subpaths[0].anchors[1].p;
+        s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 1, "x": old.x + 8.0, "y": old.y + 4.0})).unwrap();
+        let after = text(&s, id);
+        let frame = after.area_frame().unwrap();
+        assert!(frame.is_closed());
+        let mid = frame.subpaths[0].segment(frame.subpaths[0].segment_count() - 1).eval(0.5);
+        assert!(frame.nearest(mid).unwrap().4 < 1e-6, "the closing side is an editable segment");
+        assert!(!s.doc().unwrap().selection.anchors.get(&id).unwrap().is_empty());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(text(&s, id), before);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(text(&s, id), after);
+    }
+}
+
+#[test]
+fn dragging_an_initially_unselected_rounded_frame_keeps_one_exact_pick() {
+    for real_time in [false, true] {
+        let mut s = session();
+        s.prefs.real_time_drawing = real_time;
+        s.prefs.show_handles_multiple_anchors = false;
+        let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+        s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
+        sel(&mut s, &[]);
+        let at = text(&s, id).area_frame().unwrap().subpaths[0].anchors[2].p;
+        drag(&mut s, "directSelection", at, at + craft_geom::Vec2::new(8.0, 5.0));
+        assert_eq!(s.frame_corner_picks(), vec![(id, vec![(0, 2)])]);
+    }
+}
+
+#[test]
+fn a_corner_kind_round_trip_keeps_the_exact_drawn_endpoint_picked() {
+    use vectorcraft_tools::corners::CornerWidgets;
+    for real_time in [false, true] {
+        let mut s = session();
+        s.prefs.real_time_drawing = real_time;
+        let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+        s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
+        let at = text(&s, id).area_frame().unwrap().subpaths[0].anchors[2].p;
+        drag(&mut s, "directSelection", at, at);
+        let picks = s.frame_corner_picks();
+        let before = text(&s, id);
+        let st = s.doc().unwrap();
+        let widget = CornerWidgets::of(&st.doc, &st.selection, 1.0, true)
+            .unwrap()
+            .with_frame_picks(&st.doc, &picks)
+            .visible_on()
+            .find(|(_, _, picked)| *picked)
+            .unwrap()
+            .1;
+        s.pointer(&PointerEvent::new(PointerKind::Down, widget.x, widget.y), ViewInfo::default()).unwrap();
+        for key in [ToolKey::Up, ToolKey::Down] {
+            s.tool_key(key, Mods::default(), ViewInfo::default()).unwrap();
+        }
+        assert_eq!(s.frame_corner_picks(), picks, "returning to the original preview layout restores exact picks");
+        s.pointer(&PointerEvent::new(PointerKind::Up, widget.x, widget.y), ViewInfo::default()).unwrap();
+        assert_eq!(s.frame_corner_picks(), picks, "commit keeps the exact endpoint");
+        assert_eq!(text(&s, id), before);
+    }
+}
+
+#[test]
+fn cancelling_a_corner_property_scope_restores_exact_picks_and_the_next_edit() {
+    for nested in [false, true] {
+        let mut s = session();
+        let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+        s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
+        let at = text(&s, id).area_frame().unwrap().subpaths[0].anchors[2].p;
+        drag(&mut s, "directSelection", at, at);
+        let before = text(&s, id);
+        let picks = s.frame_corner_picks();
+        let outer = nested.then(|| s.begin_undo_scope().unwrap());
+        let scope = s.begin_undo_scope().unwrap();
+        for radius in [0, 8, 0] {
+            s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [1], "radius": radius})).unwrap();
+        }
+        s.end_undo_scope(scope, true);
+        assert_eq!(text(&s, id), before);
+        assert_eq!(s.frame_corner_picks(), picks);
+        s.tool_key(ToolKey::Right, Mods::default(), ViewInfo::default()).unwrap();
+        assert_ne!(text(&s, id), before, "the restored picks still drive the next keyboard edit");
+        if let Some(outer) = outer {
+            s.end_undo_scope(outer, false);
+        }
+    }
+}
+
+#[test]
+fn an_external_contour_change_ends_a_frame_drag_before_indices_can_be_reused() {
+    for (real_time, handle, preview, whole) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (true, false, true, false),
+        (false, true, true, false),
+        (true, true, true, false),
+        (false, true, false, true),
+        (true, true, false, true),
+        (false, true, true, true),
+        (true, true, true, true),
+    ] {
+        let mut s = session();
+        s.prefs.real_time_drawing = real_time;
+        let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+        s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
+        let path = text(&s, id).area_frame().unwrap();
+        let at = path.subpaths[0].anchors[4].p;
+        if whole {
+            sel(&mut s, &[id]);
+            s.select_tool("directSelection", ViewInfo::default()).unwrap();
+            assert!(s.frame_corner_picks().is_empty());
+        } else {
+            drag(&mut s, "directSelection", at, at);
+        }
+        let at = if handle { path.subpaths[0].anchors[4].h_in } else { at };
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), ViewInfo::default()).unwrap();
+        if preview {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, at.x + 8.0, at.y + 5.0), ViewInfo::default()).unwrap();
+        }
+        assert_eq!(s.in_interaction(), handle || preview);
+        s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [0], "radius": 0})).unwrap();
+        assert!(!s.in_interaction(), "the old contour indices cannot be replayed: handle={handle}, real_time={real_time}");
+        if whole {
+            assert!(s.frame_corner_picks().is_empty());
+        } else {
+            assert_eq!(tool_frame_sources(&s, id), [2].into(), "the original source stays picked after ending the gesture");
+        }
+        let after = text(&s, id);
+        s.pointer(&PointerEvent::new(PointerKind::Drag, at.x + 16.0, at.y + 10.0), ViewInfo::default()).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x + 16.0, at.y + 10.0), ViewInfo::default()).unwrap();
+        assert_eq!(text(&s, id), after, "a later drag event cannot edit the newly numbered anchor");
+    }
+}
+
+#[test]
+fn unrelated_or_refused_corner_commands_do_not_end_a_frame_drag() {
+    for unrelated in [false, true] {
+        let mut s = session();
+        let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+        s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
+        let other = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 100, "height": 100})).unwrap()["id"].clone();
+        sel(&mut s, &[id]);
+        let at = text(&s, id).area_frame().unwrap().subpaths[0].anchors[4].p;
+        drag(&mut s, "directSelection", at, at);
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), ViewInfo::default()).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, at.x + 8.0, at.y + 5.0), ViewInfo::default()).unwrap();
+        if unrelated {
+            s.execute("object.setLiveShape", &json!({"id": other, "radius": 10})).unwrap();
+        } else {
+            assert!(s.execute("object.setLiveShape", &json!({"id": id.0, "radius": -1})).is_err());
+        }
+        assert!(s.in_interaction());
+        let before = text(&s, id);
+        s.pointer(&PointerEvent::new(PointerKind::Drag, at.x + 16.0, at.y + 10.0), ViewInfo::default()).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x + 16.0, at.y + 10.0), ViewInfo::default()).unwrap();
+        assert_ne!(text(&s, id), before, "the unaffected drag still responds");
+        assert_eq!(tool_frame_sources(&s, id), [2].into());
+    }
+}

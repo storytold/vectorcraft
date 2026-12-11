@@ -1135,3 +1135,76 @@ fn symmetric_area_handle_edits_preserve_both_targets_or_fail_atomically() {
         }
     }
 }
+
+#[test]
+fn editing_multiple_cuts_including_the_contour_start_keeps_all_endpoints() {
+    for relative in [false, true] {
+        let live = crate::LiveShape::Path {
+            base: craft_geom::shapes::rectangle(Rect::new(40.0, 40.0, 200.0, 140.0)),
+            radii: vec![if relative { 0.2 } else { 20.0 }; 4],
+            kinds: vec![],
+            radii_relative: relative,
+        };
+        let mut t = TextObject::point(Point::ZERO, "Text", CharStyle::default());
+        t.kind = TextKind::Area { frame: live.to_path() };
+        t.frame_corners = Some(Box::new(live));
+        let mut expected = t.area_frame().unwrap();
+        let sources = crate::LiveCorners::new(&expected, t.frame_corners.as_deref()).unwrap().sources().to_vec();
+        assert_eq!(sources, [vec![0, 1, 1, 2, 2, 3, 3, 0]], "only the first source wraps the contour start");
+        for ai in [0, 2, 3] {
+            expected.subpaths[0].anchors[ai].h_out += craft_geom::Vec2::new(3.0, 7.0);
+        }
+        let mut mapping = None;
+        assert!(t.set_anchor_path_with_mapping(&expected, &mut mapping));
+        assert_eq!(mapping.as_ref(), Some(&sources));
+        let actual = t.area_frame().unwrap();
+        assert_eq!(actual.anchor_count(), expected.anchor_count());
+        for (ai, ((_, _, a), (_, _, b))) in actual.anchors().zip(expected.anchors()).enumerate() {
+            // A still-live relative corner refits against the newly materialized neighbors.
+            // Every endpoint of the three materialized cuts must retain its exact geometry.
+            if sources[0][ai] != 3 {
+                assert!(
+                    a.p.distance(b.p) < 1e-6 && a.h_in.distance(b.h_in) < 1e-6 && a.h_out.distance(b.h_out) < 1e-6,
+                    "relative={relative}, anchor={ai}: {a:?} != {b:?}"
+                );
+            }
+        }
+        let lc = crate::LiveCorners::new(&actual, t.frame_corners.as_deref()).unwrap();
+        assert!((0..lc.base.anchor_count()).any(|k| lc.radius(k) == if relative { 0.2 } else { 20.0 }), "the unedited cut keeps its stored radius");
+    }
+}
+
+#[test]
+fn baking_the_last_live_cut_discards_only_default_empty_metadata() {
+    for dormant in [false, true] {
+        let mut kinds = vec![craft_geom::shapes::CornerKind::Round; 4];
+        if dormant {
+            kinds[2] = craft_geom::shapes::CornerKind::Chamfer;
+        }
+        let live = crate::LiveShape::Path {
+            base: craft_geom::shapes::rectangle(Rect::new(40.0, 40.0, 200.0, 140.0)),
+            radii: vec![20.0, 0.0, 0.0, 0.0],
+            kinds,
+            radii_relative: false,
+        };
+        let mut t = TextObject::point(Point::ZERO, "Text", CharStyle::default());
+        t.kind = TextKind::Area { frame: live.to_path() };
+        t.frame_corners = Some(Box::new(live));
+        let mut expected = t.area_frame().unwrap();
+        expected.subpaths[0].anchors[0].h_out += craft_geom::Vec2::new(3.0, 7.0);
+        assert!(t.set_anchor_path(&expected));
+        assert_eq!(t.frame_corners.is_some(), dormant);
+        let actual = t.area_frame().unwrap();
+        assert_eq!(actual.subpaths.len(), 1);
+        assert_eq!(actual.subpaths[0].anchors.len(), 5);
+        assert!(actual.anchors().zip(expected.anchors()).all(|((_, _, a), (_, _, b))| a.p.distance(b.p) < 1e-6));
+        assert_eq!(serde_json::from_str::<TextObject>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+        t.xf *= Affine::scale_non_uniform(2.0, 1.0);
+        let original_frame = t.area_frame().unwrap();
+        assert_eq!(t.scale_text_attributes(), !dormant, "only meaningful live corners prevent a nonuniform attribute bake");
+        let frame = t.area_frame().unwrap();
+        assert_eq!(frame.subpaths.len(), 1);
+        assert_eq!(frame.subpaths[0].anchors.len(), 5);
+        assert!(frame.anchors().zip(original_frame.anchors()).all(|((_, _, a), (_, _, b))| a.p.distance(b.p) < 1e-6));
+    }
+}

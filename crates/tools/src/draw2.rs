@@ -484,9 +484,9 @@ pub(crate) fn hit_owner_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(
 pub(crate) fn anchor_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
     let mut best: Option<((NodeId, usize, usize), f64)> = None;
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
+        let Some((pd, xf)) = cx.doc.node(id).and_then(|n| n.anchor_path_local()) else { continue };
         for (si, ai, a) in pd.anchors() {
-            let d = a.p.distance(p);
+            let d = (xf * a.p).distance(p);
             if d <= tol && best.is_none_or(|b| d < b.1 - 1e-9) {
                 best = Some(((id, si, ai), d));
             }
@@ -536,6 +536,35 @@ pub(crate) fn remove_anchor((id, si, ai): (NodeId, usize, usize)) -> Action {
 mod tests {
     use super::*;
     use craft_geom::ParamCurve;
+
+    #[test]
+    fn transformed_text_anchor_hits_keep_document_space_tolerance_and_owner_priority() {
+        use crate::testutil::*;
+        use vectorcraft_doc::{Document, Node, NodeKind, Selection, TextKind, TextObject};
+        for xf in [Affine::new([4.0, 0.0, 0.0, 0.5, 100.0, 100.0]), Affine::new([-2.0, 0.3, 0.8, 1.0, 300.0, 100.0])] {
+            let mut doc = Document::new(1000.0, 1000.0);
+            let mut text = TextObject::point(Point::ZERO, "Frame", Default::default());
+            text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+            text.xf = xf;
+            let a = doc.alloc_id();
+            let b = doc.alloc_id();
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, Node::new(a, NodeKind::Text(Box::new(text.clone())))).unwrap();
+            doc.insert(Some(layer), 0, Node::new(b, NodeKind::Text(Box::new(text)))).unwrap();
+            let selection = Selection::default();
+            let paint = paint();
+            let cx = cx(&doc, &selection, &paint);
+            let at = xf * Point::ZERO;
+            assert_eq!(anchor_in(&cx, [a, b], at + Vec2::new(0.0, 4.0), 5.0), Some((a, 0, 0)));
+            assert_eq!(anchor_in(&cx, [b, a], at, 5.0), Some((b, 0, 0)));
+            assert!(anchor_in(&cx, [a], at + Vec2::new(0.0, 6.0), 5.0).is_none());
+            let at = xf * Point::new(50.0, 0.0);
+            assert!(anchor_in(&cx, [a], at, 5.0).is_none());
+            let (owner, subpath, segment, t) = segment_in(&cx, [a, b], at, 5.0).unwrap();
+            assert_eq!((owner, subpath, segment), (a, 0, 0));
+            assert!((t - 0.5).abs() < 1e-5);
+        }
+    }
 
     /// A segment is straight only when its handles lie on its line between its ends; a bend of 50 pt
     /// on a segment 100,000,000 pt long is a curve.

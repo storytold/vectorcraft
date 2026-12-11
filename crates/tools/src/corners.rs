@@ -408,6 +408,7 @@ pub struct CornerDrag {
     frame_set: Option<NodeId>,
     frame_initial: BTreeMap<NodeId, BTreeSet<(usize, usize)>>,
     frame_sources: BTreeMap<NodeId, BTreeSet<usize>>,
+    frame_layouts: BTreeMap<NodeId, Vec<Vec<usize>>>,
     /// The pressed widget's corner was not picked: the press adds it to the edit.
     unpicked: bool,
     /// The corner kind the Up and Down arrows picked during the drag, which it sets with the
@@ -538,10 +539,12 @@ impl CornerDrag {
         }
         let mut frame_initial = BTreeMap::new();
         let mut frame_sources = BTreeMap::new();
+        let mut frame_layouts = BTreeMap::new();
         for path in widgets.paths.iter().chain(&widgets.hidden_paths) {
             let Some(lc) = cx.doc.node(path.id).filter(|n| crate::select::is_area_type(n)).and_then(LiveCorners::of) else { continue };
             let refs = selected_frame_refs(cx, frames, path.id, &lc);
             frame_initial.insert(path.id, refs);
+            frame_layouts.insert(path.id, lc.sources().to_vec());
             if widgets.paths.iter().any(|shown| shown.id == path.id) {
                 let mut sources: BTreeSet<_> =
                     frame_initial[&path.id].iter().filter_map(|(si, ai)| lc.sources().get(*si)?.get(*ai).copied()).collect();
@@ -578,6 +581,7 @@ impl CornerDrag {
             frame_set,
             frame_initial,
             frame_sources,
+            frame_layouts,
             unpicked,
             kind: None,
         })
@@ -707,6 +711,19 @@ impl CornerDrag {
                             .map(|(_, refs)| refs.clone())
                             .or_else(|| self.frame_initial.get(&path.id).cloned())
                     }
+                } else if self.frame_layouts.get(&path.id).is_some_and(|layout| layout == lc.sources()) {
+                    let initial = self.frame_initial.get(&path.id).cloned().unwrap_or_default();
+                    let original_sources: BTreeSet<_> = initial.iter().filter_map(|(si, ai)| lc.sources().get(*si)?.get(*ai).copied()).collect();
+                    let mut refs = initial;
+                    for (si, row) in lc.sources().iter().enumerate() {
+                        for (ai, source) in row.iter().enumerate() {
+                            if !original_sources.contains(source) && self.frame_sources.get(&path.id).is_some_and(|sources| sources.contains(source))
+                            {
+                                refs.insert((si, ai));
+                            }
+                        }
+                    }
+                    Some(refs)
                 } else {
                     None
                 }
@@ -740,6 +757,15 @@ impl CornerDrag {
     /// Original contour points represented by the picked frame anchors, for remapping after Commit.
     pub(crate) fn frame_sources(&self) -> BTreeMap<NodeId, BTreeSet<usize>> {
         self.frame_sources.clone()
+    }
+
+    pub(crate) fn anchor_paths(&self) -> Vec<NodeId> {
+        self.widgets.paths.iter().map(|path| path.id).collect()
+    }
+
+    /// Compare against the committed layout, including when drawing defers the preview.
+    pub(crate) fn frame_layouts(&self) -> BTreeMap<NodeId, Vec<Vec<usize>>> {
+        self.frame_layouts.clone()
     }
 
     pub fn finish(self) -> Vec<Action> {

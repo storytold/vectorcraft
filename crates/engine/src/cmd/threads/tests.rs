@@ -2305,3 +2305,44 @@ fn continued_frame_leads_go_through_each_frame_once() {
     let leads = first_para_leads(&["時".into(), "々\nす".into(), "々".into(), "日".into(), "々".into()], &[false, true, true, false, true]);
     assert_eq!(leads, [None, Some('時'), Some('す'), None, Some('日')]);
 }
+
+#[test]
+fn new_rectangular_thread_frames_drop_source_corners_but_outline_copies_keep_them() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 1000, "height": 800})).unwrap();
+    let a =
+        s.execute("text.create", &json!({"x": 40, "y": 40, "area": {"width": 160, "height": 100}, "text": TEXT})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setLiveShape", &json!({"id": a, "radius": 20, "kind": "chamfer", "relativeRadii": true})).unwrap();
+    let get = |s: &Session, id| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("text fixture"),
+    };
+    let original = get(&s, a);
+    let b = s.execute("text.thread.add", &json!({"from": a, "rect": [300, 40, 240, 140]})).unwrap()["id"].as_u64().unwrap();
+    let rectangular = get(&s, b);
+    assert!(rectangular.frame_corners.is_none());
+    let frame = rectangular.area_frame().unwrap();
+    let bounds = frame.bounds().unwrap();
+    assert_eq!((bounds.width(), bounds.height()), (240.0, 140.0));
+    let encoded = serde_json::to_string(&rectangular).unwrap();
+    let restored = serde_json::from_str::<TextObject>(&encoded).unwrap();
+    assert_eq!(restored.frame_corners, rectangular.frame_corners);
+    assert_eq!(restored.kind, rectangular.kind);
+    assert_eq!(restored.xf, rectangular.xf);
+    assert_eq!(restored.plain_text(), rectangular.plain_text());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(NodeId(b)).is_none());
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(get(&s, b), rectangular);
+    let at = frame.subpaths[0].anchors[0].p;
+    s.execute("path.moveAnchor", &json!({"id": b, "anchor": 0, "x": at.x + 5.0, "y": at.y + 3.0})).unwrap();
+    let moved = get(&s, b).area_frame().unwrap().bounds().unwrap();
+    assert_eq!((moved.width(), moved.height()), (240.0, 140.0), "the old 160x100 outline cannot return");
+    let c = s.execute("text.thread.add", &json!({"from": b, "at": [600, 40]})).unwrap()["id"].as_u64().unwrap();
+    assert!(get(&s, c).frame_corners.is_none());
+    let source =
+        s.execute("text.create", &json!({"x": 40, "y": 300, "area": {"width": 160, "height": 100}, "text": TEXT})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setLiveShape", &json!({"id": source, "radius": 20, "kind": "chamfer", "relativeRadii": true})).unwrap();
+    let c = s.execute("text.thread.add", &json!({"from": source, "at": [600, 300]})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(get(&s, c).frame_corners, original.frame_corners, "at clones the outline and its relative corner kinds");
+}

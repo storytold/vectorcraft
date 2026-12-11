@@ -825,10 +825,12 @@ impl TextObject {
                     }
                     let Some(corners) = crate::LiveCorners::new(&path, Some(&next)) else { return false };
                     let mapped = corners.sources().iter().map(|refs| refs.iter().map(|k| origins[*k]).collect()).collect();
+                    let meaningful =
+                        (0..corners.base.anchor_count()).any(|k| corners.radius(k) > 0.0 || corners.kind(k) != craft_geom::shapes::CornerKind::Round);
                     if let TextKind::Area { frame } = &mut self.kind {
                         *mapping = Some(mapped);
                         *frame = path;
-                        self.frame_corners = Some(Box::new(next));
+                        self.frame_corners = meaningful.then(|| Box::new(next));
                         return true;
                     }
                 }

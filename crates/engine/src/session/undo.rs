@@ -254,6 +254,7 @@ impl Session {
         // snapshot holds it. A failure to apply it was the edit's own, and the scope begins all the
         // same.
         let _ = self.finish_tool_edit_later();
+        let frame_picks = self.frame_corner_snapshot();
         let journal = self.journal.len();
         let st = self.active()?;
         let uid = st.uid;
@@ -268,7 +269,7 @@ impl Session {
         if joined.is_none() {
             self.begin_undo_group();
         }
-        Some(UndoScope { uid, journal, joined, isolation, paint, color_mode_paints })
+        Some(UndoScope { uid, journal, joined, isolation, paint, color_mode_paints, frame_picks })
     }
 
     /// End `scope` in its own document, whichever document is active now; undo groups open in other
@@ -277,7 +278,15 @@ impl Session {
     /// document and its selection back as they were when the scope began and cuts the journal back to
     /// where the scope began (only while the group's step is still the newest one), and an undo step
     /// that the scope's first edit recorded goes too. The open undo groups drop the cut entries.
-    pub fn end_undo_scope(&mut self, scope: UndoScope, cancel: bool) {
+    pub fn end_undo_scope(&mut self, mut scope: UndoScope, cancel: bool) {
+        let picks = scope.frame_picks.take().filter(|_| cancel);
+        self.end_undo_scope_inner(scope, cancel);
+        if let Some(picks) = picks {
+            self.restore_cancelled_frame_corner_snapshot(picks);
+        }
+    }
+
+    fn end_undo_scope_inner(&mut self, scope: UndoScope, cancel: bool) {
         let Some((doc, selection, first)) = scope.joined else {
             self.end_document_undo_group(scope.uid, cancel);
             return;

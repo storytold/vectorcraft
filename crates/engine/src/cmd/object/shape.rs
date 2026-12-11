@@ -544,7 +544,11 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                         crate::cmd::typecmd::refresh_bounds(t);
                         continue;
                     }
-                    recut(frame, &mut t.frame_corners, sel.anchors.get_mut(id), &picked, radius.map(|r| r / radius_scale), kind);
+                    let local_radius = radius.map(|r| r / radius_scale);
+                    if local_radius.is_some_and(|r| !r.is_finite()) {
+                        return Err(bad("object.setLiveShape", "the radius exceeds the text frame's usable range"));
+                    }
+                    recut(frame, &mut t.frame_corners, sel.anchors.get_mut(id), &picked, local_radius, kind);
                     if let Some(on) = initialize_relative
                         && let Some(live) = t.frame_corners.as_deref_mut()
                     {

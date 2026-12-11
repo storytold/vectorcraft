@@ -146,7 +146,7 @@ pub(super) fn corners(app: &VectorcraftApp, tool: &str, zoom: f64) -> Option<Vec
     // `visible_on` and `corners` list the same corners in the same order: path after path.
     let mut per_path: Vec<(NodeId, Vec<usize>)> = vec![];
     for ((id, _, picked), index) in shown.visible_on().zip(shown.corners()) {
-        if !picked {
+        if !picked || st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) {
             continue;
         }
         match per_path.last_mut() {
@@ -186,27 +186,32 @@ pub(super) fn corner_hover(
     Some((data_color(st.doc.layer_color(id)), cut))
 }
 
-/// The Live Corners widgets of the corners on show that are not picked: with Direct Selection while some corners
-/// are picked, every other corner's widget shows too, so a click or a Shift-click on it picks its corner. Each is
-/// listed with its place and its object's layer color.
-pub(super) fn hollow_corners(app: &VectorcraftApp, tool: &str, zoom: f64) -> Vec<(Point, DataColor)> {
+/// Unpicked Live Corners widgets, plus all text-frame widgets at the tool's exact hit centers.
+/// Each carries its position, layer color and whether to paint the selected center dot.
+pub(super) fn hollow_corners(app: &VectorcraftApp, tool: &str, zoom: f64) -> Vec<(Point, DataColor, bool)> {
     let (Some(shown), Some(st)) = (shown_corners(app, tool, zoom), app.session.active()) else { return vec![] };
-    shown.visible_on().filter(|&(_, _, picked)| !picked).map(|(id, at, _)| (doc_point(at), data_color(st.doc.layer_color(id)))).collect()
+    // Frame centers must use the tool's local-space bisectors, including under shear and
+    // nonuniform scale. Reconstructing them from document-space vertices moves the painted hit target.
+    shown
+        .visible_on()
+        .filter(|&(id, _, picked)| !picked || st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))))
+        .map(|(id, at, picked)| (doc_point(at), data_color(st.doc.layer_color(id)), picked))
+        .collect()
 }
 
-/// The widgets of [`hollow_corners`]: each a disc in the handle fill ringed in its layer color, the look of the
-/// picked corners' widgets without their dot. Display only: the tool takes the presses.
+/// The widgets of [`hollow_corners`]: each a disc in the handle fill ringed in its layer color,
+/// with a center dot when picked. Display only: the tool takes the presses.
 #[derive(craft::ui::contract::Component, craft::ui::contract::Props)]
 #[component(canvas_control)]
 pub struct HollowCorners {
     #[common]
     common: Common,
-    widgets: Vec<(Point, DataColor)>,
+    widgets: Vec<(Point, DataColor, bool)>,
 }
 
 impl HollowCorners {
-    fn new(widgets: Vec<(Point, DataColor)>) -> Self {
-        HollowCorners { common: Common::new(), widgets }.label("Live Corners not picked")
+    fn new(widgets: Vec<(Point, DataColor, bool)>) -> Self {
+        HollowCorners { common: Common::new(), widgets }.label("Live Corners widgets")
     }
 }
 
@@ -242,15 +247,18 @@ impl Component for HollowCorners {
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let Some(space) = canvas_space(&cx.env) else { return };
         let draw = ui.draw();
-        for &(at, color) in &self.widgets {
+        for &(at, color, picked) in &self.widgets {
             let ring = PaintShape::Circle(space.view.to_screen(at), cx.style.widget / 2.0);
             draw.fill(&ring, cx.style.fill);
             draw.stroke(&ring, StrokeWidth::Medium, StrokeColor::Data(color));
+            if picked {
+                draw.data_fill(&PaintShape::Circle(space.view.to_screen(at), cx.style.widget / 6.0), color);
+            }
         }
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
-        access.description("Live Corners not picked");
+        access.description("Live Corners widgets");
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> Response {

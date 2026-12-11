@@ -10,12 +10,14 @@ use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind
 
 use crate::{EngineError, Prefs, Result, Session};
 
+#[derive(Clone, Debug)]
 pub(crate) struct FrameCornerSnapshot {
     uid: u64,
     selection: Selection,
     picks: Vec<FrameCornerPick>,
 }
 
+#[derive(Clone, Debug)]
 struct FrameCornerPick {
     id: NodeId,
     refs: Vec<(usize, usize)>,
@@ -1589,16 +1591,33 @@ impl Session {
             return None;
         }
         let st = self.active()?;
+        // Outside commands act on a tool gesture's base, not its shown preview. Its saved
+        // references and corner identities must be read in that same document.
+        let (doc, selection, revision) = match st.interaction.as_ref().filter(|it| it.tool && !it.dialog) {
+            Some(it) => (&*it.doc, &*it.selection, (st.uid, it.revision)),
+            None => (&*st.doc, &st.selection, (st.uid, st.revision)),
+        };
         let picks: Vec<_> = self
-            .frame_corner_picks()
+            .tool
+            .frame_corner_picks(doc, selection, revision)
             .into_iter()
             .filter_map(|(id, refs)| {
-                let node = st.doc.node(id)?;
+                let node = doc.node(id)?;
                 let lc = vectorcraft_doc::LiveCorners::of(node)?;
                 Some(FrameCornerPick { id, refs, sources: lc.sources().to_vec(), node: node.clone() })
             })
             .collect();
-        (!picks.is_empty()).then(|| FrameCornerSnapshot { uid: st.uid, selection: st.selection.clone(), picks })
+        (!picks.is_empty()).then(|| FrameCornerSnapshot { uid: st.uid, selection: selection.clone(), picks })
+    }
+
+    /// Restore exact picks only when cancellation restored their original document and geometry.
+    pub(crate) fn restore_cancelled_frame_corner_snapshot(&mut self, saved: FrameCornerSnapshot) {
+        let Some(st) = self.active().filter(|st| st.uid == saved.uid && st.selection == saved.selection) else { return };
+        if saved.picks.iter().any(|pick| st.doc.node(pick.id).is_none_or(|n| *n != pick.node)) {
+            return;
+        }
+        let picks = saved.picks.into_iter().map(|pick| (pick.id, pick.refs)).collect();
+        self.with_tool_cx(self.last_view, |tool, cx| tool.set_frame_corner_picks(cx, picks));
     }
 
     pub(crate) fn restore_frame_corner_snapshot(&mut self, saved: FrameCornerSnapshot) {

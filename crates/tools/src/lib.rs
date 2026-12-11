@@ -320,6 +320,14 @@ pub trait Tool: Send {
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.
     fn history_moved(&mut self) {}
+    /// The host discarded a gesture because an outside command replaced its anchor topology.
+    /// Forget indices saved for that gesture before another pointer event can reuse them.
+    fn interaction_abandoned(&mut self) {}
+    /// Additional paths whose drawn anchor indices the gesture holds outside the document's
+    /// anchor selection, including text frames and picked direction handles.
+    fn interaction_anchor_paths(&self) -> Vec<NodeId> {
+        vec![]
+    }
     /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
     /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
