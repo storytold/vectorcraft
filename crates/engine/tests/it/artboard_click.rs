@@ -216,7 +216,7 @@ fn a_double_click_on_an_object_does_not_open_options_or_change_the_document() {
 #[test]
 fn clicking_art_across_an_off_center_edge_still_fits_once() {
     let (mut s, _) = fixture(475.0, 100.0);
-    let requests = double_click(&mut s, 500.0, 130.0, true);
+    let requests = double_click(&mut s, 502.0, 130.0, true);
     assert_eq!(s.doc().unwrap().doc.artboards.len(), 2);
     assert!(!requests.iter().any(is_dialog));
 }

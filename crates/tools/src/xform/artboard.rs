@@ -420,6 +420,18 @@ impl ArtboardTool {
         self.drag = Some(Drag::Resize { index: self.active, handle, rect, grab: handle.pos(rect) - p, edge, began: false });
         true
     }
+
+    /// An empty pasteboard press in the edge band drops the secondary selection if it ends as a click.
+    fn finish_edge_click(&mut self, cx: &ToolContext, start: Point, end: Point, mods: Mods) {
+        if !self.others.is_empty()
+            && mods == Mods::default()
+            && start.distance(end) < cx.tol(3.0)
+            && cx.doc.artboard_at(start).is_none()
+            && vectorcraft_doc::hit::hit_test(cx.doc, start, cx.hit_options()).is_none()
+        {
+            self.others.clear();
+        }
+    }
 }
 
 /// The grid's snapping step (gridline spacing over subdivisions), as `guides::snap_draw` uses.
@@ -597,6 +609,10 @@ impl Tool for ArtboardTool {
                         vec![Action::Commit]
                     }
                     Drag::Resize { began: true, .. } => vec![Action::Commit],
+                    Drag::Resize { handle, rect, grab, edge: true, .. } => {
+                        self.finish_edge_click(cx, handle.pos(rect) - grab, p, m);
+                        vec![]
+                    }
                     Drag::Create { toggle: Some((i, at)), .. } if p.distance(at) < cx.tol(5.0) => {
                         self.toggle(cx, i);
                         vec![]
