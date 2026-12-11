@@ -493,6 +493,23 @@ fn transparency_is_written_opaque_with_a_warning() {
     assert!(out.warnings.iter().any(|w| w.contains("written opaque")), "{:?}", out.warnings);
 }
 
+/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
+/// without one.
+#[test]
+fn a_hidden_fills_raster_effect_gives_no_warning() {
+    for visible in [true, false] {
+        let d = doc_with(|d| {
+            let mut n = red_rect(d);
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            fill.visible = visible;
+            vec![n]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
+    }
+}
+
 /// Fills, strokes, objects and layers at opacity 0 draw nothing, and EPS has no opacity: none of
 /// them is painted (a path's own fill and stroke, a type object's own fill and stroke, a whole
 /// object, the opaque art of a group and of a layer at opacity 0), while the opaque art beside
@@ -1947,9 +1964,7 @@ fn a_field_taken_back_at_the_page_limit_leaves_no_image_behind() {
     // A many-sided shape whose stroke passes the limit after its fill's field was placed.
     let big = |d: &mut Document, stroke: Paint| {
         let paint = freeform(&[(60.0, 100.0, Color::rgb(0.0, 1.0, 0.0)), (140.0, 100.0, red)]);
-        let mut outline = shapes::polygon(Point::new(100.0, 100.0), 90.0, 1000, 0.0);
-        outline.subpaths.extend(shapes::polygon(Point::new(100.0, 100.0), 90.0, 1000, 0.18).subpaths);
-        path(d, outline, paint, stroke, 1.0)
+        path(d, many_sided_outline(), paint, stroke, 1.0)
     };
     let filled = doc_with(|d| vec![big(d, Paint::None)]);
     let stroked = doc_with(|d| vec![big(d, Paint::solid(Color::rgb(0.0, 0.0, 0.0)))]);
@@ -2082,10 +2097,18 @@ fn pic_pattern(d: &mut Document, pic: Pic) -> Paint {
     Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }
 }
 
-/// A 2000-sided shape filled with each of `fills` in turn, and stroked in black when `stroked`.
+/// Two overlapping 1000-sided contours, enough stroke data to cross the rollback tests' page limit. Each polygon
+/// stays within the shape builder's side limit.
+fn many_sided_outline() -> PathData {
+    let mut outline = shapes::polygon(Point::new(100.0, 100.0), 90.0, 1000, 0.0);
+    outline.subpaths.extend(shapes::polygon(Point::new(100.0, 100.0), 90.0, 1000, 0.18).subpaths);
+    outline
+}
+
+/// A shape with two many-sided contours filled with each of `fills` in turn, and stroked in black when `stroked`.
 fn many_sided(d: &mut Document, fills: &[Paint], stroked: bool) -> Node {
     let stroke = if stroked { Paint::solid(Color::rgb(0.0, 0.0, 0.0)) } else { Paint::None };
-    let mut n = path(d, shapes::polygon(Point::new(100.0, 100.0), 90.0, 2000, 0.0), fills[0].clone(), stroke, 1.0);
+    let mut n = path(d, many_sided_outline(), fills[0].clone(), stroke, 1.0);
     let Some(AppearanceItem::Fill(first)) = n.appearance.items.first().cloned() else { panic!("a filled shape") };
     for (k, paint) in fills.iter().enumerate().skip(1) {
         let mut fill = first.clone();
