@@ -118,7 +118,11 @@ fn shape_mode(app: &mut VectorcraftApp, op: &str, mode: ShapeMode, members: bool
             crate::menus::invoke(app, "object.compoundShape.setMode", json!({"mode": mode.name()}));
         }
     } else if alt != app.ui.shape_modes_compound {
-        crate::menus::invoke(app, "object.compoundShape.make", json!({"mode": mode.name()}));
+        if operands(app) >= 2 {
+            crate::menus::invoke(app, "object.compoundShape.make", json!({"mode": mode.name()}));
+        } else {
+            app.status(selection_hint(2));
+        }
     } else {
         run_op(app, op);
     }
@@ -133,7 +137,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mixed = !modes.is_empty() && shared.is_none();
     // Selected members can always take a mode.
     let count = if modes.is_empty() { n } else { n.max(2) };
-    let makes_compound = ui.input(|input| input.modifiers.alt) != app.ui.shape_modes_compound;
     crate::panels::subheading(tl!("Shape Modes:")).show(ui, |ui, _| {
         Row::new().gap(Gap::Item).show(ui, |ui, _| {
             for ((icon, label, op), mode) in SHAPE_MODES.into_iter().zip(ShapeMode::ALL) {
@@ -142,12 +145,17 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 // keep the buttons on). Otherwise the button paints the set icon, dimmed while it is off.
                 let spec = if mixed { IconSpec::glyph(&glyph) } else { IconSpec::svg(IconId::new(icon)) };
                 let value = if mixed { Mixed::Mixed } else { Mixed::Same(shared == Some(mode)) };
-                let minimum = if makes_compound { 2 } else { minimum_operands(op) };
+                let minimum = minimum_operands(op);
+                let tooltip = if op == "unite" && count == 1 && app.ui.shape_modes_compound {
+                    TooltipSpec::new(tl!("Hold Alt to unite a single path").to_string())
+                } else {
+                    tip(label, minimum)
+                };
                 let out = ToggleButton::new(tl!(label).to_string(), Bind::given(value))
                     .icon(spec)
                     .icon_only()
                     .enabled(count >= minimum)
-                    .tooltip(tip(label, minimum))
+                    .tooltip(tooltip)
                     .show(ui);
                 if !out.events.is_empty() {
                     shape_mode(app, op, mode, !modes.is_empty(), out.activation_mods.alt);
@@ -288,11 +296,29 @@ mod tests {
             app.ui.shape_modes_compound = makes_compound;
             let mut panel = Panel::new(app, show);
             panel.frame();
-            assert_eq!(panel.enabled("Unite"), !makes_compound, "one editable path can use permanent Unite");
+            assert!(panel.enabled("Unite"), "one editable path can use permanent Unite");
             assert!(!panel.enabled("Minus Front"), "subtraction still needs a second shape");
             let undo_len = panel.app().session.doc().unwrap().history.undo.len();
 
-            panel.click_with("Unite", if makes_compound { Modifiers::ALT } else { Modifiers::NONE });
+            if makes_compound {
+                panel.click("Unite");
+                assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo_len, "one path cannot make a compound shape");
+
+                // Alt has already gone up when the frame runs, but the click was released with it held.
+                let pos = panel.rect("Unite").center();
+                panel.frame_with(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT },
+                ]);
+                panel.frame_with(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::ALT,
+                }]);
+            } else {
+                panel.click("Unite");
+            }
 
             let app = panel.app();
             let st = app.session.doc().unwrap();
