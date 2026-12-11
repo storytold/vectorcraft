@@ -46,7 +46,7 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
         id: HALFTONE,
         label: "Vector Halftone…",
         menu: &["Effect", "Color Effects"],
-        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; at full tone every shape but line is the cell's square), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean at 0°, gridAngle euclidean at 45°, gridDots circle at 0°, gridDotsAngle circle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
+        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that flatten into diamonds from 39% and meet corner to corner at 50%, then light holes, diamonds at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides, leaving curved holes on the corners that shrink to points; at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the cells around it are at full tone too), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean at 0°, gridAngle euclidean at 45°, gridDots circle at 0°, gridDotsAngle circle at 45°, mergingDots merging at 0°, mergingDotsAngle merging at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
         defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true}),
         raster: false,
         lengths: Lengths::default(),
@@ -66,20 +66,27 @@ pub enum DotShape {
     Square,
     Diamond,
     Line,
-    /// Round dots that grow into squares meeting corner to corner at 50% (a checkerboard), then
-    /// round holes, as the Euclidean spot function draws them.
+    /// Round dots that flatten into diamonds (from 39.3%) meeting corner to corner at 50% (a
+    /// checkerboard), then light holes, diamonds at first and round from 60.7%, as the Euclidean
+    /// spot function draws them.
     Euclidean,
     /// Elongated dots that join along their long side at 40% into chains, along their short side
     /// at 60%, then elongated holes.
     Elliptical,
+    /// Round dots that touch their neighbors at the middle of each side at π / 4 (78.5%), then
+    /// merge with them along the sides, leaving light holes with curved sides on the cell corners
+    /// that shrink to points at full tone.
+    Merging,
 }
 
 /// The named styles: each sets a dot shape and a screen angle.
-pub const STYLES: [(&str, DotShape, f64); 4] = [
+pub const STYLES: [(&str, DotShape, f64); 6] = [
     ("grid", DotShape::Euclidean, 0.0),
     ("gridAngle", DotShape::Euclidean, 45.0),
     ("gridDots", DotShape::Circle, 0.0),
     ("gridDotsAngle", DotShape::Circle, 45.0),
+    ("mergingDots", DotShape::Merging, 0.0),
+    ("mergingDotsAngle", DotShape::Merging, 45.0),
 ];
 
 /// The shape and angle of style `s`: `Some(None)` for `custom` (the shape and angle as given),
@@ -101,6 +108,7 @@ impl DotShape {
             "line" | "lines" => DotShape::Line,
             "euclidean" => DotShape::Euclidean,
             "elliptical" => DotShape::Elliptical,
+            "merging" => DotShape::Merging,
             _ => return None,
         })
     }
@@ -114,9 +122,10 @@ impl DotShape {
 
     /// The shape for tone `t` (0..1) in a cell of side `s` centred on the origin, the screen
     /// running along x, with `corners` the tones at the cell's corners (+x+y, −x+y, −x−y, +x−y).
-    /// The Euclidean and Elliptical light holes past half tone sit on the cell corners, shared by
-    /// the four cells around each, so each cell cuts its part of a hole by the corner's tone and the
-    /// parts meet along the cell sides. The other shapes use `t` only.
+    /// The Euclidean and Elliptical light holes past half tone, and the Merging ones past
+    /// [`TOUCH`], sit on the cell corners, shared by the four cells around each, so each cell cuts
+    /// its part of a hole by the corner's tone and the parts meet along the cell sides. The other
+    /// shapes use `t` only.
     fn path_at(self, t: f64, corners: [f64; 4], s: f64) -> PathData {
         let square = |side: f64| shapes::rectangle(Rect::from_center_size(Point::ZERO, (side, side)));
         // A full-tone dot is the cell itself (with full-tone corners where holes sit on them);
@@ -133,13 +142,86 @@ impl DotShape {
             DotShape::Line => shapes::rectangle(Rect::from_center_size(Point::ZERO, (s * 1.001, s * t))),
             DotShape::Euclidean => PathData::from_bezpath(&spot(t, corners, s / 2.0, SpotKind::Euclidean)),
             DotShape::Elliptical => PathData::from_bezpath(&spot(t, corners, s / 2.0, SpotKind::Elliptical)),
+            DotShape::Merging => PathData::from_bezpath(&merging(t, corners, s / 2.0)),
         }
     }
 
     /// Whether the shape's light holes sit on the cell corners ([`Self::path_at`]).
     fn holes_on_corners(self) -> bool {
-        matches!(self, DotShape::Euclidean | DotShape::Elliptical)
+        matches!(self, DotShape::Euclidean | DotShape::Elliptical | DotShape::Merging)
     }
+
+    /// The corner tone past which a cell darkens its part of the corner, around the corner's hole
+    /// ([`Self::path_at`]); only shapes whose holes sit on the corners use it.
+    fn corner_dark_from(self) -> f64 {
+        if self == DotShape::Merging { TOUCH } else { 0.5 }
+    }
+}
+
+/// The tone at which a Merging dot, a circle, reaches the middle of each side of its cell: π / 4.
+const TOUCH: f64 = std::f64::consts::FRAC_PI_4;
+
+/// The radius, in half cells, of the Merging circle for tone `u` (0..1): the circle of that area
+/// up to [`TOUCH`] (radius 1), then the circle whose part inside the cell covers it (as
+/// [`CellKind::Circle`] sizes it), up to the cell's corner (radius √2) at full tone.
+fn merging_radius(u: f64) -> f64 {
+    if u <= TOUCH { (u.max(0.0) / TOUCH).sqrt() } else { cell_size(u, CellKind::Circle).clamp(1.0, std::f64::consts::SQRT_2) }
+}
+
+/// The Merging dot for tone `t` (0..1) in a cell of half side `h` centered on the origin, with
+/// `corners` the tones at the cell's corners (+x+y, −x+y, −x−y, +x−y).
+///
+/// Up to [`TOUCH`] the dot is the circle of the tone's area. Past it the dark joins the
+/// neighbors along the sides, and the light that is left are holes on the corners: each quarter of
+/// the cell is the circle of its corner's tone clipped to the cell, so the cells around a corner
+/// meet along their shared sides and draw one hole with curved sides between them, which shrinks to
+/// the corner at full tone. A corner no darker than [`TOUCH`] leaves its quarter the circle that
+/// just touches the sides. A cell lighter than [`TOUCH`] keeps its own circle, and still darkens
+/// the part of each dark corner outside the circle that touches the sides.
+fn merging(t: f64, corners: [f64; 4], h: f64) -> BezPath {
+    use std::f64::consts::FRAC_PI_2;
+    let unit_arc = || {
+        let mut out = vec![];
+        ellipse_arc(&mut out, 1.0, 1.0, 0.0, FRAC_PI_2);
+        out
+    };
+    // The quarter of the clipped circle of a dark corner, from the x axis to the y axis.
+    let neck = |c: f64| (c > TOUCH).then(|| CellKind::Circle.quadrant(merging_radius(c)));
+    // Each corner's quarter as the first quadrant's curves map to it, kept counterclockwise.
+    let quarter = |k: usize, curves: &[CubicBez]| -> Vec<CubicBez> {
+        match k {
+            0 => mapped(curves, |p| Point::new(p.x * h, p.y * h)),
+            1 => reversed(&mapped(curves, |p| Point::new(-p.x * h, p.y * h))),
+            2 => mapped(curves, |p| Point::new(-p.x * h, -p.y * h)),
+            _ => reversed(&mapped(curves, |p| Point::new(p.x * h, -p.y * h))),
+        }
+    };
+    if t >= TOUCH {
+        let parts = corners.map(|c| neck(c).unwrap_or_else(unit_arc));
+        return around(std::array::from_fn(|k| quarter(k, &parts[k])));
+    }
+    // The cell's own circle, apart from the dark of its corners.
+    let r = merging_radius(t).min(1.0);
+    let mut bp = BezPath::new();
+    if r > 0.0 {
+        let mut q1 = vec![];
+        ellipse_arc(&mut q1, r, r, 0.0, FRAC_PI_2);
+        bp.extend(four_quadrants(&mapped(&q1, |p| Point::new(p.x * h, p.y * h))));
+    }
+    for (k, c) in corners.into_iter().enumerate() {
+        let Some(mut curves) = neck(c) else { continue };
+        // The dark from the side out to the clipped circle, back along the circle that touches
+        // the sides.
+        curves.extend(reversed(&unit_arc()));
+        let curves = quarter(k, &curves);
+        let Some(first) = curves.first() else { continue };
+        bp.move_to(first.p0);
+        for c in &curves {
+            bp.curve_to(c.p1, c.p2, c.p3);
+        }
+        bp.close_path();
+    }
+    bp
 }
 
 /// The Elliptical dot's height over its width: a dot as wide as its cell covers 40% of it
@@ -460,14 +542,20 @@ impl CellKind {
     }
 }
 
-/// The `kind` dot for tone `t` (0..1) in a cell of half side `h` centered on the origin, clipped to
-/// the cell ([`CellKind`]).
-fn cell_dot(t: f64, h: f64, kind: CellKind) -> PathData {
+/// The size of the `kind` dot whose quadrant clipped to the cell covers tone `t` (0..1), from the
+/// kind's table ([`CellKind::sizes`]).
+fn cell_size(t: f64, kind: CellKind) -> f64 {
     let sizes = kind.table().get_or_init(|| kind.sizes());
     let x = t.clamp(0.0, 1.0) * SIZE_STEPS as f64;
     let i = (x.floor() as usize).min(SIZE_STEPS - 1);
     let (lo, hi) = (sizes.get(i).copied().unwrap_or(0.0), sizes.get(i + 1).copied().unwrap_or(0.0));
-    let r = lo + (hi - lo) * (x - i as f64);
+    lo + (hi - lo) * (x - i as f64)
+}
+
+/// The `kind` dot for tone `t` (0..1) in a cell of half side `h` centered on the origin, clipped to
+/// the cell ([`CellKind`]).
+fn cell_dot(t: f64, h: f64, kind: CellKind) -> PathData {
+    let r = cell_size(t, kind);
     if matches!(kind, CellKind::Circle | CellKind::Ellipse) {
         let (a, b) = if matches!(kind, CellKind::Circle) { (r, r) } else { (1.3 * r, r / 1.3) };
         if t > 0.0 && a <= 1.0 && b <= 1.0 {
@@ -482,6 +570,19 @@ fn cell_dot(t: f64, h: f64, kind: CellKind) -> PathData {
 /// three quadrants, counterclockwise. Quadrants that meet on an axis are joined without an anchor
 /// of their own at the join.
 fn four_quadrants(q1: &[CubicBez]) -> BezPath {
+    around([
+        q1.to_vec(),
+        reversed(&mapped(q1, |p| Point::new(-p.x, p.y))),
+        mapped(q1, |p| Point::new(-p.x, -p.y)),
+        reversed(&mapped(q1, |p| Point::new(p.x, -p.y))),
+    ])
+}
+
+/// The closed path through the curves of the four quadrants in turn (+x+y, −x+y, −x−y, +x−y),
+/// each running counterclockwise from one axis to the next. Where a quadrant ends on an axis away
+/// from where the next one starts, a line along the axis joins them; where they meet, they are
+/// joined without an anchor of their own at the join.
+fn around(quadrants: [Vec<CubicBez>; 4]) -> BezPath {
     let mut bp = BezPath::new();
     let mut end: Option<Point> = None;
     // A piece lying on an axis would be drawn back over by its mirror image, so it is left out.
@@ -502,10 +603,9 @@ fn four_quadrants(q1: &[CubicBez]) -> BezPath {
             end = Some(c.p3);
         }
     };
-    add(q1.to_vec());
-    add(reversed(&mapped(q1, |p| Point::new(-p.x, p.y))));
-    add(mapped(q1, |p| Point::new(-p.x, -p.y)));
-    add(reversed(&mapped(q1, |p| Point::new(p.x, -p.y))));
+    for q in quadrants {
+        add(q);
+    }
     if end.is_some() {
         bp.close_path();
     }
@@ -884,7 +984,7 @@ fn screen_dots(
                 }
             };
             // A light cell gets no dot, but still draws its part of a dark corner around a hole.
-            if t < MIN_TONE && corners.iter().all(|v| *v <= 0.5) {
+            if t < MIN_TONE && corners.iter().all(|v| *v <= shape.corner_dark_from()) {
                 continue;
             }
             let t = if t < MIN_TONE { 0.0 } else { t };
@@ -1043,10 +1143,11 @@ mod tests {
     fn dot_quadrants_join_without_extra_anchors() {
         let dot = DotShape::Circle.path(0.2, 10.0);
         let anchors: Vec<Point> = dot.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect();
+        assert_eq!(anchors.len(), 4, "{anchors:?}");
         for (i, a) in anchors.iter().enumerate() {
             assert!(anchors[i + 1..].iter().all(|b| a.distance(*b) > 1e-6), "{anchors:?}");
         }
-        for shape in [DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical] {
+        for shape in [DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
             for t in [0.2, 0.6, 0.9] {
                 for sp in &shape.path(t, 10.0).subpaths {
                     let n = sp.anchors.len();
@@ -1061,7 +1162,7 @@ mod tests {
 
     #[test]
     fn zero_tone_quadrant_dots_have_empty_paths() {
-        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical] {
+        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
             assert!(shape.path(0.0, 10.0).is_empty(), "{shape:?}");
         }
     }
@@ -1117,7 +1218,8 @@ mod tests {
     fn full_tone_dots_have_exactly_the_cell_corners() {
         let Some(Some((grid_dots, _))) = style("gridDots") else { panic!("gridDots is not a style") };
         let corners = [Point::new(-5.0, -5.0), Point::new(5.0, -5.0), Point::new(5.0, 5.0), Point::new(-5.0, 5.0)];
-        for shape in [grid_dots, DotShape::Ellipse, DotShape::Square, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical] {
+        for shape in [grid_dots, DotShape::Ellipse, DotShape::Square, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging]
+        {
             let dot = shape.path(1.0, 10.0);
             assert_eq!(dot.subpaths.len(), 1, "{shape:?}");
             let sp = &dot.subpaths[0];
@@ -1142,6 +1244,8 @@ mod tests {
         assert_eq!(with("grid"), (DotShape::Euclidean, 0.0));
         assert_eq!(with("gridAngle"), (DotShape::Euclidean, 45.0));
         assert_eq!(with("gridDots"), (DotShape::Circle, 0.0));
+        assert_eq!(with("mergingDots"), (DotShape::Merging, 0.0));
+        assert_eq!(with("MergingDotsAngle"), (DotShape::Merging, 45.0));
         assert_eq!(with("custom"), (DotShape::Circle, 45.0));
         assert_eq!(with("checker"), (DotShape::Circle, 45.0));
         assert_eq!((style("GRIDDOTS"), style("custom"), style("checker")), (Some(Some((DotShape::Circle, 0.0))), Some(None), None));
@@ -1149,7 +1253,7 @@ mod tests {
 
     #[test]
     fn spot_dots_cover_the_tone() {
-        for shape in [DotShape::Euclidean, DotShape::Elliptical] {
+        for shape in [DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
             for k in 1..100 {
                 let t = f64::from(k) / 100.0;
                 let area = shape.path(t, 2.0).to_bezpath().area().abs() / 4.0;
@@ -1159,6 +1263,134 @@ mod tests {
             }
         }
         assert_eq!((DotShape::parse("Euclidean"), DotShape::parse("elliptical")), (Some(DotShape::Euclidean), Some(DotShape::Elliptical)));
+        assert_eq!(DotShape::parse("Merging"), Some(DotShape::Merging));
+    }
+
+    /// The first point along the ray from `from` in the unit direction `dir`, in a cell of side
+    /// one, that the Merging dot for tone `t` leaves light, as a distance, scanning `len` in steps
+    /// of a thousandth of the cell; `len` when it stays dark.
+    fn merging_light_from(t: f64, from: (f64, f64), dir: (f64, f64), len: f64) -> f64 {
+        let path = DotShape::Merging.path(t, 1.0).to_bezpath();
+        let steps = (len * 1000.0).ceil() as usize;
+        (0..=steps)
+            .map(|k| k as f64 / 1000.0)
+            .find(|d| !fill_contains(&path, FillRule::NonZero, Point::new(from.0 + dir.0 * d, from.1 + dir.1 * d)))
+            .unwrap_or(len)
+    }
+
+    #[test]
+    fn merging_dots_grow_without_a_jump() {
+        // The light between the dot and the middle of the side, and between the dot and the cell
+        // corner, shrinks a little at each step of the tone: no seam where the dots touch.
+        let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+        let gaps = |t: f64| {
+            let side = 0.5 - merging_light_from(t, (0.0, 0.0), (1.0, 0.0), 0.5);
+            let corner = diagonal - merging_light_from(t, (0.0, 0.0), (diagonal, diagonal), diagonal);
+            (side, corner)
+        };
+        let mut before = gaps(0.30);
+        for k in 301..=950 {
+            let t = f64::from(k) / 1000.0;
+            let now = gaps(t);
+            assert!((now.0 - before.0).abs() <= 0.01 && (now.1 - before.1).abs() <= 0.01, "at {t}: {before:?} to {now:?}");
+            assert!(now.0 <= before.0 + 1e-3 && now.1 <= before.1 + 1e-3, "the light grows at {t}: {before:?} to {now:?}");
+            before = now;
+        }
+        // The dots touch the middle of each side at π / 4 and the corners stay light until full tone.
+        assert!(gaps(0.77).0 > 0.0 && gaps(0.80).0 == 0.0, "{:?} {:?}", gaps(0.77), gaps(0.80));
+        assert!(gaps(0.95).1 > 0.0);
+    }
+
+    #[test]
+    fn merging_dots_join_their_neighbors_along_the_sides_past_touching() {
+        let s = DotShape::Merging;
+        // Before touching, the dots stand apart; the middle of the side stays light.
+        assert!(!covers(s, 0.75, (0.499, 0.0)) && !covers(s, 0.75, (0.499, 0.05)));
+        // Past it the dark runs along the side, so the dots on both sides are one region.
+        for t in [0.8, 0.9, 0.97] {
+            assert!(covers(s, t, (0.499, 0.0)) && covers(s, t, (0.499, 0.05)) && covers(s, t, (0.0, 0.499)), "{t}");
+            // The corners stay light: holes with curved sides.
+            assert!(!covers(s, t, (0.499, 0.499)), "{t}");
+        }
+        // A hole's sides bow into it: the edge at the middle of the hole's side reaches further
+        // toward the corner than a straight cut between the hole's ends on the cell sides.
+        let side_end = merging_light_from(0.9, (0.5 - 1e-4, 0.0), (0.0, 1.0), 0.5);
+        let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+        let along = merging_light_from(0.9, (0.0, 0.0), (diagonal, diagonal), diagonal);
+        assert!(along > (0.5 + side_end) / 2.0 * std::f64::consts::SQRT_2, "{side_end} {along}");
+    }
+
+    #[test]
+    fn merging_neighbors_of_different_tones_meet_along_their_shared_side() {
+        // Two cells side by side across x = 1 (cells of side 2), one at 0.78 and one at 0.79, with
+        // the shared corners past touching: each cell cuts its half of the corner holes by the
+        // corner's tone, so the dark along the shared side is the same from both cells.
+        let (top, bottom) = (0.82, 0.88);
+        let left = DotShape::Merging.path_at(0.78, [top, 0.78, 0.78, bottom], 2.0).to_bezpath();
+        let right = DotShape::Merging.path_at(0.79, [0.79, top, bottom, 0.79], 2.0).to_bezpath();
+        // How far the corner's hole reaches down the shared side, from the corner toward the
+        // middle of the side.
+        let hole = |path: &BezPath, x: f64, up: f64| {
+            (0..1000).map(|k| f64::from(k) / 1000.0).find(|d| fill_contains(path, FillRule::NonZero, Point::new(x, up * (1.0 - d)))).unwrap_or(1.0)
+        };
+        for up in [1.0, -1.0] {
+            let (l, r) = (hole(&left, 1.0 - 1e-4, up), hole(&right, -1.0 + 1e-4, up));
+            assert!(l < 0.9 && (l - r).abs() <= 2e-3, "{up}: {l} left, {r} right");
+        }
+        // Each hole is cut by its corner's own tone: the darker corner's hole is the smaller.
+        assert!(hole(&left, 1.0 - 1e-4, -1.0) < hole(&left, 1.0 - 1e-4, 1.0));
+    }
+
+    /// A white cell whose corners are dark but not past touching draws nothing, so the screen
+    /// leaves it out instead of counting an empty dot.
+    #[test]
+    fn merging_screens_leave_out_cells_with_nothing_to_draw() {
+        // Black art 24 points square with one white cell (4 points at 18 lpi) in it: the white
+        // cell's corners and those of the white cells around the art average 0.75.
+        let scale = 8.0;
+        let n = (24.0 * scale) as usize;
+        let mut px = vec![0u8; n * n * 4];
+        for (k, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = ((k % n) as f64 / scale, (k / n) as f64 / scale);
+            if (8.0..12.0).contains(&x) && (8.0..12.0).contains(&y) {
+                p[..3].fill(255);
+            }
+        }
+        let region = Rect::new(0.0, 0.0, 24.0, 24.0);
+        let samples = Samples::new(px, (n, n), region, scale, true, false).unwrap();
+        let screen = Screen { paint: Color::BLACK, angle: 0.0, channel: 0 };
+        let dots = screen_dots(&samples, region, 4.0, &screen, DotShape::Merging);
+        assert!(dots.len() >= 30, "{}", dots.len());
+        for (dot, c) in &dots {
+            assert!(!dot.is_empty(), "an empty dot at {c:?}");
+        }
+    }
+
+    #[test]
+    fn a_light_merging_cell_darkens_its_part_of_a_dark_corner() {
+        // A cell lighter than touching keeps its own dot and still draws the dark along its sides
+        // toward a corner past touching, apart from the dot.
+        let dot = DotShape::Merging.path_at(0.3, [0.9, 0.3, 0.3, 0.3], 2.0);
+        assert!(covers_path(&dot, (0.999, 0.3)) && covers_path(&dot, (0.3, 0.999)) && covers_path(&dot, (0.1, 0.1)));
+        // Between the dot and that dark, and in the corner's hole, it stays light.
+        assert!(!covers_path(&dot, (0.7, 0.0)) && !covers_path(&dot, (0.99, 0.99)));
+        // The other corners are light along the sides.
+        assert!(!covers_path(&dot, (-0.999, 0.3)) && !covers_path(&dot, (0.999, -0.3)));
+        // Below the lightest dot it is the dark at the corner alone.
+        let corner_only = DotShape::Merging.path_at(0.0, [0.9, 0.0, 0.0, 0.0], 2.0);
+        assert!(covers_path(&corner_only, (0.999, 0.3)) && !covers_path(&corner_only, (0.0, 0.0)));
+    }
+
+    #[test]
+    fn a_dark_merging_cell_keeps_the_holes_of_lighter_corners() {
+        // A full-tone cell beside lighter ones is not the whole square: each corner keeps its part
+        // of the shared hole, the smaller the darker the corner.
+        let dot = DotShape::Merging.path_at(1.0, [0.9, 0.95, 1.0, 0.8], 2.0);
+        assert!(!covers_path(&dot, (0.99, 0.99)) && !covers_path(&dot, (-0.99, 0.99)) && !covers_path(&dot, (0.99, -0.99)));
+        assert!(covers_path(&dot, (-0.999, -0.999)) && covers_path(&dot, (0.0, 0.0)));
+        // A corner no darker than touching leaves its quarter the circle that touches the sides.
+        let at_touch = DotShape::Merging.path_at(TOUCH, [TOUCH, 0.9, 0.9, 0.9], 2.0);
+        assert!(covers_path(&at_touch, (0.9, 0.0)) && !covers_path(&at_touch, (0.999, 0.1)) && covers_path(&at_touch, (-0.999, 0.1)));
     }
 
     #[test]
@@ -1191,7 +1423,7 @@ mod tests {
 
     #[test]
     fn dot_quadrants_join_without_a_repeated_anchor() {
-        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical] {
+        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
             for t in [0.2, 0.45, 0.55, 0.6, 0.85] {
                 for sp in &shape.path(t, 10.0).subpaths {
                     let n = sp.anchors.len();
@@ -1243,11 +1475,12 @@ mod tests {
 
     #[test]
     fn corner_holes_are_whole_across_a_tone_ramp() {
-        for shape in [DotShape::Euclidean, DotShape::Elliptical] {
+        for shape in [DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
             let h = Halftone::of(&effect(json!({"frequency": 18, "angle": 0, "shape": format!("{shape:?}")}))).unwrap();
             let cell = h.cell();
-            // Cells on the ramp differ in tone by about 0.1, from light dots to nearly solid.
-            let (s, b) = ramp(48.0, 0.2, 1.0);
+            // Cells on the ramp differ in tone by about 0.1, from light dots to nearly solid (Merging:
+            // by about 0.03 from 0.6, as its holes open only past π / 4).
+            let (s, b) = if shape == DotShape::Merging { ramp(48.0, 0.6, 1.0) } else { ramp(48.0, 0.2, 1.0) };
             let (layers, _) = h.layers(&s, b, None);
             let path = layers[0].0.to_bezpath();
             let mut holes = 0;
@@ -1575,7 +1808,7 @@ mod tests {
 
     #[test]
     fn spot_shapes_make_dots_through_the_screen() {
-        for shape in [DotShape::Euclidean, DotShape::Elliptical] {
+        for shape in [DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
             let h = Halftone::of(&effect(json!({"frequency": 18, "shape": format!("{shape:?}")}))).unwrap();
             assert_eq!(h.shape, shape);
             let (s, b) = black_square(60.0, &h);
