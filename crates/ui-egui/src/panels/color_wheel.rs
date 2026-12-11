@@ -1196,7 +1196,7 @@ fn chain(segments: Vec<[FieldPoint; 2]>) -> Vec<Vec<FieldPoint>> {
 
 /// The contrast lines of the wheel's square or the box's field on HSB `hsb`, kept per [`LinesKey`]:
 /// where a pick there, stored as the wheel stores it in place of `tgt`'s color, meets each minimum
-/// of the chosen category against `backdrop`. While a drag is live and the field differs from the
+/// of the chosen category against `backdrop`, rated as `color.contrast` rates it ([`Backdrop::rated`]). While a drag is live and the field differs from the
 /// one the kept lines were found for, the lines are found coarsely ([`COARSE_LINE_SAMPLES`]), and
 /// in full once the drag ends.
 fn lines_for(app: &VectorcraftApp, panel: &mut WheelUi, backdrop: &Backdrop, cx: &Pick) -> Lines {
@@ -1214,7 +1214,7 @@ fn lines_for(app: &VectorcraftApp, panel: &mut WheelUi, backdrop: &Backdrop, cx:
     {
         return lines.clone();
     }
-    let ratio_at = |x: f32, y: f32| backdrop.ratio(backdrop.shown(cx.cms, &stored(cx.cms, field_pick(ch, x, y, hsb), was.as_ref(), cx.cmyk_doc)));
+    let ratio_at = |x: f32, y: f32| backdrop.rated(backdrop.shown(cx.cms, &stored(cx.cms, field_pick(ch, x, y, hsb), was.as_ref(), cx.cmyk_doc)));
     let (aa, aaa) = category.minimums();
     let minimums: Vec<f64> = std::iter::once(aa).chain(aaa).collect();
     let samples = if dragging { COARSE_LINE_SAMPLES } else { LINE_SAMPLES };
@@ -1367,7 +1367,10 @@ fn contrast_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cms:
             return None;
         };
         Text::new(wcag::ratio_text(ratio)).tooltip(tip.clone()).show(ui);
-        let (aa, aaa) = category.passes(ratio);
+        // The results `color.contrast` answers for the category, which also rate the color as the
+        // canvas paints it at 8 bits per channel.
+        let rating = answer.map_or(&Value::Null, |r| &r[category.id()]);
+        let (aa, aaa) = (rating["aa"].as_bool() == Some(true), rating["aaa"].as_bool());
         let result = |pass: bool| if pass { tl!("Pass") } else { tl!("Fail") };
         Text::new(format!("AA {}", result(aa))).tooltip(tip.clone()).show(ui);
         if let Some(aaa) = aaa {
