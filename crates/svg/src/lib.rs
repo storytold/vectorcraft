@@ -466,6 +466,8 @@ pub struct Editing {
     /// outside its `<metadata>` matches (whitespace between tags and line endings aside). False
     /// once another app edited the SVG; true for editing data written without a hash.
     pub intact: bool,
+    /// The root declares a physical width or height, independently of the native ruler units.
+    pub physical_size: bool,
 }
 
 /// The native document an SVG carries, if any, and whether the SVG was edited since.
@@ -491,7 +493,8 @@ pub fn editing(svg: &str) -> Option<Editing> {
         }
         (Some(_), None) => false,
     };
-    Some(Editing { data, intact })
+    let physical_size = import::physical_root_size(xml.root_element());
+    Some(Editing { data, intact, physical_size })
 }
 
 /// The native document an SVG carries (base64), if any, edited since or not (see [`editing`]).

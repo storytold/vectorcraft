@@ -310,14 +310,15 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     {
         options.insert("units".into(), units.clone());
     }
-    // A plain Standard-open document defaults to physical sizing even when remembered
-    // presentation options are reset. Explicit sizing choices override that default.
+    // Plain Standard imports and restored physical roots default to physical sizing even
+    // when remembered presentation options are reset. Explicit sizing choices override it.
     if is_svg(format)
-        && st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
-        && st.doc.units.svg_unit().is_none()
+        && (st.svg_open_physical
+            || (st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
+                && st.doc.units.svg_unit().is_none()
+                && !(st.svg_open_restored && options.get("preserveEditing").and_then(Value::as_bool) == Some(true))))
         && !options.contains_key("units")
         && options.get("responsive").and_then(Value::as_bool) != Some(true)
-        && !(st.svg_open_restored && options.get("preserveEditing").and_then(Value::as_bool) == Some(true))
     {
         options.insert("units".into(), json!("pt"));
     }
@@ -1413,7 +1414,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let text_as = st.opened_text_as;
     let bytes = read_file(&path).map_err(|e| super::access::naming_in_error(e, &path))?;
     let opts = LoadOptions { svg_sizing: svg_open_sizing, text_as, ..Default::default() };
-    let Loaded { mut doc, native_pdf_compatible, format, restored, editing_data, editor_copy, warnings, .. } =
+    let Loaded { mut doc, native_pdf_compatible, format, restored, svg_physical_size, editing_data, editor_copy, warnings, .. } =
         load_with(&path, &bytes, &opts)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     doc.template = false;
     // The color management policies apply as when the file is opened, after the notes of reading it.
@@ -1426,6 +1427,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc_mut()?;
     st.svg_open_sizing = svg_open_sizing;
     st.svg_open_restored = matches!(format.id, "svg" | "svgz") && restored;
+    st.svg_open_physical = st.svg_open_restored && svg_physical_size;
     st.opened_text_as = text_as;
     st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy;
     if policy_changed {

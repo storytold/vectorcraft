@@ -411,3 +411,8 @@ struct Importer {
     /// The object made of each element `wanted` lists, by its id.
     found: HashMap<String, NodeId>,
 }
+
+/// Whether a root dimension selects physical sizing in the legacy importer too.
+pub(crate) fn physical_root_size(root: XNode) -> bool {
+    RootUnits::of(root, ImportSizing::Legacy).k != 1.0
+}

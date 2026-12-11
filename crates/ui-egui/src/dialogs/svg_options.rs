@@ -116,13 +116,13 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>
     }
     // A prior export's Responsive or Pixels settings must not become this document's save defaults.
     if mode != Mode::Export
-        && let Some(st) = app.session.active().filter(|st| st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard)
+        && let Some(st) = app.session.active().filter(|st| st.svg_open_physical || st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard)
     {
         if saved.as_ref().and_then(|o| o.get("responsive")).is_none() {
             fields.insert("responsive".into(), json!(false));
         }
         if saved.as_ref().and_then(|o| o.get("units")).is_none() {
-            let unit = if st.doc.units.svg_unit().is_none() && !st.svg_open_restored { "pt" } else { "document" };
+            let unit = if st.svg_open_physical || (st.doc.units.svg_unit().is_none() && !st.svg_open_restored) { "pt" } else { "document" };
             fields.insert("units".into(), json!(unit));
         }
         if saved.as_ref().and_then(|o| o.get("preserveEditing")).is_none() && st.svg_open_restored {
@@ -800,44 +800,49 @@ mod tests {
     }
 
     #[test]
-    fn restored_standard_svg_save_dialog_keeps_bare_units_after_an_export() {
-        for mode in [Mode::Save, Mode::SaveCopy] {
-            let (mut app, written) = app();
-            app.run("file.new", json!({"width": 96, "height": 48})).unwrap();
-            let source = std::env::temp_dir().join("vc-restored-source.svg").to_string_lossy().replace('\\', "/");
-            let path = std::env::temp_dir().join("vc-restored-saved.svg").to_string_lossy().replace('\\', "/");
-            app.run("document.setUnits", json!({"units": "pixels"})).unwrap();
-            let rect = app.session.doc().unwrap().doc.artboards[0].rect;
-            app.run("file.saveAs", json!({"path": source, "svg": {"preserveEditing": true}})).unwrap();
-            let svg = text(&written, 0);
-            let result = vectorcraft_engine::cmd::fileio::open_bytes_with(
-                &mut app.session,
-                &source,
-                svg.as_bytes(),
-                Some(source.clone()),
-                &json!({"svgSizing": "standard"}),
-            )
-            .unwrap();
-            assert_eq!(result["restored"], true);
-            app.ui.svg_options = json!({"responsive": true, "units": "pt"});
-            let history = app.session.doc().unwrap().history.undo.len();
-            for index in 1..=2 {
-                start(&mut app, mode, &path, false);
-                assert_eq!(fields(&app).text("units"), Some("document"));
-                assert_eq!(fields(&app).bool("preserveEditing"), Some(true));
-                let journal = app.session.journal.len();
-                confirm(&mut app);
-                assert_eq!(app.session.doc().unwrap().history.undo.len(), history);
-                assert_eq!(app.session.journal.len(), journal + 1);
-                let svg = text(&written, index);
-                let (external, _, _) = vectorcraft_svg::import_finding_with_sizing(
-                    &svg,
-                    &Default::default(),
-                    &Default::default(),
-                    vectorcraft_svg::ImportSizing::Legacy,
-                )
-                .unwrap();
-                assert_eq!(external.artboards[0].rect, rect, "{mode:?}: {svg}");
+    fn restored_standard_svg_save_dialog_keeps_root_units_after_an_export() {
+        for physical in [false, true] {
+            for pathless in [false, true] {
+                for mode in [Mode::Save, Mode::SaveCopy] {
+                    let (mut app, written) = app();
+                    app.run("file.new", json!({"width": 96, "height": 48})).unwrap();
+                    let source = std::env::temp_dir().join("vc-restored-source.svg").to_string_lossy().replace('\\', "/");
+                    let path = std::env::temp_dir().join("vc-restored-saved.svg").to_string_lossy().replace('\\', "/");
+                    app.run("document.setUnits", json!({"units": "pixels"})).unwrap();
+                    let rect = app.session.doc().unwrap().doc.artboards[0].rect;
+                    app.run("file.saveAs", json!({"path": source, "svg": {"preserveEditing": true, "units": if physical { "pt" } else { "px" }}}))
+                        .unwrap();
+                    let svg = text(&written, 0);
+                    let result = vectorcraft_engine::cmd::fileio::open_bytes_with(
+                        &mut app.session,
+                        &source,
+                        svg.as_bytes(),
+                        (!pathless).then(|| source.clone()),
+                        &json!({"svgSizing": "standard"}),
+                    )
+                    .unwrap();
+                    assert_eq!(result["restored"], true);
+                    app.ui.svg_options = json!({"responsive": true, "units": "pt"});
+                    let history = app.session.doc().unwrap().history.undo.len();
+                    for index in 1..=2 {
+                        start(&mut app, mode, &path, false);
+                        assert_eq!(fields(&app).text("units"), Some(if physical { "pt" } else { "document" }));
+                        assert_eq!(fields(&app).bool("preserveEditing"), Some(true));
+                        let journal = app.session.journal.len();
+                        confirm(&mut app);
+                        assert_eq!(app.session.doc().unwrap().history.undo.len(), history);
+                        assert_eq!(app.session.journal.len(), journal + 1);
+                        let svg = text(&written, index);
+                        let (external, _, _) = vectorcraft_svg::import_finding_with_sizing(
+                            &svg,
+                            &Default::default(),
+                            &Default::default(),
+                            if physical { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy },
+                        )
+                        .unwrap();
+                        assert_eq!(external.artboards[0].rect, rect, "{mode:?}: {svg}");
+                    }
+                }
             }
         }
     }

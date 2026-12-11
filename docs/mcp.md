@@ -9676,8 +9676,9 @@ when neither root dimension is physical. A physical root dimension uses CSS-pixe
 Native editing data restores its saved document size.
 
 Save, Save As, and Save a Copy retain physical dimensions for plain Standard imports when Preserve Editing
-is enabled. Native-restored SVGs keep their bare document units unless output units are selected or
-Preserve Editing is disabled. Explicit output units and Responsive override the defaults.
+is enabled. SVGs reopened from editing data retain physical root sizing separately from native ruler units.
+Bare roots keep their document units unless output units are selected or Preserve Editing is disabled.
+Explicit output units and Responsive override the defaults.
 
 For SVG saves, Show Code and Show in Browser use the output units resolved by the save command.
 

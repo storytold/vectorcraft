@@ -910,6 +910,8 @@ struct Meta {
     svg_open_standard_sizing: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     svg_open_restored: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_physical: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     svg_save_options: Option<serde_json::Map<String, Value>>,
 }
@@ -1244,6 +1246,7 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
             by_script: st.by_script.is_some(),
             svg_open_standard_sizing: st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard,
             svg_open_restored: st.svg_open_restored,
+            svg_open_physical: st.svg_open_physical,
             svg_save_options: matches!(st.format, "svg" | "svgz").then(|| super::fileio::remembered_save_options(st)),
         };
         out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone() });
@@ -1587,6 +1590,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> R
         st.svg_open_sizing = vectorcraft_svg::ImportSizing::Standard;
     }
     st.svg_open_restored = meta.svg_open_restored;
+    st.svg_open_physical = meta.svg_open_physical;
     if matches!(st.format, "svg" | "svgz")
         && let Some(options) = meta.svg_save_options
     {

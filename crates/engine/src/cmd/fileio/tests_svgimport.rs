@@ -208,6 +208,91 @@ fn restored_svg_preserve_editing_keeps_external_size_without_a_source_path() {
     }
 }
 
+/// Closing and reopening editing data must retain the external root size, even when
+/// the native ruler units are pixels or the file has no source path.
+#[test]
+fn restored_svg_root_sizing_survives_reopen_save_and_revert() {
+    let folder = Folder::new("restored-root-sizing");
+    for physical in [false, true] {
+        for extension in ["svg", "svgz"] {
+            let input = folder.file(&format!("source-{physical}.{extension}"));
+            let mut source = Session::new();
+            if physical {
+                let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
+                source
+                    .execute(
+                        "document.open",
+                        &json!({"name": "plain.svg", "dataBase64": vectorcraft_format::base64_encode(svg), "svgSizing": "standard"}),
+                    )
+                    .unwrap();
+            } else {
+                source.execute("file.new", &json!({"width": 96, "height": 48})).unwrap();
+                source.execute("document.setUnits", &json!({"units": "pixels"})).unwrap();
+            }
+            source.execute("document.save", &json!({"path": input, "svg": {"preserveEditing": true}})).unwrap();
+            let bytes = std::fs::read(&input).unwrap();
+            for sizing in ["legacy", "standard"] {
+                for pathless in [false, true] {
+                    for command in ["document.save", "file.saveAs", "file.saveCopy"] {
+                        let mut session = Session::new();
+                        let params = if pathless {
+                            json!({"name": input, "dataBase64": vectorcraft_format::base64_encode(&bytes), "svgSizing": sizing})
+                        } else {
+                            json!({"path": input, "svgSizing": sizing})
+                        };
+                        let result = session.execute("document.open", &params).unwrap();
+                        assert_eq!(result["restored"], true);
+                        let rect = session.doc().unwrap().doc.artboards[0].rect;
+                        let path = folder.file(&format!("saved.{extension}"));
+                        let save = json!({"path": path, "svg": {"preserveEditing": true}});
+                        // Invalid output settings must not discard the source sizing.
+                        assert!(session.execute(command, &json!({"path": path, "svg": {"units": "invalid"}})).is_err());
+                        for _ in 0..2 {
+                            session.execute(command, &save).unwrap();
+                            let output = std::fs::read(&path).unwrap();
+                            let text = vectorcraft_svg::text_of(&output).unwrap();
+                            let (external, _, _) = vectorcraft_svg::import_finding_with_sizing(
+                                &text,
+                                &Default::default(),
+                                &Default::default(),
+                                if physical { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy },
+                            )
+                            .unwrap();
+                            assert_eq!(external.artboards[0].rect, rect, "physical={physical}, {command}, pathless={pathless}");
+                            if !pathless && command != "file.saveCopy" {
+                                session.execute("file.revert", &json!({})).unwrap();
+                            }
+                        }
+                        // Explicit sizing choices still win over the retained root size.
+                        session.execute(command, &json!({"path": path, "svg": {"units": "px"}})).unwrap();
+                        let output = std::fs::read(&path).unwrap();
+                        assert!(vectorcraft_svg::text_of(&output).unwrap().contains(&format!("width=\"{}\"", rect.width())));
+                        session.execute(command, &json!({"path": path, "svg": {"responsive": true}})).unwrap();
+                        let output = std::fs::read(&path).unwrap();
+                        let text = vectorcraft_svg::text_of(&output).unwrap();
+                        let root = text.split_once("<svg ").unwrap().1.split_once('>').unwrap().0;
+                        assert!(!root.contains("width="), "{root}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn damaged_svg_editing_data_does_not_set_restored_root_sizing() {
+    let text = br#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48pt">
+        <metadata><vc:document xmlns:vc="urn:vectorcraft:editing">YnJva2Vu</vc:document></metadata>
+        <rect width="96" height="48"/></svg>"#;
+    let mut session = Session::new();
+    let result = session.execute("document.open", &json!({"name": "damaged.svg", "dataBase64": vectorcraft_format::base64_encode(text)})).unwrap();
+    assert_eq!(result["restored"], false);
+    let st = session.doc().unwrap();
+    assert!(!st.svg_open_restored && !st.svg_open_physical);
+    assert_eq!(st.doc.units, vectorcraft_doc::Unit::Pixels);
+    assert!(result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("editing"))));
+}
+
 /// A fresh folder for one test (removed when dropped).
 struct Folder(PathBuf);
 

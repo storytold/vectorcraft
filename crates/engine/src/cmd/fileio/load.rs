@@ -37,6 +37,8 @@ pub struct Loaded {
     pub text_as: vectorcraft_pdf::TextAs,
     /// Whether the native source declared a PDF; other formats carry no native save preference.
     pub native_pdf_compatible: Option<bool>,
+    /// The SVG root declares a physical size beside its native editing data.
+    pub svg_physical_size: bool,
 }
 
 impl Loaded {
@@ -458,6 +460,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut editor_copy = false;
     let mut text_as = opts.text_as;
     let mut native_pdf_compatible = None;
+    let mut svg_physical_size = false;
     let (mut doc, mut warnings, restored) = match format.id {
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
         _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
@@ -483,7 +486,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         }
         "svg" | "svgz" => {
             let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
-            let editing = vectorcraft_svg::editing(&text).map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
+            let editing = vectorcraft_svg::editing(&text).map(|e| {
+                svg_physical_size = e.physical_size;
+                (e.intact, move || vectorcraft_format::base64_decode(&e.data))
+            });
             // Relative links are found in the SVG's folder (when it has a path, or `name` is one).
             let file = opts.path.as_deref().map(absolute_path);
             let folder = std::path::Path::new(file.as_deref().unwrap_or(name))
@@ -721,7 +727,19 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     warnings.extend(doc.images.values().filter_map(|b| size_note(&b.bytes)));
     // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
-    Ok(Loaded { doc, format, warnings, restored, converted, preview_only, editing_data, editor_copy, text_as, native_pdf_compatible })
+    Ok(Loaded {
+        doc,
+        format,
+        warnings,
+        restored,
+        converted,
+        preview_only,
+        editing_data,
+        editor_copy,
+        text_as,
+        native_pdf_compatible,
+        svg_physical_size,
+    })
 }
 
 /// Import SVG text, reading the files its images link to (relative links from `folder`, the SVG's
@@ -868,6 +886,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         editor_copy: false,
         text_as: opts.text_as,
         native_pdf_compatible: None,
+        svg_physical_size: false,
     })
 }
 
@@ -1042,6 +1061,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         editor_copy: false,
         text_as: opts.text_as,
         native_pdf_compatible: None,
+        svg_physical_size: false,
     })
 }
 
@@ -1085,7 +1105,7 @@ fn open_loaded(
     as_template: bool,
     policy_changed: bool,
 ) -> Result<Value> {
-    let Loaded { mut doc, format, warnings, restored, converted, native_pdf_compatible, editing_data, editor_copy, text_as, .. } =
+    let Loaded { mut doc, format, warnings, restored, converted, native_pdf_compatible, svg_physical_size, editing_data, editor_copy, text_as, .. } =
         loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     // EPS now has an ordinary Save path. Its preview, partial-program and damaged-editing
     // fallbacks must ask before overwriting the richer source they could not fully read. Every
@@ -1136,6 +1156,7 @@ fn open_loaded(
     if matches!(format.id, "svg" | "svgz") {
         st.svg_open_sizing = opts.svg_sizing;
         st.svg_open_restored = restored;
+        st.svg_open_physical = restored && svg_physical_size;
     }
     if saves_back {
         st.format = format.id;
@@ -1143,6 +1164,9 @@ fn open_loaded(
             if restored {
                 // An SVG reopened as the full document keeps Preserve Editing (#3867).
                 st.save_options.insert("preserveEditing".into(), json!(true));
+                if svg_physical_size {
+                    st.save_options.insert("units".into(), json!("pt"));
+                }
             } else if opts.svg_sizing == vectorcraft_svg::ImportSizing::Standard {
                 // Give the Save Options dialog a physical size even if the last export used Responsive.
                 st.save_options.insert("responsive".into(), json!(false));

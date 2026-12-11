@@ -190,26 +190,37 @@ fn recovered_standard_svg_save_as_keeps_physical_size() {
 
 #[test]
 fn recovered_restored_svg_preserve_editing_keeps_external_size() {
-    let dir = crate::tests_links::Folder::new("recovered-restored-svg-sizing");
-    let input = dir.file("source.svg");
-    let mut source = Session::new();
-    source.execute("file.new", &json!({"width": 96, "height": 48})).unwrap();
-    source.execute("document.setUnits", &json!({"units": "pixels"})).unwrap();
-    source.execute("document.save", &json!({"path": input, "svg": {"preserveEditing": true}})).unwrap();
-    let store = Arc::new(MemoryStore::default());
-    let mut s = relaunch(&store);
-    let opened = s.execute("document.open", &json!({"path": input, "svgSizing": "standard"})).unwrap();
-    assert_eq!(opened["restored"], true);
-    let rect = s.doc().unwrap().doc.artboards[0].rect;
-    s.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
-    s.execute("file.recovery.save", &json!({})).unwrap();
-    drop(s);
-    let mut s = relaunch(&store);
-    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
-    let output = dir.file("recovered.svg");
-    s.execute("file.saveAs", &json!({"path": output, "svg": {"preserveEditing": true}})).unwrap();
-    let text = std::fs::read_to_string(&output).unwrap();
-    assert_eq!(vectorcraft_svg::import(&text).unwrap().artboards[0].rect, rect, "{text}");
+    for physical in [false, true] {
+        let dir = crate::tests_links::Folder::new("recovered-restored-svg-sizing");
+        let input = dir.file("source.svg");
+        let mut source = Session::new();
+        source.execute("file.new", &json!({"width": 96, "height": 48})).unwrap();
+        source.execute("document.setUnits", &json!({"units": "pixels"})).unwrap();
+        source
+            .execute("document.save", &json!({"path": input, "svg": {"preserveEditing": true, "units": if physical { "pt" } else { "px" }}}))
+            .unwrap();
+        let store = Arc::new(MemoryStore::default());
+        let mut s = relaunch(&store);
+        let opened = s.execute("document.open", &json!({"path": input, "svgSizing": "standard"})).unwrap();
+        assert_eq!(opened["restored"], true);
+        let rect = s.doc().unwrap().doc.artboards[0].rect;
+        s.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        drop(s);
+        let mut s = relaunch(&store);
+        assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        let output = dir.file("recovered.svg");
+        s.execute("file.saveAs", &json!({"path": output, "svg": {"preserveEditing": true}, "useRememberedOptions": false})).unwrap();
+        let text = std::fs::read_to_string(&output).unwrap();
+        let (external, _, _) = vectorcraft_svg::import_finding_with_sizing(
+            &text,
+            &Default::default(),
+            &Default::default(),
+            if physical { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy },
+        )
+        .unwrap();
+        assert_eq!(external.artboards[0].rect, rect, "{text}");
+    }
 }
 
 #[test]
