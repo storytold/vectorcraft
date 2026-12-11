@@ -462,6 +462,14 @@ impl<'a> Scene<'a> {
         }
     }
 
+    /// Process components of a source-model tint, with the original components as a fallback.
+    fn process_tint(&self, color: &Color, amount: f32, original: [f32; 4]) -> [f32; 4] {
+        match self.process(&color.tinted(amount)) {
+            Ink::Process(_, components) => components,
+            _ => original,
+        }
+    }
+
     /// A solid paint: a tint of its spot colour (or of Registration, every plate) when it is linked
     /// to one, else a process colour.
     fn solid(&mut self, c: &Color, link: Option<&str>, tint: f32) -> Ink {
@@ -2098,6 +2106,7 @@ impl<'a> Scene<'a> {
             stencil_bits(&coverage, w, h)
         } else {
             let mut data = Vec::new();
+            let mut tints = [None; 256];
             for (i, &v) in coverage.iter().enumerate() {
                 if keyed && is_clear(i) {
                     data.extend(key.iter().take(n));
@@ -2127,8 +2136,14 @@ impl<'a> Scene<'a> {
                         let paper = if space == Space::Cmyk { 0.0 } else { 1.0 };
                         let n = space.n();
                         let mut samples = [0; 4];
-                        for (sample, &component) in samples.iter_mut().zip(components.iter()).take(n) {
-                            *sample = (255.0 * (paper + (component - paper) * a)).round() as u8;
+                        if opaque {
+                            // Tint in the source model before converting to the output space.
+                            let tinted = tints[usize::from(v)].get_or_insert_with(|| self.process_tint(color, a, components));
+                            samples = (*tinted).map(|component| (255.0 * component).round() as u8);
+                        } else {
+                            for (sample, &component) in samples.iter_mut().zip(components.iter()).take(n) {
+                                *sample = (255.0 * (paper + (component - paper) * a)).round() as u8;
+                            }
                         }
                         if keyed && samples.iter().take(n).eq(key.iter().take(n)) {
                             samples[if n > 1 { 1 } else { 0 }] = 1;

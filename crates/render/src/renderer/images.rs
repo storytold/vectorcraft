@@ -141,12 +141,9 @@ impl Renderer {
         // every image of the stack is black and white, so no pixel edge shows what is below.
         let stack = self.stacked.take().filter(|_| tint.is_some());
         let side = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
-        // An opaque colorized image is not stacked ([`crate::stacked`]): it covers what is below.
         let (stacked, hard) = match (stack, tint) {
-            (Some(stack), Some(t)) if t.paper.is_none() && mip_level(unit, side(im.width), side(im.height)) == 0 => {
-                (None, self.stack_bilevel(f, &stack))
-            }
-            (Some(stack), Some(t)) if t.paper.is_none() => (self.stacked_pixmap(f, &stack, t.rgb, unit), false),
+            (Some(stack), Some(_)) if mip_level(unit, side(im.width), side(im.height)) == 0 => (None, self.stack_bilevel(f, &stack)),
+            (Some(stack), Some(t)) => (self.stacked_pixmap(f, &stack, t, unit), false),
             _ => (None, false),
         };
         // With `kept_images_only`, an image still to be decoded: it draws as a light box, not as
@@ -275,7 +272,7 @@ impl Renderer {
         }
     }
 
-    /// The pixels the image of `stack` ([`Self::stack_of`]), colorized with `rgb`, draws through
+    /// The pixels the image of `stack` ([`Self::stack_of`]), colorized with `tint`, draws through
     /// `m` (unit square → device pixels) shrunk to a mip level, under the images above it on its
     /// pixel grid: [`images::stacked`] at the mip level [`image_mip`] would draw (at least 1),
     /// whether or not the frame draws mips (shrunk from the full pixels, each pixel would still
@@ -286,10 +283,10 @@ impl Renderer {
     ///
     /// A level kept is found by the stack's keys ([`Self::stack_keys`]), worked out once for all
     /// its images. One missing is made for every image of the stack at once, in one pass.
-    fn stacked_pixmap(&mut self, f: &Frame, stack: &crate::stacked::Stack, rgb: [u8; 3], m: Affine) -> Option<Arc<Pixmap>> {
-        let key = |keys: &crate::stacked::StackKeys, at: usize, rgb: [u8; 3], level: u8| {
+    fn stacked_pixmap(&mut self, f: &Frame, stack: &crate::stacked::Stack, tint: images::Tint, m: Affine) -> Option<Arc<Pixmap>> {
+        let key = |keys: &crate::stacked::StackKeys, at: usize, tint: images::Tint, level: u8| {
             let ((own, _), above) = (keys.own.get(at)?, keys.above.get(at)?);
-            Some(images::ImageKey { tint: Some(images::Tint { rgb, paper: None }), mip: level, stack: *above, ..own.clone() })
+            Some(images::ImageKey { tint: Some(tint), mip: level, stack: *above, ..own.clone() })
         };
         // Kept: found by the keys of the decoded pixels, without decoding or touching them.
         let mut charged = false;
@@ -298,9 +295,9 @@ impl Renderer {
             let level = mip_level(m, w, h).max(1);
             if f.opts.kept_images_only {
                 let s = images::store();
-                return (1..=level).rev().chain(level + 1..=16).find_map(|l| s.peek(&key(&keys, stack.at, rgb, l)?));
+                return (1..=level).rev().chain(level + 1..=16).find_map(|l| s.peek(&key(&keys, stack.at, tint, l)?));
             }
-            if let Some(pm) = lookup(&key(&keys, stack.at, rgb, level)?, true) {
+            if let Some(pm) = lookup(&key(&keys, stack.at, tint, level)?, true) {
                 return Some(pm);
             }
             // Past the budget, nothing is decoded either.
@@ -313,23 +310,21 @@ impl Renderer {
             return None;
         }
         let doc = f.doc;
-        let (mut own, mut pixels, mut rgbs) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut own, mut pixels, mut tints) = (Vec::new(), Vec::new(), Vec::new());
         for n in stack.members.iter() {
             let NodeKind::Image(im) = &n.kind else { return None };
             let shown = doc.shown_image(n, im);
-            let (k, pm) = self.image_pixmap(doc, &shown.key, shown.pixels.as_deref(), false, true)?;
+            let (mut k, pm) = self.image_pixmap(doc, &shown.key, shown.pixels.as_deref(), false, true)?;
+            k.tint = n.colorize_opaque().then_some(images::Tint { rgb: [0; 3], paper: Some([0; 3]) });
             own.push((k, (pm.width(), pm.height())));
             pixels.push(pm);
             let tint = image_tint(doc, n, f.ink)?;
-            if tint.paper.is_some() {
-                return None;
-            }
-            rgbs.push(tint.rgb);
+            tints.push(tint);
         }
         let keys = crate::stacked::StackKeys::new(own);
         let &(_, (w, h)) = keys.own.get(stack.at)?;
         let level = mip_level(m, w, h).max(1);
-        let wanted = key(&keys, stack.at, rgb, level)?;
+        let wanted = key(&keys, stack.at, tint, level)?;
         if let Some(pm) = lookup(&wanted, true) {
             return Some(pm);
         }
@@ -339,8 +334,8 @@ impl Renderer {
             return None;
         }
         let mut made = None;
-        for (at, pm) in images::stacked(&pixels, &rgbs, level)?.into_iter().enumerate() {
-            let Some(&tint) = rgbs.get(at) else { continue };
+        for (at, pm) in images::stacked(&pixels, &tints, level)?.into_iter().enumerate() {
+            let Some(&tint) = tints.get(at) else { continue };
             let Some(k) = key(&keys, at, tint, level) else { continue };
             let pm = images::store().insert(k.clone(), Arc::new(pm));
             if k == wanted {
@@ -350,7 +345,8 @@ impl Renderer {
         made
     }
 
-    /// Whether every image of `stack` is black and white ([`images::bilevel`]), worked out once for
+    /// Whether every image of `stack` has binary coverage, including opaque members' source alpha
+    /// ([`images::bilevel`]), worked out once for
     /// the stack ([`Self::stack_memo`]) and once per image's decoded pixels. `false`, not kept,
     /// with [`RenderOptions::kept_images_only`] for pixels not yet worked out, for pixels that
     /// can't be decoded now (but may be later), and for pixels whose scan is past the frame's
@@ -372,10 +368,13 @@ impl Renderer {
         for (i, n) in stack.members.iter().enumerate() {
             let NodeKind::Image(im) = &n.kind else { return false };
             let shown = f.doc.shown_image(n, im);
-            let key = match keys.as_ref().and_then(|k| k.own.get(i)) {
+            let mut key = match keys.as_ref().and_then(|k| k.own.get(i)) {
                 Some((k, _)) => Some(k.clone()),
                 None => self.image_key(f.doc, &shown.key, shown.pixels.as_deref(), false).map(|(k, _)| k),
             };
+            if let Some(k) = &mut key {
+                k.tint = n.colorize_opaque().then_some(images::Tint { rgb: [0; 3], paper: Some([0; 3]) });
+            }
             #[cfg(test)]
             {
                 self.stack_bilevel_lookups += 1;
@@ -387,8 +386,9 @@ impl Renderer {
                 }
                 None if f.opts.kept_images_only => None,
                 None => match self.image_pixmap(f.doc, &shown.key, shown.pixels.as_deref(), false, false) {
-                    Some((k, pm)) if self.charge_stack_work(u64::from(pm.width()) * u64::from(pm.height())) => {
-                        let b = images::bilevel(&pm);
+                    Some((mut k, pm)) if self.charge_stack_work(u64::from(pm.width()) * u64::from(pm.height())) => {
+                        let b = images::bilevel(&pm, n.colorize_opaque());
+                        k.tint = n.colorize_opaque().then_some(images::Tint { rgb: [0; 3], paper: Some([0; 3]) });
                         self.bilevel.insert(k, (b, stamp));
                         Some(b)
                     }

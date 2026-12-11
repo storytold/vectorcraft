@@ -1054,3 +1054,39 @@ fn a_raster_drawn_twice_is_one_image_placed_twice() {
     assert!(placed[0].1 > placed[1].1 * 1.9 && placed[0].1 < placed[1].1 * 2.1, "{placed:?}");
     assert_eq!(r.document.images.len(), 1);
 }
+
+/// A midtone is mixed in its source model before page conversion, with alpha kept separately.
+#[test]
+fn opaque_process_image_tints_are_converted_after_tinting() {
+    // GUARDS: mixing converted RGB endpoints changes Lab and CMYK midtones.
+    for color in [Color::lab(50.0, 80.0, 70.0), Color::cmyk(0.2, 0.8, 0.5, 0.1)] {
+        let mut d = doc(ColorMode::Rgb, Some(Paint::solid(color)));
+        let mut png = vec![];
+        image::GrayAlphaImage::from_raw(2, 1, vec![127, 255, 127, 96])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        d.images.insert("pic".into(), ImageBlob::png(png));
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let out = pdf(&d);
+        let samples = image_samples(&out);
+        let expected = color.tinted(128.0 / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        // CMYK is preserved in an RGB document unless output conversion is requested.
+        let want = match color {
+            Color::Cmyk { c, m, y, k } => [c, m, y, k].map(|v| (v * 128.0).round() as u8).to_vec(),
+            _ => expected.to_vec(),
+        };
+        assert_eq!(samples[0].1, want.repeat(2), "{color:?}");
+        let file = Pdf::new(Arc::new(out)).unwrap();
+        let alpha: Vec<_> = file
+            .objects()
+            .into_iter()
+            .filter_map(|o| match o {
+                Object::Stream(s) => s.dict().get::<Stream<'_>>(b"SMask").map(|m| m.decoded().unwrap().into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(alpha, [vec![255, 96]], "source alpha is independent of tint");
+    }
+}

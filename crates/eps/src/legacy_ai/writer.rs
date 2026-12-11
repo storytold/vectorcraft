@@ -16,6 +16,8 @@ use crate::gradient_key::gradient_key;
 thread_local! {
     /// How many times [`Writer::coverage`] has worked out an image's coverage on this thread.
     pub(super) static COVERAGE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Source alpha scans for consecutive pieces of an opaque colorized image.
+    pub(super) static ALPHA_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether [`Numbered::take`] numbers names on this thread by searching the names given so
     /// far, one number at a time, for each number it tries.
     pub(super) static SCANNED_NAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -78,6 +80,8 @@ pub(super) struct Writer<'a> {
     /// The coverage of [`Self::last_image`] once a colorized piece of it asked for it (`Some(None)`
     /// when it can't be worked out), so the pieces of a colorized warped image work it out once.
     last_coverage: Option<Option<Coverage>>,
+    /// Whether the last decoded source has transparent pixels, once requested.
+    last_alpha: Option<bool>,
     /// The images written whole so far, by the address of their data (which each entry keeps).
     whole_images: std::collections::HashMap<usize, Arc<Vec<u8>>>,
     /// Writing a graph's art with its records: a graph inside it is written as its art.
@@ -119,6 +123,7 @@ impl<'a> Writer<'a> {
             clips: vec![],
             last_image: None,
             last_coverage: None,
+            last_alpha: None,
             whole_images: std::collections::HashMap::new(),
             in_graph: false,
             gradient_names: Numbered::default(),
@@ -1237,7 +1242,7 @@ impl<'a> Writer<'a> {
                 })
                 .collect();
             // An opaque image loses only the alpha of its own pixels, if they have any.
-            if !opaque || blob.has_transparency() {
+            if !opaque || self.has_transparency(blob) {
                 self.warn(IMAGE_ALPHA);
             }
             self.raster(m, &format!("0 0 {w} {h} {w} {h} 8 3 0 0 0 0"), &samples);
@@ -1280,7 +1285,20 @@ impl<'a> Writer<'a> {
         .map(Arc::new);
         self.last_image = Some((blob.clone(), img.clone()));
         self.last_coverage = None;
+        self.last_alpha = None;
         img
+    }
+
+    /// Source alpha, scanned once for consecutive pieces of the last decoded image.
+    fn has_transparency(&mut self, blob: &ImageBlob) -> bool {
+        if let Some(alpha) = self.last_alpha {
+            return alpha;
+        }
+        #[cfg(test)]
+        ALPHA_RUNS.with(|n| n.set(n.get() + 1));
+        let alpha = blob.has_transparency();
+        self.last_alpha = Some(alpha);
+        alpha
     }
 
     /// The coverage of `blob` ([`ImageBlob::coverage`]), worked out once for images that follow one

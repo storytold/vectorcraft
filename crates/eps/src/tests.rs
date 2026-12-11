@@ -2642,3 +2642,20 @@ fn edit_payloads_and_bounded_malformed_inputs_preserve_benign_fixtures() {
     let unterminated = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n%%EndComments\n(unterminated";
     assert!(import_with(unterminated, false).is_err());
 }
+
+/// Process tint midtones are converted after mixing in their source model.
+#[test]
+fn opaque_process_tints_mix_before_eps_color_conversion() {
+    // GUARDS: Lab midtones were mixed between converted output endpoints.
+    let color = Color::lab(50.0, 80.0, 70.0);
+    let mut d = colorized_doc(vec![127, 255, 0], Some(Paint::solid(color)));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let want: Vec<_> =
+        [128.0 / 255.0, 0.0, 1.0].into_iter().flat_map(|t| color.tinted(t).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
+    for level in [Level::Two, Level::Three] {
+        let (_, samples, warnings) = colorized_samples(&d, level);
+        assert_eq!(samples, want, "{level:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}

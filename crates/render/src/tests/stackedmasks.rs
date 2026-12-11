@@ -377,8 +377,7 @@ fn a_frame_checks_the_stacks_kept_once() {
     assert!(checks <= 1, "{checks} checks for {N} images");
 }
 
-/// An opaque colorized image over another on its grid is not stacked with it: it covers the image
-/// below, its white pixels painting paper, so no red from the image below shows, shrunk or not.
+/// An opaque colorized image over another on its grid covers the image below, its white pixels painting paper, so no red from the image below shows, shrunk or not.
 #[test]
 fn an_opaque_colorized_image_covers_the_image_below_on_its_grid() {
     let red = Color::rgb(1.0, 0.0, 0.0);
@@ -391,5 +390,48 @@ fn an_opaque_colorized_image_covers_the_image_below_on_its_grid() {
         let got = mean(&d, 1.0, &opts);
         // Half blue, half white: the red shows only as part of the white.
         assert!(close(got, [127.5, 127.5, 255.0], 6.0), "mips {image_mips}: {got:?}");
+    }
+}
+
+/// Opaque tint members occlude by source alpha, including when masks follow them on the grid.
+#[test]
+fn opaque_tint_members_hide_lower_masks_before_averaging_the_stack() {
+    // GUARDS: excluding an opaque middle member leaked the lower red mask into the mip.
+    for (gray, alpha) in [0, 127, 255].into_iter().flat_map(|gray| [96, 255].map(|alpha| (gray, alpha))) {
+        let mut d = stacked(64, &[(Color::rgb(1.0, 0.0, 0.0), 0), (Color::rgb(0.0, 1.0, 0.0), 0), (Color::rgb(0.0, 0.0, 1.0), 1)]);
+        let middle = d.layers[0].children().unwrap()[2].id;
+        let n = d.node_mut(middle).unwrap();
+        n.extras_mut().colorize_opaque = true;
+        let NodeKind::Image(im) = &n.kind else { panic!("image") };
+        let key = im.key.clone();
+        let mut png = vec![];
+        let samples: Vec<_> = (0..64 * 64).flat_map(|i| [gray, if (i % 64 + i / 64) % 2 == 0 { alpha } else { 0 }]).collect();
+        image::GrayAlphaImage::from_raw(64, 64, samples).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        d.images.insert(key.clone(), ImageBlob::png(png));
+        let a = f64::from(alpha) / 255.0;
+        let want = [((1.0 - a) * 255.0 + a * f64::from(gray)) / 2.0, a * 127.5, (255.0 + a * f64::from(gray)) / 2.0];
+        let mut r = Renderer::new();
+        for image_mips in [true, false] {
+            let opts = RenderOptions { image_mips, ..Default::default() };
+            let got = mean_by(&mut r, &d, 1.0, &opts);
+            assert!(close(got, want, 4.0), "gray {gray}, mips {image_mips}: {got:?}, expected {want:?}");
+            let warm = mean_by(&mut r, &d, 1.0, &opts);
+            assert!(close(warm, want, 4.0), "cached: {warm:?}");
+        }
+        // An unreadable member cannot leave a failed or incomplete stack cached after repair.
+        let good = d.images.insert(key.clone(), ImageBlob::png(vec![1, 2, 3])).unwrap();
+        let failed = mean_by(&mut r, &d, 1.0, &RenderOptions::default());
+        assert!(!close(failed, want, 4.0), "the missing middle image changes the result: {failed:?}");
+        d.images.insert(key, good);
+        let repaired = mean_by(&mut r, &d, 1.0, &RenderOptions::default());
+        assert!(close(repaired, want, 4.0), "after repair: {repaired:?}");
+        // Changing only the opaque flag changes occlusion and must invalidate cached lower mips.
+        d.node_mut(middle).unwrap().extras_mut().colorize_opaque = false;
+        let got = mean_by(&mut r, &d, 1.0, &RenderOptions::default());
+        let fresh = mean(&d, 1.0, &RenderOptions::default());
+        let covered = a * (1.0 - f64::from(gray) / 255.0);
+        let mask_mean = [127.5 * (1.0 - covered), 127.5 * covered, 127.5];
+        assert!(close(got, mask_mean, 4.0), "mask after opaque tint: {got:?}, expected {mask_mean:?}");
+        assert!(close(got, fresh, 1.0), "changed coverage: {got:?}, fresh {fresh:?}");
     }
 }

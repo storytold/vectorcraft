@@ -41,13 +41,14 @@ pub(crate) struct StackMemo {
     lut: Option<u64>,
     /// The keys of the images' pixels, bottom first, when all of them are known.
     pub keys: Option<Arc<StackKeys>>,
-    /// Whether every image of the stack is black and white ([`crate::images::bilevel`]).
+    /// Whether every image has binary colorized coverage and, when opaque, binary source alpha
+    /// ([`crate::images::bilevel`]).
     pub bilevel: Option<bool>,
     /// The stamp of the frame in which finding that was past the frame's budget, 0 for none.
     pub deferred: u64,
 }
 
-/// The keys of a stack's pixels, bottom first: each image's decoded pixels and their size, and a
+/// The keys of a stack's pixels, bottom first: each image's source pixels, coverage mode and size, and a
 /// hash of the keys of the images above it (never 0, see [`crate::images::ImageKey::stack`]).
 pub(crate) struct StackKeys {
     pub own: Vec<(ImageKey, (u16, u16))>,
@@ -191,7 +192,10 @@ impl Renderer {
             let NodeKind::Image(im) = &n.kind else { return None };
             let shown = doc.shown_image(n, im);
             kept &= shown.pixels.is_some() || doc.images.contains_key(&shown.key);
-            own.push(self.stack_member_key(doc, &shown)?);
+            let (mut key, size) = self.stack_member_key(doc, &shown)?;
+            // Occlusion depends on source alpha for an opaque member, darkness otherwise.
+            key.tint = n.colorize_opaque().then_some(crate::images::Tint { rgb: [0; 3], paper: Some([0; 3]) });
+            own.push((key, size));
         }
         let cmyk = own.iter().any(|(k, _)| k.luts.0 != 0);
         let keys = Arc::new(StackKeys::new(own));
@@ -281,7 +285,7 @@ fn collect(doc: &Document, opts: &RenderOptions, mode: LayerMode, n: &Arc<Node>,
             if !n.is_distorted_image()
                 && !n.colorize_overprints()
                 && !n.extras().pixelated
-                && crate::renderer::image_tint(doc, n, Ink::Display).is_some_and(|t| t.paper.is_none()) =>
+                && crate::renderer::image_tint(doc, n, Ink::Display).is_some() =>
         {
             out.push(((im.width, im.height, im.xf.as_coeffs().map(f64::to_bits)), clips.clone(), n.clone()));
         }

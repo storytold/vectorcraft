@@ -131,6 +131,7 @@ impl Exporter<'_> {
         } else {
             swatch.as_deref().and_then(|name| self.spot_ink(name)).into_iter().collect()
         };
+        let direct_tints = registration || !inks.is_empty();
         let spot_colorants =
             inks.into_iter().map(|(name, full)| Colorant::Spot { name, alternate: cmyk::Color::new_f32(full[0], full[1], full[2], full[3]) });
         let device_n = if registration {
@@ -166,13 +167,36 @@ impl Exporter<'_> {
             // Paper is white in gray and RGB and no ink in the ink spaces; each pixel goes from paper
             // to the color as its darkness does. The image's own alpha, if any, is its soft mask.
             let paper = if matches!(space, ImageColorspace::Luma | ImageColorspace::Rgb) { 255.0 } else { 0.0 };
-            let tinted = cover
-                .iter()
-                .flat_map(|&d| {
-                    let d = f32::from(d) / 255.0;
-                    samples.iter().map(move |&s| (paper + (f32::from(s) - paper) * d).round() as u8)
-                })
-                .collect();
+            let mut tints: [Option<Vec<u8>>; 256] = std::array::from_fn(|_| None);
+            let mut tinted = Vec::with_capacity(samples.len() * n);
+            for &dark in &cover {
+                let d = f32::from(dark) / 255.0;
+                let pixel = tints[usize::from(dark)].get_or_insert_with(|| {
+                    if direct_tints {
+                        samples.iter().map(|&s| (paper + (f32::from(s) - paper) * d).round() as u8).collect()
+                    } else {
+                        match self.page_color(&color.tinted(d)) {
+                            Color::Gray { k } if matches!(space, ImageColorspace::DeviceN) => vec![q(k)],
+                            Color::Gray { k } => vec![q(1.0 - k)],
+                            Color::Cmyk { c, m, y, k } if matches!(space, ImageColorspace::DeviceN) => device_n
+                                .as_ref()
+                                .into_iter()
+                                .flat_map(|d| d.colorants())
+                                .filter_map(|ink| match ink {
+                                    Colorant::Process(Process::Cyan) => Some(q(c)),
+                                    Colorant::Process(Process::Magenta) => Some(q(m)),
+                                    Colorant::Process(Process::Yellow) => Some(q(y)),
+                                    Colorant::Process(Process::Black) => Some(q(k)),
+                                    _ => None,
+                                })
+                                .collect(),
+                            Color::Cmyk { c, m, y, k } => [c, m, y, k].map(q).to_vec(),
+                            other => other.to_rgb().map(q).to_vec(),
+                        }
+                    }
+                });
+                tinted.extend_from_slice(pixel);
+            }
             (tinted, own_alpha.map(Arc::new))
         } else {
             (samples.repeat(n), Some(Arc::new(cover)))

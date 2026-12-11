@@ -605,9 +605,10 @@ fn coverage(px: PremulRgba8) -> f32 {
 }
 
 /// Whether every pixel of `pm` is either covered by colorizing or not ([`coverage`]: black or
-/// white, within rounding of the luma).
-pub(crate) fn bilevel(pm: &Pixmap) -> bool {
-    pm.data().iter().all(|px| !(0.5..=254.5).contains(&coverage(*px)))
+/// white, within rounding of the luma). With `opaque`, source alpha must also be binary:
+/// a partly transparent white pixel paints paper, even though its darkness is zero.
+pub(crate) fn bilevel(pm: &Pixmap, opaque: bool) -> bool {
+    pm.data().iter().all(|px| !(0.5..=254.5).contains(&coverage(*px)) && (!opaque || px.a == 0 || px.a == 255))
 }
 
 #[cfg(test)]
@@ -617,7 +618,7 @@ thread_local! {
 }
 
 /// The pixels of each image of a stack (colorized images on one pixel grid, bottom first, see
-/// [`crate::stacked`]), colorized with its color of `rgbs`, as it is drawn under the images above
+/// [`crate::stacked`]), colorized with its entry of `tints`, as it is drawn under the images above
 /// it, at mip `level` (halved that many times, sized as [`half`] sizes it). `None` when the images
 /// are not all one size or there is not one color for each.
 ///
@@ -625,9 +626,10 @@ thread_local! {
 /// through wherever the images share a pixel: two images covering alternate pixels each cover half
 /// of a pixel of the level, and drawn one over the other they leave a quarter of it uncovered. So
 /// each pixel of the level is as opaque as an image is where the images above leave it showing,
-/// sum(c × t) / sum(t) over its pixels, `c` the coverage of the image and `t` the share of a pixel
+/// sum(c × t) / sum(t) over its pixels, `c` the alpha of the colorized image and `t` the share of a pixel
 /// the images above leave uncovered: drawn in order, each over the art below it, the images then
-/// paint each pixel of the level as their pixels composited one by one and averaged would, and the
+/// paint each pixel of the level as their pixels composited one by one and averaged would. The
+/// premultiplied color channels are weighted by the same open area, including paper colors. The
 /// art below shows only through what none of them covers. Where the images above cover all of a
 /// pixel of the level, what the image paints there doesn't show: it takes its plain mean coverage,
 /// so that smoothing next to it mixes in no more transparency than before.
@@ -635,9 +637,9 @@ thread_local! {
 /// One pass over the stack from the top, a source row at a time, with `t` carried down from image to
 /// image: the work grows with the pixels times the images, not their square, and the scratch with
 /// a row of the source and a row of the level for each image, however coarse the level.
-pub(crate) fn stacked(images: &[Arc<Pixmap>], rgbs: &[[u8; 3]], level: u8) -> Option<Vec<Pixmap>> {
+pub(crate) fn stacked(images: &[Arc<Pixmap>], tints: &[Tint], level: u8) -> Option<Vec<Pixmap>> {
     let first = images.first()?;
-    if rgbs.len() != images.len() || images.iter().any(|a| a.width() != first.width() || a.height() != first.height()) {
+    if tints.len() != images.len() || images.iter().any(|a| a.width() != first.width() || a.height() != first.height()) {
         return None;
     }
     let (w, h) = (usize::from(first.width()), usize::from(first.height()));
@@ -647,35 +649,45 @@ pub(crate) fn stacked(images: &[Arc<Pixmap>], rgbs: &[[u8; 3]], level: u8) -> Op
     }
     let side = 1usize << level.min(16);
     let mut out: Vec<Vec<PremulRgba8>> = images.iter().map(|_| Vec::with_capacity(ow * oh)).collect();
-    // For the source row being read: the share of each pixel the images above leave uncovered.
     let mut open = vec![1.0f64; w];
-    // For each image, for each pixel of the row of the level being made: the sums of c × t, of t,
-    // of c, and how many pixels. With `open`, all the scratch there is: it grows with the
-    // widths and the images, not with how many source rows a pixel of the level spans.
-    let mut sums = vec![[0.0f64; 4]; ow * images.len()];
+    // Weighted premultiplied RGBA, unweighted RGBA for fully hidden cells, open area and count.
+    // Only one source row and one output row per image are kept.
+    let mut sums = vec![[0.0f64; 10]; ow * images.len()];
     #[cfg(test)]
-    STACKED_SCRATCH.with(|s| s.set(open.len() + 4 * sums.len()));
+    STACKED_SCRATCH.with(|s| s.set(open.len() + 10 * sums.len()));
     for oy in 0..oh {
-        sums.fill([0.0; 4]);
+        sums.fill([0.0; 10]);
         for y in oy * side..((oy + 1) * side).min(h) {
             open.fill(1.0);
-            for (im, row_sums) in images.iter().zip(sums.chunks_mut(ow.max(1))).rev() {
+            for ((im, tint), row_sums) in images.iter().zip(tints).zip(sums.chunks_mut(ow.max(1))).rev() {
                 let row = im.data().get(y * w..(y + 1) * w).unwrap_or_default();
                 for (x, (px, t)) in row.iter().zip(open.iter_mut()).enumerate() {
-                    let c = f64::from(coverage(*px)) / 255.0;
-                    if let Some(s) = row_sums.get_mut(x >> level) {
-                        *s = [s[0] + c * *t, s[1] + *t, s[2] + c, s[3] + 1.0];
+                    let dark = f64::from(coverage(*px)) / 255.0;
+                    let alpha = if tint.paper.is_some() { f64::from(px.a) / 255.0 } else { dark };
+                    let mut rgba = [0.0; 4];
+                    for (i, &ink) in tint.rgb.iter().enumerate() {
+                        rgba[i] = f64::from(ink) * dark + tint.paper.map_or(0.0, |paper| f64::from(paper[i]) * (alpha - dark));
                     }
-                    *t *= 1.0 - c;
+                    rgba[3] = alpha * 255.0;
+                    if let Some(s) = row_sums.get_mut(x >> level) {
+                        for (i, v) in rgba.into_iter().enumerate() {
+                            s[i] += v * *t;
+                            s[4 + i] += v;
+                        }
+                        s[8] += *t;
+                        s[9] += 1.0;
+                    }
+                    *t *= 1.0 - alpha;
                 }
             }
         }
-        for ((&[r, g, b], pixels), row_sums) in rgbs.iter().zip(out.iter_mut()).zip(sums.chunks(ow.max(1))) {
-            pixels.extend(row_sums.iter().map(|&[shown, open, cover, n]| {
-                let a = if open > 1e-9 { shown / open } else { cover / n.max(1.0) };
-                let a = (a * 255.0).clamp(0.0, 255.0) as f32;
-                let mul = |v: u8| (f32::from(v) * a / 255.0).round() as u8;
-                PremulRgba8 { r: mul(r), g: mul(g), b: mul(b), a: a.round() as u8 }
+        for (pixels, row_sums) in out.iter_mut().zip(sums.chunks(ow.max(1))) {
+            pixels.extend(row_sums.iter().map(|s| {
+                let channel = |i: usize| {
+                    let v = if s[8] > 1e-9 { s[i] / s[8] } else { s[4 + i] / s[9].max(1.0) };
+                    v.clamp(0.0, 255.0).round() as u8
+                };
+                PremulRgba8 { r: channel(0), g: channel(1), b: channel(2), a: channel(3) }
             }));
         }
     }
@@ -919,6 +931,20 @@ mod tests {
         assert_eq!(h.data()[1].r, 140, "the last column repeats");
     }
 
+    /// Clear white and translucent paper need different filtering even with identical darkness.
+    #[test]
+    fn bilevel_classification_distinguishes_paper_from_clear_white() {
+        // GUARDS: white pixels with partial source alpha incorrectly took binary stack filtering.
+        for (gray, alpha, mask, opaque) in
+            [(255u8, 96u8, true, false), (255, 255, true, true), (0, 255, true, true), (0, 0, true, true), (127, 255, false, false)]
+        {
+            let v = ((u16::from(gray) * u16::from(alpha) + 127) / 255) as u8;
+            let pm = Pixmap::from_parts(vec![PremulRgba8 { r: v, g: v, b: v, a: alpha }], 1, 1);
+            assert_eq!(bilevel(&pm, false), mask, "mask {gray} at alpha {alpha}");
+            assert_eq!(bilevel(&pm, true), opaque, "paper {gray} at alpha {alpha}");
+        }
+    }
+
     /// Each image of a stack drawn from its [`stacked`] level over the ones below it paints each
     /// pixel of the level as the images' own pixels composited one by one and averaged do, at odd
     /// sizes and with coverages that overlap.
@@ -943,7 +969,7 @@ mod tests {
         for level in 1..=3u8 {
             let side = 1usize << level;
             let (ow, oh) = (usize::from(w).div_ceil(side), usize::from(h).div_ceil(side));
-            let levels = stacked(&images, &colors, level).unwrap();
+            let levels = stacked(&images, &colors.map(|rgb| Tint { rgb, paper: None }), level).unwrap();
             for (oy, ox) in (0..oh).flat_map(|y| (0..ow).map(move |x| (y, x))) {
                 // The pixels composited one by one, then averaged.
                 let mut want = [0.0f64; 3];
@@ -1000,7 +1026,7 @@ mod tests {
             .collect();
         let colors = [[255u8, 0, 0], [0, 0, 255], [0, 160, 0]];
         let scratch = |level: u8| {
-            stacked(&images, &colors, level).unwrap();
+            stacked(&images, &colors.map(|rgb| Tint { rgb, paper: None }), level).unwrap();
             STACKED_SCRATCH.with(std::cell::Cell::get)
         };
         let (fine, coarse) = (scratch(1), scratch(12));

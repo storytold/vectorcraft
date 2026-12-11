@@ -3023,3 +3023,39 @@ fn graphs_the_records_cant_keep_are_written_as_their_art() {
         assert_eq!(paths(&read.document), paths(&doc), "{what}: the graph's art is kept");
     }
 }
+
+/// Source alpha is scanned once per warped source, including after a failed source.
+#[test]
+fn opaque_warped_images_cache_alpha_and_reset_for_the_next_source() {
+    // GUARDS: each opaque warped piece rescanned all source pixels for transparency.
+    let mut doc = Document::new(400.0, 200.0);
+    let layer = doc.layers[0].id;
+    let paint = Paint::solid(Color::gray(1.0));
+    for (index, alpha) in [255, 96, 255].into_iter().enumerate() {
+        let mut photo = colorized_image(&mut doc, (16, 16), vec![0; 256], &paint, (10.0, 10.0));
+        photo.extras_mut().colorize_opaque = true;
+        if let NodeKind::Image(im) = &mut photo.kind {
+            im.key = format!("source-{index}");
+        }
+        let NodeKind::Image(im) = &photo.kind else { panic!("image") };
+        let mut png = vec![];
+        image::GrayAlphaImage::from_raw(16, 16, [0, alpha].repeat(256))
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        doc.images.insert(im.key.clone(), ImageBlob::png(png));
+        let warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false);
+        doc.insert(Some(layer), usize::MAX, warped).unwrap();
+        if alpha == 96 {
+            let broken = colorized_image(&mut doc, (2, 1), vec![0, 255], &paint, (200.0, 10.0));
+            let NodeKind::Image(im) = &broken.kind else { panic!("image") };
+            doc.images.insert(im.key.clone(), ImageBlob::png(vec![1, 2, 3]));
+            doc.insert(Some(layer), usize::MAX, broken).unwrap();
+        }
+    }
+    super::writer::ALPHA_RUNS.with(|n| n.set(0));
+    let out = write(&doc);
+    assert_eq!(super::writer::ALPHA_RUNS.with(std::cell::Cell::get), 3, "one scan per consecutive source");
+    assert_eq!(out.warnings, [IMAGE_ALPHA, UNDECODED], "the broken source is reported and later sources still export");
+    assert!(rasters(std::str::from_utf8(&out.bytes).unwrap()).len() > 3, "each source has multiple pieces");
+}

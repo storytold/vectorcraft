@@ -11,21 +11,22 @@
 //! editable layers are what this format is saved for. Transparent objects are written opaque (a
 //! warning says so).
 //!
-//! Images are the exception (`transparentImages`): an image with see-through pixels, opacity or a
-//! blending mode written opaque is a box hiding the art under it (version 7 images have no alpha
-//! channel, §8.1). With `flatten` (the default) each becomes an opaque image of itself and the art
-//! under it, rendered from the document as it is, clipped to the area where it changes what shows
-//! (a smooth outline of its rendered pixels, not a staircase of them);
-//! the art under it stays as it was. An image in a group with opacity or a blending mode is
-//! flattened the same way, and a pattern fill that paints a transparent image (see-through
-//! pixels, or opacity or a blending mode on the image, the fill, the shape or a group it is in) is
-//! expanded into its tiles first so its images flatten too. With `omit` the images with
-//! see-through pixels, opacity or a blending mode of their own are left out, and pattern fills stay
-//! as the writer draws them (their tiles opaque over white). A colorized image is flattened or
-//! left out the same way, unless its pixels are all black or white: the writer writes that one as
-//! a 1-bit image mask in its color, which keeps its white pixels clear. An image that can't be decoded is
-//! missing from the images that flattening and expanding raster effects draw, and the warnings
-//! then carry the raster exports' note once.
+//! Images are the exception (`transparentImages`): an image with see-through pixels, an enabled
+//! opacity mask, opacity or a blending mode written opaque is a box hiding the art under it
+//! (version 7 images have no alpha channel, §8.1). With `flatten` (the default) each becomes an
+//! opaque image of itself and the art under it, rendered from the document as it is, clipped to
+//! the area where it changes what shows (a smooth outline of its rendered pixels, not a staircase
+//! of them); the art under it stays as it was. An image in a group with an enabled opacity mask,
+//! opacity or a blending mode is flattened the same way, and a pattern fill that paints a
+//! transparent image (see-through pixels, or opacity or a blending mode on the image, the fill,
+//! the shape or a group it is in) is expanded into its tiles first so its images flatten too.
+//! With `omit` the images with see-through pixels, an enabled opacity mask, opacity or a blending
+//! mode of their own are left out, and pattern fills stay as the writer draws them (their tiles
+//! opaque over white). A black-and-white image colorized with clear white pixels and no other
+//! transparency is written as a 1-bit mask in its color. Other images with clear white pixels follow the
+//! transparency policy. Opaque colorized images can be written directly when they have no other
+//! transparency. An image that can't be decoded is missing from the images that flattening and
+//! expanding raster effects draw, and the warnings then carry the raster exports' note once.
 //!
 //! The format can't hide objects, only layers (`hiddenObjects`): with `layer` (the default) each
 //! layer's hidden objects go to a hidden layer of their own just above it, with `omit` they are
@@ -116,9 +117,8 @@ fn see_through(cmd: &str, p: &Value) -> Result<SeeThrough> {
 
 /// What the format loses against a VectorCraft document, reported with every save.
 const FIDELITY: &str = "a legacy .ai (version 7) keeps layers, groups, compound paths, clipping groups, type, colours, gradients and images, not the rest: save as VectorCraft to keep everything editable";
-const FLATTENED: &str =
-    "transparent images (see-through pixels, opacity or a blending mode) are flattened with the art under them into opaque images";
-const OMITTED: &str = "transparent images (see-through pixels, opacity or a blending mode) are left out";
+const FLATTENED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are flattened with the art under them into opaque images";
+const OMITTED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are left out";
 const SEPARATE: &str = "legacy .ai files have one artboard: each artboard is saved to a file of its own";
 
 /// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
@@ -206,7 +206,8 @@ fn expand_image_patterns(d: &mut Document) -> Result<()> {
 /// counted as its own) or a colorize paint that is not opaque ([`vectorcraft_doc::Node::colorize_opaque`])
 /// (except the colorized images the writer writes as image masks, clear pixels included,
 /// [`vectorcraft_eps::writes_image_mask`]), or
-/// have opacity or a blending mode of their own or, with `flatten`, of a group they are in.
+/// have an enabled opacity mask, opacity or a blending mode of their own or, with `flatten`,
+/// of a group they are in.
 /// With `flatten` only visible images are returned, because a hidden one (which the hidden objects
 /// option may write) is written over white. With `omit` all of them are returned.
 fn see_through_images(d: &Document, mode: SeeThrough) -> Vec<(usize, NodeId)> {
@@ -217,6 +218,7 @@ fn see_through_images(d: &Document, mode: SeeThrough) -> Vec<(usize, NodeId)> {
         if let NodeKind::Image(im) = &n.kind
             && (((keys.contains(&im.key) || keys.contains(&d.shown_image(n, im).key) || (n.extras().colorize.is_some() && !n.colorize_opaque()))
                 && !vectorcraft_eps::writes_image_mask(d, n))
+                || n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
                 || n.opacity < 1.0
                 || n.blend != BlendMode::Normal
                 || (mode == SeeThrough::Flatten && transparent(d, n.id)))
@@ -231,10 +233,14 @@ fn see_through_images(d: &Document, mode: SeeThrough) -> Vec<(usize, NodeId)> {
     out
 }
 
-/// Whether node `id` or a group it is in has opacity or a blending mode. [`Document::ancestry`]
-/// lists `id` itself last, so its own opacity and blending mode count too.
+/// Whether node `id` or a group it is in has opacity, a blending mode or an enabled opacity mask. [`Document::ancestry`]
+/// lists `id` itself last, so its own transparency counts too.
 fn transparent(d: &Document, id: NodeId) -> bool {
-    d.ancestry(id).unwrap_or_default().iter().filter_map(|a| d.node(*a)).any(|n| n.opacity < 1.0 || n.blend != BlendMode::Normal)
+    d.ancestry(id)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|a| d.node(*a))
+        .any(|n| n.opacity < 1.0 || n.blend != BlendMode::Normal || n.extras().mask.as_ref().is_some_and(|m| !m.disabled))
 }
 
 /// Replace each of `images` (from [`see_through_images`]) with an opaque image of what shows
