@@ -36,6 +36,26 @@ fn an_edge_length_sizes_every_polygon_or_star_edge() {
     }
 }
 
+#[test]
+fn optional_edge_length_parameters_accept_null_as_omitted() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    for (command, mut params) in [
+        ("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 30, "edgeLength": null})),
+        ("shape.star", json!({"cx": 100, "cy": 100, "radius1": 30, "edgeLength": null})),
+    ] {
+        let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+        assert!(s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned);
+        params["edgeLength"] = json!("24");
+        assert!(s.execute(command, &params).is_err());
+    }
+
+    let id = NodeId(s.execute("shape.star", &json!({"cx": 100, "cy": 100, "edgeLength": 24, "radius1": null})).unwrap()["id"].as_u64().unwrap());
+    let (_, Some(LiveShape::Star { r1, r2, .. })) = node_path(&s, id) else { panic!("expected a live star") };
+    assert!((r1 / r2 - 2.0).abs() < 1e-9);
+}
+
 /// A 100 × 60 pt live rectangle at (10, 10), selected.
 fn session() -> (Session, NodeId) {
     let mut s = Session::new();

@@ -638,7 +638,7 @@ fn count_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
 }
 
 fn edge_length(p: &Value, command: &str) -> Result<Option<f64>> {
-    if p.get("edgeLength").is_none() {
+    if p.get("edgeLength").is_none_or(Value::is_null) {
         return Ok(None);
     }
     let edge = f64_req(p, "edgeLength", command)?;
@@ -674,7 +674,7 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.star";
     let c = Point::new(f64_req(p, "cx", C)?, f64_req(p, "cy", C)?);
     let edge = edge_length(p, C)?;
-    let mut r1 = if edge.is_some() && p.get("radius1").is_none() { 1.0 } else { f64_req(p, "radius1", C)?.abs() };
+    let mut r1 = if edge.is_some() { number_or(p, "radius1", 1.0, C)? } else { f64_req(p, "radius1", C)? }.abs();
     check_numbers(p, &["radius2", "rotation"], C)?;
     let mut r2 = f64_or(p, "radius2", r1 / 2.0).abs();
     let n = count_or(p, "points", 5, C)?.clamp(2, 1000) as u32;
