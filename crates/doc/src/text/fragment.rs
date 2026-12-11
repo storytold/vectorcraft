@@ -60,7 +60,7 @@ impl TypeFragment {
         let across = scale.points * scale.horizontal;
         let (along, between) = if vertical { (scale.points, across) } else { (across, scale.points) };
         for para in &mut self.paras {
-            for v in [&mut para.left_indent, &mut para.right_indent, &mut para.first_line_indent] {
+            for v in [&mut para.left_indent, &mut para.right_indent, &mut para.first_line_indent, &mut para.hyphenation.zone] {
                 *v = near(*v * along);
             }
             for v in [&mut para.space_before, &mut para.space_after] {

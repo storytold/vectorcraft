@@ -927,7 +927,7 @@ fn typing_the_copied_text_takes_the_surrounding_style() {
     assert_eq!(runs(&app), [("Vitamin A".to_string(), 12.0)]);
     // And after a paste.
     type_command(&mut app, "edit.paste");
-    caret(&mut app, 0);
+    app.session.tool_key(vectorcraft_tools::ToolKey::Home, Default::default(), v).unwrap();
     app.session.tool_text("A", v).unwrap();
     assert_eq!(runs(&app), [("AVitamin A".to_string(), 12.0), ("A".to_string(), 36.0)]);
 }
@@ -938,6 +938,7 @@ fn a_type_paste_keeps_the_size_a_scaled_object_shows() {
     let source = formatted_paragraphs(&mut app);
     let len = type_at(&app, source).plain_text().len();
     run(&mut app, "text.setRangeStyle", json!({"id": source, "size": 24, "leading": 30, "baselineShift": 2}));
+    run(&mut app, "text.setFormat", json!({"id": source, "start": 0, "end": 1, "hyphenationZone": 18}));
     let stored = type_at(&app, source);
     run(&mut app, "object.transform", json!({"ids": [source], "matrix": [4, 0, 0, 2, 0, 0]}));
     edit_type(&mut app, source, 0, len);
@@ -958,6 +959,7 @@ fn a_type_paste_keeps_the_size_a_scaled_object_shows() {
     let p = t.para_at(0);
     let tabs: Vec<f64> = p.tabs.iter().map(|t| t.position).collect();
     assert_eq!((p.left_indent, p.right_indent, p.first_line_indent, p.space_after, tabs), (72.0, 120.0, 32.0, 24.0, vec![288.0]));
+    assert_eq!(p.hyphenation.zone, 72.0);
     // Back into the scaled type: what it stores.
     edit_type(&mut app, source, 0, len);
     type_command(&mut app, "edit.paste");
