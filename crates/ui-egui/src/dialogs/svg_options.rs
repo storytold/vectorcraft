@@ -291,20 +291,25 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
 
 /// The SVG options the dialog's OK writes with: [`options`], with hidden layers kept (not
 /// displayed) when OK saves, as a save keeps them unless told otherwise.
-fn written_options(mode: Mode, f: &DialogFields) -> Value {
+fn written_options(session: &vectorcraft_engine::Session, mode: Mode, f: &DialogFields) -> Result<Value, String> {
     let mut o = options(mode, f);
     if mode != Mode::Export
         && let Some(m) = o.as_object_mut()
     {
         m.entry("hiddenLayers").or_insert(json!(true));
     }
-    o
+    if mode != Mode::Export {
+        let save_mode = if mode == Mode::SaveCopy { fileio::SaveMode::Copy } else { fileio::SaveMode::SaveAs };
+        let plan = fileio::save_plan(session, save_mode, &json!({ "format": "svg", "svg": o })).map_err(|error| error.to_string())?;
+        return Ok(Value::Object(plan.options));
+    }
+    Ok(o)
 }
 
 /// The params of [`BROWSER`] for the dialog's fields: the SVG options OK writes with
 /// ([`written_options`]), and `exportSelection` when Export Selection opened it.
-pub(super) fn preview_params(mode: Mode, selection: bool, f: &DialogFields) -> Value {
-    super::export_as::exported(selection, json!({ "svg": written_options(mode, f) }))
+pub(super) fn preview_params(app: &VectorcraftApp, mode: Mode, selection: bool, f: &DialogFields) -> Result<Value, String> {
+    Ok(super::export_as::exported(selection, json!({ "svg": written_options(&app.session, mode, f)? })))
 }
 
 /// The SVG file that the SVG options `svg` write for one page of the document `st`, and the
@@ -390,8 +395,11 @@ pub(crate) fn browser_preview(app: &mut VectorcraftApp, p: &Value) -> Result<Val
 /// the selection alone, cropped to it, as the code view shows it. Encoded again only when what
 /// [`SvgCodeKey`] holds changes; a failure is the text (it names no file outside the read roots).
 fn code_text(app: &mut VectorcraftApp, mode: Mode, selection: bool, fields: &DialogFields) -> Option<Arc<str>> {
+    let opts = match written_options(&app.session, mode, fields) {
+        Ok(opts) => opts,
+        Err(error) => return Some(error.into()),
+    };
     let st = app.session.active()?;
-    let opts = written_options(mode, fields);
     let key = SvgCodeKey {
         uid: st.uid,
         revision: st.revision,
@@ -523,7 +531,7 @@ mod tests {
 
     /// Show in Browser for the open dialog's current choices, as its button runs it.
     fn show_in_browser(app: &mut VectorcraftApp, mode: Mode, selection: bool) -> Result<Value, String> {
-        let p = preview_params(mode, selection, &fields(app));
+        let p = preview_params(app, mode, selection, &fields(app))?;
         app.run(BROWSER, p)
     }
 
@@ -841,6 +849,46 @@ mod tests {
         assert_eq!(vectorcraft_svg::import(&text(&written, 0)).unwrap().units, vectorcraft_doc::Unit::Pixels);
     }
 
+    #[test]
+    fn standard_svg_save_code_uses_the_dimensions_written_by_confirm() {
+        for restored in [false, true] {
+            let (mut app, written) = app();
+            app.run("file.new", json!({"width": 96, "height": 48})).unwrap();
+            app.run("document.setUnits", json!({"units": "pixels"})).unwrap();
+            let source = std::env::temp_dir().join("vc-svg-code-sizing.svg").to_string_lossy().replace('\\', "/");
+            let svg = if restored {
+                app.run("file.saveAs", json!({"path": source, "svg": {"preserveEditing": true}})).unwrap();
+                text(&written, 0)
+            } else {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#.into()
+            };
+            vectorcraft_engine::cmd::fileio::open_bytes_with(
+                &mut app.session,
+                &source,
+                svg.as_bytes(),
+                Some(source.clone()),
+                &json!({"svgSizing": "standard"}),
+            )
+            .unwrap();
+            let rect = app.session.doc().unwrap().doc.artboards[0].rect;
+            start(&mut app, Mode::Save, &source, false);
+            set(&mut app, "units", json!("document"));
+            set(&mut app, "preserveEditing", json!(false));
+            set(&mut app, "showCode", json!(true));
+            let preview = code(&mut app, None);
+            let external = |svg: &str| {
+                vectorcraft_svg::import_finding_with_sizing(svg, &Default::default(), &Default::default(), vectorcraft_svg::ImportSizing::Standard)
+                    .unwrap()
+                    .0
+                    .artboards[0]
+                    .rect
+            };
+            assert_eq!(external(&preview), rect, "restored={restored}: {preview}");
+            confirm(&mut app);
+            assert_eq!(external(&text(&written, usize::from(restored))), rect);
+        }
+    }
+
     /// OK with a range the document lacks keeps the dialog open with the reason, writes nothing and
     /// remembers nothing.
     #[test]
@@ -947,7 +995,7 @@ mod tests {
     fn save_as_svg_from_a_save_panel_passes_only_the_options() {
         let (mut app, written) = app();
         start(&mut app, Mode::Save, "/tmp/panel.svg", false);
-        let o = written_options(Mode::Save, &fields(&app));
+        let o = written_options(&app.session, Mode::Save, &fields(&app)).unwrap();
         let keys = o.as_object().unwrap();
         assert!(UI_KEYS.iter().all(|k| !keys.contains_key(*k)) && keys.keys().all(|k| !k.starts_with("__")), "{o}");
         try_confirm(&mut app).unwrap_or_else(|e| panic!("{e}"));

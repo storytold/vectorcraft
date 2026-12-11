@@ -9639,6 +9639,8 @@ Save, Save As, and Save a Copy retain physical dimensions for plain Standard imp
 is enabled. Native-restored SVGs keep their bare document units unless output units are selected or
 Preserve Editing is disabled. Explicit output units and Responsive override the defaults.
 
+For SVG saves, Show Code and Show in Browser use the output units resolved by the save command.
+
 ## SVG interactivity
 
 The SVG Interactivity panel (`window.panel {panel: "svgInteractivity"}`) reads `svgInteractivity.info {ids?}`:
