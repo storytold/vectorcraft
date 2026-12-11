@@ -1627,6 +1627,54 @@ fn isolation_bar_surface(bar: &mut Shown) -> egui::Pos2 {
     egui::pos2(path.rect.right() - 8.0, path.center().y)
 }
 
+/// An empty part of the isolation bar owns the click even when the document canvas is underneath.
+#[test]
+fn empty_isolation_bar_exits_without_clicking_through_to_the_canvas() {
+    use vectorcraft_doc::NodeId;
+
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 420})).unwrap();
+    let art = app.run("shape.rectangle", json!({"x": 90, "y": 130, "width": 170, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    let clip = app.run("shape.rectangle", json!({"x": 105, "y": 140, "width": 130, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [art, clip]})).unwrap();
+    let group = app.run("object.clippingMask.make", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    app.run("object.isolate", json!({"id": group})).unwrap();
+    app.run("select.set", json!({"ids": [art]})).unwrap();
+
+    let mut shown = Shown::new(app, egui::vec2(1200.0, 700.0), crate::VectorcraftApp::canvas_area);
+    shown.settle();
+    let canvas = shown.app().canvas_view().unwrap();
+    // Inside the artboard, above and to the right of the clip group and clear of the scroll bars.
+    let empty_canvas = canvas.to_screen(craft_geom::Point::new(350.0, 65.0));
+    assert!(canvas.rect.shrink(16.0).contains(empty_canvas), "the blank document point must be in the canvas interior");
+    {
+        let app = shown.app();
+        let doc = app.session.active().unwrap();
+        assert_eq!((doc.isolation, doc.selection.objects.as_slice()), (Some(NodeId(group)), [NodeId(art)].as_slice()));
+    }
+
+    shown.click_at(empty_canvas);
+    {
+        let app = shown.app();
+        let doc = app.session.active().unwrap();
+        assert_eq!(doc.isolation, Some(NodeId(group)));
+        assert!(doc.selection.objects.is_empty(), "a blank click on the canvas deselects");
+    }
+
+    shown.app().run("select.set", json!({"ids": [art]})).unwrap();
+    shown.settle();
+    let path = shown.named("Isolation path");
+    // The short crumbs are at the start of a row that fills the bar. Click its empty middle.
+    let empty_bar = path.center();
+    assert!(canvas.rect.contains(empty_bar) && empty_canvas.y > path.rect.bottom(), "the bar overlays the canvas above the blank point");
+    shown.click_at(empty_bar);
+    let app = shown.app();
+    let doc = app.session.active().unwrap();
+    assert_eq!(doc.isolation, None, "the bar exits isolation in the full canvas");
+    assert_eq!(doc.selection.objects, vec![NodeId(group)], "leaving selects the clipping group");
+}
+
 /// The names of the isolation bar's controls in the latest frame that screen readers read with `role`, sorted.
 fn isolation_names(bar: &Shown, role: Role) -> Vec<String> {
     let tree = bar.tree();
