@@ -3762,7 +3762,8 @@ fn the_control_bar_transparency_popover_lays_its_panel_out_across_the_body() {
     app.run("select.set", json!({ "ids": [id] })).unwrap();
     let mut bar = control_shown(app);
     bar.room(egui::vec2(2400.0, 700.0)).settle();
-    bar.click("Opacity:").settle();
+    let opacity_link = caption(&bar, "Opacity:").expect("Opacity: link");
+    bar.click_on(&opacity_link).settle();
     let shapes = bar.fixture.frame_clipped_shapes();
     let control =
         |name, role| bar.fixture.by_role(role).into_iter().find(|t| bar.tree().name_of(t.node) == Some(name)).expect("the panel control has bounds");
