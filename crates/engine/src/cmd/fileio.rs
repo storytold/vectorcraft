@@ -106,7 +106,7 @@ pub(crate) use native::preview_png;
 pub(crate) use native::small_preview_png;
 pub use native::with_compression_pref;
 pub(crate) use pdfimport::opened_page_document;
-pub use pdfimport::{LoadOptions, page_document, pages_can_link};
+pub use pdfimport::{LoadOptions, carries_copy, page_document, pages_can_link};
 pub(crate) use psdlayers::import_active as psd_layers;
 pub use psdlayers::{LAYER_WARNINGS as PSD_LAYER_WARNINGS, MERGED_WARNING as PSD_MERGED_WARNING, PsdInfo, info as psd_info};
 pub(crate) use psdslices::over as psd_slices;
