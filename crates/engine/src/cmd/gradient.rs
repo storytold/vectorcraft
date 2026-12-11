@@ -355,6 +355,8 @@ pub struct StopOwner {
     /// The object whose paint the active proxy shows: a Live Paint group without faces (or edges)
     /// first in the selection shows the next object's.
     source: Option<NodeId>,
+    /// A frame and its glyphs share a node ID, but their stops are unrelated.
+    frame: bool,
     part: bool,
     fill: bool,
     item: Option<usize>,
@@ -365,10 +367,14 @@ pub struct StopOwner {
 impl StopOwner {
     pub(crate) fn of(s: &Session) -> Self {
         let st = s.active();
+        let source = s.proxy_source(!s.fill_active);
         Self {
             doc: st.map(|d| d.uid),
             object: st.and_then(|d| d.selection.objects.first().copied()),
-            source: s.proxy_source(!s.fill_active).map(|(n, _)| n.id),
+            frame: source
+                .as_ref()
+                .is_some_and(|(n, row)| row.is_none() && matches!(n.kind, NodeKind::Path { .. }) && s.selected_area_frame_for_paint() == Some(n.id)),
+            source: source.map(|(n, _)| n.id),
             part: st.is_some_and(|d| d.selection.symbol_part.is_some()),
             fill: s.fill_active,
             item: s.appearance_item(),

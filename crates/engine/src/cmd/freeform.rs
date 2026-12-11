@@ -234,29 +234,38 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
     };
     let of = super::appearance::reference_of(s, p, item, cmd)?;
     let shown_at = super::appearance::first_edited(s, item, of, &ids);
+    let frame_target = super::paint::area_frame_target(s, p, item).filter(|id| ids.contains(id));
     edit_items(s, &ids, item, of, cmd, "Gradient", !stroke, |n, index| {
-        if index.is_none()
-            && let NodeKind::Text(t) = &mut n.kind
-        {
-            let (xf, lb) = (t.xf, t.local_bounds());
-            if xf.determinant().abs() < 1e-12 {
-                return Err(bad(cmd, "the type object is flattened to nothing"));
+        super::paint::on_area_frame(n, frame_target, |n| {
+            if index.is_none()
+                && let NodeKind::Text(t) = &mut n.kind
+            {
+                let (xf, lb) = (t.xf, t.local_bounds());
+                if xf.determinant().abs() < 1e-12 {
+                    return Err(bad(cmd, "the type object is flattened to nothing"));
+                }
+                for r in &mut t.runs {
+                    let (paint, b) = run_paint_mut(r, stroke, lb);
+                    apply(paint, b, xf)?;
+                }
+                return Ok(());
             }
-            for r in &mut t.runs {
-                let (paint, b) = run_paint_mut(r, stroke, lb);
-                apply(paint, b, xf)?;
-            }
-            return Ok(());
-        }
-        let b = item_paint_bounds(n, index, !stroke).ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
-        let paint =
-            if stroke { n.appearance.stroke_at_mut(index).map(|l| &mut l.paint) } else { n.appearance.fill_at_mut(index).map(|l| &mut l.paint) };
-        apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, b, Affine::IDENTITY)
+            let b = item_paint_bounds(n, index, !stroke).ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
+            let paint =
+                if stroke { n.appearance.stroke_at_mut(index).map(|l| &mut l.paint) } else { n.appearance.fill_at_mut(index).map(|l| &mut l.paint) };
+            apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, b, Affine::IDENTITY)
+        })
     })?;
+    if frame_target.is_some() {
+        s.keep_area_frame_paint_pick();
+    }
     let r = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
     // The edited gradient is the last one used (`paint.lastGradient`).
     let shown = shown_at.and_then(|(id, item)| {
-        s.doc().ok()?.doc.node(id).map(|n| super::paint::proxy_paint(n, stroke, item.resolve(&n.appearance, !stroke, cmd).ok().flatten()))
+        let node = s.doc().ok()?.doc.node(id)?;
+        let frame = if frame_target == Some(id) { node.area_frame_art() } else { None };
+        let n = frame.as_ref().unwrap_or(node);
+        Some(super::paint::proxy_paint(n, stroke, item.resolve(&n.appearance, !stroke, cmd).ok().flatten()))
     });
     if let Some(p) = shown {
         s.remember_paint(&p);

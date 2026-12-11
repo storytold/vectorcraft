@@ -142,7 +142,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     }
     // Type, as its painted outlines that its effects reshape as an export evaluates them.
     if matches!(cur.kind, NodeKind::Text(_))
-        && let Some(mut o) = crate::outline_text(cur)
+        && let Some(mut o) = crate::reshape::outline_text_glyphs(cur)
     {
         o.visible = n.visible;
         o.appearance.effects = n.appearance.effects.clone();

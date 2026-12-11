@@ -667,3 +667,94 @@ fn transforms_move_frame_paint_in_document_space_and_respect_the_stroke_flag() {
         assert_eq!(stroke.width, if enabled { weight * 2.0 } else { weight });
     }
 }
+
+#[test]
+fn replay_keeps_frame_paint_separate_from_character_paint() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let runs = text(&s, id).runs;
+    let start = s.journal.len();
+    s.begin_interaction("Frame color").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.commit_interaction().unwrap();
+    let entries = s.journal_for_action(start);
+    let (cmd, params) = entries.iter().find(|(cmd, _)| cmd == "paint.setFill").unwrap();
+    assert_eq!(params["areaFrame"], true);
+
+    // Playback has no edge pick, and the selected frame can be in another document.
+    let mut other = session();
+    let target = area(&mut other, 40.0, 40.0, 160.0, 100.0, "Other area text");
+    let before = text(&other, target).runs;
+    sel(&mut other, &[target]);
+    other.replay(cmd, params).unwrap();
+    assert_eq!(text(&other, target).runs, before);
+    let paint = other.doc().unwrap().doc.node(target).unwrap().area_frame_art().unwrap().appearance.fill_paint();
+    assert_eq!(paint, s.doc().unwrap().doc.node(id).unwrap().area_frame_art().unwrap().appearance.fill_paint());
+
+    // Older, unmarked actions still paint the characters even if an edge is currently picked.
+    s.replay(cmd, &json!({"color": "#0000ff"})).unwrap();
+    assert_ne!(text(&s, id).runs, runs);
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().area_frame_art().unwrap().appearance.fill_paint(), paint);
+}
+
+#[test]
+fn freeform_points_change_the_picked_frame_and_keep_the_pick() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let runs = text(&s, id).runs;
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "freeform"})).unwrap();
+    let at = Point::new(80.0, 90.0);
+    s.execute("paint.freeform.setPoint", &json!({"stroke": false, "index": 0, "at": [at.x, at.y]})).unwrap();
+    assert_eq!(s.proxy_freeform(false).unwrap().0.points[0].at, at);
+    assert_eq!(text(&s, id).runs, runs);
+    assert_eq!(s.selected_area_frame_for_paint(), Some(id));
+}
+
+#[test]
+fn a_frame_gradient_stop_does_not_follow_the_character_gradient() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    s.execute("paint.editGradient", &json!({"id": id.0, "stroke": false, "kind": "linear", "angle": 30})).unwrap();
+    let edge = Point::new(120.0, 140.0);
+    drag(&mut s, "directSelection", edge, edge);
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear"})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    assert_eq!(s.selected_stop(), Some(0));
+    s.execute("object.move", &json!({"dx": 10})).unwrap();
+    assert_eq!(s.selected_area_frame_for_paint(), None);
+    assert!(matches!(s.proxy_paints().0, vectorcraft_color::Paint::Gradient(_)), "the characters also have a gradient");
+    assert_eq!(s.selected_stop(), None, "a newly shown character gradient has no selected stop");
+}
+
+#[test]
+fn create_outlines_keeps_the_area_frame_as_separate_painted_art() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let frame = s.doc().unwrap().doc.node(id).unwrap().area_frame_art().unwrap();
+    let result = s.execute("type.createOutlines", &json!({})).unwrap();
+    let group = NodeId(result["ids"][0].as_u64().unwrap());
+    let children = s.doc().unwrap().doc.node(group).unwrap().children().unwrap();
+    let first = &children[0];
+    assert!(children.len() > 1, "the group still has glyph artwork");
+    assert_ne!(first.id, id, "the frame path gets its own document ID");
+    assert_eq!(first.path_data(), frame.path_data());
+    assert_eq!(first.appearance, frame.appearance);
+}
+
+#[test]
+fn text_clipping_does_not_keep_the_painted_area_frame() {
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 200, "height": 160})).unwrap());
+    let id = pick_painted_frame(&mut s);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [id.0], "item": null, "params": {"moveH": 20}})).unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    let (clip, _) = vectorcraft_render::effects::reshaped_clip_outline(n).unwrap().unwrap();
+    use craft_geom::Shape;
+    assert!(clip.bounding_box().width() < frame(&s, id).width(), "a text clip still follows the glyphs");
+    sel(&mut s, &[art, id]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    assert!(s.doc().unwrap().doc.node(id).unwrap().extras().area_frame_appearance.is_none());
+    sel(&mut s, &[group]);
+    s.execute("object.clippingMask.release", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).unwrap().extras().area_frame_appearance.is_none(), "releasing the mask does not bring frame color back");
+}
