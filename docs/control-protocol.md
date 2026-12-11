@@ -549,8 +549,10 @@ there. The same menu's Add Command submenu searches the Command Palette's result
 `toolbar.addCommand {command, toolbar, at}` moves one to place `at` among the command buttons (Move Up and Move Down
 in the button's context menu), and `toolbar.removeCommand {command, toolbar}` takes one off (Remove Command in the
 menu, Remove from Toolbar in the context menu). `command` is a palette result's id: a command's id, or
-`plugin:<id>`, `effect:<id>` or `panel:<id>`. A click on the button runs what the command's menu item runs, and the
-button is dimmed while that item is. A missing `toolbar` is an error for both and changes nothing. For
+`plugin:<id>`, `effect:<id>` or `panel:<id>`; or a menu bar item's, which the menu's Add Menu Item submenu adds: a
+command's id, a space and the item's params as JSON with no spaces (`object.align {"horizontal":"left"}`), or `menu:`
+and the English menu path of an item that is not built yet. A click on the button runs what the command's menu item
+runs, and the button is dimmed while that item is, and pressed while it is checked. A missing `toolbar` is an error for both and changes nothing. For
 `toolbar.addCommand`, an unknown command, a tool, a command that needs params a click does not give
 (`toolbar.addTool`) or a place past the end is also an error and changes nothing. `toolbar.removeCommand` with a
 command the toolbar has no button for, a tool's id included, is not an error: it answers with the toolbar's command
