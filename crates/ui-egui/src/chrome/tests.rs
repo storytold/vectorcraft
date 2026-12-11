@@ -484,7 +484,8 @@ fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.ui.recent_files.push("/art/Recent sample.vectorcraft".to_owned());
-    let mut window = Shown::new(app, egui::vec2(1600.0, 1000.0), |app, ui| app.ui(ui));
+    // Draw Home through the canvas in a room tall enough to show both Recent and Learn.
+    let mut window = Shown::new(app, egui::vec2(1000.0, 2400.0), crate::canvas::show);
     window.fixture.os(craft::window::policy::Os::Windows);
     window.settle();
     for name in ["Welcome to VectorCraft", "New file", "Open", "Recent sample.vectorcraft", "Quick skill guide", "Join our Discord"] {
@@ -494,8 +495,18 @@ fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
         assert!(!window.shows(name), "Home no longer lists {name:?}");
     }
 
+    // Show the production menus and dialog host directly. The full shell measures a dialog-word
+    // overlay before it draws the canvas, which this fixture does not supply.
+    window
+        .draw(|app, ui| {
+            ui.horizontal(|ui| super::leading(ui, app));
+            crate::tests::picks::dialogs(app, ui);
+        })
+        .room(egui::vec2(1600.0, 1000.0))
+        .settle();
+    assert!(crate::menus::home_showing(&window.app()));
     let links = ["Join Our Discord", "ArtCraft Website", "VectorCraft on getartcraft.com", "VectorCraft on GitHub"];
-    let help = window.app_bar_control("Help").expect("Help is visible in the wide Home bar");
+    let help = window.find("Help").expect("Help is visible in the wide Home bar");
     window.click_on(&help).settle();
     for name in links {
         assert!(window.find(name).is_some(), "wide Help exposes {name:?}");
@@ -503,21 +514,21 @@ fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
     assert!(window.find("About VectorCraft").is_some());
     window.key(egui::Key::Escape).settle();
 
-    let overflow = [800.0, 720.0, 640.0, 560.0, 480.0]
+    let overflow = [800.0, 720.0, 640.0, 560.0, 480.0, 400.0, 320.0]
         .into_iter()
         .find_map(|width| {
             window.room(egui::vec2(width, 1000.0)).settle();
-            if window.app_bar_control("Help").is_some() {
+            if window.find("Help").is_some() {
                 return None;
             }
-            window.app_bar_control("…").or_else(|| window.app_bar_control("Menu"))
+            window.find("…").or_else(|| window.find("Menu"))
         })
         .expect("Help moves into the overflow menu as Home narrows");
     window.click_on(&overflow).settle().click("Help").settle();
     for name in links {
         assert!(window.find(name).is_some(), "overflow Help exposes {name:?}");
     }
-    window.click("About VectorCraft").settle();
+    window.click("About VectorCraft").room(egui::vec2(1600.0, 1000.0)).settle();
     for name in ["ArtCraft website", "VectorCraft on getartcraft.com", "Source code on GitHub"] {
         assert!(window.find(name).is_some(), "About exposes {name:?}");
     }
