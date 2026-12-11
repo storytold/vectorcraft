@@ -314,6 +314,11 @@ impl NewArt {
         n.extras_mut().graphic_style = style.map(|i| d.graphic_style_id(i));
     }
 
+    /// The opacity and blend mode a new object takes from this look ([`NewArt::apply`]).
+    pub(crate) fn transparency(&self) -> (f32, BlendMode) {
+        (self.opacity, self.blend)
+    }
+
     /// The index in `d` of the graphic style this look links to: its style, while the style's
     /// fills, strokes, effects, opacity and blend mode are still the ones this look has.
     pub(crate) fn linked_style(&self, d: &Document) -> Option<usize> {

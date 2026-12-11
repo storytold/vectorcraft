@@ -1238,6 +1238,112 @@ fn a_pick_for_a_fill_of_none_is_measured_against_the_background() {
     assert_eq!(backdrop.against_hex(), "#ff0000");
 }
 
+/// A selected black square at (50, 50)–(150, 150) over the artboard's white.
+fn black_square() -> Session {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s
+}
+
+/// The answer for `s`'s selection matches the gray the canvas draws for black lightened by half.
+fn measures_the_lightened_black(s: &mut Session, what: &str) {
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    let (p, drawn) = canvas_ratio(s, &r);
+    assert!(p[0] > 120 && p[0] < 135, "{what}: the canvas draws the black lightened to gray: {p:?}");
+    let gray = vectorcraft_color::wcag::contrast_ratio([0.5; 3], [1.0; 3]);
+    assert!((ratio(&r) - drawn).abs() < 0.05 && (ratio(&r) - gray).abs() < 0.05, "{what}: {r} against {drawn}");
+}
+
+/// A live color adjustment on the object, on its fill row or on a group around it recolors the
+/// color the canvas draws, and the answer measures that color.
+#[test]
+fn live_color_adjustments_recolor_the_measured_color() {
+    let lighter = json!({"effect": "adjust.hueSaturation", "params": {"lightness": 50}});
+    let mut s = black_square();
+    s.execute("effect.apply", &lighter).unwrap();
+    measures_the_lightened_black(&mut s, "the object's own");
+    let mut s = black_square();
+    let mut row = lighter.clone();
+    row["item"] = json!(fill_index(&s));
+    s.execute("effect.apply", &row).unwrap();
+    measures_the_lightened_black(&mut s, "the fill row's");
+    let mut s = black_square();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("effect.apply", &lighter).unwrap();
+    measures_the_lightened_black(&mut s, "the group's");
+    // A given color is measured as it is.
+    let given = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap();
+    assert!((ratio(&given) - 21.0).abs() < 1e-3, "{given}");
+}
+
+/// Each level's adjustments recolor the color on their own, which keeps its color model between
+/// them: a Gray fill colorized red on its row stays gray, so a hue shift on the object leaves it.
+#[test]
+fn each_levels_adjustments_keep_the_colors_model() {
+    let mut s = black_square();
+    s.execute("paint.setFill", &json!({"color": {"gray": 50}})).unwrap();
+    let colorize = json!({"colorize": true, "hue": 0, "saturation": 100});
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": colorize, "item": fill_index(&s)})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    let (p, drawn) = canvas_ratio(&s, &r);
+    assert!(p[0] == p[1] && p[1] == p[2], "the canvas draws a gray: {p:?}");
+    assert!((ratio(&r) - drawn).abs() < 0.05, "{r} against {drawn}");
+}
+
+/// A Duotone that skips spot colors leaves a fill linked to a spot swatch as it is, on the canvas and
+/// in the answer.
+#[test]
+fn a_duotone_that_skips_spot_colors_leaves_a_spot_fill_as_it_is() {
+    let mut s = black_square();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#000080", "spot": true})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    let duotone = json!({"tones": [{"color": "#ffffff"}], "skipSpot": true});
+    s.execute("effect.apply", &json!({"effect": "addon.color.duotone", "params": duotone})).unwrap();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    let (p, drawn) = canvas_ratio(&s, &r);
+    assert!(p[2] > 100 && p[0] < 30, "the canvas draws the spot color: {p:?}");
+    assert!((ratio(&r) - drawn).abs() < 0.05, "{r} against {drawn}");
+}
+
+/// Selected objects that share a color but recolor it with different live adjustments have no one
+/// answer.
+#[test]
+fn objects_with_different_color_adjustments_have_no_one_answer() {
+    let mut s = black_square();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"lightness": 50}})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let e = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap_err().to_string();
+    assert!(e.contains("the selected objects' colors differ: give `color`"), "{e}");
+}
+
+/// With nothing selected, the proxy's color is the one new art is painted with, and it is measured
+/// as new art would draw it: at the new art's opacity, inside the layer it would go into.
+#[test]
+fn with_nothing_selected_the_color_is_drawn_as_new_art() {
+    let mut s = session();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let plain = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!((ratio(&plain) - 21.0).abs() < 1e-3, "{plain}");
+    s.paint.opacity = 0.5;
+    // Without a look of its own, new art is drawn plain, whatever opacity is stored.
+    let stored = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!((ratio(&stored) - 21.0).abs() < 1e-3, "{stored}");
+    s.paint.appearance = Some(s.new_art());
+    let half = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    let gray = vectorcraft_color::wcag::contrast_ratio([0.5; 3], [1.0; 3]);
+    assert!((ratio(&half) - gray).abs() < 1e-3, "new art draws the black at 50 %: {half}");
+    let layer = s.doc().unwrap().current_layer().unwrap();
+    s.execute("transparency.set", &json!({"ids": [layer.0], "opacity": 50})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let quarter = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    let light = vectorcraft_color::wcag::contrast_ratio([0.75; 3], [1.0; 3]);
+    assert!((ratio(&quarter) - light).abs() < 1e-3, "the 50 % layer draws it at 25 %: {quarter}");
+}
+
 #[test]
 fn for_takes_only_the_three_categories() {
     let mut s = Session::new();

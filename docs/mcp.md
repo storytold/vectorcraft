@@ -1435,7 +1435,12 @@ fill or stroke row's, the object's and those of its groups and layer, innermost 
 the art below it inside the object, groups and layer around it, the object's rows below its row included, or with
 the background when `against` or `opacity` is given;
 inside an object, group or layer that isolates its blending, the modes blend only with the art it holds);
-`opacity` (0 to 100) replaces that opacity. A given `color` is drawn in Normal mode, at `opacity` or fully opaque.
+`opacity` (0 to 100) replaces that opacity. The live color adjustments (Effect › Color Adjustments and the Color
+Effects) of the fill or stroke row, the object, and its groups and layer recolor the color first, innermost first, as
+the canvas draws it, and `fix` answers a color that meets the level once they recolor it. With nothing selected, the
+proxy shows the paint new art takes, and the color is drawn as a new path drawn now would draw it: with new art's
+appearance (its row's opacity, blend mode and adjustments), opacity and blend mode, inside the group or layer it would
+go into. A given `color` is drawn in Normal mode, at `opacity` or fully opaque, without adjustments.
 While the active tool paints with the proxy's color (the Live Paint Bucket, the Shape Builder's fill), that color is
 drawn the same way, and the selected objects' opacities and blend modes do not apply.
 `against` takes a color, or `"below"` (the default, also for `null`): the color VectorCraft draws at the center of the
@@ -1443,8 +1448,8 @@ selection's bounds with the selected objects hidden, as the canvas shows it (loc
 images included; template layers and guides left out, as exports leave them out; the artboard's white where nothing
 is drawn); a picked object of a dynamic symbol instance hides only itself, and the color is read at its own center.
 These are errors: `"below"` with nothing selected; a "?" proxy (hidden objects count there, as in the Color panel);
-selected objects that draw one color with different blend modes, or at different opacities without `opacity` (with
-`"below"`, also in different groups or layers that are translucent, have a blend mode or isolate their blending, or
+selected objects that draw one color with different blend modes or live color adjustments, or at different opacities
+without `opacity` (with `"below"`, also in different groups or layers that are translucent, have a blend mode or isolate their blending, or
 with a translucent or blending row over different shown rows below it, or over a shown row that blends in objects
 that differ in isolating their blending), where hidden objects do not count, and the
 error names `opacity` when giving it settles the difference; a proxy of None, a pattern or a hidden row without `color`; and without `color`, a

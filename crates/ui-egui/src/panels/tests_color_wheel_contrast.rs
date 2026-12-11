@@ -191,6 +191,22 @@ fn the_row_follows_the_default_fill_with_nothing_selected() {
     assert!(shows(&p, "1.00:1"), "white on the pinned white");
 }
 
+/// With nothing selected the row follows a change of new art's opacity too, which leaves the paint
+/// and the document's revision as they are.
+#[test]
+fn the_row_follows_new_arts_opacity_with_nothing_selected() {
+    let mut app = app("#000000");
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("ui.colorWheel", json!({"contrastBackground": "#ffffff"})).unwrap();
+    app.session.paint.appearance = Some(app.session.new_art());
+    let mut p = Panel::new(app);
+    assert!(shows(&p, "21.00:1"));
+    p.app_mut().session.paint.opacity = 0.5;
+    p.fx.idle(2);
+    assert!(shows(&p, "3.97:1"), "black at 50 % on the pinned white");
+}
+
 /// During a drag on the wheel every preview raises the document's revision, and the row asks again
 /// for the ratio, whose answer gives the chip: the background is not read on its own as well.
 #[test]
