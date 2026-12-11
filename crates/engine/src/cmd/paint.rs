@@ -103,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transparency",
             ["Window", "Transparency"],
             None,
-            "{ids?|id?, opacity?: 0..100, blend?: name, isolate?, knockout?: \"on\"|\"off\"|\"neutral\"|bool (true = on, false = neutral), knockoutShape?: bool, item?: appearance item index|null, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} for `ids`, the selection, or the object whose opacity mask is being edited; opacity and blend go to the targeted fill/stroke item (omitted: the Appearance panel's active item, else the objects; when every target is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso, those points take the opacity themselves). With an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, opacity and blend change that object for this instance only (isolate, knockout, knockoutShape, aligned and target are refused). On a path directly in a graph series (for a fill or stroke item, a series group's id stands for those paths), the graph also stores the opacity and blend mode of the object and of the topmost visible fill and stroke, and on a series group without an item, the group's own opacity, blend mode, isolate, knockout and knockoutShape (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (for a fill or stroke item, a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `item` needs `aligned` and is a row of the backmost one), the graph stores that object's opacity and blend mode for every label or line of its kind, and with `item` its topmost visible fill and stroke rows too",
+            "{ids?|id?, opacity?: 0..100, blend?: name, isolate?, knockout?: \"on\"|\"off\"|\"neutral\"|bool (true = on, false = neutral), knockoutShape?: bool, item?: appearance item index|null, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} for `ids`, the selection, or the object whose opacity mask is being edited; opacity and blend go to the targeted fill/stroke item (omitted: the Appearance panel's active item, else the objects; when every target is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso, those points take the opacity themselves). With only type paths selected and no ids or id, an explicit or active item is required: only opacity and blend of that row are supported, matched by kind and rank in paint order from the first listed type path, skipping paths without that row; a missing first row, object transparency, object-only keys and target contents are refused. With an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, opacity and blend change that object for this instance only (isolate, knockout, knockoutShape, aligned and target are refused). On a path directly in a graph series (for a fill or stroke item, a series group's id stands for those paths), the graph also stores the opacity and blend mode of the object and of the topmost visible fill and stroke, and on a series group without an item, the group's own opacity, blend mode, isolate, knockout and knockoutShape (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (for a fill or stroke item, a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `item` needs `aligned` and is a row of the backmost one), the graph stores that object's opacity and blend mode for every label or line of its kind, and with `item` its topmost visible fill and stroke rows too",
             has_doc,
             transparency
         ),
@@ -282,7 +282,7 @@ impl Session {
     /// the Type tool has characters selected, and when only type
     /// characters, objects without that item or the art of graph designs in a graph series are
     /// selected.
-    /// Selected type paths read the active row when it applies to every target, else the top row of that kind.
+    /// Selected type paths read the first path's active row when it has that kind, else the top row of that kind.
     pub fn proxy_opacity(&self, stroke: bool) -> Option<f32> {
         let st = self.active()?;
         // Such a tool takes a fill or stroke chosen as the color it paints with, and the selection
@@ -296,7 +296,8 @@ impl Session {
         }
         // Selected type paths: the first one that has that fill or stroke.
         if st.selection.is_type_paths() {
-            let item = super::typepath::item(self, &json!({}), &st.selection.objects, !stroke, "paint").ok()?;
+            let first = super::typepath::shape_of(st.doc.node(*st.selection.objects.first()?)?)?;
+            let item = self.appearance_item().filter(|i| first.appearance.item_of_kind(Some(*i), !stroke).is_some());
             return st
                 .selection
                 .objects
@@ -2288,8 +2289,33 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
     Ok(r)
 }
 
+/// Set object or row transparency. With selected type paths and no ids, only opacity and blend
+/// on an explicit or active row are supported; matching rows change together in one undo step.
 fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "transparency.set";
+    if !super::typepath::targets(s, p)?.is_empty() {
+        for key in p.as_object().into_iter().flat_map(|p| p.keys()) {
+            if !matches!(key.as_str(), "item" | "opacity" | "blend" | "aligned" | "target") {
+                return Err(bad(C, format!("`{key}` is not supported on a selected type path row; give ids to edit the type object")));
+            }
+        }
+        if super::appearance::targets_contents(p)? {
+            return Err(bad(C, "`target: contents` is not supported on selected type paths; give ids to edit the type object"));
+        }
+        let ItemTarget::Item { index, .. } = item_target(s, p, C)? else {
+            return Err(bad(C, "select a type path fill or stroke row or give `item`; give ids to edit the type object's own transparency"));
+        };
+        check_numbers(p, &["opacity"], C)?;
+        if let Some(b) = p.get("blend")
+            && b.as_str().and_then(BlendMode::parse).is_none()
+        {
+            return Err(bad(C, format!("unknown blend mode {b}")));
+        }
+        if p.get("opacity").is_none() && p.get("blend").is_none() {
+            return Err(bad(C, "give opacity or blend"));
+        }
+        return super::appearance::set_item(s, &json!({"index": index, "opacity": p.get("opacity"), "blend": p.get("blend")}));
+    }
     // An object of a dynamic symbol instance's art selected with Direct Selection: opacity and
     // blend change that object for this instance only. Isolate, knockout and Appearance `item` /
     // `target` stay refused here (they act on the instance or a stack row).

@@ -998,10 +998,16 @@ perspective and other objects. While only type paths are selected, `paint.setFil
 `paint.swap`, `paint.default`, `paint.invert`, `paint.complement`, `paint.editGradient`, `paint.setGradientGeom`,
 `stroke.set`, `stroke.weightUp` and `stroke.weightDown` without `ids` paint the type path's own fill and stroke and
 leave the characters as they are; `item` names a fill or stroke of the type path, and `paint.proxies` and the Stroke
-panel show its paint and stroke. A click or a marquee on a type path's visible fill or stroke reaches the type. The Appearance panel lists it as Path
-with its fill and stroke rows, which `appearance.setItem` edits; the other `appearance.*` commands without `ids` are
-refused while type paths are selected. Create Outlines keeps a painted type path as a path behind the outlined
-characters. The type path draws behind the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai`
+panel show its paint and stroke. A click or a marquee on a type path's visible fill or stroke reaches the type. The
+Appearance panel lists it as Path with its fill and stroke rows, which `appearance.setItem` edits. Its `index` names
+the first listed type path's row; each other type path edits the row of the same kind and rank in paint order, and a
+type path without that row is skipped. A missing first row is an error. `transparency.set` without `ids` or `id`
+edits only that row's `opacity` and `blend`, using `item` or the Appearance panel's active row and the same row
+matching, and the proxies and the Transparency panel read the type path's row. Object transparency (no row or `item:
+null`), object-only keys such as `isolate`, `knockout` and `knockoutShape`, and `target: "contents"` are refused; give
+the type object's id to edit its own transparency. Other `appearance.*` commands without `ids` are refused while type
+paths are selected. Create Outlines keeps a painted type path as a path behind the outlined characters. The type path
+draws behind the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai`
 files write and read a solid fill and a plain stroke on the text object's frame or path, and write other fills and
 strokes as a path behind the type; the editing data of other `.ai` files leaves them out, with a warning. Selecting
 anything else ends the type path selection.

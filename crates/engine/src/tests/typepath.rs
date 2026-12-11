@@ -539,3 +539,112 @@ fn weight_steps_edit_only_type_paths_in_one_undo_step() {
     s.execute("stroke.weightDown", &json!({})).unwrap();
     assert_eq!(undo_len(&s), n, "the minimum weight records no change");
 }
+
+/// Row transparency changes only the selected type path's paint, with one undo step and no step
+/// for an unchanged row; the active-row readers report that row's values.
+#[test]
+fn transparency_edits_the_type_path_row_and_preserves_the_type() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 75})).unwrap();
+    let original = text(&s, id);
+    let object = s.doc().unwrap().doc.node(id).unwrap().clone();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let before = type_path(&s, id);
+    let n = undo_len(&s);
+    let params = json!({"item": 0, "opacity": 40, "blend": "Multiply"});
+    s.execute("transparency.set", &params).unwrap();
+    assert_eq!(undo_len(&s), n + 1);
+    let ap = type_path(&s, id);
+    assert_eq!(ap.fill().unwrap().opacity, 0.4);
+    assert_eq!(ap.fill().unwrap().blend, vectorcraft_color::BlendMode::Multiply);
+    assert_eq!(text(&s, id).runs, original.runs);
+    let after = s.doc().unwrap().doc.node(id).unwrap();
+    assert_eq!(after.opacity, object.opacity);
+    assert_eq!(after.appearance, object.appearance);
+    s.execute("transparency.set", &params).unwrap();
+    assert_eq!(undo_len(&s), n + 1, "an unchanged row records no undo step");
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert_eq!(s.appearance_item_transparency(), Some((0.4, vectorcraft_color::BlendMode::Multiply)));
+    assert_eq!(s.proxy_opacity(false), Some(0.4));
+    s.execute("transparency.set", &json!({"opacity": 40, "blend": "Multiply"})).unwrap();
+    assert_eq!(undo_len(&s), n + 1, "the active row is the same target");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(type_path(&s, id), before);
+}
+
+/// Type path row edits refuse object transparency and object-only keys without changing paint or
+/// recording undo history, including when a valid row edit accompanies the unsupported key.
+#[test]
+fn type_path_transparency_refuses_object_properties() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let before = type_path(&s, id);
+    let n = undo_len(&s);
+    for params in [
+        json!({"opacity": 20}),
+        json!({"item": null, "opacity": 20}),
+        json!({"item": 0, "opacity": 20, "isolate": true}),
+        json!({"item": 0, "opacity": 20, "knockout": "on"}),
+        json!({"item": 0, "opacity": 20, "knockoutShape": true}),
+        json!({"item": 0, "opacity": 20, "target": "contents"}),
+        json!({"item": 0, "opacity": 20, "visible": false}),
+    ] {
+        let err = s.execute("transparency.set", &params).unwrap_err().to_string();
+        assert!(err.contains("type path"), "{params}: {err}");
+        assert_eq!(type_path(&s, id), before);
+        assert_eq!(undo_len(&s), n);
+    }
+}
+
+/// Mixed type path stacks match rows by kind and rank, skip absent fills, and edit strokes at
+/// different indices together for appearance and transparency commands.
+#[test]
+fn type_path_rows_match_across_different_stacks() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [b.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffff00"})).unwrap();
+    let b_stroke = type_path(&s, b).stroke().unwrap().clone();
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    let n = undo_len(&s);
+    s.execute("appearance.setItem", &json!({"index": 0, "color": "#00ff00"})).unwrap();
+    assert_eq!(type_path(&s, a).fill_paint(), solid("#00ff00"));
+    assert_eq!(type_path(&s, b).stroke(), Some(&b_stroke));
+    assert!(type_path(&s, b).fill().is_none());
+    s.execute("appearance.setItem", &json!({"index": 1, "weight": 7})).unwrap();
+    assert_eq!(undo_len(&s), n + 2, "one step for each command");
+    for id in [a, b] {
+        assert_eq!(type_path(&s, id).stroke_width(), 7.0);
+    }
+    s.execute("transparency.set", &json!({"item": 0, "opacity": 30, "blend": "Screen"})).unwrap();
+    assert_eq!(type_path(&s, a).fill().unwrap().opacity, 0.3);
+    assert_eq!(type_path(&s, b).stroke().unwrap().opacity, b_stroke.opacity);
+    s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 60, "blend": "Multiply"})).unwrap();
+    assert_eq!(undo_len(&s), n + 4);
+    for id in [a, b] {
+        let ap = type_path(&s, id);
+        assert_eq!(ap.stroke().unwrap().opacity, 0.6);
+        assert_eq!(ap.stroke().unwrap().blend, vectorcraft_color::BlendMode::Multiply);
+    }
+    assert_eq!(s.proxy_opacity(true), Some(0.6), "the active stroke is read from the first path");
+    assert_eq!(s.appearance_item_transparency(), Some((0.6, vectorcraft_color::BlendMode::Multiply)));
+    s.execute("transparency.set", &json!({"item": 1, "opacity": 60, "blend": "Multiply"})).unwrap();
+    assert_eq!(undo_len(&s), n + 4, "an explicit matching row also leaves an unchanged stack alone");
+    let n = undo_len(&s);
+    for (cmd, params) in [
+        ("appearance.setItem", json!({"index": 2, "weight": 9})),
+        ("transparency.set", json!({"item": 2, "opacity": 20})),
+    ] {
+        assert!(s.execute(cmd, &params).is_err(), "the first path must have the row");
+        assert_eq!(undo_len(&s), n);
+    }
+}

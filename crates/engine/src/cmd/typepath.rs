@@ -58,6 +58,28 @@ pub(crate) fn item(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str
     Ok(Some(index))
 }
 
+/// Match `index` in the first listed type path to the row of the same kind and rank in each
+/// target's paint order. Targets without that row are omitted; a missing first row is an error
+/// of command `cmd`.
+pub(crate) fn rows(s: &Session, ids: &[NodeId], index: usize, cmd: &str) -> Result<std::collections::HashMap<NodeId, usize>> {
+    let d = &s.doc()?.doc;
+    let first = ids.first().and_then(|id| d.node(*id)).and_then(shape_of);
+    let ap = first.as_ref().map(|n| &n.appearance);
+    let fill = ap
+        .and_then(|ap| ap.items.get(index))
+        .map(|it| it.is_fill())
+        .ok_or_else(|| super::bad(cmd, format!("the first selected type path has no fill or stroke at index {index}")))?;
+    let rank = ap.map_or(0, |ap| ap.items[..index].iter().filter(|it| it.is_fill() == fill).count());
+    Ok(ids
+        .iter()
+        .filter_map(|id| {
+            let n = shape_of(d.node(*id)?)?;
+            let index = n.appearance.items.iter().enumerate().filter(|(_, it)| it.is_fill() == fill).nth(rank)?.0;
+            Some((*id, index))
+        })
+        .collect())
+}
+
 /// The type path of type `n` in document space, `None` for point type and anything else.
 fn outline_of(n: &Node) -> Option<craft_geom::PathData> {
     match &n.kind {
