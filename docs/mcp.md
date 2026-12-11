@@ -2196,8 +2196,9 @@ of a point colored along the stops, of a point `splitLine` adds and of a point `
 of the colors around it (the two stops, the line's two points, or all the points) in the color model those colors
 share, so CMYK stops and points give CMYK points. Points that are all CMYK, Gray, Lab or RGB mix in that model on the
 canvas, in the swatch and Fill and Stroke chips, and in the SVG, PDF, EPS and EMF writers; points in different models
-mix in display RGB (on the canvas in a CMYK document that shows transparency, as the inks of each point). With
-Appearance of Black set to Rich, the canvas mixes points that include pure CMYK black in display RGB. With the
+mix in display RGB (in a CMYK document, on the canvas and in Expand and Create Gradient Mesh, as the inks of each
+point). With Appearance of Black set to Rich, the canvas of an RGB document mixes points that include pure CMYK black in
+display RGB. With the
 Gradient tool on a freeform gradient a click on a point selects it (drag to move it), a click on a line adds a point
 on it, a click elsewhere on the art adds a point (in Lines mode joined to the selected one), and Delete removes the
 selected point:
@@ -2580,6 +2581,9 @@ and `rotate` in `object.transformEach`; `ppi` in `object.rasterize`; `width`, `h
 `artboard.rearrange`. A null is read as a key left out. `object.cropImage` refuses a `rect` that is not an array of
 four numbers, such as a string, with `rect must be [x, y, width, height]`; a null `rect` crops to the artboard, as a
 missing one does.
+
+`object.cropImage`, with `trim` or without, refuses a linked image that shows its preview, such as one whose file is
+missing, with `the linked image shows its preview: embed or relink it first`, and changes nothing.
 
 `object.cropImage {ppi}` sets the cropped image's resolution in pixels per inch: the cut pixels are resampled to it,
 and the image keeps the size of the crop box. A `rect` over the whole image with a new `ppi` only resamples the image.
@@ -4350,7 +4354,8 @@ through `$`:
   step runs, as does such a command among the commands a Batch step (`action.batch`) plays on each file, so an
   action cannot play itself.
   Each step then runs as `vc.run` runs a command: it joins the run's one undo step for each changed document, counts
-  as a host call, and reads and writes files only where the script may. A step that fails is put back and throws an
+  as a host call, and reads and writes files only where the script may. A `document.save`, `file.saveAs`,
+  `file.saveCopy` or `file.saveAsTemplate` step that writes no file fails. A step that fails is put back and throws an
   error that gives the step's place, the action's name and the step's command, and the steps before it stay done; an
   uncaught error later puts them back with the rest of the run. `dialogs` must be `true` or `false` (default
   `false`); no step opens a dialog, so it changes nothing. `app.loadAction` and `app.unloadAction` throw an error
@@ -11358,7 +11363,9 @@ files or data sets, 8 folder levels, 256 steps. `action.batch` refuses `includeS
 `` `stopOnError` must be true or false ``, and `source`, `folder`, `destination`, `destinationFolder`,
 `datasetFileNaming` or `label` given as anything but a string with `` `label` must be a string ``, naming the key.
 It checks them, and that `source` is `folder` or `datasets`, before it makes the destination folder or opens a file.
-A null is read as a key left out. When a step fails on a file or data set, that row's `error` names the step by its
+A null is read as a key left out. A `document.save`, `file.saveAs`, `file.saveCopy` or `file.saveAsTemplate` step that
+writes no file, such as a save without `path` of a document with no file of its own, fails for that file or data set.
+When a step fails on a file or data set, that row's `error` names the step by its
 place in the `commands` sent, from 1, counting the Open steps the batch skips: with `commands` of an Open, an Unlock
 All and an Align, a failed Align gives `` action step 3 (`object.align`) failed: `` and the reason. The batch's own
 opening of a source file, choosing of a data set and destination save, export or close give their errors without a
