@@ -1098,9 +1098,10 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.editGradient";
     // While the active tool paints with the chosen fill or stroke, the gradient it paints with changes; the
     // selection keeps its own.
-    let for_tool = super::paint::tool_gradient_params(s, p, C)?;
+    let explicit = super::paint::explicit_area_frame(s, p, C)?;
+    let for_tool = if explicit.is_none() { super::paint::tool_gradient_params(s, p, C)? } else { None };
     let p = for_tool.as_ref().unwrap_or(p);
-    let item = item_target(s, p, C)?;
+    let item = if explicit.is_some() { ItemTarget::Top } else { item_target(s, p, C)? };
     let stroke = edits_stroke(s, p, item, !s.fill_active, C)?;
     check_switches(p, &["reverse", "dither"], C)?;
     check_numbers(p, &["angle"], C)?;
@@ -1181,7 +1182,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let freeform = str_param(p, "kind").and_then(GradientKind::parse) == Some(GradientKind::Freeform);
     let shown_at = super::appearance::first_edited(s, item, of, &ids);
-    let frame_target = super::paint::area_frame_target(s, p, item).filter(|id| ids.contains(id));
+    let frame_target = super::paint::edited_area_frame(s, p, item, explicit).filter(|id| ids.contains(id));
     let mut stop_changed = false;
     // The objects returned: with a design's art, those with a row equal to the art's.
     let edited = edit_items(s, &ids, item, of, C, "Gradient", !stroke, |n, index| {
@@ -1223,8 +1224,9 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         })
     })?;
     if frame_target.is_some() {
-        s.keep_area_frame_paint_pick();
+        s.note_journal("stroke", json!(stroke));
     }
+    super::paint::finish_area_frame_edit(s, frame_target);
     let answer = json!({"ids": edited.iter().map(|i| i.0).collect::<Vec<_>>()});
     if stop_targets_art && !stop_changed {
         return Ok(answer);

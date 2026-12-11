@@ -259,10 +259,11 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     let change = StrokeChange::parse(p, C)?;
     // The stroke the Live Paint Bucket paints with changes; the selection keeps its own, and its
     // active Appearance row is not a target.
-    let bucket_p = super::paint::tool_color_params(s, p, C, true)?;
+    let explicit = super::paint::explicit_area_frame(s, p, C)?;
+    let bucket_p = if explicit.is_none() { super::paint::tool_color_params(s, p, C, true)? } else { None };
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
-    let item = item_target(s, p, C)?.of_kind(s, false);
+    let item = (if explicit.is_some() { ItemTarget::Top } else { item_target(s, p, C)? }).of_kind(s, false);
     let mut ids = if bucket {
         vec![]
     } else if item == ItemTarget::Top {
@@ -354,7 +355,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     // The objects counted: with a design's art, those with a row equal to the art's. A graph line keeps the weight
     // given to it, also when it already showed it.
     let writes = super::graph::RowWrites { weight: change.weight.is_some(), ..super::graph::RowWrites::NONE };
-    let frame_target = super::paint::area_frame_target(s, p, item).filter(|id| ids.contains(id));
+    let frame_target = super::paint::edited_area_frame(s, p, item, explicit).filter(|id| ids.contains(id));
     let ids = super::appearance::edit_items_writing(s, &ids, item, of, C, "Stroke", false, writes, |n, index| {
         super::paint::on_area_frame(n, frame_target, |n| {
             if index.is_none()
@@ -379,9 +380,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(())
         })
     })?;
-    if frame_target.is_some() {
-        s.keep_area_frame_paint_pick();
-    }
+    super::paint::finish_area_frame_edit(s, frame_target);
     // Commit the new-art template only after the complete request is validated
     // and the selected artwork edit has succeeded.
     if let Some(w) = change.weight
@@ -421,10 +420,11 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     let unit = s.stroke_unit();
     // The weight the Live Paint Bucket paints with changes; the selection keeps its own, and its
     // active Appearance row is not a target.
-    let bucket_p = super::paint::tool_color_params(s, p, c, true)?;
+    let explicit = super::paint::explicit_area_frame(s, p, c)?;
+    let bucket_p = if explicit.is_none() { super::paint::tool_color_params(s, p, c, true)? } else { None };
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
-    let item = item_target(s, p, c)?.of_kind(s, false);
+    let item = (if explicit.is_some() { ItemTarget::Top } else { item_target(s, p, c)? }).of_kind(s, false);
     let (ids, skipped) = if bucket { (vec![], false) } else { item.targets_and_skipped(s, p, false)? };
     if bucket || (no_targets(&ids, p) && !skipped) {
         let w = step_weight(s.paint.stroke_width, unit, up);
@@ -436,7 +436,7 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     }
     let ids = super::appearance::drop_design_art_rows(s, ids, item, false, c)?;
     let label = if up { "Stroke Weight Up" } else { "Stroke Weight Down" };
-    let frame_target = super::paint::area_frame_target(s, p, item).filter(|id| ids.contains(id));
+    let frame_target = super::paint::edited_area_frame(s, p, item, explicit).filter(|id| ids.contains(id));
     edit_items(s, &ids, item, None, c, label, false, |n, index| {
         super::paint::on_area_frame(n, frame_target, |n| {
             if index.is_none()
@@ -457,9 +457,7 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
             Ok(())
         })
     })?;
-    if frame_target.is_some() {
-        s.keep_area_frame_paint_pick();
-    }
+    super::paint::finish_area_frame_edit(s, frame_target);
     Ok(json!({"objects": ids.iter().collect::<std::collections::BTreeSet<_>>().len()}))
 }
 
@@ -684,10 +682,11 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
     if brush.is_some() && super::switch_or(p, "defaultsOnly", false, C)? {
         return Err(bad(C, "`defaultsOnly` cannot be combined with `brush`"));
     }
-    let bucket_p = if brush.is_none() { super::paint::tool_color_params(s, p, C, true)? } else { None };
+    let explicit = super::paint::explicit_area_frame(s, p, C)?;
+    let bucket_p = if explicit.is_none() && brush.is_none() { super::paint::tool_color_params(s, p, C, true)? } else { None };
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
-    let item = item_target(s, p, C)?.of_kind(s, false);
+    let item = (if explicit.is_some() { ItemTarget::Top } else { item_target(s, p, C)? }).of_kind(s, false);
     let (ids, skipped) = if bucket { (vec![], false) } else { item.targets_and_skipped(s, p, false)? };
     let new_art = bucket || (no_targets(&ids, p) && !skipped);
     // The art of a graph design in a series keeps the design's stroke.
@@ -712,7 +711,7 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
         arrows_and_profile(st);
     }
     let of = super::appearance::reference_of(s, p, item, C)?;
-    let frame_target = super::paint::area_frame_target(s, p, item).filter(|id| ids.contains(id));
+    let frame_target = super::paint::edited_area_frame(s, p, item, explicit).filter(|id| ids.contains(id));
     edit_items(s, &ids, item, of, C, "Stroke", false, |n, index| {
         super::paint::on_area_frame(n, frame_target, |n| {
             let Some(st) = n.appearance.stroke_at_mut(index) else { return Ok(()) };
@@ -727,9 +726,7 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(())
         })
     })?;
-    if frame_target.is_some() {
-        s.keep_area_frame_paint_pick();
-    }
+    super::paint::finish_area_frame_edit(s, frame_target);
     ok()
 }
 

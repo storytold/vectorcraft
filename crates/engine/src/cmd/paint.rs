@@ -1121,7 +1121,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     // Resolve the requested targets before mutating defaults or the active proxy.
     let item = if forced_frame.is_some() { ItemTarget::Top } else { item_target(s, p, cmd)?.of_kind(s, fill) };
     let selected = item.targets_for(s, p, fill)?;
-    let frame_target = forced_frame.or_else(|| if s.replaying() { None } else { area_frame_target(s, p, item) });
+    let frame_target = edited_area_frame(s, p, item, forced_frame);
     let ids = super::graph::paint_targets(&s.doc()?.doc, &selected);
     // An opacity has nothing to go to without targets; with a paint, the defaults then stay too.
     if opacity.is_some() && ids.is_empty() {
@@ -1321,10 +1321,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     if focus {
         s.fill_active = fill;
     }
-    if frame_target.is_some() {
-        s.note_journal("areaFrame", json!(true));
-        s.keep_area_frame_paint_pick();
-    }
+    finish_area_frame_edit(s, frame_target);
     // Rejected edits leave the next shape's appearance and active proxy untouched.
     if let Some(paint) = &paint {
         paint_new_art(s, paint, fill);
@@ -1342,7 +1339,7 @@ fn names_no_target(p: &Value) -> bool {
 }
 
 /// A saved action keeps the target kind, not a document-specific ID or a transient edge pick.
-fn explicit_area_frame(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
+pub(super) fn explicit_area_frame(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
     if !switch_or(p, "areaFrame", false, cmd)? {
         return Ok(None);
     }
@@ -1363,6 +1360,18 @@ fn explicit_area_frame(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeI
 /// The selected frame is a proxy target only when the command names no objects or rows.
 pub(super) fn area_frame_target(s: &Session, p: &Value, item: ItemTarget) -> Option<NodeId> {
     if names_no_target(p) && item == ItemTarget::Top && s.appearance_item().is_none() { s.selected_area_frame_for_paint() } else { None }
+}
+
+/// Recorded commands never acquire an accidental frame pick during playback.
+pub(super) fn edited_area_frame(s: &Session, p: &Value, item: ItemTarget, explicit: Option<NodeId>) -> Option<NodeId> {
+    explicit.or_else(|| (!s.replaying()).then(|| area_frame_target(s, p, item)).flatten())
+}
+
+pub(super) fn finish_area_frame_edit(s: &mut Session, target: Option<NodeId>) {
+    if target.is_some() {
+        s.note_journal("areaFrame", json!(true));
+        s.keep_area_frame_paint_pick();
+    }
 }
 
 /// Reuse path appearance edits without touching the type's character runs or object rows.
@@ -1919,7 +1928,8 @@ fn shared_paint(d: &Document, parts: &[NodeId], fill: bool) -> Option<Paint> {
 
 fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     // The swap changes a fill, so it goes to the defaults only while the active tool paints with the chosen fill.
-    let for_tool = tool_color_params(s, p, "paint.swap", false)?;
+    let explicit = explicit_area_frame(s, p, "paint.swap")?;
+    let for_tool = if explicit.is_none() { tool_color_params(s, p, "paint.swap", false)? } else { None };
     let p = for_tool.as_ref().unwrap_or(p);
     // A tool that paints with the fill only (the Shape Builder): the Stroke proxy shows the
     // selection's stroke, which the current fill takes unless the proxy shows mixed strokes. With
@@ -1931,6 +1941,7 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
         .flatten();
     let targets = paint_targets(s, p)?;
     let given = !targets.is_empty();
+    let frame_target = edited_area_frame(s, p, ItemTarget::Top, explicit).filter(|id| targets.contains(id));
     // A whole Live Paint group: its faces take the stroke its edges share and its edges the fill its faces share.
     let groups = live_paint_groups(&s.doc()?.doc, &super::targets(s, p)?);
     let inside = inside_live_paint(&s.doc()?.doc, &groups);
@@ -1968,19 +1979,22 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
             let parts_changed = super::appearance::count_changed(d, &before, &parts);
             for id in &ids {
                 let Some(n) = d.node_mut(*id) else { continue };
-                if let NodeKind::Text(t) = &mut n.kind {
-                    for r in &mut t.runs {
-                        let fill = std::mem::take(&mut r.style.fill);
-                        r.style.fill = std::mem::take(&mut r.style.stroke);
-                        set_run_stroke(&mut r.style, fill);
+                on_area_frame(n, frame_target, |n| {
+                    if let NodeKind::Text(t) = &mut n.kind {
+                        for r in &mut t.runs {
+                            let fill = std::mem::take(&mut r.style.fill);
+                            r.style.fill = std::mem::take(&mut r.style.stroke);
+                            set_run_stroke(&mut r.style, fill);
+                        }
+                        return Ok(());
                     }
-                    continue;
-                }
-                let f = n.appearance.fill_paint();
-                let st = n.appearance.stroke_paint();
-                n.appearance.set_fill(st);
-                restore_unpainted_stroke(&mut n.appearance, None, &f);
-                n.appearance.set_stroke(f);
+                    let f = n.appearance.fill_paint();
+                    let st = n.appearance.stroke_paint();
+                    n.appearance.set_fill(st);
+                    restore_unpainted_stroke(&mut n.appearance, None, &f);
+                    n.appearance.set_stroke(f);
+                    Ok(())
+                })?;
             }
             // The swap writes the paint of the topmost fill and stroke, not their opacity.
             let kept = super::appearance::capture_series_writes(&before, d, &ids, (true, true), (false, false), true, false);
@@ -1995,6 +2009,7 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(stroke) = shown_stroke {
         s.paint.fill = stroke;
     }
+    finish_area_frame_edit(s, frame_target);
     ok()
 }
 
@@ -2003,10 +2018,12 @@ const LIVE_PAINT_DEFAULT_WEIGHT: f64 = 0.5;
 
 fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
     // As with paint.swap, the new fill decides whether only the defaults change.
-    let for_tool = tool_color_params(s, p, "paint.default", false)?;
+    let explicit = explicit_area_frame(s, p, "paint.default")?;
+    let for_tool = if explicit.is_none() { tool_color_params(s, p, "paint.default", false)? } else { None };
     let p = for_tool.as_ref().unwrap_or(p);
     let targets = paint_targets(s, p)?;
     let given = !targets.is_empty();
+    let frame_target = edited_area_frame(s, p, ItemTarget::Top, explicit).filter(|id| targets.contains(id));
     // A whole Live Paint group: its faces lose their fill and its edges take a black 0.5 pt stroke.
     let groups = live_paint_groups(&s.doc()?.doc, &super::targets(s, p)?);
     let inside = inside_live_paint(&s.doc()?.doc, &groups);
@@ -2039,20 +2056,23 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
             let parts_changed = super::appearance::count_changed(d, &before, &parts);
             for id in &ids {
                 let Some(n) = d.node_mut(*id) else { continue };
-                match &mut n.kind {
-                    NodeKind::Text(t) => {
-                        for r in &mut t.runs {
-                            r.style.fill = Paint::solid(Color::BLACK);
-                            r.style.stroke = Paint::None;
+                on_area_frame(n, frame_target, |n| {
+                    match &mut n.kind {
+                        NodeKind::Text(t) => {
+                            for r in &mut t.runs {
+                                r.style.fill = Paint::solid(Color::BLACK);
+                                r.style.stroke = Paint::None;
+                            }
+                        }
+                        _ => {
+                            n.appearance = match &style {
+                                Some(g) => g.appearance_on(n).into_owned().into(),
+                                None => Appearance::default_art().into(),
+                            }
                         }
                     }
-                    _ => {
-                        n.appearance = match &style {
-                            Some(g) => g.appearance_on(n).into_owned().into(),
-                            None => Appearance::default_art().into(),
-                        }
-                    }
-                }
+                    Ok(())
+                })?;
             }
             let kept = super::appearance::capture_series_writes(&before, d, &ids, (true, true), (true, true), false, false);
             // The graph keeps the default paint for every label of a kind it reached, and the default fill and stroke rows
@@ -2077,6 +2097,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         super::newart::reset(s);
     }
+    finish_area_frame_edit(s, frame_target);
     ok()
 }
 

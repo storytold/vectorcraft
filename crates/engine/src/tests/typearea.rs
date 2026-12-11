@@ -711,6 +711,79 @@ fn freeform_points_change_the_picked_frame_and_keep_the_pick() {
 }
 
 #[test]
+fn frame_swap_and_default_do_not_change_the_characters() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let runs = text(&s, id).runs;
+    let frame_appearance = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().area_frame_art().unwrap().appearance;
+    let before = frame_appearance(&s);
+    s.execute("paint.swap", &json!({})).unwrap();
+    let swapped = frame_appearance(&s);
+    assert_eq!(swapped.fill_paint(), before.stroke_paint());
+    assert_eq!(swapped.stroke_paint(), before.fill_paint());
+    assert_eq!(text(&s, id).runs, runs);
+    assert_eq!(s.selected_area_frame_for_paint(), Some(id));
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(*frame_appearance(&s), vectorcraft_doc::Appearance::default_art());
+    assert_eq!(text(&s, id).runs, runs);
+}
+
+#[test]
+fn translucent_frame_paint_counts_as_transparent_art() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let transparent = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().shows_transparency();
+    assert!(!transparent(&s));
+    s.execute("paint.setFill", &json!({"opacity": 50})).unwrap();
+    assert!(transparent(&s));
+    s.execute("paint.setFill", &json!({"opacity": 100})).unwrap();
+    assert!(!transparent(&s));
+}
+
+#[test]
+fn action_replay_keeps_stroke_settings_and_gradient_points_on_the_frame() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let runs = text(&s, id).runs;
+    let start = s.journal.len();
+    s.begin_interaction("Frame stroke weight").unwrap();
+    s.preview("stroke.set", &json!({"weight": 7})).unwrap();
+    s.commit_interaction().unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "freeform"})).unwrap();
+    s.execute("paint.freeform.setPoint", &json!({"stroke": false, "index": 0, "at": [80.0, 90.0]})).unwrap();
+
+    let mut other = session();
+    let target = area(&mut other, 40.0, 40.0, 160.0, 100.0, "Other area text");
+    let other_runs = text(&other, target).runs;
+    sel(&mut other, &[target]);
+    other.execute("paint.setFill", &json!({"color": "#ff0000", "areaFrame": true})).unwrap();
+    other.execute("paint.setStroke", &json!({"color": "#0000ff", "areaFrame": true})).unwrap();
+    let entries = s.journal_for_action(start);
+    for command in ["stroke.set", "paint.editGradient", "paint.freeform.setPoint"] {
+        let (cmd, params) = entries.iter().find(|(cmd, _)| cmd == command).unwrap();
+        assert_eq!(params["areaFrame"], true, "{command}");
+        other.replay(cmd, params).unwrap();
+    }
+    let frame_art = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().area_frame_art().unwrap();
+    let left = frame_art(&s, id);
+    let right = frame_art(&other, target);
+    assert_eq!(right.appearance.stroke().unwrap().width, 7.0);
+    assert_eq!(left.appearance.fill_paint(), right.appearance.fill_paint());
+    assert_eq!(text(&other, target).runs, other_runs);
+    assert_eq!(text(&s, id).runs, runs);
+
+    // Old actions without a frame marker still affect the characters even with an edge picked.
+    s.replay("stroke.set", &json!({"weight": 3})).unwrap();
+    assert_ne!(text(&s, id).runs, runs);
+    let edge = Point::new(120.0, 140.0);
+    drag(&mut s, "directSelection", edge, edge);
+    s.replay("paint.editGradient", &json!({"stroke": false, "kind": "freeform"})).unwrap();
+    drag(&mut s, "directSelection", edge, edge);
+    s.replay("paint.freeform.setPoint", &json!({"stroke": false, "index": 0, "at": [83.0, 90.0]})).unwrap();
+    assert_eq!(frame_art(&s, id).appearance, left.appearance);
+}
+
+#[test]
 fn a_frame_gradient_stop_does_not_follow_the_character_gradient() {
     let mut s = session();
     let id = pick_painted_frame(&mut s);
@@ -718,6 +791,7 @@ fn a_frame_gradient_stop_does_not_follow_the_character_gradient() {
     let edge = Point::new(120.0, 140.0);
     drag(&mut s, "directSelection", edge, edge);
     s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear"})).unwrap();
+    s.execute("paint.toggleActive", &json!({"fill": true})).unwrap();
     s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
     assert_eq!(s.selected_stop(), Some(0));
     s.execute("object.move", &json!({"dx": 10})).unwrap();
