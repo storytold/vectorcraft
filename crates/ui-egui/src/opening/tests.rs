@@ -525,6 +525,34 @@ fn a_file_asked_for_again_while_it_is_read_opens_once() {
     assert_eq!(app.session.documents().len(), 1);
 }
 
+/// A PDF read off the UI thread takes the PDF Text preference: with Outlines its text opens as
+/// outlines, with Editable as type.
+#[test]
+fn a_pdf_opened_off_the_ui_thread_takes_the_pdf_text_preference() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let font = format!("/Font << /F1 {} 0 R >>", first_extra(1));
+    let page = PdfPage { resources: font, ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET") };
+    let bytes = pdf_with(&[page], &["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"], None);
+    let dir = crate::tests_folder::Folder::new("opening-pdf-text");
+    let file = dir.file("one.pdf", &bytes);
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+    let types = |app: &VectorcraftApp| {
+        let mut n = 0;
+        app.session.active().unwrap().doc.walk(|node| n += usize::from(matches!(node.kind, vectorcraft_doc::NodeKind::Text(_))));
+        n
+    };
+    for (pref, want) in [("outlines", 0), ("text", 1)] {
+        app.run("prefs.set", json!({"key": "pdfTextAs", "value": pref})).unwrap();
+        crate::io::open_file(&mut app, &file, true).unwrap();
+        assert_eq!(app.opening.pending.len(), 1, "read off the UI thread: {pref}");
+        open_ready(&mut app);
+        assert_eq!(types(&app), want, "{pref}");
+        app.run("file.close", json!({})).unwrap();
+        app.ui.pending_fonts.clear();
+    }
+}
+
 /// A document asked for again while a dialog was open, closed meanwhile, opens again once the
 /// dialog closes and asks about its fonts; a file read meanwhile waits for that question too, so
 /// the dialog acts on its own document (#5369).

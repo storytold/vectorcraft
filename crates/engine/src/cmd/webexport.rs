@@ -1244,13 +1244,15 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Siblings keep the path's own separators.
     let dir = &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)];
+    // A lone image goes where it was asked to.
+    let targets: Vec<String> =
+        files.iter().map(|f| if files.len() == 1 && !f.name.contains('/') { path.to_string() } else { format!("{dir}{}", f.name) }).collect();
+    super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
     if files.iter().any(|f| f.name.contains('/')) {
         super::fileio::create_dir(&format!("{dir}{IMAGES}"))?;
     }
     let mut written = vec![];
-    for f in &files {
-        // A lone image goes where it was asked to.
-        let target = if files.len() == 1 && !f.name.contains('/') { path.to_string() } else { format!("{dir}{}", f.name) };
+    for (f, target) in files.iter().zip(targets) {
         super::fileio::write_file(&target, &f.bytes)?;
         written.push(target);
     }

@@ -131,16 +131,19 @@ const UNREADABLE_NOTE: &str = "an array in it is damaged and can't be read";
 /// functions, color spaces or calculator procedures nested too deep ([`NESTED_NOTE`]). Every
 /// object is looked at, and every array, dictionary and stream written inside one, wherever it
 /// is used from: the interpreter builds functions and color spaces from resources, shadings,
-/// images, patterns, masks and graphics states alike.
+/// images, patterns, masks and graphics states alike. The stream holding the editing data is
+/// decoded only within its own limit ([`crate::streams::editing_refused`]), so a native document
+/// past 256 MB doesn't refuse the file.
 fn hostile(pdf: &Pdf) -> Option<String> {
     let xref = pdf.xref();
     let mut known = HashMap::new();
+    let editing = crate::editing::editing_stream_id(pdf);
     // The objects of the file, then what each holds directly (64 deep at most: the reader's cap).
     let mut pending: Vec<Object<'_>> = pdf.objects().into_iter().collect();
     while let Some(o) = pending.pop() {
         // A stream's own checks come first: a calculator function is decoded below.
         if let Object::Stream(s) = &o
-            && let Some(r) = refused(s)
+            && let Some(r) = if Some(s.obj_id()) == editing { crate::streams::editing_refused(s) } else { refused(s) }
         {
             return Some(stream_note(pdf, s, r));
         }
@@ -179,8 +182,8 @@ fn stream_note(pdf: &Pdf, s: &Stream<'_>, r: Refusal) -> String {
 }
 
 /// What the stream `id` with dictionary `dict` holds, for [`stream_note`]: an image (and its size
-/// in pixels), a form, a page's content, the editing data an `.ai` keeps in its first page's
-/// `PieceInfo`, or another stream.
+/// in pixels), a form, the editing data a PDF saved with Preserve Editing carries, a page's
+/// content, the editing data an `.ai` keeps in its first page's `PieceInfo`, or another stream.
 fn stream_kind(pdf: &Pdf, id: ObjectIdentifier, dict: &Dict<'_>) -> String {
     let subtype = dict.get::<Name<'_>>(b"Subtype");
     let subtype_is = |v: &[u8]| subtype.as_ref().is_some_and(|n| n.as_ref() == v);
@@ -190,6 +193,9 @@ fn stream_kind(pdf: &Pdf, id: ObjectIdentifier, dict: &Dict<'_>) -> String {
     }
     if subtype_is(b"Form") {
         return "a form in it".to_string();
+    }
+    if crate::editing::editing_stream_id(pdf) == Some(id) {
+        return "its editing data".to_string();
     }
     let is = |m: Option<MaybeRef<Object<'_>>>| matches!(m, Some(MaybeRef::Ref(r)) if ObjectIdentifier::from(r) == id);
     let pages = pdf.pages();
