@@ -516,6 +516,16 @@ pub(crate) fn all_contours_to_path(c: &Contours, tidy: &Tidy) -> PathData {
     contours_to_path(c, (0..c.contours().count()).map(ContourIdx), tidy)
 }
 
+/// Checked callers must not lose any selected contour, even when other contours survive.
+/// A genuinely empty selection remains a valid empty result.
+fn checked_contours_to_path(c: &Contours, tidy: &Tidy) -> Result<PathData, PathOpsError> {
+    let path = all_contours_to_path(c, tidy);
+    if path.subpaths.len() != c.contours().count() {
+        return Err(PathOpsError::Degenerate);
+    }
+    Ok(path)
+}
+
 /// Contours whose mean width (2·area / perimeter) is below `precision` are numerical debris
 /// (e.g. the lens left between two coincident curves) and are dropped, like Illustrator's
 /// Pathfinder precision setting does.
@@ -860,7 +870,8 @@ pub fn try_boolean(a: &PathData, a_rule: FillRule, b: &PathData, b_rule: FillRul
 }
 
 /// Boolean operation for callers that must keep their input when the sweep cannot verify its
-/// windings. A failed winding check is retried on resolved operands before returning an error.
+/// windings or conversion discards a contour at `precision`. A failed winding check is retried
+/// on resolved operands before returning an error. A truly empty result is accepted.
 pub fn try_boolean_checked(
     a: &PathData,
     a_rule: FillRule,
@@ -893,7 +904,7 @@ fn try_boolean_with_check(
         }
     }
     let tidy = Tidy { precision, ..arr.tidy };
-    Ok(all_contours_to_path(&c, &tidy))
+    if strict { checked_contours_to_path(&c, &tidy) } else { Ok(all_contours_to_path(&c, &tidy)) }
 }
 
 /// The widest winding (either sign) [`windings_add_up`] checks: one contour pass per level, so a
@@ -977,7 +988,7 @@ fn resolved_boolean(inputs: [(&BezPath, FillRule); 2], op: BoolOp, precision: f6
     let c = arr.try_contours(|c| op.apply(c.contains(&0), c.contains(&1))).ok()?;
     // The refit keeps the operands' own anchors, not only those of their resolved contours.
     let tidy = Tidy::keeping(precision, [pa, pb]);
-    Some(all_contours_to_path(&c, &tidy))
+    if strict { checked_contours_to_path(&c, &tidy).ok() } else { Some(all_contours_to_path(&c, &tidy)) }
 }
 
 /// [`boolean_n`] that reports a refused input ([`PathOpsError::TooComplex`], non-finite
@@ -1524,6 +1535,24 @@ mod tests {
         let (s, t) = (poly(&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)]), poly(&[(2.0, 2.0), (6.0, 2.0), (6.0, 6.0), (2.0, 6.0)]));
         let arr = Arrangement::new(vec![(s.clone(), FillRule::NonZero), (t.clone(), FillRule::EvenOdd)]).unwrap();
         assert!(arrangement_adds_up(&arr, [&s, &t], false));
+    }
+
+    #[test]
+    fn resolved_checked_boolean_refuses_lossy_conversion() {
+        let a = fill_bezpath(&square(0.0, 0.0, 10.0));
+        for (x, expected_area) in [(9.0, Some(10.0)), (11.0, Some(0.0)), (9.99609375, None)] {
+            let b = fill_bezpath(&square(x, 0.0, 10.0));
+            let result = resolved_boolean([(&a, FillRule::NonZero), (&b, FillRule::NonZero)], BoolOp::Intersect, DEFAULT_PRECISION, true);
+            if let Some(expected) = expected_area {
+                let path = result.unwrap();
+                assert!((area(&path, FillRule::NonZero) - expected).abs() < 1e-6);
+            } else {
+                assert!(result.is_none(), "resolved operands must obey the same contour-loss guard");
+                let permissive =
+                    resolved_boolean([(&a, FillRule::NonZero), (&b, FillRule::NonZero)], BoolOp::Intersect, DEFAULT_PRECISION, false).unwrap();
+                assert!(permissive.subpaths.is_empty());
+            }
+        }
     }
 
     /// The union with every input swept on its own and then all their contours swept together.

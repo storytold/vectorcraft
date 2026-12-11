@@ -282,16 +282,17 @@ impl<'a> Reader<'a> {
             if self.clip_fills.contains(&n.id) { clip.iter().rposition(|(c, _)| *c < i).unwrap_or(0) } else { innermost }
         };
         // Each nested clipping group adds a level over the nodes placed in it, the clipping paths included. Past the
-        // reader's limit, or past the document's when the nodes fit in it without those levels (the document would merge
-        // the deepest groups and drop their clipping paths), the clipping paths become one, the area they all cover,
-        // which needs no levels of its own. When they can't (one isn't a plain path or compound path, paints, or has effects), or
-        // the group is too deep for the document even then (it would drop the one clipping path), the editing data
-        // isn't read.
+        // document's limit, the document would merge the deepest groups and drop their clipping paths. Recover
+        // with one path for their common area only when the replacement and surviving art fit. Refuse paths with
+        // paint, effects, unsupported or inconclusive geometry, and output that is still too deep.
         let deepest =
             rest.iter().map(|(i, n)| level(*i, n) + depth(n)).chain(clip.iter().enumerate().map(|(k, (_, n))| k + depth(n))).max().unwrap_or(0);
-        let flat = rest.iter().map(|(_, n)| depth(n)).chain(clip.iter().map(|(_, n)| depth(n))).max().unwrap_or(0);
-        if at + deepest > MAX_DEPTH || (at + deepest > vectorcraft_doc::MAX_DEPTH && at + flat <= vectorcraft_doc::MAX_DEPTH) {
-            let fits = at + flat <= vectorcraft_doc::MAX_DEPTH;
+        // Recovery replaces every compound clip with a path and keeps only the first clip's
+        // opacity mask. Its discarded members do not contribute to the output depth.
+        let replacement_depth = clip.first().and_then(|(_, n)| n.extras().mask.as_ref()).map_or(1, |m| 1 + depth(&m.art));
+        let output_depth = rest.iter().map(|(_, n)| depth(n)).fold(replacement_depth, usize::max);
+        if at + deepest > MAX_DEPTH || at + deepest > vectorcraft_doc::MAX_DEPTH {
+            let fits = at + output_depth <= vectorcraft_doc::MAX_DEPTH;
             let one = fits.then(|| self.clip_intersection(clip, rest)).flatten().ok_or("its clipping masks are nested too deeply")?;
             self.warn(CLIPS_COMBINED);
             return Ok(one);
@@ -1272,6 +1273,89 @@ mod tests {
             kids[1] = styled;
             let error = reader.clip_first(kids, &clips, false, 2).unwrap_err();
             assert_eq!(error, "its clipping masks are nested too deeply");
+        }
+    }
+
+    #[test]
+    fn overflowing_clip_recovery_distinguishes_disjoint_and_discarded_areas() {
+        let rect = |id, x0, x1| {
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, 0.0, x1, 10.0)), Default::default())
+        };
+        for (x, expected_width) in [(9.0, Some(1.0)), (10.0, Some(0.0)), (11.0, Some(0.0)), (9.99609375, None)] {
+            let mut reader = Reader::new(&[]);
+            let result = reader.clip_first(vec![rect(1, 0.0, 10.0), rect(2, x, 20.0)], &[0, 1], false, vectorcraft_doc::MAX_DEPTH - 1);
+            if let Some(width) = expected_width {
+                let (children, clipping) = result.unwrap();
+                assert!(clipping);
+                let [clip] = children.as_slice() else { panic!("expected one combined clip") };
+                let path = clip.path_data().unwrap();
+                if width == 0.0 {
+                    assert!(path.subpaths.is_empty(), "disjoint clips must stay empty");
+                } else {
+                    assert!((clip.geometric_bounds().unwrap().width() - width).abs() < 1e-6);
+                }
+                assert!(reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
+            } else {
+                assert_eq!(result.unwrap_err(), "its clipping masks are nested too deeply");
+                assert!(!reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_compound_clips_fit_by_their_replacement_depth() {
+        let plain = Node::path(NodeId(1), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+        let compound = Node::new(NodeId(2), NodeKind::Compound { children: vec![Arc::new(plain.clone())], rule: FillRule::NonZero });
+        let wrap = |child| Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(child)], clip: false });
+        let mut masked = compound.clone();
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(wrap(plain.clone()), true)));
+        for (first, art, at, fits) in [
+            (compound.clone(), plain.clone(), vectorcraft_doc::MAX_DEPTH - 1, true),
+            (compound.clone(), plain.clone(), vectorcraft_doc::MAX_DEPTH, false),
+            (compound.clone(), wrap(plain.clone()), vectorcraft_doc::MAX_DEPTH - 1, false),
+            (masked.clone(), plain.clone(), vectorcraft_doc::MAX_DEPTH - 3, true),
+            (masked, plain.clone(), vectorcraft_doc::MAX_DEPTH - 2, false),
+        ] {
+            let mut reader = Reader::new(&[]);
+            let expected_mask = first.extras().mask.clone();
+            let expected_art = art.clone();
+            let result = reader.clip_first(vec![first, compound.clone(), compound.clone(), art], &[0, 1, 2], false, at);
+            if fits {
+                let (children, clipping) = result.unwrap();
+                assert!(clipping);
+                let [clip, art] = children.as_slice() else { panic!("expected a replacement clip and artwork") };
+                assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }));
+                assert_eq!(clip.extras().mask, expected_mask);
+                assert_eq!(art.as_ref(), &expected_art);
+                assert!(at + depth(clip) <= vectorcraft_doc::MAX_DEPTH);
+                assert!(at + depth(art) <= vectorcraft_doc::MAX_DEPTH);
+                assert!(reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
+            } else {
+                assert_eq!(result.unwrap_err(), "its clipping masks are nested too deeply");
+                assert!(!reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_clip_recovery_refuses_unverified_and_over_budget_geometry() {
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        for copies in [1, 9, 512] {
+            let repeated = PathData::new(vec![path.subpaths[0].clone(); copies]);
+            let a = Node::path(NodeId(1), repeated, Default::default());
+            let b = Node::path(NodeId(2), path.clone(), Default::default());
+            let mut reader = Reader::new(&[]);
+            let result = reader.clip_first(vec![a, b], &[0, 1], false, vectorcraft_doc::MAX_DEPTH - 1);
+            if copies == 1 {
+                let (children, clipping) = result.unwrap();
+                assert!(clipping);
+                let [clip] = children.as_slice() else { panic!("expected one combined clip") };
+                assert_eq!(clip.geometric_bounds(), Some(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
+                assert!(reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
+            } else {
+                assert_eq!(result.unwrap_err(), "its clipping masks are nested too deeply");
+                assert!(!reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
+            }
         }
     }
 

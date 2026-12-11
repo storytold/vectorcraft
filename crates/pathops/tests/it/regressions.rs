@@ -214,3 +214,26 @@ fn checked_boolean_rejects_winding_beyond_the_validation_limit() {
     let strict = try_boolean_checked(&repeated, NZ, &inner, NZ, BoolOp::Intersect, DEFAULT_PRECISION);
     assert_eq!(strict.unwrap_err(), PathOpsError::Degenerate);
 }
+
+#[test]
+fn checked_boolean_refuses_discarded_contours_but_accepts_empty_intersections() {
+    let rect = |x0, x1| poly(&[(x0, 0.0), (x1, 0.0), (x1, 10.0), (x0, 10.0)]);
+    let a = rect(0.0, 10.0);
+    for x in [10.0, 11.0] {
+        let empty = try_boolean_checked(&a, NZ, &rect(x, 20.0), NZ, BoolOp::Intersect, DEFAULT_PRECISION).unwrap();
+        assert!(empty.subpaths.is_empty());
+    }
+    let thin = rect(9.99609375, 20.0);
+    let lost = try_boolean(&a, NZ, &thin, NZ, BoolOp::Intersect, DEFAULT_PRECISION).unwrap();
+    assert!(lost.subpaths.is_empty(), "ordinary callers retain their precision cleanup");
+    assert_eq!(try_boolean_checked(&a, NZ, &thin, NZ, BoolOp::Intersect, DEFAULT_PRECISION).unwrap_err(), PathOpsError::Degenerate);
+    let kept = try_boolean_checked(&a, NZ, &thin, NZ, BoolOp::Intersect, 0.0001).unwrap();
+    assert!(close(area(&kept, NZ), 10.0 / 256.0, 1e-6));
+    // Keeping a larger component must not hide the loss of a separate thin component.
+    let wide = rect(30.0, 40.0);
+    let two = PathData::new(a.subpaths.iter().chain(&wide.subpaths).cloned().collect());
+    let cutters = PathData::new(thin.subpaths.iter().chain(&wide.subpaths).cloned().collect());
+    assert_eq!(try_boolean_checked(&two, NZ, &cutters, NZ, BoolOp::Intersect, DEFAULT_PRECISION).unwrap_err(), PathOpsError::Degenerate);
+    let wide_only = try_boolean_checked(&wide, NZ, &wide, NZ, BoolOp::Intersect, DEFAULT_PRECISION).unwrap();
+    assert!(close(area(&wide_only, NZ), 100.0, 1e-6));
+}
