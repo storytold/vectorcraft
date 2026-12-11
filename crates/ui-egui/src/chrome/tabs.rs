@@ -176,14 +176,15 @@ pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar
 }
 
 /// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). A tracked macOS move starts on the
-/// press. Other platforms start after the pointer passes a click's reach.
+/// press. Elsewhere, Windows included, it starts after the pointer passes a click's reach, and a click on the room
+/// does not start a move.
 fn move_by_empty_room(ui: &Ui, strip: &egui::Response, on_tab: bool) {
     let key = strip.id.with("vectorcraft.movesWindow");
     let (pressed, down, dragging) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging()));
     if pressed {
         let on_room = strip.contains_pointer() && !on_tab;
         let shell = shell_of(ui.ctx(), ui.ctx().viewport_id());
-        let from_press = shell.os == Os::Mac && shell.caps.contains(Caps::OS_MOVES_TRACKED);
+        let from_press = shell.caps.contains(Caps::OS_MOVES_TRACKED) && shell.os == Os::Mac;
         if on_room && from_press {
             ui.data_mut(|d| d.remove::<bool>(key));
             WindowHost::of(ui.ctx()).act(ui.ctx().viewport_id(), WindowAction::StartMove);

@@ -186,6 +186,51 @@ fn export_as_names_its_range_field() {
     one(&shown, "Range");
 }
 
+/// The Range edit follows the artboard switch and keeps its text while the switch is off.
+#[test]
+fn artboard_range_follows_its_artboard_switch() {
+    use crate::dialogs::{save_options, svg_options};
+    use vectorcraft_engine::cmd::fileio;
+
+    for (format, switch, all) in [
+        ("png", "useArtboards", "all"),
+        ("svg", "useArtboards", "allArtboards"),
+        ("eps", "useArtboards", "all"),
+        ("vectorcraft", "separateArtboards", "all"),
+    ] {
+        let mut h = window();
+        match format {
+            "png" => crate::dialogs::open_export_as(h.state_mut(), Some(format), &json!({})),
+            "svg" => svg_options::open(h.state_mut(), svg_options::Mode::Export, Some("/tmp/out.svg")),
+            _ => {
+                save_options::open(h.state_mut(), "file.saveAs", fileio::format(format).unwrap(), "/tmp/out", false);
+            }
+        }
+        for _ in 0..6 {
+            step(&mut h);
+        }
+        let ctx = h.ctx.clone();
+        for (index, use_artboards) in [true, false, true].into_iter().enumerate() {
+            let dialogs = h.state_mut().dialogs().expect("the options dialog is open");
+            dialogs.with(|host| {
+                let id = craft::automation::dialogs::dialog_id(host, &json!({"dialog": "top"})).unwrap();
+                let mut values = vec![(switch.to_string(), json!(use_artboards))];
+                if index == 0 {
+                    values.extend([(all.to_string(), json!("false")), ("range".to_string(), json!("1"))]);
+                }
+                host.set_json_fields(&ctx, id, &values).unwrap();
+            });
+            step(&mut h);
+            let input = h
+                .query_all_by_role(egui::accesskit::Role::TextInput)
+                .find(|node| node.accesskit_node().label().is_some_and(|label| label.trim_end_matches(':') == "Range"))
+                .expect("the artboard Range input");
+            assert_eq!(!input.accesskit_node().is_disabled(), use_artboards, "{format}: the Range edit follows the artboard switch");
+            assert_eq!(input.accesskit_node().value().as_deref(), Some("1"), "{format}: the Range text is retained");
+        }
+    }
+}
+
 /// The texts painted wholly inside their clip and the screen, each with where it was drawn.
 fn seen(h: &Window, screen: Rect) -> Vec<(String, Rect)> {
     let mut found = vec![];
