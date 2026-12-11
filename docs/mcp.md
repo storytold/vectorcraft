@@ -15686,7 +15686,8 @@ matches in other fonts than that of the line before it, is also compared with th
 line's font closest to it in proportion when it does not join the line, and joins the line when one of them fits. A
 shape with an exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an
 unmatched shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
-selection order, then the runs of groups of the compound paths. Glyphs close only to the shapes and runs past that
+selection order, then the runs of groups of the compound paths. With letters of a selected image, the outlines and the
+letters each keep up to 512 of them when both have more, and either takes the room the other leaves. Glyphs close only to the shapes and runs past that
 limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
 are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
 in proportion are indexed. These limits apply to each set of up to 96 fonts compared and to each installed font read
@@ -15718,17 +15719,19 @@ then grouped into letters:
 Letters are read in rows from the top, each row from the left. A letter joins the current row when it shares at least
 half the height of the lower of it and the row, so an apostrophe or a quotation mark stays in its row. Each letter is
 matched whole with `tolerance` (default 0.03 for an image's letters, while outlines selected with the image keep the
-exact default), the same up to uniform scale, rotation and move, as outlines are. It takes every glyph within the
-tolerance, closest first, even when one glyph fits exactly, and the glyphs around it decide which it is. A glyph must
-also paint the area the letter's ink paints under the even-odd rule, checked at twice the letter's leftover distance
-from the glyph (at most the tolerance), so a glyph that would fill a white counter is not taken. The installed fonts
-that are not loaded yet are searched for outlined shapes only; an image's letters are also compared with the fonts such a search loads.
+exact default), the same up to uniform scale, rotation and move, as outlines are. It takes the glyphs near matching
+finds within the tolerance (within the limits above), even when one glyph fits exactly, and the glyphs around it decide
+which it is. A glyph must also paint the area the letter's ink paints under the even-odd rule, checked at twice the
+letter's leftover distance from the glyph (at most the tolerance), so a glyph that would fill a white counter is not
+taken. Letters that the fonts compared first do not match are compared with the other loaded fonts, 96 at a time. The
+installed fonts that are not loaded yet are searched for outlined shapes only; an image's letters are also compared
+with the fonts such a search loads.
 
 The image stays. The matched letters become point type just above it, one object per line, filled with the mean color
 of the image's solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
 is not grayscale, which draws without it), with the image's opacity and blend mode. The image leaves the selection
 when any of its text became type. Letters that touch trace as one shape and stay in the image, as does light lettering
-on a dark background. `imageLettersUnmatched` in the result counts the letters that matched no glyph. Only images
+on a dark background. `imageLettersUnmatched` in the result counts the letters that did not become type. Only images
 selected themselves are read, not images inside a selected group. A hidden, locked or distorted image, and an image
 with its own opacity mask or effects, is not read: `imagesNotRead` lists them, and when nothing else is selected the command stops
 with an error that says so. At most 4,096 ink parts of one image are grouped; past that, whole rows from the bottom

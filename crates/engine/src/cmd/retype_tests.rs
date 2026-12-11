@@ -2781,9 +2781,12 @@ fn an_image_selected_alone_is_prepared_for_the_app_as_the_command_takes_it() {
     let mut s = session();
     let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
     assert!(super::RetypeRun::prepare(&s, "type.retype", &json!({})).unwrap().is_none());
-    // A bad threshold fails there, as the command fails on it.
-    let e = super::RetypeRun::prepare(&s, "type.retype", &json!({"threshold": 300})).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(e.contains("threshold"), "{e}");
+    // A bad threshold fails there, as the command fails on it, whether or not installed fonts are
+    // searched.
+    for p in [json!({"threshold": 300}), json!({"threshold": 300, "installed": false})] {
+        let e = super::RetypeRun::prepare(&s, "type.retype", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("threshold"), "{p}: {e}");
+    }
     // An image that is not read fails as the command does.
     s.execute("object.lock", &json!({})).unwrap();
     s.execute("select.set", &json!({"ids": [img]})).unwrap();
@@ -3003,6 +3006,9 @@ fn outlines_and_image_letters_share_the_near_keys() {
     assert_eq!(merged[..3], keys(0, 3)[..]);
     // A key both sides have is kept once.
     assert_eq!(super::merged_near_keys(keys(0, 3), keys(1, 3)), keys(0, 4));
+    // Room the shared keys leave free goes to the outlines' next keys.
+    let merged = super::merged_near_keys(outline.clone(), keys(0, 600));
+    assert_eq!(merged, outline);
 }
 
 #[test]
@@ -3108,6 +3114,32 @@ fn an_image_holding_its_own_pixels_is_read_from_them() {
     .unwrap();
     let r = s.execute("type.retype", &json!({})).unwrap();
     assert_eq!(r["texts"], json!(["Type"]), "{r}");
+}
+
+#[test]
+fn an_image_whose_pixels_are_missing_or_unreadable_stops_the_command_and_changes_nothing() {
+    for bytes in [None, Some(vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3])] {
+        let mut s = session();
+        let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+        let broken = bytes.is_some();
+        s.edit("test", |d, _| {
+            let NodeKind::Image(im) = &d.node(NodeId(img)).unwrap().kind else { panic!("an image") };
+            let key = im.key.clone();
+            match &bytes {
+                None => d.images.remove(&key),
+                Some(b) => d.images.insert(key, vectorcraft_doc::ImageBlob::png(b.clone())),
+            };
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [img]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("type.retype", &json!({})).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!e.is_empty(), "broken data {broken}: an error");
+        assert!(broken || e.contains("missing"), "{e}");
+        assert_eq!(s.doc().unwrap().doc, before, "broken data {broken}");
+        assert_eq!(s.doc().unwrap().selection.objects.to_vec(), vec![NodeId(img)]);
+    }
 }
 
 #[test]

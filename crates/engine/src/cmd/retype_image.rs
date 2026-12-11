@@ -16,7 +16,7 @@ use super::super::{EngineError, Result, bad};
 use super::Piece;
 
 /// The tolerance letters traced from an image are matched with when `tolerance` is left out: a
-/// traced outline is never exactly a glyph's.
+/// traced outline is rarely exactly a glyph's.
 pub(super) const DEFAULT_TOLERANCE: f64 = 0.03;
 
 /// Pixels darker than this are ink when `threshold` is left out (Image Trace's default).
