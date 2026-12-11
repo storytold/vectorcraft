@@ -726,6 +726,50 @@ fn the_color_panel_edits_the_selected_stroke_well_without_changing_fill() {
     assert_eq!(paints_hex(&panel.app()), ("#000000".into(), String::new()));
 }
 
+/// A double click in the units cell right of the R field switches the RGB rows between 0 to 255 and percent, as
+/// `ui.colorRgbPercent` does, without changing the paint or recording an undo step. A single click switches nothing.
+#[test]
+fn a_double_click_right_of_r_switches_the_rgb_units() {
+    use crate::tests::panel_harness::Panel;
+    use craft::theme::Tokens;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::env::Env;
+
+    let mut tokens = None;
+    crate::testing::ui_context().run_ui(Default::default(), |ui| tokens = Some(Tokens::clone(Env::of(ui).tokens.tokens()))).textures_delta.clear();
+    let tokens = tokens.expect("the pass ran");
+
+    let mut app = app();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+    app.run("ui.colorPanel", json!({"mode": "rgb", "rgbPercent": false})).unwrap();
+    let paints = paints_hex(&app);
+    let undo = app.session.active().unwrap().history.undo.len();
+    let mut panel = Panel::new(app, show);
+    let range_end = |panel: &Panel| *panel.numeric_role("Red", Role::SPIN_BUTTON).expect("the R field's value and range").range.end();
+    assert!(range_end(&panel) > 100.0, "R counts 0 to 255 to begin with");
+
+    // The units cell follows the R field after the row's tight gap and is a small glyph wide.
+    let field = panel.rect_role("Red", Role::SPIN_BUTTON);
+    let cell = egui::pos2(field.right() + tokens.space.gap.tight + tokens.size.icon.glyph_sm / 2.0, field.center().y);
+
+    panel.click_at(cell);
+    panel.advance(1.0);
+    panel.frame();
+    assert!(!panel.app().ui.color_panel.rgb_percent, "a single click switches nothing");
+
+    panel.double_click_at(cell);
+    assert!(panel.app().ui.color_panel.rgb_percent, "a double click right of R switches the rows to percent");
+    panel.frame();
+    assert!(range_end(&panel) <= 100.0, "R counts percent after the switch");
+    assert_eq!(paints_hex(&panel.app()), paints, "the switch leaves the paints as they were");
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo, "the switch records no undo step");
+
+    panel.advance(1.0);
+    panel.double_click_at(cell);
+    assert!(!panel.app().ui.color_panel.rgb_percent, "a second double click switches back to 0 to 255");
+}
+
 /// A Color drag of the stop a preview shows moved past its neighbor keeps recoloring that stop on every update,
 /// not the stop at index 0 once the first update changed the previewed stops.
 #[test]
