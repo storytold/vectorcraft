@@ -951,6 +951,44 @@ fn a_short_tools_rail_shows_its_scroll_bar_at_rest() {
     assert_eq!(bars(&mut app, 10.0, 2000.0), 0, "a rail with room for every tool shows no scroll bar");
 }
 
+/// Dragging the docked Tools panel's scroll bar down to its end brings the controls under the tools into view, down to
+/// Edit Toolbar, and leaves the panel one column wide.
+#[test]
+fn dragging_the_docked_tools_panels_scroll_bar_reaches_its_last_control() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+    let height = 700.0;
+    let nodes = settled(&mut app, &ctx, 0.0, height);
+    let rail = nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools")).and_then(bounds).expect("the rail is drawn");
+    let tool = cells(&app, &nodes)[0];
+    let edit = |nodes: &[Node]| nodes.iter().find(|n| n.label() == Some("Edit Toolbar")).and_then(bounds).filter(shown);
+    assert_eq!(edit(&nodes), None, "Edit Toolbar starts out of view");
+
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, height)));
+    let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(0.5), screen_rect, ..Default::default() });
+    let bar = crate::tests_labels::flat_painted_shapes(&out.shapes)
+        .into_iter()
+        .filter_map(|shape| if let egui::Shape::Rect(r) = shape { Some(r.rect) } else { None })
+        .filter(|b| b.is_positive() && b.left() >= tool.right() && rail.expand(0.5).contains_rect(*b) && b.height() >= b.width() * 3.0)
+        .min_by(|a, b| a.width().total_cmp(&b.width()))
+        .expect("the rail shows its scroll bar with the pointer away");
+
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    let (from, to) = (bar.center(), Pos2::new(bar.center().x, height));
+    frame(&mut app, &ctx, 1.0, vec![Event::PointerMoved(from)], height);
+    frame(&mut app, &ctx, 1.05, vec![button(from, true)], height);
+    for k in 1..=4_u8 {
+        frame(&mut app, &ctx, 1.05 + f64::from(k) * 0.05, vec![Event::PointerMoved(from.lerp(to, f32::from(k) / 4.0))], height);
+    }
+    frame(&mut app, &ctx, 1.4, vec![button(to, false)], height);
+    let nodes = settled(&mut app, &ctx, 2.0, height);
+    let edit = edit(&nodes).expect("Edit Toolbar is in view at the end of the scroll bar");
+    assert!(rail.expand(0.5).contains_rect(edit), "Edit Toolbar lies inside the panel: {edit:?} in {rail:?}");
+    assert_eq!(columns(&cells(&app, &nodes).into_iter().filter(shown).collect::<Vec<_>>()), 1, "the panel keeps its one column");
+}
+
 /// In a window too short for the Tools panel, the controls under the tools scroll with them: the tool buttons fill
 /// the rail down to its bottom edge, Fill and Stroke starts out of view under them, and scrolling to the end brings
 /// Fill and Stroke into view under the last tool.
