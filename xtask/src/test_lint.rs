@@ -91,7 +91,17 @@
 //!   macOS or Windows is listed without failing the check: it tests code or behavior of that
 //!   platform and runs locally there;
 //! * `exact-pixel`: in a file that uses egui, an assertion that a screen rect (an identifier `rect`,
-//!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out.
+//!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out;
+//! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
+//!   `.to_string_lossy()`, `.to_str()`) with a literal of several names, or the text of a path one
+//!   `join` built from several names (`dir.join("a/b.png")`): Windows writes `\` between names. In
+//!   the code that reads and writes files ([`os_paths`] lists it), also `==` or `!=` on the text
+//!   of a path, unless the other side is a literal;
+//! * `path-format`: `format!` that writes a separator after the text of a path
+//!   (`format!("{}/a.png", dir.display())`), in test code and in that file code;
+//! * `verbatim-path`: the text of a path straight from `canonicalize`, in test code and in that
+//!   file code, or a test function that returns such a path: on Windows it starts with `\\?\`.
+//!   The path rules leave out code that a `cfg` keeps off Windows.
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -118,6 +128,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+mod os_paths;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
 pub const SOURCE_AUDITS: &[&str] = &[
@@ -182,10 +194,13 @@ pub enum Rule {
     FixtureOnly,
     NeverRun,
     ExactPixel,
+    PathText,
+    PathFormat,
+    VerbatimPath,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 17] = [
+    pub const ALL: [Rule; 20] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -203,6 +218,9 @@ impl Rule {
         Rule::FixtureOnly,
         Rule::NeverRun,
         Rule::ExactPixel,
+        Rule::PathText,
+        Rule::PathFormat,
+        Rule::VerbatimPath,
     ];
 
     pub fn id(self) -> &'static str {
@@ -224,6 +242,9 @@ impl Rule {
             Rule::FixtureOnly => "fixture-only",
             Rule::NeverRun => "never-run",
             Rule::ExactPixel => "exact-pixel",
+            Rule::PathText => "path-text",
+            Rule::PathFormat => "path-format",
+            Rule::VerbatimPath => "verbatim-path",
         }
     }
 
@@ -247,6 +268,11 @@ impl Rule {
             Rule::NeverRun => "make the test build on a target CI runs (Linux, FreeBSD), or run it in a CI leg for its target",
             Rule::ExactPixel => {
                 "assert relationships (inside its container, not overlapping, order, gap at least a spacing token), not a rect equal to numbers"
+            }
+            Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
+            Rule::PathFormat => "build the path with `Path::join`, one name at a time",
+            Rule::VerbatimPath => {
+                "take the Windows `\\\\?\\` prefix off with `vectorcraft_engine::cmd::findfiles::plain` (or get the path from `real_path` there)"
             }
         }
     }
@@ -2515,6 +2541,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(sleep_hits(&file));
     hits.extend(wall_clock_hits(&file));
     hits.extend(reads_source_hits(&file));
+    hits.extend(os_paths::hits(&file, ctx.module_cfgs.get(path).map_or(&[], Vec::as_slice)));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };

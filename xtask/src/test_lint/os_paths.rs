@@ -1,0 +1,1015 @@
+//! The test-lint rules for paths written as text, which differ between systems: Windows writes `\`
+//! between names, and `std::fs::canonicalize` there returns paths that start with `\\?\`.
+
+use std::collections::{BTreeSet, HashMap};
+
+use super::{
+    File, Hit, Rule, WINDOWS_TARGET, angle_end, blank, block_close, block_tail, cfg_value, cfgs_at, contains, find, guard_arg_count, in_regions,
+    inner_binding, is_assert_macro, is_assignment, is_ident, is_test_file, item_at, macro_calls, matching, norm_words, skip_turbofish, skip_ws,
+    split_args, tuple_elements, value_bindings, words,
+};
+
+/// The engine's and the app's code that reads, writes and grants access to files. The
+/// `verbatim-path` and `path-format` rules check it as they check tests, and `path-text` checks
+/// the `==` and `!=` in it.
+const FILE_ACCESS: &[&str] = &[
+    "crates/engine/src/file_access.rs",
+    "crates/engine/src/cmd/fileio/",
+    "crates/engine/src/cmd/fileio.rs",
+    "crates/engine/src/cmd/findfiles/",
+    "crates/engine/src/cmd/fontfiles.rs",
+    "crates/engine/src/cmd/linkfiles.rs",
+    "crates/engine/src/cmd/links.rs",
+    "crates/engine/src/cmd/package.rs",
+    "crates/engine/src/cmd/scripts.rs",
+    "crates/engine/src/script/files.rs",
+    "crates/engine/src/script/folder.rs",
+    "crates/engine/src/script/include.rs",
+    "crates/engine/src/script/dom/images.rs",
+    "crates/engine/src/script/dom/raster_capture.rs",
+    "crates/engine/src/script/dom/save_open.rs",
+    "crates/ui-egui/src/io/",
+];
+
+/// Methods that turn a path into text.
+const TO_TEXT: &[&[u8]] = &[b"to_string_lossy", b"display", b"to_str"];
+
+/// Methods that return one name of a path.
+const ONE_NAME: &[&[u8]] = &[b"file_name", b"file_stem", b"extension"];
+
+/// Methods whose result keeps what is known about the path or text they are called on.
+const KEPT: &[&[u8]] = &[
+    b"as_deref",
+    b"as_os_str",
+    b"as_path",
+    b"as_ref",
+    b"as_str",
+    b"borrow",
+    b"clone",
+    b"cloned",
+    b"contains",
+    b"ends_with",
+    b"eq",
+    b"expect",
+    b"into",
+    b"into_owned",
+    b"into_path_buf",
+    b"map_err",
+    b"ok",
+    b"parent",
+    b"starts_with",
+    b"to_owned",
+    b"to_path_buf",
+    b"to_string",
+    b"unwrap",
+    b"unwrap_or",
+    b"unwrap_or_default",
+    b"unwrap_or_else",
+    b"with_extension",
+    b"with_file_name",
+];
+
+/// Calls that take the `\\?\` prefix off the path they are given.
+const PLAIN: &[&[u8]] = &[b"plain", b"plain_path", b"unprefixed", b"without_verbatim"];
+
+/// Calls whose arguments an assertion compares with the rest of its operand.
+const COMPARED_CALLS: &[&[u8]] = &[b"contains", b"ends_with", b"eq", b"json!", b"starts_with", b"vec!"];
+
+/// What an expression is known to be.
+#[derive(Clone, Default)]
+struct Value {
+    /// A known path.
+    path: bool,
+    /// A path that a `join` of several names separated by `/` built.
+    slash: bool,
+    /// A path straight from `canonicalize`.
+    raw: bool,
+    /// The text of a path.
+    text: bool,
+    /// One name of a path.
+    name: bool,
+    /// The bindings the value comes from.
+    bound: Vec<(usize, usize)>,
+}
+
+/// A local of the function whose braces are at `body`, visible in `from..to`.
+struct Local {
+    name: String,
+    body: (usize, usize),
+    from: usize,
+    to: usize,
+    value: Value,
+}
+
+/// An expression: a name, a path or a call, and the methods called on it.
+struct Chain {
+    at: usize,
+    end: usize,
+    value: Value,
+    /// Where a path of it turns into text, and the path that does.
+    text_at: Option<(usize, Value)>,
+}
+
+struct Source<'a> {
+    file: &'a File<'a>,
+    /// The masked source without failure messages and printed text.
+    m: Vec<u8>,
+    /// The functions' first byte and body braces.
+    functions: Vec<(usize, usize, usize)>,
+}
+
+/// The hits of the rules on paths in `file`, whose module the `module_cfgs` predicates gate.
+pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
+    let file_access = !is_test_file(file.path) && FILE_ACCESS.iter().any(|p| file.path.starts_with(p));
+    let reads_path = |m: &[u8]| TO_TEXT.iter().any(|w| !words(m, w, 0, m.len()).is_empty()) || contains(m, b"canonicalize");
+    if (!file_access && file.regions.is_empty()) || !reads_path(&file.m) {
+        return vec![];
+    }
+    let functions =
+        words(&file.m, b"fn", 0, file.m.len()).into_iter().filter_map(|at| item_at(&file.m, at).map(|(_, _, open, close)| (at, open, close)));
+    let source = Source { file, m: without_shown_text(&file.m), functions: functions.collect() };
+    // Code that does not build on Windows uses the separators of the systems it builds on.
+    let off = |p: &str| cfg_value(p, &WINDOWS_TARGET) == Some(false);
+    let branches = branches_off_windows(file);
+    let runs_on_windows =
+        |at: usize| !module_cfgs.iter().any(|p| off(p)) && !cfgs_at(&file.cfgs, at).iter().any(|(p, _, _)| off(p)) && !in_regions(&branches, at);
+    let in_test = |at: usize| in_regions(&file.regions, at);
+    let chains = source.chains(&|at| file_access || in_test(at));
+    let mut hits = source.compared_text(&chains, &in_test);
+    hits.extend(source.verbatim_text(&chains));
+    hits.extend(source.verbatim_results(&in_test));
+    hits.extend(source.formatted(&|at| file_access || in_test(at)));
+    hits.extend(source.text_equality(&chains, &|at, value| if in_test(at) { value.slash } else { file_access }));
+    hits.retain(|&(at, _)| runs_on_windows(at));
+    let mut seen = BTreeSet::new();
+    hits.into_iter().map(|(_, hit)| hit).filter(|h| seen.insert((h.line, h.rule))).collect()
+}
+
+/// The blocks of each `if cfg!(…) {` and `if !cfg!(…) {` that do not run on Windows: its own when
+/// the condition does not hold there, and those of its `else` when it does.
+fn branches_off_windows(file: &File) -> Vec<(usize, usize)> {
+    let m = &file.m;
+    let mut out = vec![];
+    for at in words(m, b"cfg", 0, m.len()).into_iter().filter(|&at| m[at..].starts_with(b"cfg!(")) {
+        let before = m[..at].trim_ascii_end();
+        let negated = before.ends_with(b"!");
+        let head = before.strip_suffix(b"!").unwrap_or(before).trim_ascii_end();
+        let Some(close) = matching(m, at + "cfg!".len()).filter(|_| head.ends_with(b"if")) else { continue };
+        let open = skip_ws(m, close + 1);
+        let Some(holds) = cfg_value(&file.src_norm((at + "cfg!(".len(), close)), &WINDOWS_TARGET) else { continue };
+        let Some(mut end) = matching(m, open).filter(|_| m[open] == b'{') else { continue };
+        if holds == negated {
+            out.push((open, end));
+            continue;
+        }
+        loop {
+            let next = skip_ws(m, end + 1);
+            let block = find(m, b"{", next).filter(|_| m[next..].starts_with(b"else"));
+            let Some((from, to)) = block.and_then(|from| Some((from, matching(m, from)?))) else { break };
+            out.push((from, to));
+            end = to;
+        }
+    }
+    out
+}
+
+/// `m` without the failure messages of assertions and the arguments of macros that print or panic.
+fn without_shown_text(m: &[u8]) -> Vec<u8> {
+    let mut out = m.to_vec();
+    for call in macro_calls(m, 0, m.len()) {
+        let checked = match call.name.as_str() {
+            name if is_assert_macro(name) => guard_arg_count(name),
+            "panic" | "print" | "println" | "eprint" | "eprintln" | "unreachable" => 0,
+            _ => continue,
+        };
+        if let (Some(&(from, _)), Some(&(_, to))) = (call.args.get(checked), call.args.last()) {
+            blank(&mut out, from, to);
+        }
+    }
+    out
+}
+
+/// What a hit is found at, and the hit.
+type Found = (usize, Hit);
+
+impl Source<'_> {
+    fn found(&self, at: usize, rule: Rule, note: &str, bound: &[(usize, usize)]) -> Found {
+        let mut hit = self.file.hit(at, rule, self.file.test_at(at), note.to_owned());
+        for &(from, to) in bound {
+            hit.gates.extend(self.file.lines.of(from)..=self.file.lines.of(to));
+        }
+        (at, hit)
+    }
+
+    /// `hit` with its span through the last line of the argument `last`.
+    fn through(&self, mut hit: Hit, last: (usize, usize)) -> Hit {
+        let end = last.0 + self.m[last.0..last.1].trim_ascii_end().len();
+        hit.last = hit.last.max(self.file.lines.of(end.saturating_sub(1)));
+        hit
+    }
+
+    /// The text between the quotes of the string literal at `at`, which may be raw, and the offset
+    /// of its closing quote.
+    fn literal(&self, at: usize) -> Option<(&str, usize)> {
+        let raw = self.m.get(at..).and_then(|m| m.strip_prefix(b"r")).map(|m| 1 + m.iter().take_while(|&&c| c == b'#').count());
+        let at = at + raw.unwrap_or(0);
+        let close = find(&self.m, b"\"", at + 1).filter(|_| self.m.get(at) == Some(&b'"'))?;
+        Some((std::str::from_utf8(&self.file.src[at + 1..close]).ok()?, close))
+    }
+
+    /// Whether the arguments that open at `open` start with a literal that names a file in a folder.
+    fn slash_argument(&self, open: usize) -> bool {
+        let mut at = skip_ws(&self.m, open + 1);
+        if self.m.get(at) == Some(&b'&') {
+            at = skip_ws(&self.m, at + 1);
+        }
+        if self.m[at..].starts_with(b"format!(") {
+            at = skip_ws(&self.m, at + "format!(".len());
+        }
+        self.literal(at).is_some_and(|(text, _)| several_names(text))
+    }
+
+    /// The value of the local `name` at `at`, unless a loop, match arm or closure there binds the
+    /// name too.
+    fn local(&self, name: &[u8], at: usize, locals: &[Local]) -> Value {
+        let Some(l) = locals.iter().rev().find(|l| l.name.as_bytes() == name && l.from <= at && at < l.to) else { return Value::default() };
+        if !(l.value.path || l.value.slash || l.value.raw || l.value.text) {
+            return Value::default();
+        }
+        let shadowed = inner_binding(&self.m[l.body.0..=l.body.1], &l.name, at - l.body.0).is_some_and(|inner| l.body.0 + inner > l.from);
+        if shadowed { Value::default() } else { l.value.clone() }
+    }
+
+    /// The expression at `at`, read up to `to`.
+    fn chain(&self, at: usize, to: usize, locals: &[Local]) -> Chain {
+        let m = &self.m[..to];
+        let mut i = skip_ws(m, at);
+        while matches!(m.get(i), Some(b'&' | b'*')) || m[i..].starts_with(b"mut ") {
+            i = skip_ws(m, i + if m[i] == b'm' { 4 } else { 1 });
+        }
+        let mut value = Value::default();
+        if m.get(i) == Some(&b'(') {
+            let Some(close) = matching(m, i) else { return Chain { at, end: i, value, text_at: None } };
+            if split_args(m, i + 1, close).len() == 1 {
+                value = self.value(i + 1, close, locals);
+            }
+            i = close + 1;
+        } else {
+            let start = i;
+            let mut last = i;
+            let mut path = false;
+            loop {
+                last = if i > start { i } else { last };
+                i += m[i..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
+                if i == last || !m[i..].starts_with(b"::") {
+                    break;
+                }
+                path = true;
+                i += 2;
+            }
+            let name = &m[last..i];
+            if name.is_empty() {
+                return Chain { at, end: i, value, text_at: None };
+            }
+            match m.get(i) {
+                Some(b'(') => {
+                    let Some(close) = matching(m, i) else { return Chain { at, end: i, value, text_at: None } };
+                    let argument = || split_args(m, i + 1, close).first().map(|&(f, t)| self.value(f, t, locals)).unwrap_or_default();
+                    let built = [b"Path::new".as_slice(), b"PathBuf::from"]
+                        .iter()
+                        .any(|&ctor| m[start..i].strip_suffix(ctor).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(b"::")));
+                    if name == b"canonicalize" {
+                        value.raw = true;
+                    } else if built {
+                        value = Value { path: true, text: false, name: false, ..argument() };
+                    } else if name[0].is_ascii_uppercase() {
+                        value = argument();
+                    }
+                    i = close + 1;
+                }
+                Some(b'!') if matches!(m.get(i + 1), Some(b'(' | b'[' | b'{')) => i = matching(m, i + 1).map_or(m.len(), |close| close + 1),
+                _ if !path => {
+                    value = self.local(name, start, locals);
+                }
+                _ => {}
+            }
+        }
+        let mut text_at = None;
+        loop {
+            let next = skip_ws(m, i);
+            match m.get(next) {
+                Some(b'?') => i = next + 1,
+                Some(b'[') if next == i => {
+                    i = matching(m, i).map_or(m.len(), |close| close + 1);
+                    value = Value::default();
+                }
+                Some(b'.') if m.get(next + 1) != Some(&b'.') => {
+                    let name_at = skip_ws(m, next + 1);
+                    let end = name_at + m[name_at..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
+                    if end == name_at {
+                        break;
+                    }
+                    let name = &m[name_at..end];
+                    let open = skip_turbofish(m, skip_ws(m, end));
+                    if m.get(open) != Some(&b'(') {
+                        // A field.
+                        value = Value::default();
+                        i = end;
+                        continue;
+                    }
+                    match name {
+                        b"canonicalize" => value = Value { raw: true, ..Value::default() },
+                        b"join" => {
+                            value.slash |= self.slash_argument(open);
+                            value.name = false;
+                        }
+                        _ if TO_TEXT.contains(&name) => {
+                            if !value.name && (name != b"to_str" || value.path || value.slash || value.raw) {
+                                text_at = Some((name_at, value.clone()));
+                                value.path = false;
+                                value.text = true;
+                            }
+                        }
+                        // What a closure returns for the path in an `Option` or a `Result`.
+                        b"map" | b"and_then" => {
+                            let inner = matching(m, open).and_then(|close| self.closure(open, close, value));
+                            value = inner.as_ref().map(|c| c.value.clone()).unwrap_or_default();
+                            text_at = text_at.or(inner.and_then(|c| c.text_at));
+                        }
+                        // Bytes to hash name the file; they are not shown or used as a path.
+                        b"as_bytes" => (text_at, value) = (None, Value::default()),
+                        _ if ONE_NAME.contains(&name) => value = Value { name: true, ..Value::default() },
+                        _ if KEPT.contains(&name) => {}
+                        _ => value = Value::default(),
+                    }
+                    i = matching(m, open).map_or(m.len(), |close| close + 1);
+                }
+                _ => break,
+            }
+        }
+        Chain { at, end: i, value, text_at }
+    }
+
+    /// The expression that the closure `|name| …` in the parentheses `open..=close` returns for an
+    /// argument that is `value`.
+    fn closure(&self, open: usize, close: usize, value: Value) -> Option<Chain> {
+        let m = &self.m;
+        let bar = skip_ws(m, open + 1);
+        let end = bar + 1 + m[bar..close].strip_prefix(b"|")?.iter().position(|&c| c == b'|')?;
+        let name = m[bar + 1..end].trim_ascii();
+        if name.is_empty() || !name.iter().all(|&c| is_ident(c)) {
+            return None;
+        }
+        let local = Local { name: String::from_utf8_lossy(name).into_owned(), body: (open, close), from: end, to: close, value };
+        let chain = self.chain(end + 1, close, &[local]);
+        (skip_ws(&m[..close], chain.end) >= close).then_some(chain)
+    }
+
+    /// The value of the whole expression in `from..to`.
+    fn value(&self, from: usize, to: usize, locals: &[Local]) -> Value {
+        let chain = self.chain(from, to, locals);
+        if skip_ws(&self.m[..to], chain.end) >= to { chain.value } else { Value::default() }
+    }
+
+    /// The path parameters of the function at `at` whose body is `open..=close`.
+    fn path_parameters(&self, at: usize, open: usize, close: usize) -> Vec<Local> {
+        let signature = &self.m[..open];
+        let name = skip_ws(signature, at + "fn".len());
+        let end = name + signature[name..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
+        let mut params = skip_ws(signature, end);
+        if signature.get(params) == Some(&b'<') {
+            params = skip_ws(signature, angle_end(signature, params));
+        }
+        let Some(end) = matching(signature, params).filter(|_| signature[params] == b'(') else { return vec![] };
+        split_args(signature, params + 1, end)
+            .into_iter()
+            .filter_map(|(from, to)| {
+                let start = skip_ws(signature, from);
+                let colon = find(&signature[..to], b":", start)?;
+                let name = norm_words(&signature[start..colon]);
+                let name = name.strip_prefix("mut ").unwrap_or(&name);
+                if name.is_empty() || !name.bytes().all(|c| is_ident(c) || c >= 0x80) || !path_parameter_type(&signature[colon + 1..to]) {
+                    return None;
+                }
+                let last = start + signature[start..to].trim_ascii_end().len() - 1;
+                let value = Value { path: true, bound: vec![(start, last)], ..Value::default() };
+                Some(Local { name: name.to_owned(), body: (open, close), from: open, to: close, value })
+            })
+            .collect()
+    }
+
+    /// The parameters and locals of the function, in the order their values complete.
+    fn locals(&self, at: usize, open: usize, close: usize) -> Vec<Local> {
+        let m = &self.m;
+        let body = &m[open..=close];
+        let mut out = self.path_parameters(at, open, close);
+        for ((at, names, from, end), _) in value_bindings(m, open, close, close) {
+            let tuple = if names.iter().any(|(_, pos)| pos.is_some()) { tuple_elements(m, from, end) } else { vec![] };
+            for (name, pos) in names {
+                let (from, to) = pos.and_then(|pos| pos.element(tuple.len())).and_then(|i| tuple.get(i).copied()).unwrap_or((from, end));
+                let mut value = self.value(from, to, &out);
+                value.bound.push((at, end));
+                out.push(Local { name, body: (open, close), from: end, to: open + block_close(body, at - open), value });
+            }
+        }
+        out
+    }
+
+    /// The innermost function that holds `at`.
+    fn function(&self, at: usize) -> Option<(usize, usize, usize)> {
+        self.functions.iter().copied().filter(|&(_, open, close)| open < at && at < close).max_by_key(|&(_, open, _)| open)
+    }
+
+    /// The expressions that start where `checked` holds.
+    fn chains(&self, checked: &dyn Fn(usize) -> bool) -> Vec<Chain> {
+        let m = &self.m;
+        let mut locals: HashMap<usize, Vec<Local>> = HashMap::new();
+        let mut out = vec![];
+        for i in 0..m.len() {
+            let starts = (m[i].is_ascii_alphabetic() || m[i] == b'_') && !i.checked_sub(1).is_some_and(|j| is_ident(m[j]) || m[j] >= 0x80);
+            if !starts || !checked(i) {
+                continue;
+            }
+            let before = m[..i].trim_ascii_end();
+            if before.ends_with(b"::") || (before.ends_with(b".") && !before.ends_with(b"..")) {
+                continue;
+            }
+            let Some((at, open, close)) = self.function(i) else { continue };
+            let chain = self.chain(i, close, locals.entry(open).or_insert_with(|| self.locals(at, open, close)));
+            if chain.value.text || chain.text_at.is_some() {
+                out.push(chain);
+            }
+        }
+        out
+    }
+
+    /// Whether the value of the expression at `at` is compared by the operand that starts at
+    /// `from`, rather than passed to the code under test.
+    fn exposed(&self, from: usize, at: usize) -> bool {
+        let mut open = vec![];
+        for (i, &c) in self.m.iter().enumerate().take(at).skip(from) {
+            match c {
+                b'(' | b'[' | b'{' => open.push(i),
+                b')' | b']' | b'}' => {
+                    open.pop();
+                }
+                _ => {}
+            }
+        }
+        open.into_iter().all(|i| {
+            let before = self.m[from..i].trim_ascii_end();
+            let bang = before.ends_with(b"!") && before.len() > 1;
+            let name = &before[..before.len() - usize::from(bang)];
+            let start = name.len() - name.iter().rev().take_while(|&&c| is_ident(c)).count();
+            let callee = &before[start..];
+            match self.m[i] {
+                b'{' => matches!(before.last(), Some(b'(' | b'[' | b',' | b':')),
+                _ if callee.is_empty() || callee == b"!" => true,
+                _ => COMPARED_CALLS.contains(&callee) || callee[0].is_ascii_uppercase(),
+            }
+        })
+    }
+
+    /// Assertions on the text of a path whose names `/` separates.
+    fn compared_text(&self, chains: &[Chain], in_test: &dyn Fn(usize) -> bool) -> Vec<Found> {
+        let mut out = vec![];
+        for call in macro_calls(&self.m, 0, self.m.len()).into_iter().filter(|c| is_assert_macro(&c.name) && in_test(c.at)) {
+            let args = call.args.get(..guard_arg_count(&call.name)).unwrap_or_default();
+            let Some(&last) = args.last() else { continue };
+            let clauses;
+            let operands = if let [(from, to)] = args {
+                clauses = condition_clauses(&self.m, *from, *to);
+                clauses.as_slice()
+            } else {
+                args
+            };
+            // The texts of paths and the operand of each, and the operands that hold a literal.
+            let (mut texts, mut literals) = (vec![], vec![]);
+            for (n, &(from, to)) in operands.iter().enumerate() {
+                let compared = chains.iter().filter(|c| from <= c.at && c.at < to && c.value.text && self.exposed(from, c.at));
+                texts.extend(compared.map(|c| (n, &c.value)));
+                let mut i = from;
+                while let Some(at) = find(&self.m[..to], b"\"", i) {
+                    let Some((value, close)) = self.literal(at) else { break };
+                    if several_names(value) && self.exposed(from, at) {
+                        literals.push(n);
+                    }
+                    i = close + 1;
+                }
+            }
+            let beside = |n: usize| literals.iter().any(|&l| if args.len() == 1 { l == n } else { l != n });
+            let mut offending = texts.into_iter().filter(|&(n, v)| v.slash || beside(n)).peekable();
+            if offending.peek().is_none() {
+                continue;
+            }
+            let bound: Vec<_> = offending.flat_map(|(_, value)| value.bound.iter().copied()).collect();
+            let note = format!("{}! compares the text of a path whose names `/` separates", call.name);
+            let (at, hit) = self.found(call.at, Rule::PathText, &note, &bound);
+            out.push((at, self.through(hit, last)));
+        }
+        out
+    }
+
+    /// `==` and `!=` on the text of a path `checked` accepts there, unless the other side is a
+    /// literal.
+    fn text_equality(&self, chains: &[Chain], checked: &dyn Fn(usize, &Value) -> bool) -> Vec<Found> {
+        let m = &self.m;
+        let mut out = vec![];
+        for at in (0..m.len().saturating_sub(1)).filter(|&i| matches!(m[i], b'=' | b'!') && m[i + 1] == b'=') {
+            if m[at + 1..].starts_with(b"==") || (at > 0 && matches!(m[at - 1], b'=' | b'<' | b'>')) {
+                continue;
+            }
+            let right = skip_ws(m, at + 2);
+            let reads = |c: &&Chain| skip_ws(m, c.end) == at || (right <= c.at && m[right..c.at].iter().all(|&b| matches!(b, b'&' | b'*')));
+            let literal_after = m[right..].starts_with(b"\"") || m[right..].starts_with(b"Some(\"");
+            let left = m[..at].trim_ascii_end();
+            let literal_before = match left.strip_suffix(b")") {
+                Some(inner) => inner.strip_suffix(b"\"").is_some_and(|text| text.trim_ascii_end().ends_with(b"Some(\"")),
+                None => left.ends_with(b"\""),
+            };
+            let literal = literal_after || literal_before;
+            if let Some(c) = chains.iter().filter(|c| c.value.text && checked(at, &c.value)).find(reads).filter(|_| !literal) {
+                let (from, to) =
+                    if c.at < at { (c.at, operand_boundary(m, right, false)) } else { (skip_ws(&m[..at], operand_boundary(m, at, true)), c.end) };
+                let (at, mut hit) = self.found(at, Rule::PathText, "compares the text of two paths", &c.value.bound);
+                hit.first = hit.first.min(self.file.lines.of(from));
+                out.push((at, self.through(hit, (from, to))));
+            }
+        }
+        out
+    }
+
+    /// The text of a path straight from `canonicalize`.
+    fn verbatim_text(&self, chains: &[Chain]) -> Vec<Found> {
+        chains
+            .iter()
+            .filter_map(|c| {
+                let (at, value) = c.text_at.as_ref()?;
+                if !value.raw || self.made_plain(*at) {
+                    return None;
+                }
+                let (at, mut hit) = self.found(*at, Rule::VerbatimPath, "uses the text of a path from `canonicalize`", &value.bound);
+                hit.first = self.file.lines.of(c.at);
+                Some((at, hit))
+            })
+            .collect()
+    }
+
+    /// Whether the innermost call around `at` is one of [`PLAIN`].
+    fn made_plain(&self, at: usize) -> bool {
+        let mut depth = 0usize;
+        let Some(open) = (0..at).rev().find(|&i| match self.m[i] {
+            b')' | b']' | b'}' => {
+                depth += 1;
+                false
+            }
+            b'(' | b'[' | b'{' if depth > 0 => {
+                depth -= 1;
+                false
+            }
+            b'(' | b'[' | b'{' => true,
+            _ => false,
+        }) else {
+            return false;
+        };
+        let before = &self.m[..open];
+        let start = before.len() - before.iter().rev().take_while(|&&c| is_ident(c)).count();
+        PLAIN.contains(&&before[start..])
+    }
+
+    /// Test functions that return a path straight from `canonicalize`.
+    fn verbatim_results(&self, in_test: &dyn Fn(usize) -> bool) -> Vec<Found> {
+        let m = &self.m;
+        let mut out = vec![];
+        for &(at, open, close) in self.functions.iter().filter(|&&(at, _, _)| in_test(at)) {
+            let signature = &m[at..open];
+            if !contains(signature, b"->") || signature.trim_ascii_end().ends_with(b"bool") {
+                continue;
+            }
+            let (from, to) = block_tail(m, open, close + 1);
+            let value = self.value(from, to, &self.locals(at, open, close));
+            if value.raw && !value.text {
+                out.push(self.found(from, Rule::VerbatimPath, "returns a path from `canonicalize`", &value.bound));
+            }
+        }
+        out
+    }
+
+    /// `format!` with the text of a path before a separator.
+    fn formatted(&self, checked: &dyn Fn(usize) -> bool) -> Vec<Found> {
+        let m = &self.m;
+        let mut out = vec![];
+        for call in macro_calls(m, 0, m.len()).into_iter().filter(|c| c.name == "format" && checked(c.at)) {
+            let Some(&first) = call.args.first() else { continue };
+            let Some((template, _)) = self.literal(skip_ws(m, first.0)) else { continue };
+            let Some((at, open, close)) = self.function(call.at) else { continue };
+            let locals = self.locals(at, open, close);
+            let args: Vec<_> = call.args[1..].iter().map(|&(from, to)| format_argument(m, from, to)).collect();
+            for (place, name) in before_separator(template) {
+                let value = match name.parse::<usize>().ok().or(name.is_empty().then_some(place)) {
+                    Some(index) => args.get(index).map(|&(_, from, to)| self.value(from, to, &locals)).unwrap_or_default(),
+                    None => args
+                        .iter()
+                        .find(|&&(arg, _, _)| arg == name.as_bytes())
+                        .map_or_else(|| self.local(name.as_bytes(), call.at, &locals), |&(_, from, to)| self.value(from, to, &locals)),
+                };
+                if value.text {
+                    let (at, hit) = self.found(call.at, Rule::PathFormat, "format! writes a separator after the text of a path", &value.bound);
+                    out.push((at, self.through(hit, *call.args.last().unwrap_or(&first))));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Whether the type names a path or uses `impl AsRef<Path>`.
+fn path_parameter_type(ty: &[u8]) -> bool {
+    let ty = norm_words(ty);
+    let (ty, names) = if let Some(inner) = ty.strip_prefix("impl AsRef<").and_then(|ty| ty.strip_suffix('>')) {
+        (inner, &["Path"][..])
+    } else if let Some(inner) = ty.strip_prefix('&') {
+        (inner, &["Path", "PathBuf"][..])
+    } else {
+        (ty.as_str(), &["PathBuf"][..])
+    };
+    let ty = ty.strip_prefix("::").unwrap_or(ty);
+    names.contains(&ty.strip_prefix("std::path::").unwrap_or(ty))
+}
+
+/// The start or exclusive end of the operand next to the comparison.
+fn operand_boundary(m: &[u8], from: usize, backward: bool) -> usize {
+    let (open, close) = if backward { (b")]}", b"([{") } else { (b"([{", b")]}") };
+    let len = if backward { from } else { m.len() - from };
+    let mut brackets = vec![];
+    for offset in 0..len {
+        let i = if backward { from - 1 - offset } else { from + offset };
+        let c = m[i];
+        let next = if backward { i.checked_sub(1) } else { Some(i + 1) };
+        let boolean = matches!(c, b'&' | b'|') && next.and_then(|j| m.get(j)) == Some(&c);
+        if brackets.is_empty() && (matches!(c, b';' | b'{' | b'}' | b',') || boolean) {
+            return i + usize::from(backward);
+        }
+        if let Some(j) = open.iter().position(|&b| b == c) {
+            brackets.push(close[j]);
+        } else if close.contains(&c) && brackets.pop() != Some(c) {
+            return i + usize::from(backward);
+        }
+    }
+    if backward { 0 } else { m.len() }
+}
+
+/// The clauses separated by top-level Boolean operators.
+fn condition_clauses(m: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let m = &m[..to];
+    let (mut clauses, mut depth, mut start) = (vec![], 0i32, from);
+    for (at, &byte) in m.iter().enumerate().skip(from) {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'&' | b'|' if depth == 0 && start <= at && m.get(at + 1) == Some(&byte) => {
+                clauses.push((start, at));
+                start = at + 2;
+            }
+            _ => {}
+        }
+    }
+    clauses.push((start, to));
+    clauses
+}
+
+/// The optional name and the value range of a format argument.
+fn format_argument(m: &[u8], from: usize, to: usize) -> (&[u8], usize, usize) {
+    let start = skip_ws(&m[..to], from);
+    let end = start + m[start..to].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
+    let eq = skip_ws(&m[..to], end);
+    if start < end && is_assignment(&m[..to], eq) { (&m[start..end], eq + 1, to) } else { (b"", from, to) }
+}
+
+/// Whether the literal `text` names a file in a folder: a `/` between two names, and neither a URL
+/// nor markup.
+fn several_names(text: &str) -> bool {
+    !text.contains("://") && !text.contains(['<', '>', ';', '"', '=']) && text.trim_matches('/').contains('/')
+}
+
+/// The placeholders of the format string `template` that a `/` follows: how many placeholders
+/// without a name come before each, and its name or index.
+fn before_separator(template: &str) -> Vec<(usize, &str)> {
+    let mut out = vec![];
+    let (mut rest, mut place) = (template, 0);
+    while let Some(open) = rest.find('{') {
+        rest = &rest[open + 1..];
+        if let Some(after) = rest.strip_prefix('{') {
+            rest = after;
+            continue;
+        }
+        let Some(close) = rest.find('}') else { break };
+        let name = rest[..close].split(':').next().unwrap_or_default().trim();
+        rest = &rest[close + 1..];
+        if rest.starts_with('/') {
+            out.push((place, name));
+        }
+        place += usize::from(name.is_empty());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Ctx, finish, lint_file, touches};
+    use super::*;
+
+    /// The rules on paths that `src`, the file at `path`, breaks: the line and rule of each hit.
+    fn hits_in(path: &str, src: &str) -> Vec<(usize, &'static str)> {
+        let rules = [Rule::PathText, Rule::PathFormat, Rule::VerbatimPath];
+        lint_file(path, src, &Ctx::default()).into_iter().filter(|h| rules.contains(&h.rule)).map(|h| (h.line, h.rule.id())).collect()
+    }
+
+    /// [`hits_in`] for a test with `body` from line 3.
+    fn in_test(body: &str) -> Vec<(usize, &'static str)> {
+        hits_in("crates/x/src/tests.rs", &format!("#[test]\nfn t() {{\n    {body}\n}}\n"))
+    }
+
+    #[test]
+    fn path_text_reports_the_text_of_a_path_one_join_built() {
+        let hit = [(3, "path-text")];
+        assert_eq!(in_test("assert_eq!(link(&s), base.join(\"main/b.png\").to_string_lossy());"), hit);
+        assert_eq!(in_test("assert_eq!(link(&s), base.join(r\"main/b.png\").to_string_lossy());"), hit, "a raw string");
+        assert_eq!(in_test("assert_eq!(link(&s), dir.0.join(format!(\"main/{n}.png\")).display().to_string());"), hit);
+        assert_eq!(in_test("assert!(message.contains(&root.join(\"in/doc.txt\").display().to_string()), \"{message}\");"), hit);
+        assert_eq!(
+            in_test("let b = base.join(\"main/b.png\");\n    assert_eq!(images(&s), vec![(id, Some(b.to_string_lossy().into_owned()))]);"),
+            [(4, "path-text")]
+        );
+        let tuple = "let (a, b) = (base.join(\"a.png\"), base.join(\"main/b.png\"));\n    assert_eq!(link(&s), b.to_str());\n    assert_eq!(link(&s), a.to_str());";
+        assert_eq!(in_test(tuple), [(4, "path-text")], "only the second path has two names in one join");
+        let text = "let file = base.join(\"out/a.svg\");\n    let shown = file.to_string_lossy().into_owned();\n    assert_eq!(out[0], json!([\"a.svg\", shown]));";
+        assert_eq!(in_test(text), [(5, "path-text")], "a local that holds the text");
+        assert_eq!(
+            in_test(
+                "let want = base.join(\"main/b.png\");\n    let n = reads.iter().filter(|p| **p == want.to_string_lossy()).count();\n    assert_eq!(n, 1);"
+            ),
+            [(4, "path-text")]
+        );
+    }
+
+    #[test]
+    fn path_text_leaves_out_paths_and_names_joined_one_at_a_time() {
+        assert_eq!(in_test("assert_eq!(link(&s), base.join(\"main\").join(\"b.png\").to_string_lossy());"), []);
+        assert_eq!(in_test("assert_eq!(found, base.join(\"main/b.png\"));"), [], "two paths");
+        assert_eq!(in_test("assert_eq!(Path::new(&found), base.join(\"main/b.png\"));"), [], "two paths");
+        assert_eq!(in_test("assert_eq!(run(&base.join(\"main/b.png\").to_string_lossy()), 1);"), [], "input to the code under test");
+        assert_eq!(in_test("assert!(ok, \"{}\", base.join(\"main/b.png\").display());"), [], "a failure message");
+        assert_eq!(in_test("assert_eq!(base.join(\"main/b.png\").file_name().unwrap().to_string_lossy(), \"b.png\");"), [], "one name");
+        assert_eq!(in_test("assert_eq!(names.join(\"/\"), shown.to_string_lossy());"), [], "a list joined into text");
+        let shadowed = "let p = base.join(\"main/b.png\");\n    let seen: Vec<String> = all.iter().map(|p| p.to_string_lossy().into_owned()).collect();\n    assert_eq!(seen.len(), 1);";
+        assert_eq!(in_test(shadowed), []);
+    }
+
+    #[test]
+    fn path_text_reports_the_text_of_a_path_beside_a_literal_of_several_names() {
+        let hit = [(3, "path-text")];
+        assert_eq!(in_test("assert_eq!(path.display().to_string(), \"sub/a.png\");"), hit);
+        assert_eq!(in_test("assert!(path.to_string_lossy().ends_with(\"sub/a.png\"));"), hit);
+        assert_eq!(in_test("assert_eq!(path.display().to_string(), \"a.png\");"), []);
+        assert_eq!(in_test("assert!(path.ends_with(\"sub/a.png\"));"), [], "Path::ends_with compares names");
+        assert_eq!(in_test("assert_eq!(url, \"https://a.example/b/c\"); assert_eq!(p.to_str(), other);"), []);
+        assert_eq!(in_test("assert_eq!(names, [\"/tmp/site/a.css\", png.to_str().unwrap()]);"), [], "another item of the list");
+        assert_eq!(in_test("assert!(svg.contains(\"data:image/png;base64,\") && !svg.contains(&photo.display().to_string()));"), [], "not a path");
+    }
+
+    #[test]
+    fn path_text_pairs_a_literal_with_path_text_in_the_same_clause() {
+        assert_eq!(in_test("assert!(path.to_str() == expected && mime == \"image/png\");"), []);
+        assert_eq!(in_test("assert!(mime == \"image/png\" || path.to_str() == expected);"), []);
+        assert_eq!(in_test("assert!(ready && path.to_string_lossy().ends_with(\"sub/a.png\"));"), [(3, "path-text")]);
+        assert_eq!(in_test("assert!(path.to_string_lossy().ends_with((ready && saved, \"sub/a.png\").1));"), [(3, "path-text")]);
+    }
+
+    #[test]
+    fn to_str_requires_a_known_path() {
+        assert_eq!(in_test("assert_eq!(content_type.to_str().unwrap(), \"image/png\");"), []);
+        assert_eq!(in_test("run(&format!(\"{}/a.png\", content_type.to_str().unwrap()));"), []);
+        assert_eq!(in_test("run(dir.canonicalize().unwrap().to_str());"), [(3, "verbatim-path")]);
+    }
+
+    #[test]
+    fn as_os_str_preserves_what_is_known_about_a_path_or_name() {
+        assert_eq!(in_test("assert_eq!(actual, base.join(\"sub/a.png\").as_os_str().to_string_lossy());"), [(3, "path-text")]);
+        assert_eq!(in_test("run(dir.canonicalize().unwrap().as_os_str().to_string_lossy());"), [(3, "verbatim-path")]);
+        assert_eq!(in_test("assert_eq!(actual, path.file_name().unwrap().as_os_str().to_string_lossy());"), []);
+    }
+
+    #[test]
+    fn path_text_reports_equality_of_the_text_of_paths_in_file_code() {
+        let same = |op: &str| format!("fn same(a: &Path, b: &Path) -> bool {{\n    {op}\n}}\n");
+        let file = "crates/engine/src/file_access.rs";
+        assert_eq!(hits_in(file, &same("a.to_string_lossy() == b.to_string_lossy()")), [(2, "path-text")]);
+        assert_eq!(hits_in(file, &same("text != &*b.to_string_lossy()")), [(2, "path-text")]);
+        assert_eq!(hits_in(file, &same("a == b")), []);
+        for literal in ["a.to_str() == Some(\"-\")", "Some(\"-\") == a.to_str()", "\"-\" != a.to_string_lossy()"] {
+            assert_eq!(hits_in(file, &same(literal)), [], "{literal}");
+        }
+        assert_eq!(hits_in(file, &same("run(\"-\") == a.to_string_lossy()")), [(2, "path-text")], "a call");
+        assert_eq!(hits_in(file, &same("a.file_name().unwrap().to_string_lossy() == name")), [], "one name");
+        assert_eq!(hits_in("crates/engine/src/cmd/path.rs", &same("a.to_string_lossy() == b.to_string_lossy()")), [], "other code");
+    }
+
+    #[test]
+    fn to_str_reads_declared_path_parameters() {
+        let file = "crates/engine/src/file_access.rs";
+        assert_eq!(hits_in(file, "fn same(a: &Path, b: &Path) -> bool { a.to_str() == b.to_str() }"), [(1, "path-text")]);
+        for prefix in ["", "std::path::"] {
+            for (ty, receiver) in [
+                (format!("&{prefix}Path"), "a"),
+                (format!("{prefix}PathBuf"), "a"),
+                (format!("&{prefix}PathBuf"), "a.as_os_str()"),
+                (format!("impl AsRef<{prefix}Path>"), "a.as_ref()"),
+            ] {
+                let src = format!("fn same<T: Fn()>(a: {ty}, text: Option<&str>) -> bool {{\n    {receiver}.to_str() == text\n}}");
+                assert_eq!(hits_in(file, &src), [(2, "path-text")], "{ty}");
+            }
+        }
+        for accessor in ["file_name", "file_stem", "extension"] {
+            let src = format!("fn same(a: &Path, text: Option<&str>) -> bool {{ a.{accessor}().unwrap().to_str() == text }}");
+            assert_eq!(hits_in(file, &src), [], "{accessor}");
+        }
+    }
+
+    #[test]
+    fn to_str_reads_constructed_paths_and_locals() {
+        let file = "crates/engine/src/file_access.rs";
+        let same = |body| format!("fn same(a: &Path, text: Option<&str>) -> bool {{\n    {body}\n}}");
+        assert_eq!(hits_in(file, &same("Path::new(\"input\").to_str() == text")), [(2, "path-text")]);
+        let body = "let path = std::path::PathBuf::from(\"input\");\n    let alias = &path;\n    alias.to_str() == text";
+        assert_eq!(hits_in(file, &same(body)), [(4, "path-text")]);
+        assert_eq!(hits_in(file, &same("let alias = a;\n    alias.to_str() == text")), [(3, "path-text")]);
+        assert_eq!(hits_in(file, &same("let a = header();\n    a.to_str() == text")), []);
+    }
+
+    #[test]
+    fn path_text_equality_covers_the_multiline_operand() {
+        let file = "crates/engine/src/file_access.rs";
+        for (src, span, changed) in [
+            ("fn same(a: &Path) -> bool {\n    a\n        .to_string_lossy()\n        == other\n}\n", (2, 4), 3),
+            ("fn same(b: &Path) -> bool {\n    other !=\n        b\n            .to_string_lossy()\n}\n", (2, 4), 4),
+        ] {
+            let found = lint_file(file, src, &Ctx::default());
+            let hit = found.iter().find(|h| h.rule == Rule::PathText).unwrap();
+            assert_eq!((hit.first, hit.last), span);
+            assert!(touches(hit, Some(&[changed].into_iter().collect())));
+        }
+    }
+
+    #[test]
+    fn path_text_equality_covers_the_other_operand() {
+        let file = "crates/engine/src/file_access.rs";
+        for (expr, span, changed) in [
+            ("a.to_string_lossy() ==\n        other;", (3, 4), 4),
+            ("other\n        != b.to_string_lossy();", (3, 4), 3),
+            ("run(\n        a.to_string_lossy() ==\n        pick(x,\n            y),\n        ready(),\n    );", (4, 6), 6),
+            ("run(\n        ready(),\n        pick(x,\n            y) != b.to_string_lossy()\n    );", (5, 6), 5),
+            ("if a.to_string_lossy() ==\n        other\n        && ready()\n    {}", (3, 4), 4),
+            ("if ready()\n        || other\n        != b.to_string_lossy()\n    {}", (4, 5), 4),
+            ("if a.to_string_lossy() !=\n        other\n    {\n        run();\n    }", (3, 4), 4),
+            ("run((a.to_string_lossy() ==\n        other\n    )\n        .then(run));", (3, 4), 4),
+        ] {
+            let src = format!("fn same() {{\n    before();\n    {expr}\n    after();\n}}\n");
+            let found = lint_file(file, &src, &Ctx::default());
+            let hit = found.iter().find(|h| h.rule == Rule::PathText).unwrap();
+            assert_eq!((hit.first, hit.last), span, "{expr}");
+            assert!(touches(hit, Some(&[changed].into_iter().collect())), "{expr}");
+        }
+    }
+
+    #[test]
+    fn path_format_reports_a_separator_written_after_the_text_of_a_path() {
+        let hit = [(3, "path-format")];
+        assert_eq!(in_test("save(&format!(\"{}/a.png\", dir.display()));"), hit);
+        assert_eq!(in_test("save(&format!(\"{0}/sub/{1}\", dir.to_string_lossy(), n));"), hit);
+        assert_eq!(in_test("save(&format!(\"{n}: {}/a.png\", dir.display()));"), hit);
+        assert_eq!(in_test("let d = dir.display();\n    save(&format!(\"{d}/a.png\"));"), [(4, "path-format")]);
+        assert_eq!(in_test("save(&format!(r\"{}/a.png\", dir.display()));"), hit, "a raw string");
+        let lines = lint_file(
+            "crates/x/src/tests.rs",
+            "#[test]\nfn t() {\n    let p = format!(\n        \"{}/a\",\n        d.display(),\n    );\n    run(p);\n}\n",
+            &Ctx::default(),
+        );
+        let format = lines.iter().find(|h| h.rule == Rule::PathFormat).unwrap();
+        assert_eq!((format.first, format.last), (3, 5), "a change to an argument counts");
+        assert_eq!(in_test("save(&format!(\"{}/{}\", width, dir.display()));"), [], "the path comes last");
+        assert_eq!(in_test("save(&format!(\"{}\\r\", dir.display()));"), []);
+        assert_eq!(in_test("save(&format!(\"<a href=\\\"{}\\\"/>\", dir.display()));"), [], "markup");
+        assert_eq!(in_test("save(&format!(\"{{}}/{}\", dir.display()));"), [], "escaped braces");
+        assert_eq!(in_test("save(&dir.join(\"a.png\"));"), []);
+        let file = "crates/ui-egui/src/io/save.rs";
+        assert_eq!(hits_in(file, "fn at(dir: &Path) -> String {\n    format!(\"{}/a.png\", dir.display())\n}\n"), [(2, "path-format")]);
+    }
+
+    #[test]
+    fn path_format_resolves_explicit_named_arguments() {
+        let hit = [(3, "path-format")];
+        assert_eq!(in_test("save(&format!(\"{root}/a.png\", root = dir.display()));"), hit);
+        assert_eq!(in_test("let root = dir.display();\n    save(&format!(\"{root}/a.png\", root = label));"), []);
+        assert_eq!(in_test("save(&format!(\"{label}: {}/a.png\", dir.display(), label = name));"), hit);
+        assert_eq!(in_test("save(&format!(\"{0}: {1}/a.png\", label, root = dir.display()));"), hit);
+    }
+
+    #[test]
+    fn verbatim_path_reports_the_text_of_a_path_from_canonicalize() {
+        let hit = [(3, "verbatim-path")];
+        assert_eq!(in_test("run(&std::fs::canonicalize(&dir).unwrap().to_string_lossy());"), hit);
+        let local = |made: &str| format!("let base = {made};\n    let data = base.join(\"data.txt\");\n    let path = data.to_string_lossy();");
+        assert_eq!(in_test(&local("std::fs::canonicalize(&dir).unwrap()")), [(5, "verbatim-path")]);
+        assert_eq!(in_test(&local("dir.canonicalize().expect(\"a folder\")")), [(5, "verbatim-path")]);
+        assert_eq!(in_test(&local("dir.canonicalize().map_err(|e| e.to_string()).unwrap()")), [(5, "verbatim-path")]);
+        assert_eq!(in_test(&local("findfiles::plain(std::fs::canonicalize(&dir).unwrap())")), []);
+        assert_eq!(in_test(&local("findfiles::real_path(&dir).unwrap()")), []);
+        assert_eq!(in_test("run(dir.canonicalize().map(|p| p.to_string_lossy().into_owned()));"), hit, "the path in a Result");
+        assert_eq!(in_test("run(dir.canonicalize().map(findfiles::plain).map(|p| p.to_string_lossy().into_owned()));"), []);
+        assert_eq!(in_test("assert_eq!(p.canonicalize().unwrap(), dir.canonicalize().unwrap());"), [], "two real paths");
+        assert_eq!(in_test("let key = hash(real.canonicalize().unwrap().to_string_lossy().as_bytes());"), [], "bytes to hash");
+        assert_eq!(in_test("run(&plain_path(&dir.canonicalize().unwrap().to_string_lossy()));"), []);
+    }
+
+    #[test]
+    fn verbatim_path_reports_a_canonical_path_with_a_fallback() {
+        let hit = [(3, "verbatim-path")];
+        assert_eq!(in_test("run(dir.canonicalize().unwrap_or(dir.to_path_buf()).to_string_lossy());"), hit);
+        assert_eq!(in_test("run(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).to_string_lossy());"), hit);
+    }
+
+    #[test]
+    fn verbatim_path_covers_the_chain_up_to_the_conversion() {
+        let file = "crates/x/src/tests.rs";
+        let test =
+            |call: &str, allow: &str| format!("#[test]\nfn t() {{\n    {call}(dir)\n        .unwrap()\n{allow}        .to_string_lossy();\n}}\n");
+        assert_eq!(hits_in(file, &test("real_path", "")), []);
+        let src = test("std::fs::canonicalize", "");
+        let found = lint_file(file, &src, &Ctx::default());
+        let hit = found.iter().find(|h| h.rule == Rule::VerbatimPath).unwrap();
+        assert_eq!((hit.first, hit.last, hit.line), (3, 5, 5));
+        assert!(touches(hit, Some(&[3].into_iter().collect())));
+        assert_eq!(hits_in(file, &test("std::fs::canonicalize", "        // test-lint: allow verbatim-path checks the raw path\n")), []);
+    }
+
+    #[test]
+    fn verbatim_path_reports_a_test_function_that_returns_one() {
+        let folder = |tail: &str| format!("fn folder(name: &str) -> PathBuf {{\n    let base = dir(name);\n    {tail}\n}}\n");
+        let tests = "crates/x/src/tests.rs";
+        assert_eq!(hits_in(tests, &folder("std::fs::canonicalize(&base).unwrap()")), [(3, "verbatim-path")]);
+        assert_eq!(hits_in(tests, &folder("Workspace(std::fs::canonicalize(&base).unwrap())")), [(3, "verbatim-path")]);
+        assert_eq!(hits_in(tests, &folder("findfiles::plain(std::fs::canonicalize(&base).unwrap())")), []);
+        assert_eq!(hits_in("crates/engine/src/file_access.rs", &folder("std::fs::canonicalize(&base).unwrap()")), [], "the code under test");
+    }
+
+    #[test]
+    fn code_that_does_not_build_on_windows_is_left_out() {
+        let test = |cfg: &str| format!("{cfg}#[test]\nfn t() {{\n    assert_eq!(p.display().to_string(), \"/a/b\");\n}}\n");
+        let path = "crates/x/src/tests.rs";
+        assert_eq!(hits_in(path, &test("#[cfg(unix)]\n")), []);
+        assert_eq!(hits_in(path, &test("#[cfg(not(windows))]\n")), []);
+        assert_eq!(hits_in(path, &test("#[cfg(feature = \"gpu\")]\n")), [(4, "path-text")]);
+        let branch = |cond: &str| in_test(&format!("if {cond} {{ assert_eq!(p.display().to_string(), \"/a/b\"); }}"));
+        assert_eq!((branch("cfg!(target_os = \"macos\")"), branch("!cfg!(windows)")), (vec![], vec![]));
+        let other = |cond: &str| in_test(&format!("if {cond} {{ run(); }} else {{ assert_eq!(p.display().to_string(), \"/a/b\"); }}"));
+        assert_eq!((other("cfg!(windows)"), other("cfg!(windows) { one(); } else if ready")), (vec![], vec![]));
+        assert_eq!((other("cfg!(unix)").len(), other("ready").len()), (1, 1));
+        assert_eq!((branch("cfg!(windows)").len(), branch("!cfg!(unix)").len(), branch("ready").len()), (1, 1, 1));
+        let ctx = Ctx { module_cfgs: [(path.to_owned(), vec!["target_os=\"macos\"".to_owned()])].into_iter().collect(), ..Ctx::default() };
+        assert!(!lint_file(path, &test(""), &ctx).iter().any(|h| h.rule == Rule::PathText), "a module gated where it is declared");
+    }
+
+    #[test]
+    fn a_hit_fails_the_check_and_an_allow_with_a_reason_exempts_it() {
+        let test = |line: &str| format!("#[test]\nfn t() {{\n{line}    assert_eq!(p.display().to_string(), \"a/b\");\n}}\n");
+        let checked = |src: &str| finish(&lint_file("crates/x/src/tests.rs", src, &Ctx::default()), 0, 1, "base");
+        let message = checked(&test("")).unwrap_err();
+        assert!(message.starts_with("1 test-lint hit(s)") && message.contains("[path-text] `t`"), "{message}");
+        assert!(checked(&test("    // test-lint: allow path-text\n")).is_err(), "an allow without a reason");
+        assert_eq!(checked(&test("    // test-lint: allow path-text a name in an archive\n")), Ok(()));
+    }
+
+    #[test]
+    fn a_change_to_the_local_a_hit_reads_counts_as_a_change_to_the_hit() {
+        let src = "#[test]\nfn t() {\n    let b = base.join(\"main/b.png\");\n    run();\n    assert_eq!(\n        link(),\n        b.to_str(),\n    );\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", src, &Ctx::default());
+        let hit = found.iter().find(|h| h.rule == Rule::PathText).unwrap();
+        let changed: Vec<usize> = (1..=9).filter(|&l| touches(hit, Some(&[l].into_iter().collect()))).collect();
+        assert_eq!(changed, [3, 5, 6, 7]);
+        let through = "#[test]\nfn t() {\n    let b = base.join(\"main/b.png\");\n    run();\n    let text = b.to_string_lossy();\n    run();\n    assert_eq!(link(), text);\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", through, &Ctx::default());
+        let hit = found.iter().find(|h| h.rule == Rule::PathText).unwrap();
+        let changed: Vec<usize> = (1..=8).filter(|&l| touches(hit, Some(&[l].into_iter().collect()))).collect();
+        assert_eq!(changed, [3, 5, 7], "each local the text comes through");
+    }
+
+    #[test]
+    fn a_change_to_either_offending_binding_counts_as_a_change_to_the_assertion() {
+        let src = "#[test]\nfn t() {\n    let a = base.join(\"main/a.png\");\n    let b = base.join(\"main/b.png\");\n    run();\n    assert_eq!(a.to_str(), b.to_str());\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", src, &Ctx::default());
+        let hit = found.iter().find(|h| h.rule == Rule::PathText).unwrap();
+        let changed: Vec<usize> = (1..=7).filter(|&l| touches(hit, Some(&[l].into_iter().collect()))).collect();
+        assert_eq!(changed, [3, 4, 6]);
+    }
+}
