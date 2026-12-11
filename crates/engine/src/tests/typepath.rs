@@ -532,10 +532,7 @@ fn type_path_gradients_span_selection_or_each_path() {
     for fill in [true, false] {
         let mut s = session();
         let a = area(&mut s);
-        let b = id_of(
-            &s.execute("text.create", &json!({"x": 300, "y": 60, "size": 12, "area": {"width": 100, "height": 80}, "text": "B"}))
-                .unwrap(),
-        );
+        let b = id_of(&s.execute("text.create", &json!({"x": 300, "y": 60, "size": 12, "area": {"width": 100, "height": 80}, "text": "B"})).unwrap());
         let ids = [a, b];
         if !fill {
             for (id, weight) in ids.into_iter().zip([10, 30]) {
