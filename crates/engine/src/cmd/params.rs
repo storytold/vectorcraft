@@ -526,6 +526,7 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     check_effect_channel(id, effect, params)?;
     check_effect_center(id, effect, params)?;
     check_effect_halftone_style(id, effect, params)?;
+    check_effect_halftone_screening(id, effect, params)?;
     check_effect_pathfinder(id, effect, params)
 }
 
@@ -539,6 +540,16 @@ pub(crate) fn check_effect_halftone_style(id: &str, effect: &str, params: &Value
         return Ok(());
     }
     Err(bad(id, format!("`style` must be one of {}", style_ids(", "))))
+}
+
+/// The `screening` and `minDot` in `params` of Vector Halftone (`effect`), as command `id` was
+/// given them ([`super::halftone::screening_param`]). `effect.apply` and `effect.setParams` run
+/// this themselves before they edit, as they run [`check_effect_halftone_style`].
+pub(crate) fn check_effect_halftone_screening(id: &str, effect: &str, params: &Value) -> Result<()> {
+    if effect != vectorcraft_render::effects::addons::halftone::HALFTONE {
+        return Ok(());
+    }
+    super::halftone::screening_param(id, params).map(|_| ())
 }
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given

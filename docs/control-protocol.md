@@ -1150,7 +1150,8 @@ Colour adjustment effects (Effect → Color Adjustments) open the `effect` dialo
 `ui.dialog.set` and `ui.dialog.confirm` to apply (Curves also has a graph: drag its points). Object → Vector
 Halftone… (`engine.execute {command: "ui.menuDialog", params: {command: "object.vectorHalftone"}}`) opens the
 `object.vectorHalftone` dialog (fields `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`,
-`keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the halftone as one undo step.
+`screening`, `minDot`, `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the halftone as one
+undo step. The `screening` field accepts `am` and `hybrid`; `minDot` (1 to 20 percent) shows only with `hybrid`.
 The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`,
 `mergingDotsAngle`, `gridEllipses`, `gridEllipsesAngle`, `gridSquares`, `gridSquaresAngle`, `gridDiamonds`,
 `gridDiamondsAngle`, `gridLines`, `gridLinesAngle`, `gridChains`, and `gridChainsAngle`. A named style hides

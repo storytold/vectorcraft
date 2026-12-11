@@ -39,6 +39,45 @@ const MIN_TONE: f64 = 0.01;
 const COLOR_LEVELS: f64 = 15.0;
 /// The mask of all nine samples of a cell ([`Samples::masked_points`]).
 const ALL_SAMPLES: u16 = 0x1FF;
+/// The `minDot` values hybrid screening takes, in percent of the cell.
+pub const MIN_DOT_RANGE: std::ops::RangeInclusive<f64> = 1.0..=20.0;
+/// The `minDot` hybrid screening uses when none is given, in percent of the cell.
+pub const MIN_DOT_DEFAULT: f64 = 10.0;
+
+/// How a screen turns tones into dots.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Screening {
+    /// Every cell gets a dot sized by its tone.
+    Am,
+    /// As [`Screening::Am`] between tones `min_dot` and 1 − `min_dot` (fractions of the cell).
+    /// Lighter, a cell's dot is either `min_dot` or nothing; darker, a light hole on a cell
+    /// corner is either `min_dot` or nothing. Which cells and corners get one follows a fixed
+    /// threshold per grid point ([`hybrid_threshold`]), so the coverage over an area follows the
+    /// tone.
+    Hybrid { min_dot: f64 },
+}
+
+impl Screening {
+    /// The screening `name` names (`am` or `hybrid`, in any letter case), with the smallest dot
+    /// `min_dot` in percent of the cell for `hybrid`. `None` for an unknown name or a `min_dot`
+    /// outside [`MIN_DOT_RANGE`].
+    pub fn parse(name: &str, min_dot: f64) -> Option<Self> {
+        if name.eq_ignore_ascii_case("am") {
+            return Some(Screening::Am);
+        }
+        (name.eq_ignore_ascii_case("hybrid") && MIN_DOT_RANGE.contains(&min_dot)).then_some(Screening::Hybrid { min_dot: min_dot / 100.0 })
+    }
+}
+
+/// The threshold (0..1) hybrid screening compares a tone with at grid point `i`, `j` of screen
+/// `screen`: the R2 quasirandom lattice (fractional part of `i` / g + `j` / g², g the plastic
+/// number), shifted by `offset` and by a quarter per screen. A share `p` of the grid points of
+/// an area have a threshold below `p`, spread evenly without clumps or rows.
+fn hybrid_threshold(i: i64, j: i64, screen: usize, offset: f64) -> f64 {
+    const A1: f64 = 0.754_877_666_246_692_8;
+    const A2: f64 = 0.569_840_290_998_053_3;
+    (offset + i as f64 * A1 + j as f64 * A2 + screen as f64 * 0.25).rem_euclid(1.0)
+}
 
 /// The effect's catalogue entry.
 pub(crate) fn catalog() -> Vec<EffectInfo> {
@@ -46,8 +85,8 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
         id: HALFTONE,
         label: "Vector Halftone…",
         menu: &["Effect", "Color Effects"],
-        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that flatten into diamonds from 39% and meet corner to corner at 50%, then light holes, diamonds at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides, leaving curved holes on the corners that shrink to points; at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the cells around it are at full tone too), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
-        defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true}),
+        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that flatten into diamonds from 39% and meet corner to corner at 50%, then light holes, diamonds at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides, leaving curved holes on the corners that shrink to points; at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the cells around it are at full tone too), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline), screening: \"am\"|\"hybrid\" (am: every cell's dot sized by its tone; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; effect.apply and effect.setParams refuse an unknown screening), minDot: percent of the cell 1..20 (10; the smallest dot or hole hybrid screening draws)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
+        defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true, "screening": "am", "minDot": MIN_DOT_DEFAULT}),
         raster: false,
         lengths: Lengths::default(),
     }]
@@ -172,6 +211,92 @@ impl DotShape {
     /// ([`Self::path_at`]); only shapes whose holes sit on the corners use it.
     fn corner_dark_from(self) -> f64 {
         if self == DotShape::Merging { TOUCH } else { 0.5 }
+    }
+
+    /// Whether [`Screening::Hybrid`] applies to the shape. Square and Line screen as
+    /// [`Screening::Am`]: the light between square dots is a grid of lines, and lines have no dots.
+    fn takes_hybrid(self) -> bool {
+        !matches!(self, DotShape::Square | DotShape::Line)
+    }
+
+    /// The clipped dot the shape draws ([`CellKind`]), for the shapes whose dark tones leave light
+    /// on the cell's own corners.
+    fn cell_kind(self) -> Option<CellKind> {
+        match self {
+            DotShape::Circle => Some(CellKind::Circle),
+            DotShape::Ellipse => Some(CellKind::Ellipse),
+            DotShape::Diamond => Some(CellKind::Diamond),
+            _ => None,
+        }
+    }
+}
+
+/// The grid point of each cell corner (+x+y, −x+y, −x−y, +x−y), as steps from the cell's own.
+const CORNER_STEPS: [(i64, i64); 4] = [(1, 1), (0, 1), (0, 0), (1, 0)];
+
+/// A cell's dot under [`Screening::Hybrid`] with smallest dot `min` (a fraction of the cell),
+/// from the cell's tone `t` and its corners' tones `corners` (+x+y, −x+y, −x−y, +x−y) as
+/// [`screen_dots`] reads them, at cell `i`, `j` of screen `screen`.
+///
+/// A tone from [`MIN_TONE`] to `min` becomes `min` or 0. A corner tone past 1 − `min` and below
+/// 1 becomes 1 − `min` (a hole of `min`) or 1 (no hole), decided once per grid point, so the
+/// cells around a corner agree. Shapes with holes on the corners take the new corner tones. A
+/// [`DotShape::cell_kind`] cell darker than 1 − `min`, or with a corner darker than that, is
+/// drawn by quarters instead ([`HybridCell::Quarters`]): each quarter takes its corner's new tone
+/// where the corner is darker than 1 − `min`, else the cell's tone up to 1 − `min`, so every
+/// cell around a corner draws the same part of its hole.
+fn hybrid_tones(shape: DotShape, t: f64, corners: [f64; 4], min: f64, (i, j): (i64, i64), screen: usize) -> HybridCell {
+    let light = 1.0 - min;
+    let snap = |k: usize, c: f64| {
+        if c <= light || c >= 1.0 {
+            return c;
+        }
+        let (di, dj) = CORNER_STEPS[k];
+        if hybrid_threshold(i + di, j + dj, screen, 0.5) < (1.0 - c) / min { light } else { 1.0 }
+    };
+    if let Some(kind) = shape.cell_kind()
+        && (t > light || corners.iter().any(|c| *c > light))
+    {
+        return HybridCell::Quarters(kind, std::array::from_fn(|k| if corners[k] > light { snap(k, corners[k]) } else { t.min(light) }));
+    }
+    let t = if (MIN_TONE..min).contains(&t) {
+        if hybrid_threshold(i, j, screen, 0.0) < t / min { min } else { 0.0 }
+    } else {
+        t
+    };
+    let corners = if shape.holes_on_corners() { std::array::from_fn(|k| snap(k, corners[k])) } else { corners };
+    HybridCell::Dot(t, corners)
+}
+
+/// A cell as [`hybrid_tones`] sets it.
+enum HybridCell {
+    /// The cell's tone and its corners' tones, drawn as [`DotShape::path_at`] draws them.
+    Dot(f64, [f64; 4]),
+    /// The tone of each quarter of a `kind` dot (+x+y, −x+y, −x−y, +x−y), drawn as
+    /// [`quartered_dot`] draws them.
+    Quarters(CellKind, [f64; 4]),
+}
+
+/// The `kind` dot in a cell of side `s` centered on the origin whose quarters (+x+y, −x+y,
+/// −x−y, +x−y) cover the tones `tones`, each quarter clipped to the cell; the cell's square
+/// when every tone is full.
+fn quartered_dot(kind: CellKind, tones: [f64; 4], s: f64) -> PathData {
+    if tones.iter().all(|u| *u >= 1.0) {
+        return shapes::rectangle(Rect::from_center_size(Point::ZERO, (s, s)));
+    }
+    let h = s / 2.0;
+    let quarters = std::array::from_fn(|k| corner_quarter(k, &kind.quadrant(cell_size(tones[k], kind)), h));
+    PathData::from_bezpath(&around(quarters))
+}
+
+/// `curves` of the first quadrant (from the x axis to the y axis, in a quadrant of half side 1)
+/// mapped to quadrant `k` (+x+y, −x+y, −x−y, +x−y) of a cell of half side `h`, counterclockwise.
+fn corner_quarter(k: usize, curves: &[CubicBez], h: f64) -> Vec<CubicBez> {
+    match k {
+        0 => mapped(curves, |p| Point::new(p.x * h, p.y * h)),
+        1 => reversed(&mapped(curves, |p| Point::new(-p.x * h, p.y * h))),
+        2 => mapped(curves, |p| Point::new(-p.x * h, -p.y * h)),
+        _ => reversed(&mapped(curves, |p| Point::new(p.x * h, -p.y * h))),
     }
 }
 
@@ -732,6 +857,8 @@ pub struct Halftone {
     pub invert: bool,
     /// The dots clipped to the art's outline.
     pub clip: bool,
+    /// How tones turn into dots.
+    pub screening: Screening,
 }
 
 impl Halftone {
@@ -753,6 +880,12 @@ impl Halftone {
             from_art: flag(p, "fromArt", false),
             invert: flag(p, "invert", false),
             clip: flag(p, "clip", true),
+            // An unknown screening draws as AM; a hybrid `minDot` is brought into range.
+            screening: Screening::parse(
+                text(p, "screening", "am"),
+                num(p, "minDot", MIN_DOT_DEFAULT).clamp(*MIN_DOT_RANGE.start(), *MIN_DOT_RANGE.end()),
+            )
+            .unwrap_or(Screening::Am),
         }
     }
 
@@ -799,7 +932,7 @@ impl Halftone {
         let mut layers = vec![];
         let mut count = 0;
         for sc in self.screens() {
-            let dots = screen_dots(samples, bounds, cell, &sc, self.shape, outline, self.mono && self.from_art);
+            let dots = screen_dots(samples, bounds, cell, &sc, self.shape, self.screening, outline, self.mono && self.from_art);
             count += dots.len();
             if self.mono && self.from_art {
                 let rot = Affine::rotate(sc.angle.to_radians());
@@ -923,12 +1056,17 @@ impl Inside {
 /// dots carry the samples inside the outline, so a color read from them ([`Samples::cell_color`])
 /// leaves out the white around the art; a cell with no sample inside carries none, and its color is
 /// read from all its samples. Without `inside_masks` or an `outline`, they carry all their samples.
+/// With [`Screening::Hybrid`], the dots and corners are set by [`hybrid_tones`]; the
+/// [`DotShape::cell_kind`] shapes then read their corners' tones as the mean of the four cells
+/// around each, from all their samples.
+#[allow(clippy::too_many_arguments)]
 fn screen_dots(
     samples: &Samples,
     bounds: Rect,
     cell: f64,
     sc: &Screen,
     shape: DotShape,
+    screening: Screening,
     outline: Option<&(BezPath, FillRule)>,
     inside_masks: bool,
 ) -> Vec<(PathData, Point, u16)> {
@@ -953,9 +1091,14 @@ fn screen_dots(
     // which samples. Clipped to the outline, a cell's tone is that of its samples inside it; a cell
     // with none inside (art thinner than the samples' spacing) takes the tone of all its samples.
     let inside = outline.filter(|_| shape.holes_on_corners() || inside_masks).map(|o| Inside::new(o, rot, cell, j0 - 1, j1 + 1));
-    let ring = if shape.holes_on_corners() {
+    let hybrid = match screening {
+        Screening::Hybrid { min_dot } if shape.takes_hybrid() => Some(min_dot),
+        _ => None,
+    };
+    let ring = if shape.holes_on_corners() || (hybrid.is_some() && shape.cell_kind().is_some()) {
         let cols = (i1 - i0 + 3) as usize;
         let tone = |i: i64, j: i64| match &inside {
+            Some(inside) if !shape.holes_on_corners() => (tone_at(i, j), true, inside.mask(i, j)),
             None => (tone_at(i, j), true, ALL_SAMPLES),
             Some(inside) => {
                 let mask = inside.mask(i, j);
@@ -1000,12 +1143,24 @@ fn screen_dots(
                     (t, [t; 4], inside.as_ref().map_or(ALL_SAMPLES, |inside| inside.mask(i, j)))
                 }
             };
+            let place = Affine::translate(c.to_vec2()) * rot;
+            let (t, corners) = match hybrid {
+                Some(min) => match hybrid_tones(shape, t, corners, min, (i, j), sc.channel) {
+                    HybridCell::Quarters(kind, quarters) => {
+                        dots.push((quartered_dot(kind, quarters, cell).transformed(place), c, mask));
+                        continue;
+                    }
+                    HybridCell::Dot(t, corners) => (t, corners),
+                },
+                None => (t, corners),
+            };
+            // Only the shapes with holes on the corners read the corners' tones.
+            let corners = if shape.holes_on_corners() { corners } else { [t; 4] };
             // A light cell gets no dot, but still draws its part of a dark corner around a hole.
             if t < MIN_TONE && corners.iter().all(|v| *v <= shape.corner_dark_from()) {
                 continue;
             }
             let t = if t < MIN_TONE { 0.0 } else { t };
-            let place = Affine::translate(c.to_vec2()) * rot;
             dots.push((shape.path_at(t, corners, cell).transformed(place), c, mask));
         }
     }
@@ -1410,7 +1565,7 @@ mod tests {
         let region = Rect::new(0.0, 0.0, 24.0, 24.0);
         let samples = Samples::new(px, (n, n), region, scale, true, false).unwrap();
         let screen = Screen { paint: Color::BLACK, angle: 0.0, channel: 0 };
-        let dots = screen_dots(&samples, region, 4.0, &screen, DotShape::Merging, None, false);
+        let dots = screen_dots(&samples, region, 4.0, &screen, DotShape::Merging, Screening::Am, None, false);
         assert!(dots.len() >= 30, "{}", dots.len());
         for (dot, c, _) in &dots {
             assert!(!dot.is_empty(), "an empty dot at {c:?}");
@@ -1894,5 +2049,167 @@ mod tests {
         assert_eq!((object.opacity, g.opacity, g.id, g.name.as_deref()), (1.0, 0.5, n.id, Some("art")));
         assert_eq!(reach(&n), 4.0);
         assert_eq!(reach(&effect(json!({}))), 0.0);
+    }
+
+    /// A level screen of `shape` at 18 lpi (4 pt cells), not clipped, with hybrid screening at a
+    /// smallest dot of 10%.
+    fn hybrid_screen(shape: DotShape) -> Halftone {
+        let p = json!({"frequency": 18, "angle": 0, "shape": format!("{shape:?}"), "clip": false, "screening": "hybrid", "minDot": 10});
+        Halftone::of(&effect(p)).unwrap()
+    }
+
+    /// The art of the hybrid tests: 30 by 30 cells of a level screen, and a window of 20 by 20 cells
+    /// inside it, on the cell grid.
+    const HYBRID_ART: Rect = Rect::new(0.0, 0.0, 120.0, 120.0);
+    const HYBRID_WINDOW: Rect = Rect::new(20.0, 20.0, 100.0, 100.0);
+
+    /// The dots `h` draws for flat art at `tone` over [`HYBRID_ART`].
+    fn flat_dots(h: &Halftone, tone: f64) -> PathData {
+        let s = flat_art(HYBRID_ART, tone, h, |p| HYBRID_ART.contains(p));
+        let (layers, _) = h.layers(&s, HYBRID_ART, None);
+        layers.into_iter().next().map_or_else(|| PathData::new(vec![]), |l| l.0)
+    }
+
+    /// The tone the art samples hold for `tone` (rounded to a byte, as [`flat_art`] writes it).
+    fn sampled(tone: f64) -> f64 {
+        1.0 - ((1.0 - tone) * 255.0).round() / 255.0
+    }
+
+    #[test]
+    fn hybrid_coverage_follows_the_tone_near_and_past_the_smallest_dot() {
+        for shape in [DotShape::Circle, DotShape::Euclidean, DotShape::Merging] {
+            let h = hybrid_screen(shape);
+            for tone in [0.03, 0.06, 0.095, 0.105, 0.5, 0.895, 0.905, 0.94, 0.97] {
+                let dots = flat_dots(&h, tone);
+                let coverage = dark_in(&dots, HYBRID_WINDOW) / HYBRID_WINDOW.area();
+                assert!((coverage - sampled(tone)).abs() < 0.006, "{shape:?} at {tone}: {coverage}");
+            }
+        }
+    }
+
+    #[test]
+    fn hybrid_screens_draw_the_same_dots_every_time() {
+        let h = hybrid_screen(DotShape::Euclidean);
+        for tone in [0.05, 0.95] {
+            assert_eq!(flat_dots(&h, tone), flat_dots(&h, tone), "{tone}");
+        }
+    }
+
+    #[test]
+    fn hybrid_highlight_dots_keep_the_smallest_size() {
+        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
+            let h = hybrid_screen(shape);
+            let cell = h.cell();
+            let dots = flat_dots(&h, 0.05);
+            let (mut with, mut without) = (0, 0);
+            for (i, j) in (5..10).flat_map(|i| (5..10).map(move |j| (i, j))) {
+                let dark = dark_in(&dots, Rect::new(i as f64 * cell, j as f64 * cell, (i + 1) as f64 * cell, (j + 1) as f64 * cell));
+                let share = dark / (cell * cell);
+                if share < 1e-6 {
+                    without += 1;
+                } else {
+                    assert!(share > 0.099, "{shape:?}: a dot of {share} in cell {i}, {j}");
+                    with += 1;
+                }
+            }
+            assert!(with > 0 && without > 0, "{shape:?}: {with} cells with a dot, {without} without");
+        }
+    }
+
+    #[test]
+    fn hybrid_shadow_holes_keep_the_smallest_size() {
+        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
+            let h = hybrid_screen(shape);
+            let cell = h.cell();
+            let dots = flat_dots(&h, 0.95);
+            let (mut holes, mut solid) = (0, 0);
+            // The window of one cell around each grid point holds that corner's hole.
+            for (i, j) in (6..11).flat_map(|i| (6..11).map(move |j| (i, j))) {
+                let (x, y) = (i as f64 * cell, j as f64 * cell);
+                let light = cell * cell - dark_in(&dots, Rect::new(x - cell / 2.0, y - cell / 2.0, x + cell / 2.0, y + cell / 2.0));
+                let share = light / (cell * cell);
+                if share < 1e-6 {
+                    solid += 1;
+                } else {
+                    assert!(share > 0.099, "{shape:?}: a hole of {share} at grid point {i}, {j}");
+                    holes += 1;
+                }
+            }
+            assert!(holes > 0 && solid > 0, "{shape:?}: {holes} corners with a hole, {solid} without");
+        }
+    }
+
+    #[test]
+    fn hybrid_holes_are_whole_where_shadow_tones_change_from_cell_to_cell() {
+        // Columns of cells at 86% and 99%: each corner, at 92.5%, is past 1 − 10%, while the
+        // lighter cells around it are not, and they still draw a hole there whole or not at all.
+        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean] {
+            let h = hybrid_screen(shape);
+            let cell = h.cell();
+            let (region, scale) = h.plan(HYBRID_ART).unwrap();
+            let (w, hh) = ((region.width() * scale).round() as usize, (region.height() * scale).round() as usize);
+            let mut px = vec![255u8; w * hh * 4];
+            for (k, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = region.x0 + ((k % w) as f64 + 0.5) / scale;
+                let tone = if (x / cell).floor().rem_euclid(2.0) == 0.0 { 0.86 } else { 0.99 };
+                p[..3].fill(((1.0 - tone) * 255.0).round() as u8);
+            }
+            let s = Samples::new(px, (w, hh), region, scale, true, false).unwrap();
+            let (layers, _) = h.layers(&s, HYBRID_ART, None);
+            let dots = &layers[0].0;
+            let (mut holes, mut solid) = (0, 0);
+            for (i, j) in (6..11).flat_map(|i| (6..11).map(move |j| (i, j))) {
+                let (x, y) = (i as f64 * cell, j as f64 * cell);
+                let light = cell * cell - dark_in(dots, Rect::new(x - cell / 2.0, y - cell / 2.0, x + cell / 2.0, y + cell / 2.0));
+                let share = light / (cell * cell);
+                if share < 1e-6 {
+                    solid += 1;
+                } else {
+                    assert!(share > 0.099, "{shape:?}: a hole of {share} at grid point {i}, {j}");
+                    holes += 1;
+                }
+            }
+            assert!(holes > 0 && solid > 0, "{shape:?}: {holes} corners with a hole, {solid} without");
+        }
+    }
+
+    #[test]
+    fn hybrid_cmyk_screens_each_follow_their_own_ink() {
+        // 5% cyan and 95% magenta: the cyan screen draws the smallest dots in some cells, the
+        // magenta one the smallest holes on some corners, each covering its own ink.
+        let h = Halftone { mono: false, ..hybrid_screen(DotShape::Circle) };
+        let (region, scale) = h.plan(HYBRID_ART).unwrap();
+        let (w, hh) = ((region.width() * scale).round() as usize, (region.height() * scale).round() as usize);
+        let s = Samples::new([13u8, 242, 0, 0].repeat(w * hh), (w, hh), region, scale, false, false).unwrap();
+        let (layers, _) = h.layers(&s, HYBRID_ART, None);
+        assert_eq!(layers.iter().map(|l| l.1).collect::<Vec<_>>(), [Color::cmyk(0.0, 1.0, 0.0, 0.0), Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+        for ((path, ink), want) in layers.iter().zip([242.0 / 255.0, 13.0 / 255.0]) {
+            let coverage = dark_in(path, HYBRID_WINDOW) / HYBRID_WINDOW.area();
+            assert!((coverage - want).abs() < 0.01, "{ink:?}: {coverage} for {want}");
+        }
+        let cyan = &layers[1].0;
+        let cells = HYBRID_WINDOW.area() / (h.cell() * h.cell());
+        let dots = cyan.subpaths.iter().filter(|sp| HYBRID_WINDOW.contains(sp.anchors[0].p)).count() as f64;
+        assert!(dots < 0.8 * cells, "cyan has {dots} dots for {cells} cells");
+    }
+
+    #[test]
+    fn square_and_line_screens_ignore_hybrid_screening() {
+        for shape in [DotShape::Square, DotShape::Line] {
+            let am = Halftone { screening: Screening::Am, ..hybrid_screen(shape) };
+            assert_eq!(flat_dots(&hybrid_screen(shape), 0.05), flat_dots(&am, 0.05), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn screening_values_are_read_and_brought_into_range() {
+        let of = |p: Value| Halftone::of(&effect(p)).unwrap().screening;
+        assert_eq!(of(json!({})), Screening::Am);
+        assert_eq!(of(json!({"screening": "HYBRID"})), Screening::Hybrid { min_dot: 0.1 });
+        assert_eq!(of(json!({"screening": "hybrid", "minDot": 60})), Screening::Hybrid { min_dot: 0.2 });
+        assert_eq!(of(json!({"screening": "hybrid", "minDot": 0})), Screening::Hybrid { min_dot: 0.01 });
+        assert_eq!(of(json!({"screening": "fm", "minDot": 15})), Screening::Am);
+        assert_eq!(Screening::parse("hybrid", 25.0), None);
+        assert_eq!(Screening::parse("am", 25.0), Some(Screening::Am));
     }
 }
