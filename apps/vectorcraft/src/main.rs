@@ -89,7 +89,7 @@ use craft::settings::SharedSettings;
 use craft::ui::InstallSpec;
 use craft::ui::shell::embed;
 use craft::window::Prefix;
-use craft::window::policy::{TitleBarPref, decide_for};
+use craft::window::policy::decide_for;
 use craft::window::restore::Store;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
@@ -838,18 +838,22 @@ fn main() -> std::process::ExitCode {
     let forced_to_x11 = opens_through_xwayland(engine_pref("linuxDisplayServer").as_ref().and_then(serde_json::Value::as_str));
     #[cfg(not(target_os = "linux"))]
     let forced_to_x11 = false;
-    // A window forced onto XWayland runs on X11, whose window manager draws the frame: the
-    // framework decides the frame for that backend, from the platform, `VECTORCRAFT_TITLEBAR` and
-    // Preferences › User Interface › System Title Bar.
+    // A window forced onto XWayland runs on X11. Resolve the frame for that backend, the saved
+    // title bar options and `VECTORCRAFT_TITLEBAR` before creating the window.
     let shell_info = desktop_shell_info(Backend::from_env(), forced_to_x11);
     // On Wayland with no cursor theme and no cursor-shape protocol, the system pointer stays and no
     // tool cursor is painted beside it (#2450, #5311, #11557).
     let wayland = shell_info.backend == Backend::Wayland;
     let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing, cursor_theme::compositor_draws_shapes);
     let shell_info = shell_info.caps(caps);
-    let titlebar_pref =
-        if engine_pref("systemTitleBar").and_then(|v| v.as_bool()).unwrap_or(false) { TitleBarPref::System } else { TitleBarPref::Integrated };
-    let decision = decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, titlebar_pref);
+    let (decision, desktop_keeps_frame) = window_frame::startup_titlebar(
+        shell_info.backend,
+        cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")),
+        engine_pref,
+        |key| std::env::var(key).ok(),
+        |pref| decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, pref),
+    );
+    let titlebar_from_env = decision.overridden.is_some();
     let custom_titlebar = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
     let options = native_options(custom_titlebar);
     #[cfg(target_os = "linux")]
@@ -1032,8 +1036,11 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_script_data(&mut session);
                 let mut app = VectorcraftApp::new(session, services);
                 load_prefs(&mut app, &settings);
+                app.titlebar_from_env = titlebar_from_env;
+                app.desktop_keeps_frame = desktop_keeps_frame;
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
+                window_frame::install_caption_layout(ctx, |key| std::env::var(key).ok());
                 egui_extras::install_image_loaders(ctx);
                 host.clone().install(ctx);
                 app.host = Arc::new(host);
