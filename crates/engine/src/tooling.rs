@@ -2130,9 +2130,13 @@ impl Session {
         if !self.prefs.select_newly_drawn_shapes
             && let Some(it) = self.active().and_then(|d| d.interaction.as_ref()).filter(|it| it.tool)
             && let Some((cmd, mut params)) = it.preview.clone()
-            && keep_selection_on_shape_draw(&cmd, &mut params)
         {
-            return Some((cmd, params));
+            if cmd == "command.batch" && crate::cmd::fileio::is_shape_trail(&params) {
+                return Some(("shape.drawTrail".into(), params));
+            }
+            if keep_selection_on_shape_draw(&cmd, &mut params) {
+                return Some((cmd, params));
+            }
         }
         self.unapplied_interaction_preview()
     }
@@ -2225,7 +2229,7 @@ impl Session {
     }
 }
 
-/// Preserve the pre-gesture selection in a shape draw or in the copies of one shape-tool drag.
+/// Preserve the pre-gesture selection for a single basic shape, flat or in perspective.
 fn keep_selection_on_shape_draw(cmd: &str, params: &mut Value) -> bool {
     fn preserve(params: &mut Value) -> bool {
         let Some(fields) = params.as_object_mut() else { return false };
@@ -2242,13 +2246,6 @@ fn keep_selection_on_shape_draw(cmd: &str, params: &mut Value) -> bool {
 
     match cmd {
         "perspective.draw" => step(params),
-        "command.batch" => {
-            let mut changed = false;
-            for p in params.get_mut("commands").and_then(Value::as_array_mut).into_iter().flatten() {
-                changed |= step(p);
-            }
-            changed
-        }
         _ => is_shape(cmd) && preserve(params),
     }
 }

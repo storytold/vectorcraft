@@ -93,15 +93,69 @@ fn basic_shape_drags_select_new_art_by_default_and_keep_prior_selection_when_dis
 }
 
 #[test]
-fn a_backtick_shape_drag_with_auto_selection_off_leaves_every_copy_unselected() {
+fn a_backtick_shape_drag_keeps_draw_behind_order_and_the_old_selection() {
+    for real_time in [true, false] {
+        for with_selection in [true, false] {
+            let init = || {
+                let mut s = new_doc();
+                if with_selection {
+                    s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 30, "height": 25})).unwrap();
+                }
+                s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+                s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
+                s.select_tool("rectangle", view()).unwrap();
+                s
+            };
+            let mut default = init();
+            trail(&mut default, 0.0, true);
+            let expected_order = sizes(&default);
+
+            let mut s = init();
+            let prior = s.doc().unwrap().selection.objects.clone();
+            let steps = undo_steps(&s);
+            s.execute("prefs.set", &json!({"key": "selectNewlyDrawnShapes", "value": false})).unwrap();
+            trail(&mut s, 0.0, true);
+            assert_eq!(sizes(&s), expected_order, "Draw Behind stacks the same shapes in the same order");
+            assert_eq!(s.doc().unwrap().selection.objects, prior);
+            assert_eq!(undo_steps(&s), steps + 1);
+            let (cmd, params) = s.journal.last().unwrap().clone();
+            assert_eq!(cmd, "shape.drawTrail", "a saved action must keep the whole trail together");
+
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(objects(&s), usize::from(with_selection));
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(sizes(&s), expected_order);
+            assert_eq!(s.doc().unwrap().selection.objects, prior);
+
+            for in_batch in [true, false] {
+                let mut replay = init();
+                let prior = replay.doc().unwrap().selection.objects.clone();
+                let baseline = undo_steps(&replay);
+                if in_batch {
+                    replay.replay("command.batch", &json!({"commands": [{"command": cmd, "params": params}]})).unwrap();
+                } else {
+                    replay.replay(&cmd, &params).unwrap();
+                }
+                assert_eq!(sizes(&replay), expected_order, "recorded playback keeps the same stacking");
+                assert_eq!(replay.doc().unwrap().selection.objects, prior);
+                assert_eq!(undo_steps(&replay), baseline + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shape_trail_rolls_back_if_a_step_is_not_a_valid_shape() {
     let mut s = new_doc();
-    s.execute("prefs.set", &json!({"key": "selectNewlyDrawnShapes", "value": false})).unwrap();
-    s.select_tool("rectangle", view()).unwrap();
-    let steps = undo_steps(&s);
-    trail(&mut s, 0.0, true);
-    assert_eq!(objects(&s), 3);
-    assert!(s.doc().unwrap().selection.is_empty());
-    assert_eq!(undo_steps(&s), steps + 1);
+    let count = undo_steps(&s);
+    let first = json!({"command": "shape.rectangle", "params": {"x": 20, "y": 20, "width": 40, "height": 40}});
+    let not_shape = json!({"command": "file.new", "params": {"width": 100, "height": 100}});
+    let no_geometry = json!({"command": "shape.rectangle", "params": {}});
+    for second in [not_shape, no_geometry] {
+        assert!(s.execute("shape.drawTrail", &json!({"commands": [first, second]})).is_err());
+        assert_eq!(objects(&s), 0, "a rejected trail does not keep any preceding shape");
+        assert_eq!(undo_steps(&s), count);
+    }
 }
 
 /// With the Rectangle tool still active, a drag from the shape's centre point moves it, in one
