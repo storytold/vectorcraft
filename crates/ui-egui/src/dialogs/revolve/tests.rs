@@ -443,6 +443,24 @@ fn the_track_cube_is_off_while_a_rotation_is_mixed() {
 }
 
 #[test]
+fn an_automated_bevel_choice_enables_its_controls() {
+    for (effect, page, bevel) in [(EXTRUDE, "object", "step"), (CLASSIC_EXTRUDE, "rotation", "classic")] {
+        let mut h = drawn(SQUARE, effect);
+        let enabled = |h: &ThreeD| !h.fixture.tree().is_disabled_key(h.target("Bevel Inside").node);
+        h.set("__page", json!("object"));
+        assert!(!enabled(&h));
+        h.set("__page", json!(page));
+        h.set("bevel", json!(bevel));
+        h.set("__page", json!("object"));
+        assert!(enabled(&h), "{effect} enables bevel controls after the field is set");
+        h.set("bevelHeight", json!(8.0));
+        assert_eq!(number(&h, "bevelHeight"), 8.0);
+        h.set("bevel", json!("none"));
+        assert!(!enabled(&h));
+    }
+}
+
+#[test]
 fn the_bevel_reset_restores_the_bevel_settings_and_keeps_the_others() {
     let mut h = drawn(SQUARE, EXTRUDE);
     let before = source(&h);

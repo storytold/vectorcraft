@@ -129,6 +129,19 @@ fn set_value(fields: &mut DialogFields, key: &str, value: &Value) {
     }
 }
 
+/// Store Bevel Shape as the choice id its dependent fields compare against, including when
+/// automation sets it from a different page. Other custom row values keep their JSON form.
+fn set_dialog_field(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let value = if key == "bevel" && !value.is_null() {
+        let Value::String(choice) = value else { return Err("`bevel` must be a string or null".into()) };
+        FieldValue::Text(choice)
+    } else {
+        FieldValue::Json(value)
+    };
+    fields.set(key, value);
+    Ok(())
+}
+
 /// A select over `titles`: the index chosen this pass, not one only highlighted. `at` is the shown entry (none shows a
 /// placeholder).
 fn pick(ui: &mut egui::Ui, label: &str, titles: &[String], at: Option<usize>, default: Option<usize>) -> Option<usize> {
@@ -246,7 +259,7 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
                 .filter(|(k, v)| !out.iter().any(|row| row.key == *k || field_value(v).is_some_and(|v| row.accepts(k, &v))))
                 .map(|(k, _)| k)
                 .collect();
-            page_row(pages).companions(free)
+            page_row(pages).companions(free).on_set(set_dialog_field)
         }
         Place::Panel => page_row(pages),
     };
@@ -319,6 +332,7 @@ fn bevel_heading() -> Param {
         shown.output.response
     })
     .companions(keys)
+    .on_set(set_dialog_field)
     .full_width()
 }
 
@@ -402,6 +416,7 @@ pub(crate) fn bevel_row(data: &Data, effect: &str, place: Place) -> Param {
         row.output
     })
     .companions([BEVEL_NAME, BEVEL_PROFILE, "__editBevels"])
+    .on_set(set_dialog_field)
 }
 
 /// Extrude & Bevel's bevel settings (every parameter named `bevel…`) with their defaults.
