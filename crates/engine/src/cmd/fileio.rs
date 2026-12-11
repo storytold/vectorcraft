@@ -74,6 +74,7 @@ use serde_json::{Value, json};
 
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
+pub(crate) use batch::save_without_file;
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_with_notes, encode_with_warnings, export_art_bounds,
