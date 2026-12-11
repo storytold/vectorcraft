@@ -109,6 +109,24 @@ fn a_replayed_step_without_keep_angles_bends_as_before() {
     assert!(!keeps_directions(&subpath(&s, id)));
 }
 
+/// The value the preference gave joins the journal entry, so the step plays the same way after the
+/// preference is turned off.
+#[test]
+fn a_journaled_reshape_keeps_the_angles_whatever_the_preference_is_then() {
+    let mut s = session();
+    keep_angles(&mut s, true);
+    let id = curve(&mut s);
+    let start = s.journal.len();
+    reshape(&mut s, id, json!({}));
+    let bent = subpath(&s, id);
+    let (cmd, params) = s.journal.since(start).last().cloned().unwrap();
+    assert_eq!(params["keepAngles"], json!(true), "{cmd}: journaled");
+    s.execute("edit.undo", &json!({})).unwrap();
+    keep_angles(&mut s, false);
+    s.replay(&cmd, &params).unwrap();
+    assert_eq!(subpath(&s, id), bent);
+}
+
 /// A Direct Selection drag of the segment, with the preference on, keeps the handles' directions
 /// and puts the curve under the pointer (within the damping's small miss), in one undo step.
 #[test]
@@ -161,5 +179,15 @@ fn a_blend_spine_segment_keeps_its_handle_angles() {
         let after = directions(&spine(&s, g));
         let kept = after.0.cross(before.0).abs() < 1e-9 && after.1.cross(before.1).abs() < 1e-9;
         assert_eq!(kept, on, "on {on}: {before:?} {after:?}");
+        // `keepAngles` overrides the preference on the spine as on a path, and a value that is not
+        // true or false is refused without changing the spine.
+        let bent = spine(&s, g);
+        let r = s.execute("object.blend.spine.reshapeSegment", &json!({"id": g.0, "segment": 0, "t": 0.5, "dy": 10, "keepAngles": "true"}));
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`keepAngles` must be true or false"), "{r:?}");
+        assert_eq!(spine(&s, g), bent);
+        s.execute("object.blend.spine.reshapeSegment", &json!({"id": g.0, "segment": 0, "t": 0.5, "dx": -15, "dy": 5, "keepAngles": !on})).unwrap();
+        let last = directions(&spine(&s, g));
+        let kept = last.0.cross(after.0).abs() < 1e-9 && last.1.cross(after.1).abs() < 1e-9;
+        assert_eq!(kept, !on, "keepAngles: {}: {after:?} {last:?}", !on);
     }
 }
