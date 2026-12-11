@@ -78,6 +78,7 @@ pub use controls::{delete, expand, set_filter};
 pub(crate) use controls::{menu_rows, menu_states, new_layer_unlisted, run};
 use model::{DocLayers, LayerRows, RowId, isolated_root};
 pub(crate) use model::{by_xml_id, rows_differ, shown_name};
+pub(crate) use rows::end_removed_sweep;
 pub(crate) use thumbs::{NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
 
 /// Layers panel options (≡ › Panel Options…), kept with the UI state.
@@ -182,6 +183,7 @@ pub struct LayersUi {
     /// The selection square clicked last in each open document, by the document's `uid`: where a Shift-click on another
     /// square starts.
     pub art_anchors: HashMap<u64, NodeId>,
+    sweep: Option<rows::ToggleSweep>,
     /// The active document's rows with the [`LayerRows::key`] they were listed at and the document's `uid` and
     /// `reverts`.
     rows: Option<(u64, (u64, u64), Tracked<LayerRows>)>,
@@ -192,7 +194,7 @@ impl Default for LayersUi {
     fn default() -> Self {
         let mut filter = LayerFilter::default();
         filter.by = FilterBy::Objects;
-        Self { filter, rename: None, focused: false, target_anchor: None, art_anchors: HashMap::new(), rows: None }
+        Self { filter, rename: None, focused: false, target_anchor: None, art_anchors: HashMap::new(), sweep: None, rows: None }
     }
 }
 
