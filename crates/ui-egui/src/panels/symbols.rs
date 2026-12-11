@@ -988,6 +988,7 @@ impl LibraryKind for SymbolLibraries {
     /// Symbols need room to show their art.
     const VIEW: super::swatches::View = super::swatches::View::LargeThumb;
     type Lib = Arc<Vec<LibSymbol>>;
+    type Items = Vec<LibSymbol>;
     type Item = LibSymbol;
     type Thumbs = ();
 
@@ -1011,7 +1012,10 @@ impl LibraryKind for SymbolLibraries {
         a.len() == b.len() && a.first().zip(b.first()).is_none_or(|(a, b)| Arc::ptr_eq(&a.lib, &b.lib))
     }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibSymbol>> {
-        lib.iter().map(|s| Row { name: s.name(), item: Some(s) }).collect()
+        lib.iter().enumerate().map(|(index, s)| Row { name: s.name(), item: Some((s, library_panel::ItemIndex::Flat(index))) }).collect()
+    }
+    fn item_at(items: &Self::Items, index: library_panel::ItemIndex) -> Option<&Self::Item> {
+        index.in_flat(items)
     }
     /// A built-in library's symbol in the UI language; a User Defined or loaded library's symbol as
     /// it is named.
@@ -1025,7 +1029,7 @@ impl LibraryKind for SymbolLibraries {
         row.search_name = Some(s.name().to_string());
         row
     }
-    fn thumbs(_: &VectorcraftApp, _: &Self::Lib) {}
+    fn thumbs(_: &VectorcraftApp, _: &Self::Lib, _: &[library_panel::ItemIndex]) {}
     /// The symbol's art on white, as the Symbols panel shows it.
     fn thumb(_: &(), cx: &ContentPainterCx<'_>, rect: Rect, s: &LibSymbol) {
         paint_symbol(cx, rect, &s.lib.doc, &library_symbols(&s.lib), s.name());
