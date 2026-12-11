@@ -34,6 +34,8 @@ pub(crate) use text::{edge_coverage, edge_grid, type_reach};
 
 #[cfg(test)]
 thread_local! {
+    /// Starting charge for exercising the symbol limit without allocating millions of nodes.
+    pub(crate) static SYMBOL_START: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Paired ink passes retried at the current sampling phase on this thread.
     static INK_RETRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -84,7 +86,6 @@ impl Renderer {
             ink_retry: false,
             type_edges: FrameCache::new(lru::TYPE_EDGE_BUDGET, 0),
             doc_inputs: None,
-            transparency: None,
             live: live::LiveCache::default(),
             knockout: false,
             shape_of: 0,
@@ -294,7 +295,7 @@ impl Renderer {
             self.stats.micros = now().saturating_sub(start);
             return Rendered { width: w as u32, height: h as u32, pixels };
         }
-        let mut pixels = if inks || self.blends_in_cmyk(doc, opts) {
+        let mut pixels = if inks || Self::blends_in_cmyk(doc, opts) {
             // Blending in CMYK: one frame per ink plane, then their inks shown on screen (through a
             // proof that preserves the numbers, when one is on: the planes hold the inks as they
             // are, images included).
@@ -304,6 +305,8 @@ impl Renderer {
             self.ink_pan_reuse = (opts.image_mips && !opts.precise && !opts.skip_templates && !frame.exact_pans).then(PtrMap::default);
             let mut cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
             let mut stats = self.stats;
+            // Each ink pass gets the same symbol allowance; stack work stays frame-wide.
+            (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
             let mut k: Vec<u8> = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
             if self.ink_pan_reuse.take().is_some_and(|seen| seen.values().any(crate::InkPanReuse::splits_planes)) {
                 // One plane drew a content's kept raster resampled and the other made it again:
@@ -316,6 +319,7 @@ impl Renderer {
                 drop((std::mem::take(&mut cmy), std::mem::take(&mut k)));
                 cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
                 stats = self.stats;
+                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
                 k = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
                 self.ink_retry = false;
             }
@@ -326,7 +330,12 @@ impl Renderer {
             let pixels = if inks {
                 ink::amounts(&cmy, &k)
             } else {
-                let (pixels, composed) = ink::compose(&cmy, &k, opts, threads);
+                let rich = if ink::needs_black_coverage(opts) {
+                    self.black_coverage(budgets, |r, ink| r.draw_frame(&Frame { ink, exact_pans: true, plates: None, ..frame }, w, h))
+                } else {
+                    Vec::new()
+                };
+                let (pixels, composed) = ink::compose(&cmy, &k, &rich, opts, threads);
                 self.stats.ink_threads = composed;
                 pixels
             };
@@ -343,6 +352,17 @@ impl Renderer {
         self.stats.symbol_art = symbols.art_measured();
         self.stats.micros = now().saturating_sub(start);
         Rendered { width: w as u32, height: h as u32, pixels }
+    }
+
+    /// Render vector black eligibility through the artwork's clipping, opacity and blends.
+    fn black_coverage(&mut self, budgets: (u64, u32, u64, u64, u64), mut draw: impl FnMut(&mut Self, Ink) -> Vec<u8>) -> Vec<u8> {
+        (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
+        let stats = self.stats;
+        let coverage = ink::black_coverage(&draw(self, Ink::BlackCoverage));
+        let deferred = self.stats.stacks_deferred;
+        self.stats = stats;
+        self.stats.stacks_deferred = deferred;
+        coverage
     }
 
     /// Limit the pixels each frame reads making the pixels of stacked colorized images (and
@@ -363,6 +383,10 @@ impl Renderer {
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.symbol_nodes = 0;
+        #[cfg(test)]
+        {
+            self.symbol_nodes = SYMBOL_START.get();
+        }
         self.twice_drawn = 0;
         self.placed_frame = None;
         self.stack_work = 0;
@@ -664,12 +688,37 @@ impl Renderer {
         self.begin_frame();
         (self.knockout, self.nested, self.backdrop, self.picture) = (false, 0, None, None);
         self.clip_paths.clear();
-        if forced {
-            self.draw_forced_arc(&mut ctx, &frame, n);
+        let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
+        let mut draw = |r: &mut Self, ink| {
+            ctx.reset();
+            ctx.set_aliasing_threshold(opts.anti_alias.threshold());
+            (r.knockout, r.nested, r.backdrop, r.picture) = (false, 0, None, None);
+            r.clip_paths.clear();
+            let frame = Frame { ink, ..frame };
+            if forced {
+                r.draw_forced_arc(&mut ctx, &frame, n);
+            } else {
+                r.draw_arc(&mut ctx, &frame, n);
+            }
+            Vec::<u8>::finish(r, &mut ctx)
+        };
+        let pixels = if Self::blends_in_cmyk(doc, opts) {
+            let cmy = draw(self, Ink::Cmy);
+            (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
+            let k = draw(self, Ink::K);
+            let rich = if ink::needs_black_coverage(opts) { self.black_coverage(budgets, &mut draw) } else { Vec::new() };
+            // Node renders are transparent; their optional thumbnail background is applied later.
+            let transparent = RenderOptions { background: None, ..opts.clone() };
+            P::from_bytes(ink::compose(&cmy, &k, &rich, &transparent, 0).0)
         } else {
-            self.draw_arc(&mut ctx, &frame, n);
-        }
-        let pixels = P::finish(self, &mut ctx);
+            let frame = Frame { ink: if opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
+            if forced {
+                self.draw_forced_arc(&mut ctx, &frame, n);
+            } else {
+                self.draw_arc(&mut ctx, &frame, n);
+            }
+            P::finish(self, &mut ctx)
+        };
         self.end_frame();
         self.raster = raster;
         pixels

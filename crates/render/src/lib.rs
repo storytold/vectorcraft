@@ -194,10 +194,6 @@ pub struct Renderer {
     /// What the contents of those rasters read from the document, and the color settings, as last
     /// found for a frame (`stamp`) and document (address) (see [`Self::doc_inputs`]).
     doc_inputs: Option<((u64, usize), Arc<fx::DocInputs>)>,
-    /// Whether a document's layers, symbol art and pattern art show transparency, as last found
-    /// (see [`Self::blends_in_cmyk`]), with that art in order, held weakly: a weak reference keeps
-    /// the allocation, so no other art gets one of those addresses while the answer is kept.
-    transparency: Option<(Vec<std::sync::Weak<Node>>, bool)>,
     /// Whether the group being drawn is a knockout group (what its neutral children inherit).
     knockout: bool,
     /// Address of the knockout-group element being drawn as its knockout shape: at full object
