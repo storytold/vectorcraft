@@ -904,6 +904,12 @@ impl DocState {
             self.revision += 1;
         }
     }
+    /// Whether a tool that looks for art under its gesture may change an object: it is editable
+    /// ([`Document::editable`]), and in isolation mode it is the isolated object or inside it.
+    pub(crate) fn editable_in_isolation(&self) -> impl Fn(NodeId) -> bool + '_ {
+        let editable = self.doc.editable();
+        move |id| editable(id) && vectorcraft_tools::in_isolation(&self.doc, self.isolation, id)
+    }
     /// End isolation mode when the isolated object is no longer in the document (an edit deleted,
     /// cut, ungrouped or replaced it, or Undo or Redo took it out, such as the clip group Draw
     /// Inside made around it, #3705), rather than naming an id a later object may take. While

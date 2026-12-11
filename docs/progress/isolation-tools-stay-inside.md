@@ -1,0 +1,1 @@
+In isolation mode, tools that look for art under the pointer change only the art in the isolated object: the Eraser, Knife, Blob Brush, Join, Liquify, Symbolism, Shaper, Width, Mesh, Live Paint Bucket and Corner tools, and the Extend Path, Slide Anchor and Shared Edge tools. Regression tests: `crates/engine/src/tests/isolation_scope.rs`.

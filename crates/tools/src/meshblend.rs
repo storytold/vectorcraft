@@ -241,7 +241,7 @@ pub struct MeshTool {
 
 impl MeshTool {
     /// Meshes (gradient meshes, and mesh and warp envelopes) to consider for point hits: selected
-    /// ones first, then any in the document.
+    /// ones first, then any in the document, in isolation mode any in the isolated object.
     fn meshes(cx: &ToolContext) -> Vec<NodeId> {
         let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(may_have_grid)).collect();
         let mut rest = vec![];
@@ -255,7 +255,7 @@ impl MeshTool {
                 v.push(id);
             }
         }
-        let editable = cx.doc.editable();
+        let editable = cx.editable_in_isolation();
         v.retain(|id| editable(*id));
         v
     }

@@ -219,11 +219,11 @@ impl WidthTool {
         self.hover.filter(|s| !self.keeps_size(cx, s.owner))
     }
 
-    /// The stroked path nearest to `p` within reach (stroke half-width + a few pixels), passing over
-    /// the strokes whose owner `skip` returns true for. `skip` is asked only about strokes within
-    /// reach.
+    /// The stroked path nearest to `p` within reach (stroke half-width + a few pixels), in isolation
+    /// mode in the isolated object, passing over the strokes whose owner `skip` returns true for.
+    /// `skip` is asked only about strokes within reach.
     fn spot_at(cx: &ToolContext, p: Point, skip: &dyn Fn(NodeId) -> bool) -> Option<Spot> {
-        let editable = cx.doc.editable();
+        let editable = cx.editable_in_isolation();
         let consider = |id: NodeId| -> Option<(f64, Spot)> {
             if !editable(id) {
                 return None;

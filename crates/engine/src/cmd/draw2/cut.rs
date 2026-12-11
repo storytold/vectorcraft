@@ -267,7 +267,7 @@ pub(super) fn knife(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let strip = po::outline_stroke(&PathData::single(SubPath::polyline(&pts, false)), KNIFE_GAP, Cap::Butt, Join::Round, 4.0);
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
-    for (id, pd, rule) in fill_targets(&st.doc, &st.selection, poly_bounds(&pts, 1.0), false)? {
+    for (id, pd, rule) in fill_targets(st, poly_bounds(&pts, 1.0), false)? {
         if !pd.is_closed() {
             continue;
         }
@@ -341,7 +341,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
         None => dist_to_polyline(&round, squash * q) <= r,
     };
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
-    for (id, pd, rule) in fill_targets(&st.doc, &st.selection, poly_bounds(&pts, reach), true)? {
+    for (id, pd, rule) in fill_targets(st, poly_bounds(&pts, reach), true)? {
         if erase_as_area(&st.doc, id, &pd) {
             let pd = eraser_fill_operand(pd);
             if po::area(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) <= 1e-6 {
@@ -422,7 +422,7 @@ fn erase_rect(s: &mut Session, r: Rect) -> Result<Value> {
     };
     let st = s.doc()?;
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
-    for (id, pd, rule) in fill_targets(&st.doc, &st.selection, r, true)? {
+    for (id, pd, rule) in fill_targets(st, r, true)? {
         if erase_as_area(&st.doc, id, &pd) {
             let pd = eraser_fill_operand(pd);
             if po::area(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) <= 1e-6 {
@@ -523,7 +523,7 @@ fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: [(Vari
     let short = low(2).max(MIN_BRUSH_SIZE) * low(1).clamp(1.0, 100.0) / 100.0;
     let reach = (size + sv) / 2.0;
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
-    for (id, pd, rule) in fill_targets(&st.doc, &st.selection, poly_bounds(&pts, reach), true)? {
+    for (id, pd, rule) in fill_targets(st, poly_bounds(&pts, reach), true)? {
         if erase_as_area(&st.doc, id, &pd) {
             let pd = eraser_fill_operand(pd);
             if po::area(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) <= 1e-6 {
@@ -589,7 +589,7 @@ pub(super) fn erase_segments(s: &mut Session, p: &Value) -> Result<Value> {
     let w = ranged(p, "width", 8.0, PATH_ERASER_WIDTHS, C)?;
     let st = s.doc()?;
     let mut plan = vec![];
-    for id in target_paths(&st.doc, &st.selection, poly_bounds(&pts, w)) {
+    for id in target_paths(st, &st.selection, poly_bounds(&pts, w)) {
         let (pd, _) = path_of(&st.doc, id)?;
         if let Some(pieces) = erase_outline(&pd, w / 2.0, &|q| dist_to_polyline(&pts, q) <= w / 2.0) {
             plan.push((id, pieces));
