@@ -69,6 +69,11 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
         .map_err(|e| SvgError::Parse(e.to_string()))
 }
 
+/// Whether the root width establishes point-sized SVG export provenance.
+pub(crate) fn root_size_in_points(root: roxmltree::Node<'_, '_>) -> bool {
+    RootUnits::of(root).unit == Unit::Points
+}
+
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
 /// Refuse the one `feConvolveMatrix` usvg cannot handle: an `order` whose two sides overflow the
