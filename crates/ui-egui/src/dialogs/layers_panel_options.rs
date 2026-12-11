@@ -2,13 +2,14 @@
 //! which rows show thumbnails.
 //!
 //! Fields: `layersOnly`, `locateSelected`, `rowSize` (`small`, `medium`, `large` or `other`),
-//! `otherSize` (the row height in points for `other`, 12 to 100), `thumbLayers`, `thumbGroups` and
-//! `thumbObjects`. OK applies them to the panel (kept with the UI state).
+//! `otherSize` (the row height in points for `other`, 12 to 100, at least the theme's label height),
+//! `thumbLayers`, `thumbGroups` and `thumbObjects`. OK applies them to the panel (kept with the UI state).
 
 use craft::ui::contract::Bind;
-use craft::ui::list::ThumbPoints;
+use craft::ui::list::{ListRow, ThumbPoints, ThumbSize};
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::UnitKind;
+use craft::ui::style::StyleCx;
 use serde_json::Value;
 
 use super::host::open_held;
@@ -23,15 +24,15 @@ const SIZES: [(&str, RowSize); 4] = [("small", RowSize::Small), ("medium", RowSi
 
 /// The dialog's rows.
 // PLAN: the sheet names `Param::bool`/`Param::choice`; the framework has `Param::new(key, label, ParamKind::..)` only.
-fn rows() -> Vec<Param> {
+fn rows(minimum: u16) -> Vec<Param> {
     let sizes = [("small", tl!("Small")), ("medium", tl!("Medium")), ("large", tl!("Large")), ("other", tl!("Other"))];
     let sizes = sizes.into_iter().map(|(id, label)| (id.to_owned(), label.into())).collect();
-    let (lo, hi) = (i64::from(ThumbPoints::MIN), i64::from(ThumbPoints::MAX));
+    let (lo, hi) = (i64::from(minimum), i64::from(ThumbPoints::MAX));
     vec![
         Param::new("layersOnly", tl!("Show Layers Only"), ParamKind::bool(false)),
         Param::new("locateSelected", tl!("Locate Selected Objects"), ParamKind::bool(false)),
         Param::new("rowSize", tl!("Row Size:"), ParamKind::choice(sizes, Some("medium".to_owned()))),
-        Param::new("otherSize", tl!("Other row height"), ParamKind::int(Some(lo), Some(hi), i64::from(OTHER_SIZE)))
+        Param::new("otherSize", tl!("Other row height"), ParamKind::int(Some(lo), Some(hi), i64::from(OTHER_SIZE.max(minimum))))
             .unit(UnitKind::Points)
             .enabled_when("rowSize", "other"),
         Param::section(tl!("Thumbnails:")),
@@ -44,17 +45,20 @@ fn rows() -> Vec<Param> {
 /// `ui.layersPanelOptions`: open the dialog on the panel's options.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
+    // Match the list's text minimum so the field never promises a shorter row than is drawn.
+    let minimum = StyleCx::with_root(&ctx, |cx| ListRow::row_height(cx, ThumbSize::Custom(ThumbPoints::new(ThumbPoints::MIN)), false)).ceil() as u16;
+    let minimum = ThumbPoints::new(minimum).get();
     let o = &app.ui.layers_panel;
     let mut fields = DialogFields::new();
     fields.set("layersOnly", o.layers_only);
     fields.set("locateSelected", o.locate_selected);
     fields.set("rowSize", SIZES.iter().find(|s| s.1 == o.row_size).map_or("medium", |s| s.0));
-    fields.set("otherSize", i64::from(ThumbPoints::new(o.other_size).get()));
+    fields.set("otherSize", i64::from(ThumbPoints::new(o.other_size).get().max(minimum)));
     fields.set("thumbLayers", o.thumb_layers);
     fields.set("thumbGroups", o.thumb_groups);
     fields.set("thumbObjects", o.thumb_objects);
-    let dialog = HostedParamDialog::command(&ctx, CMD, fields, |fields| {
-        ParamDialog::command(CMD, tl!("Layers Panel Options"), rows()).values(Bind::bound(fields))
+    let dialog = HostedParamDialog::command(&ctx, CMD, fields, move |fields| {
+        ParamDialog::command(CMD, tl!("Layers Panel Options"), rows(minimum)).values(Bind::bound(fields))
     });
     let ok = |app: &mut VectorcraftApp, result: &ParamResult| {
         let f = &result.fields;
@@ -122,7 +126,7 @@ mod tests {
         assert_eq!(old.layers_panel.row_size, RowSize::Large);
     }
 
-    /// Row Size › Other draws the rows at the height `otherSize` gives (12 to 100 pt), keeps it with the
+    /// Row Size › Other uses `otherSize` (12 to 100 pt, at least the label height), keeps it with the
     /// UI state, and opens the dialog on it again; a height outside that range is refused.
     #[test]
     fn other_row_size_sets_the_row_height_in_points() {
@@ -145,10 +149,10 @@ mod tests {
         app.run(CMD, json!({})).unwrap();
         let fields = open_dialog(&app).1;
         assert_eq!((&fields["rowSize"], &fields["otherSize"]), (&json!("other"), &json!(50)), "opens on the saved size");
-        // A saved height outside the range is drawn, and shown, at the nearest end of it.
+        // A saved height above the range is drawn, and shown, at the upper end of it.
         let old: crate::UiState = serde_json::from_value(json!({"layers_panel": {"rowSize": "other", "otherSize": 500}})).unwrap();
         assert_eq!(old.layers_panel.thumb_size(), craft::ui::list::ThumbSize::Custom(ThumbPoints::new(100)));
-        // One that is not a height in points loads as the default, and the other options still load.
+        // Saved numbers are rounded and clamped; other values use the default without losing other options.
         for (saved, loaded) in [(json!(50.4), 50), (json!(-5), 12), (json!(1e9), 100), (json!("tall"), OTHER_SIZE)] {
             let state = json!({"layers_panel": {"rowSize": "other", "otherSize": saved, "layersOnly": true}});
             let old: crate::UiState = serde_json::from_value(state).unwrap();
@@ -156,6 +160,42 @@ mod tests {
         }
         let old: crate::UiState = serde_json::from_value(json!({"layers_panel": {"rowSize": "other"}})).unwrap();
         assert_eq!(old.layers_panel.other_size, OTHER_SIZE, "options saved without a height");
+    }
+
+    /// Saved small heights reopen at the theme's label minimum; validation keeps the value honest.
+    #[test]
+    fn other_row_size_respects_the_label_minimum() {
+        use craft::ui::list::ListRow;
+        use craft::ui::runtime::frame::{FrameInput, set_input};
+        use craft::ui::style::StyleCx;
+
+        for scale in [1.0, 1.5, 2.0] {
+            let mut app = app();
+            let ctx = app.ui_ctx.clone().unwrap();
+            let prefs = vectorcraft_engine::Prefs { ui_scaling: scale, ..Default::default() };
+            set_input(&ctx, FrameInput::new(crate::app::root_env(&prefs, 1.0, None)));
+            let height = |size| StyleCx::with_root(&ctx, |cx| ListRow::row_height(cx, size, false));
+            let minimum = height(craft::ui::list::ThumbSize::Custom(ThumbPoints::new(12))).ceil() as u16;
+            assert!(minimum > 12 && minimum < 50, "fixture exercises a label minimum below a larger custom height");
+            app.ui.layers_panel.row_size = RowSize::Other;
+            app.ui.layers_panel.other_size = 12;
+            app.run(CMD, json!({})).unwrap();
+            let (id, fields) = open_dialog(&app);
+            assert_eq!(fields["otherSize"], json!(minimum), "saved short height opens at the effective minimum");
+            let dialogs = app.dialogs().unwrap();
+            for bad in [json!(12), json!(minimum - 1), json!(101), json!("tall")] {
+                assert!(dialogs.with(|host| host.set_json_field(&ctx, id, "otherSize", bad.clone())).is_err(), "{bad} is refused");
+            }
+            assert_eq!(open_dialog(&app).1["otherSize"], json!(minimum), "failed edits keep the accepted height");
+            apply(&mut app, &[("otherSize", json!(minimum))]);
+            assert_eq!(height(app.ui.layers_panel.thumb_size()), f32::from(app.ui.layers_panel.other_size));
+            app.run(CMD, json!({})).unwrap();
+            assert_eq!(open_dialog(&app).1["otherSize"], json!(minimum));
+            apply(&mut app, &[("otherSize", json!(50))]);
+            assert_eq!(height(app.ui.layers_panel.thumb_size()), 50.0, "larger height is unchanged");
+            app.run(CMD, json!({})).unwrap();
+            assert_eq!(open_dialog(&app).1["otherSize"], json!(50));
+        }
     }
 
     /// Locate Selected Objects is off by default and in options saved without it; OK turns it on

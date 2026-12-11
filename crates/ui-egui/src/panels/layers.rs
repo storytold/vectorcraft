@@ -91,10 +91,11 @@ pub struct PanelOptions {
     /// row, as after Locate Object, without highlighting the row. When Show Layers Only, a search or
     /// the filter leaves the object without a row, the panel opens no rows for it.
     pub locate_selected: bool,
-    /// Row Size: the thumbnail size, which sets the rows' height.
+    /// Row Size: the thumbnail size, which sets the rows' requested height.
     #[serde(deserialize_with = "saved_row_size")]
     pub row_size: RowSize,
-    /// The row height in points for [`RowSize::Other`], 12 to 100 ([`ThumbPoints`]).
+    /// The requested row height in points for [`RowSize::Other`], 12 to 100 ([`ThumbPoints`]).
+    /// Rows stay at least as tall as the theme's label line.
     #[serde(deserialize_with = "saved_other_size")]
     pub other_size: u16,
     /// Thumbnails on layer, group and object rows.
@@ -117,7 +118,7 @@ impl Default for PanelOptions {
     }
 }
 
-/// The Other row height, in points, before the user enters one.
+/// The default requested Other row height, in points.
 pub const OTHER_SIZE: u16 = 26;
 
 /// Panel Options › Row Size.
@@ -131,7 +132,7 @@ pub enum RowSize {
     Medium,
     /// Large rows.
     Large,
-    /// Rows [`PanelOptions::other_size`] points high.
+    /// Rows [`PanelOptions::other_size`] points high, at least the theme's label height.
     Other,
 }
 
@@ -162,7 +163,7 @@ fn saved_other_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Er
 }
 
 impl PanelOptions {
-    /// The rows' thumbnail size, which sets their height.
+    /// The rows' thumbnail size, which sets their requested height.
     pub fn thumb_size(&self) -> ThumbSize {
         match self.row_size {
             RowSize::Small => ThumbSize::Small,
