@@ -679,3 +679,24 @@ fn space_on_the_focused_print_button_prints() {
     assert!(!asking(&app));
     assert_eq!(sent.borrow().len(), 1);
 }
+
+/// The first Tab gives Print the keyboard focus on every OS the footer orders its buttons for:
+/// Enter on it leaves the question open, and Space on it prints.
+#[test]
+fn tab_reaches_print_first_on_every_os() {
+    use craft::host::target::Os;
+    for os in [Os::Windows, Os::Mac, Os::Linux] {
+        for (press, prints) in [(egui::Key::Enter, false), (egui::Key::Space, true)] {
+            let (mut app, sent, _) = print_app(true);
+            craft::ui::testing::windows::set_os(&app.ui_ctx.clone().unwrap(), os);
+            run(&mut app, PRINT_TO_LAB);
+            frame(&mut app, 10.0, vec![]);
+            let later = 10.0 + PRINT_ENABLE_DELAY_SECS + 0.1;
+            frame(&mut app, later, vec![]);
+            key(&mut app, later + 0.1, egui::Key::Tab);
+            key(&mut app, later + 0.2, press);
+            assert_eq!(asking(&app), !prints, "{press:?} after Tab on {os:?}");
+            assert_eq!(sent.borrow().len(), usize::from(prints), "{press:?} after Tab on {os:?}");
+        }
+    }
+}

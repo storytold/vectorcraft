@@ -623,6 +623,22 @@ fn finish_pending_update(nightly: bool) {
     }
 }
 
+/// macOS: queues the files an earlier start was asked to open before it started this one on
+/// another renderer. Returns the error when they could not be read, for the window to report.
+#[cfg(all(target_os = "macos", feature = "wgpu"))]
+fn queue_open_handoff() -> Option<String> {
+    match gpu::take_open_handoff() {
+        Ok(paths) => {
+            open_documents::queue(paths);
+            None
+        }
+        Err(e) => {
+            log::warn!("the files the earlier start was asked to open could not be read ({e}): they won't open");
+            Some(e)
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
     // A copy of this program started with `--dwg-worker` alone converts one DWG drawing and exits,
     // before the launch profile, the logger or any window.
@@ -783,10 +799,10 @@ fn main() -> std::process::ExitCode {
     // framework decides the frame for that backend, from the platform, `VECTORCRAFT_TITLEBAR` and
     // Preferences › User Interface › System Title Bar.
     let shell_info = desktop_shell_info(Backend::from_env(), forced_to_x11);
-    // On Wayland with no cursor theme, the system pointer stays and no tool cursor is painted
-    // beside it (#2450, #5311).
+    // On Wayland with no cursor theme and no cursor-shape protocol, the system pointer stays and no
+    // tool cursor is painted beside it (#2450, #5311, #11557).
     let wayland = shell_info.backend == Backend::Wayland;
-    let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing);
+    let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing, cursor_theme::compositor_draws_shapes);
     let shell_info = shell_info.caps(caps);
     let titlebar_pref =
         if engine_pref("systemTitleBar").and_then(|v| v.as_bool()).unwrap_or(false) { TitleBarPref::System } else { TitleBarPref::Integrated };
@@ -893,16 +909,7 @@ fn main() -> std::process::ExitCode {
     open_documents::install();
     // Those an earlier start was asked to open before it started this one on another renderer.
     #[cfg(all(target_os = "macos", feature = "wgpu"))]
-    let handoff_error = match gpu::take_open_handoff() {
-        Ok(paths) => {
-            open_documents::queue(paths);
-            None
-        }
-        Err(e) => {
-            log::warn!("the files the earlier start was asked to open could not be read ({e}): they won't open");
-            Some(e)
-        }
-    };
+    let handoff_error = queue_open_handoff();
     #[cfg(feature = "wgpu")]
     let created = startup.clone();
     // For the hang report (`hang_watch`).
