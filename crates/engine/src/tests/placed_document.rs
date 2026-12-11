@@ -1974,6 +1974,7 @@ fn pdf_editing_keeps_placed_links_separate_from_drawn_previews() {
         let dir = Folder::new(&format!("pdf-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("pdf-editable-links-{missing}"));
+        settle(&src);
         let mut s = session();
         parent_star(&mut s);
         let id = place(&mut s, &src);

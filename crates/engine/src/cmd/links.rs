@@ -476,37 +476,24 @@ pub(crate) mod test_clock {
     thread_local! {
         pub(crate) static NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     }
+
+    pub(crate) struct Clock(Option<u64>);
+
+    pub(crate) fn at(now: u64) -> Clock {
+        Clock(NOW.replace(Some(now)))
+    }
+
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            NOW.set(self.0);
+        }
+    }
 }
 
 /// The web build has no file times.
 #[cfg(target_arch = "wasm32")]
 fn settled(modified: Option<u64>) -> Option<u64> {
     modified
-}
-
-/// The files [`probe`] read whose modification time had settled ([`settled`]) when it read them:
-/// path → (size, modification time, hash of the bytes read). A link that keeps no time is found
-/// unchanged from these without reading its file again while the file keeps that size and time.
-static SETTLED_HASHES: std::sync::Mutex<BTreeMap<String, (u64, u64, String)>> = std::sync::Mutex::new(BTreeMap::new());
-
-/// The most files [`SETTLED_HASHES`] keeps; it starts again empty past this.
-const SETTLED_HASHES_MAX: usize = 4_096;
-
-/// The hash [`SETTLED_HASHES`] keeps for the file at `path` when it still has `size` and `modified`.
-fn settled_hash(path: &str, size: u64, modified: u64) -> Option<String> {
-    let known = SETTLED_HASHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    known.get(path).filter(|(s, m, _)| *s == size && *m == modified).map(|(_, _, h)| h.clone())
-}
-
-/// Keep `hash` for the file at `path` read with `size` and `settled`, its modification time when
-/// that time had settled before the bytes were read ([`Found::settled`]).
-fn keep_settled_hash(path: &str, size: u64, settled: Option<u64>, hash: &str) {
-    let Some(modified) = settled else { return };
-    let mut known = SETTLED_HASHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if known.len() >= SETTLED_HASHES_MAX && !known.contains_key(path) {
-        known.clear();
-    }
-    known.insert(path.to_string(), (size, modified, hash.to_string()));
 }
 
 /// The file at `path` when there is one.
@@ -677,10 +664,9 @@ fn refused(link: &LinkInfo, doc_path: Option<&str>) -> Option<craft_docpath::Ref
 }
 
 /// Where the file of group `g` (of a document looking from `base`) is and whether it still has
-/// the content shown. Its bytes are read only when its size or modification time changed, or when
-/// the link keeps no time (it was read within [`STAMP_SETTLE_MS`] of the file's modification) and
-/// [`SETTLED_HASHES`] has no hash for the file's size and time. An image placed from a DCS file is
-/// modified when one of its plate files of their own changed.
+/// the content shown. Its bytes are read when its size or modification time changed, or when the
+/// link keeps no time (it was read within [`STAMP_SETTLE_MS`] of the file's modification). An
+/// image placed from a DCS file is modified when one of its plate files of their own changed.
 fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
     #[cfg(test)]
     probe_gate::hold(&g.link.path);
@@ -692,20 +678,9 @@ fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
     if l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified {
         return (Status::Ok, Some(f));
     }
-    if l.size == Some(f.size)
-        && l.modified.is_none()
-        && let (Some(h), Some(m)) = (&l.hash, f.modified)
-        && settled_hash(&f.path, f.size, m).is_some_and(|known| known == *h)
-    {
-        return (Status::Ok, Some(f));
-    }
     let Ok(bytes) = f.read() else { return (Status::Missing, None) };
     let same = match &l.hash {
-        Some(h) => {
-            let now = hash_bytes(&bytes);
-            keep_settled_hash(&f.path, f.size, f.settled, &now);
-            *h == now
-        }
+        Some(h) => *h == hash_bytes(&bytes),
         // Linked before links kept a hash: the image the file decodes to.
         None => g.document.is_none() && super::place::dcs::raster(&bytes, Some(&f.path)).is_ok_and(|img| img.key == g.key),
     };
@@ -3707,6 +3682,34 @@ mod tests {
 
     use super::*;
     use crate::tests::links::{Folder, RED, png, write};
+
+    #[test]
+    fn link_times_are_trusted_only_after_the_settle_interval() {
+        let _clock = test_clock::at(10_000);
+        assert_eq!(settled(Some(8_000)), Some(8_000));
+        assert_eq!(settled(Some(8_001)), None);
+        assert_eq!(settled(Some(10_001)), None);
+        assert_eq!(settled(None), None);
+        {
+            let _nested = test_clock::at(20_000);
+            assert_eq!(settled(Some(10_001)), Some(10_001));
+        }
+        assert_eq!(settled(Some(10_001)), None, "the previous clock is restored");
+    }
+
+    #[test]
+    fn a_link_keeps_a_settled_time_only_for_the_bytes_size() {
+        let dir = Folder::new("link-info-size");
+        let path = dir.file("pic.png");
+        let bytes = png(40, 20, RED);
+        write(&path, &bytes);
+        crate::tests::links::settle(&path);
+        let _clock = test_clock::at(1_700_000_010_000);
+        assert!(link_info(&path, &bytes).modified.is_some());
+        assert_eq!(link_info(&path, &bytes[..bytes.len() - 1]).modified, None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(link_info(&path, &bytes).modified, None);
+    }
 
     #[test]
     fn groups_of_one_file_share_one_decoded_image() {
