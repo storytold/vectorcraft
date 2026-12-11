@@ -169,6 +169,9 @@ fn switch_pen_selection_loan(app: &mut VectorcraftApp, ctx: &egui::Context, fire
     }
     if !held.cmd || ctx.input(|input| !input.focused || input.events.iter().any(ends_pen_selection_loan)) {
         app.session.clear_pen_selection_loan();
+    } else {
+        // The active tool and modifiers stay the same, so view-motion throttling would keep the old arrow.
+        app.canvas.hover_cursor = None;
     }
     ctx.request_repaint();
     true

@@ -587,30 +587,32 @@ fn the_switch_selection_shortcut_changes_the_pen_loan_until_cmd_is_released() {
     click(&mut app, 100.0);
     let path = app.session.doc().unwrap().selection.objects[0];
 
-    let frame = |app: &mut VectorcraftApp, modifiers, events| {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
-            time: Some(ctx.input(|input| input.time) + 0.05),
-            modifiers,
-            focused: true,
-            events,
-            ..Default::default()
-        };
-        crate::testing::app_frame(app, &ctx, raw);
-    };
     let key_event = |pressed, repeat| egui::Event::Key { key, physical_key: Some(key), pressed, repeat, modifiers: held };
     let tool_cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
-    frame(&mut app, held, vec![egui::Event::ModifiersChanged(held)]);
+    let at = app.canvas_view().unwrap().to_screen(craft_geom::Point::new(140.0, 140.0));
+    key_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(held), egui::Event::PointerMoved(at)]);
     assert_eq!(app.session.hover_tool_id(&tool_cmd), "directSelection", "the white arrow is borrowed first");
-    frame(&mut app, held, vec![key_event(true, false)]);
-    frame(&mut app, held, vec![key_event(true, true), key_event(false, false)]);
+    let cursor = |app: &VectorcraftApp| app.canvas.hover_cursor.map(|(_, _, cursor)| cursor);
+    assert_eq!(cursor(&app), Some(vectorcraft_tools::Cursor::ArrowHollow));
+
+    let before_pan = app.canvas.view_moved.expect("the canvas records the initial view");
+    app.view_mut().unwrap().center.x += 10.0;
+    key_frame(&mut app, &ctx, vec![]);
+    let motion = app.canvas.view_moved.expect("the canvas records the changed view");
+    assert_ne!(motion.0, before_pan.0, "the view pan starts the cache wait");
+    assert_eq!(cursor(&app), Some(vectorcraft_tools::Cursor::ArrowHollow), "a pan alone keeps the borrowed cursor");
+    key_frame(&mut app, &ctx, vec![key_event(true, false)]);
+    key_frame(&mut app, &ctx, vec![key_event(true, true), key_event(false, false)]);
+    assert_eq!(app.canvas.view_moved, Some(motion), "changing arrows keeps view-motion throttling");
+    assert!((0.0..crate::canvas::HOVER_STILL_SECS).contains(&(craft::ui::runtime::frame::clock(&ctx) - motion.1)));
+    assert_eq!(cursor(&app), Some(vectorcraft_tools::Cursor::Arrow), "the borrowed cursor refreshes before the view is still");
     assert_eq!(app.session.tool_id(), "pen");
     assert_eq!(app.session.hover_tool_id(&tool_cmd), "selection", "the same hold now borrows the black arrow");
 
     pointer(&mut app, PointerKind::Down, 70.0, tool_cmd);
     assert_eq!(app.session.tool_id(), "selection", "the next Ctrl-click uses the same arrow as hover");
     pointer(&mut app, PointerKind::Up, 70.0, tool_cmd);
-    frame(&mut app, Modifiers::NONE, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    key_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
     assert_eq!(app.session.tool_id(), "pen");
     assert_eq!(app.session.lent_tool_id(&tool_cmd), Some("directSelection"), "a new hold would use the remembered arrow");
 
@@ -620,8 +622,8 @@ fn the_switch_selection_shortcut_changes_the_pen_loan_until_cmd_is_released() {
     assert_eq!(st.doc.node(path).unwrap().path_data().unwrap().subpaths[0].anchors.len(), 3, "the original path continued");
 
     app.select_tool("directSelection");
-    frame(&mut app, held, vec![egui::Event::ModifiersChanged(held), key_event(true, false), key_event(false, false)]);
-    frame(&mut app, Modifiers::NONE, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    key_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(held), key_event(true, false), key_event(false, false)]);
+    key_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
     assert_eq!(app.session.tool_id(), "selection", "the same shortcut still makes a persistent choice outside the Pen loan");
 }
 
