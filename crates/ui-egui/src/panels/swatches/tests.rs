@@ -1269,7 +1269,7 @@ fn a_recent_color_chip_paints_its_own_color_when_another_chip_draws_the_same() {
     assert_eq!(app.session.recent_colors[..2], [Color::from_hex(&hex).unwrap(), cmyk], "two chips of one drawn color");
     app.run("select.set", json!({"ids": [id]})).unwrap();
     let mut panel = Panel::new(app, show);
-    panel.click_role_nth(&hex, Role::LIST_BOX_OPTION, 1);
+    panel.click_role("C 10% M 60% Y 20% K 5%", Role::LIST_BOX_OPTION);
     assert_eq!(fill_of(&panel.app(), vectorcraft_doc::NodeId(id)), Some(Paint::solid(cmyk)), "the second chip's CMYK color");
 }
 
@@ -1282,7 +1282,7 @@ fn a_secondary_click_on_a_recent_color_chip_paints_its_color() {
     let (id, cmyk) = art_with_two_recent_colors(&mut app);
     app.run("select.set", json!({"ids": [id.0]})).unwrap();
     let mut panel = Panel::new(app, show);
-    panel.secondary_click(&cmyk.to_hex());
+    panel.secondary_click(&chip_name(&cmyk));
     assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "the chip's CMYK color");
 }
 
@@ -1299,10 +1299,10 @@ fn recent_colors_reject_secondary_releases_from_elsewhere() {
             app.run("select.set", json!({"ids": [id.0]})).unwrap();
             let mut panel = Panel::new(app, show);
             let before = fill_of(&panel.app(), id);
-            let chip = panel.rect(&cmyk.to_hex());
+            let chip = panel.rect(&chip_name(&cmyk));
             let to = egui::pos2(chip.left() + 0.5, chip.center().y);
             let from = if from_other_cell {
-                let other = panel.rect(&panel.app().session.recent_colors[0].to_hex());
+                let other = panel.rect(&chip_name(&panel.app().session.recent_colors[0]));
                 egui::pos2(other.right() - 0.5, other.center().y)
             } else {
                 egui::pos2(chip.left() - 0.5, chip.center().y)
@@ -1318,7 +1318,7 @@ fn recent_colors_reject_secondary_releases_from_elsewhere() {
             }
             panel.frame();
             assert_eq!(fill_of(&panel.app(), id), before, "same frame: {same_frame}, other cell: {from_other_cell}");
-            panel.secondary_click(&cmyk.to_hex());
+            panel.secondary_click(&chip_name(&cmyk));
             assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a later click still picks");
         }
     }
@@ -1336,14 +1336,14 @@ fn recent_colors_cancel_interrupted_secondary_presses() {
         app.run("select.set", json!({"ids": [id.0]})).unwrap();
         let mut panel = Panel::new(app, show);
         let before = fill_of(&panel.app(), id);
-        let at = panel.rect(&cmyk.to_hex()).center();
+        let at = panel.rect(&chip_name(&cmyk)).center();
         let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
         panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
         panel.frame_with(vec![cancel.clone()]);
         panel.frame_with(vec![Event::WindowFocused(true), Event::PointerMoved(at), button(false)]);
         panel.frame();
         assert_eq!(fill_of(&panel.app(), id), before, "{cancel:?}");
-        panel.secondary_click(&cmyk.to_hex());
+        panel.secondary_click(&chip_name(&cmyk));
         assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a new click works after {cancel:?}");
     }
 }
@@ -1359,7 +1359,7 @@ fn recent_colors_do_not_pick_a_replacement_cell_on_secondary_release() {
     app.run("select.set", json!({"ids": [id.0]})).unwrap();
     let mut panel = Panel::new(app, show);
     let before = fill_of(&panel.app(), id);
-    let at = panel.rect(&cmyk.to_hex()).center();
+    let at = panel.rect(&chip_name(&cmyk)).center();
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
     panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
     let replacement = Color::rgb(0.0, 1.0, 0.0);
@@ -1367,7 +1367,7 @@ fn recent_colors_do_not_pick_a_replacement_cell_on_secondary_release() {
     panel.frame_with(vec![button(false)]);
     panel.frame();
     assert_eq!(fill_of(&panel.app(), id), before, "the release does not pick the replacement color");
-    panel.secondary_click(&replacement.to_hex());
+    panel.secondary_click(&chip_name(&replacement));
     assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(replacement)), "a new click picks the replacement color");
 }
 
@@ -1385,7 +1385,7 @@ fn recent_colors_do_not_carry_a_secondary_press_into_another_document() {
     assert!(app.session.set_active(0));
     app.run("select.set", json!({"ids": [first.0]})).unwrap();
     let mut panel = Panel::new(app, show);
-    let at = panel.rect(&cmyk.to_hex()).center();
+    let at = panel.rect(&chip_name(&cmyk)).center();
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
     panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
     assert!(panel.app().session.set_active(1));
@@ -1394,7 +1394,7 @@ fn recent_colors_do_not_carry_a_secondary_press_into_another_document() {
     panel.frame_with(vec![button(false)]);
     panel.frame();
     assert_eq!(fill_of(&panel.app(), second), before, "a release in another document changes no paint");
-    panel.secondary_click(&cmyk.to_hex());
+    panel.secondary_click(&chip_name(&cmyk));
     assert_eq!(fill_of(&panel.app(), second), Some(Paint::solid(cmyk)), "a new click in that document picks");
 }
 
@@ -1418,7 +1418,7 @@ fn recent_colors_do_not_pick_through_another_layer() {
         }
     });
     let before = fill_of(&panel.app(), id);
-    let at = panel.rect(&cmyk.to_hex()).center();
+    let at = panel.rect(&chip_name(&cmyk)).center();
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
     panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
     panel.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(OVERLAY), false));
@@ -1426,7 +1426,7 @@ fn recent_colors_do_not_pick_through_another_layer() {
     panel.frame_with(vec![button(false)]);
     panel.frame();
     assert_eq!(fill_of(&panel.app(), id), before, "closing the overlay does not transfer its press to the cell");
-    panel.secondary_click(&cmyk.to_hex());
+    panel.secondary_click(&chip_name(&cmyk));
     assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a new click after the overlay closes picks");
 }
 
@@ -1446,7 +1446,7 @@ fn recent_colors_do_not_pick_when_disabled() {
         ui.add_enabled_ui(enabled, |ui| show(app, ui));
     });
     let before = fill_of(&panel.app(), id);
-    let at = panel.rect(&cmyk.to_hex()).center();
+    let at = panel.rect(&chip_name(&cmyk)).center();
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
     panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
     panel.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(ENABLED), true));
@@ -1454,7 +1454,7 @@ fn recent_colors_do_not_pick_when_disabled() {
     panel.frame_with(vec![button(false)]);
     panel.frame();
     assert_eq!(fill_of(&panel.app(), id), before, "enabling the row does not adopt a disabled press");
-    panel.secondary_click(&cmyk.to_hex());
+    panel.secondary_click(&chip_name(&cmyk));
     assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a new click on the enabled row picks");
 }
 
@@ -1469,7 +1469,7 @@ fn recent_colors_consume_secondary_presses_released_outside() {
     app.run("select.set", json!({"ids": [id.0]})).unwrap();
     let mut panel = Panel::new(app, show);
     let before = fill_of(&panel.app(), id);
-    let at = panel.rect(&cmyk.to_hex()).center();
+    let at = panel.rect(&chip_name(&cmyk)).center();
     let outside = egui::pos2(700.0, 700.0);
     let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
     panel.frame_with(vec![Event::PointerMoved(at), button(at, true)]);
@@ -1505,7 +1505,7 @@ fn recent_colors_keep_a_secondary_press_through_a_measuring_pass() {
             }
         }
     });
-    panel.secondary_click(&cmyk.to_hex());
+    panel.secondary_click(&chip_name(&cmyk));
     assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "measuring does not consume the drawing pass's click");
 }
 
@@ -1520,7 +1520,7 @@ fn recent_colors_do_not_pick_after_a_secondary_drag_returns_to_the_cell() {
     app.run("select.set", json!({"ids": [id.0]})).unwrap();
     let mut panel = Panel::new(app, show);
     let before = fill_of(&panel.app(), id);
-    let at = panel.rect(&cmyk.to_hex()).center();
+    let at = panel.rect(&chip_name(&cmyk)).center();
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
     panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
     panel.frame_with(vec![Event::PointerMoved(at + egui::vec2(100.0, 0.0))]);
@@ -1589,6 +1589,11 @@ fn app_with_full_recent_colors() -> (VectorcraftApp, Vec<String>) {
     let recent: Vec<String> = app.session.recent_colors.iter().map(Color::to_hex).collect();
     assert!(recent.len() > 20, "a long recent list: {}", recent.len());
     (app, recent)
+}
+
+/// The name of the Recent Colors chip of `color`: its values in its own model.
+fn chip_name(color: &Color) -> String {
+    crate::panels::libraries::own_value(color)
 }
 
 /// A rectangle filled with a CMYK color and then an RGB one, so Recent Colors holds the RGB color
