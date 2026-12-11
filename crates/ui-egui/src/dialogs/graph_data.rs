@@ -67,6 +67,9 @@ const DEFAULT_DECIMALS: u64 = 2;
 const DEFAULT_WIDTH: u64 = 7;
 /// A cell's height on the sheet.
 const ROW_H: f32 = 19.0;
+/// A digit's width on the sheet, and the room between a cell's text and each side of its column.
+const DIGIT_W: f32 = 7.0;
+const CELL_PAD: f32 = 5.0;
 
 /// Open Graph Data for the selected graph.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
@@ -192,9 +195,11 @@ impl GridModel for SheetModel<'_> {
         CellAt::new(data_rows(self.sheet) as u32, column as u32)
     }
 
-    fn paint_cell(&self, ui: &mut PaintUi<'_>, rect: egui::Rect, cell: CellAt<u32>, _zoom: f32) {
+    fn paint_cell(&self, ui: &mut PaintUi<'_>, rect: egui::Rect, cell: CellAt<u32>, zoom: f32) {
         let text = shown(&self.cell_text(cell), self.sheet.decimals);
-        ui.draw().text(rect, &TextRun::new(text).role(TypeRole::Mono).elide());
+        // A column too narrow for the full padding keeps room for one digit.
+        let pad = (CELL_PAD * zoom).min((rect.width() - DIGIT_W * zoom) / 2.0).max(0.0);
+        ui.draw().text(rect.shrink2(egui::vec2(pad, 0.0)), &TextRun::new(text).role(TypeRole::Mono).elide());
     }
 
     fn cell_text(&self, cell: CellAt<u32>) -> String {
@@ -544,12 +549,12 @@ fn set_col_digits(sheet: &mut Sheet, c: usize, n: u64) {
 
 /// A column `n` digits wide, in points on the sheet.
 fn digits_px(n: u64) -> f32 {
-    (n.min(MAX_WIDTH) as f32 * 7.0 + 10.0).max(12.0)
+    (n.min(MAX_WIDTH) as f32 * DIGIT_W + 2.0 * CELL_PAD).max(12.0)
 }
 
 /// The width in digits nearest to `px` points, within Cell Style's 0 to MAX_WIDTH.
 fn px_digits(px: f32) -> u64 {
-    if px.is_finite() { ((px - 10.0) / 7.0).round().clamp(0.0, MAX_WIDTH as f32) as u64 } else { 0 }
+    if px.is_finite() { ((px - 2.0 * CELL_PAD) / DIGIT_W).round().clamp(0.0, MAX_WIDTH as f32) as u64 } else { 0 }
 }
 
 /// A column's edge dragged: the width the drag gives it in whole digits, on every update and at the commit; a
@@ -1419,6 +1424,55 @@ mod tests {
         }
         edit(&app, |d| set_col_digits(&mut d.sheet, 1, 4));
         assert_eq!(read(&app, |d| (col_digits(&d.sheet, 1), col_digits(&d.sheet, 3))), (4, 7), "a drag after it gives that column its own width");
+    }
+
+    /// A cell's text starts past the gridline before it, clear of the selected cell's border and fill handle. A column
+    /// still holds as many digits as Cell Style gives it, and a column of 0 digits still shows one digit whole.
+    #[test]
+    fn cell_text_stands_clear_of_the_gridlines_and_the_selected_cell() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let (app, _) = app_with(",Alpha,Beta\nQ1,1,8", "column");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app()).unwrap();
+        let twenty = "12345678901234567890";
+        // The selected cell is the one before Beta's.
+        set_field(&panel.app(), "grid", json!([["", "Alpha", "Beta"], ["Q1", "1234567", "8"], ["Q2", twenty, "9"]])).unwrap();
+        panel.frame();
+        panel.frame();
+        let cell = |panel: &Panel, text: &str| panel.rect_role(text, Role::GRID_CELL);
+        // The run painted in the cell: the entry box paints the picked cell's text too.
+        let run = |panel: &Panel, text: &str| {
+            let cell = cell(panel, text);
+            let runs: Vec<_> = panel.painted(text).into_iter().filter(|run| cell.contains(run.center())).collect();
+            assert_eq!(runs.len(), 1, "{text:?} is painted once in its cell");
+            runs[0]
+        };
+        for text in ["Alpha", "Beta", "Q1", "Q2", "8", "9"] {
+            let (cell, run) = (cell(&panel, text), run(&panel, text));
+            assert!(run.left() >= cell.left() + 4.0, "{text:?} at {run:?} starts inside its cell {cell:?}");
+        }
+        let handle = craft::behavior::PartKey::new("fill_handle");
+        let handle = panel.part_rect_role("Graph Data", Role::GRID, handle).expect("the selected cell has a fill handle");
+        assert_eq!(handle.center(), cell(&panel, "Alpha").right_bottom(), "the handle is on the cell before Beta's");
+        assert!(run(&panel, "Beta").left() > handle.right(), "Beta's text is clear of the fill handle");
+        // A text cut to its column is narrower than the same text in a column with room for it.
+        let width_at = |panel: &mut Panel, width: u64, text: &str| {
+            set_field(&panel.app(), "width", json!(width)).unwrap();
+            panel.frame();
+            panel.frame();
+            run(panel, text).width()
+        };
+        let whole = width_at(&mut panel, MAX_WIDTH, "1234567");
+        assert_eq!(width_at(&mut panel, 7, "1234567"), whole, "a column of 7 digits holds 7");
+        let one = width_at(&mut panel, MAX_WIDTH, "8");
+        assert!((width_at(&mut panel, MAX_WIDTH, twenty) - 20.0 * one).abs() < 1.0, "a column of 20 digits holds 20");
+        assert_eq!(width_at(&mut panel, 0, "8"), one, "a column of 0 digits shows one whole");
+        let (cell, run) = (cell(&panel, "8"), run(&panel, "8"));
+        assert!(run.left() >= cell.left() + 2.0 && run.right() <= cell.right(), "{run:?} lies in its narrow cell {cell:?}");
     }
 
     /// Leaving Number of Decimals or Column Width on text that is not a number cancels the typing: the decimals go back
