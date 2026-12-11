@@ -1,0 +1,1 @@
+Choosing another tool while a shape is being drawn, or an object moved or transformed, cancels the drag and puts the document and the tool's options back. Before, the preview stayed until the next tool's drag replaced it.

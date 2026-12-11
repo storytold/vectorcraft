@@ -10072,6 +10072,10 @@ or triple-click made with Cmd still held after Cmd-clicks goes to the tool the c
 Cmd-click selecting behind keeps what that click selected, without isolating or editing. Its reply's `tool` is the tool
 given back.
 
+Choosing another tool between a gesture's `down` and its `up` ends the gesture. The switch cancels unfinished basic
+shapes such as rectangles, ellipses, polygons, and stars, as well as object moves and transforms, just as Escape does.
+The switch keeps a Pencil stroke, a Pen point, or a Flare whose rings are being dragged.
+
 `tool.selectLastSelection` (Select Last Selection Tool, `{}`) chooses the selection tool chosen last, as Ctrl+` does on
 Windows and Linux ([the help page](https://helpx.adobe.com/illustrator/using/default-keyboard-shortcuts.html) lists the
 shortcut among those for selections). Only Selection, Direct Selection and Group Selection count: choosing Magic Wand,

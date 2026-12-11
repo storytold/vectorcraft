@@ -265,13 +265,26 @@ impl Session {
 
     /// Deactivate the tool and apply the actions it returns. In a batch, a Cancel is left out: the
     /// batch settled the tool's drag when it began, and the open interaction holds the batch's
-    /// steps, which the batch keeps or rolls back as a whole.
+    /// steps, which the batch keeps or rolls back as a whole. A drag with the button still held that
+    /// the tool neither kept nor canceled is dropped ([`Self::drop_tool_press`]): left open, the
+    /// next tool's drag would take it over and undo what it drew.
     pub(crate) fn deactivate_tool(&mut self, view: ViewInfo) -> Result<()> {
         let mut acts = self.with_tool_cx(view, |t, cx| t.deactivate(cx));
         if self.batch_stash.is_some() {
             acts.retain(|a| !matches!(a, Action::Cancel));
         }
         self.apply_actions(acts)?;
+        if self.pointer_held && self.batch_stash.is_none() {
+            self.put_back_interaction();
+            if self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool) {
+                // Keep the current point selection if a command changed its index during the drag.
+                // If the preview deselected the point, dropping the press restores its selection.
+                if self.freeform_point.is_some() {
+                    self.press_point = None;
+                }
+                self.drop_tool_press(view)?;
+            }
+        }
         Ok(())
     }
 

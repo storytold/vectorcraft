@@ -286,6 +286,43 @@ fn undo_of_a_rebased_move_keeps_the_selected_freeform_point() {
     }
 }
 
+/// A drag that another tool interrupts keeps the point that a command run during it selected.
+#[test]
+fn a_tool_switch_during_a_rebased_move_keeps_the_selected_freeform_point() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("selection", v).unwrap();
+    let index = run(&mut s, "paint.freeform.addPoint", json!({"at": [150, 150]}))["index"].as_u64().unwrap() as usize;
+    let at = points(&s, id).points[index].at;
+    s.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 120.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 170.0, 150.0), v).unwrap();
+    run(&mut s, "paint.freeform.deletePoint", json!({"index": 0}));
+    s.select_tool("directSelection", v).unwrap();
+    assert!(!s.in_interaction());
+    assert_eq!(s.selected_freeform_point(), Some(index - 1));
+    assert!(close(points(&s, id).points[index - 1].at, at), "the move goes back");
+}
+
+#[test]
+fn a_tool_switch_during_a_drag_out_restores_the_selected_freeform_point() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    s.prefs.real_time_drawing = true;
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let before = points(&s, id);
+    let at = s.proxy_freeform(false).unwrap().0.points[0].at;
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": 0}));
+    s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 400.0, 400.0), v).unwrap();
+    assert_eq!(s.selected_freeform_point(), None);
+    s.select_tool("directSelection", v).unwrap();
+    assert!(!s.in_interaction());
+    assert_eq!(points(&s, id), before);
+    assert_eq!(s.selected_freeform_point(), Some(0));
+}
+
 #[test]
 fn lines_join_split_and_follow_the_selection() {
     let (mut s, id) = freeform_rect();
