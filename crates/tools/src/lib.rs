@@ -153,6 +153,8 @@ pub trait Tool: Send {
     fn frame_corner_picks(&self, _doc: &Document, _selection: &Selection, _revision: (u64, u64)) -> Vec<(NodeId, Vec<(usize, usize)>)> {
         vec![]
     }
+    /// Restore validated frame picks after a corner-property edit made outside a tool gesture.
+    fn set_frame_corner_picks(&mut self, _cx: &ToolContext, _picks: Vec<(NodeId, Vec<(usize, usize)>)>) {}
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
     /// long Blob Brush or Eraser drag, the band of a long smoothing drag outlined again after a
     /// zoom change)? The host then draws again on the next frame, even when the pointer holds still.

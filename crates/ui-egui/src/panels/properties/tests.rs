@@ -3061,11 +3061,19 @@ fn tool_held_frame_corner_controls_edit_only_the_picked_corner() {
         let mut panel = Panel::new(app, surface);
         panel.room(egui::vec2(2400.0, 1600.0)).frame();
         assert!(panel.shows("Corners"), "frame picks expose the corner controls");
-        panel.type_into(if index == 0 { "Corner Radius" } else { "Corner Radius:" }, "8");
+        for radius in ["8", "0", "12"] {
+            panel.type_into(if index == 0 { "Corner Radius" } else { "Corner Radius:" }, radius);
+            assert_eq!(picked_corner(&panel.app()), 0, "the pick survives each property edit");
+            assert!(panel.shows("Corners"), "controls remain available for the next edit");
+        }
+        panel.click("Corners");
+        panel.click("Chamfer");
+        assert_eq!(picked_corner(&panel.app()), 0, "the pop-up keeps the same corner selected");
         let app = panel.app();
         let st = app.session.active().unwrap();
         let lc = vectorcraft_doc::LiveCorners::of(st.doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap()).unwrap();
         assert!(lc.radius(0) > 0.0);
+        assert_eq!(lc.kind(0), craft_geom::shapes::CornerKind::Chamfer);
         assert!((1..4).all(|k| lc.radius(k) == 0.0), "other corners stay unchanged");
     }
 }

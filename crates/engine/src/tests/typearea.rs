@@ -1197,3 +1197,90 @@ fn generic_frame_conversion_checks_rebuilt_unselected_bounds() {
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(undo_len(&s), history);
 }
+
+fn tool_frame_sources(s: &Session, id: NodeId) -> std::collections::BTreeSet<usize> {
+    let lc = vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    let picks = s.frame_corner_picks();
+    let refs = &picks.iter().find(|(picked_id, _)| *picked_id == id).unwrap().1;
+    refs.iter().map(|(si, ai)| lc.sources()[*si][*ai]).collect()
+}
+
+#[test]
+fn corner_properties_preserve_picks_across_edits_but_not_undo_or_unrelated_edits() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    sel(&mut s, &[id]);
+    drag(&mut s, "directSelection", Point::new(200.0, 40.0), Point::new(200.0, 40.0));
+    for params in [
+        json!({"radius": 8}),
+        json!({"radius": 0}),
+        json!({"radius": 12}),
+        json!({"relativeRadii": true}),
+        json!({"kind": "chamfer"}),
+        json!({"relativeRadii": false}),
+    ] {
+        let mut params = params;
+        params["id"] = json!(id.0);
+        params["corners"] = json!([1]);
+        s.execute("object.setLiveShape", &params).unwrap();
+        assert_eq!(tool_frame_sources(&s, id), [1].into(), "the same corner stays selected");
+    }
+    let picks = s.frame_corner_picks();
+    assert!(s.execute("object.setLiveShape", &json!({"id": id.0, "radius": "invalid"})).is_err());
+    assert_eq!(s.frame_corner_picks(), picks, "a rejected command preserves valid picks");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.frame_corner_picks().is_empty(), "undo invalidates the old tool picks");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.frame_corner_picks().is_empty(), "redo does not revive stale picks");
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [1], "radius": 6})).unwrap();
+    assert!(s.frame_corner_picks().is_empty(), "a later corner command cannot revive stale picks");
+}
+
+#[test]
+fn a_corner_property_edit_of_other_art_does_not_refresh_frame_picks() {
+    let mut s = session();
+    let other = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 80, "height": 80})).unwrap()["id"].clone();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    sel(&mut s, &[id]);
+    drag(&mut s, "directSelection", Point::new(200.0, 40.0), Point::new(200.0, 40.0));
+    assert_eq!(tool_frame_sources(&s, id), [1].into());
+    s.execute("object.setLiveShape", &json!({"id": other, "radius": 10})).unwrap();
+    assert!(s.frame_corner_picks().is_empty(), "an unrelated edit retains normal invalidation");
+}
+
+#[test]
+fn corner_radius_preview_tracks_sources_and_escape_restores_exact_picks() {
+    use vectorcraft_tools::corners::CornerWidgets;
+    for real_time in [true, false] {
+        for cancel in [true, false] {
+            let mut s = session();
+            let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+            s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 20})).unwrap();
+            s.prefs.real_time_drawing = real_time;
+            let at = text(&s, id).area_frame().unwrap().subpaths[0].anchors[2].p;
+            drag(&mut s, "directSelection", at, at);
+            let before = s.frame_corner_picks();
+            assert_eq!(tool_frame_sources(&s, id), [1].into());
+            let st = s.doc().unwrap();
+            let widget = CornerWidgets::of(&st.doc, &st.selection, 1.0, true)
+                .unwrap()
+                .visible()
+                .min_by(|a, b| a.distance(Point::new(200.0, 40.0)).total_cmp(&b.distance(Point::new(200.0, 40.0))))
+                .unwrap();
+            let end = widget + craft_geom::Vec2::new(100.0, -100.0);
+            for (kind, p) in [(PointerKind::Down, widget), (PointerKind::Drag, end)] {
+                s.pointer(&PointerEvent::new(kind, p.x, p.y), ViewInfo::default()).unwrap();
+            }
+            assert_eq!(tool_frame_sources(&s, id), [1].into(), "preview marks the original source corner");
+            if cancel {
+                s.tool_key(ToolKey::Escape, Mods::default(), ViewInfo::default()).unwrap();
+                assert_eq!(s.frame_corner_picks(), before, "Escape restores exact drawn references");
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, end.x, end.y), ViewInfo::default()).unwrap();
+                assert_eq!(tool_frame_sources(&s, id), [1].into());
+                let lc = vectorcraft_doc::LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+                assert_eq!(lc.radius(1), 0.0, "the drag actually removed the rounding");
+            }
+        }
+    }
+}

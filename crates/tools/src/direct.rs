@@ -470,6 +470,12 @@ impl DirectSelectionTool {
 
     /// Resolve drawn anchor references against the current preview without changing saved picks.
     fn preview_frame_picks(&self, doc: &vectorcraft_doc::Document, id: NodeId, set: &BTreeSet<AnchorRef>) -> Vec<AnchorRef> {
+        if let State::Corner(corner) = &self.state
+            && corner.adjusting()
+            && let Some((_, refs)) = corner.frame_anchors(doc).into_iter().find(|(frame_id, _)| *frame_id == id)
+        {
+            return refs;
+        }
         let Some(n) = doc.node(id) else { return vec![] };
         let Some(frame) = editable_path(n) else { return vec![] };
         let sources = match &self.state {
@@ -1581,6 +1587,12 @@ impl Tool for DirectSelectionTool {
         self.frame.iter().map(|(id, refs)| (*id, self.preview_frame_picks(doc, *id, refs))).collect()
     }
 
+    fn set_frame_corner_picks(&mut self, cx: &ToolContext, picks: Vec<(NodeId, Vec<(usize, usize)>)>) {
+        if matches!(self.state, State::Idle) {
+            self.frame = picks.into_iter().map(|(id, refs)| (id, refs.into_iter().collect())).collect();
+            self.frame_revision = cx.revision;
+        }
+    }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         match &self.state {
             State::Marquee { start, cur, .. } => vec![Overlay::Marquee(Rect::from_points(*start, *cur))],
