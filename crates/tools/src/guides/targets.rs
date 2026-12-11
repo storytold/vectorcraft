@@ -285,9 +285,11 @@ impl<'a> SnapArt<'a> {
         self.board().is_none_or(|a| b.x0 <= a.x1 && b.x1 >= a.x0 && b.y0 <= a.y1 && b.y1 >= a.y0)
     }
 
-    /// Whether artboard `i` gives targets.
+    /// Whether artboard `i` gives targets: none does while snapping is limited to an isolated node
+    /// (one found in the document), as the artboards are outside it.
     fn keeps_artboard(&self, i: usize) -> bool {
-        self.board().is_none() || self.scope.artboard == Some(i)
+        let isolating = self.scope.isolated.is_some_and(|id| self.doc.ancestry(id).is_some());
+        !isolating && (self.board().is_none() || self.scope.artboard == Some(i))
     }
 }
 
