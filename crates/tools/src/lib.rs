@@ -69,7 +69,10 @@ mod cursor;
 mod input;
 mod readout;
 
-pub use context::{GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, nudge_step, ordinary_isolation};
+pub use context::{
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, nudge_step,
+    ordinary_isolation,
+};
 pub use cursor::Cursor;
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
@@ -496,6 +499,29 @@ pub(crate) mod testutil {
         (d, id)
     }
 
+    /// A live three-sided polygon drawn about (200, 200) with radius 60, first vertex straight up:
+    /// its vertices are at (200, 140) and (200 ± 51.96, 230), so its bounding box's centre is
+    /// (200, 185), 15 pt above the point the polygon was drawn about.
+    pub fn doc_with_live_triangle() -> (Document, NodeId) {
+        use vectorcraft_doc::{LiveShape, NodeKind};
+        let shape = LiveShape::Polygon {
+            radius: 60.0,
+            sides: 3,
+            xf: craft_geom::Affine::translate((200.0, 200.0)),
+            radii: vec![],
+            kinds: vec![],
+            radii_relative: false,
+        };
+        let mut d = Document::new(500.0, 500.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut n = Node::path(id, shape.to_path(), Appearance::default_art());
+        if let NodeKind::Path { live: slot, .. } = &mut n.kind {
+            *slot = Some(Box::new(shape));
+        }
+        d.insert(Some(l), 0, n).unwrap();
+        (d, id)
+    }
+
     /// [`doc_with_rect`] plus a clip group: a filled 200 × 200 square (350, 350)–(550, 550)
     /// clipped to an unpainted rectangle (400, 400)–(500, 500), so the art lies over the mask's
     /// edges. The group, the clipping path and the art.
@@ -696,6 +722,7 @@ pub(crate) mod testutil {
             auto_add_delete: true,
             selection_tolerance: 3.0,
             anchor_size: 3,
+            theme_handle_side: DEFAULT_THEME_HANDLE_SIDE,
             path_only: false,
             unfilled_interiors: false,
             type_path_only: false,

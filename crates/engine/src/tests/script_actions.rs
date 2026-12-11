@@ -82,6 +82,18 @@ fn a_failed_step_is_put_back_and_the_steps_before_it_stay() {
 }
 
 #[test]
+fn a_save_step_that_writes_no_file_fails() {
+    let mut s = doc();
+    for (id, reason) in [("document.save", "the document has no file of its own to save to"), ("file.saveCopy", "no file to save to was given")] {
+        let before = objects(&s);
+        let actions = set(&[("Save", vec![rect(0), json!({"command": id, "params": {}}), rect(50)])]);
+        let m = caught(&mut s, "app.doScript('Save', 'Set')", &actions);
+        assert_eq!(m, format!("Error: action step 2 of “Save” (`{id}`) failed: {reason}"));
+        assert_eq!(objects(&s), before + 1, "the third step does not run");
+    }
+}
+
+#[test]
 fn names_are_matched_exactly_and_must_be_one_action() {
     let mut s = doc();
     let actions = json!([
