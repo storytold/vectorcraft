@@ -3764,9 +3764,8 @@ fn the_control_bar_transparency_popover_lays_its_panel_out_across_the_body() {
     bar.room(egui::vec2(2400.0, 700.0)).settle();
     bar.click("Opacity:").settle();
     let shapes = bar.fixture.frame_clipped_shapes();
-    let control = |name, role| {
-        bar.fixture.by_role(role).into_iter().find(|t| bar.tree().name_of(t.node) == Some(name)).expect("the panel control has bounds")
-    };
+    let control =
+        |name, role| bar.fixture.by_role(role).into_iter().find(|t| bar.tree().name_of(t.node) == Some(name)).expect("the panel control has bounds");
     let blend = control("Blend Mode", Role::COMBO_BOX).rect;
     let field = control("Opacity", Role::SPIN_BUTTON);
     let isolate = bar.find("Isolate Blending").expect("the panel shows Isolate Blending").rect;
