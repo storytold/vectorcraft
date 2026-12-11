@@ -774,6 +774,30 @@ fn separations_preview_keeps_a_multiply_groups_black_guide_visible() {
     assert_eq!(preview.pixel(19, 4), preview.pixel(19, 8), "artwork covers the guide without leaving an untinted line");
 }
 
+#[test]
+fn separations_preview_preserves_the_outline_in_a_multiply_group() {
+    let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = doc.layers[0].id;
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(cyan, Paint::None, 0.0));
+    doc.insert(Some(layer), 0, art).unwrap();
+    let mut outline = Node::layer(doc.alloc_id(), "Outline", vectorcraft_doc::LayerColor::Preset(1));
+    let rectangle = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(5.5, 4.5, 23.5, 15.5)), Appearance::default());
+    if let NodeKind::Layer { preview, children, .. } = &mut outline.kind {
+        *preview = false;
+        children.push(Arc::new(rectangle));
+    }
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(outline)]);
+    group.blend = vectorcraft_color::BlendMode::Multiply;
+    doc.insert(Some(layer), 1, group).unwrap();
+    let opts = RenderOptions { artboards: true, color_single_plate: true, ..separations(&["Cyan"]) };
+    let preview = Renderer::new().render(&doc, 40, 20, Affine::IDENTITY, &opts);
+    let [r, g, b, _] = preview.pixel(12, 4);
+    assert!(r.max(g).max(b) < 30, "the layer outline remains black: {r}, {g}, {b}");
+    let [r, g, b, _] = preview.pixel(12, 8);
+    assert!(g.saturating_sub(r) > 20 && b.saturating_sub(r) > 20, "the fill shows on Cyan: {r}, {g}, {b}");
+}
+
 /// A CMYK image shows its own inks on the plates, not inks separated again from its display
 /// colors: as a fill of the same inks does.
 #[test]

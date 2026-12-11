@@ -853,6 +853,27 @@ fn a_drop_shadow_with_color_draws_as_before() {
 }
 
 #[test]
+fn separations_preview_does_not_reuse_a_shadow_from_another_plate_during_interaction() {
+    let doc = doc_with(
+        Rect::new(20.0, 20.0, 45.0, 45.0),
+        Color::WHITE,
+        vec![("stylize.dropShadow", json!({"x": 35, "y": 0, "blur": 2, "opacity": 100, "mode": "normal", "color": "#00ffff"}))],
+    );
+    let options = |plate: &str, interacting| RenderOptions {
+        background: Some([255; 4]),
+        proof: Some(crate::proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() }),
+        interacting,
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new();
+    let cyan = renderer.render(&doc, 100, 100, Affine::IDENTITY, &options("Cyan", false));
+    let magenta = renderer.render(&doc, 100, 100, Affine::IDENTITY, &options("Magenta", true));
+    let fresh = Renderer::new().render(&doc, 100, 100, Affine::IDENTITY, &options("Magenta", true));
+    assert_ne!(cyan.pixel(65, 32), fresh.pixel(65, 32), "the two plates show different shadow coverage");
+    assert_eq!(magenta.pixels, fresh.pixels, "the new plate matches a fresh render while interacting");
+}
+
+#[test]
 fn shadow_of_offscreen_object_is_not_culled() {
     let d =
         doc_with(Rect::new(-60.0, 20.0, -5.0, 60.0), Color::WHITE, vec![("stylize.dropShadow", json!({"x": 30, "y": 0, "blur": 0, "opacity": 100}))]);
