@@ -1749,9 +1749,7 @@ impl DirectSelectionTool {
             // not the next ancestor a plain click would add (#2441).
             if cx.selection.contains(h.leaf) {
                 deselect = Some(h.leaf);
-            } else if (cx.selection.is_empty() || cx.selection.is_type_paths())
-                && hit_frame_edge(cx, p, tol).is_some_and(|(id, _)| id == h.leaf)
-            {
+            } else if (cx.selection.is_empty() || cx.selection.is_type_paths()) && hit_frame_edge(cx, p, tol).is_some_and(|(id, _)| id == h.leaf) {
                 out.push(select_type_path(h.leaf, "add"));
             } else {
                 out.push(Action::Exec("select.toggle".into(), json!({"id": h.leaf.0})));

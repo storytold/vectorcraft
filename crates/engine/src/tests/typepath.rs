@@ -724,10 +724,7 @@ fn type_path_rows_match_across_different_stacks() {
     s.execute("transparency.set", &json!({"item": 1, "opacity": 60, "blend": "Multiply"})).unwrap();
     assert_eq!(undo_len(&s), n + 4, "an explicit matching row also leaves an unchanged stack alone");
     let n = undo_len(&s);
-    for (cmd, params) in [
-        ("appearance.setItem", json!({"index": 2, "weight": 9})),
-        ("transparency.set", json!({"item": 2, "opacity": 20})),
-    ] {
+    for (cmd, params) in [("appearance.setItem", json!({"index": 2, "weight": 9})), ("transparency.set", json!({"item": 2, "opacity": 20}))] {
         assert!(s.execute(cmd, &params).is_err(), "the first path must have the row");
         assert_eq!(undo_len(&s), n);
     }
