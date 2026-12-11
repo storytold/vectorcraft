@@ -15717,7 +15717,9 @@ then grouped into letters:
   letters at least 0.3 as tall as the tallest.
 
 Letters are read in rows from the top, each row from the left. A letter joins the current row when it shares at least
-half the height of the lower of it and the row, so an apostrophe or a quotation mark stays in its row. Each letter is
+half the height of the lower of it and the row, so an apostrophe or a quotation mark stays in its row. A row of
+marks just above the next row (at most half as many as its letters, each shorter than it, centered above its top and within
+its width widened by its height on each side, and at most half its height above it) joins that row, so an apostrophe raised over lowercase letters reads in its place. Each letter is
 matched whole with `tolerance` (default 0.03 for an image's letters, while outlines selected with the image keep the
 exact default), the same up to uniform scale, rotation and move, as outlines are. It takes the glyphs near matching
 finds within the tolerance (within the limits above), even when one glyph fits exactly, and the glyphs around it decide

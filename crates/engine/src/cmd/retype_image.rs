@@ -335,19 +335,32 @@ pub(super) fn grouped(parts: Vec<BezPath>) -> Vec<BezPath> {
 
 /// `letters` in reading order: rows from the top (a letter that shares at least half the height of
 /// the lower of it and the row so far is on it, so a mark hanging from the top of a row, such as an
-/// apostrophe, is on the row), each row from the left.
+/// apostrophe, is on the row), each row from the left. A row of marks raised over the next row
+/// ([`raised_over`]), such as an apostrophe over lowercase letters, is on that row.
 pub(super) fn reading_order(letters: Vec<BezPath>) -> Vec<BezPath> {
     let mut boxed: Vec<(Rect, BezPath)> = letters.into_iter().map(|l| (l.bounding_box(), l)).collect();
     boxed.sort_by(|a, b| a.0.center().y.total_cmp(&b.0.center().y));
-    let mut rows: Vec<(Rect, Vec<(Rect, BezPath)>)> = vec![];
+    let mut found: Vec<(Rect, Vec<(Rect, BezPath)>)> = vec![];
     for (b, l) in boxed {
-        match rows.last_mut() {
+        match found.last_mut() {
             Some((span, row)) if b.y1.min(span.y1) - b.y0.max(span.y0) >= 0.5 * b.height().min(span.height()) => {
                 *span = span.union(b);
                 row.push((b, l));
             }
-            _ => rows.push((b, vec![(b, l)])),
+            _ => found.push((b, vec![(b, l)])),
         }
+    }
+    let mut rows: Vec<(Rect, Vec<(Rect, BezPath)>)> = vec![];
+    let mut found = found.into_iter().peekable();
+    while let Some((span, row)) = found.next() {
+        if let Some((next, next_row)) = found.peek_mut()
+            && raised_over(span, &row, *next, next_row.len())
+        {
+            *next = next.union(span);
+            next_row.extend(row);
+            continue;
+        }
+        rows.push((span, row));
     }
     rows.into_iter()
         .flat_map(|(_, mut row)| {
@@ -355,4 +368,15 @@ pub(super) fn reading_order(letters: Vec<BezPath>) -> Vec<BezPath> {
             row.into_iter().map(|(_, l)| l)
         })
         .collect()
+}
+
+/// Is `row` (spanning `span`) a row of marks raised over the row below it (spanning `next`, with
+/// `next_len` letters): at most half as many letters as that row, each shorter than it, centered
+/// above its top and within its width (widened by its height on each side), with a gap above it of
+/// at most half its height?
+fn raised_over(span: Rect, row: &[(Rect, BezPath)], next: Rect, next_len: usize) -> bool {
+    let h = next.height();
+    row.len() * 2 <= next_len
+        && next.y0 - span.y1 <= 0.5 * h
+        && row.iter().all(|(b, _)| b.height() < h && b.center().y < next.y0 && b.x0 >= next.x0 - h && b.x1 <= next.x1 + h)
 }

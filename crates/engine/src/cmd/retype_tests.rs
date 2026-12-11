@@ -3180,6 +3180,36 @@ fn image_parts_stacked_over_a_letter_join_it_and_rows_read_in_order() {
 }
 
 #[test]
+fn a_mark_raised_over_lowercase_letters_reads_in_their_row() {
+    use kurbo::Shape;
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| kurbo::Rect::new(x0, y0, x1, y1).to_path(0.1);
+    let order =
+        |parts: Vec<kurbo::BezPath>| -> Vec<kurbo::Rect> { super::image::reading_order(parts).iter().map(kurbo::Shape::bounding_box).collect() };
+    // Four lowercase letters with an apostrophe above the gap after the third, clear of them all.
+    let mark = kurbo::Rect::new(41.0, 10.0, 44.0, 22.0);
+    let mut parts: Vec<kurbo::BezPath> = [0.0, 15.0, 30.0, 45.0].iter().map(|x| rect(*x, 30.0, x + 10.0, 60.0)).collect();
+    parts.insert(2, rect(mark.x0, mark.y0, mark.x1, mark.y1));
+    let ordered = order(parts);
+    assert_eq!(ordered.len(), 5);
+    assert!(ordered.windows(2).all(|w| w[0].x0 < w[1].x0), "one row, from the left: {ordered:?}");
+    assert_eq!(ordered.iter().position(|r| *r == mark), Some(3), "after the third letter");
+    // A row of small print as long as the row below stays a row of its own, above it.
+    let mut parts: Vec<kurbo::BezPath> = (0..6).map(|i| rect(i as f64 * 12.0, 0.0, i as f64 * 12.0 + 8.0, 10.0)).collect();
+    parts.extend((0..3).map(|i| rect(i as f64 * 30.0, 14.0, i as f64 * 30.0 + 20.0, 54.0)));
+    let ordered = order(parts);
+    assert_eq!(ordered.len(), 9);
+    assert!(ordered[..6].iter().all(|r| r.height() < 20.0) && ordered[6..].iter().all(|r| r.height() > 20.0), "{ordered:?}");
+}
+
+#[test]
+fn a_lowercase_contraction_in_an_image_reads_in_order() {
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": "we're", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["we're"]), "{r}");
+}
+
+#[test]
 fn an_apostrophe_in_an_image_reads_in_its_place() {
     let mut s = session();
     lettering(&mut s, json!({"x": 40, "y": 100, "text": "don't stop", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
