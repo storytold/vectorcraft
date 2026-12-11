@@ -732,8 +732,8 @@ fn keep_text_as(app: &mut VectorcraftApp, text_as: TextAs) {
     }
 }
 
-/// OK: open the pages or place the page the held values name. A file opened off the UI thread keeps the Text
-/// choice once it has been read and opens; a read that fails is reported then, and the choice is not kept.
+/// OK: open the pages or place the page the held values name. Opening keeps the Text choice only
+/// after the document opens, including any profile question and remaining background read.
 fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
     // Asked only for the password, the dialog showed no Text choice to keep; the choice for a `.ai`
     // or `.ait` file, or a PDF with an editor's copy of its art, is not kept for PDFs, and neither
@@ -771,18 +771,19 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if s.links_on() {
             p["linkPages"] = json!(true);
         }
+        let text_as = s.text_as;
+        let then = move |app: &mut VectorcraftApp| {
+            if keeps {
+                keep_text_as(app, text_as);
+            }
+        };
         if crate::opening::available()
             && let Some(path) = s.path.as_deref()
         {
-            let text_as = s.text_as;
-            crate::opening::start_then(app, path, s.file.bytes.clone(), p, move |app| {
-                if keeps {
-                    keep_text_as(app, text_as);
-                }
-            });
+            crate::opening::start_then(app, path, s.file.bytes.clone(), p, then);
             return Ok(());
         } else {
-            io::open_document(app, &s.name, &s.file.bytes, s.path.clone(), &p).map(|_| ())
+            return io::open_document_then(app, &s.name, &s.file.bytes, s.path.clone(), &p, Some(Box::new(then))).map(|_| ());
         }
     };
     if r.is_ok() && keeps {

@@ -581,7 +581,117 @@ fn a_background_open_keeps_the_text_choice_only_once_the_file_opens() {
         assert_eq!(app.session.documents().len(), 2);
         assert_eq!(type_objects(&app), 0, "the text is outlines");
         assert_eq!(app.session.prefs.pdf_text_as, "outlines", "kept once the file opens");
+
+        let mut app = self::app();
+        io::open_bytes(&mut app, "two.pdf", &text_pages(2), Some("two.pdf".into())).unwrap();
+        set(&mut app, "textAs", json!("outlines"));
+        confirm(&mut app).unwrap();
+        assert_eq!(crate::opening::cancel_all(&mut app)["cancelled"], 1);
+        crate::opening::tests::open_ready(&mut app);
+        assert_eq!(app.session.documents().len(), 1, "the canceled read opens nothing");
+        assert_eq!(app.session.prefs.pdf_text_as, "text", "the canceled read keeps nothing");
     });
+}
+
+/// A profile question and any remaining read must finish before the Text choice is kept.
+#[test]
+fn import_pdf_text_choice_waits_for_profile_approval_and_installation() {
+    const CHILD: &str = "VECTORCRAFT_TEST_PDF_PROFILE_COMPLETION";
+    if std::env::var_os(CHILD).is_none() {
+        // Color settings are process-wide, so change them in a separate process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dialogs::tests_import_pdf::import_pdf_text_choice_waits_for_profile_approval_and_installation", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated PDF profile test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    for (background, queued, outcome) in [
+        (false, false, "open"),
+        (false, false, "cancel"),
+        (false, true, "open"),
+        (false, true, "cancel"),
+        (false, true, "gone"),
+        (true, false, "open"),
+        (true, false, "cancel"),
+        (true, false, "fail"),
+        (true, false, "cancelRead"),
+    ] {
+        let run = || pdf_profile_completion(background, queued, outcome);
+        if background {
+            crate::opening::tests::with_threads(run);
+        } else {
+            run();
+        }
+    }
+}
+
+fn pdf_profile_completion(background: bool, queued: bool, outcome: &str) {
+    use craft::color_ui::ui::ProfileMismatchDialog;
+    let mut app = app();
+    app.run("edit.colorSettings", json!({"askMissingOpen": true})).unwrap();
+    io::open_bytes(&mut app, "two.pdf", &text_pages(2), Some("two.pdf".into())).unwrap();
+    set(&mut app, "textAs", json!("outlines"));
+    confirm(&mut app).unwrap();
+    assert!(!is_open(&app));
+    if queued {
+        super::confirm::tell(&mut app, "Waiting", "");
+    }
+    if background {
+        crate::opening::tests::open_ready(&mut app);
+    }
+    let context = ctx(&app);
+    super::profile_mismatch::pump(&mut app, &context);
+    assert_eq!(app.session.prefs.pdf_text_as, "text", "waiting: background={background}, queued={queued}, outcome={outcome}");
+    assert_eq!(app.session.documents().len(), 1);
+    let dialogs = app.dialogs().unwrap();
+    if queued {
+        assert_eq!(app.queued_profile_opens.len(), 1);
+        let id = dialogs.with(|h| h.get::<super::confirm::Message>().unwrap().id());
+        dialogs.with(|h| h.cancel_by_id(&context, id));
+        super::confirm::pump(&mut app, &context);
+        if outcome == "gone" {
+            app.run("edit.colorSettings", json!({"askMissingOpen": false})).unwrap();
+        }
+        super::profile_mismatch::pump(&mut app, &context);
+    }
+    if !(queued && outcome == "gone") {
+        let id = dialogs.with(|h| h.get::<ProfileMismatchDialog>().unwrap().id());
+        if outcome == "cancel" {
+            dialogs.with(|h| h.cancel_by_id(&context, id));
+        } else {
+            dialogs.with(|h| h.confirm_by_id(&context, id));
+        }
+        super::profile_mismatch::pump(&mut app, &context);
+    }
+    if background && outcome != "cancel" {
+        assert_eq!(app.opening.pending.len(), 1, "the remaining read runs in the background");
+        assert_eq!(app.session.prefs.pdf_text_as, "text", "approval alone keeps nothing");
+        assert_eq!(app.session.documents().len(), 1);
+        match outcome {
+            "fail" => crate::opening::tests::fail_reads(&mut app, "remaining read failed"),
+            "cancelRead" => {
+                crate::opening::cancel_all(&mut app);
+            }
+            _ => {}
+        }
+        crate::opening::tests::open_ready(&mut app);
+    }
+    let success = matches!(outcome, "open" | "gone");
+    assert_eq!(app.session.documents().len(), if success { 2 } else { 1 });
+    assert_eq!(app.session.prefs.pdf_text_as, if success { "outlines" } else { "text" });
+    if success {
+        assert_eq!(type_objects(&app), 0, "the chosen outlines opened");
+    }
+    if outcome == "fail" {
+        assert!(super::confirm::open_message(&app).is_some(), "the remaining read failure is reported");
+    }
 }
 
 /// A PDF that opens without the dialog (one page) takes the PDF Text preference, unless the open

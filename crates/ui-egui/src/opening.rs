@@ -33,12 +33,12 @@ pub struct Pending {
     pub hidden: bool,
     /// [`crate::export_progress::now`] when the read started.
     pub(crate) started: f64,
-    /// Runs once the file has been read and opens ([`start_then`]); dropped when the read fails or is cancelled.
+    /// Runs once the file has been read and opens ([`start_then`]); dropped when opening fails or is canceled.
     then: Option<Then>,
 }
 
 /// What [`start_then`] runs once the file opens.
-type Then = Box<dyn FnOnce(&mut VectorcraftApp) + Send>;
+pub(crate) type Then = Box<dyn FnOnce(&mut VectorcraftApp) + Send>;
 
 /// What converting a DWG drawing hands back: its bytes, and its layouts and units with the
 /// conversion kept for its dialog's reads, or why it can't be read.
@@ -146,6 +146,11 @@ pub fn start(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>) -> Value {
 
 /// [`start`] with the `document.open` options in `params` (`importer` and its `params`).
 pub fn start_with(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value) -> Value {
+    start_with_then(app, path, bytes, params, None)
+}
+
+/// Start a read with its completion already attached to the pending file.
+fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: Value, then: Option<Then>) -> Value {
     // A plug-in still loading may be the importer that reads the file.
     app.session.finish_plugin_loads();
     let (tx, done) = channel();
@@ -179,11 +184,11 @@ pub fn start_with(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params: 
             let _ = tx.send(r);
         }),
     );
-    track(app, path, done, opener, token)
+    track(app, path, done, opener, token, then)
 }
 
-/// [`start_with`], then `then` once the file has been read without an error and opens (or asks its profile
-/// question). `then` does not run when the read fails or is cancelled.
+/// [`start_with`], then `then` once the file opens, after any profile question and remaining read.
+/// `then` does not run when opening fails or is canceled.
 pub(crate) fn start_then(
     app: &mut VectorcraftApp,
     path: &str,
@@ -191,18 +196,14 @@ pub(crate) fn start_then(
     params: Value,
     then: impl FnOnce(&mut VectorcraftApp) + Send + 'static,
 ) -> Value {
-    let r = start_with(app, path, bytes, params);
-    if let Some(p) = app.opening.pending.last_mut() {
-        p.then = Some(Box::new(then));
-    }
-    r
+    start_with_then(app, path, bytes, params, Some(Box::new(then)))
 }
 
 /// Do the rest of the read of `file`, read for File › Open from `path` once its profile question
 /// is answered or gone (its linked files and type, [`ReadFile::finish_read`]), on a job of its
 /// own under `scope`; it then opens as a file read off the UI thread does → `{background: true,
 /// status}`.
-pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFile, scope: ScopeHandle) -> Value {
+pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFile, scope: ScopeHandle, then: Option<Then>) -> Value {
     let (tx, done) = channel();
     let run = scope.clone();
     app.jobs().spawn(
@@ -217,7 +218,7 @@ pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFi
             let _ = tx.send(r);
         }),
     );
-    track(app, path, done, scope, CancelToken::new())
+    track(app, path, done, scope, CancelToken::new(), then)
 }
 
 /// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file), to DXF and read its
@@ -266,10 +267,17 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u
 }
 
 /// Lists the file being read for `path` and tells the status bar → `{background: true, status}`.
-fn track(app: &mut VectorcraftApp, path: &str, done: Receiver<Result<ReadFile, String>>, scope: ScopeHandle, token: CancelToken) -> Value {
+fn track(
+    app: &mut VectorcraftApp,
+    path: &str,
+    done: Receiver<Result<ReadFile, String>>,
+    scope: ScopeHandle,
+    token: CancelToken,
+    then: Option<Then>,
+) -> Value {
     let label = format!("Opening {}", fileio::file_name(path));
     let started = crate::export_progress::now(app);
-    app.opening.pending.push(Pending { path: path.to_string(), label: label.clone(), done, scope, token, hidden: false, started, then: None });
+    app.opening.pending.push(Pending { path: path.to_string(), label: label.clone(), done, scope, token, hidden: false, started, then });
     let status = format!("{label}…");
     app.status(status.clone());
     json!({ "background": true, "status": status })
@@ -430,18 +438,8 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
 /// ([`crate::dialogs::profile_mismatch::open_or_ask`]).
 /// `then` runs once it has opened; when the rest of its read goes on off the UI thread, it waits for that.
 fn finish(app: &mut VectorcraftApp, path: &str, r: Result<ReadFile, String>, then: Option<Then>) {
-    match r.and_then(|file| crate::dialogs::profile_mismatch::open_or_ask(app, file, Some(path.to_string()), true)) {
-        Ok(v) if v["background"] == true => {
-            if let Some(p) = app.opening.pending.last_mut() {
-                p.then = then;
-            }
-        }
-        Ok(_) => {
-            if let Some(then) = then {
-                then(app);
-            }
-        }
-        Err(e) => crate::io::report_open_error(app, &fileio::file_name(path), &e),
+    if let Err(e) = r.and_then(|file| crate::dialogs::profile_mismatch::open_or_ask_then(app, file, Some(path.to_string()), true, then)) {
+        crate::io::report_open_error(app, &fileio::file_name(path), &e);
     }
 }
 
