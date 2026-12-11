@@ -570,6 +570,7 @@ pub(crate) fn selection_length(d: &Document, ids: &[NodeId]) -> f64 {
 }
 
 pub(super) fn set_length(s: &mut Session, p: &Value) -> Result<Value> {
+    check_switches(p, &TRANSFORM_SWITCHES, "object.setLength")?;
     let ids = selected_roots(s)?;
     // With anchors direct-selected and no copy, `apply_transform` below moves those anchors alone
     // (see its doc comment), while `selection_length` sums whole paths: the scale factor computed

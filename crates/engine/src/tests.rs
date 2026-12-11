@@ -1591,6 +1591,7 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
         ("object.scale", json!({"sx": 200, "corners": [true]}), "corners"),
         ("object.reflect", json!({"patterns": "true"}), "patterns"),
         ("object.shear", json!({"angle": 10, "typeAreas": 1}), "typeAreas"),
+        ("object.setLength", json!({"copy": "true"}), "copy"),
         ("object.transformAgain", json!({"copy": "true"}), "copy"),
         ("object.setBounds", json!({"width": 100, "proportional": "true"}), "proportional"),
         ("object.setBounds", json!({"width": 100, "copy": "false"}), "copy"),
