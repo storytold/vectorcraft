@@ -92,9 +92,9 @@ const SMOOTH_SMOOTHNESS: f64 = 50.0;
 /// Eraser takes the 45° step it lies nearest to.
 const ERASER_SHIFT_PX: f64 = 3.0;
 
-/// The `fidelity` (points) the Pencil and the Paintbrush send `path.freehand` for `px` screen pixels
-/// at the current zoom, within the range the command takes
+/// Convert `px` screen pixels to a fit tolerance in points within the freehand fit bounds
 /// ([`super::MIN_FIT_TOLERANCE`]..[`super::MAX_FIT_TOLERANCE`]).
+/// The Eraser caps this further at [`ERASER_MAX_FIT_TOLERANCE`].
 fn fit_tolerance(cx: &ToolContext, px: f64) -> f64 {
     cx.tol(px).clamp(super::MIN_FIT_TOLERANCE, super::MAX_FIT_TOLERANCE)
 }

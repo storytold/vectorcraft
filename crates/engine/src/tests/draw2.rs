@@ -1804,10 +1804,12 @@ fn a_fixed_eraser_drag_keeps_its_cut_shape_with_fewer_anchors() {
 
 #[test]
 fn eraser_fidelity_fits_zero_variation_modes_as_fixed() {
+    // The pressure outline also fits curves. Oscillating pressure keeps its boundary more
+    // detailed than the fixed tip's, so the active Size case can distinguish the two cutters.
     let points: Vec<_> = (0..=210)
         .map(|i| {
             let y = f64::from(i);
-            json!([140.0 + 24.0 * (y / 33.0).sin(), 35.0 + y, y / 210.0, 30, 20, y, y / 210.0])
+            json!([140.0 + 24.0 * (y / 33.0).sin(), 35.0 + y, 0.5 + 0.45 * (y / 3.0).sin(), 30, 20, y, y / 210.0])
         })
         .collect();
     let cut = |request: &serde_json::Value| {
@@ -1880,6 +1882,53 @@ fn eraser_fidelity_keeps_corners_loops_and_pressure_tips_sampled() {
         request["fidelity"] = json!(0.03125);
         assert_eq!(cut(&request), sampled, "{mode}: fidelity leaves the sampled cut unchanged");
     }
+}
+
+#[test]
+fn eraser_fidelity_bounds_fitting_and_keeps_short_sweeps_sampled() {
+    for count in [1, 2, 1024, 1025] {
+        let points: Vec<_> = (0..count)
+            .map(|i| {
+                let t = f64::from(i) / f64::from((count - 1).max(1));
+                json!([140.0 + 24.0 * (210.0 * t / 33.0).sin(), 35.0 + 210.0 * t])
+            })
+            .collect();
+        let cut = |request: &serde_json::Value| {
+            let mut s = session();
+            rect(&mut s, 45.0, 55.0, 195.0, 165.0);
+            s.execute("path.eraseRegion", request).unwrap();
+            paths(&s)
+        };
+        let mut request = json!({"points": points, "size": 10});
+        let sampled = cut(&request);
+        request["fidelity"] = json!(0.03125);
+        let fitted = cut(&request);
+        if count == 1024 {
+            let anchors = |pieces: &[(NodeId, PathData)]| pieces.iter().map(|(_, p)| p.anchor_count()).sum::<usize>();
+            assert!(anchors(&fitted) < anchors(&sampled) / 4, "the last eligible sweep fits");
+        } else {
+            assert_eq!(fitted, sampled, "{count} samples keep the original cutter");
+        }
+        request["fidelity"] = serde_json::Value::Null;
+        assert_eq!(cut(&request), sampled, "null fidelity keeps the original cutter");
+    }
+}
+
+#[test]
+fn eraser_fidelity_refuses_marquees_without_changing_the_drawing() {
+    let mut s = session();
+    let id = rect(&mut s, 45.0, 55.0, 195.0, 165.0);
+    let original = path(&s, id);
+    let undo = undo_steps(&s);
+    let mut request = json!({"rect": [100, 50, 20, 180], "fidelity": 0.03125});
+    let error = s.execute("path.eraseRegion", &request).unwrap_err();
+    assert!(error.to_string().contains("fidelity"), "{error}");
+    assert_eq!(paths(&s), vec![(id, original)]);
+    assert_eq!(undo_steps(&s), undo);
+    request["fidelity"] = serde_json::Value::Null;
+    s.execute("path.eraseRegion", &request).unwrap();
+    assert_eq!(paths(&s).len(), 2, "null fidelity still allows the marquee cut");
+    assert_eq!(undo_steps(&s), undo + 1);
 }
 
 #[test]
