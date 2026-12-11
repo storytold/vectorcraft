@@ -479,6 +479,57 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
     assert!(widest.zip(narrowest).is_some_and(|(w, n)| n >= w - 0.5), "the search keeps its width until it goes: {search_widths:?}");
 }
 
+#[test]
+fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.ui.recent_files.push("/art/Recent sample.vectorcraft".to_owned());
+    let mut window = Shown::new(app, egui::vec2(1600.0, 1000.0), |app, ui| app.ui(ui));
+    window.fixture.os(craft::window::policy::Os::Windows);
+    window.settle();
+    for name in ["Welcome to VectorCraft", "New file", "Open", "Recent sample.vectorcraft", "Quick skill guide", "Join our Discord"] {
+        assert!(window.shows(name), "Home keeps {name:?}");
+    }
+    for name in ["ArtCraft website", "VectorCraft on getartcraft.com", "Source code on GitHub"] {
+        assert!(!window.shows(name), "Home no longer lists {name:?}");
+    }
+
+    let links = ["Join Our Discord", "ArtCraft Website", "VectorCraft on getartcraft.com", "VectorCraft on GitHub"];
+    let help = window.app_bar_control("Help").expect("Help is visible in the wide Home bar");
+    window.click_on(&help).settle();
+    for name in links {
+        assert!(window.find(name).is_some(), "wide Help exposes {name:?}");
+    }
+    assert!(window.find("About VectorCraft").is_some());
+    window.key(egui::Key::Escape).settle();
+
+    let overflow = [800.0, 720.0, 640.0, 560.0, 480.0]
+        .into_iter()
+        .find_map(|width| {
+            window.room(egui::vec2(width, 1000.0)).settle();
+            if window.app_bar_control("Help").is_some() {
+                return None;
+            }
+            window.app_bar_control("…").or_else(|| window.app_bar_control("Menu"))
+        })
+        .expect("Help moves into the overflow menu as Home narrows");
+    window.click_on(&overflow).settle().click("Help").settle();
+    for name in links {
+        assert!(window.find(name).is_some(), "overflow Help exposes {name:?}");
+    }
+    window.click("About VectorCraft").settle();
+    for name in ["ArtCraft website", "VectorCraft on getartcraft.com", "Source code on GitHub"] {
+        assert!(window.find(name).is_some(), "About exposes {name:?}");
+    }
+
+    let about = crate::credits::about_info(&mut window.app());
+    assert_eq!(about.community.as_ref().map(|link| link.url.as_str()), Some("https://discord.gg/artcraft"));
+    assert_eq!(
+        about.links.iter().map(|link| link.url.as_str()).collect::<Vec<_>>(),
+        ["https://getartcraft.com", "https://getartcraft.com/apps/vectorcraft", "https://github.com/storytold/vectorcraft"]
+    );
+}
+
 /// A click on the title bar's Close caption button asks the window to close, and the close reaches the app's close guard
 /// as an OS close does: with a modified document the window stays and the Unsaved Changes question shows.
 #[test]

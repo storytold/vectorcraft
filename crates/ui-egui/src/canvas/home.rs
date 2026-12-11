@@ -19,9 +19,6 @@ const TEMPLATES: [&str; 6] = ["Letter", "A4", "Web 1920×1080", "Phone 390×844"
 /// custom size and units. No preset in `TEMPLATES` has this name.
 const NEW_DIALOG_CARD: &str = "file.newDialog";
 
-/// The icons of the three `community::link_urls` links, in their order.
-const LINK_ICONS: [&str; 3] = ["globe", "external-link", "git-branch"];
-
 /// The Learn cards across a full-width column, and across a narrower one.
 const FOUR: &[ColumnWidth] = &[ColumnWidth::fill(1.0); 4];
 const TWO: &[ColumnWidth] = &[ColumnWidth::fill(1.0); 2];
@@ -45,9 +42,6 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
     let discord = crate::credits::discord_url(app);
     if !discord.is_empty() {
         links.push(StartLink::url(tl!("Join our Discord"), Some(IconId::new("message-circle")), discord).primary());
-    }
-    for ((label, url), icon) in crate::community::link_urls(app).into_iter().zip(LINK_ICONS) {
-        links.push(StartLink::url(tl!(label), Some(IconId::new(icon)), url));
     }
     let mut pressed = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
