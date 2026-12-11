@@ -1680,6 +1680,250 @@ fn expand_expands_a_placed_document_in_a_symbol_instances_art() {
     assert_eq!(placed, 0, "the placed document in the art is expanded");
 }
 
+/// The document at 1 px per point over white, as RGBA rows.
+fn picture(s: &Session) -> Vec<u8> {
+    vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels
+}
+
+/// The share of channel values more than 8 apart between `a` and `b`.
+fn changed(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 8).count() as f64 / a.len() as f64
+}
+
+/// The images, paths and placed documents of `doc`.
+fn counts(doc: &Document) -> (usize, usize, usize) {
+    let (mut images, mut paths, mut placed) = (0, 0, 0);
+    doc.walk(|n| match n.kind {
+        NodeKind::Image(_) => images += 1,
+        NodeKind::Path { .. } => paths += 1,
+        NodeKind::PlacedDocument(_) => placed += 1,
+        _ => {}
+    });
+    (images, paths, placed)
+}
+
+/// A half-transparent blue rectangle over x from `x` to 260 of the placed art.
+fn see_through_rect(s: &mut Session, x: f64) -> u64 {
+    let id = s.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 260.0 - x, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [id]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [id]})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [id], "opacity": 50})).unwrap();
+    id
+}
+
+/// A document at `path` of `paints`, each filling a strip of the 100×50 artboard, at `opacity`.
+fn strips_source(path: &str, swatches: &[vectorcraft_color::Swatch], paints: &[Paint], opacity: f32) {
+    let mut d = Document::new(100.0, 50.0);
+    d.swatches.extend(swatches.iter().cloned());
+    let layer = d.layers[0].id;
+    let w = 100.0 / paints.len() as f64;
+    for (i, paint) in paints.iter().enumerate() {
+        let id = d.alloc_id();
+        let x = i as f64 * w;
+        let mut n = Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + w, 50.0)), Appearance::basic(paint.clone(), Paint::None, 0.0));
+        n.opacity = opacity;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    write(path, &vectorcraft_format::save_file(&d));
+}
+
+#[test]
+fn flattening_a_linked_pdf_page_under_see_through_art_keeps_its_paths() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-flatten-pdf");
+    let src = dir.file("flyer.pdf");
+    pdf_source(&src, "pdf", &[RED], 0);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let over = see_through_rect(&mut s, 200.0);
+    let before = picture(&s);
+    let ids = json!({"ids": [id.0, over]});
+    // The Flattener Preview counts the same.
+    let preview = s.execute("flattener.preview", &ids).unwrap();
+    assert_eq!((preview["counts"]["allRasterized"].as_u64(), preview["counts"]["vectorRegions"].as_u64()), (Some(0), Some(3)), "{preview}");
+    let r = s.execute("object.flattenTransparency", &ids).unwrap();
+    assert_eq!((r["rasterized"].as_u64(), r["vector"].as_u64()), (Some(0), Some(3)), "{r}");
+    assert_eq!(counts(&s.doc().unwrap().doc), (0, 3, 0));
+    assert!(changed(&before, &picture(&s)) < 0.005);
+    // One undo step brings the link back.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(placed(&s, id).link.path, src);
+}
+
+#[test]
+fn flattening_rasterizes_only_the_complex_part_of_a_placed_documents_art() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-flatten-gradient");
+    let src = dir.file("strips.vectorcraft");
+    let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    strips_source(&src, &[], &[Paint::solid(Color::rgb8(255, 0, 0)), Paint::Gradient(Box::new(gradient))], 1.0);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    // Over both strips.
+    let over = see_through_rect(&mut s, 180.0);
+    let before = picture(&s);
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0, over]})).unwrap();
+    assert_eq!(r["rasterized"], 1, "{r}");
+    let doc = &s.doc().unwrap().doc;
+    let (images, paths, placed) = counts(doc);
+    assert!(images == 1 && paths >= 2 && placed == 0, "{images} images, {paths} paths, {placed} placed documents");
+    doc.walk(|n| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            let b = n.geometric_bounds().unwrap();
+            assert!(b.x0 >= 195.0, "the solid strip stays out of the image: {b:?}");
+        }
+    });
+    assert!(changed(&before, &picture(&s)) < 0.01);
+}
+
+#[test]
+fn flattening_a_placed_document_keeps_its_links_to_swatches_that_agree() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-flatten-swatches");
+    let src = dir.file("spot.vectorcraft");
+    let spot = |name: &str, c: Color| vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(c), global: true, spot: true };
+    let (gold, mint) = (Color::rgb8(200, 160, 30), Color::rgb8(60, 200, 150));
+    let linked = |name: &str, color: Color| Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 };
+    strips_source(&src, &[spot("Gold", gold), spot("Mint", mint)], &[linked("Gold", gold), linked("Mint", mint)], 1.0);
+    let mut s = session();
+    // The document has a Mint of its own, of another color.
+    let own = spot("Mint", Color::rgb8(0, 80, 0));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatches.push(own.clone());
+    let id = place(&mut s, &src);
+    let over = see_through_rect(&mut s, 240.0);
+    let before = picture(&s);
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0, over]})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let mut links = vec![];
+    doc.walk(|n| {
+        for i in &n.appearance.items {
+            if let Paint::Solid { swatch: Some(name), .. } = i.paint() {
+                links.push(name.clone());
+            }
+        }
+    });
+    assert_eq!(links, ["Gold"], "the Mint strip keeps its color, unlinked");
+    assert_eq!(doc.swatch("Gold"), Some(&spot("Gold", gold)), "the swatch joins the document");
+    assert_eq!(doc.swatch("Mint"), Some(&own));
+    assert!(changed(&before, &picture(&s)) < 0.005);
+}
+
+#[test]
+fn transparency_inside_a_placed_document_flattens_in_files_without_transparency() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-flatten-inside");
+    let src = dir.file("pale.vectorcraft");
+    strips_source(&src, &[], &[Paint::solid(Color::rgb8(255, 0, 0))], 0.5);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let note =
+        |v: &Value| v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("transparency is flattened"))));
+    let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+    assert!(note(&v), "{:?}", v["warnings"]);
+    let (page, _) = cmd::fileio::page_document(&decode(&v), 0, &Default::default()).unwrap();
+    assert!(!page.layers.iter().any(|l| l.shows_transparency()));
+    assert_eq!(pdf_contents(&decode(&v)).0, 0, "vectors");
+    let pixel = vectorcraft_render::Renderer::new().render_region(&page, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixel(200, 150);
+    assert!(near([pixel[0], pixel[1], pixel[2]], [255, 127, 127]), "{pixel:?}");
+    let v = s.execute("document.exportEps", &json!({"previewFormat": "none", "thumbnails": false})).unwrap();
+    assert!(note(&v), "{:?}", v["warnings"]);
+    // Flatten Transparency flattens the object alone.
+    let before = picture(&s);
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!((r["rasterized"].as_u64(), r["vector"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert!(changed(&before, &picture(&s)) < 0.005);
+    // Without transparency the object stays linked.
+    let src = dir.file("solid.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 0);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!((r["ids"].as_array().map(Vec::len), counts(&s.doc().unwrap().doc).2), (Some(1), 1), "{r}");
+}
+
+/// The image of a faint gradient inside a placed document keeps the gradient's look, also without
+/// antialiasing (the High preset).
+#[test]
+fn a_faint_gradient_inside_a_placed_document_stays_in_its_image() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-flatten-faint");
+    let src = dir.file("faint.vectorcraft");
+    let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    strips_source(&src, &[], &[Paint::Gradient(Box::new(gradient))], 0.25);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let before = picture(&s);
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0], "preset": "high", "lineArtPpi": 144, "gradientPpi": 144})).unwrap();
+    assert_eq!(r["rasterized"], 1, "{r}");
+    assert!(changed(&before, &picture(&s)) < 0.005);
+}
+
+/// A placed document whose transparency is in the art of one of its symbols.
+#[test]
+fn transparency_in_a_placed_documents_symbol_flattens_in_files_without_transparency() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-flatten-symbol");
+    let src = dir.file("badge.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    let layer = d.layers[0].id;
+    let mut art = Node::path(vectorcraft_doc::NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look(BLUE));
+    art.opacity = 0.5;
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Pale".into(), art: std::sync::Arc::new(art) });
+    let id = d.alloc_id();
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Pale".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+    let mut s = session();
+    place(&mut s, &src);
+    let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+    let (page, _) = cmd::fileio::page_document(&decode(&v), 0, &Default::default()).unwrap();
+    assert!(!page.layers.iter().any(|l| l.shows_transparency()));
+    assert_eq!(pdf_contents(&decode(&v)).0, 0, "vectors");
+}
+
+/// A placed document's image with see-through pixels leaves no transparency in a PDF/X-3 file.
+#[test]
+fn a_see_through_image_inside_a_placed_document_flattens_for_pdfx() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-flatten-image");
+    let (png, card) = (dir.file("pale.png"), dir.file("card.vectorcraft"));
+    let raw: Vec<u8> = [200, 30, 30, 128].repeat(16);
+    let img = craft_image_codecs::Image::from_raw(4, 4, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
+    write(&png, &craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap());
+    let mut s = session();
+    s.execute("file.place", &json!({"path": png, "link": false, "at": [200, 150]})).unwrap();
+    save(&mut s, &card);
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    place(&mut s, &card);
+    for (standard, masked) in [("pdfX4", true), ("pdfX3", false)] {
+        let v = s.execute("document.exportPdf", &json!({"standard": standard})).unwrap();
+        let text = String::from_utf8_lossy(&decode(&v)).into_owned();
+        assert_eq!(text.contains("/SMask"), masked, "{standard}");
+    }
+}
+
+/// A placed document's own symbols, and a placed document inside it, count as its art.
+#[test]
+fn flattening_reaches_the_symbols_and_placed_documents_inside_a_placed_document() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-flatten-nested");
+    let (badge, card) = (dir.file("badge.vectorcraft"), dir.file("card.vectorcraft"));
+    star_source(&badge, "flattened star");
+    let mut s = session();
+    place(&mut s, &badge);
+    save(&mut s, &card);
+    let mut s = session();
+    parent_star(&mut s);
+    let r = s.execute("file.place", &json!({"path": card, "at": [200, 150]})).unwrap();
+    let id = r["ids"][0].as_u64().unwrap();
+    let over = see_through_rect(&mut s, 200.0);
+    let before = picture(&s);
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [id, over]})).unwrap();
+    assert_eq!(r["rasterized"], 0, "{r}");
+    assert_eq!((counts(&s.doc().unwrap().doc).0, counts(&s.doc().unwrap().doc).2), (0, 0));
+    assert!(changed(&before, &picture(&s)) < 0.005);
+}
+
 #[test]
 fn saving_a_document_refreshes_the_open_documents_that_place_it() {
     let dir = Folder::new("placed-refresh");

@@ -1,4 +1,6 @@
-use super::analysis::draws_image;
+use std::borrow::Cow;
+
+use super::analysis::{draws_image, see_through};
 use super::apply::{apply, plan};
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::target_roots;
@@ -162,6 +164,15 @@ impl FlattenOptions {
         }
         let solid = matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. }));
         !self.keeps_colorize || !solid || blob.is_some_and(|b| b.gray_source().is_none())
+    }
+
+    /// These options counting the see-through images that placed documents' art shows, named as
+    /// [`Document::with_placed_art`]'s copy `d` names them, with [`Self::no_transparency`]'s.
+    pub(super) fn with_placed_images(&self, d: &Document) -> Cow<'_, Self> {
+        let Some(keys) = &self.no_transparency else { return Cow::Borrowed(self) };
+        let placed = d.images.iter().filter(|(k, b)| k.starts_with(vectorcraft_doc::placed_document::RESOURCE_PREFIX) && see_through(b));
+        let keys = keys.iter().cloned().chain(placed.map(|(k, _)| k.clone())).collect();
+        Cow::Owned(Self { no_transparency: Some(keys), ..self.clone() })
     }
 
     /// `n` shows an image whose see-through pixels count as transparency.

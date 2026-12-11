@@ -1049,6 +1049,25 @@ pub fn bake_document(doc: &Document) -> Option<Document> {
     bake(doc, None)
 }
 
+/// `n`, art drawn in `doc` with the resources `doc` holds already (a placed document's art in a
+/// [`Document::with_placed_art`] copy), with its live geometry effects baked into plain paths;
+/// `None` when there is nothing to do.
+pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
+    if !needs_bake(n) {
+        return None;
+    }
+    let _restore = Restore(
+        PLACING.with(|p| p.take()),
+        PLACED_NODES.with(|c| c.replace(0)),
+        DROPPED_NODES.with(|c| c.replace(0)),
+        LEVEL.with(|c| c.replace(1)),
+        UNWRITTEN.with(|c| c.replace(false)),
+    );
+    NESTED_NODES.with(|c| c.set(0));
+    NESTED_DROPPED.with(|c| c.set(0));
+    bake_node(doc, n)
+}
+
 /// [`bake_document`], and every symbol instance whose symbol's art draws something baking changes
 /// (live geometry effects, color adjustments and the rest [`needs_bake`] counts, in its own art or
 /// in the art of the symbols it places) replaced by that art as the instance places it, baked

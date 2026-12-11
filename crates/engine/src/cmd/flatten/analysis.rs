@@ -1,4 +1,8 @@
-use super::{Arc, BTreeSet, Document, Effect, ImageBlob, Knockout, Node, NodeKind, Rect, effects, outline_strokes};
+use super::apply::expand_transparent_tile_images;
+use super::options::FlattenOptions;
+use super::{
+    Arc, BTreeSet, Color, Document, Effect, ImageBlob, Knockout, Node, NodeKind, PlacedDocument, Rect, effects, isolated_doc, outline_strokes,
+};
 
 // ---------- plain art ----------
 
@@ -7,11 +11,13 @@ pub(super) struct Scratch {
     /// A copy of the document the art comes from (outlining allocates ids in it).
     pub(super) doc: Document,
     pub(super) brushes: Vec<vectorcraft_brush::Brush>,
+    /// What counts as transparency in the tiles of a placed document's patterns.
+    pub(super) o: FlattenOptions,
 }
 
 impl Scratch {
-    /// `n` as plain filled shapes: type outlined, symbol instances replaced by their art, live
-    /// objects evaluated and strokes outlined (brush strokes as their art), each keeping the
+    /// `n` as plain filled shapes: type outlined, symbol instances and placed documents replaced by
+    /// their art, live objects evaluated and strokes outlined (brush strokes as their art), each keeping the
     /// object's transparency.
     pub(super) fn plain(&mut self, n: &Node) -> Node {
         if !n.visible {
@@ -19,12 +25,8 @@ impl Scratch {
         }
         let made = match &n.kind {
             NodeKind::Text(_) => outlined_text(n),
-            NodeKind::SymbolInstance { symbol, .. } => {
-                let art = self.doc.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
-                art.and_then(|a| effects::outline_art(Some(&self.doc), n, Some(&a))).map(|g| carry(n, g))
-            }
-            // A placed document stays one: its art's resources aren't the document's.
-            NodeKind::PlacedDocument(_) => None,
+            NodeKind::SymbolInstance { .. } => instance_group(&self.doc, n),
+            NodeKind::PlacedDocument(p) => self.placed_art(n, p),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
                 let hook: &dyn Fn(&Node) -> Option<Node> = &effects::outline_text;
                 let hooks = vectorcraft_doc::live::Hooks { outline: Some(hook), symbols: Some(&self.doc), ..Default::default() };
@@ -48,6 +50,84 @@ impl Scratch {
         }
         m
     }
+
+    /// The art placed document `n` (`p`) shows as plain art in one group with `n`'s transparency,
+    /// its resources named as [`Document::with_placed_art`] names them in `doc`. A color linked to
+    /// a swatch that `doc` defines differently keeps its look, unlinked.
+    /// `None` when there is no art to show, or when `n` has fills or strokes of its own.
+    fn placed_art(&mut self, n: &Node, p: &PlacedDocument) -> Option<Node> {
+        if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
+            return None;
+        }
+        // Baking the document read it.
+        let read = vectorcraft_doc::placed_document::read_cached(p)?;
+        let mut g = carry(n, vectorcraft_doc::live::expanded_group(n, None));
+        g.children().filter(|c| !c.is_empty())?;
+        // Its type is set in the file's composite fonts and its strokes are painted with the file's
+        // brushes.
+        let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
+        let brushes = std::mem::replace(&mut self.brushes, vectorcraft_brush::library(&read.doc));
+        let clashing: BTreeSet<&str> =
+            read.doc.swatches_iter().filter(|w| self.doc.swatch(&w.name).is_some_and(|ours| ours != *w)).map(|w| w.name.as_str()).collect();
+        if !clashing.is_empty() {
+            let mut unlink = |_: &mut Color, link: &mut Option<String>, _: &mut f32| link.take_if(|k| clashing.contains(k.as_str())).is_some();
+            vectorcraft_doc::swatches::map_node_solid_paints(&mut g, &mut unlink);
+            // The symbols its art places are the document's under this prefix.
+            let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, p.key);
+            for s in self.doc.symbols.iter_mut().filter(|s| s.name.starts_with(&prefix)) {
+                vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(&mut s.art), &mut unlink);
+            }
+        }
+        // The effects in the art weren't baked with the document.
+        g = effects::bake_art(&mut self.doc, &g).unwrap_or(g);
+        g = self.plain(&g);
+        if let Some(expanded) = self.tiles_expanded(&g) {
+            g = self.plain(&expanded);
+        }
+        self.brushes = brushes;
+        Some(g)
+    }
+
+    /// `n` with its pattern fills whose image tiles have transparency expanded; `None` when it has
+    /// none.
+    fn tiles_expanded(&mut self, n: &Node) -> Option<Node> {
+        if self.doc.patterns.is_empty() || !shows_transparent_tiles(&self.doc, n, &self.o) {
+            return None;
+        }
+        // Each shape is found by an id of its own.
+        let n = self.doc.reid(n);
+        let tmp = expand_transparent_tile_images(&isolated_doc(&self.doc, vec![n]), &self.o).ok()??;
+        tmp.layers.first()?.children()?.first().map(|n| (**n).clone())
+    }
+}
+
+/// Whether `n`, art of `d`, has pattern fills whose image tiles have transparency that `o`
+/// flattens.
+fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions) -> bool {
+    let keys = o.no_transparency.clone().unwrap_or_default();
+    crate::cmd::expand::holds_transparent_image_patterns(d, n, &keys, &|d, n| o.counts_colorize(d, n))
+}
+
+/// Whether the symbols that `n`, art of `d`, places show transparency that `o` flattens. `seen`:
+/// the symbols looked at already.
+pub(super) fn symbols_show_transparency<'a>(d: &'a Document, n: &'a Node, o: &FlattenOptions, seen: &mut BTreeSet<&'a str>) -> bool {
+    if !n.visible {
+        return false;
+    }
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+        let art = d.symbols.iter().find(|s| s.name == *symbol).map(|s| &*s.art).filter(|_| seen.insert(symbol));
+        return art.is_some_and(|a| {
+            o.shows_transparency(d, a) || o.draws_see_through_image(a) || shows_transparent_tiles(d, a, o) || symbols_show_transparency(d, a, o, seen)
+        });
+    }
+    n.children().is_some_and(|ch| ch.iter().any(|c| symbols_show_transparency(d, c, o, seen)))
+}
+
+/// The art symbol instance `n` of `d` shows, with `n`'s transparency.
+pub(super) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
+    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| carry(n, g))
 }
 
 /// Type as outlines painted like it ([`effects::outline_text`]), keeping its transparency.
@@ -70,8 +150,12 @@ pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
 /// The keys of `doc`'s images that have see-through pixels (an alpha channel that isn't opaque
 /// everywhere).
 pub(crate) fn see_through_images(doc: &Document) -> BTreeSet<String> {
-    let see_through = |b: &ImageBlob| b.mime != "image/jpeg" && b.has_transparency();
     doc.images.iter().filter(|(_, b)| see_through(b)).map(|(k, _)| k.clone()).collect()
+}
+
+/// Whether image `b` has see-through pixels.
+pub(super) fn see_through(b: &ImageBlob) -> bool {
+    b.mime != "image/jpeg" && b.has_transparency()
 }
 
 /// `n` shows an image of `keys` (itself or inside), a color-masked image's masked pixels counted as

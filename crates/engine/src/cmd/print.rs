@@ -11,7 +11,7 @@ use vectorcraft_pdf::{PrintLayers, PrintOptions, PrintPreview, PrintSettings};
 
 use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_or_return};
-use super::flatten::has_transparent_tile_images;
+use super::flatten::{FlattenOptions, has_transparent_tile_images, placed_art_shows_transparency};
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, u64_req};
 
 const SETUP: &str = "print.setup";
@@ -315,7 +315,9 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // What the job loses, then the notes on the options: a reply lists them in that order.
     let (mut warnings, mut setting_notes) = (vec![], bitmap_notes);
-    if !bitmap && (tile_images || doc.layers.iter().any(|l| l.shows_transparency())) {
+    let transparent =
+        tile_images || doc.layers.iter().any(|l| l.shows_transparency()) || placed_art_shows_transparency(doc, &FlattenOptions::default());
+    if !bitmap && transparent {
         warnings.push("transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string());
     }
     if !set.color.profile.trim().is_empty() && set.output.mode == vectorcraft_pdf::OutputMode::Composite {
