@@ -452,7 +452,9 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
             let bounds = match &c.kind {
                 NodeKind::Layer { template: true, .. } => None,
                 NodeKind::Layer { .. } if !c.visible => None,
-                NodeKind::Layer { .. } if c.appearance.items.iter().any(crate::effects::paints) => on(symbols, c, keep, None),
+                NodeKind::Layer { .. } if c.appearance.items.iter().any(crate::effects::paints) => {
+                    drawn_bounds_with(symbols, c, Some(c), None).and_then(&mut *keep)
+                }
                 NodeKind::Layer { clip: false, .. } => {
                     let source = member.map_or(c.as_ref(), |m| m.as_ref());
                     let members = evaluated_members(symbols, c, source, cache);
@@ -553,13 +555,11 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                 };
                 let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
                 let shown = fx::plain_cull_bounds(symbols, n).and_then(&mut *keep);
-                crate::bounds::container_result_pieces(n, &items).fold(shown, |acc, c| {
+                crate::bounds::container_result_pieces(n, &items).filter(|c| crate::bounds::result_piece_paints(c)).fold(shown, |acc, c| {
                     let b = if retained.contains(&Arc::as_ptr(c)) {
                         drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()).and_then(&mut *keep)
-                    } else if crate::bounds::result_piece_paints(c) {
-                        piece_bounds(c, keep, &mut |p| fx::cull_bounds(symbols, p))
                     } else {
-                        None
+                        piece_bounds(c, keep, &mut |p| fx::effect_cull_bounds(symbols, p))
                     };
                     craft_geom::union_opt(acc, b)
                 })

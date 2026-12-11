@@ -265,6 +265,8 @@ fn a_shadow_groups_effect_bounds_leave_no_brush_room_for_a_nested_pathfinder_res
     let d = with(d, outer);
     let outer = d.layers[0].children().unwrap()[0].clone();
     let symbols = d.symbol_boxes();
+    let effect = crate::effect_bounds(&symbols, &outer);
+    assert!(effect.is_some_and(|b| b.x0 > -1.0 && b.x1 < 21.0), "the vertical shadow adds no horizontal brush room: {effect:?}");
     assert_eq!(
         Renderer::new().effect_bounds(&symbols, &outer),
         crate::effect_bounds(&symbols, &outer),

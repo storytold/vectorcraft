@@ -109,18 +109,11 @@ pub(crate) fn holds_placed_document(n: &Node) -> bool {
     holds
 }
 
-/// Does `n` hold an object with a Pathfinder effect whose subtree holds a brushed stroke, a
-/// placed document or a symbol instance? Placed documents and symbols can hold brushed strokes
-/// or placed documents at any depth in their art.
-pub(crate) fn holds_brushed_pathfinder(symbols: &SymbolBoxes, n: &Node) -> bool {
+/// Does `n` hold an object with a visible Pathfinder effect? Its viewport bounds can include
+/// unpainted result geometry that effect and export measurements omit.
+pub(crate) fn holds_pathfinder(n: &Node) -> bool {
     let mut holds = false;
-    n.walk(&mut |c| {
-        if !holds && effects::has_pathfinder(c) {
-            c.walk(&mut |c| {
-                holds |= matches!(c.kind, NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. }) || brush_fx::pad(symbols, c) > 0.0;
-            });
-        }
-    });
+    n.walk(&mut |c| holds |= effects::has_pathfinder(c));
     holds
 }
 

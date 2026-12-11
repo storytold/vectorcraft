@@ -72,7 +72,7 @@ pub(crate) fn effect_bounds_with(
                 };
                 container_result_pieces(n, &items)
                     .filter(|c| result_piece_paints(c))
-                    .fold(members, |acc, c| craft_geom::union_opt(acc, fx::cull_bounds(symbols, c)))
+                    .fold(members, |acc, c| craft_geom::union_opt(acc, fx::effect_cull_bounds(symbols, c)))
             } else {
                 members
             }
@@ -88,22 +88,20 @@ pub(crate) fn effect_bounds_with(
             clipping_result_bounds_with(symbols, n, &items, |c| effect_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()))
         }
         _ => match (renderer, held) {
-            // The renderer's bounds leave room for brush art when a Pathfinder result's source
-            // subtree holds a brushed stroke, so they are used for objects without such results
-            // and for objects measured by their own 3D art.
+            // Viewport bounds include unpainted Pathfinder pieces and can leave room for brush
+            // art. Reuse them only without Pathfinder results, or for an object's own 3D art.
             (Some(r), Some(a))
-                if brush_fx::pad(symbols, a) == 0.0
-                    && (!crate::node_checks::holds_brushed_pathfinder(symbols, n) || crate::node_checks::measures_three_d(n)) =>
+                if brush_fx::pad(symbols, a) == 0.0 && (!crate::node_checks::holds_pathfinder(n) || crate::node_checks::measures_three_d(n)) =>
             {
                 r.bounds_of(symbols, a)
             }
-            _ => fx::cull_bounds(symbols, n),
+            _ => fx::effect_cull_bounds(symbols, n),
         },
     }
 }
 
 /// Bounds of the region a clipping layer shows and the art its Pathfinder result draws past it.
-/// Kept members use `member_bounds`; generated pieces omit unpainted paths.
+/// Kept members use `member_bounds`; unpainted paths and compound paths are omitted.
 pub(crate) fn clipping_result_bounds_with(
     symbols: &SymbolBoxes,
     n: &Node,
@@ -112,13 +110,11 @@ pub(crate) fn clipping_result_bounds_with(
 ) -> Option<Rect> {
     let shown = fx::plain_cull_bounds(symbols, n);
     let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
-    container_result_pieces(n, items).fold(shown, |acc, c| {
+    container_result_pieces(n, items).filter(|c| result_piece_paints(c)).fold(shown, |acc, c| {
         let bounds = if retained.contains(&Arc::as_ptr(c)) {
             member_bounds(c)
-        } else if result_piece_paints(c) {
-            fx::cull_bounds(symbols, c)
         } else {
-            None
+            fx::effect_cull_bounds(symbols, c)
         };
         craft_geom::union_opt(acc, bounds)
     })
@@ -146,12 +142,15 @@ pub(crate) fn container_result_pieces<'a>(n: &Node, items: &'a [Arc<Node>]) -> i
     items.iter().filter(move |c| c.visible && if clips { !c.is_guide() } else { !retained.contains(&Arc::as_ptr(c)) })
 }
 
-/// Does `n`, a piece a Pathfinder effect made, draw anything Rasterize and exports measure: is it a path or
-/// compound path with a fill or stroke that paints or a visible effect, or any other object?
+/// Can `n`, a generated or retained member, draw anything Rasterize and exports measure? Paths
+/// and compound paths need painted items or visible effects. A visible painted item's effects
+/// can paint even with no stroke width, as Rasterize's white background does.
 pub(crate) fn result_piece_paints(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-            n.appearance.items.iter().any(crate::effects::paints) || n.appearance.effects.iter().any(|e| e.visible)
+            n.appearance.items.iter().any(|i| {
+                crate::effects::paints(i) || (crate::effects::draws_effects(n, i) && i.effects().iter().any(|e| e.visible))
+            }) || n.appearance.effects.iter().any(|e| e.visible)
         }
         _ => true,
     }
