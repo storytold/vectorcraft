@@ -37,8 +37,15 @@ pub fn fields() -> Value {
 }
 
 /// The Style picker's choices: their ids and labels.
-const STYLES: [(&str, &str); 5] =
-    [("custom", "Custom"), ("grid", "Grid"), ("gridAngle", "Grid Angle"), ("gridDots", "Grid Dots"), ("gridDotsAngle", "Grid Dots Angle")];
+const STYLES: [(&str, &str); 7] = [
+    ("custom", "Custom"),
+    ("grid", "Grid"),
+    ("gridAngle", "Grid Angle"),
+    ("gridDots", "Grid Dots"),
+    ("gridDotsAngle", "Grid Dots Angle"),
+    ("mergingDots", "Merging Dots"),
+    ("mergingDotsAngle", "Merging Dots Angle"),
+];
 
 /// Spells a stored `style` as the picker's id, matched in any letter case as the effect reads it,
 /// so the picker shows it selected and the choice ids stay the ones the dialog accepts.
@@ -68,6 +75,7 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
         ("line", "Line"),
         ("euclidean", "Euclidean"),
         ("elliptical", "Elliptical"),
+        ("merging", "Merging"),
     ];
     let styles = STYLES;
     let custom = !named_style(fields);
@@ -330,6 +338,15 @@ mod tests {
             assert_eq!(sent.get("style"), Some(&json!(style)));
             assert_eq!((sent.contains_key("shape"), sent.contains_key("angle")), (shown, shown), "{style}: {sent:?}");
         }
+    }
+
+    /// The picker offers Custom and every style the effect knows, in its order, so a style the
+    /// effect gains is one the dialog can choose.
+    #[test]
+    fn the_style_picker_lists_the_effects_styles() {
+        let named: Vec<&str> = vectorcraft_effects::addons::halftone::STYLES.iter().map(|(id, ..)| *id).collect();
+        let picker: Vec<&str> = STYLES.iter().map(|(id, _)| *id).skip(1).collect();
+        assert_eq!((STYLES[0].0, picker), ("custom", named));
     }
 
     #[test]
