@@ -41,6 +41,8 @@ impl eframe::App for App {
         }
         let _timed = BEACON.enter_timed(Stage::Input);
         self.frame_start = Some(std::time::Instant::now());
+        // Hidden windows run logic without a UI pass, so track caption focus on the input path too.
+        super::window_frame::caption_layout_input(ctx, raw);
         // winit gives the window its caption back when it changes the window's flags (maximize,
         // restore, …): take it off again before the frame is laid out (#1758).
         if let Some(window_frame) = self.window_frame.as_mut() {
