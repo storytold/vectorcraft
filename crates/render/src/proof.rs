@@ -705,6 +705,7 @@ fn ink_rgb(doc: &Document, c: &Cms, plate: &str) -> [f32; 3] {
 fn tint_plate(pixels: &mut [u8], rgb: [f32; 3], reference: Option<&[u8]>, visibility: Option<&[Vec<u8>; 2]>) {
     let rgb = rgb.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u16);
     let reference = reference.filter(|reference| reference.len() == pixels.len()).map(|reference| reference.as_chunks::<4>().0);
+    let visibility = visibility.filter(|[dark, light]| dark.len() == pixels.len() && light.len() == pixels.len());
     for (at, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         // A saturated editing highlight carries its chroma on top of neutral ink. Its brightest
         // channel still gives the neutral ink coverage, attenuated by the highlight's opacity.
