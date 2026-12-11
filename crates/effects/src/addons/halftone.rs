@@ -799,7 +799,7 @@ impl Halftone {
         let mut layers = vec![];
         let mut count = 0;
         for sc in self.screens() {
-            let dots = screen_dots(samples, bounds, cell, &sc, self.shape, outline);
+            let dots = screen_dots(samples, bounds, cell, &sc, self.shape, outline, self.mono && self.from_art);
             count += dots.len();
             if self.mono && self.from_art {
                 let rot = Affine::rotate(sc.angle.to_radians());
@@ -912,13 +912,17 @@ impl Inside {
     }
 }
 
-/// The dots of one screen over `bounds`, each with its cell's centre and the samples its tone was
+/// The dots of one screen over `bounds`, each with its cell's centre and the samples its color is
 /// read from ([`Samples::masked_points`]). Shapes with holes on the cell corners clipped to
 /// `outline` take their tones from the samples inside it: a cell on the art's edge does not average
 /// in the white around the art, and a corner's tone is the mean of the cells around it with a
 /// sample inside, so the edge does not cut lighter holes than the interior. A cell with no sample
 /// inside (art thinner than the samples' spacing) keeps the tone of all its samples, and so does a
-/// corner whose cells have none.
+/// corner whose cells have none; their dots carry the samples their tones were read from. The other
+/// shapes take their tones from all of a cell's samples. With `inside_masks` and an `outline`, their
+/// dots carry the samples inside the outline, so a color read from them ([`Samples::cell_color`])
+/// leaves out the white around the art; a cell with no sample inside carries none, and its color is
+/// read from all its samples. Without `inside_masks` or an `outline`, they carry all their samples.
 fn screen_dots(
     samples: &Samples,
     bounds: Rect,
@@ -926,6 +930,7 @@ fn screen_dots(
     sc: &Screen,
     shape: DotShape,
     outline: Option<&(BezPath, FillRule)>,
+    inside_masks: bool,
 ) -> Vec<(PathData, Point, u16)> {
     let rot = Affine::rotate(sc.angle.to_radians());
     let inv = rot.inverse();
@@ -947,9 +952,9 @@ fn screen_dots(
     // of cells around it, row by row, each with whether it was read inside the outline and from
     // which samples. Clipped to the outline, a cell's tone is that of its samples inside it; a cell
     // with none inside (art thinner than the samples' spacing) takes the tone of all its samples.
+    let inside = outline.filter(|_| shape.holes_on_corners() || inside_masks).map(|o| Inside::new(o, rot, cell, j0 - 1, j1 + 1));
     let ring = if shape.holes_on_corners() {
         let cols = (i1 - i0 + 3) as usize;
-        let inside = outline.map(|o| Inside::new(o, rot, cell, j0 - 1, j1 + 1));
         let tone = |i: i64, j: i64| match &inside {
             None => (tone_at(i, j), true, ALL_SAMPLES),
             Some(inside) => {
@@ -992,7 +997,7 @@ fn screen_dots(
                 }
                 None => {
                     let t = tone_at(i, j);
-                    (t, [t; 4], ALL_SAMPLES)
+                    (t, [t; 4], inside.as_ref().map_or(ALL_SAMPLES, |inside| inside.mask(i, j)))
                 }
             };
             // A light cell gets no dot, but still draws its part of a dark corner around a hole.
@@ -1405,7 +1410,7 @@ mod tests {
         let region = Rect::new(0.0, 0.0, 24.0, 24.0);
         let samples = Samples::new(px, (n, n), region, scale, true, false).unwrap();
         let screen = Screen { paint: Color::BLACK, angle: 0.0, channel: 0 };
-        let dots = screen_dots(&samples, region, 4.0, &screen, DotShape::Merging, None);
+        let dots = screen_dots(&samples, region, 4.0, &screen, DotShape::Merging, None, false);
         assert!(dots.len() >= 30, "{}", dots.len());
         for (dot, c, _) in &dots {
             assert!(!dot.is_empty(), "an empty dot at {c:?}");
@@ -1726,9 +1731,18 @@ mod tests {
 
     #[test]
     fn clipped_dots_from_the_art_take_its_color_at_the_edge() {
-        // Red art on white: with Clip to Art the dots on its edge are as red as those inside it.
-        for shape in [DotShape::Euclidean, DotShape::Elliptical, DotShape::Merging] {
-            let h = Halftone { from_art: true, ..spot_screen(shape, 0.0, true) };
+        // Red art on white: with Clip to Art the dots on its edge are as red as those inside it,
+        // whether the shape reads its tone from inside the art (Euclidean, Elliptical) or from the
+        // whole cell (Circle, Line).
+        for (shape, angle) in [
+            (DotShape::Euclidean, 0.0),
+            (DotShape::Elliptical, 0.0),
+            (DotShape::Merging, 0.0),
+            (DotShape::Circle, 0.0),
+            (DotShape::Circle, 45.0),
+            (DotShape::Line, 0.0),
+        ] {
+            let h = Halftone { from_art: true, ..spot_screen(shape, angle, true) };
             let cell = h.cell();
             let b = Rect::new(2.5 * cell, 2.5 * cell, 14.5 * cell, 10.5 * cell);
             let (region, scale) = h.plan(b).unwrap();
@@ -1744,8 +1758,37 @@ mod tests {
             let s = Samples::new(px, (w, hh), region, scale, true, false).unwrap();
             let (layers, _) = h.layers(&s, b, Some(&(shapes::rectangle(b).to_bezpath(), FillRule::NonZero)));
             let colors: Vec<String> = layers.iter().map(|l| l.1.to_hex()).collect();
-            assert_eq!(colors, ["#cc0000"], "{shape:?}");
+            assert_eq!(colors, ["#cc0000"], "{shape:?} at {angle}°");
+            // The color leaves the dots as they are: the same dots as with one dot color.
+            let (one, _) = Halftone { from_art: false, ..h.clone() }.layers(&s, b, Some(&(shapes::rectangle(b).to_bezpath(), FillRule::NonZero)));
+            let (dark, one_dark) = (dark_in(&layers[0].0, b), dark_in(&one[0].0, b));
+            let both = dark_within(&layers[0].0, &one[0].0);
+            assert!(
+                (dark - one_dark).abs() < 1e-6 * b.area() && (both - dark).abs() < 1e-6 * b.area(),
+                "{shape:?} at {angle}°: {dark}, {one_dark}, {both}"
+            );
         }
+        // Unclipped, the white around the art still counts toward the edge dots' color: the dots
+        // inside are black and those on the edge lighter.
+        let h = Halftone { from_art: true, ..spot_screen(DotShape::Circle, 0.0, false) };
+        let cell = h.cell();
+        let b = Rect::new(2.5 * cell, 2.5 * cell, 14.5 * cell, 10.5 * cell);
+        let (layers, _) = h.layers(&flat_art(b, 1.0, &h, |p| b.contains(p)), b, None);
+        let colors: Vec<String> = layers.iter().map(|l| l.1.to_hex()).collect();
+        assert!(colors.contains(&"#000000".to_string()) && colors.iter().any(|c| c != "#000000"), "{colors:?}");
+    }
+
+    #[test]
+    fn clipped_art_thinner_than_the_sample_spacing_keeps_its_dot_colors() {
+        // A black bar between two columns of sample points: none lies inside its outline, so the
+        // dots on it take their color from all their samples, lightened by the white around it.
+        let h = Halftone { from_art: true, ..spot_screen(DotShape::Circle, 0.0, true) };
+        let cell = h.cell();
+        let bar = Rect::new(5.28 * cell, 2.5 * cell, 5.42 * cell, 10.5 * cell);
+        let s = flat_art(bar, 1.0, &h, |p| bar.contains(p));
+        let (layers, _) = h.layers(&s, bar, Some(&(shapes::rectangle(bar).to_bezpath(), FillRule::NonZero)));
+        let colors: Vec<String> = layers.iter().map(|l| l.1.to_hex()).collect();
+        assert!(!colors.is_empty() && !colors.contains(&"#000000".to_string()), "{colors:?}");
     }
 
     /// The outlines the sampling reads: curves, a frame whose two contours turn the same way, the

@@ -1419,7 +1419,7 @@ impl Tool for SelectionTool {
             }
             (PointerKind::Up, State::Pie(d)) => {
                 self.state = State::Idle;
-                released(d, released_away, |d| d.drag(cx, p), PieDrag::finish)
+                d.finish(cx, p)
             }
             (PointerKind::Drag, State::Sides(mut d)) => {
                 let out = d.drag(cx, p);
