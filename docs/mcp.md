@@ -2658,7 +2658,8 @@ and `type.fractionalWidths`; `flip` in `type.dynamicTextPreset`; `remove` and `o
 Clicking with the Polygon or Star tool opens its size dialog. Enable **Size by Edge Length** and enter the length
 between adjacent anchors. A star keeps the ratio set by its two radii. Automation can pass positive `edgeLength`
 in points to `shape.polygon` or `shape.star`. A star created this way with neither radius specified uses an inner
-radius half the outer radius.
+radius half the outer radius. Edge-length sizing bypasses Align New Objects to Pixel Grid so the edges keep
+their requested length.
 
 These commands refuse a string or another value that is not a number with `` `radius` must be a number, not "2" ``,
 naming the key, and change nothing: `radius` in `shape.rectangle`; `anchors` in `shape.ellipse` (a number that is

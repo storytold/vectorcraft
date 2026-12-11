@@ -15,20 +15,24 @@ use crate::*;
 fn an_edge_length_sizes_every_polygon_or_star_edge() {
     let mut s = Session::new();
     s.execute("file.new", &json!({})).unwrap();
-    for (command, params) in [
-        ("shape.polygon", json!({"cx": 100, "cy": 100, "sides": 7, "edgeLength": 24})),
-        ("shape.star", json!({"cx": 200, "cy": 200, "points": 6, "radius1": 30, "radius2": 10, "edgeLength": 24})),
-    ] {
-        let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
-        let (path, live) = node_path(&s, id);
-        let anchors = &path.subpaths[0].anchors;
-        for (a, b) in anchors.iter().zip(anchors.iter().cycle().skip(1)) {
-            assert!((a.p.distance(b.p) - 24.0).abs() < 1e-9, "{command}: {a:?} to {b:?}");
+    for align in [false, true] {
+        s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": align})).unwrap();
+        for (command, params) in [
+            ("shape.polygon", json!({"cx": 100, "cy": 100, "sides": 5, "edgeLength": 24})),
+            ("shape.star", json!({"cx": 200, "cy": 200, "points": 6, "radius1": 30, "radius2": 10, "edgeLength": 24})),
+        ] {
+            let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+            let (path, live) = node_path(&s, id);
+            let anchors = &path.subpaths[0].anchors;
+            for (a, b) in anchors.iter().zip(anchors.iter().cycle().skip(1)) {
+                assert!((a.p.distance(b.p) - 24.0).abs() < 1e-9, "{command} with pixel alignment {align}: {a:?} to {b:?}");
+            }
+            if let Some(LiveShape::Star { r1, r2, .. }) = live {
+                assert!((r1 / r2 - 3.0).abs() < 1e-9);
+            }
+            assert!(!s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned);
+            assert!(s.execute(command, &json!({"cx": 0, "cy": 0, "edgeLength": 0})).is_err());
         }
-        if let Some(LiveShape::Star { r1, r2, .. }) = live {
-            assert!((r1 / r2 - 3.0).abs() < 1e-9);
-        }
-        assert!(s.execute(command, &json!({"cx": 0, "cy": 0, "edgeLength": 0})).is_err());
     }
 }
 

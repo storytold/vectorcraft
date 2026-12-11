@@ -194,17 +194,17 @@ pub(crate) fn insert_look(s: &mut Session, label: &str, kind: NodeKind, look: Ne
 
 /// Insert a new object at the top of the insertion parent with the current paint and new-art
 /// template, made turned by a `rotation` param (degrees, clockwise on the page), and select it:
-/// its bounding box turns with it, as after the Rotate tool.
-fn add_art_turned(s: &mut Session, label: &str, kind: NodeKind, rotation: f64) -> Result<Value> {
+/// its bounding box turns with it, as after the Rotate tool. With `align`, respect the document's
+/// Align New Objects to Pixel Grid setting.
+fn add_art_turned(s: &mut Session, label: &str, kind: NodeKind, rotation: f64, align: bool) -> Result<Value> {
     let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
-    insert_look_turned(s, label, kind, look, None, true, bbox_turn(rotation), true)
+    insert_look_turned(s, label, kind, look, None, true, bbox_turn(rotation), align)
 }
 
 /// [`add_art`] for an object whose geometry must stay where it was computed: it is not
 /// pixel-aligned, even while the document's Align New Objects to Pixel Grid is on.
 fn add_art_unaligned(s: &mut Session, label: &str, kind: NodeKind) -> Result<Value> {
-    let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
-    insert_look_turned(s, label, kind, look, None, true, 0.0, false)
+    add_art_turned(s, label, kind, 0.0, false)
 }
 
 /// The bounding-box angle (counter-clockwise, as `Node::bbox_angle` and the Rotate tool keep it)
@@ -434,7 +434,7 @@ fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
         xf: rect_transform(r, p, "shape.rectangle")?,
     };
     let label = if radius > 0.0 { "Rounded Rectangle" } else { "Rectangle" };
-    add_art_turned(s, label, path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0))
+    add_art_turned(s, label, path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0), true)
 }
 
 /// The most anchors `shape.ellipse` draws, as many as a polygon's sides.
@@ -455,10 +455,10 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
     if x != 4 {
         // Another count is a plain path: a live ellipse always has 4 anchors.
         let path = shapes::ellipse_with_anchors(Rect::new(0.0, 0.0, r.width(), r.height()), x as u32).transformed(xf);
-        return add_art_turned(s, "Ellipse", path_kind(path, None), rotation);
+        return add_art_turned(s, "Ellipse", path_kind(path, None), rotation, true);
     }
     let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf };
-    add_art_turned(s, "Ellipse", path_kind(live.to_path(), Some(live)), rotation)
+    add_art_turned(s, "Ellipse", path_kind(live.to_path(), Some(live)), rotation, true)
 }
 
 /// A live ellipse whose edge passes through two or three points: `points`, or the two or three
@@ -653,7 +653,8 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
     let c = Point::new(f64_req(p, "cx", C)?, f64_req(p, "cy", C)?);
     check_numbers(p, &["rotation"], C)?;
     let sides = count_or(p, "sides", 6, C)?.clamp(3, 1000) as u32;
-    let r = match edge_length(p, C)? {
+    let edge = edge_length(p, C)?;
+    let r = match edge {
         Some(edge) => {
             check_numbers(p, &["radius"], C)?;
             edge / (2.0 * (std::f64::consts::PI / f64::from(sides)).sin())
@@ -666,7 +667,7 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
     let rot = f64_or(p, "rotation", 0.0);
     let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
     let live = LiveShape::Polygon { radius: r, sides, xf, radii: vec![], kinds: vec![], radii_relative: false };
-    add_art_turned(s, "Polygon", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot))
+    add_art_turned(s, "Polygon", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot), edge.is_none())
 }
 
 fn star(s: &mut Session, p: &Value) -> Result<Value> {
@@ -696,7 +697,7 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
     let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
     // The star stays live: its point count and ratio can change later (`object.setLiveShape`).
     let live = LiveShape::Star { r1, r2, points: n, xf, radii: vec![], kinds: vec![], radii_relative: false };
-    add_art_turned(s, "Star", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot))
+    add_art_turned(s, "Star", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot), edge.is_none())
 }
 
 fn line(s: &mut Session, p: &Value) -> Result<Value> {
@@ -735,7 +736,7 @@ fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
         let c = c.to_vec2();
         path.transformed(Affine::translate(c) * craft_geom::rotate_deg(rotation) * Affine::translate(-c))
     };
-    add_art_turned(s, "Spiral", path_kind(path, None), constrained_turn(s, rotation))
+    add_art_turned(s, "Spiral", path_kind(path, None), constrained_turn(s, rotation), true)
 }
 
 fn arc(s: &mut Session, p: &Value) -> Result<Value> {
