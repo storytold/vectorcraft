@@ -734,6 +734,7 @@ impl Renderer {
                         && plain_image(image, im, &region.0)
                     {
                         let im = f.doc.shown_image(image, im);
+                        self.stacked = self.stack_of(f, image);
                         self.draw_image_in(ctx, f, &im, Some(&region), images::image_tint(f.doc, image, f.ink), image.extras().pixelated);
                         self.stats.drawn += 1;
                         return;
@@ -785,6 +786,7 @@ impl Renderer {
             }
             NodeKind::Text(t) => self.draw_text(ctx, f, n, t),
             NodeKind::Image(im) if !n.is_distorted_image() => {
+                self.stacked = self.stack_of(f, n);
                 self.draw_image_in(ctx, f, &f.doc.shown_image(n, im), None, images::image_tint(f.doc, n, f.ink), n.extras().pixelated);
                 // Crossed by the node's own link: a color mask's copy of the image has none.
                 self.cross_linked_image(ctx, f, n);

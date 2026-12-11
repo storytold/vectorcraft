@@ -185,6 +185,10 @@ pub struct FrameStats {
     /// functions), which this renderer doesn't see. A view that measured what changed through the
     /// renderer ([`crate::Renderer::changed`]) made the art then, and draws it with none made.
     pub three_d_built: usize,
+    /// The images of stacks of colorized images on one pixel grid ([`crate::Renderer::stack_of`])
+    /// the frame drew each on its own, the art below showing between them, because making the
+    /// stack's pixels was past the frame's budget for it: a frame drawn after makes them.
+    pub stacks_deferred: usize,
     pub micros: u64,
 }
 

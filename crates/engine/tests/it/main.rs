@@ -14,6 +14,7 @@ mod artboard_click;
 mod beyond_canvas;
 mod blend_render_consistency;
 mod clear_commands;
+mod cmd_drag_snapping;
 mod compound_attributes;
 mod copy_direct_selection;
 mod delete_path_pieces;

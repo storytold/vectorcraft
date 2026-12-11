@@ -546,11 +546,10 @@ fn duplicate_artboard_and_alt_drag_copy_artwork_larger_than_artboard() {
     assert!(!alt_copies.contains(&bg_id) && !alt_copies.contains(&banner_id));
     s.execute("edit.undo", &json!({})).unwrap();
 
-    // 3. Move artboard with Artboard tool / command (artboard.move with moveArt: true).
-    // Under strict containment (#890 / #1295), overhanging art stays behind during plain move.
+    // 3. Move artboard with Artboard tool / command (artboard.move with moveArt: true): the move
+    // takes the overhanging art the copy takes (#1295).
     let moved = s.execute("artboard.move", &json!({"index": 0, "dx": 200, "dy": 100, "moveArt": true})).unwrap();
-    let moved_ids = ids(&moved["moved"]);
-    assert_eq!(moved_ids.len(), 0, "move leaves overhanging artwork behind: {moved_ids:?}");
+    assert_eq!(ids(&moved["moved"]), vec![bg_id, banner_id], "the move takes the overhanging artwork");
 }
 
 /// New Artboard and Artboard Options trim the name they are given, as the Artboards panel's rename

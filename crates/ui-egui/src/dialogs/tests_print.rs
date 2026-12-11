@@ -269,6 +269,48 @@ fn done_keeps_the_settings_without_printing_and_bad_settings_keep_the_dialog() {
 }
 
 #[test]
+fn a_document_never_set_up_opens_print_on_the_paper_kept_last() {
+    let (mut app, _) = app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    // 100 × 150 mm, and a copy count, which stays with the document.
+    set(&mut app, "media", json!("custom"));
+    set(&mut app, "width", json!(283.4646));
+    set(&mut app, "height", json!(425.1969));
+    set(&mut app, "copies", json!(3));
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    let kept = app.session.prefs.last_print_paper.clone();
+    // Asking for the settings keeps nothing.
+    app.session.prefs.last_print_paper.clear();
+    app.run("print.setup", json!({})).unwrap();
+    assert!(app.session.prefs.last_print_paper.is_empty());
+    app.session.prefs.last_print_paper = kept.clone();
+
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    assert!(app.session.active().unwrap().doc.print_setup.is_none());
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "custom", "the custom paper comes back: {f}");
+    let near = |k: &str, pt: f64| f[k].as_f64().is_some_and(|v| (v - pt).abs() < 1e-3);
+    assert!(near("width", 283.4646) && near("height", 425.1969), "{f}");
+    assert_eq!(f["copies"], 1, "only the paper is carried to another document");
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert_eq!(app.session.prefs.last_print_paper, kept, "the same paper is kept");
+
+    // A kept paper that no longer reads (narrower than 72 pt) leaves the defaults.
+    app.session.prefs.last_print_paper.insert("width".into(), json!(5.0));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    let default = serde_json::to_value(vectorcraft_pdf::PrintSettings::default()).unwrap();
+    assert_eq!(fields(&app)["media"], default["media"]);
+}
+
+#[test]
 fn print_does_not_send_or_update_the_other_drawing() {
     let (mut app, jobs) = app();
     app.run("file.new", json!({"width": 180, "height": 100, "name": "Other drawing"})).unwrap();

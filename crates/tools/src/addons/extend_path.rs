@@ -6,9 +6,9 @@
 //! end, the length snaps to none.
 
 use craft_geom::{Point, SubPath};
+use craft_pathops::addons::pathtools::{ExtendMode, extend_length_to, extend_open};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_pathops::addons::pathtools::{ExtendMode, extend_length_to, extend_open};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
