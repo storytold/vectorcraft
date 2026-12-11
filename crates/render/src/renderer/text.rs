@@ -283,20 +283,7 @@ impl Renderer {
                 }
             }
         }
-        let original_colours = if g.colours.is_empty() {
-            None
-        } else {
-            // The foreground of a COLR glyph comes from the original run so its ink is
-            // separated once along with the glyph's font palette.
-            f.unseparated.and_then(|doc| unseparated_text(doc, n.id)).filter(|original| original.runs.len() == t.runs.len()).map(|original| {
-                let mut source = t.clone();
-                for (run, raw) in source.runs.iter_mut().zip(&original.runs) {
-                    run.style.fill.clone_from(&raw.style.fill);
-                    run.style.stroke.clone_from(&raw.style.stroke);
-                }
-                text_geom_snapped(&source, f.text_snap(t)).colours
-            })
-        };
+        let original_colours = separation_glyph_colours(f, n, t, g);
         let colours = original_colours.as_ref().unwrap_or(&g.colours);
         for (i, run) in t.runs.iter().enumerate() {
             // Colour bitmap glyphs paint themselves: the run's fill and stroke don't.
@@ -767,6 +754,24 @@ fn edge_pixel(p: vello_cpu::color::PremulRgba8, c: u8, m: TypeAntiAlias) -> vell
     let scale = |v: u8| ((u32::from(v) * to + c / 2) / c).min(255) as u8;
     let a = scale(p.a);
     vello_cpu::color::PremulRgba8 { r: scale(p.r).min(a), g: scale(p.g).min(a), b: scale(p.b).min(a), a }
+}
+
+/// The foreground of a COLR glyph comes from the original run. Its ink is
+/// separated once along with the glyph's font palette.
+fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom) -> Option<Vec<(usize, Arc<Node>)>> {
+    if g.colours.is_empty() {
+        return None;
+    }
+    let original = unseparated_text(f.unseparated?, node.id)?;
+    if original.runs.len() != t.runs.len() {
+        return None;
+    }
+    let mut source = t.clone();
+    for (run, raw) in source.runs.iter_mut().zip(&original.runs) {
+        run.style.fill.clone_from(&raw.style.fill);
+        run.style.stroke.clone_from(&raw.style.stroke);
+    }
+    Some(text_geom_snapped(&source, f.text_snap(t)).colours)
 }
 
 /// Resolve the source text's paints before a symbol instance or pattern tile is prepared.

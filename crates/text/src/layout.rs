@@ -461,12 +461,7 @@ impl Ctx<'_> {
             _ => None,
         };
         let st = self.style_at(g.byte);
-        let foreground = match &st.fill {
-            vectorcraft_doc::color::Paint::Solid { color, swatch, tint } => {
-                crate::colr::Foreground { color: *color, link: swatch.as_deref().map(|name| (name, *tint)) }
-            }
-            _ => crate::colr::Foreground::from(vectorcraft_doc::color::Color::BLACK),
-        };
+        let foreground = crate::colr::Foreground::from_paint(&st.fill);
         let stroke = colour_of(&st.stroke).filter(|_| st.has_stroke());
         let (colour, image) = match (!plain).then(|| self.db.glyph_colour(&g.face, g.gid, foreground, stroke)).flatten() {
             Some(crate::colr::ColourContent::Art(art)) => (Some(art), None),

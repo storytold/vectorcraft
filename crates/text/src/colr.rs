@@ -63,6 +63,15 @@ pub(crate) struct Foreground<'a> {
     pub(crate) link: Option<(&'a str, f32)>,
 }
 
+impl<'a> Foreground<'a> {
+    pub(crate) fn from_paint(paint: &'a Paint) -> Self {
+        match paint {
+            Paint::Solid { color, swatch, tint } => Self { color: *color, link: swatch.as_deref().map(|name| (name, *tint)) },
+            _ => Self::from(Color::BLACK),
+        }
+    }
+}
+
 impl From<Color> for Foreground<'_> {
     fn from(color: Color) -> Self {
         Self { color, link: None }

@@ -361,19 +361,7 @@ impl Renderer {
                 self.stats = stats;
                 drawn
             });
-            let visibility = blended_editor_marks.get().then(|| {
-                [0, 255].map(|value| {
-                    // In these two passes the ordinary artwork is identical. The difference
-                    // follows a mark through group transparency, clipping, and later paint.
-                    let probe = Frame { editor_probe: Some(value), editor_marks: None, blended_editor_marks: None, ..frame };
-                    let mut renderer = Renderer::new();
-                    renderer.hairline = self.hairline;
-                    renderer.draft_three_d(opts.three_d_draft);
-                    let _crossed = renderer.cross_placed(&probe);
-                    renderer.begin_frame();
-                    renderer.draw_frame::<Vec<u8>>(&probe, w, h)
-                })
-            });
+            let visibility = blended_editor_marks.get().then(|| self.editor_visibility(&frame, w, h));
             proof::post(bytes, opts, doc, reference.as_deref(), visibility.as_ref());
             if frame.editor_marks.is_some()
                 && let Some(bg) = opts.background
@@ -385,6 +373,20 @@ impl Renderer {
         self.stats.symbol_art = symbols.art_measured();
         self.stats.micros = now().saturating_sub(start);
         Rendered { width: w as u32, height: h as u32, pixels }
+    }
+
+    /// In both visibility passes the ordinary artwork is identical. Their difference
+    /// follows marks through group transparency, clipping, and later paint.
+    fn editor_visibility(&self, frame: &Frame, w: u16, h: u16) -> [Vec<u8>; 2] {
+        [0, 255].map(|value| {
+            let probe = Frame { editor_probe: Some(value), editor_marks: None, blended_editor_marks: None, ..*frame };
+            let mut renderer = Renderer::new();
+            renderer.hairline = self.hairline;
+            renderer.draft_three_d(frame.opts.three_d_draft);
+            let _crossed = renderer.cross_placed(&probe);
+            renderer.begin_frame();
+            renderer.draw_frame(&probe, w, h)
+        })
     }
 
     /// Limit the pixels each frame reads making the pixels of stacked colorized images (and
