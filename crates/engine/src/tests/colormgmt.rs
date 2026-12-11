@@ -280,6 +280,119 @@ fn rgb_cmyk_converts_an_rgb_spot_definition() {
     assert!(plates["plates"].as_array().unwrap().iter().any(|p| p["name"] == "Spot RGB" && p["spot"] == true), "{plates}");
 }
 
+/// The fill color of the first leaf object in the subtree of `id`, the object a paste or place
+/// reply names.
+fn leaf_fill(s: &Session, id: &Value) -> Color {
+    let id = NodeId(id.as_u64().unwrap());
+    let mut out = None;
+    s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+        if out.is_none() && n.children().is_none() {
+            out = n.appearance.fill_paint().color();
+        }
+    });
+    out.unwrap()
+}
+
+/// Paste and a drop from an RGB document into a document in CMYK mode bring RGB colors in as CMYK,
+/// as Document Color Mode converts them: a plain fill, each gradient stop, a global swatch and
+/// a tint of it (both linked to the converted swatch). A spot color defined in Lab keeps its Lab
+/// definition.
+#[test]
+fn paste_into_a_cmyk_document_converts_rgb_colors() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut s, [plain, grad, _, filled, stroked, spot]) = reusable_paints_document();
+    let old_plain = fill_of(&s, plain).color().unwrap();
+    let Paint::Gradient(old_grad) = fill_of(&s, grad) else { panic!("not a gradient") };
+    let old_shared = s.doc().unwrap().doc.swatch("Shared").unwrap().paint.color().unwrap();
+    let old_spot = fill_of(&s, spot);
+    let source = s.documents()[0].uid;
+    s.execute("select.set", &json!({"ids": [plain.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    let r = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(leaf_fill(&s, &r["ids"][0]), to_cmyk(old_plain));
+    let drop = |s: &mut Session, id: NodeId| {
+        let r = s.execute("edit.dropSelection", &json!({"sourceDocument": source, "ids": [id.0], "grab": [5, 5], "at": [50, 50]})).unwrap();
+        NodeId(r["ids"][0].as_u64().unwrap())
+    };
+    let g = drop(&mut s, grad);
+    let Paint::Gradient(new_grad) = fill_of(&s, g) else { panic!("not a gradient") };
+    let stops = |g: &vectorcraft_color::GradientPaint| g.gradient.stops.iter().map(|st| st.color).collect::<Vec<_>>();
+    assert_eq!(stops(&new_grad), stops(&old_grad).into_iter().map(to_cmyk).collect::<Vec<_>>());
+    let shared = to_cmyk(old_shared);
+    let f = drop(&mut s, filled);
+    assert_eq!(fill_of(&s, f), Paint::Solid { color: shared, swatch: Some("Shared".into()), tint: 1.0 });
+    assert_eq!(s.doc().unwrap().doc.swatch("Shared").unwrap().paint.color(), Some(shared));
+    let t = drop(&mut s, stroked);
+    let stroke = s.doc().unwrap().doc.node(t).unwrap().appearance.stroke_paint();
+    assert_eq!(stroke, Paint::Solid { color: shared.tinted(0.5), swatch: Some("Shared".into()), tint: 0.5 });
+    let p = drop(&mut s, spot);
+    assert_eq!(fill_of(&s, p), old_spot, "the spot color keeps its Lab definition");
+}
+
+/// Objects pasted back into the CMYK document they were copied from keep an RGB color they hold,
+/// and a paste into an RGB document keeps RGB colors.
+#[test]
+fn paste_keeps_rgb_in_its_own_document_and_in_rgb_documents() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    let id = rect(&mut s, 0.0, 0.0, 10.0, 10.0, json!("#000000"));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#3366cc", "keepModel": true})).unwrap();
+    let blue = Color::from_hex("#3366cc").unwrap();
+    assert_eq!(fill_of(&s, id).color(), Some(blue));
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let r = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(leaf_fill(&s, &r["ids"][0]), blue, "back in its own document");
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let r = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(leaf_fill(&s, &r["ids"][0]), blue, "in an RGB document");
+}
+
+/// Swatch conflicts are listed as the paste brings the swatches: an RGB global swatch pasted into
+/// a CMYK document whose swatch of that name holds its CMYK conversion is no conflict.
+#[test]
+fn swatch_conflicts_compare_the_cmyk_colors_a_paste_brings() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut s, [.., filled, _, _]) = reusable_paints_document();
+    let old_shared = s.doc().unwrap().doc.swatch("Shared").unwrap().paint.color().unwrap();
+    s.execute("select.set", &json!({"ids": [filled.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Shared", "color": to_cmyk(old_shared), "global": true})).unwrap();
+    assert_eq!(s.execute("clipboard.conflicts", &json!({})).unwrap()["swatches"], json!([]));
+    // A swatch of that name with another color still conflicts.
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Shared", "color": {"c": 10, "m": 0, "y": 0, "k": 0}, "global": true})).unwrap();
+    assert_eq!(s.execute("clipboard.conflicts", &json!({})).unwrap()["swatches"].as_array().map(Vec::len), Some(1));
+}
+
+/// Placing an SVG file or a library graphic into a document in CMYK mode brings its RGB colors in
+/// as CMYK; in an RGB document they stay RGB.
+#[test]
+fn place_into_a_cmyk_document_converts_rgb_colors() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#3366cc"/></svg>"##;
+    let place = json!({"name": "blue.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    let blue = Color::from_hex("#3366cc").unwrap();
+    let mut s = session();
+    let red = rect(&mut s, 0.0, 0.0, 10.0, 10.0, json!("#cc3322"));
+    s.execute("select.set", &json!({"ids": [red.0]})).unwrap();
+    let item = s.execute("library.add", &json!({"kind": "graphic"})).unwrap()["id"].clone();
+    let r = s.execute("file.place", &place).unwrap();
+    assert_eq!(leaf_fill(&s, &r["ids"][0]), blue, "an RGB document keeps RGB");
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    let r = s.execute("file.place", &place).unwrap();
+    assert_eq!(leaf_fill(&s, &r["ids"][0]), to_cmyk(blue));
+    let r = s.execute("library.use", &json!({"kind": "graphic", "item": item})).unwrap();
+    assert_eq!(leaf_fill(&s, &r["ids"][0]), to_cmyk(Color::from_hex("#cc3322").unwrap()));
+}
+
 #[test]
 fn gamut_check_flags_unprintable_colours() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1198,7 +1311,7 @@ fn pdf_cmyk_document_writes_device_cmyk() {
     s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
     let pdf = pdf_text(&s.doc().unwrap().doc);
     assert!(has_cmyk_op(&pdf), "CMYK colours are written with the DeviceCMYK `k` operator");
-    // RGB colours pasted into a CMYK document are separated on export.
+    // RGB colors left in a CMYK document (one set with keepModel) are separated on export.
     let mut s2 = session();
     rect(&mut s2, 0.0, 0.0, 10.0, 10.0, json!("#336699"));
     let mut d = (*s2.doc().unwrap().doc).clone();

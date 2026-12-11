@@ -1010,6 +1010,23 @@ pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, co
     convert_style_colors(d, conv);
 }
 
+/// The objects `nodes` placed from the file read as `src`, and the resources of `src` they bring
+/// (swatches, symbols, patterns, graphic styles, brushes, graph designs, text styles), with their
+/// RGB colors in CMYK when `d`, the document they go into, is in CMYK mode, as a paste brings them
+/// ([`paste_profiles`]). A tint of a global swatch is the converted swatch's color at its tint.
+/// Nothing changes in an RGB `d`. The layers of `src` are left as they are.
+pub(crate) fn place_colors(d: &vectorcraft_doc::Document, src: &mut vectorcraft_doc::Document, nodes: &mut [vectorcraft_doc::Node]) {
+    let Some(store) = super::paint::StoreIn::document(d) else { return };
+    let conv = |c: &Color| super::paint::stored_color(Some(&store), *c);
+    let layers = std::mem::take(&mut src.layers);
+    convert_art_and_style_colors(src, &conv);
+    src.layers = layers;
+    let bases = global_bases(src);
+    for n in nodes {
+        map_art_colors(n, &mut |c: &Color, link: proof::Link| mode_color(c, link, &bases, &conv));
+    }
+}
+
 /// The RGB and CMYK profiles the colors of `d` show through, by name: those it is assigned, else
 /// the working spaces. An assigned profile that is not available (removed since) is the working
 /// space, as the document draws through it ([`cms::for_document`]).
@@ -1163,7 +1180,10 @@ pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcra
 /// ([`paste_mismatches`]), its colors keep their numbers or convert from the source profile into
 /// the destination's with the working intent, as `choice` says for that model (default: the
 /// model's policy, [`PasteProfile::of`]). A source or destination profile that is not available
-/// keeps the numbers. `boards`: as [`paste_mismatches`].
+/// keeps the numbers. `boards`: as [`paste_mismatches`]. Unless `same_doc` (the objects go back
+/// into the document they were copied from), a CMYK `d` then takes their RGB colors in CMYK through
+/// its own color settings ([`super::paint::stored_color`]), as a paint command stores an RGB color
+/// there; Gray, Lab, CMYK and spot definitions in Lab keep their models.
 /// → the converted clipboard (`None` when nothing converts; its resources paste as another
 /// document's) and a line for each mismatched model (`{model, clipboard, document, choice}`).
 pub(crate) fn paste_profiles(
@@ -1171,6 +1191,7 @@ pub(crate) fn paste_profiles(
     d: &vectorcraft_doc::Document,
     choice: Option<PasteChoice>,
     boards: bool,
+    same_doc: bool,
 ) -> (Option<super::clipboard::Clipboard>, Vec<Value>) {
     let mismatches = paste_mismatches(clip, d, boards);
     let mut report = Vec::new();
@@ -1191,17 +1212,21 @@ pub(crate) fn paste_profiles(
         }
         report.push(line);
     }
-    if !rgb_on && !cmyk_on {
+    // Into another document in CMYK mode, RGB colors become CMYK as a paint command stores them.
+    let store = if same_doc { None } else { super::paint::StoreIn::document(d) };
+    if !rgb_on && !cmyk_on && store.is_none() {
         return (None, report);
     }
-    let Some([from_rgb, from_cmyk]) = &clip.source_profiles else { return (None, report) };
-    let source = cms::for_document(Some(from_rgb), Some(from_cmyk));
+    let source = clip.source_profiles.as_ref().map(|[from_rgb, from_cmyk]| cms::for_document(Some(from_rgb), Some(from_cmyk)));
     let dest = doc_cms(d);
     let intent = cms::working_settings().intent;
-    let conv = |c: &Color| match c {
-        Color::Rgb { .. } if rgb_on => source.convert_into(&dest, c, intent),
-        Color::Cmyk { .. } if cmyk_on => source.convert_into(&dest, c, intent),
-        _ => *c,
+    let conv = |c: &Color| {
+        let c = match (c, &source) {
+            (Color::Rgb { .. }, Some(from)) if rgb_on => from.convert_into(&dest, c, intent),
+            (Color::Cmyk { .. }, Some(from)) if cmyk_on => from.convert_into(&dest, c, intent),
+            _ => *c,
+        };
+        super::paint::stored_color(store.as_ref(), c)
     };
     let mut converted = clip.with_colors(&conv);
     // Converted colors are not the source document's own: its resources of the same names are

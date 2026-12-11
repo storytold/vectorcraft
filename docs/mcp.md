@@ -2333,7 +2333,12 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   drag between documents, and offers only Preserve Numbers for a model that can't convert. A question about both
   models has a choice for each, each starting on its model's policy. When the profiles a paste brings or the swatch
   conflicts it raises change while the paste question or Swatch Conflict is open, OK asks again about them. New from
-  Template and File › Revert follow the policies without asking.
+  Template and File › Revert follow the policies without asking. Pasted, dropped or placed into a document in CMYK
+  mode (the paste commands, `edit.dropSelection`, a library graphic through `library.use` and a vector file through
+  `file.place`), RGB colors become CMYK through that document's color settings, as Document Color Mode converts them:
+  fills, strokes, gradient stops and the swatches, symbols, patterns, styles and brushes they bring, a tint of a global
+  swatch at its tint. Gray, Lab and spot colors defined in Lab keep their models, and `clipboard.conflicts` compares
+  the converted swatches. Objects pasted back into the document they were copied from keep their colors.
 
 Not remembered: the document, anything else. Nothing is read or written when
 `VECTORCRAFT_NO_PREFS` is set, and a server confined with `--automation-read-root` or
