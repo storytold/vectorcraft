@@ -2266,6 +2266,37 @@ fn handle_drag_scales() {
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 300.0, 300.0)), vec![Action::Commit]);
 }
 
+/// At Selection & Anchor Display › Size 7 the canvas draws the box's handles 12 points square, so a
+/// press 5.5 screen points out from a corner handle's centre along each axis, on the drawn square,
+/// scales the selection at any zoom. At the default Size the handle is drawn 8 points square and
+/// the same press turns the selection from the rotate zone.
+#[test]
+fn a_press_on_a_large_handles_outer_rim_scales() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    for zoom in [1.0, 2.0] {
+        let rim = 200.0 + 5.5 / zoom;
+        let base = ToolContext { zoom, ..cx(&d, &s, &p) };
+        let mut t = SelectionTool::default();
+        assert_eq!(t.pointer(&base, &ev(PointerKind::Down, rim, rim)), vec![Action::Begin("Rotate".into())], "{zoom}");
+        let large = ToolContext { anchor_size: 7, ..base };
+        assert!(crate::select::bbox_handle_at(&large, Point::new(rim, rim)), "{zoom}");
+        let mut t = SelectionTool::default();
+        assert_eq!(t.cursor(&large, Point::new(rim, rim), Mods::default()), Cursor::ResizeNwSe, "{zoom}");
+        assert_eq!(t.pointer(&large, &ev(PointerKind::Down, rim, rim)), vec![Action::Begin("Scale".into())], "{zoom}");
+    }
+    // The drawn square stays square to the screen in a view turned 45°: a press 5.5 screen points
+    // right of and below the corner handle's centre, 7.8 pt along the box's own axes, scales.
+    let screen = turned_view(45.0);
+    let f = screen.unwrap_or_else(|| panic!("a turned view"));
+    let turned = ToolContext { screen, anchor_size: 7, ..cx(&d, &s, &p) };
+    let rim = Point::new(200.0, 200.0) + f.right * 5.5 + f.down * 5.5;
+    let mut t = SelectionTool::default();
+    assert_eq!(t.pointer(&turned, &ev(PointerKind::Down, rim.x, rim.y)), vec![Action::Begin("Scale".into())]);
+}
+
 #[test]
 fn backquote_move_uses_release_state_and_one_commit() {
     let (d, id) = doc_with_rect();
