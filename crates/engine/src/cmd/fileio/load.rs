@@ -1297,7 +1297,9 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// PNG keeps its gray or RGB samples at 8 or 16 bits, and the gray or RGB ICC profile they are in;
 /// other samples become 8-bit RGBA. A PSD/PSB composite's stored image keeps its imported
 /// clipping path ([`image_clip`]), and a PNG or TIFF that keeps such a path (as Unembed writes
-/// it) is read with that path. A `.pcraft` document is read by [`super::pcraftread::image`].
+/// it) is read with that path. An opaque RGB TIFF can recover transparency from a single
+/// Photoshop layer when that layer reproduces its stored composite over white.
+/// A `.pcraft` document is read by [`super::pcraftread::image`].
 pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
     if super::pcraftread::is_pcraft(bytes) {
         return super::pcraftread::image(bytes);
@@ -1390,7 +1392,19 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
                 if pixels.saturating_mul(per_pixel) > MAX_RASTER_ALLOC || pixels * 4 > MAX_RASTER_ALLOC {
                     return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
                 }
-                let (img, profile) = vectorcraft_doc::decode::decode_image(kind, bytes, MAX_RASTER_ALLOC).map_err(err)?;
+                let (img, profile) = if f.id == "tiff" {
+                    let ((img, profile), photoshop) =
+                        vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+                    let restored = match (&img, photoshop.as_ref()) {
+                        (image::DynamicImage::ImageRgb8(flat), Some(photoshop)) => {
+                            psdread::tiff_layer_transparency(flat, &photoshop.layers, photoshop.image_resources.as_deref(), MAX_RASTER_ALLOC)
+                        }
+                        _ => None,
+                    };
+                    (restored.map_or(img, image::DynamicImage::ImageRgba8), profile)
+                } else {
+                    vectorcraft_doc::decode::decode_image(kind, bytes, MAX_RASTER_ALLOC).map_err(err)?
+                };
                 // A profile the decoder can't read leaves the image without one. A TIFF's profile is
                 // read by the TIFF reader, as before.
                 icc = match f.id {
