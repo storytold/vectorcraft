@@ -670,6 +670,11 @@ impl DocState {
     /// (`points`, see [`Session::fill_mesh_points`]): a mesh among them counts with the colors of
     /// its picked points instead of its fill.
     fn proxy_mixed_with(&self, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -> (bool, bool) {
+        self.paints_differ(item, points, same_in_proxy)
+    }
+
+    /// [`DocState::proxy_mixed_with`], with `same` telling which paints do not differ.
+    fn paints_differ(&self, item: Option<usize>, points: &[(NodeId, Vec<usize>)], same: fn(&Paint, &Paint) -> bool) -> (bool, bool) {
         if self.selection.is_empty() {
             return (false, false);
         }
@@ -708,7 +713,7 @@ impl DocState {
                 c => c.into_iter().map(Paint::solid).collect(),
             });
             let Some(p0) = paints.next() else { return false };
-            paints.any(|p| !same_in_proxy(&p0, &p))
+            paints.any(|p| !same(&p0, &p))
         };
         (differ(false), differ(true))
     }
@@ -781,18 +786,21 @@ impl Session {
     }
 
     /// Whether the fill proxy (the stroke proxy, with `stroke`) shows the paint of everything that a
-    /// fill (stroke) command naming no objects would paint: the selected objects' paints do not
-    /// differ ([`Session::proxy_mixed`]), no characters are selected with the Type tool, and each
+    /// fill (stroke) command naming no objects would paint: the selected objects have one paint,
+    /// swatch link and tint included, no characters are selected with the Type tool, and each
     /// selected type object has one paint, since the proxy shows its first run's.
     pub fn proxy_shows_all(&self, stroke: bool) -> bool {
         if self.tool_paints(stroke) {
             return true;
         }
-        let mixed = self.proxy_mixed();
-        if (if stroke { mixed.1 } else { mixed.0 }) || super::textedit::selected_range(self).is_some_and(|(_, a, b)| a != b) {
+        if super::textedit::selected_range(self).is_some_and(|(_, a, b)| a != b) {
             return false;
         }
         let Some(st) = self.active().filter(|st| st.selection.symbol_part.is_none()) else { return true };
+        let (fills, strokes) = st.paints_differ(self.appearance_item(), &self.fill_mesh_points(), |a, b| a == b);
+        if if stroke { strokes } else { fills } {
+            return false;
+        }
         // An active Appearance row stands for the rows equal to it, not for characters.
         let first = st.selection.objects.first().and_then(|id| st.doc.node(*id));
         if first.is_some_and(|n| n.appearance.item_of_kind(self.appearance_item(), !stroke).is_some()) {
@@ -805,7 +813,7 @@ impl Session {
         leaves.iter().all(|n| match &n.kind {
             NodeKind::Text(t) => {
                 let mut paints = t.runs.iter().map(|r| if stroke { &r.style.stroke } else { &r.style.fill });
-                paints.next().is_none_or(|first| paints.all(|p| same_in_proxy(first, p)))
+                paints.next().is_none_or(|first| paints.all(|p| p == first))
             }
             _ => true,
         })

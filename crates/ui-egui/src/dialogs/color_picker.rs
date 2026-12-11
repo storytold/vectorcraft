@@ -154,7 +154,8 @@ impl Open {
             (Unchanged::Paint(paint), target) => {
                 let stroke = matches!(target, Target::Stroke { .. });
                 let (fill, line) = app.session.proxy_paints();
-                (if stroke { line } else { fill }) == *paint && app.session.proxy_shows_all(stroke)
+                let shown = if stroke { line } else { fill };
+                (shown == *paint || shown == current_paint(app, paint)) && app.session.proxy_shows_all(stroke)
             }
             (Unchanged::Keep(color), Target::Artboard { index, .. }) => app
                 .session
@@ -802,16 +803,14 @@ fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
     open.preview.run(app, true, label, cmd, &params);
 }
 
-/// The params that give a fill or stroke `paint`, a solid one: its swatch link and tint while the
-/// document has that swatch, else its color in its own model.
-fn solid_params(app: &VectorcraftApp, paint: &Paint) -> Value {
-    let linked = match paint {
-        Paint::Solid { swatch: Some(name), .. } => app.session.active().is_some_and(|st| st.doc.swatch_link(name).is_some()),
-        _ => true,
-    };
-    match paint.color().filter(|_| !linked) {
-        Some(color) => swatch_paint_params(&Paint::solid(color)),
-        None => swatch_paint_params(paint),
+/// The solid `paint` as the document has it now: in its swatch's current color while the document
+/// has that swatch, else its own color without the link.
+fn current_paint(app: &VectorcraftApp, paint: &Paint) -> Paint {
+    match paint {
+        Paint::Solid { color, swatch: Some(name), tint } => {
+            app.session.active().and_then(|st| st.doc.tint_paint(name, *tint)).unwrap_or_else(|| Paint::solid(*color))
+        }
+        _ => paint.clone(),
     }
 }
 
@@ -825,13 +824,14 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
         preview.clone().cancel(app);
         let keeps = open.target_unchanged(app);
         if let Unchanged::Paint(paint) = &open.unchanged {
+            let paint = current_paint(app, paint);
             // The selection or its paints are not the ones it opened on: they take the whole paint.
             if !keeps {
                 let cmd = if matches!(open.target, Target::Stroke { .. }) { "paint.setStroke" } else { "paint.setFill" };
-                preview.commit(app, cmd, solid_params(app, paint))?;
+                preview.commit(app, cmd, swatch_paint_params(&paint))?;
             }
             if let Some(c) = paint.color() {
-                crate::panels::color_guide::choose_linked_base(app, c, crate::panels::color_guide::paint_link(paint));
+                crate::panels::color_guide::choose_linked_base(app, c, crate::panels::color_guide::paint_link(&paint));
             }
             return Ok(());
         }

@@ -608,6 +608,52 @@ fn unchanged_picker_ok_gives_a_mixed_selection_the_whole_paint() {
     }
 }
 
+/// Objects of one color that differ in their swatch link or tint take the whole paint too.
+#[test]
+fn unchanged_picker_ok_links_an_object_of_the_same_color_to_the_swatch() {
+    let (mut app, ctx) = app_with_ink(false);
+    let a = app.session.doc().unwrap().selection.objects[0];
+    app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
+    let b = app.session.doc().unwrap().selection.objects[0];
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    for stroke in [false, true] {
+        app.run(set_cmd(stroke), json!({"ids": [a.0], "swatch": "Ink"})).unwrap();
+        app.run(set_cmd(stroke), json!({"ids": [b.0], "color": "#0066cc"})).unwrap();
+        let paint = paint_of(&app, stroke);
+        assert!(matches!(&paint, Paint::Solid { swatch: Some(n), .. } if n == "Ink"));
+        let before = undo_len(&app);
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        ok(&mut app, &ctx);
+        for id in [a, b] {
+            assert_eq!(app.session.doc().unwrap().doc.node(id).unwrap().appearance.paint_at(None, !stroke), Some(&paint));
+        }
+        assert_eq!(undo_len(&app), before + 1);
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        ok(&mut app, &ctx);
+        assert_eq!(undo_len(&app), before + 1, "both objects have the paint now");
+    }
+}
+
+/// When the swatch is edited while the picker is open, OK with the color unchanged keeps the fill
+/// in the swatch's new color, which becomes the Color Guide's base.
+#[test]
+fn unchanged_picker_ok_follows_a_swatch_edited_meanwhile() {
+    let (mut app, ctx) = app_with_ink(false);
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+    let opened = paint_of(&app, false);
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    app.run("swatch.edit", json!({"name": "Ink", "color": "#cc2200"})).unwrap();
+    let (edited, before) = (paint_of(&app, false), undo_len(&app));
+    assert_ne!(edited, opened);
+    ok(&mut app, &ctx);
+    assert_eq!(paint_of(&app, false), edited);
+    assert_eq!(undo_len(&app), before);
+    assert_eq!(app.ui.color_guide_base, edited.color());
+}
+
 #[test]
 fn unchanged_gradient_picker_ok_leaves_gradient_unchanged() {
     let (mut app, ctx) = app();
