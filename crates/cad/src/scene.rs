@@ -29,6 +29,8 @@ const NO_TRUE_COLOR: &str = "true colour needs DXF 2004 or later: colours are wr
 const NO_TRANSPARENCY: &str = "transparency needs DXF 2004 or later: transparent objects are written opaque";
 const NO_FILLS: &str = "DXF R12 has no fills: filled areas are written as their outlines";
 const NO_IMAGES: &str = "DXF R12 has no images: placed images are left out";
+const NO_UNITS: &str =
+    "DXF before 2000 records no drawing unit: an app that opens the file reads its numbers in the unit it assumes (VectorCraft assumes millimeters)";
 const IMAGES_OFF: &str = "placed images are left out (Include Placed Images is off)";
 const HATCHES_OFF: &str = "fill hatches are left out: filled areas are written as their outlines (Include Fill Hatches is off)";
 const WIDE_LINES: &str =
@@ -589,6 +591,9 @@ impl<'a> Scene<'a> {
         let limits = [0.0, 0.0, r.width() * self.k, r.height() * self.k];
         let one = (self.o.scale - 1.0).abs() < 1e-12;
         let insunits = if one { crate::insunits_code(self.o.unit).unwrap_or(0) } else { 0 };
+        if insunits != 0 && !self.o.version.r2000() {
+            self.warn(NO_UNITS);
+        }
         let drawing = Drawing {
             version: self.o.version.into(),
             layers: self.layers,
@@ -795,7 +800,7 @@ impl<'a> Scene<'a> {
             self.warn("opacity masks are left out");
         }
         let raster = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| raster(i.effects())) {
+        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::draws_effects(n, i) && raster(i.effects())) {
             self.warn("raster effects (shadows, glows, blurs, feathering) are left out");
         }
     }
@@ -974,7 +979,7 @@ impl<'a> Scene<'a> {
         }
         let several = bp.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() > 1;
         let normalized = (rule == FillRule::NonZero && several && !clean)
-            .then(|| vectorcraft_pathops::try_normalize(&PathData::from_bezpath(bp), rule).ok())
+            .then(|| craft_pathops::try_normalize(&PathData::from_bezpath(bp), rule).ok())
             .flatten()
             .map(|p| p.to_bezpath());
         let outline = normalized.as_ref().unwrap_or(bp);

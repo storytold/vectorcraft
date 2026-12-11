@@ -31,7 +31,7 @@ pub(crate) const MAC_LABELS: &[&str] =
     &["Settings", "Appearance", "Services", "Hide VectorCraft", "Hide Others", "Show All", "Minimize", "Zoom", "Bring All to Front"];
 
 /// The tooltip of a row that is not built yet.
-const TODO_TOOLTIP: &str = "Coming soon — tracked in the parity plan";
+pub(crate) const TODO_TOOLTIP: &str = "Coming soon — tracked in the parity plan";
 
 /// The menus as the frame reads them.
 #[derive(Default)]
@@ -129,11 +129,11 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     app.last_filters.last_id().hash(&mut h);
     app.file_dialog_open().hash(&mut h);
     // What a click on the canvas or a key no field takes changes without a command: the tool (a tool's key, a held
-    // Space), the panels shown (Tab), the open panel flyout and the dock workspace's identity and revision (panels
-    // shown, hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard
-    // (a selection tool's press on one), and a dialog opened or closed (Escape, Enter).
+    // Space), the panels shown (Tab), the open panel flyout and what the menus read from the dock (panels shown,
+    // hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard (a
+    // selection tool's press on one), and a dialog opened or closed (Escape, Enter).
     (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
-    (&app.ui.open_panel, std::sync::Arc::as_ptr(&app.ui.dock_workspace).addr(), app.ui.dock_workspace.revision()).hash(&mut h);
+    (&app.ui.open_panel, crate::panel_docking::menu_key(&app.ui)).hash(&mut h);
     app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
     (app.any_dialog_open(), recording_shortcut(app), app.ui.palette_open).hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
@@ -294,7 +294,7 @@ pub(crate) fn gate_lets(app: &VectorcraftApp, command: &CommandRef) -> bool {
     gate_open(&gate_state(app), command)
 }
 
-fn role(title: &str) -> MenuRole {
+pub(crate) fn role(title: &str) -> MenuRole {
     match title {
         "VectorCraft" => MenuRole::App,
         "File" => MenuRole::File,
@@ -404,6 +404,7 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
     };
     row_states(app, &rows, &mut states, &mut checks);
     crate::panels::panel_menu_states(app, &mut states);
+    toolbar_item_states(app, &mut states, &mut checks);
 
     app.menus.rows = Some(rows);
     app.menus.bar = MenuBar::new(menus);
@@ -538,6 +539,22 @@ fn row_states(app: &VectorcraftApp, rows: &CatalogRows, states: &mut CommandStat
         let command = CommandRef::new(c.id);
         if states.get(&command).is_none() {
             states.set(command.clone(), row_state(app, &command, c.label, checks));
+        }
+    }
+}
+
+/// The state of the menu bar's items that toolbars made with New Toolbar hold, where no row sets it: a "…" item with
+/// params of its own, whose button opens its dialog.
+fn toolbar_item_states(app: &VectorcraftApp, states: &mut CommandStates, checks: &mut Checks) {
+    if app.ui.custom_toolbars.iter().all(|bar| bar.commands.is_empty()) {
+        return;
+    }
+    let items = crate::custom_toolbars::items::menu_bar_items();
+    let held = app.ui.custom_toolbars.iter().flat_map(|bar| &bar.commands);
+    for item in held.filter_map(|id| items.find(id)).filter(|item| item.built()) {
+        let run = item.run();
+        if states.get(&run).is_none() {
+            states.set(run, row_state(app, &item.command, &item.label, checks));
         }
     }
 }

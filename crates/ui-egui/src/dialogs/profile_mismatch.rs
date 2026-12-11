@@ -160,6 +160,12 @@ pub(crate) fn ask_next(app: &mut VectorcraftApp) {
     }
 }
 
+/// Whether a file read from a path that `same` matches waits for its profile question, the one the
+/// dialog asks or one queued behind it.
+pub(crate) fn waits_for(app: &VectorcraftApp, same: impl Fn(&str) -> bool) -> bool {
+    app.pending_profile_open.iter().chain(&app.queued_profile_opens).any(|p| p.path.as_deref().is_some_and(&same))
+}
+
 /// The `profileChoice` the dialog's answer gives.
 fn open_choice(answer: ProfileAnswer) -> Result<ProfileChoice, String> {
     let (id, profile) = match answer.action {

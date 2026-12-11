@@ -600,8 +600,9 @@ fn a_pdf_opened_without_the_dialog_takes_the_pdf_text_preference() {
     io::open_document(&mut app, "one.pdf", &one, None, &json!({"textAs": "text"})).unwrap();
     opened(&mut app);
     assert_eq!(type_objects(&app), 1, "an open that gives textAs keeps it");
-    let p = import_pdf::with_preferred_text_as(&app, "one.ai", &one, serde_json::Value::Null);
-    assert!(p.is_null(), "a .ai file opens as it says: {p}");
+    io::open_document(&mut app, "one.ai", &one, None, &json!({})).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 1, "a .ai file opens as it says");
     // In the dialog too, a .ai file starts from Editable, and its choice is not kept for PDFs.
     assert!(import_pdf::offer(&mut app, "two.ai", &two_pages(false, None), None, None));
     assert_eq!(field(&app, "textAs"), "text", "a .ai file starts from Editable");
@@ -747,20 +748,106 @@ fn an_empty_password_keeps_a_place_linked() {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-empty-password");
     let path = dir.join("one.pdf").to_string_lossy().into_owned();
     std::fs::write(&path, text_pages(1)).unwrap();
-    for password in [json!(""), json!(null)] {
-        let mut p = json!({"path": path, "password": password});
-        import_pdf::place_with_preferred_text_as(&app, &mut p);
-        assert_eq!(p, json!({"path": path, "password": password}), "no textAs with password {password}");
-    }
-    let mut p = json!({"path": path, "password": "pw"});
+    // The preference goes as `textAsDefault`, which does not embed a linked page.
+    let mut p = json!({"path": path, "password": ""});
     import_pdf::place_with_preferred_text_as(&app, &mut p);
-    assert_eq!(p["textAs"], "outlines", "a password embeds the page");
+    assert_eq!(p, json!({"path": path, "password": "", "textAsDefault": "outlines"}));
+    for password in [json!(""), json!(null)] {
+        crate::place::run_for_user(&mut app, &json!({"path": path, "password": password})).unwrap();
+        opened(&mut app);
+        let st = app.session.active().unwrap();
+        let placed = st.doc.node(st.selection.objects[0]).unwrap();
+        assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked with password {password}: {:?}", placed.kind);
+    }
+}
 
-    crate::place::run_for_user(&mut app, &json!({"path": path, "password": ""})).unwrap();
+/// A PDF saved with an editor's copy of its art opens and is placed as its params say, as a `.ai`
+/// file is: the PDF Text preference would open it from its PDF content instead. The Import PDF
+/// dialog starts it from Editable, also once an encrypted one is unlocked, and keeps no choice for
+/// it in the preference.
+#[test]
+fn a_pdf_with_an_editors_copy_of_its_art_does_not_take_the_pdf_text_preference() {
+    let mut app = app();
+    set_pdf_text(&mut app, "outlines");
+    let mut page = PdfPage {
+        resources: format!("/Font << /F1 {} 0 R >>", first_extra(2)),
+        ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET")
+    };
+    page.entries = "/PieceInfo << /Illustrator << /Private << /AIPDFPrivateData1 7 /NumBlock 1 >> >> >>".into();
+    let font = ["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+    let two = pdf_with(&[page.clone(), page.clone()], &font, None);
+    // In the dialog it starts from Editable; OK opens its text as type and leaves the preference.
+    assert!(import_pdf::offer(&mut app, "two.pdf", &two, None, None));
+    assert_eq!((field(&app, "textAs"), field(&app, "__pdf")), (json!("text"), json!(false)));
+    confirm(&mut app).unwrap();
     opened(&mut app);
-    let st = app.session.active().unwrap();
-    let placed = st.doc.node(st.selection.objects[0]).unwrap();
-    assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked: {:?}", placed.kind);
+    assert_eq!(type_objects(&app), 2, "its text as type");
+    assert_eq!(app.session.prefs.pdf_text_as, "outlines", "the preference stays");
+    // Placed without the dialog, the preference does not apply either.
+    let one = pdf_with(std::slice::from_ref(&page), &font, None);
+    crate::place::run(&mut app, &json!({"name": "one.pdf", "dataBase64": vectorcraft_format::base64_encode(&one)})).unwrap();
+    assert_eq!(type_objects(&app), 3, "placed with its text as type");
+    // Encrypted, the copy is found once the file is unlocked: the choice goes back to Editable.
+    let locked = pdf_with(&[page.clone(), page], &font, Some("pw"));
+    assert!(import_pdf::offer(&mut app, "two.pdf", &locked, None, None));
+    assert_eq!(field(&app, "textAs"), "outlines", "locked: not known yet");
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    assert_eq!((field(&app, "__locked"), field(&app, "textAs"), field(&app, "__pdf")), (json!(false), json!("text"), json!(false)));
+    let id = dialog_id(&app).expect("an Import PDF dialog");
+    assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx(&app), id)));
+    // A choice picked before the file is unlocked stays.
+    set_pdf_text(&mut app, "text");
+    assert!(import_pdf::offer(&mut app, "two.pdf", &locked, None, None));
+    set(&mut app, "textAs", json!("outlines"));
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    assert_eq!((field(&app, "__locked"), field(&app, "textAs")), (json!(false), json!("outlines")));
+}
+
+/// A `textAsDefault` the params give is sent as it is: the PDF Text preference does not replace
+/// it, and one that isn't a choice reaches the command, which refuses it.
+#[test]
+fn a_text_as_default_given_is_not_replaced_by_the_preference() {
+    let mut app = app();
+    set_pdf_text(&mut app, "outlines");
+    let one = text_pages(1);
+    io::open_document(&mut app, "one.pdf", &one, None, &json!({"textAsDefault": "text"})).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 1, "an open's textAsDefault");
+    let data = vectorcraft_format::base64_encode(&one);
+    crate::place::run(&mut app, &json!({"name": "one.pdf", "dataBase64": data, "textAsDefault": "text"})).unwrap();
+    assert_eq!(type_objects(&app), 2, "a place's textAsDefault");
+    let e = crate::place::run(&mut app, &json!({"name": "one.pdf", "dataBase64": data, "textAsDefault": "glyphs"})).unwrap_err();
+    assert!(e.contains("textAsDefault must be one of text, outlines"), "{e}");
+    // A place that asks starts the Text choice from it, and does not keep it.
+    place(&mut app, &text_pages(2), json!({"link": false, "textAsDefault": "text"})).unwrap();
+    assert_eq!((field(&app, "textAs"), field(&app, "__textAsGiven")), (json!("text"), json!(false)));
+    confirm(&mut app).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 3, "page 1 placed with its text as type");
+    assert_eq!(app.session.prefs.pdf_text_as, "outlines", "the preference stays");
+}
+
+/// OK keeps the Text choice in the preference only when it was picked: a `textAs` a place gives
+/// starts the choice, and is not kept.
+#[test]
+fn a_text_choice_a_place_gives_is_not_kept() {
+    let mut app = app();
+    place(&mut app, &text_pages(2), json!({"link": false, "textAs": "outlines"})).unwrap();
+    assert_eq!((field(&app, "textAs"), field(&app, "__textAsPicked")), (json!("outlines"), json!(false)));
+    confirm(&mut app).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 0, "placed as outlines");
+    assert_eq!(app.session.prefs.pdf_text_as, "text", "a place's textAs is not kept");
+    // Picked in the dialog, it is kept; setting the choice it already shows is not a pick.
+    place(&mut app, &text_pages(2), json!({"link": false, "textAs": "text"})).unwrap();
+    set(&mut app, "textAs", json!("text"));
+    assert_eq!(field(&app, "__textAsPicked"), false);
+    set(&mut app, "textAs", json!("outlines"));
+    confirm(&mut app).unwrap();
+    opened(&mut app);
+    assert_eq!(app.session.prefs.pdf_text_as, "outlines");
 }
 
 /// With Show Import Options off, an encrypted PDF placed with an empty `password` asks for its
