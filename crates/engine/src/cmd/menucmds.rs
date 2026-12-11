@@ -1546,9 +1546,12 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
     bare.blend = Default::default();
     bare.appearance = Appearance::default().into();
     bare.visible = true;
-    // The image's own pixels are cut, not the masked ones a color mask shows: the mask is made
-    // again for the cut pixels after the edit.
+    // The image's own pixels are cut, not the masked or colorized ones it shows: the object keeps
+    // its opacity mask and its colorize paint, and a color mask is made again for the cut pixels
+    // after the edit.
     if let Some(e) = bare.extras_if_any() {
+        e.mask = None;
+        e.colorize = None;
         e.color_mask = None;
     }
     let (dw, dh) = ((r.width() * scale).round().max(1.0), (r.height() * scale).round().max(1.0));
