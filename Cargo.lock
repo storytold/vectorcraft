@@ -1887,6 +1887,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-nest"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=008dcf5bb66e593f43ef54d13213473d1131bde8#008dcf5bb66e593f43ef54d13213473d1131bde8"
+
+[[package]]
 name = "craft-nightly"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=008dcf5bb66e593f43ef54d13213473d1131bde8#008dcf5bb66e593f43ef54d13213473d1131bde8"
@@ -8570,6 +8575,7 @@ dependencies = [
  "craft-geom",
  "craft-image-codecs",
  "craft-jxl",
+ "craft-nest",
  "craft-pathops",
  "craft-proof",
  "craft-psd",
