@@ -132,7 +132,7 @@ const ONE_FILE_WARNING: &str = "each data set saves over the same file, which ke
 /// converted from an older version or restored by Data Recovery) and the step gives no `format` or
 /// the document's own; an Export for Screens step whose `folder`, given or from its
 /// `exportPreset`, names a folder, when Override Export does not give each data set its own folder.
-/// Other steps return their data instead of writing a file.
+/// Other save steps fail without writing a file, and other export steps return their data.
 pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
     if p.get("source").and_then(Value::as_str) != Some("datasets") {
         return false;
@@ -364,14 +364,15 @@ fn filter_steps(cmds: &[Value], drop_open: bool) -> (Vec<Value>, Vec<usize>) {
         .unzip()
 }
 
-/// Plays `commands`, the steps of `run` with their paths rewritten, as one `command.batch`. When a
-/// step fails, the error names it by its place in the caller's `commands`, from 1, counting the Open
+/// Plays `commands`, the steps of `run` with their paths rewritten, as one `command.batch`, in which
+/// a save step that writes no file fails, as when the Actions panel plays the action. When a step
+/// fails, the error names it by its place in the caller's `commands`, from 1, counting the Open
 /// steps the batch skipped (`places` gives the index there of each step of `run`):
 /// ``action step 3 (`object.move`) failed: …``. Any other error, such as one about the whole batch,
 /// stays as it is.
 #[cfg(not(target_arch = "wasm32"))]
 fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], commands: Vec<Value>) -> Result<Value> {
-    s.execute("command.batch", &json!({"label": run.label, "commands": commands})).map_err(|e| {
+    s.execute("command.batch", &json!({"label": run.label, "commands": commands, "requireSavePath": true})).map_err(|e| {
         let text = e.to_string();
         let Some((n, id, reason)) = batch_step_failure(&text) else { return e };
         let same = run.steps.get(n).and_then(|c| c.get("command")).and_then(Value::as_str) == Some(id);
@@ -2086,6 +2087,35 @@ mod tests {
         assert!(!st.is_dirty(), "the last data set is saved");
     }
 
+    /// A save step with no file to write to fails its data set instead of counting as done, and
+    /// Stop on Errors stops there.
+    #[test]
+    fn a_save_step_that_writes_no_file_fails_its_data_set() {
+        let own = "the document has no file of its own to save to";
+        let given = "no file to save to was given";
+        for (id, reason) in [("document.save", own), ("file.saveAs", given), ("file.saveCopy", given), ("file.saveAsTemplate", given)] {
+            for (stop, rows) in [(true, 1), (false, 2)] {
+                let mut s = with_data_sets(&["A", "B"]);
+                let steps = json!([{"command": "object.unlockAll"}, {"command": id, "params": {}}]);
+                let r = s.execute("action.batch", &json!({"source": "datasets", "stopOnError": stop, "commands": steps})).unwrap();
+                assert_eq!((r["count"].as_u64(), r["failed"].as_u64(), r["stopped"].as_bool()), (Some(rows), Some(rows), Some(stop)), "{r}");
+                for row in r["processed"].as_array().unwrap() {
+                    assert_eq!(row["error"], format!("action step 2 (`{id}`) failed: {reason}"), "{r}");
+                }
+                assert!(s.doc().unwrap().path.is_none(), "{id}");
+            }
+        }
+        // A document restored by Data Recovery keeps its path, and Save writes no file for it.
+        let path = tmp("recovered-save-step").join("template.vectorcraft");
+        let mut s = saved_with_two_data_sets(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        s.doc_mut().unwrap().recovered = true;
+        let r = s.execute("action.batch", &json!({"source": "datasets", "commands": [{"command": "document.save"}]})).unwrap();
+        assert_eq!(r["processed"], json!([{"dataset": "A", "error": format!("action step 1 (`document.save`) failed: {own}")}]), "{r}");
+        assert_eq!(r["stopped"], true, "{r}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file stays as it was");
+    }
+
     #[test]
     fn batch_warns_when_a_recorded_save_writes_one_file_for_every_data_set() {
         let path = tmp("recorded-save-sets").join("template.vectorcraft");
@@ -2174,7 +2204,7 @@ mod tests {
         let saved_as = json!({"commands": [{"command": "file.saveAs", "params": {"path": "/x/a.svg"}}]});
         assert!(with(saved_as.clone()));
         assert!(!with(json!({"destination": "folder", "destinationFolder": "/out", "commands": saved_as["commands"]})));
-        assert!(!with(json!({"commands": [{"command": "file.saveAs", "params": {}}]})), "no path: the data comes back");
+        assert!(!with(json!({"commands": [{"command": "file.saveAs", "params": {}}]})), "no path: the step writes no file");
         assert!(!with(json!({"commands": [{"command": "document.export", "params": {"format": "png"}}]})), "no path: the data comes back");
         let copy = json!([{"command": "file.saveCopy", "params": {"path": "/x/a.vectorcraft"}}]);
         assert!(with(json!({"destination": "folder", "destinationFolder": "/out", "commands": copy})), "Override Save leaves copies alone");
