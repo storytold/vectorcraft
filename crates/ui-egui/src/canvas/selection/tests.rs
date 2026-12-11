@@ -153,26 +153,52 @@ fn only_the_chosen_anchors_of_a_partial_selection_are_selected() {
 }
 
 #[test]
-fn a_selected_segment_fills_its_endpoints_without_selecting_the_anchors() {
+fn selected_segments_render_endpoint_markers_without_overlay_anchor_selection() {
     let (mut app, curve) = scene();
     app.select_tool("directSelection");
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
-    app.session.active_mut().unwrap().selection.segments.insert(curve, [(0, 1)].into_iter().collect());
+    app.session.active_mut().unwrap().selection.segments.insert(curve, [(0, 0), (0, 2)].into_iter().collect());
 
     let anchors = marks(&app);
-    assert_eq!(anchors.selection.segment, Some(KnotRef::new(0, 1)));
-    assert!(anchors.selection.anchors.is_empty(), "the editable selection remains segment-only");
+    assert_eq!(anchors.selection.segment, Some(KnotRef::new(0, 0)));
+    assert!(anchors.selection.anchors.is_empty(), "the canvas overlay remains segment-only");
     assert_eq!(anchors.plain.len(), 1, "only endpoint markers are added without handles");
     let marked = &anchors.plain[0];
+    assert_eq!(
+        marked.color,
+        Some(Srgba::from(c32(app.session.active().unwrap().doc.layer_color(curve)))),
+        "endpoint markers retain the selected path's layer color"
+    );
     let NodeKind::Path { path, .. } = &app.session.active().unwrap().doc.node(curve).unwrap().kind else { panic!("a path") };
-    let expected = [path.subpaths[0].anchors[1].p, path.subpaths[0].anchors[2].p];
+    let expected = [path.subpaths[0].anchors[0].p, path.subpaths[0].anchors[1].p, path.subpaths[0].anchors[2].p, path.subpaths[0].anchors[3].p];
     let actual: Vec<_> = marked.subpaths.iter().map(|subpath| subpath.knots[0].anchor).collect();
-    assert_eq!(actual, expected, "the filled markers are the selected segment's endpoints");
+    assert_eq!(actual, expected, "all selected segments' endpoints are marked");
     assert_eq!(
         anchors.plain_selection.others,
-        vec![(curve.0, vec![KnotRef::new(0, 0), KnotRef::new(1, 0)])],
-        "the visual-only markers identify both endpoints"
+        vec![(curve.0, (0..4).map(|subpath| KnotRef::new(subpath, 0)).collect())],
+        "the visual-only markers identify every selected segment endpoint"
     );
+}
+
+#[test]
+fn clicking_a_segment_selects_its_endpoint_anchors_in_the_document() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let at = app.canvas_view().unwrap().to_screen(Point::new(180.0, 65.0));
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    canvas_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    canvas_frame(&mut app, &ctx, vec![button(true)]);
+    canvas_frame(&mut app, &ctx, vec![button(false)]);
+
+    let st = app.session.active().unwrap();
+    assert!(st.selection.segments.get(&curve).is_some_and(|segments| segments.len() == 1 && segments.contains(&(0, 2))));
+    assert_eq!(st.selection.partial(curve).unwrap().iter().copied().collect::<Vec<_>>(), vec![(0, 2), (0, 3)]);
+    let overlay = marks(&app);
+    assert_eq!(overlay.selection.segment, Some(KnotRef::new(0, 2)));
+    assert!(overlay.selection.anchors.is_empty(), "the overlay represents the click as a segment selection");
 }
 
 /// The instance's outline comes from its symbol's art, which is not part of the instance's node.
@@ -1292,10 +1318,45 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     app.select_tool("directSelection");
     pick_segment(&mut app);
-    for (style, extra_marks) in [("hollow", 0), ("solid", 2)] {
+    for style in ["hollow", "solid"] {
         app.session.prefs.handle_style = style.into();
-        compare(&mut app, &format!("a selected segment with {style} markers and a thickness"), extra_marks, &options);
+        compare(&mut app, &format!("a selected segment with {style} markers and a thickness"), 0, &options);
     }
+    app.session.prefs.handle_style = "solid".into();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let layer_color = Srgba::from(c32(app.session.active().unwrap().doc.layer_color(curve)));
+    if let Some(marks) = app.canvas.selection_marks.as_mut() {
+        marks.anchors.options.color = Some([10, 200, 30]);
+        marks.anchors.options.thickness = Some(3.0);
+        for path in &mut marks.anchors.paths {
+            path.color = None;
+        }
+        for path in &mut marks.anchors.plain {
+            path.color = Some(layer_color);
+        }
+    }
+    let painted = canvas_shapes(&mut app, &ctx, false);
+    let marker_color = egui::Color32::from(layer_color);
+    let endpoints: Vec<_> = app.session.active().unwrap().doc.node(curve).unwrap().path_data().unwrap().subpaths[0]
+        .anchors
+        .iter()
+        .skip(1)
+        .take(2)
+        .map(|anchor| anchor.p)
+        .collect();
+    for (index, point) in [1, 2].into_iter().zip(endpoints) {
+        let at = app.canvas_view().unwrap().to_screen(point);
+        assert!(
+            painted.iter().any(|shape| matches!(
+                shape,
+                egui::Shape::Rect(rect) if rect.fill == marker_color && rect.rect.center().distance(at) < 1.0
+            )),
+            "a filled endpoint marker uses the layer color at anchor {index}"
+        );
+    }
+    app.session.active_mut().unwrap().selection.segments.clear();
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    app.session.prefs.handle_style = "hollow".into();
     compare(&mut app, "paths without a color", 0, &|anchors| {
         for path in anchors.paths.iter_mut().chain(&mut anchors.plain) {
             path.color = None;

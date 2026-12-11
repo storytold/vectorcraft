@@ -341,13 +341,22 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
             let edit = edit_path(c.id.0, path, color);
             if let Some(&(si, seg)) = segments.and_then(|s| s.iter().next()) {
                 segment.get_or_insert((c.id.0, KnotRef::new(si, seg)));
-                if let Some(subpath) = edit.subpaths.get(si)
-                    && let Some((from, to)) = subpath.segment_ends(seg)
-                    && let (Some(from), Some(to)) = (subpath.knots.get(from), subpath.knots.get(to))
-                {
-                    let endpoints = [from.anchor, to.anchor].into_iter().map(|p| EditSubpath::new(vec![Knot::corner(p)], false)).collect();
-                    out.plain.push(EditPath::new(c.id.0, endpoints));
-                    plain.push((c.id.0, vec![KnotRef::new(0, 0), KnotRef::new(1, 0)]));
+                let mut endpoints = Vec::new();
+                let mut endpoint_refs = Vec::new();
+                for &(si, seg) in segments.into_iter().flatten() {
+                    if let Some(subpath) = edit.subpaths.get(si)
+                        && let Some((from, to)) = subpath.segment_ends(seg)
+                        && let (Some(from), Some(to)) = (subpath.knots.get(from), subpath.knots.get(to))
+                    {
+                        for point in [from.anchor, to.anchor] {
+                            endpoints.push(EditSubpath::new(vec![Knot::corner(point)], false));
+                            endpoint_refs.push(KnotRef::new(endpoint_refs.len(), 0));
+                        }
+                    }
+                }
+                if !endpoints.is_empty() {
+                    out.plain.push(EditPath::new(c.id.0, endpoints).colored(Some(Srgba::from(color))));
+                    plain.push((c.id.0, endpoint_refs));
                 }
             }
             out.paths.push(edit);
