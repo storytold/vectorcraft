@@ -1294,6 +1294,116 @@ fn a_shadow_becomes_an_image_under_the_art_and_transparency_stays_on_the_group()
     assert!(p[0] < 200, "{p:?}");
 }
 
+/// The drop shadow of a translucent fill shows through it, and the shadow of an upper fill falls
+/// on the fills under it, in Expand Appearance and PDF export as on the canvas: on one fill of a
+/// path, on the whole path, under a Multiply fill, on a group's fill, and on each copy a
+/// Transform effect makes.
+#[test]
+fn shadows_show_through_translucent_fills_once_expanded_and_in_pdf() {
+    let shadow = json!({"x": 6, "y": 6, "blur": 0, "opacity": 75, "mode": "multiply", "color": "#000000"});
+    for case in ["fill", "lower fill", "object", "object, two fills", "multiply", "glow", "group", "group fill", "group fill and group", "copies"] {
+        let mut s = session();
+        run(&mut s, "document.rasterEffectsSettings", json!({"resolution": 72}));
+        let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 60, "height": 60}))["id"].as_u64().unwrap());
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let upper = |s: &mut Session, p: Value| {
+            run(s, "paint.setFill", json!({"color": "#2255cc"}));
+            run(s, "appearance.addFill", json!({}));
+            let top = node(s, id).appearance.items.len() - 1;
+            let mut p = p;
+            p["index"] = json!(top);
+            p["color"] = json!("#ee6633");
+            run(s, "appearance.setItem", p);
+            top
+        };
+        let (mut item, mut params) = (json!(null), shadow.clone());
+        match case {
+            "fill" | "copies" => item = json!(upper(&mut s, json!({"opacity": 55}))),
+            "multiply" => item = json!(upper(&mut s, json!({"blend": "multiply"}))),
+            "glow" => {
+                item = json!(upper(&mut s, json!({"opacity": 40})));
+                params = json!({"mode": "normal", "color": "#00ff00", "opacity": 100, "blur": 10});
+            }
+            "lower fill" => {
+                upper(&mut s, json!({"opacity": 55}));
+                run(&mut s, "appearance.setItem", json!({"index": 0, "opacity": 60}));
+                item = json!(0);
+            }
+            "object, two fills" => {
+                upper(&mut s, json!({"opacity": 55}));
+                run(&mut s, "appearance.setItem", json!({"index": 0, "opacity": 60}));
+            }
+            "object" | "group" => {
+                run(&mut s, "paint.setFill", json!({"color": "#2255cc"}));
+                run(&mut s, "appearance.setItem", json!({"index": 0, "opacity": 55}));
+            }
+            _ => {
+                run(&mut s, "paint.setFill", json!({"color": "#2255cc"}));
+            }
+        }
+        if case.starts_with("group") {
+            let other = run(&mut s, "shape.rectangle", json!({"x": 130, "y": 40, "width": 20, "height": 60}))["id"].clone();
+            run(&mut s, "select.set", json!({"ids": [id.0, other]}));
+            run(&mut s, "object.group", json!({}));
+        }
+        if case.starts_with("group fill") {
+            run(&mut s, "appearance.addFill", json!({}));
+            run(&mut s, "appearance.setItem", json!({"index": 0, "color": "#ee6633", "opacity": 55}));
+            item = json!(0);
+        }
+        let effect = if case == "glow" { "stylize.outerGlow" } else { "stylize.dropShadow" };
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "item": item}));
+        if case == "group fill and group" {
+            // The group's shadow is cast by its fill's shadow too.
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": {"x": 30, "y": 0, "blur": 0, "opacity": 75}}));
+        }
+        if case == "copies" {
+            run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 20, "moveV": 20, "copies": 1}}));
+        }
+        let before = render(&s);
+        let pdf = crate::cmd::rasterfx::export_pdf_with_report(&s.doc().unwrap().doc, &Default::default()).unwrap();
+        let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let pdf = vectorcraft_pdf::import(&pdf.bytes).unwrap();
+        let pdf = vectorcraft_render::Renderer::new().render(&pdf, 200, 200, craft_geom::Affine::IDENTITY, &opts);
+        run(&mut s, "effect.expandAppearance", json!({}));
+        assert!(s.doc().unwrap().doc.images.keys().any(|k| k.starts_with("raster-effect")), "{case}: an image of the shadow");
+        let after = render(&s);
+        for (what, back) in [("expanded", &after), ("PDF", &pdf)] {
+            let (inside, want) = (back.pixel(70, 70), before.pixel(70, 70));
+            assert!(inside.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) < 6), "{case}, {what}: {inside:?} inside, {want:?} on the canvas");
+            let off = differing(&before, back, 24);
+            assert!(off < 40, "{case}, {what}: {off} pixels differ");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(differing(&before, &render(&s), 0), 0, "{case}: undone");
+    }
+}
+
+/// The blend mode of a brushed stroke over a fill stays on its brush art, off the image of its
+/// own shadow.
+#[test]
+fn a_brushed_strokes_blend_mode_stays_off_its_shadow() {
+    let mut s = session();
+    let id = square(&mut s);
+    run(&mut s, "brush.apply", json!({"name": "Charcoal"}));
+    run(&mut s, "appearance.setItem", json!({"index": 1, "blend": "multiply"}));
+    let shadow = json!({"x": 6, "y": 6, "blur": 0, "opacity": 75, "mode": "normal"});
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow, "item": 1}));
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let (mut images, mut multiplied) = (0, 0);
+    node(&s, id).walk(&mut |n| {
+        images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+        if n.blend == BlendMode::Multiply {
+            multiplied += 1;
+            n.walk(&mut |c| assert!(!matches!(c.kind, NodeKind::Image(_)), "the shadow multiplies with the brush art"));
+        }
+    });
+    assert!(images == 1 && multiplied > 0, "{images} images, {multiplied} multiplied");
+    let off = differing(&before, &render(&s), 24);
+    assert!(off < 200, "{off} pixels differ");
+}
+
 #[test]
 fn a_blur_turns_the_object_into_an_image() {
     let mut s = session();

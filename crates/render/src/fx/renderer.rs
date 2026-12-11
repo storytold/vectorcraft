@@ -823,6 +823,9 @@ impl Renderer {
     /// Draw `art`, the art [`Self::fx_art`] made for `a`. Type art that `fx_arts` keeps for `a` is
     /// drawn as `fx_owner`, so [`Self::draw_text`] takes its glyph geometry from `texts`.
     fn draw_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, art: &Arc<Node>) {
+        if f.opts.shadows_only {
+            return;
+        }
         let kept =
             matches!(art.kind, NodeKind::Text(_)) && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, art));
         if !kept {
@@ -985,6 +988,11 @@ impl Renderer {
                 return;
             }
         }
+        // Shadows alone: the silhouettes they are cast by still draw everything.
+        let shadows_only = f.opts.shadows_only.then_some(f);
+        let opts = shadows_only.map(|f| crate::RenderOptions { shadows_only: false, ..f.opts.clone() });
+        let whole = opts.as_ref().map(|opts| Frame { opts, ..*f });
+        let f = whole.as_ref().unwrap_or(f);
         let reach = content.reach;
         // The `Arc` drawn: the caller's, or the node `draw_arc` is drawing.
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
@@ -1037,6 +1045,10 @@ impl Renderer {
                 Some(s) => self.draw_shadow(ctx, s, Affine::IDENTITY),
                 None => self.draw_shadow_filter(ctx, f, fx, reach, paint),
             }
+        }
+        if let Some(f) = shadows_only {
+            // Then those that the content paints below its art.
+            return paint(self, ctx, f);
         }
         // The content itself (blurred / feathered / filtered), on its pixels: a filter layer's blur
         // works on a coarser grid tied to the canvas, so the blurred art shifted by up to a pixel

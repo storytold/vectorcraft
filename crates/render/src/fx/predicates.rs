@@ -46,6 +46,18 @@ fn object_fx(n: &Node, containers: bool) -> bool {
         || effects::has_solid(n)
 }
 
+/// Can [`crate::RenderOptions::shadows_only`] draw the drop shadows and outer glows that `n` paints
+/// below its art, its own and those of its lowest `rows` fills and strokes? Not when its Crop
+/// Marks, Vector Halftone or copies paint its own, and not when one of those fills and strokes with
+/// raster effects paints through art made from `n` rather than on its path.
+pub fn casts_alone(n: &Node, rows: usize) -> bool {
+    if effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::outer_effects(n).len() != n.appearance.effects.len() {
+        return false;
+    }
+    let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n);
+    on_path || n.appearance.items.iter().take(rows).all(|i| effects::raster_effects(i.effects()).is_empty())
+}
+
 /// Is `n` a group or layer (whose evaluated art keeps its knockout setting)?
 pub(super) fn is_container(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
