@@ -1134,6 +1134,17 @@ mod tests {
         panel.click_role(name, role);
     }
 
+    /// The side and bleed fields show a length with the unit's decimals, four in millimeters.
+    #[test]
+    fn sides_and_bleed_show_the_units_decimals() {
+        let mut panel = actual_preset_dialog();
+        set(&panel.app(), "units", json!("Millimeters")).unwrap();
+        set(&panel.app(), "bleed", json!([10, 10, 10, 10])).unwrap();
+        panel.frame();
+        assert_eq!(panel.value("Height"), Some("35.2778 mm".to_owned()));
+        assert_eq!(panel.value("Top"), Some("3.5278 mm".to_owned()));
+    }
+
     fn canceled_detail_choice(label: &str) {
         let mut panel = actual_preset_dialog();
         if matches!(label, "Color Mode" | "Raster Effects" | "Preview Mode") {
