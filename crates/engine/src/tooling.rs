@@ -2018,10 +2018,13 @@ impl Session {
                 Action::Begin(label) => {
                     // The snapshot of the interaction open before, which the tool's drag then joins.
                     let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
+                    // Beginning settles typing in progress and opens a new interaction, even when the
+                    // typing left the document as it was.
+                    let settles_typing = label != "Typing" && crate::cmd::typing_in_progress(self);
                     self.begin_interaction(&label)?;
                     if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
                         it.tool_joined = true;
-                        if open != Some(std::sync::Arc::as_ptr(&it.doc)) {
+                        if settles_typing || open != Some(std::sync::Arc::as_ptr(&it.doc)) {
                             it.tool = true;
                         }
                     }

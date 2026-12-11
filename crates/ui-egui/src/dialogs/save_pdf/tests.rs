@@ -264,6 +264,87 @@ fn save_summary_compares_against_a_replaced_preset() {
     assert_eq!(matches, save_summary_to(&mut app, &written, "/tmp/c.txt"), "compared against the replaced preset");
 }
 
+/// A preset replaced with no frame before `ui.pdfSummary.save` is still the one the Summary compares with.
+#[test]
+fn save_summary_compares_against_a_preset_replaced_since_the_last_frame() {
+    let (mut app, written) = app();
+    app.run("pdf.preset.save", json!({"name": "Mine", "thumbnails": true})).unwrap();
+    app.run("ui.savePdfDialog", json!({"preset": "Mine"})).unwrap();
+    set_field(&app, "thumbnails", json!(false));
+    pump(&mut app);
+    let differs = save_summary_to(&mut app, &written, "/tmp/a.txt");
+    app.run("pdf.preset.save", json!({"name": "Mine", "thumbnails": false})).unwrap();
+    let matches = save_summary_to(&mut app, &written, "/tmp/b.txt");
+    assert!(line_count(&differs) > line_count(&matches), "{differs}\n{matches}");
+    cancel(&mut app);
+    app.run("ui.savePdfDialog", json!({"preset": "Mine"})).unwrap();
+    assert_eq!(matches, save_summary_to(&mut app, &written, "/tmp/c.txt"), "compared against the replaced preset");
+}
+
+/// `ui.pdfSummary.save` right after another flattener preset is chosen, with no frame between, drops the Custom…
+/// options as the dialog's own frame does, and writes what it writes after a frame.
+#[test]
+fn save_summary_drops_custom_options_when_another_preset_is_chosen() {
+    let summary_after = |frame: bool| {
+        let (mut app, written) = app();
+        transparent_overlap(&mut app);
+        open_advanced(&mut app, json!({"compatibility": "1.3"}));
+        let child = open_custom(&mut app);
+        set_at(&app, child, "balance", json!(0)).unwrap();
+        confirm_id(&mut app, child);
+        assert!(job_flattener(&app).is_some(), "Custom… options are set");
+        set_field(&app, "flattenerPreset", json!("Low Resolution"));
+        if frame {
+            pump(&mut app);
+        }
+        let text = save_summary_to(&mut app, &written, "/tmp/preset.txt");
+        assert_eq!(job_flattener(&app), None, "choosing a preset drops the Custom… options (frame: {frame})");
+        text
+    };
+    assert_eq!(summary_after(false), summary_after(true), "the same Summary with or without a frame between");
+}
+
+/// A Custom… option set through `ui.dialog.set` right after another flattener preset is chosen, with no frame
+/// between, goes over the newly chosen preset and stays after the next frame.
+#[test]
+fn a_custom_option_set_after_another_preset_goes_over_that_preset() {
+    let (mut app, _) = app();
+    transparent_overlap(&mut app);
+    open_advanced(&mut app, json!({"compatibility": "1.3"}));
+    dialog_set(&mut app, "flattener.lineArtPpi", json!(600));
+    pump(&mut app);
+    set_field(&app, "flattenerPreset", json!("Low Resolution"));
+    dialog_set(&mut app, "flattener.gradientPpi", json!(200));
+    pump(&mut app);
+    let options = job_flattener(&app).expect("the option set after the preset change stays");
+    let mut expected = FlattenOptions::preset("Low Resolution").unwrap();
+    assert_ne!(expected.line_art_ppi, 600.0, "Low Resolution's line art resolution differs from the dropped option");
+    expected.gradient_ppi = 200.0;
+    assert_eq!(options, serde_json::to_value(expected).unwrap(), "the custom option goes over Low Resolution's options");
+}
+
+/// Save PDF opened with Custom… options drops them when another flattener preset is chosen before its first frame.
+#[test]
+fn a_preset_chosen_before_the_first_frame_drops_the_options_given() {
+    let (mut app, written) = app();
+    app.run("ui.savePdfDialog", json!({"compatibility": "1.3", "flattener": {"lineArtPpi": 600}})).unwrap();
+    assert!(job_flattener(&app).is_some(), "opened with Custom… options");
+    set_field(&app, "flattenerPreset", json!("Low Resolution"));
+    save_summary_to(&mut app, &written, "/tmp/first.txt");
+    assert_eq!(job_flattener(&app), None, "choosing a preset drops the Custom… options");
+}
+
+/// The first frame drops the opening Custom… options when another flattener preset was chosen before it.
+#[test]
+fn the_first_frame_drops_the_options_given_when_another_preset_is_chosen() {
+    let (mut app, _) = app();
+    app.run("ui.savePdfDialog", json!({"compatibility": "1.3", "flattener": {"lineArtPpi": 600}})).unwrap();
+    assert!(job_flattener(&app).is_some(), "opened with Custom… options");
+    set_field(&app, "flattenerPreset", json!("Low Resolution"));
+    pump(&mut app);
+    assert_eq!(job_flattener(&app), None, "choosing a preset drops the Custom… options on the first frame");
+}
+
 /// The settings are checked again when the saved flattener preset the dialog names is deleted while
 /// the dialog stays open: they are then refused, and nothing is written.
 #[test]
