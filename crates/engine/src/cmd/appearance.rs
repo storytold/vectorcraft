@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Appearance Item",
             [],
             None,
-            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|gradient? (as paint.setFill), tint?: 0..100, keepModel?: bool (both as paint.setFill), aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
+            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|gradient? (as paint.setFill), tint?: 0..100, keepModel?: bool (both as paint.setFill), aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack (with type paths selected (select.typePath) and no ids, of each type path's own fills and strokes). On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
             has_doc,
             set_item
         ),
@@ -179,6 +179,8 @@ pub(crate) struct ActiveItem {
     doc: u64,
     objects: Vec<NodeId>,
     index: usize,
+    /// Whether the row belongs to the selected type paths rather than their text objects.
+    type_paths: bool,
 }
 
 impl Session {
@@ -207,24 +209,30 @@ impl Session {
     }
 
     /// The Appearance panel's active fill/stroke: a paint-order index into the first selected
-    /// object's stack, while the selection it was chosen for is unchanged.
+    /// object's stack, or its type path's stack, while the selection it was chosen for is unchanged.
     pub fn appearance_item(&self) -> Option<usize> {
         let a = self.active_appearance_item.as_ref()?;
         let st = self.active()?;
-        if st.uid != a.doc || st.selection.subjects() != a.objects.as_slice() {
+        if st.uid != a.doc || st.selection.subjects() != a.objects.as_slice() || st.selection.is_type_paths() != a.type_paths {
             return None;
         }
         let n = st.doc.node(*a.objects.first()?)?;
+        let shape = a.type_paths.then(|| super::typepath::shape_of(n)).flatten();
+        let n = if a.type_paths { shape.as_ref()? } else { n };
         (a.index < n.appearance.items.len()).then_some(a.index)
     }
 
     /// Make item `index` of the first selected object's stack the active item again, as Undo does for the row a
-    /// restored gradient mark was selected on. Nothing changes when the object has no such item.
+    /// restored gradient mark was selected on, including a selected type path. Nothing changes without that row.
     pub(crate) fn reactivate_appearance_item(&mut self, index: usize) {
         let Some(st) = self.active() else { return };
         let objects = st.selection.subjects().to_vec();
-        if objects.first().and_then(|id| st.doc.node(*id)).is_some_and(|n| index < n.appearance.items.len()) {
-            self.active_appearance_item = Some(ActiveItem { doc: st.uid, objects, index });
+        let type_paths = st.selection.is_type_paths();
+        let Some(n) = objects.first().and_then(|id| st.doc.node(*id)) else { return };
+        let shape = type_paths.then(|| super::typepath::shape_of(n)).flatten();
+        let Some(n) = (if type_paths { shape.as_ref() } else { Some(n) }) else { return };
+        if index < n.appearance.items.len() {
+            self.active_appearance_item = Some(ActiveItem { doc: st.uid, objects, index, type_paths });
         }
     }
 
@@ -552,6 +560,13 @@ pub(crate) fn appearance_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> 
 /// The objects [`appearance_targets`] starts from: `ids`/`id`, else the [`subject_roots`].
 fn appearance_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     if p.get("ids").is_none() && p.get("id").is_none() {
+        // A selected type path takes a fill and a stroke (the paint and stroke commands), and its
+        // type's own appearance stack is not what is selected.
+        if s.doc()?.selection.is_type_paths() {
+            return Err(EngineError::Other(
+                "the selected type paths take only a fill and a stroke: give `ids`, or select the type to edit its appearance".into(),
+            ));
+        }
         subject_roots(s)
     } else {
         let d = &s.doc()?.doc;
@@ -961,6 +976,7 @@ pub(crate) fn index_param(p: &Value, key: &str, cmd: &str) -> Result<usize> {
     u64_req(p, key, cmd).map(index)
 }
 
+/// Select a fill or stroke row of the first selected object or type path, refusing a missing row.
 fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "appearance.setActiveItem";
     let index = match p.get("index") {
@@ -975,10 +991,13 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let objects = st.selection.subjects().to_vec();
     let first = objects.first().and_then(|id| st.doc.node(*id)).ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+    let type_paths = st.selection.is_type_paths();
+    let shape = type_paths.then(|| super::typepath::shape_of(first)).flatten();
+    let first = if type_paths { shape.as_ref().ok_or_else(|| bad(C, "no type path"))? } else { first };
     let fill = first.appearance.items.get(index).ok_or_else(|| bad(C, format!("no appearance item {index}")))?.is_fill();
     let doc = st.uid;
     s.fill_active = fill;
-    s.active_appearance_item = Some(ActiveItem { doc, objects, index });
+    s.active_appearance_item = Some(ActiveItem { doc, objects, index, type_paths });
     clear_preview_item(s);
     Ok(json!({ "index": index }))
 }
@@ -1439,12 +1458,36 @@ fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["weight", "opacity"], "appearance.setItem")?;
     check_switches(p, &["visible"], "appearance.setItem")?;
     let paint = paint_from(s, p)?;
+    let blend = str_param(p, "blend").and_then(BlendMode::parse);
+    // Selected type paths: the row of each one's own fills and strokes, as the panel lists them.
+    let type_paths = super::typepath::targets(s, p)?;
+    if !type_paths.is_empty() {
+        let d = &s.doc()?.doc;
+        let held = |id: &NodeId| d.node(*id).and_then(super::typepath::shape_of).is_some_and(|n| idx < n.appearance.items.len());
+        if !type_paths.iter().all(held) {
+            return Err(bad("appearance.setItem", format!("a selected type path has no fill or stroke at index {idx}")));
+        }
+        super::typepath::edit(s, &type_paths, "Appearance", |ap, _, bounds| {
+            if p.get("weight").is_none()
+                && let Some(pa) = &paint
+            {
+                super::paint::restore_unpainted_stroke(ap, Some(idx), pa);
+            }
+            if let Some(item) = ap.items.get_mut(idx) {
+                set_row(item, p, paint.as_ref(), blend, Some(bounds));
+            }
+            Ok(())
+        })?;
+        if let Some(pa) = &paint {
+            s.remember_paint(pa);
+        }
+        return ok();
+    }
     let ids = row_targets(s, p, "appearance.setItem")?;
     if ids.is_empty() {
         return Err(bad("appearance.setItem", "select objects or give ids"));
     }
     check_part_rows(s, p, aligned(p, "appearance.setItem")?, "appearance.setItem")?;
-    let blend = str_param(p, "blend").and_then(BlendMode::parse);
     // When every object comes out as it was (for example, when none has item `index`), the document
     // and its undo history stay as they are.
     let before = s.doc()?.doc.clone();
@@ -1466,28 +1509,7 @@ fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
             let bounds = n.geometric_bounds();
             let Some(item) = n.appearance.items.get_mut(idx) else { continue };
             reached.push(*id);
-            let (pp, op, bl, vis, bounds) = match item {
-                AppearanceItem::Fill(f) => (&mut f.paint, &mut f.opacity, &mut f.blend, &mut f.visible, bounds),
-                AppearanceItem::Stroke(st) => {
-                    if let Some(w) = p.get("weight").and_then(Value::as_f64) {
-                        st.width = w.max(0.0);
-                    }
-                    let bounds = bounds.map(|b| st.paint_bounds(b));
-                    (&mut st.paint, &mut st.opacity, &mut st.blend, &mut st.visible, bounds)
-                }
-            };
-            if let Some(pa) = &paint {
-                *pp = super::gradient::place_paint(&super::paint::keep_pattern_xf(pa, p, Some(&*pp)), p, bounds);
-            }
-            if let Some(o) = p.get("opacity").and_then(Value::as_f64) {
-                *op = percent(o);
-            }
-            if let Some(b) = blend {
-                *bl = b;
-            }
-            if let Some(v) = p.get("visible").and_then(Value::as_bool) {
-                *vis = v;
-            }
+            set_row(item, p, paint.as_ref(), blend, bounds);
             super::object::snap_if_aligned(n);
             let items = &n.appearance.items;
             if let Some(fill) =
@@ -1527,6 +1549,34 @@ fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         s.remember_paint(pa);
     }
     ok()
+}
+
+/// `appearance.setItem`'s edit of fill or stroke row `item` with params `p`: its `paint` (placed on
+/// `bounds`, the object's geometric bounds; a stroke's grown by its weight), a stroke's `weight`,
+/// and the row's `opacity`, `blend` and `visible`.
+fn set_row(item: &mut AppearanceItem, p: &Value, paint: Option<&Paint>, blend: Option<BlendMode>, bounds: Option<Rect>) {
+    let (pp, op, bl, vis, bounds) = match item {
+        AppearanceItem::Fill(f) => (&mut f.paint, &mut f.opacity, &mut f.blend, &mut f.visible, bounds),
+        AppearanceItem::Stroke(st) => {
+            if let Some(w) = p.get("weight").and_then(Value::as_f64) {
+                st.width = w.max(0.0);
+            }
+            let bounds = bounds.map(|b| st.paint_bounds(b));
+            (&mut st.paint, &mut st.opacity, &mut st.blend, &mut st.visible, bounds)
+        }
+    };
+    if let Some(pa) = paint {
+        *pp = super::gradient::place_paint(&super::paint::keep_pattern_xf(pa, p, Some(&*pp)), p, bounds);
+    }
+    if let Some(o) = p.get("opacity").and_then(Value::as_f64) {
+        *op = percent(o);
+    }
+    if let Some(b) = blend {
+        *bl = b;
+    }
+    if let Some(v) = p.get("visible").and_then(Value::as_bool) {
+        *vis = v;
+    }
 }
 
 /// The paint-order item indices a command acts on (`indices`, else `index`), ascending and

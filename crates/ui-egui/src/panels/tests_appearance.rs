@@ -329,6 +329,28 @@ fn object_row_names_the_selection_like_the_control_bar() {
     assert!(shows(&mut panel, "Type"));
 }
 
+/// A selected type path is "Path", and the panel lists its own fill and stroke, not the type's
+/// Characters row. Clicking its stroke row makes that row active for stroke edits.
+#[test]
+fn a_selected_type_path_lists_as_a_path_with_its_fill_and_stroke() {
+    let app = app_with_rect();
+    let mut panel = Panel::new(app, appearance::show);
+    let t = run(&mut panel.app(), "text.create", json!({"x": 10, "y": 150, "size": 12, "area": {"width": 100, "height": 40}, "text": "Hi"}))["id"]
+        .clone();
+    run(&mut panel.app(), "select.set", json!({ "ids": [t] }));
+    assert!(shows(&mut panel, "Characters"));
+    run(&mut panel.app(), "select.typePath", json!({ "ids": [t] }));
+    run(&mut panel.app(), "paint.setFill", json!({ "color": "#ff0000" }));
+    run(&mut panel.app(), "paint.setStroke", json!({ "color": "#0000ff" }));
+    assert_eq!(appearance::object_label(&panel.app()), "Path");
+    assert!(shows(&mut panel, "Path") && shows(&mut panel, "Fill:") && shows(&mut panel, "Stroke:"));
+    assert!(!shows(&mut panel, "Characters"));
+    click_row(&mut panel, "Stroke:", egui::Modifiers::NONE);
+    assert_eq!(panel.app().session.appearance_item(), Some(1));
+    run(&mut panel.app(), "stroke.set", json!({"weight": 6}));
+    assert_eq!(panel.app().session.shown_stroke().unwrap().width, 6.0);
+}
+
 /// The selected object's fills/strokes as (is fill, stroke weight).
 fn stack_items(app: &VectorcraftApp) -> Vec<(bool, Option<f32>)> {
     first_selected(app)

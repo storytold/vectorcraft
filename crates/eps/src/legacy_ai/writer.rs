@@ -33,6 +33,27 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
     a == b
 }
 
+/// The type path's own fill and stroke ([`TextObject::type_path_appearance`]) as a text object's
+/// frame or path holds them: at most one solid fill below at most one plain solid stroke, each
+/// shown at full opacity in Normal mode, without effects. `Some((None, None))` without any; `None`
+/// when the type path has fills or strokes the frame or path can't hold.
+fn type_path_inline(t: &TextObject) -> Option<(Option<&FillLayer>, Option<&StrokeLayer>)> {
+    let Some(ap) = t.type_path_appearance() else { return Some((None, None)) };
+    // A fill or stroke without paint draws nothing.
+    let items: Vec<&AppearanceItem> = ap.items.iter().filter(|i| !i.paint().is_none()).collect();
+    let plain = |i: &&AppearanceItem| i.visible() && i.opacity() >= 1.0 && i.blend() == BlendMode::Normal && i.effects().is_empty();
+    if !ap.effects.is_empty() || !items.iter().all(plain) {
+        return None;
+    }
+    let solid = |f: &FillLayer| matches!(f.paint, Paint::Solid { .. });
+    match items.as_slice() {
+        [AppearanceItem::Fill(f)] if solid(f) => Some((Some(f), None)),
+        [AppearanceItem::Stroke(s)] if direct_stroke(s) => Some((None, Some(s))),
+        [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if solid(f) && direct_stroke(s) => Some((Some(f), Some(s))),
+        _ => None,
+    }
+}
+
 /// An image's coverage ([`ImageBlob::coverage`]): its width, its height and one byte a pixel.
 type Coverage = (u32, u32, Arc<Vec<u8>>);
 
@@ -903,8 +924,18 @@ impl<'a> Writer<'a> {
         if t.dynamic_text && matches!(t.kind, TextKind::OnPath { .. }) {
             self.warn(DYNAMIC_TEXT);
         }
+        let as_text = !self.outline_text && writable(self.doc, t);
+        // The type path's own fills and strokes, behind the characters: painted on the text
+        // object's frame or path when it holds them there, else as a path object of their own.
+        if let Some(ap) = t.type_path_appearance()
+            && !(as_text && type_path_inline(t).is_some())
+            && let Some(outline) = t.type_path_outline()
+        {
+            let shape = Node::path(vectorcraft_doc::NodeId(0), outline.clone(), ap.clone());
+            self.shape(&shape, &outline, FillRule::NonZero);
+        }
         if !self.outline_text {
-            if writable(self.doc, t) {
+            if as_text {
                 return self.text_object(t);
             }
             if !holds_as_text(t) {
@@ -950,9 +981,26 @@ impl<'a> Writer<'a> {
         ps::push_nums(&mut self.body, &[a, b, c, d, e, f, start]);
         self.line("Tp");
         if let Some(sp) = path {
+            // The type path's own fill and stroke paint the frame or path (`F`, `S` or `B`).
+            let (fill, stroke) = type_path_inline(t).unwrap_or((None, None));
+            if let Some(f) = fill {
+                self.color(&f.paint, false);
+                self.line(if f.overprint { "1 O" } else { "0 O" });
+            }
+            if let Some(s) = stroke {
+                self.color(&s.paint, true);
+                self.line(if s.overprint { "1 R" } else { "0 R" });
+                self.line_style(s);
+            }
             let placed = SubPath::new(sp.anchors.iter().map(|a| a.transform(t.xf)).collect(), sp.closed);
             self.subpath(&placed);
-            self.line(if sp.closed { "n" } else { "N" });
+            let op = match (fill.is_some(), stroke.is_some()) {
+                (true, true) => "b",
+                (true, false) => "f",
+                (false, true) => "s",
+                (false, false) => "n",
+            };
+            self.line(&if sp.closed { op.to_string() } else { op.to_ascii_uppercase() });
         }
         self.line("TP");
         let mut para = 0usize;

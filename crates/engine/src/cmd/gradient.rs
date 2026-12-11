@@ -1085,6 +1085,26 @@ fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
     Ok(params)
 }
 
+/// Whether a gradient edit `cmd` with params `p` changes a stroke ([`edits_stroke`]). With type
+/// paths selected ([`super::typepath::targets`]): the `stroke` param, else the kind of the type
+/// path's row that `item` names, else the stroke when the Stroke proxy is in front.
+fn gradient_edits_stroke(s: &Session, p: &Value, item: ItemTarget, cmd: &str) -> Result<bool> {
+    if let Some(id) = super::typepath::targets(s, p)?.first() {
+        check_switches(p, &["stroke"], cmd)?;
+        if let Some(stroke) = p.get("stroke").and_then(Value::as_bool) {
+            return Ok(stroke);
+        }
+        if let ItemTarget::Item { index, .. } = item
+            && let Some(n) = s.doc()?.doc.node(*id).and_then(super::typepath::shape_of)
+            && let Some(row) = n.appearance.items.get(index)
+        {
+            return Ok(!row.is_fill());
+        }
+        return Ok(!s.fill_active);
+    }
+    edits_stroke(s, p, item, !s.fill_active, cmd)
+}
+
 fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.editGradient";
     // While the active tool paints with the chosen fill or stroke, the gradient it paints with changes; the
@@ -1092,11 +1112,12 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     let for_tool = super::paint::tool_gradient_params(s, p, C)?;
     let p = for_tool.as_ref().unwrap_or(p);
     let item = item_target(s, p, C)?;
-    let stroke = edits_stroke(s, p, item, !s.fill_active, C)?;
+    let stroke = gradient_edits_stroke(s, p, item, C)?;
     check_switches(p, &["reverse", "dither"], C)?;
     check_numbers(p, &["angle"], C)?;
     let item = item.of_kind(s, !stroke);
-    let (ids, skipped) = item.targets_and_skipped(s, p, !stroke)?;
+    let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
+    let (ids, skipped) = if type_paths.is_empty() { item.targets_and_skipped(s, p, !stroke)? } else { (type_paths.clone(), false) };
     // Objects were given or selected, even when all of them are graph design art left out below, or Live Paint group parts
     // of the other kind left out above: the stroke mode is then not one for new art.
     let selected = !ids.is_empty() || skipped;
@@ -1163,6 +1184,46 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         false,
     )
     .map_err(|e| bad(C, e))?;
+    if !type_paths.is_empty() {
+        let index = super::typepath::item(s, p, &type_paths, !stroke, C)?;
+        let shapes: std::collections::BTreeMap<_, _> =
+            type_paths.iter().filter_map(|id| Some((*id, super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?))).collect();
+        let changed = super::typepath::edit(s, &type_paths, "Gradient", |ap, id, bounds| {
+            let b = if stroke { ap.stroke_at(index).map(|st| st.paint_bounds(bounds)) } else { Some(bounds) };
+            let inside = shapes.get(&id).map(|n| n.contains_fn());
+            let inside: &dyn Fn(Point) -> bool = match &inside {
+                Some(f) => f,
+                None => &|_| true,
+            };
+            let old = ap.paint_at(index, !stroke).unwrap_or(&Paint::None);
+            let np =
+                apply_gradient_edit_in_model(old, &with_stored_stops(p, old, &stored), b, inside, model.as_ref(), true).map_err(|e| bad(C, e))?;
+            if stop_edit && np == *old {
+                return Ok(());
+            }
+            ap.set_paint_at(index, !stroke, np);
+            if let Some(m) = mode
+                && let Some(st) = ap.stroke_at_mut(index)
+            {
+                st.gradient_mode = m;
+            }
+            Ok(())
+        })?;
+        if !stop_edit || changed > 0 {
+            if let Some(shown) = type_paths.first().and_then(|id| {
+                let n = super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?;
+                Some(super::paint::proxy_paint(&n, stroke, index))
+            }) {
+                s.remember_paint(&shown);
+            }
+            if stroke {
+                s.paint.stroke = new_default;
+            } else {
+                s.paint.fill = new_default;
+            }
+        }
+        return Ok(json!({"ids": type_paths.iter().map(|i| i.0).collect::<Vec<_>>()}));
+    }
     let of = super::appearance::reference_of(s, p, item, C)?;
     // Only design art was given or selected: nothing changes, the defaults and the remembered paint included.
     if selected && ids.is_empty() {
@@ -1355,8 +1416,30 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let p = &p;
     let item = item_target(s, p, C)?;
-    let stroke = edits_stroke(s, p, item, !s.fill_active, C)?;
+    let stroke = gradient_edits_stroke(s, p, item, C)?;
     let item = item.of_kind(s, !stroke);
+    let type_paths = super::typepath::targets(s, p)?;
+    if !type_paths.is_empty() {
+        let index = super::typepath::item(s, p, &type_paths, !stroke, C)?;
+        let model = super::paint::new_color_model(s, &Value::Null);
+        let changed = super::typepath::edit(s, &type_paths, "Gradient", |ap, _, bounds| {
+            let b = if stroke { ap.stroke_at(index).map(|st| st.paint_bounds(bounds)) } else { Some(bounds) };
+            let cur = ap.paint_at(index, !stroke).unwrap_or(&Paint::None);
+            if let Some(np) = vector_paint(cur, &edit, Affine::IDENTITY, b, model.as_ref()).map_err(|e| bad(C, e))? {
+                ap.set_paint_at(index, !stroke, np);
+            }
+            Ok(())
+        })?;
+        if changed > 0
+            && let Some(shown) = type_paths.first().and_then(|id| {
+                let n = super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?;
+                Some(super::paint::proxy_paint(&n, stroke, index))
+            })
+        {
+            s.remember_paint(&shown);
+        }
+        return Ok(json!({"ids": type_paths.iter().map(|i| i.0).collect::<Vec<_>>()}));
+    }
     let targets = match item {
         ItemTarget::Top => {
             let roots = super::given_objects(s, p, C)?.map_or_else(|| selected_roots(s), |ids| Ok(outermost(&s.doc()?.doc, ids)))?;

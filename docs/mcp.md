@@ -991,6 +991,22 @@ mode: "set"|"add"|"toggle"|"subtract"}`:
 {"name":"pointer_gesture","arguments":{"tool":"selection","mods":{"shift":true},"events":[{"kind":"down","x":180,"y":80},{"kind":"drag","x":300,"y":200},{"kind":"up","x":380,"y":200}]}}
 ```
 
+A click with Direct Selection or Group Selection on the frame of area type that is not selected, or with Direct
+Selection on an anchor of type on a path that is not selected, selects the type path: `select.typePath {ids, mode?:
+"set"|"add"|"toggle"}` (Shift adds it). Point type has no type path, and `select.typePath` refuses it, type in
+perspective and other objects. While only type paths are selected, `paint.setFill`, `paint.setStroke`, `paint.none`,
+`paint.swap`, `paint.default`, `paint.invert`, `paint.complement`, `paint.editGradient`, `paint.setGradientGeom`,
+`stroke.set`, `stroke.weightUp` and `stroke.weightDown` without `ids` paint the type path's own fill and stroke and
+leave the characters as they are; `item` names a fill or stroke of the type path, and `paint.proxies` and the Stroke
+panel show its paint and stroke. A click or a marquee on a type path's visible fill or stroke reaches the type. The Appearance panel lists it as Path
+with its fill and stroke rows, which `appearance.setItem` edits; the other `appearance.*` commands without `ids` are
+refused while type paths are selected. Create Outlines keeps a painted type path as a path behind the outlined
+characters. The type path draws behind the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai`
+files write and read a solid fill and a plain stroke on the text object's frame or path, and write other fills and
+strokes as a path behind the type; the editing data of other `.ai` files leaves them out, with a warning. Selecting
+anything else ends the type path selection.
+([Select a type path](https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312))
+
 `press_key {key: "e"}` while a Selection or Group Selection marquee is being dragged makes the marquee select only the
 objects that lie entirely inside it, measured by their geometric bounds, and `e` pressed again switches it back to the default mode. The
 Selection tool selects a group only when the whole group lies inside; Group Selection selects the objects inside

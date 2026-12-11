@@ -30,6 +30,19 @@ impl Node {
         n
     }
 
+    /// The type path of type `self` as the path object it draws as, behind the characters: its
+    /// frame or path in document space, with the type path's own fills and strokes
+    /// ([`crate::TextObject::type_path_appearance`]) and this node's id. None for anything else,
+    /// for type in perspective, and for a type path without fills or strokes.
+    pub fn type_path_shape(&self) -> Option<Node> {
+        let NodeKind::Text(t) = &self.kind else { return None };
+        if self.extras().perspective.is_some() {
+            return None;
+        }
+        let ap = t.type_path_appearance()?;
+        Some(Node::path(self.id, t.type_path_outline()?, ap.clone()))
+    }
+
     pub fn group(id: NodeId, children: Vec<Arc<Node>>) -> Self {
         Self::new(id, NodeKind::Group { children, clip: false })
     }
@@ -596,8 +609,8 @@ impl Node {
                 self.projected(Some(b)).map(|b| b.inflate(o, o))
             }
             NodeKind::Text(t) => {
-                // The characters' strokes paint around the glyphs.
-                let o = self.appearance.outset().max(t.char_stroke_outset());
+                // The characters' strokes paint around the glyphs, and the type path's around it.
+                let o = self.appearance.outset().max(t.char_stroke_outset()).max(t.type_path_outset());
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             // An image is measured by its frame, without its own fills and strokes.
@@ -694,6 +707,7 @@ impl Node {
                 }
             }
             NodeKind::Text(t) => {
+                transform_type_path_paint(t, a, k, sc);
                 t.transform(a);
                 // Character strokes scale with the type: undo that when strokes keep their weight.
                 if sc.keep_type_strokes
@@ -1168,6 +1182,31 @@ impl Node {
                 .any(|i| i.visible() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint()) || effects(i.effects())))
             // Characters' own fills and strokes, which draw with the object.
             || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
+    }
+}
+
+/// The fills and strokes of type `t`'s type path under transform `a` (mean scale `k` when it
+/// scales), as a path's own: what `sc` scales scales, and gradients move with the type path,
+/// fixed first to its bounds when refitting would not follow `a`.
+fn transform_type_path_paint(t: &mut crate::TextObject, a: Affine, k: Option<f64>, sc: &Scaling) {
+    let frame = t.type_path_outline().and_then(|p| p.bounds());
+    let Some(ap) = t.type_path_paint.as_deref_mut() else { return };
+    if let Some(k) = k
+        && sc.strokes
+    {
+        ap.scale_strokes(k);
+        if let Some(f) = sc.effects {
+            ap.scale_effects(k, f);
+        }
+    }
+    if ap.gradients().next().is_some() {
+        if !keeps_gradient_fit(a)
+            && !(sc.keep_fit_when_flat && flattens(a))
+            && let Some(b) = frame
+        {
+            ap.pin_gradients(b);
+        }
+        ap.transform_gradients(a);
     }
 }
 

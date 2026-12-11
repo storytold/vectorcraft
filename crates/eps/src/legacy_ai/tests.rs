@@ -466,14 +466,20 @@ fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
         Node::group(vectorcraft_doc::NodeId(0), nodes)
     }
     fn plain(doc: &Document, nodes: &mut Vec<Arc<Node>>, o: &LegacyAiOptions, images: &mut std::collections::BTreeMap<String, ImageBlob>) {
+        // Type written as a text object prints its type path's fill and stroke alone.
         nodes.retain(|n| match &n.kind {
-            NodeKind::Text(t) => o.outline_text || !writable(doc, t),
+            NodeKind::Text(t) => o.outline_text || !writable(doc, t) || n.type_path_shape().is_some(),
             NodeKind::Layer { printable, .. } => *printable,
             _ => true,
         });
         for n in nodes {
             if let NodeKind::Text(t) = &n.kind {
-                *n = Arc::new(outlined(t, images));
+                let frame = n.type_path_shape().map(Arc::new);
+                *n = Arc::new(match (o.outline_text || !writable(doc, t), frame) {
+                    (true, Some(frame)) => Node::group(vectorcraft_doc::NodeId(0), vec![frame, Arc::new(outlined(t, images))]),
+                    (true, None) => outlined(t, images),
+                    (false, frame) => frame.map_or_else(|| outlined(t, images), |f| (*f).clone()),
+                });
             }
             let n = Arc::make_mut(n);
             if o.hidden == HiddenObjects::Visible && !matches!(n.kind, NodeKind::Layer { .. }) {
@@ -2154,6 +2160,71 @@ fn variable_font_settings_are_warned_as_left_out() {
     let out = write(&doc);
     assert!(out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
     assert!(String::from_utf8(out.bytes).unwrap().contains("(H\\351llo \\2005\\r) Tx\n"), "still written as text");
+}
+
+/// Give the type path of text object `id` of `doc` the fills and strokes `ap`.
+fn paint_type_path(doc: &mut Document, id: vectorcraft_doc::NodeId, ap: Appearance) {
+    match doc.node_mut(id).map(|n| &mut n.kind) {
+        Some(NodeKind::Text(t)) => t.type_path_paint = Some(Box::new(ap)),
+        _ => panic!("no type {id:?}"),
+    }
+}
+
+/// The RGB of solid paint `p`, or None.
+fn rgb_of(p: &Paint) -> Option<[f32; 3]> {
+    match p {
+        Paint::Solid { color, .. } => Some(color.to_rgb()),
+        _ => None,
+    }
+}
+
+/// A type path's solid fill and plain stroke paint the frame or path of its text object (`f`, `s`,
+/// `b`, or `F`, `S`, `B` on an open path): read back, area type and type on a path keep them, the
+/// file prints them behind the characters ([`write`]), and point type has none.
+#[test]
+fn a_type_path_keeps_its_fill_and_stroke() {
+    let mut doc = typed();
+    let ids: Vec<_> = texts(&doc).iter().map(|(n, _)| n.id).collect();
+    let (yellow, blue) = (Color::rgb(1.0, 0.9, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    paint_type_path(&mut doc, ids[1], Appearance::basic(Paint::solid(yellow), Paint::solid(blue), 2.0));
+    let stroke_only =
+        Appearance { items: vec![AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(blue), 3.0))], ..Appearance::default() };
+    paint_type_path(&mut doc, ids[2], stroke_only);
+    let out = write(&doc);
+    let text = String::from_utf8(out.bytes.clone()).unwrap();
+    assert!(text.contains("\nb\nTP\n"), "the area's closed frame is filled and stroked: {text}");
+    assert!(text.contains("\nS\nTP\n"), "the open path is stroked: {text}");
+    let back = crate::import(&out.bytes).unwrap().document;
+    let read = texts(&back);
+    assert_eq!(read.len(), 3);
+    assert!(read[0].1.type_path_appearance().is_none(), "point type has no type path");
+    let area = read[1].1.type_path_appearance().unwrap_or_else(|| panic!("the area's frame lost its paint"));
+    let near = |a: Option<[f32; 3]>, b: Color| a.is_some_and(|a| a.iter().zip(b.to_rgb()).all(|(x, y)| (x - y).abs() < 2e-3));
+    assert!(near(rgb_of(&area.fill_paint()), yellow), "{area:?}");
+    assert!(near(rgb_of(&area.stroke_paint()), blue), "{area:?}");
+    assert!((area.stroke_width() - 2.0).abs() < 1e-6, "{area:?}");
+    let path = read[2].1.type_path_appearance().unwrap_or_else(|| panic!("the path lost its paint"));
+    assert!(path.fill().is_none(), "{path:?}");
+    assert!(near(rgb_of(&path.stroke_paint()), blue) && (path.stroke_width() - 3.0).abs() < 1e-6, "{path:?}");
+}
+
+/// A type path's fill that a text object's frame can't hold (a gradient) is written as a path
+/// object of its own behind the text object, which prints it ([`write`]).
+#[test]
+fn a_type_path_gradient_is_written_as_a_path_behind_the_type() {
+    let mut doc = typed();
+    let area = texts(&doc)[1].0.id;
+    let g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::rgb(0.0, 0.6, 0.0)), GradientStop::new(1.0, Color::WHITE)]);
+    let fill = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    paint_type_path(&mut doc, area, Appearance::basic(fill, Paint::None, 0.0));
+    let paths = |d: &Document| {
+        let mut n = 0;
+        d.walk(|c| n += usize::from(matches!(c.kind, NodeKind::Path { .. })));
+        n
+    };
+    let back = crate::import(&write(&doc).bytes).unwrap().document;
+    assert_eq!(paths(&back), paths(&doc) + 1, "the frame's own path");
+    assert!(texts(&back)[1].1.type_path_appearance().is_none(), "the text object's frame is painted with nothing");
 }
 
 /// A legacy `.ai` text object has no Insert Aki (§15.4): type with Insert Aki Left or Right is

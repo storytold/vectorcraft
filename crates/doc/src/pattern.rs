@@ -477,8 +477,13 @@ pub fn pattern_paint(name: &str) -> Paint {
 }
 
 /// Does `n` (not its children) paint any fill/stroke with pattern `name` (any pattern for `None`)?
+/// Type's type path counts with its own fills and strokes.
 pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {
-    n.appearance.items.iter().any(|it| {
+    let type_path = match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice()),
+        _ => &[],
+    };
+    n.appearance.items.iter().chain(type_path).any(|it| {
         let p = match it {
             AppearanceItem::Fill(f) => &f.paint,
             AppearanceItem::Stroke(s) => &s.paint,
@@ -500,17 +505,27 @@ pub fn transform_patterns_only(n: &mut Node, m: Affine) {
     }
 }
 
-/// Apply `m` to the pattern placement of every pattern paint of `n` (Transform Patterns).
+/// Apply `m` to the pattern placement of every pattern paint of `n` (Transform Patterns), those of
+/// type's type path included.
 pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
     // Without pattern paints there is nothing to change: don't copy the shared appearance.
     let patterned = |it: &AppearanceItem| {
         matches!(it, AppearanceItem::Fill(f) if matches!(f.paint, Paint::Pattern { .. }))
             || matches!(it, AppearanceItem::Stroke(s) if matches!(s.paint, Paint::Pattern { .. }))
     };
-    if !n.appearance.items.iter().any(patterned) {
-        return;
+    if n.appearance.items.iter().any(patterned) {
+        move_pattern_tiles(n.appearance.items.iter_mut(), m);
     }
-    for it in n.appearance.items.iter_mut() {
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(ap) = t.type_path_paint.as_deref_mut()
+    {
+        move_pattern_tiles(ap.items.iter_mut(), m);
+    }
+}
+
+/// Apply `m` to the pattern placement of each pattern paint of `items`.
+fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem>, m: Affine) {
+    for it in items {
         let p = match it {
             AppearanceItem::Fill(f) => &mut f.paint,
             AppearanceItem::Stroke(s) => &mut s.paint,

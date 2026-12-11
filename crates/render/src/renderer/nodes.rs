@@ -451,6 +451,7 @@ impl Renderer {
             && a.blend == vectorcraft_color::BlendMode::Normal
             && !fx::has_fx(a)
         {
+            self.draw_type_path(ctx, f, a);
             let t = &*f.doc.inline_resolved(t);
             let (g, kept) = match f.text_snap(t) {
                 Some(xf) => (Arc::new(text_geom_snapped(t, Some(xf))), false),

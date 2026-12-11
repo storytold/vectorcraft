@@ -75,6 +75,12 @@ pub struct Selection {
     /// ([`crate::objects_on_path::ObjectsOnPath::members`]). Any other selection change clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_path_member: Option<NodeId>,
+    /// Area type and type on a path whose type path is selected with Direct Selection or Group
+    /// Selection ([`Self::set_type_paths`]): they are all the selected objects, and the fill and
+    /// stroke commands paint their type paths ([`crate::TextObject::type_path_paint`]) instead of
+    /// their characters. Any other selection change clears it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub type_paths: BTreeSet<NodeId>,
 }
 
 /// See [`Selection::symbol_part`].
@@ -112,6 +118,18 @@ impl Selection {
         self.key_anchor = None;
         self.symbol_part = None;
         self.on_path_member = None;
+        self.type_paths.clear();
+    }
+    /// Select only the type paths of `ids` (see [`Selection::type_paths`]): area type and type on a
+    /// path, each selected as its type path.
+    pub fn set_type_paths(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        let ids: Vec<NodeId> = ids.into_iter().collect();
+        self.set(ids.iter().copied());
+        self.type_paths.extend(ids);
+    }
+    /// Are type paths selected, and nothing else ([`Selection::type_paths`])?
+    pub fn is_type_paths(&self) -> bool {
+        !self.type_paths.is_empty() && self.objects.iter().all(|id| self.type_paths.contains(id))
     }
     /// Select only the Objects on Path group `group`, with its object `member` (see
     /// [`Selection::on_path_member`]).
@@ -146,6 +164,7 @@ impl Selection {
         self.slices.clear();
         self.symbol_part = None;
         self.on_path_member = None;
+        self.type_paths.clear();
         if !self.objects.contains(&id) {
             self.objects.push(id);
         }
@@ -155,6 +174,7 @@ impl Selection {
         self.slices.clear();
         self.symbol_part = None;
         self.on_path_member = None;
+        self.type_paths.remove(&id);
         self.objects.retain(|x| *x != id);
         self.anchors.remove(&id);
         self.segments.remove(&id);
@@ -175,6 +195,7 @@ impl Selection {
         self.slices.clear();
         self.symbol_part = None;
         self.on_path_member = None;
+        self.type_paths.retain(|x| !ids.contains(x));
         self.objects.retain(|x| !ids.contains(x));
         for id in &ids {
             self.anchors.remove(id);
@@ -251,6 +272,7 @@ impl Selection {
         self.slices.clear();
         self.symbol_part = None;
         self.on_path_member = None;
+        self.type_paths.clear();
         // Up to [`FEW_TO_ADD`] objects to add are each looked for in the selected objects; more go
         // through a table of the selected objects.
         if !toggle && ids.len() <= FEW_TO_ADD {
@@ -361,6 +383,18 @@ impl Selection {
         // A ruler guide is selected in `guides` only, never as an object, an anchor or the key.
         found.retain(|_, p| !doc.node_at(p).is_some_and(|n| n.is_ruler_guide()));
         self.objects.retain(|id| found.contains_key(id));
+        // A type path stays selected while its type is and still has a type path, and while the
+        // selected objects are all type paths.
+        self.type_paths.retain(|id| {
+            self.objects.contains(id)
+                && found
+                    .get(id)
+                    .and_then(|p| doc.node_at(p))
+                    .is_some_and(|n| matches!(&n.kind, crate::NodeKind::Text(t) if t.type_path_outline().is_some()))
+        });
+        if !self.objects.iter().all(|id| self.type_paths.contains(id)) {
+            self.type_paths.clear();
+        }
         self.anchors.retain(|id, _| found.contains_key(id));
         self.segments.retain(|id, refs| {
             let Some(path) = found.get(id).and_then(|p| doc.node_at(p)).and_then(|n| n.path_data()) else { return false };
@@ -499,6 +533,7 @@ impl Selection {
             self.symbol_part = None;
         }
         self.objects.retain(|o| !gone.contains(o));
+        self.type_paths.retain(|o| !gone.contains(o));
         self.anchors.retain(|id, _| !gone.contains(id));
         self.segments.retain(|id, _| !gone.contains(id));
         if self.key.is_some_and(|k| gone.contains(&k)) {

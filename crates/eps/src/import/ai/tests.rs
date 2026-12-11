@@ -4544,6 +4544,24 @@ fn point_type(attrs: &str, text: &str) -> String {
     format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n{attrs}\n({text}) Tx\nTO\n")
 }
 
+/// A synthetic area frame painted with `s` closes its last segment and keeps its stroke.
+#[test]
+fn legacy_area_type_closes_its_stroked_frame() {
+    let texts = legacy_texts(
+        "1 To\n1 0 0 1 10 110 0 Tp\n0 0 1 XA\n3 w\n10 10 m\n110 10 L\n110 110 L\n10 110 L\ns\nTP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n",
+    );
+    assert_eq!(texts.len(), 1);
+    let t = &texts[0];
+    let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+    assert!(frame.is_closed(), "the stroke includes the closing segment");
+    let paint = t.type_path_appearance().unwrap_or_else(|| panic!("the frame lost its stroke"));
+    assert!(paint.fill().is_none(), "{paint:?}");
+    let Paint::Solid { color, .. } = paint.stroke_paint() else { panic!("the frame lost its solid stroke: {paint:?}") };
+    let [red, green, blue] = color.to_rgb();
+    assert!(blue > red && blue > green, "{paint:?}");
+    assert!(paint.stroke_width() > 0.0, "{paint:?}");
+}
+
 /// Legacy type is set in the installed face of exactly the PostScript name its `Tf` gives, as type
 /// from a text document is: not a face whose name differs only in case and loads first, nor the
 /// copy the family and style resolve to when the name's own is another (it names its version).

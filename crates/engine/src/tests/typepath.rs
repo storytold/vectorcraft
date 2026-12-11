@@ -1,0 +1,541 @@
+//! The type path of area type and type on a path (#11682): Direct Selection selects it, the fill
+//! and stroke commands then paint it and leave the characters as they are, and it draws behind the
+//! characters on the canvas and in SVG, PDF and EPS.
+
+use craft_geom::{Affine, Point, Rect};
+use serde_json::{Value, json};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, NodeKind, TextObject};
+use vectorcraft_render::{RenderOptions, Renderer};
+use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+use crate::*;
+
+const RED: [u8; 3] = [255, 0, 0];
+
+fn session() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s
+}
+
+fn id_of(v: &Value) -> NodeId {
+    NodeId(v["id"].as_u64().unwrap())
+}
+
+/// 12 pt area type "Hi" in a 160 × 120 frame at (20, 20), nothing selected.
+fn area(s: &mut Session) -> NodeId {
+    let id = id_of(&s.execute("text.create", &json!({"x": 20, "y": 20, "size": 12, "area": {"width": 160, "height": 120}, "text": "Hi"})).unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    id
+}
+
+fn text(s: &Session, id: NodeId) -> TextObject {
+    match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => (**t).clone(),
+        k => panic!("not text: {k:?}"),
+    }
+}
+
+fn type_path(s: &Session, id: NodeId) -> Appearance {
+    text(s, id).type_path_appearance().cloned().unwrap_or_default()
+}
+
+fn solid(hex: &str) -> Paint {
+    Paint::solid(Color::from_hex(hex).unwrap())
+}
+
+fn undo_len(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+/// RGB at (`x`, `y`) of `doc` rendered on white.
+fn rgb(doc: &Document, x: u32, y: u32) -> [u8; 3] {
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let p = Renderer::new().render(doc, 200, 200, Affine::IDENTITY, &opts).pixel(x, y);
+    [p[0], p[1], p[2]]
+}
+
+/// Pixels of `doc` rendered on white that are red, and that are dark (the characters).
+fn red_and_dark(doc: &Document) -> (usize, usize) {
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let r = Renderer::new().render(doc, 200, 200, Affine::IDENTITY, &opts);
+    let (mut red, mut dark) = (0, 0);
+    for y in 0..200 {
+        for x in 0..200 {
+            let p = r.pixel(x, y);
+            red += usize::from(p[0] > 200 && p[1] < 60 && p[2] < 60);
+            dark += usize::from(p[0] < 80 && p[1] < 80 && p[2] < 80);
+        }
+    }
+    (red, dark)
+}
+
+/// A click (press and release) of `tool` at `p`.
+fn click(s: &mut Session, tool: &str, p: Point, mods: Mods) {
+    let v = ViewInfo::default();
+    s.select_tool(tool, v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y).with_mods(mods), v).unwrap();
+    }
+}
+
+#[test]
+fn a_selected_type_path_takes_the_fill_and_stroke_and_the_characters_keep_theirs() {
+    let mut s = session();
+    let id = area(&mut s);
+    let runs = text(&s, id).runs;
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    assert!(s.doc().unwrap().selection.is_type_paths());
+    let n = undo_len(&s);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+    assert_eq!(undo_len(&s), n + 3, "one step each");
+    assert_eq!(text(&s, id).runs, runs, "the characters keep their paint");
+    let tp = type_path(&s, id);
+    assert_eq!(tp.fill_paint(), solid("#ff0000"));
+    assert_eq!(tp.stroke_paint(), solid("#0000ff"));
+    assert_eq!(tp.stroke_width(), 4.0);
+    // The proxies show the type path's paint, and the type's own appearance is unchanged.
+    assert_eq!(s.proxy_paints(), (solid("#ff0000"), solid("#0000ff")));
+    assert!(s.doc().unwrap().doc.node(id).unwrap().appearance.items.is_empty());
+    // The same fill again changes nothing and records no step.
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!(undo_len(&s), n + 3);
+    // An opacity goes to the type path's fill.
+    s.execute("paint.setFill", &json!({"opacity": 50})).unwrap();
+    assert_eq!(type_path(&s, id).fill().map(|f| f.opacity), Some(0.5));
+    assert_eq!(s.proxy_opacity(false), Some(0.5));
+    // Undo takes each step back; the first leaves the type path without paint.
+    for _ in 0..4 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert!(text(&s, id).type_path_appearance().is_none());
+    assert_eq!(text(&s, id).runs, runs);
+}
+
+#[test]
+fn swap_default_none_and_invert_act_on_the_type_path() {
+    let mut s = session();
+    let id = area(&mut s);
+    let runs = text(&s, id).runs;
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("paint.swap", &json!({})).unwrap();
+    assert_eq!((type_path(&s, id).fill_paint(), type_path(&s, id).stroke_paint()), (solid("#0000ff"), solid("#ff0000")));
+    s.execute("paint.invert", &json!({"stroke": false})).unwrap();
+    assert_eq!(type_path(&s, id).fill_paint(), solid("#ffff00"));
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(type_path(&s, id), Appearance::default_art());
+    // None on both: nothing draws, and the stroke without paint keeps its options, as on a path.
+    s.execute("stroke.set", &json!({"cap": "round"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    // The fill in front: None goes to it.
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.none", &json!({})).unwrap();
+    let t = text(&s, id);
+    assert!(t.type_path_appearance().is_none(), "{:?}", t.type_path_paint);
+    assert!(s.doc().unwrap().doc.node(id).unwrap().type_path_shape().is_none(), "nothing to draw");
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    let st = type_path(&s, id).stroke().cloned().unwrap_or_else(|| panic!("a stroke"));
+    assert_eq!((st.cap, st.width), (vectorcraft_doc::LineCap::Round, 1.0), "painted again: its cap, and the 1 pt weight");
+    assert_eq!(text(&s, id).runs, runs, "the characters keep their paint");
+}
+
+/// The Appearance panel's rows of a selected type path edit its own fill and stroke
+/// (`appearance.setItem`); a row it doesn't have is refused.
+#[test]
+fn appearance_rows_of_a_type_path_edit_its_fill_and_stroke() {
+    let mut s = session();
+    let id = area(&mut s);
+    let runs = text(&s, id).runs;
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("appearance.setItem", &json!({"index": 0, "color": "#00ff00", "opacity": 40})).unwrap();
+    s.execute("appearance.setItem", &json!({"index": 1, "weight": 3, "visible": false})).unwrap();
+    let tp = type_path(&s, id);
+    assert_eq!((tp.fill_paint(), tp.fill().map(|f| f.opacity)), (solid("#00ff00"), Some(0.4)));
+    assert_eq!(tp.stroke().map(|st| (st.width, st.visible)), Some((3.0, false)));
+    assert!(s.execute("appearance.setItem", &json!({"index": 2, "color": "#000000"})).is_err());
+    assert_eq!(text(&s, id).runs, runs, "the characters keep their paint");
+}
+
+/// Selecting a type path row validates its own stack, and ordinary paint and stroke edits use
+/// that row until the selection changes or the row disappears.
+#[test]
+fn active_type_path_rows_target_paint_stroke_and_proxies() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+    assert_eq!(s.appearance_item(), Some(1));
+    // Put another stroke above the active one so the test distinguishes active and topmost edits.
+    s.edit("Add type path stroke", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not text") };
+        let ap = t.type_path_paint.as_deref_mut().unwrap();
+        ap.items.push(ap.items[1].clone());
+        Ok(())
+    })
+    .unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#00ff00", "opacity": 40})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 7, "profile": "lens"})).unwrap();
+    let tp = type_path(&s, id);
+    let active = tp.stroke_at(Some(1)).unwrap();
+    let top = tp.stroke().unwrap();
+    assert_eq!(active.paint, solid("#00ff00"));
+    assert_ne!(active.paint, top.paint);
+    assert!(active.width > top.width);
+    assert_eq!(s.proxy_paints().1, active.paint);
+    assert_eq!(s.proxy_source_id(true), Some((id, Some(1))));
+    assert_eq!(s.proxy_opacity(true), Some(active.opacity));
+    assert_eq!(s.shown_stroke().as_ref(), Some(active));
+    assert!(s.edited_strokes_profiled());
+    assert!(s.execute("appearance.setActiveItem", &json!({"index": 3})).is_err());
+    assert_eq!(s.appearance_item(), Some(1));
+    // A stroke row leaves fill edits on the topmost fill.
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    assert_eq!(type_path(&s, id).fill_paint(), solid("#ffffff"));
+    s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap();
+    let tp = type_path(&s, id);
+    assert!(matches!(tp.stroke_at(Some(1)).unwrap().paint, Paint::Gradient(_)));
+    assert_eq!(tp.stroke().unwrap().paint, top.paint);
+    // Null still explicitly chooses the topmost stroke.
+    s.execute("stroke.set", &json!({"item": null, "weight": 9})).unwrap();
+    assert_eq!(type_path(&s, id).stroke_at(Some(1)).unwrap().width, active.width);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.appearance_item(), None);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 2})).unwrap();
+    s.edit("Remove active type path row", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.type_path_paint.as_deref_mut().unwrap().items.pop();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.appearance_item(), None);
+}
+
+/// An implicit active index applies only when every selected type path has that kind at that index.
+#[test]
+fn active_type_path_rows_fall_back_when_another_target_lacks_the_kind() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.edit("Reorder type path rows", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(b).unwrap().kind else { panic!("not text") };
+        t.type_path_paint.as_deref_mut().unwrap().items.swap(0, 1);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+    assert_eq!(s.appearance_item(), Some(1));
+    s.execute("stroke.set", &json!({"weight": 6})).unwrap();
+    for id in [a, b] {
+        assert_eq!(type_path(&s, id).stroke().unwrap().width, 6.0);
+    }
+    assert!(s.execute("stroke.set", &json!({"item": 1, "weight": 8})).is_err());
+}
+
+/// A global swatch on the type path stays linked: an edit of the swatch recolors it, as it does a
+/// path's fill.
+#[test]
+fn a_global_swatch_edit_recolors_the_type_path() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#c82828", "global": true})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    s.execute("swatch.edit", &json!({"name": "Ink", "color": "#ff8800"})).unwrap();
+    let Paint::Solid { color, swatch, .. } = type_path(&s, id).fill_paint() else { panic!("a solid fill") };
+    assert_eq!((color, swatch.as_deref()), (Color::from_hex("#ff8800").unwrap(), Some("Ink")));
+}
+
+/// Transform Patterns moves the tiles of a pattern on the type path with the type.
+#[test]
+fn transform_patterns_moves_the_type_paths_pattern() {
+    let mut s = session();
+    let id = area(&mut s);
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let n = doc.node_mut(id).unwrap();
+    let NodeKind::Text(t) = &mut n.kind else { panic!("not text") };
+    let tile = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+    t.type_path_paint = Some(Box::new(Appearance::basic(tile, Paint::None, 0.0)));
+    n.transform(Affine::translate((10.0, 0.0)), vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
+    let NodeKind::Text(t) = &n.kind else { panic!("not text") };
+    let moved = t.type_path_paint.as_ref().map(|a| a.fill_paint());
+    assert_eq!(moved, Some(Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((10.0, 0.0)) }));
+    assert!(vectorcraft_doc::pattern::uses_pattern(n, Some("Dots")));
+}
+
+#[test]
+fn bad_type_path_requests_are_refused() {
+    let mut s = session();
+    let id = area(&mut s);
+    let point = id_of(&s.execute("text.create", &json!({"x": 20, "y": 180, "text": "P"})).unwrap());
+    let rect = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    for (p, what) in [
+        (json!({"ids": [point.0]}), "point type"),
+        (json!({"ids": [id.0, rect.0]}), "a rectangle beside it"),
+        (json!({"ids": [id.0], "mode": "bogus"}), "an unknown mode"),
+        (json!({"ids": [id.0], "mode": 5}), "a mode that is no string"),
+        (json!({"ids": []}), "no ids"),
+        (json!({}), "ids left out"),
+    ] {
+        assert!(s.execute("select.typePath", &p).is_err(), "{what}");
+        assert!(s.doc().unwrap().selection.is_empty(), "{what}: the selection stays as it was");
+    }
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    // A fill item the type path doesn't have, an opacity without a fill, and the appearance stack.
+    assert!(s.execute("paint.setFill", &json!({"color": "#ff0000", "item": 3})).is_err());
+    assert!(s.execute("paint.setFill", &json!({"opacity": 50})).is_err());
+    assert!(s.execute("appearance.addFill", &json!({})).is_err());
+    assert!(text(&s, id).type_path_paint.is_none());
+    // Adding another object ends the type path selection: the fill then goes to both objects.
+    s.execute("select.add", &json!({"ids": [rect.0]})).unwrap();
+    assert!(!s.doc().unwrap().selection.is_type_paths());
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    assert!(text(&s, id).type_path_paint.is_none());
+}
+
+#[test]
+fn shift_adds_a_type_path_and_toggle_takes_it_away() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = id_of(&s.execute("text.create", &json!({"x": 20, "y": 150, "size": 12, "area": {"width": 160, "height": 40}, "text": "B"})).unwrap());
+    s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [b.0], "mode": "add"})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a, b]);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!(type_path(&s, a).fill_paint(), solid("#ff0000"));
+    assert_eq!(type_path(&s, b).fill_paint(), solid("#ff0000"));
+    s.execute("select.typePath", &json!({"ids": [a.0], "mode": "toggle"})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![b]);
+    assert!(s.doc().unwrap().selection.is_type_paths());
+}
+
+#[test]
+fn direct_selection_on_the_frame_selects_the_type_path() {
+    let mut s = session();
+    let id = area(&mut s);
+    // The frame's right edge, away from the characters.
+    let edge = Point::new(180.0, 100.0);
+    click(&mut s, "directSelection", edge, Mods::default());
+    assert_eq!(s.doc().unwrap().selection.objects, vec![id]);
+    assert!(s.doc().unwrap().selection.type_paths.contains(&id));
+    // Group Selection too.
+    s.execute("select.none", &json!({})).unwrap();
+    click(&mut s, "groupSelection", edge, Mods::default());
+    assert!(s.doc().unwrap().selection.type_paths.contains(&id));
+    // Type selected whole stays selected whole when its frame is clicked.
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    click(&mut s, "directSelection", edge, Mods::default());
+    assert!(!s.doc().unwrap().selection.is_type_paths());
+}
+
+#[test]
+fn the_type_path_draws_behind_the_characters_on_the_canvas_and_in_svg_pdf_and_eps() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    assert_eq!(rgb(&doc, 150, 120), RED, "inside the frame");
+    assert_eq!(rgb(&doc, 190, 190), [255, 255, 255], "outside it");
+    let (red, dark) = red_and_dark(&doc);
+    assert!(dark > 0, "the characters draw over the frame's fill");
+    let svg = vectorcraft_svg::export(&doc, &Default::default());
+    let pdf = vectorcraft_pdf::export(&doc, &Default::default()).unwrap();
+    for (what, out) in [("SVG", vectorcraft_svg::import(&svg).unwrap()), ("PDF", vectorcraft_pdf::import(&pdf).unwrap())] {
+        assert_eq!(rgb(&out, 150, 120), RED, "{what}");
+        let (r, d) = red_and_dark(&out);
+        assert!(r.abs_diff(red) * 20 < red && d > 0, "{what}: {r} red, {d} dark against the canvas's {red}, {dark}");
+    }
+    let board = doc.artboards[0].rect;
+    let opts = vectorcraft_eps::EpsOptions { region: board, origin: Point::new(board.x0, board.y1), ..Default::default() };
+    let eps = vectorcraft_eps::export(&doc, &opts, None, None).unwrap();
+    let (r, _) = red_and_dark(&vectorcraft_eps::import(&eps.bytes).unwrap().document);
+    assert!(r.abs_diff(red) * 20 < red, "EPS: {r} red against the canvas's {red}");
+}
+
+#[test]
+fn the_type_paths_stroke_reaches_into_the_visual_bounds_and_scales_with_the_type() {
+    let mut s = session();
+    let id = area(&mut s);
+    let before = s.doc().unwrap().doc.node(id).unwrap().visual_bounds().unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+    let b = s.doc().unwrap().doc.node(id).unwrap().visual_bounds().unwrap();
+    assert!(b.x1 - before.x1 >= 5.0 - 1e-9 && before.y0 - b.y0 >= 5.0 - 1e-9, "{before:?} → {b:?}");
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let n = doc.node_mut(id).unwrap();
+    n.transform(Affine::scale(2.0), vectorcraft_doc::Scaling { strokes: true, ..Default::default() });
+    let NodeKind::Text(t) = &n.kind else { panic!("not text") };
+    assert_eq!(t.type_path_appearance().map(Appearance::stroke_width), Some(20.0), "Scale Strokes & Effects scales it");
+    let frame = t.type_path_outline().and_then(|p| p.bounds()).unwrap();
+    let want = Rect::new(40.0, 40.0, 360.0, 280.0);
+    assert!((frame.x0 - want.x0).abs() + (frame.y0 - want.y0).abs() + (frame.x1 - want.x1).abs() + (frame.y1 - want.y1).abs() < 1e-6, "{frame:?}");
+}
+
+#[test]
+fn gradient_edits_paint_the_selected_type_path_and_leave_the_runs_unchanged() {
+    let mut s = session();
+    let id = area(&mut s);
+    let original = text(&s, id);
+    let frame = original.type_path_outline().unwrap().bounds().unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    let ramp = json!({"stroke": false, "kind": "radial", "aspect": 60,
+        "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    let reply = s.execute("paint.editGradient", &ramp).unwrap();
+    assert_eq!(reply["ids"], json!([id.0]));
+    let Paint::Gradient(g) = type_path(&s, id).fill_paint() else { panic!("a gradient fill") };
+    assert_eq!(g.gradient.kind, vectorcraft_color::GradientKind::Radial);
+    assert_eq!(g.gradient.stops[0].color, Color::from_hex("#ff0000").unwrap());
+    assert!(frame.contains(g.resolve(frame).start));
+    let n = undo_len(&s);
+    s.execute("paint.editGradient", &ramp).unwrap();
+    assert_eq!(undo_len(&s), n, "an unchanged gradient records no step");
+    let geom = json!({"stroke": false, "item": 0, "start": [frame.x0, frame.y0], "end": [frame.x1, frame.y1]});
+    s.execute("paint.setGradientGeom", &geom).unwrap();
+    let Paint::Gradient(g) = type_path(&s, id).fill_paint() else { panic!("a gradient fill") };
+    let placed = g.geom.unwrap();
+    assert_eq!(placed.start, Point::new(frame.x0, frame.y0));
+    assert_eq!(placed.end, Point::new(frame.x1, frame.y1));
+    let n = undo_len(&s);
+    s.execute("paint.setGradientGeom", &geom).unwrap();
+    assert_eq!(undo_len(&s), n, "an unchanged vector records no step");
+    for command in ["paint.editGradient", "paint.setGradientGeom"] {
+        assert!(s.execute(command, &json!({"stroke": false, "item": 9})).is_err());
+    }
+    s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+    let fill = type_path(&s, id).fill_paint();
+    let bounds = type_path(&s, id).stroke().unwrap().paint_bounds(frame);
+    s.execute("paint.editGradient", &json!({"item": 1, "kind": "radial", "aspect": 70})).unwrap();
+    let Paint::Gradient(mut g) = type_path(&s, id).stroke_paint() else { panic!("a gradient stroke") };
+    let placed = g.geom.unwrap();
+    g.geom = None;
+    assert_eq!(placed.start, g.resolve(bounds).start);
+    assert_eq!(placed.end, g.resolve(bounds).end);
+    assert_eq!(type_path(&s, id).stroke().unwrap().width, 10.0);
+    s.execute("paint.setGradientGeom", &json!({"item": 1, "start": [frame.x0, frame.y0], "end": [frame.x1, frame.y1]})).unwrap();
+    let Paint::Gradient(g) = type_path(&s, id).stroke_paint() else { panic!("a gradient stroke") };
+    assert_eq!(g.geom.unwrap().end, Point::new(frame.x1, frame.y1));
+    assert_eq!(type_path(&s, id).fill_paint(), fill, "an explicit stroke row keeps the fill");
+    assert_eq!(text(&s, id).runs, original.runs);
+}
+
+#[test]
+fn create_outlines_keeps_a_painted_type_path_behind_the_characters() {
+    let mut plain = session();
+    let plain_id = area(&mut plain);
+    plain.execute("select.typePath", &json!({"ids": [plain_id.0]})).unwrap();
+    let reply = plain.execute("type.createOutlines", &json!({})).unwrap();
+    let plain_doc = &plain.doc().unwrap().doc;
+    let plain_group = plain_doc.node(NodeId(reply["ids"][0].as_u64().unwrap())).unwrap();
+    let NodeKind::Group { children: plain_children, .. } = &plain_group.kind else { panic!("an outline group") };
+    assert!(!plain_children.is_empty());
+
+    let mut s = session();
+    let id = area(&mut s);
+    let frame = text(&s, id).type_path_outline().unwrap().bounds().unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let reply = s.execute("type.createOutlines", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let group = doc.node(NodeId(reply["ids"][0].as_u64().unwrap())).unwrap();
+    let NodeKind::Group { children, .. } = &group.kind else { panic!("an outline group") };
+    assert_eq!(children.len(), plain_children.len() + 1, "only painted type paths add artwork");
+    let path = &children[0];
+    assert!(matches!(path.kind, NodeKind::Path { .. }));
+    assert_eq!(path.appearance.fill_paint(), solid("#ff0000"));
+    assert_eq!(path.geometric_bounds(), Some(frame));
+    assert_ne!(path.id, id);
+    assert_ne!(path.id, group.id);
+    for (outlined, plain) in children[1..].iter().zip(plain_children) {
+        assert_eq!(outlined.kind, plain.kind);
+        assert_eq!(outlined.appearance, plain.appearance);
+        assert_ne!(outlined.id, path.id);
+    }
+}
+
+#[test]
+fn stroke_inspection_reads_selected_type_paths() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    assert!(s.shown_stroke().is_none(), "no type path stroke yet");
+    s.execute("stroke.set", &json!({"weight": 7, "profile": "lens"})).unwrap();
+    let shown = s.shown_stroke().unwrap();
+    assert_eq!(shown.width, 7.0);
+    assert!(shown.profile.is_some());
+    assert!(s.edited_strokes_profiled());
+    assert!(!s.doc().unwrap().stroke_mixed().weight);
+    s.execute("select.typePath", &json!({"ids": [b.0]})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 3, "profile": "uniform"})).unwrap();
+    assert!(!s.edited_strokes_profiled());
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    assert!(s.doc().unwrap().stroke_mixed().weight);
+    assert!(s.edited_strokes_profiled());
+    s.edit("Brush", |d, _| {
+        for id in [a, b] {
+            let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not text") };
+            t.type_path_paint.as_deref_mut().unwrap().stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.brushed_strokes_profiled(), Some(true));
+    s.execute("select.typePath", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(s.brushed_strokes_profiled(), Some(false));
+    // A type path without a stroke has no profile to inspect.
+    s.edit("Remove type path paint", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(b).unwrap().kind else { panic!("not text") };
+        t.type_path_paint = None;
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.shown_stroke().is_none());
+    assert!(s.brushed_strokes_profiled().is_none());
+    assert!(!s.edited_strokes_profiled());
+}
+
+#[test]
+fn weight_steps_edit_only_type_paths_in_one_undo_step() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    let runs = [text(&s, a).runs, text(&s, b).runs];
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    let n = undo_len(&s);
+    s.execute("stroke.weightUp", &json!({})).unwrap();
+    assert_eq!(undo_len(&s), n, "a missing stroke stays missing");
+    s.execute("stroke.set", &json!({"weight": 7})).unwrap();
+    let n = undo_len(&s);
+    s.execute("stroke.weightUp", &json!({})).unwrap();
+    assert_eq!(undo_len(&s), n + 1);
+    for id in [a, b] {
+        assert!(type_path(&s, id).stroke().unwrap().width > 7.0);
+    }
+    s.execute("stroke.weightDown", &json!({})).unwrap();
+    assert_eq!(undo_len(&s), n + 2);
+    for (id, runs) in [a, b].into_iter().zip(runs) {
+        assert_eq!(type_path(&s, id).stroke().unwrap().width, 7.0);
+        assert_eq!(text(&s, id).runs, runs);
+    }
+    s.execute("stroke.set", &json!({"weight": 0})).unwrap();
+    let n = undo_len(&s);
+    s.execute("stroke.weightDown", &json!({})).unwrap();
+    assert_eq!(undo_len(&s), n, "the minimum weight records no change");
+}

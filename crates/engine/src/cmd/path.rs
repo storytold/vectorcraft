@@ -2874,6 +2874,7 @@ mod tests {
             key_anchor: Some((NodeId(90), (0, 3))),
             symbol_part: Some(vectorcraft_doc::SymbolPart { instance: NodeId(94), path: vec![0, 2] }),
             on_path_member: Some(NodeId(95)),
+            type_paths: [NodeId(96)].into(),
             new_art: Arc::new([NodeId(90), NodeId(97)].into()),
         }
     }

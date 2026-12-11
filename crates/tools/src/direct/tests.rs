@@ -611,10 +611,10 @@ fn dragging_a_frame_corner_or_edge_reshapes_area_type() {
     let s = Selection::default();
     let cx1 = cx(&d, &s, &p);
     let mut t = DirectSelectionTool::new(false);
-    // The bottom-right corner of the 120 × 40 frame at (300, 300) selects the text...
+    // The bottom-right corner of the 120 × 40 frame at (300, 300) selects the text's type path...
     assert_eq!(
         t.pointer(&cx1, &PointerEvent::new(PointerKind::Down, 421.0, 339.0)),
-        vec![Action::Exec("select.set".into(), json!({"ids": [text.0]})), Action::Notify(FRAME_PICKED.into())]
+        vec![Action::Exec("select.typePath".into(), json!({"ids": [text.0], "mode": "set"})), Action::Notify(FRAME_PICKED.into())]
     );
     // ...and drags that corner.
     let a = t.pointer(&cx1, &PointerEvent::new(PointerKind::Drag, 461.0, 399.0));
@@ -782,7 +782,7 @@ fn dragging_an_anchor_of_type_on_a_path_reshapes_its_path() {
     let mut t = DirectSelectionTool::new(false);
     assert_eq!(
         t.pointer(&cx1, &PointerEvent::new(PointerKind::Down, 101.0, 301.0)),
-        vec![Action::Exec("select.set".into(), json!({"ids": [text.0]}))]
+        vec![Action::Exec("select.typePath".into(), json!({"ids": [text.0], "mode": "set"}))]
     );
     let a = t.pointer(&cx1, &PointerEvent::new(PointerKind::Drag, 121.0, 261.0));
     assert_eq!(a[0], Action::Begin("Reshape Type Path".into()));

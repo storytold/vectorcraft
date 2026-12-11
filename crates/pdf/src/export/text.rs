@@ -13,6 +13,12 @@ impl Exporter<'_> {
     /// (vector paths, like symbol instances) where the layout placed them; their characters
     /// write no glyph.
     pub(super) fn text(&mut self, s: &mut Surface, n: &Node, t: &TextObject, page: Rect) {
+        // The type path's own fills and strokes paint behind the characters.
+        if let Some(shape) = n.type_path_shape()
+            && let vectorcraft_doc::NodeKind::Path { path, rule, .. } = &shape.kind
+        {
+            self.shape(s, &shape, &path.to_bezpath(), *rule, page);
+        }
         let doc = self.doc;
         let resolved = doc.inline_resolved(t);
         let t = &*resolved;

@@ -16,6 +16,25 @@ fn basic_ops() {
     assert!(s.is_empty());
 }
 
+/// Selected type paths are all the selected objects: adding another object ends them, removing
+/// one keeps the rest, and a new selection clears them.
+#[test]
+fn type_paths_end_when_the_selection_holds_anything_else() {
+    let mut s = Selection::default();
+    s.set_type_paths([NodeId(1), NodeId(2)]);
+    assert!(s.is_type_paths());
+    s.remove(NodeId(1));
+    assert!(s.is_type_paths() && s.objects == [NodeId(2)]);
+    s.add(NodeId(3));
+    assert!(!s.is_type_paths() && s.type_paths.is_empty());
+    s.set_type_paths([NodeId(2)]);
+    s.remove_all([NodeId(2)]);
+    assert!(!s.is_type_paths() && s.type_paths.is_empty());
+    s.set_type_paths([NodeId(2)]);
+    s.set([NodeId(2)]);
+    assert!(!s.is_type_paths());
+}
+
 #[test]
 fn remove_all_does_what_removing_each_does() {
     let mut s = Selection::default();

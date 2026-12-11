@@ -146,6 +146,15 @@ pub struct TextObject {
     /// and the file saves them only when not empty. A file's longer list opens with the first 8.
     #[serde(default, rename = "listLevelCounts", skip_serializing_if = "Vec::is_empty", deserialize_with = "tabs_lists::read_level_counts")]
     pub list_level_counts: Vec<u32>,
+    /// The type path's own fills and strokes (area type's frame, type on a path's path), in
+    /// document space like other art: they paint behind the characters. Direct Selection and Group
+    /// Selection select the type path ([`crate::Selection::type_paths`]), and the fill and stroke
+    /// commands then paint it. Point type has no type path, so it ignores this
+    /// ([`Self::type_path_appearance`]). `None` for new type and for documents from before it, and
+    /// saved only when set.
+    /// <https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312>
+    #[serde(default, rename = "typePath", skip_serializing_if = "Option::is_none")]
+    pub type_path_paint: Option<Box<Appearance>>,
     /// Cached layout bounds in text space, filled in by the layout engine (not serialized).
     #[serde(skip)]
     pub cached_bounds: Option<Rect>,

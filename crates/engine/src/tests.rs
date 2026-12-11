@@ -258,6 +258,7 @@ mod trap;
 mod turn_direction;
 mod typearea;
 mod typeglyphbounds;
+mod typepath;
 mod typescale;
 mod typeundo;
 mod units;

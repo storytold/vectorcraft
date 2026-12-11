@@ -120,6 +120,7 @@ pub(crate) mod threads;
 pub mod toast;
 pub(crate) mod typecmd;
 mod typemenu;
+pub(crate) mod typepath;
 mod variablecmds;
 pub(crate) mod views;
 pub mod wand;

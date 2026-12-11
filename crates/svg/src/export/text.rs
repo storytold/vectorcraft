@@ -111,7 +111,9 @@ impl Writer<'_> {
         // Live type with an inside or outside character stroke writes that stroke apart from the
         // text, in the group.
         let apart = !outlined && t.runs.iter().any(|r| aligned(&r.style));
-        if !painted && !inline && !apart {
+        // The type path's own fills and strokes paint behind the characters, in the group.
+        let framed = n.type_path_shape();
+        if !painted && !inline && !apart && framed.is_none() {
             #[cfg(test)]
             DRAW_HANDED.with(|d| d.set(true));
             return chars(self, n);
@@ -120,6 +122,13 @@ impl Writer<'_> {
         let a = self.attrs(&css::transparency(n));
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
+        if let Some(shape) = &framed
+            && let NodeKind::Path { path, rule, .. } = &shape.kind
+        {
+            let fd = self.path_d(path, self.xf);
+            let frame = Node::path(NodeId(u64::MAX), path.clone(), (*shape.appearance).clone());
+            self.shape(&frame, &fd, None, &[path], *rule, path.bounds());
+        }
         let mut all = lay.to_bezpath();
         for (_, bar) in vectorcraft_text::decorations(&lay, db, t) {
             all.extend(bar.iter());

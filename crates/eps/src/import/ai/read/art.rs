@@ -436,7 +436,7 @@ impl<'a> Reader<'a> {
 
     /// A stroke of `paint` with graphics state `gs`'s weight, caps, joins, miter limit, dashes and
     /// overprint, its weight and dashes at the scale the art is read at ([`Self::space_scale`]).
-    fn stroke_layer(&mut self, paint: Paint, gs: &GState) -> StrokeLayer {
+    pub(super) fn stroke_layer(&mut self, paint: Paint, gs: &GState) -> StrokeLayer {
         let k = self.space_scale();
         let mut st = StrokeLayer::new(paint, gs.line_width() * k);
         st.cap = gs.cap;

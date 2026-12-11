@@ -20,11 +20,14 @@ use std::sync::Arc;
 use craft_geom::AnchorKind;
 use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Burasagari, CharStyle, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{
+    AppearanceItem, Burasagari, CharStyle, FillLayer, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun,
+};
 
 use super::super::super::predefined_cmap::{self, CMapCodes, composite_font};
 use super::super::obj::V;
 use super::art::path_data;
+use super::containers::close;
 use super::{FLIP, GState, HashSet, Kind, Node, NodeId, Reader};
 use crate::latin;
 
@@ -80,6 +83,9 @@ struct TextPath {
     start: f64,
     /// The frame or path, in art space, and the kind of the anchor each of its segments ends on.
     path: Option<(BezPath, Vec<AnchorKind>)>,
+    /// The fill and stroke the frame or path was painted with (`F`, `S`, `B` and their closing
+    /// forms): the type path's own ([`TextObject::type_path_paint`]). None for `N` and `n`.
+    paint: Option<vectorcraft_doc::Appearance>,
 }
 
 /// Paragraphs in a row that start with the same attributes.
@@ -509,27 +515,47 @@ impl Reader<'_> {
         let start = start.filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(0.0);
         t.past_limit |= t.paths.len() >= MAX_TEXT_PATHS;
         if !t.past_limit {
-            t.paths.push(TextPath { matrix, start, path: None });
+            t.paths.push(TextPath { matrix, start, path: None, paint: None });
         }
         t.in_path = true;
     }
 
-    /// The path painted (or `TP`, ending the text path): the text path's frame or path.
-    pub(super) fn text_path(&mut self) {
-        let path = std::mem::take(&mut self.path);
+    /// The path painted with `op` (or `TP`, ending the text path, with none): the text path's
+    /// frame or path. Lowercase operators close its last subpath. A fill or stroke it is painted
+    /// with is the type path's own.
+    pub(super) fn text_path(&mut self, op: Option<&str>) {
+        let mut path = std::mem::take(&mut self.path);
         let kinds = std::mem::take(&mut self.path_kinds);
         self.end_path_quietly();
+        if op.and_then(|op| op.chars().next()).is_some_and(|c| c.is_ascii_lowercase()) {
+            close(&mut path);
+        }
+        let (fill, stroke) = match op.map(str::to_ascii_lowercase).as_deref() {
+            Some("f") => (true, false),
+            Some("s") => (false, true),
+            Some("b") => (true, true),
+            _ => (false, false),
+        };
+        let gs = self.gs.clone();
+        let mut items = vec![];
+        if fill {
+            items.push(AppearanceItem::Fill(FillLayer { overprint: gs.overprint_fill, ..FillLayer::new(gs.fill.clone()) }));
+        }
+        if stroke {
+            items.push(AppearanceItem::Stroke(self.stroke_layer(gs.stroke.clone(), &gs)));
+        }
         if let Some(p) = self.text.as_mut().filter(|t| !t.past_limit).and_then(|t| t.paths.last_mut())
             && p.path.is_none()
             && !path.elements().is_empty()
         {
             p.path = Some((path, kinds));
+            p.paint = (!items.is_empty()).then(|| vectorcraft_doc::Appearance { items, ..Default::default() });
         }
     }
 
     /// `TP`.
     pub(super) fn end_text_path(&mut self) {
-        self.text_path();
+        self.text_path(None);
         if let Some(t) = self.text.as_mut() {
             t.in_path = false;
         }
@@ -908,11 +934,19 @@ impl Reader<'_> {
         // Area type with linked areas, also when the limits leave one frame of it.
         let linked = t.kind == 1 && (all_areas > 1 || t.past_limit);
         let areas: Vec<&TextPath> = t.paths.iter().filter(|p| p.path.is_some()).take(most).collect();
-        let placed: Vec<(Affine, TextKind)> = match t.kind {
-            1 if areas.len() > 1 => areas.into_iter().map(|p| placed(1, Some(p))).collect(),
-            0 => vec![placed(0, t.paths.first())],
-            kind => vec![placed(kind, areas.first().copied().or(t.paths.first()))],
+        let picked: Vec<(i64, Option<&TextPath>)> = match t.kind {
+            1 if areas.len() > 1 => areas.into_iter().map(|p| (1, Some(p))).collect(),
+            0 => vec![(0, t.paths.first())],
+            kind => vec![(kind, areas.first().copied().or(t.paths.first()))],
         };
+        // Each frame or path keeps the fill and stroke it was painted with.
+        let placed: Vec<(Affine, TextKind, Option<vectorcraft_doc::Appearance>)> = picked
+            .into_iter()
+            .map(|(kind, p)| {
+                let (m, kind) = placed(kind, p);
+                (m, kind, p.and_then(|p| p.paint.clone()))
+            })
+            .collect();
         if t.kind == 1 && (t.past_limit || all_areas > placed.len()) {
             self.warn(LINKED_AREAS_LEFT_OUT);
         }
@@ -938,8 +972,10 @@ impl Reader<'_> {
         // The tab stops copied into the paragraphs and frames.
         let mut copied = 0;
         let mut nodes = Vec::with_capacity(placed.len());
-        for (m, kind) in placed {
+        for (m, kind, paint) in placed {
             let mut obj = TextObject::point(kurbo::Point::ZERO, "", last_style.clone());
+            // Point type has no type path to paint.
+            obj.type_path_paint = paint.filter(|_| !matches!(kind, TextKind::Point)).map(Box::new);
             obj.kind = kind;
             obj.vertical = t.vertical;
             obj.xf = to_doc * m * FLIP;
