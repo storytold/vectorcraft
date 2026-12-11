@@ -151,9 +151,10 @@ pub(super) fn path_options(prefs: &Prefs, tool: &str) -> PathOptionsSettings {
 }
 
 /// The side of the bounding box's corner and side handles: `theme_side` (the theme's `size.handle.md`) at the default
-/// Size, one point bigger or smaller per step of Selection & Anchor Display › Size, as the anchors grow.
+/// Size, one point bigger or smaller per step of Selection & Anchor Display › Size, as the anchors grow. The tools take
+/// a press on the handles at the same side ([`vectorcraft_tools::box_handle_side`]).
 pub(super) fn box_handle_side(prefs: &Prefs, theme_side: f32) -> f32 {
-    theme_side + grow(prefs)
+    vectorcraft_tools::box_handle_side(f64::from(theme_side), prefs.anchor_size) as f32
 }
 
 /// Points bigger (or smaller) than the default size, per step of Size.

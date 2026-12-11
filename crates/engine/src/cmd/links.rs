@@ -652,7 +652,7 @@ fn missing(g: &Group, base: LinkBase) -> bool {
 }
 
 /// Is image `key` of `d` showing its preview (its file not read)?
-fn previewing(d: &Document, key: &str) -> bool {
+pub(crate) fn previewing(d: &Document, key: &str) -> bool {
     d.images.get(key).is_none_or(ImageBlob::is_proxy)
 }
 
