@@ -37,7 +37,7 @@ const MAX_TILE_PX: f64 = 2048.0;
 /// What a tile is kept under: the pattern's name, the bits of its raster scale
 /// ([`raster_scale`]), ink plane, and the undecoded-image mark, image smoothing and Low-quality 3D
 /// ([`RenderOptions::three_d_draft`]) settings.
-type TileKey = (String, u64, Ink, (bool, bool, bool), Option<u64>, bool);
+type TileKey = (String, u64, Ink, (bool, bool, bool), Option<u64>, bool, Option<(u8, bool)>);
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
@@ -258,6 +258,8 @@ fn rasterize(r: &mut Renderer, f: &Frame, def: &PatternDef, region: Rect, size: 
         plates: f.plates,
         unseparated: f.unseparated,
         neutral_marks: f.neutral_editor_marks,
+        editor_probe: f.editor_probe,
+        blending_editor_marks: f.blending_editor_marks,
         editor_marks: f.plates.and_then(crate::proof::PlateLut::separation_proof).map(|_| &marks),
     };
     let (image, left_out) = rasterize_as(r, f.doc, def, (region, size, true), tile, images, |r, ctx| r.finish(ctx, r.raster));
@@ -270,6 +272,8 @@ struct TileDraw<'a> {
     plates: Option<&'a crate::proof::PlateLut>,
     unseparated: Option<&'a Document>,
     neutral_marks: bool,
+    editor_probe: Option<u8>,
+    blending_editor_marks: bool,
     editor_marks: Option<&'a std::cell::Cell<bool>>,
 }
 
@@ -322,8 +326,8 @@ fn rasterize_as<T>(
             editor_marks: tile.editor_marks,
             unseparated: tile.unseparated,
             blended_editor_marks: None,
-            editor_probe: None,
-            blending_editor_marks: false,
+            editor_probe: tile.editor_probe,
+            blending_editor_marks: tile.blending_editor_marks,
             doc,
             symbols: &symbols,
             view: v,
@@ -403,6 +407,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             (f.opts.mark_undecoded_images, f.opts.smooth_images, draft),
             plate_generation,
             f.neutral_editor_marks,
+            f.editor_probe.map(|value| (value, f.blending_editor_marks)),
         )
     };
     let cms = vectorcraft_color::cms::active();
@@ -428,6 +433,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let still = lookup(&key_for(false));
     let hit = if f.opts.three_d_draft && still.as_ref().is_none_or(|h| h.5) { lookup(&key_for(true)) } else { still.clone() };
     let keep_marks = |editor_marks| {
+        f.track_blended_editor_mark(editor_marks);
         if editor_marks && let Some(marks) = f.editor_marks {
             marks.set(true);
         }

@@ -290,7 +290,7 @@ impl Frame<'_> {
         self.ink.fixed(neutral.map_or(rgba, |value| [value, value, value, rgba[3]]))
     }
 
-    fn track_blended_editor_mark(&self, drawn: bool) {
+    pub(crate) fn track_blended_editor_mark(&self, drawn: bool) {
         if drawn
             && self.blending_editor_marks
             && let Some(marks) = self.blended_editor_marks

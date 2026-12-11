@@ -214,7 +214,11 @@ impl Renderer {
             let mut p = g.all.clone();
             p.apply_affine(xf);
             ctx.set_transform(Affine::IDENTITY);
-            ctx.set_paint(if f.editor_marks.is_some() || f.neutral_editor_marks { f.editor_paint([0, 0, 0, 255]) } else { peniko::Color::BLACK });
+            ctx.set_paint(if f.editor_marks.is_some() || f.neutral_editor_marks || f.editor_probe.is_some() {
+                f.editor_paint([0, 0, 0, 255])
+            } else {
+                peniko::Color::BLACK
+            });
             ctx.set_fill_rule(peniko::Fill::NonZero);
             ctx.fill_path(&p);
             ctx.set_stroke(kurbo::Stroke::new(self.hairline));

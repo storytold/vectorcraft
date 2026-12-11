@@ -687,6 +687,9 @@ impl Renderer {
         if hashed.images || hashed.placed_documents || hashed.shows_definitions() {
             f.plates.map(|plates| plates.generation).hash(&mut h);
         }
+        if let Some(probe) = f.editor_probe {
+            (probe, f.blending_editor_marks).hash(&mut h);
+        }
         // Cached effects can include dashed strokes drawn as solid lines.
         f.opts.solid_dashes.hash(&mut h);
         f.hidden_inputs.hash(&mut h);
