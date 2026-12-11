@@ -39,6 +39,7 @@ use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
 use craft_geom::Rect as DRect;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
+use vectorcraft_engine::cmd::print::PAPER;
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PrintArtboards, PrintImage, PrintLayers, PrintOverprints, PrintScaling,
@@ -279,13 +280,27 @@ fn printer_of(destination: &Destination) -> String {
 /// Open the Print dialog on the document's print settings and the system's default printer.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
-    // The settings saved with the document, every field filled in (defaults if never set up).
-    let saved: PrintSettings = st.doc.print_setup.clone().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    // The settings saved with the document, every field filled in (if never set up: the defaults on the paper printed
+    // or kept last).
+    let saved: PrintSettings = match &st.doc.print_setup {
+        Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
+        None => last_paper(&app.session.prefs.last_print_paper),
+    };
     // The saved preset these settings are, if any (else [Default], shown as [Custom] if they differ).
     let preset = app.session.prefs.print_presets.iter().find(|p| p.settings == saved).map_or(DEFAULT_PRESET, |p| p.name.as_str()).to_string();
     let fields = fields_of(&saved)?;
     let document = st.uid;
     start(app, PrintMode::Print, Some(document), fields, preset, Default::default())
+}
+
+/// The default print settings on the paper `print.setup` kept last (`kept`); the defaults alone when it is empty or
+/// no longer reads (an older or edited preferences file).
+fn last_paper(kept: &Map<String, Value>) -> PrintSettings {
+    let mut v = serde_json::to_value(PrintSettings::default()).unwrap_or_default();
+    if let Some(fields) = v.as_object_mut() {
+        fields.extend(kept.iter().filter(|(k, _)| PAPER.contains(&k.as_str())).map(|(k, x)| (k.clone(), x.clone())));
+    }
+    serde_json::from_value::<PrintSettings>(v).ok().filter(|set| set.check().is_ok()).unwrap_or_default()
 }
 
 /// Open the preset editor on the saved preset `name`, or on a new preset starting from `preset`
@@ -1170,8 +1185,8 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         length("overlap", tl!("Overlap:"), units).enabled_when_in("scaling", tiles.clone()),
         Param::new("tileRange", tl!("Tile Range:"), ParamKind::text("")).enabled_when_in("scaling", tiles.clone()),
         note("tilesNote", tl!("Tiles are numbered across, then down; leave the range empty for every tile.")).visible_when_in("scaling", tiles),
-        flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat),
-        length("gutter", tl!("Gutter:"), units).enabled_when("copiesPerSheet", true),
+        flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat.iter().copied()),
+        length("gutter", tl!("Gutter:"), units).enabled_when_in("scaling", flat).enabled_when("copiesPerSheet", true),
     ];
     let marks = marks_and_bleed(units);
     let output = vec![

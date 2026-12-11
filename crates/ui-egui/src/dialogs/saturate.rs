@@ -46,11 +46,15 @@ fn params(fields: &DialogFields) -> Value {
 }
 
 fn rows() -> Vec<Param> {
-    vec![Param::custom("intensity", tl!("Intensity"), |ui, fields, _cx| {
-        // The rail runs from grey to a fully saturated colour.
-        percent_row(ui, fields, "intensity", tl!("Intensity"), |x| Srgba::from(c32(&Color::from_hsb(12.0, x, 0.85))));
-        ui.response()
-    })]
+    vec![
+        Param::custom("intensity", tl!("Intensity"), |ui, fields, _cx| {
+            // The rail runs from grey to a fully saturated colour.
+            percent_row(ui, fields, "intensity", tl!("Intensity"), |x| Srgba::from(c32(&Color::from_hsb(12.0, x, 0.85))));
+            ui.response()
+        })
+        // The slider row draws its own caption.
+        .hide_caption(),
+    ]
 }
 
 #[cfg(test)]
@@ -80,5 +84,21 @@ mod tests {
         assert_eq!(st.history.undo.len(), undo + 1);
         let c = st.doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.fill_paint().color().unwrap();
         assert!(c.to_hsb()[1] < 1e-3, "fully desaturated");
+    }
+
+    #[test]
+    fn the_intensity_slider_has_one_caption() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(800.0, 600.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        let captions: Vec<String> = panel.texts().into_iter().map(|(text, _)| text).filter(|text| text.contains("Intensity")).collect();
+        assert_eq!(captions.len(), 1, "one Intensity caption, got {captions:?}");
     }
 }

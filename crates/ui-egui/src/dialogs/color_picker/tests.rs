@@ -693,10 +693,13 @@ fn a_script_picker_shows_cmyk_in_the_scripts_document_profile() {
     let color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
     open_for_script(&mut app, color, true, (None, Some(cms::FOGRA52_CMYK.to_string())));
     let open = app.color_dialogs.pickers.last().unwrap();
-    let [r, g, b] = cms::for_document(None, Some(cms::FOGRA52_CMYK)).display_rgb(&color);
-    assert_eq!(open.start, Srgba::rgb(r, g, b), "the picker shows the color through the script document's profile");
-    assert_ne!(open.start, srgba(&color), "the front document's profile shows the color differently");
     let inks = script_inks(&(None, Some(cms::FOGRA52_CMYK.to_string())));
+    let shown = |cms: &cms::Cms| {
+        let [r, g, b] = working_cmyk(cms).unwrap().to_srgb([1.0, 0.0, 0.0, 0.0]);
+        Srgba::rgb(r, g, b)
+    };
+    assert_eq!(open.start, shown(&inks), "the picker shows the color through the script document's profile");
+    assert_ne!(open.start, shown(&cms::active()), "the front document's profile shows the color differently");
     assert_eq!(inks.settings().cmyk, cms::FOGRA52_CMYK, "the CMYK fields and gamut use the script document's profile");
 }
 
@@ -717,6 +720,83 @@ fn a_script_picker_opens_an_rgb_color_as_its_rgb_fields_read_it() {
     let [r, g, b] = inks.display_rgb(&color);
     assert_ne!(Srgba::rgb(r, g, b), srgba(&color), "the two RGB profiles show the color differently");
     assert_eq!(srgba_in(&color, Some(&inks)), srgba(&color), "the opening color and the RGB fields use one profile");
+}
+
+/// A CMYK fill or stroke opens with its own inks in the CMYK fields, in a CMYK and in an RGB document, and a value typed
+/// into one field changes that ink alone: the others are not worked out again from the color's RGB.
+#[test]
+fn a_cmyk_color_opens_with_its_inks_and_a_typed_ink_keeps_the_others() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+    for (mode, stroke) in [("cmyk", false), ("cmyk", true), ("rgb", false)] {
+        let (app, _) = app();
+        let mut panel = Panel::new(crate::testing::windowed(app), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        let inks = json!({"c": 0, "m": 100, "y": 0, "k": 0});
+        let paint = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        panel.app().run("file.documentColorMode", json!({"mode": mode})).unwrap();
+        panel.app().run(paint, json!({"color": inks})).unwrap();
+        panel.app().run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        panel.frame();
+        panel.frame();
+        let fields = |panel: &Panel| ["Cyan", "Magenta", "Yellow", "Black"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
+        assert_eq!(fields(&panel), ["0", "100", "0", "0"], "{mode} stroke {stroke}: the fields show the stored inks");
+        let [r, g, b] = working_cmyk(&cms::active()).unwrap().to_srgb([0.0, 1.0, 0.0, 0.0]);
+        let start = panel.app().color_dialogs.pickers.last().unwrap().start;
+        assert_eq!(start, Srgba::rgb(r, g, b), "{mode} stroke {stroke}: the inks show through the document's CMYK profile");
+        panel.click_role("Yellow", Role::SPIN_BUTTON);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text("20");
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        assert_eq!(fields(&panel), ["0", "100", "20", "0"], "{mode} stroke {stroke}: the typed ink changes alone");
+        let (ctx, id) = (panel.ctx().clone(), id(&panel.app()));
+        assert!(panel.app().dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, id)));
+        panel.frame();
+        let (fill, line) = crate::panels::current_paints(&panel.app());
+        let got = if stroke { line } else { fill }.color();
+        assert_eq!(got, Some(Color::cmyk(0.0, 1.0, 0.2, 0.0)), "{mode} stroke {stroke}: OK keeps the inks as shown");
+    }
+}
+
+/// In a CMYK document, C0 M100 Y0 K0 typed into the picker's four CMYK fields paints exactly those inks, and the picker
+/// opened again on them shows them and answers OK without changing them.
+#[test]
+fn typed_cmyk_inks_stay_as_typed_through_ok_and_reopening() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+    let (app, _) = app();
+    let mut panel = Panel::new(crate::testing::windowed(app), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    panel.app().run("paint.setFill", json!({"color": {"c": 50, "m": 0, "y": 0, "k": 0}})).unwrap();
+    let names = ["Cyan", "Magenta", "Yellow", "Black"];
+    let fields = |panel: &Panel| names.map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
+    let confirm = |panel: &mut Panel| {
+        let (ctx, id) = (panel.ctx().clone(), id(&panel.app()));
+        assert!(panel.app().dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, id)));
+        panel.frame();
+    };
+    let fill = |panel: &Panel| crate::panels::current_paints(&panel.app()).0.color();
+    panel.app().run("ui.colorPicker", json!({})).unwrap();
+    panel.frame();
+    panel.frame();
+    for (name, value) in names.into_iter().zip(["0", "100", "0", "0"]) {
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(value);
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+    }
+    assert_eq!(fields(&panel), ["0", "100", "0", "0"], "the fields show the typed inks");
+    confirm(&mut panel);
+    assert_eq!(fill(&panel), Some(Color::cmyk(0.0, 1.0, 0.0, 0.0)), "OK paints the typed inks");
+    panel.app().run("ui.colorPicker", json!({})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert_eq!(fields(&panel), ["0", "100", "0", "0"], "the picker opens again on the typed inks");
+    confirm(&mut panel);
+    assert_eq!(fill(&panel), Some(Color::cmyk(0.0, 1.0, 0.0, 0.0)), "OK with nothing typed keeps the inks");
 }
 
 #[test]

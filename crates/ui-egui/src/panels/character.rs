@@ -48,15 +48,46 @@ use crate::font_menu;
 /// Font/paragraph controls and named-style capture use this; dimensional fields use `shared_effective`.
 pub(crate) fn text_style(app: &VectorcraftApp) -> Option<(CharStyle, vectorcraft_doc::ParaStyle)> {
     let state = app.session.active()?;
-    // Hover changes the canvas, but the picker compares its next row click against the committed font.
+    // Hover changes the canvas, but the picker compares its next row click against the committed font. The
+    // range is clamped to that document's text too, which a preview's reflow of a threaded story shortens.
     let doc = state.interaction.as_ref().filter(|_| app.font_preview_owner.is_some()).map_or(&state.doc, |preview| &preview.doc);
-    if let Some((id, a, b)) = text_editing(app)
+    if let Some((id, a, b)) = editing_in(app, doc)
         && let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind)
     {
         return Some((vectorcraft_text::edit::insertion_style(&t.runs, a, b), t.para_at(t.paragraphs_in(a, a).start).clone()));
     }
     let NodeKind::Text(t) = &first_selected_text_node_in(state, doc)?.kind else { return None };
     Some((t.first_style(), t.para_at(0).clone()))
+}
+
+/// The character style [`font_menu::font_fields`] shows: [`text_style`]'s, or, during a wheel run over them, the
+/// style the selected characters have in the notch's preview, which can move them on to the next frame of their
+/// story. The family picker cancels a wheel run whose field is given a family other than the run's first or latest.
+/// The family field of [`controls`] reports a wheel run only when it ends, so no preview changes its value.
+pub(crate) fn font_field_style(app: &VectorcraftApp) -> Option<CharStyle> {
+    let preview = || {
+        let state = app.session.active()?;
+        let run = state.interaction.as_ref().filter(|it| it.label == font_menu::PREVIEW_LABEL && app.font_preview_owner.is_none())?;
+        // At a caret the run sets the whole frame, so the characters left there have its style.
+        let (id, a, _) = editing_in(app, &run.doc).filter(|&(_, a, b)| b > a)?;
+        let story = run.doc.story_of(id);
+        let edited = story.iter().position(|&frame| frame == id)?;
+        let mut offset = a;
+        for &frame in story.iter().take(edited) {
+            let NodeKind::Text(text) = &run.doc.node(frame)?.kind else { return None };
+            offset += vectorcraft_text::edit::runs_len(&text.runs);
+        }
+        for &frame in &story {
+            let NodeKind::Text(text) = &state.doc.node(frame)?.kind else { return None };
+            let len = vectorcraft_text::edit::runs_len(&text.runs);
+            if offset < len {
+                return Some(vectorcraft_text::edit::insertion_style(&text.runs, offset, len));
+            }
+            offset -= len;
+        }
+        None
+    };
+    preview().or_else(|| text_style(app).map(|(style, _)| style))
 }
 
 /// The first selected text descendant, shared by Character and Paragraph controls.
@@ -661,9 +692,29 @@ pub(crate) fn range_style(app: &mut VectorcraftApp, p: Value) {
 
 /// The text object the Type tool is editing and its selection (clamped to the text).
 pub(crate) fn text_editing(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
+    editing_in(app, &app.session.active()?.doc)
+}
+
+/// [`text_editing`] clamped to the text a live preview edits ([`preview_base`]).
+pub(crate) fn text_editing_for_preview(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
+    editing_in(app, preview_base(app)?)
+}
+
+/// The document a live preview edits: the document of the interaction in progress, which each preview
+/// starts from again (`Session::preview`), else the document. A preview reflows a threaded story, so a
+/// frame can hold fewer characters while it shows. The Type tool's own typing interaction is not one a
+/// preview edits, so the document is read while it lasts; a caller begins its preview's interaction
+/// first, which keeps the typing in the document, Real-time Drawing off included.
+pub(crate) fn preview_base(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Document> {
+    let st = app.session.active()?;
+    Some(st.interaction.as_ref().filter(|it| it.label != "Typing").map_or(&*st.doc, |it| &*it.doc))
+}
+
+/// The text object the Type tool is editing and its selection, clamped to that object's text in `doc`.
+fn editing_in(app: &VectorcraftApp, doc: &vectorcraft_doc::Document) -> Option<(NodeId, usize, usize)> {
     let o = app.session.tool_options();
     let id = NodeId(o.get("editing")?.as_u64()?);
-    let len = match &app.session.active()?.doc.node(id)?.kind {
+    let len = match &doc.node(id)?.kind {
         NodeKind::Text(t) => vectorcraft_text::edit::runs_len(&t.runs),
         _ => return None,
     };
