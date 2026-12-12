@@ -3766,7 +3766,9 @@ through `$`:
   after a Copy or Cut (these functions, or `edit.copy`, `edit.cut`, `artboard.copy` or `artboard.cut` through
   `vc.run`, also inside `command.batch` or an action), with the clipboard still holding what the Copy or Cut put
   there and not what a `clipboard.import…` command put there since, has `copied: true` in its report, and the desktop
-  app then offers the clipboard to other apps as Edit › Copy does.
+  app then offers the clipboard to other apps as Edit › Copy does. When the run came in automation read roots and the
+  clipboard's SVG would name a linked image's file outside them at the last Copy or Cut, the report also has
+  `copySvgRefused: true`, and the desktop app leaves the SVG and its text out of what it offers.
 - `Document.saveAs(file, options?)` runs `file.saveAs`, and the document then has the new file.
   When the format is selected by a `.vctemplate` path, `saveAs` writes a template copy and leaves the document's
   file and saved state unchanged.
