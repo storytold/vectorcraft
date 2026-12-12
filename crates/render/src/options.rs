@@ -48,6 +48,8 @@ pub struct RenderOptions {
     pub dim_templates: bool,
     /// Soft proof / separations preview (see [`proof`]).
     pub proof: Option<proof::ProofSetup>,
+    /// Show the actual ink color when one plate is visible in Separations Preview.
+    pub color_single_plate: bool,
     /// Overprint Preview (see [`proof`] for what overprints).
     pub overprint_preview: bool,
     /// Trim View: clip the artwork to the artboards (nothing on the pasteboard is drawn).
@@ -207,6 +209,7 @@ impl Default for RenderOptions {
             hidden: HashSet::new(),
             dim_templates: true,
             proof: None,
+            color_single_plate: false,
             overprint_preview: false,
             trim: false,
             skip_templates: false,

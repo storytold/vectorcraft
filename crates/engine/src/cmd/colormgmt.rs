@@ -159,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Separations Preview",
             [],
             None,
-            "{on?: bool, plates?: [names], toggle?: plate, only?: plate, soloToggle?: plate (only that plate, or every plate when it is the only one shown)} Separations Preview: show the chosen plates (one plate = grayscale ink coverage) → {on, plates: [{name, spot, visible, rgb}]}",
+            "{on?: bool, plates?: [names], toggle?: plate, only?: plate, soloToggle?: plate (only that plate, or every plate when it is the only one shown), colorSinglePlate?: bool (one visible plate uses its ink color instead of grayscale)} Separations Preview: show the chosen plates → {on, colorSinglePlate, plates: [{name, spot, visible, rgb}]}",
             always,
             separations
         ),
@@ -637,6 +637,8 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
     }
     // Tints are their converted swatch's colour at their tint (exact ink percentages).
     let bases = global_bases(d);
+    let mut brushes = vectorcraft_brush::library(d);
+    let brush_colors = brush_art_colors(&brushes);
     let changed = std::cell::Cell::new(0usize);
     let mut count = |col: &Color, link: proof::Link| {
         let n = mode_color(col, link, &bases, &conv);
@@ -653,7 +655,7 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
         .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
         .chain(patterns.flat_map(|p| &mut p.art))
     {
-        map_art_colors(Arc::make_mut(a), &mut count);
+        map_art_colors(Arc::make_mut(a), &mut count, &brush_colors);
     }
     // The reply counts the colors of the document's art only, not those of the graphic styles and brushes.
     let in_art = changed.get();
@@ -666,12 +668,12 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
             map_paint_colors(paint, &mut count);
         }
         map_effect_colors(&mut g.appearance, &mut count);
+        map_stroke_brush_keys(&mut g.appearance, &mut count, &brush_colors);
     }
     // Convert each brush's art. A Hue Shift key color takes the converted color of the art color
     // it matches (a tint of a global swatch included), so the key still matches the converted art;
     // a key that matches no art color converts on its own.
     let in_styles = changed.get();
-    let mut brushes = vectorcraft_brush::library(d);
     let mut keys = false;
     for b in &mut brushes {
         let old_key = match b.kind.colorization() {
@@ -680,13 +682,17 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
         };
         let mut new_key = None;
         for art in b.art_mut() {
-            map_art_colors(art, &mut |col: &Color, link: proof::Link| {
-                let n = count(col, link);
-                if new_key.is_none() && old_key.is_some_and(|k| matches_key(col, &k)) {
-                    new_key = Some(n);
-                }
-                n
-            });
+            map_art_colors(
+                art,
+                &mut |col: &Color, link: proof::Link| {
+                    let n = count(col, link);
+                    if new_key.is_none() && old_key.is_some_and(|k| matches_key(col, &k)) {
+                        new_key = Some(n);
+                    }
+                    n
+                },
+                &brush_colors,
+            );
         }
         let colorization = match &mut b.kind {
             vectorcraft_brush::BrushKind::Art(a) => Some(&mut a.colorization),
@@ -1010,6 +1016,25 @@ pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, co
     convert_style_colors(d, conv);
 }
 
+/// The objects `nodes` placed from the file read as `src`, and the resources of `src` (the
+/// swatches, symbols, patterns and brushes placement brings along, `place::adopt`), with their
+/// RGB colors in CMYK when `d`, the document they go into, is in CMYK mode, as a paste brings them
+/// ([`paste_profiles`]). A tint of a global swatch is the converted swatch's color at its tint.
+/// Nothing changes in an RGB `d`. The layers of `src` are left as they are.
+pub(crate) fn place_colors(d: &vectorcraft_doc::Document, src: &mut vectorcraft_doc::Document, nodes: &mut [vectorcraft_doc::Node]) {
+    let Some(store) = super::paint::StoreIn::document(d) else { return };
+    let conv = |c: &Color| super::paint::stored_color(Some(&store), *c);
+    let original_brushes = vectorcraft_brush::library(src);
+    let layers = std::mem::take(&mut src.layers);
+    convert_art_and_style_colors(src, &conv);
+    src.layers = layers;
+    let bases = global_bases(src);
+    let brush_colors = brush_art_colors(&original_brushes);
+    for n in nodes {
+        map_art_colors(n, &mut |c: &Color, link: proof::Link| mode_color(c, link, &bases, &conv), &brush_colors);
+    }
+}
+
 /// The RGB and CMYK profiles the colors of `d` show through, by name: those it is assigned, else
 /// the working spaces. An assigned profile that is not available (removed since) is the working
 /// space, as the document draws through it ([`cms::for_document`]).
@@ -1163,7 +1188,11 @@ pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcra
 /// ([`paste_mismatches`]), its colors keep their numbers or convert from the source profile into
 /// the destination's with the working intent, as `choice` says for that model (default: the
 /// model's policy, [`PasteProfile::of`]). A source or destination profile that is not available
-/// keeps the numbers. `boards`: as [`paste_mismatches`].
+/// keeps the numbers. `boards`: as [`paste_mismatches`]. Unless `same_doc` (the objects go back
+/// into the document they were copied from), a CMYK `d` then takes their RGB colors in CMYK through
+/// its own color settings ([`super::paint::stored_color`]), as a paint command stores an RGB color
+/// there, whatever `choice` kept or converted and also without source profiles; Gray, Lab, CMYK
+/// and spot definitions in Lab keep their models. The mismatch lines report the profile step only.
 /// → the converted clipboard (`None` when nothing converts; its resources paste as another
 /// document's) and a line for each mismatched model (`{model, clipboard, document, choice}`).
 pub(crate) fn paste_profiles(
@@ -1171,6 +1200,7 @@ pub(crate) fn paste_profiles(
     d: &vectorcraft_doc::Document,
     choice: Option<PasteChoice>,
     boards: bool,
+    same_doc: bool,
 ) -> (Option<super::clipboard::Clipboard>, Vec<Value>) {
     let mismatches = paste_mismatches(clip, d, boards);
     let mut report = Vec::new();
@@ -1191,17 +1221,21 @@ pub(crate) fn paste_profiles(
         }
         report.push(line);
     }
-    if !rgb_on && !cmyk_on {
+    // Into another document in CMYK mode, RGB colors become CMYK as a paint command stores them.
+    let store = if same_doc { None } else { super::paint::StoreIn::document(d) };
+    if !rgb_on && !cmyk_on && store.is_none() {
         return (None, report);
     }
-    let Some([from_rgb, from_cmyk]) = &clip.source_profiles else { return (None, report) };
-    let source = cms::for_document(Some(from_rgb), Some(from_cmyk));
+    let source = clip.source_profiles.as_ref().map(|[from_rgb, from_cmyk]| cms::for_document(Some(from_rgb), Some(from_cmyk)));
     let dest = doc_cms(d);
     let intent = cms::working_settings().intent;
-    let conv = |c: &Color| match c {
-        Color::Rgb { .. } if rgb_on => source.convert_into(&dest, c, intent),
-        Color::Cmyk { .. } if cmyk_on => source.convert_into(&dest, c, intent),
-        _ => *c,
+    let conv = |c: &Color| {
+        let c = match (c, &source) {
+            (Color::Rgb { .. }, Some(from)) if rgb_on => from.convert_into(&dest, c, intent),
+            (Color::Cmyk { .. }, Some(from)) if cmyk_on => from.convert_into(&dest, c, intent),
+            _ => *c,
+        };
+        super::paint::stored_color(store.as_ref(), c)
     };
     let mut converted = clip.with_colors(&conv);
     // Converted colors are not the source document's own: its resources of the same names are
@@ -1246,45 +1280,72 @@ fn convert_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color)
     }
 }
 
+/// Original brush-art colors and their swatch links, used to convert matching per-stroke keys.
+type BrushColors = BTreeMap<String, Vec<(Color, Option<(String, f32)>)>>;
+
+fn brush_art_colors(brushes: &[vectorcraft_brush::Brush]) -> BrushColors {
+    let mut by_name = BTreeMap::new();
+    for mut brush in brushes.iter().cloned() {
+        let mut colors = Vec::new();
+        for art in brush.art_mut() {
+            map_art_colors(
+                art,
+                &mut |c, link| {
+                    colors.push((*c, link.map(|(name, tint)| (name.to_owned(), tint))));
+                    *c
+                },
+                &BrushColors::new(),
+            );
+        }
+        by_name.entry(brush.name).or_insert(colors);
+    }
+    by_name
+}
+
 /// [`proof::map_node_colors`] over `n`'s subtree, then [`map_more_colors`].
-fn map_art_colors(n: &mut vectorcraft_doc::Node, f: &mut dyn FnMut(&Color, proof::Link) -> Color) {
+fn map_art_colors(n: &mut vectorcraft_doc::Node, f: &mut dyn FnMut(&Color, proof::Link) -> Color, brush_colors: &BrushColors) {
     proof::map_node_colors(n, f);
-    map_more_colors(n, f);
+    map_more_colors(n, f, brush_colors);
 }
 
 /// `f` applied to the colors in `n`'s subtree that [`proof::map_node_colors`] does not visit: the
 /// effect colors ([`map_effect_colors`]), the Hue Shift key colors of strokes' own brush settings
 /// ([`map_stroke_brush_keys`]), the series paints and label styles a graph keeps
 /// ([`map_graph_colors`]) and the art of every opacity mask.
-fn map_more_colors(n: &mut vectorcraft_doc::Node, f: &mut dyn FnMut(&Color, proof::Link) -> Color) {
+fn map_more_colors(n: &mut vectorcraft_doc::Node, f: &mut dyn FnMut(&Color, proof::Link) -> Color, brush_colors: &BrushColors) {
     map_effect_colors(&mut n.appearance, f);
-    map_stroke_brush_keys(&mut n.appearance, f);
+    map_stroke_brush_keys(&mut n.appearance, f, brush_colors);
     if let Some(e) = n.extras_if_any() {
         if let Some(g) = e.graph.as_deref_mut() {
             map_graph_colors(g, f);
         }
         if let Some(mask) = e.mask.as_deref_mut() {
-            map_art_colors(Arc::make_mut(&mut mask.art), f);
+            map_art_colors(Arc::make_mut(&mut mask.art), f, brush_colors);
         }
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut().filter(|c| !c.is_ruler_guide()) {
-            map_more_colors(Arc::make_mut(c), f);
+            map_more_colors(Arc::make_mut(c), f, brush_colors);
         }
     }
 }
 
 /// `f` applied to the Hue Shift key color of each stroke's own brush settings in appearance `a`
-/// (Options of Selected Object, `colorization.key` of [`StrokeLayer::brush_options`]); a key
-/// that does not read is left as it is.
+/// (Options of Selected Object, `colorization.key` of [`StrokeLayer::brush_options`]). A key
+/// matching the stroke's brush art takes that art's converted color, including linked tints;
+/// unmatched keys convert independently, and unreadable keys stay as they are.
 ///
 /// [`StrokeLayer::brush_options`]: vectorcraft_doc::StrokeLayer::brush_options
-fn map_stroke_brush_keys(a: &mut vectorcraft_doc::Appearance, f: &mut dyn FnMut(&Color, proof::Link) -> Color) {
+fn map_stroke_brush_keys(a: &mut vectorcraft_doc::Appearance, f: &mut dyn FnMut(&Color, proof::Link) -> Color, brush_colors: &BrushColors) {
     for it in &mut a.items {
         let vectorcraft_doc::AppearanceItem::Stroke(st) = it else { continue };
         let Some(c) = st.brush_options.get_mut("colorization").and_then(Value::as_object_mut) else { continue };
         let Some(key) = c.get("key").and_then(|k| serde_json::from_value::<Color>(k.clone()).ok()) else { continue };
-        let n = f(&key, None);
+        let n = st.brush.as_ref().and_then(|name| brush_colors.get(name)).and_then(|colors| colors.iter().find(|(old, _)| matches_key(old, &key)));
+        let n = match n {
+            Some((color, link)) => f(color, link.as_ref().map(|(name, tint)| (name.as_str(), *tint))),
+            None => f(&key, None),
+        };
         if n != key {
             c.insert("key".into(), json!(n));
         }
@@ -1542,6 +1603,7 @@ fn plates_json(s: &Session) -> Value {
     let plates = s.active().map(|d| proof::plates(&d.doc)).unwrap_or_default();
     json!({
         "on": v.separations.is_some(),
+        "colorSinglePlate": v.color_single_plate,
         "plates": plates.iter().map(|pl| json!({
             "name": pl.name,
             "spot": pl.spot,
@@ -1554,6 +1616,9 @@ fn plates_json(s: &Session) -> Value {
 fn separations(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "view.separationsPreview";
     let mut v = proof::view();
+    if let Some(in_color) = on_param(p, "colorSinglePlate", C)? {
+        v.color_single_plate = in_color;
+    }
     let all: Vec<String> = s
         .active()
         .map(|d| proof::plates(&d.doc).into_iter().map(|p| p.name).collect())
