@@ -277,6 +277,8 @@ struct App {
     app: VectorcraftApp,
     /// The preferences, written through [`prefs::save_tick`] and on exit.
     settings: SharedSettings<AppSettings>,
+    /// Reports preferences that can't be saved.
+    unsaved: prefs::Unsaved,
     /// The file service the host's `Files` is, kept for the folders its picks chose.
     files: Arc<FileService>,
     /// Shows the native dialogs the file service was asked for.
@@ -799,6 +801,7 @@ fn main() -> std::process::ExitCode {
     if settings_report.has_problems() {
         log::warn!("the preferences were not read as saved: {settings_report:?}");
     }
+    let unsaved = prefs::Unsaved::new(&settings_report);
     // An engine preference the window's start reads before the app exists.
     let engine_pref = |key: &str| settings.lock().get().ui.engine_prefs.get(key).cloned();
     #[cfg(feature = "wgpu")]
@@ -1258,6 +1261,7 @@ fn main() -> std::process::ExitCode {
                 Ok(Box::new(App {
                     app,
                     settings,
+                    unsaved,
                     files,
                     file_panels,
                     replace_lang: None,

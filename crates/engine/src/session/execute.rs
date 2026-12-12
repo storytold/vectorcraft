@@ -144,6 +144,7 @@ impl Session {
         if self.depth == 0 && waits_for_tool_edit(id) {
             self.finish_tool_edit_later()?;
         }
+        let gesture = if self.depth == 0 { self.unrecorded_gesture() } else { None };
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
@@ -161,6 +162,11 @@ impl Session {
         self.reading = outer;
         if self.script_in_run && self.depth > 0 && r.is_ok() {
             crate::script::note_style_lists(self);
+        }
+        if r.is_ok()
+            && let Some(gesture) = gesture
+        {
+            self.drop_gesture_after_history(gesture);
         }
         if self.depth == 0 {
             self.plugin_events_after_command();

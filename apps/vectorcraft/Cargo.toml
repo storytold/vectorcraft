@@ -141,6 +141,8 @@ wl-clipboard-rs = "0.9"
 winresource = "0.1"
 
 [dev-dependencies]
+vectorcraft-format = { workspace = true }
+vectorcraft-pdf = { workspace = true }
 tempfile = "3"
 # The framework's test frames (`craft::ui::testing`), for the Alt-code hook's tests.
 craft = { workspace = true, features = ["ui-testing"] }
