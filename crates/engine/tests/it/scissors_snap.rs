@@ -230,9 +230,9 @@ fn review_8655_scissors_session_feedback_is_the_committed_cut_endpoint() {
     }
 }
 
-/// A click snapped to where another path's anchor sits on a horizontal line cuts the line. The
-/// anchor is the open end of a vertical line (it cannot be cut) or the middle anchor of a V (it
-/// can), with the horizontal line selected or nothing selected (#11788).
+/// A click snapped to where another path's anchor sits on a horizontal line cuts the line (#11788):
+/// under the open end of a vertical line, which cannot be cut, whether the horizontal line is
+/// selected or not, and, when the horizontal line is selected, under the middle anchor of a V.
 #[test]
 fn scissors_cuts_the_path_under_another_paths_anchor() {
     let junction = Point::new(150.0, 300.0);
@@ -601,24 +601,12 @@ fn scissors_without_snapping_preserves_an_exact_endpoint_on_a_short_segment() {
     assert_eq!(session.doc().unwrap().history.redo.len(), redo);
 }
 
-/// A grid snap just past an open end must not cut a farther segment of the same subpath, nor a
-/// line 2 pt below the snapped point, inside the pick radius, whether that line is a separate
-/// path or a second subpath of the same path.
-#[test]
-fn scissors_grid_snap_does_not_redirect_an_endpoint_to_its_own_subpath() {
-    for second_subpath in [false, true] {
-        scissors_grid_snap_keeps_the_endpoint_error(second_subpath);
-    }
-}
-
-fn scissors_grid_snap_keeps_the_endpoint_error(second_subpath: bool) {
+/// A new document holding the selected path `d` and the Scissors tool, in a view that snaps only to
+/// a 10 pt grid.
+fn scissors_on_a_grid(d: &str) -> (Session, NodeId, ViewInfo) {
     let mut session = Session::new();
     session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    let d = if second_subpath { "M100 298 L200 298 L200 300 L120.5 300 M100 302 L200 302" } else { "M100 298 L200 298 L200 300 L120.5 300" };
     let id = NodeId(session.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
-    if !second_subpath {
-        session.execute("shape.line", &json!({"x1": 100, "y1": 302, "x2": 200, "y2": 302})).unwrap();
-    }
     let mut prefs = session.prefs.clone();
     prefs.gridline_every = 10.0;
     prefs.grid_subdivisions = 1;
@@ -626,19 +614,60 @@ fn scissors_grid_snap_keeps_the_endpoint_error(second_subpath: bool) {
     session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_grid: true, snap_to_pixel: false, ..ViewInfo::default() };
     session.select_tool("scissors", view).unwrap();
+    (session, id, view)
+}
+
+/// A grid snap just past an open end must not cut a farther segment of the same subpath, nor a
+/// line 2 pt below the snapped point, inside the pick radius, whether that line is a separate
+/// path or a second subpath of the same path, and whether it is farther than the end or as near.
+#[test]
+fn scissors_grid_snap_does_not_redirect_an_endpoint_to_its_own_subpath() {
+    for open in ["M100 298 L200 298 L200 300 L120.5 300", "M120 250 L120 298"] {
+        for second_subpath in [false, true] {
+            scissors_grid_snap_keeps_the_endpoint_error(open, second_subpath);
+        }
+    }
+}
+
+/// The grid puts the click at (120, 300). An open end there that is off by rounding error does not
+/// stop the cut of a second subpath running through the point.
+#[test]
+fn scissors_grid_snap_cuts_a_subpath_under_an_endpoint_off_by_roundoff() {
+    let (mut session, id, view) = scissors_on_a_grid("M120 250 L120 299.9999999 M100 300.0000002 L200 300.0000002");
+    let before = path(&session, id);
+
+    session.pointer(&PointerEvent::new(PointerKind::Move, 120.2, 300.2), view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        session.pointer(&PointerEvent::new(kind, 120.2, 300.2), view).unwrap();
+    }
+
+    let after = path(&session, id);
+    assert_eq!(after.subpaths.len(), 3, "the horizontal subpath is cut in two");
+    assert_eq!(after.subpaths[0].anchors, before.subpaths[0].anchors, "the ending subpath is not cut");
+    assert!(after.subpaths[1].anchors.last().unwrap().p.distance(Point::new(120.0, 300.0)) < 1e-5);
+}
+
+fn scissors_grid_snap_keeps_the_endpoint_error(open: &str, second_subpath: bool) {
+    let d = if second_subpath { format!("{open} M100 302 L200 302") } else { open.to_owned() };
+    let (mut session, id, view) = scissors_on_a_grid(&d);
+    if !second_subpath {
+        session.execute("shape.line", &json!({"x1": 100, "y1": 302, "x2": 200, "y2": 302})).unwrap();
+        session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    }
+    let case = format!("{open}, second subpath: {second_subpath}");
     let document = json!(session.doc().unwrap().doc.as_ref());
     let selection = session.doc().unwrap().selection.clone();
     let undo = session.doc().unwrap().history.undo.len();
     let redo = session.doc().unwrap().history.redo.len();
 
-    // The grid puts the click at (120, 300), 0.5 pt past the end and 2 pt from the first segment.
+    // The grid puts the click at (120, 300), just past the open end.
     let raw = Point::new(120.2, 300.2);
     session.pointer(&PointerEvent::new(PointerKind::Move, raw.x, raw.y), view).unwrap();
-    let error = session.pointer(&PointerEvent::new(PointerKind::Down, raw.x, raw.y), view).unwrap_err();
-    assert!(error.to_string().contains("cannot split an open path at its end point"), "second subpath {second_subpath}: {error}");
+    let error = session.pointer(&PointerEvent::new(PointerKind::Down, raw.x, raw.y), view).expect_err(&case);
+    assert!(error.to_string().contains("cannot split an open path at its end point"), "{case}: {error}");
     session.pointer(&PointerEvent::new(PointerKind::Up, raw.x, raw.y), view).unwrap();
 
-    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document, "second subpath {second_subpath}");
+    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document, "{case}");
     assert_eq!(session.doc().unwrap().selection, selection);
     assert_eq!(session.doc().unwrap().history.undo.len(), undo);
     assert_eq!(session.doc().unwrap().history.redo.len(), redo);
