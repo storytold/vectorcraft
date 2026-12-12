@@ -418,7 +418,18 @@ fn shrunk(bytes: &[u8], r: &Reduction) -> Option<vello_cpu::Pixmap> {
 }
 
 fn shrunk_with_png_limits(bytes: &[u8], r: &Reduction, png_limits: &craft_image_codecs::Limits) -> Option<vello_cpu::Pixmap> {
+    shrunk_tinted(bytes, r, png_limits, None)
+}
+
+fn shrunk_tinted(
+    bytes: &[u8],
+    r: &Reduction,
+    png_limits: &craft_image_codecs::Limits,
+    tint: Option<&crate::images::Tint>,
+) -> Option<vello_cpu::Pixmap> {
     let mut shrink = Shrink::new(r.size, r.to);
+    shrink.tint = tint.cloned();
+    shrink.table = tint.and_then(|t| t.table()).map(Box::new);
     if r.rows {
         use craft_image_codecs::{ChannelLayout, CodecError, Format, PngDecodeRows, SampleType};
         let mut dec = PngDecodeRows::new_streaming(bytes, png_limits).ok()?;
@@ -487,6 +498,8 @@ fn shrunk_with_png_limits(bytes: &[u8], r: &Reduction, png_limits: &craft_image_
 /// An image shrunk as its RGBA rows are given ([`Shrink::row`]): each pixel of the result is the
 /// mean of the image's pixels it covers, premultiplied.
 struct Shrink {
+    tint: Option<crate::images::Tint>,
+    table: Option<Box<[[f32; 3]; 256]>>,
     /// The image's size.
     size: (u32, u32),
     /// The result's size.
@@ -505,7 +518,7 @@ struct Shrink {
 impl Shrink {
     fn new(size: (u32, u32), to: (u32, u32)) -> Self {
         let n = to.0 as usize;
-        Self { size, to, sums: vec![[0; 4]; n], counts: vec![0; n], at: (0, 0), out: Vec::with_capacity(n * to.1 as usize) }
+        Self { tint: None, table: None, size, to, sums: vec![[0; 4]; n], counts: vec![0; n], at: (0, 0), out: Vec::with_capacity(n * to.1 as usize) }
     }
 
     /// Add the image's next row of RGBA pixels (pixels past its width are left out).
@@ -523,11 +536,19 @@ impl Shrink {
             // `tx` is the result column that the image's column `x` falls in.
             let tx = (x * tw / w) as usize;
             let a = u64::from(p[3]);
+            let rgba = match &self.tint {
+                Some(tint) => {
+                    let premul = |v: u8| ((u64::from(v) * a + 127) / 255) as u8;
+                    let px = vello_cpu::color::PremulRgba8 { r: premul(p[0]), g: premul(p[1]), b: premul(p[2]), a: p[3] };
+                    let [r, g, b, alpha] = tint.rgba(px, self.table.as_deref());
+                    [(r * 255.0).round() as u64, (g * 255.0).round() as u64, (b * 255.0).round() as u64, alpha.round() as u64]
+                }
+                None => [u64::from(p[0]) * a, u64::from(p[1]) * a, u64::from(p[2]) * a, a],
+            };
             if let Some(s) = self.sums.get_mut(tx) {
-                s[0] += u64::from(p[0]) * a;
-                s[1] += u64::from(p[1]) * a;
-                s[2] += u64::from(p[2]) * a;
-                s[3] += a;
+                for (sum, value) in s.iter_mut().zip(rgba) {
+                    *sum += value;
+                }
             }
             if let Some(c) = self.counts.get_mut(tx) {
                 *c += 1;
@@ -693,6 +714,22 @@ pub(crate) fn blend_mode(b: vectorcraft_color::BlendMode) -> BlendMode {
         B::Luminosity => Mix::Luminosity,
     };
     BlendMode::new(mix, Compose::SrcOver)
+}
+
+/// Reduce opaque tint samples in display or plate space, within the ordinary decode allowance.
+pub(crate) fn decode_reduced_tinted(bytes: &[u8], tint: &crate::images::Tint) -> Result<vello_cpu::Pixmap, Undecoded> {
+    #[cfg(test)]
+    DECODE_ATTEMPTS.with(|n| n.set(n.get() + 1));
+    DECODES.with(|n| n.set(n.get() + 1));
+    let made = (|| {
+        let r = reduction(bytes, allowance()).ok_or(Undecoded::Unreadable)?;
+        let bytes_needed = u64::from(r.to.0) * u64::from(r.to.1) * 4 + r.scratch + 256 * 3 * 4;
+        if !fits_beside_pinned(bytes_needed) {
+            return Err(Undecoded::NoRoom);
+        }
+        shrunk_tinted(bytes, &r, &png_streaming_limits(allowance()), Some(tint)).ok_or(Undecoded::Unreadable)
+    })();
+    counted(made)
 }
 
 #[cfg(test)]

@@ -5331,7 +5331,10 @@ fn the_dialog_round_trip_keeps_series_on_both_axes_where_they_are() {
         s.execute("select.set", &json!({"ids": [series(&n, 0).id.0, series(&n, 1).id.0]})).unwrap();
         let fields = s.execute("graph.setType", &json!({})).unwrap();
         assert!(fields["valueAxis"].is_null(), "{side}: {fields}");
-        s.execute("graph.setType", &fields).unwrap();
+        // The dialog sends the fields it shows, leaving out the blank ones.
+        let mut fields = fields.as_object().cloned().unwrap();
+        fields.retain(|_, v| !v.is_null());
+        s.execute("graph.setType", &serde_json::Value::Object(fields)).unwrap();
         let g = spec(&s, id);
         assert_eq!((g.right_series, g.value_axis.id()), (vec![1], side), "{side}");
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -8022,8 +8025,7 @@ fn filled_lines_take_a_line_width() {
     assert_eq!(s.execute("graph.setType", &json!({"id": id.0})).unwrap()["lineWidth"], json!(8.0));
     let steps = |s: &Session| s.doc().unwrap().history.undo.len();
     let before = steps(&s);
-    for p in [json!({"id": id.0, "lineWidth": 8}), json!({"id": id.0, "lineWidth": 8.0, "filledLines": true}), json!({"id": id.0, "lineWidth": null})]
-    {
+    for p in [json!({"id": id.0, "lineWidth": 8}), json!({"id": id.0, "lineWidth": 8.0, "filledLines": true}), json!({"id": id.0})] {
         s.execute("graph.setType", &p).unwrap();
         assert_eq!(steps(&s), before, "nothing changed: {p}");
     }
@@ -10430,9 +10432,9 @@ fn a_row_attribute_set_on_an_axis_line_keeps_the_others_its_kind_keeps() {
     for key in ["weight", "opacity"] {
         let mut p = json!({"ids": [lines[1].id.0], "index": stroke_row(&lines[1])});
         p[key] = serde_json::Value::Null;
-        s.execute("appearance.setItem", &p).unwrap();
+        assert!(s.execute("appearance.setItem", &p).is_err(), "{key}");
     }
-    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "a null value adds no undo step");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "a refused null value adds no undo step");
     assert!(redrawn_line_looks(&mut s, id).iter().all(|l| l.0 == "#ff0000"));
 }
 
@@ -11060,11 +11062,14 @@ fn graph_commands_refuse_params_of_the_wrong_type() {
         refused(&mut s, "graph.create", p, msg);
     }
     assert_eq!((count(&s), undo_len(&s)), (objects, steps));
-    // A null is a key left out, except for an axis bound, where it goes back to the calculated value.
-    s.execute("graph.setType", &json!({"id": id.0, "legend": null, "ticks": null, "prefix": null, "axisMin": null})).unwrap();
+    // A null is refused, except for an axis bound, where it goes back to the calculated value.
+    refused(&mut s, "graph.setType", json!({"id": id.0, "legend": null}), "`legend` must be true or false");
+    refused(&mut s, "graph.setType", json!({"id": id.0, "prefix": null}), "`prefix` must be a string");
+    refused(&mut s, "graph.setData", json!({"id": id.0, "rows": [[1, 2]], "transpose": null}), "`transpose` must be true or false");
+    s.execute("graph.setType", &json!({"id": id.0, "axisMin": null})).unwrap();
     assert_eq!(spec(&s).axis_min, None);
     assert_eq!(spec(&s).axis_max, Some(10.0));
-    s.execute("graph.setData", &json!({"id": id.0, "rows": [[1, null], [2, 3]], "series": null, "transpose": null})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "rows": [[1, null], [2, 3]]})).unwrap();
     assert_eq!(spec(&s).cells(), vec![vec![Some(1.0), None], vec![Some(2.0), Some(3.0)]]);
 }
 
@@ -11373,4 +11378,20 @@ fn a_graph_opened_from_ai_measures_moves_without_its_labels() {
     let moved = spec(&s, id).rect;
     assert!((moved.x0 - (rect.x0 + 15.0)).abs() < 1e-6 && (moved.y0 - (rect.y0 + 25.0)).abs() < 1e-6, "{moved:?}");
     assert!((moved.width() - rect.width()).abs() < 1e-6 && (moved.height() - rect.height()).abs() < 1e-6, "{moved:?}");
+}
+
+#[test]
+fn line_width_null_rejects_other_options_before_editing_and_replays_as_omitted() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("graph.create", &json!({"type": "line", "x": 0, "y": 0, "width": 300, "height": 200, "rows": [[1], [2]]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let params = json!({"legend": false, "lineWidth": null});
+    let error = s.execute("graph.setType", &params).unwrap_err().to_string();
+    assert!(error.contains("lineWidth"), "{error}");
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.replay("graph.setType", &params).unwrap();
+    s.execute("graph.setType", &json!({"lineWidth": 2})).unwrap();
 }
