@@ -9210,8 +9210,27 @@ Alt+Shift-click samples only the color at the pointer into the active paint defa
 `eyedropper.setOptions {sampleSize?, pickUp?, apply?}` (or `prefs.get`/`prefs.set` with key `eyedropper`) reads and
 sets them; a tree names flags under `appearance` (`transparency`, `fill` `{color, transparency, overprint}`, `stroke`
 `{color, transparency, overprint, weight, cap, join, miter, dash}`), `character` and `paragraph`, and a bool for a
-branch sets all of it. `paint.sampleColor {color}` puts a sampled color into the active proxy (in a CMYK document an
-RGB color is stored as CMYK, as `paint.setFill` stores it). `paint.sampleColor {color, stop}` recolors that stop of
+branch sets all of it. With every fill and stroke attribute picked up and applied, a copy without `append` replaces
+the whole appearance stack of each path, compound path and type object it reaches, whichever Appearance panel row is
+active. A copy onto the selection makes an exception for type with an active object paint row: even a whole copy
+writes its focal rows and keeps its characters' paint of the kinds its stack holds. Type with rows of its own
+otherwise gets the picked rows below its Characters row, and its characters keep no fill or stroke.
+An explicit `ids` whole copy follows that replacement rule and clears the active row on a replaced stack;
+Undo and Redo restore the row with its stack and bring that row's fill or stroke proxy forward. A copy of some
+fill or stroke attributes without `append` onto the selection writes the focal fill and stroke of each selected path, compound path
+and type object: the Appearance panel's active row where it is a row of that kind (in the other selected objects, the row equal to it, else the row at the same place, as a swatch click
+picks it), otherwise the topmost row of that kind, and leaves the other rows as they are. A selected group's members
+take the copy on their topmost rows. On a path directly in a graph series, an axis line, a tick mark or a radar ring,
+a partial copy without `append` writes the topmost rows, which the graph keeps; a whole copy replaces the stack,
+and `append` adds rows. For a copy to focal rows, type whose own stack has a fill row takes the picked fill attributes
+on its focal fill row and keeps its characters' fill, and the same holds for a stroke row. Without `append`, a graph
+label takes the paints on its characters, which the graph keeps for its kind of label, and leaves its own rows as
+they are; `append` adds rows and leaves its characters as they were. Type with rows of its own, as `source`, gives those rows, with its
+characters' painted fill or stroke for a kind it has no row of. Which row a copy writes is VectorCraft's own rule.
+`paint.sampleColor {color}` puts a sampled color into the active proxy, the fill or the stroke
+([copying a sampled color](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-graphic-styles/copy-appearance-attributes-between-objects.html)
+goes to whichever of the two is active), and into the active Appearance row of that kind when there is one, so type
+keeps its characters' paint (in a CMYK document an RGB color is stored as CMYK, as `paint.setFill` stores it). `paint.sampleColor {color, stop}` recolors that stop of
 the gradient behind the proxy; with objects in `ids` it recolors that stop in the topmost fill (or stroke) gradient of
 the first object `paint.editGradient` edits for them, whatever tool is active. Clicking an image samples its pixels: a CMYK image (a
 four-component JPEG, or an 8- or 16-bit chunky CMYK TIFF) gives its ink amounts as they are, and an RGB image's sRGB
