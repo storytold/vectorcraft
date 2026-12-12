@@ -898,6 +898,30 @@ impl ImageBlob {
         let k = |n: u32, of: u32| n as f64 / of.max(1) as f64;
         sample_inks(&inks, x * k(inks.width, object.0), y * k(inks.height, object.1), size)
     }
+
+    /// The ink amounts of a `rows` × `cols` mesh laid over a CMYK image, as
+    /// [`Self::grid_samples`] gives its colors: `(rows + 1) * (cols + 1)` C, M, Y and K bytes,
+    /// row-major from the top, each the average of the area around a grid crossing, weighted by
+    /// the image's alpha when it has one. `None` when `rows` or `cols` is 0 and for images
+    /// [`Self::cmyk`] doesn't read.
+    pub fn grid_cmyk_samples(&self, rows: u32, cols: u32) -> Option<Vec<[u8; 4]>> {
+        if rows == 0 || cols == 0 || !self.is_cmyk() {
+            return None;
+        }
+        let inks = self.cmyk()?;
+        // The alpha, when the image has one at the size of its inks; opaque otherwise.
+        let alpha = self.alpha().filter(|(w, h, _)| (*w, *h) == (inks.width, inks.height)).map(|(.., a)| a);
+        let width = inks.width as usize;
+        let out = crate::pixels::grid_average(inks.width, inks.height, rows, cols, |x, y| {
+            let i = y as usize * width + x as usize;
+            let mut p = [0u8; 4];
+            if let Some(s) = inks.data.get(i * 4..i * 4 + 4) {
+                p.copy_from_slice(s);
+            }
+            (p, alpha.as_ref().and_then(|a| a.get(i).copied()).unwrap_or(u8::MAX))
+        })?;
+        Some(out.into_iter().map(|(p, _)| p).collect())
+    }
 }
 
 /// [`ImageBlob::sample_cmyk_object`] of `inks` at (`x`, `y`) in their own pixel space.
@@ -2213,6 +2237,35 @@ mod tests {
         let mut png = Vec::new();
         image::RgbaImage::new(2, 2).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         assert_eq!(ImageBlob::png(png).sample_cmyk_object(0.5, 0.5, (2, 2), 1), None, "an RGB image has no inks");
+    }
+
+    #[test]
+    fn a_cmyk_image_gives_a_mesh_grid_its_ink_amounts() {
+        // 4 × 2: 80% cyan on the left half, 40% black on the right.
+        let data = (0..8).flat_map(|i| if i % 4 < 2 { [204, 0, 0, 0] } else { [0, 0, 0, 102] }).collect();
+        let b = ImageBlob::cmyk_tiff(&Inks::new(4, 2, data).unwrap()).unwrap();
+        let g = b.grid_cmyk_samples(1, 2).unwrap();
+        // The edges take their half's inks, the middle the average of both halves.
+        assert_eq!(g[..3], [[204, 0, 0, 0], [102, 0, 0, 51], [0, 0, 0, 102]]);
+        assert_eq!(g[3..], g[..3], "the bottom row matches the top");
+        assert_eq!(b.grid_cmyk_samples(0, 2), None);
+        let mut png = Vec::new();
+        image::RgbaImage::new(2, 2).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        assert_eq!(ImageBlob::png(png).grid_cmyk_samples(1, 1), None, "an RGB image has no inks");
+    }
+
+    /// A CMYK image with alpha averages its inks weighted by the alpha, as the RGB grid does, and
+    /// takes the plain average over transparent pixels.
+    #[test]
+    fn a_cmyk_image_with_alpha_weights_its_mesh_grid_inks() {
+        // One row: two pixels of cyan at alpha 0, then two of black, opaque.
+        let px = |inks: [u8; 4], alpha: u8| [&inks[..], &[9, alpha][..]].concat();
+        let data = [px([255, 0, 0, 0], 0), px([255, 0, 0, 0], 0), px([0, 0, 0, 255], 255), px([0, 0, 0, 255], 255)].concat();
+        let b = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[0, 2], &data));
+        assert!(b.is_cmyk());
+        let g = b.grid_cmyk_samples(1, 2).unwrap();
+        assert_eq!(g[1], [0, 0, 0, 255], "the transparent cyan adds nothing");
+        assert_eq!(g[0], [255, 0, 0, 0], "transparent only: their plain average");
     }
 
     #[test]

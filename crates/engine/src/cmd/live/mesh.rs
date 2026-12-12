@@ -100,7 +100,10 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Create Gradient Mesh on an embedded image: a `rows` × `cols` mesh over the picture's rectangle
 /// (placed with the image's transform), each point taking the average colour and opacity of the
-/// area around it. Linked images are refused: the documentation allows embedded ones only.
+/// area around it. A CMYK image's points take its ink amounts as CMYK colors. Other images' points
+/// take their RGB pixels, which a CMYK document stores as CMYK through its color settings, as a
+/// paint command stores an RGB color. Linked images are refused: the documentation allows
+/// embedded ones only.
 fn image_mesh(d: &Document, im: &vectorcraft_doc::ImageObject, rows: u32, cols: u32) -> std::result::Result<GradientMesh, &'static str> {
     if im.link.is_some() {
         return Err("a linked image can't become a gradient mesh: embed it first");
@@ -109,7 +112,10 @@ fn image_mesh(d: &Document, im: &vectorcraft_doc::ImageObject, rows: u32, cols: 
     if im.width == 0 || im.height == 0 || !xf.iter().all(|k| k.is_finite()) {
         return Err("the image has no usable size or position");
     }
-    let samples = d.images.get(&im.key).and_then(|b| b.grid_samples(rows, cols)).ok_or("the image's pixels can't be read")?;
+    let blob = d.images.get(&im.key);
+    let samples = blob.and_then(|b| b.grid_samples(rows, cols)).ok_or("the image's pixels can't be read")?;
+    let inks = blob.and_then(|b| b.grid_cmyk_samples(rows, cols)).filter(|i| i.len() == samples.len());
+    let store = super::super::paint::StoreIn::document(d);
     let (w, h) = (im.width as f64, im.height as f64);
     let at = |u: f64, v: f64| im.xf * Point::new(u * w, v * h);
     if ![at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0)].iter().all(|p| p.x.abs() < 1e15 && p.y.abs() < 1e15) {
@@ -118,8 +124,22 @@ fn image_mesh(d: &Document, im: &vectorcraft_doc::ImageObject, rows: u32, cols: 
     let cols_n = cols as usize + 1;
     let steps = |n: u32| (0..=n).map(|i| i as f64 / n as f64).collect::<Vec<_>>();
     Ok(GradientMesh::from_grid(&steps(cols), &steps(rows), &at, &|r, c, _| {
-        let [pr, pg, pb, pa] = samples.get(r * cols_n + c).copied().unwrap_or([0; 4]);
-        (Color::rgb8(pr, pg, pb), pa as f32 / 255.0)
+        let i = r * cols_n + c;
+        let [pr, pg, pb, pa] = samples.get(i).copied().unwrap_or([0; 4]);
+        let color = match inks.as_ref().and_then(|k| k.get(i)) {
+            Some(ink) => {
+                let [cyan, magenta, yellow, black] = ink.map(|v| f32::from(v) / 255.0);
+                Color::cmyk(cyan, magenta, yellow, black)
+            }
+            None => match &store {
+                Some(to) => {
+                    let [r, g, b] = to.cms().srgb_to_rgb([pr, pg, pb].map(|v| f32::from(v) / 255.0));
+                    super::super::paint::stored_color(Some(to), Color::rgb(r, g, b))
+                }
+                None => Color::rgb8(pr, pg, pb),
+            },
+        };
+        (color, pa as f32 / 255.0)
     }))
 }
 

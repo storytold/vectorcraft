@@ -1678,6 +1678,61 @@ fn mesh_create_on_an_image_keeps_alpha_and_refuses_linked_and_big_grids() {
     assert_eq!(node(&s, id).kind_label(), "Image", "left as it was");
 }
 
+/// Embed `blob` as a `w` × `h` image at the origin of the document in front, selected.
+fn embed_image(s: &mut Session, blob: vectorcraft_doc::ImageBlob, w: u32, h: u32) -> NodeId {
+    s.edit("Place", |d, sel| {
+        d.images.insert("pic".into(), blob);
+        let id = d.alloc_id();
+        let im = vectorcraft_doc::ImageObject {
+            key: "pic".into(),
+            width: w,
+            height: h,
+            xf: craft_geom::Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(im))))?;
+        sel.set([id]);
+        Ok(id)
+    })
+    .unwrap()
+}
+
+#[test]
+fn mesh_create_on_a_cmyk_image_keeps_its_ink_amounts() {
+    let mut s = session();
+    // 4 × 2: 80% cyan on the left half, 40% black on the right.
+    let data = (0..8).flat_map(|i| if i % 4 < 2 { [204, 0, 0, 0] } else { [0, 0, 0, 102] }).collect();
+    let blob = vectorcraft_doc::ImageBlob::cmyk_tiff(&vectorcraft_doc::cmyk::Inks::new(4, 2, data).unwrap()).unwrap();
+    let id = embed_image(&mut s, blob, 4, 2);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+    let m = mesh_of(&s, id);
+    let ink = |i: usize| match m.points[i].color {
+        Color::Cmyk { c, m, y, k } => [c, m, y, k].map(|v| (v * 255.0).round() as u8),
+        other => panic!("point {i} is {other:?}, not CMYK"),
+    };
+    assert_eq!([ink(0), ink(1), ink(2)], [[204, 0, 0, 0], [102, 0, 0, 51], [0, 0, 0, 102]]);
+    assert_eq!([ink(3), ink(5)], [[204, 0, 0, 0], [0, 0, 0, 102]]);
+}
+
+#[test]
+fn mesh_create_on_an_rgb_image_in_a_cmyk_document_stores_cmyk_colors() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    // The CMYK the document stores pure red as when a paint command is given it.
+    let r = rect(&mut s, 50.0, 50.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"ids": [r.0], "color": "#ff0000"})).unwrap();
+    let red = node(&s, r).appearance.fill_paint().color().unwrap();
+    assert!(matches!(red, Color::Cmyk { .. }), "{red:?}");
+    let id = two_colour_image(&mut s, false, false);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    let m = mesh_of(&s, id);
+    assert!(m.points.iter().all(|p| matches!(p.color, Color::Cmyk { .. })), "{:?}", m.points.iter().map(|p| p.color).collect::<Vec<_>>());
+    assert_eq!(m.points[0].color, red, "the image's red is stored as the paint command stores red");
+    assert_ne!(m.points[0].color, m.points[1].color, "the blue half is not red");
+}
+
 /// A CMYK document with the #3232 rectangle filled C0 M40 Y60 K10, made a 4×4 mesh with `create`.
 fn cmyk_mesh(create: Value) -> (Session, NodeId) {
     let mut s = Session::new();
