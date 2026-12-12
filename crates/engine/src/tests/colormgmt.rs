@@ -1662,3 +1662,31 @@ fn solo_plate_color_command_changes_the_preview_and_rejects_partial_updates() {
     assert!(r < 30 && r == g && g == b, "clearing the option restores grayscale coverage");
     assert_eq!(render(&s.doc().unwrap().doc, RenderOptions::default()).pixels, ordinary.pixels, "ordinary output ignores preview state");
 }
+
+/// A plain batch does not activate unrelated tabs' profiles during paint finalization.
+#[test]
+fn review_batch_skips_tabs_without_paint_handoffs() {
+    if !super::in_own_process("tests::colormgmt::review_batch_skips_tabs_without_paint_handoffs") {
+        return;
+    }
+    let mut s = session();
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA51_CMYK})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let before: Vec<_> = s.documents().iter().map(|st| st.revision).collect();
+    s.execute("command.batch", &json!({"commands": [{"command": "document.info"}]})).unwrap();
+    assert_eq!(s.documents().iter().map(|st| st.revision).collect::<Vec<_>>(), before);
+    assert!(s.execute("command.batch", &json!({"commands": [{"command": "unknown.review"}]})).is_err());
+    // A pending conversion still uses the profile of the tab that owns it.
+    let expected = cmd::colormgmt::doc_cms(&s.docs[0].doc).convert(&Color::rgb(1.0, 0.0, 0.0), cms::Model::Cmyk, cms::working().settings().intent);
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "keepModel": true})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute(
+        "command.batch",
+        &json!({"inside": true, "commands": [
+            {"command": "file.documentColorMode", "params": {"mode": "cmyk"}},
+            {"command": "document.activate", "params": {"index": 1}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(s.paint.fill.color(), Some(expected));
+}

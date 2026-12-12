@@ -833,11 +833,12 @@ impl DocState {
         if self.unsaved_changes.holds(&self.saved_doc, start) { self.saved_doc.clone() } else { start.clone() }
     }
     /// Keep what interaction `it` changed as one undo step, carrying preview grid view changes into
-    /// the snapshot and leaving history and revision alone when no edit remains.
-    pub(crate) fn keep_interaction(&mut self, mut it: Interaction) {
+    /// the snapshot and leaving history and revision alone when no edit remains. Returns whether
+    /// it created or extended an undo entry.
+    pub(crate) fn keep_interaction(&mut self, mut it: Interaction) -> bool {
         // Changes that are not edits keep the document's content and add no undo step.
         if self.same_content(&it.doc) {
-            return;
+            return false;
         }
         let before = it.doc.clone();
         if !it.grid_view.is_empty() {
@@ -847,7 +848,7 @@ impl DocState {
             // Keep saved and background-save snapshots equivalent too, including those from
             // before the view fields were carried into the interaction's starting document.
             self.unsaved_changes.replaced(Arc::downgrade(&before), &self.doc);
-            return;
+            return false;
         }
         if !Arc::ptr_eq(&it.doc, &self.doc) {
             let selection = match self.history.undo.last() {
@@ -869,6 +870,7 @@ impl DocState {
             }
             self.revision += 1;
         }
+        true
     }
     /// Record an undo step: `doc` and `selection` as they were before an edit (the document now is
     /// the one after it). In an undo group only the group's first edit records one: the edits

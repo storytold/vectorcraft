@@ -261,6 +261,8 @@ pub(crate) struct PreviewCopies {
 /// An open undo group ([`Session::begin_undo_group`]): the edits made in it are one undo step.
 #[derive(Clone, Debug)]
 pub struct UndoGroup {
+    /// Whether the journal records boundaries that recreate this group.
+    pub(crate) replayable: bool,
     /// The new-art paints from before the group's first command.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The selected gradient stop, midpoint and freeform point when the group began.

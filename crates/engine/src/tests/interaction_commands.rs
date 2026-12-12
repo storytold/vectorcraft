@@ -3970,6 +3970,8 @@ fn select_all_of_edited_text_replays_without_selecting_art() {
                     expected.push("text.editRange");
                 }
                 s.execute("select.all", &json!({})).unwrap();
+                assert_eq!(s.tool_options()["start"], json!(0), "{at}: selection starts at the first character");
+                assert!(s.tool_options()["end"].as_u64().unwrap() >= if typed { 4 } else { 3 }, "{at}: selection spans the text");
                 assert_eq!(s.in_interaction(), typed, "{at}: the typing goes on");
                 assert_eq!(s.doc().unwrap().selection.objects, [id], "{at}: no art is selected");
                 match end {
@@ -4473,4 +4475,492 @@ fn review_unchanged_direct_conversion_keeps_live_undo_inheritance() {
     replayed.execute("edit.undo", &json!({})).unwrap();
     assert!(!s.paint.fill.is_none(), "live Undo inherits the restored selected artwork");
     assert_eq!(replayed.paint.fill, s.paint.fill, "replay must inherit the same restored artwork");
+}
+
+/// Rebasing abandons a direct conversion, while a replacement preview can request it again.
+#[test]
+fn review_rebased_conversion_drops_abandoned_paints() {
+    for batch in [false, true] {
+        for replacement in [false, true] {
+            let (mut s, _, _) = two_squares(true);
+            s.execute("paint.setFill", &json!({"color": "#ff0000", "keepModel": true, "defaultsOnly": true})).unwrap();
+            s.begin_interaction("Color Mode").unwrap();
+            s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+            let (command, params) = if batch {
+                ("command.batch", json!({"commands": [{"command": "file.documentColorMode", "params": {"mode": "cmyk"}}]}))
+            } else {
+                ("file.documentColorMode", json!({"mode": "cmyk"}))
+            };
+            s.preview(command, &params).unwrap();
+            let p = json!({"dx": 10, "dy": 0});
+            s.outside_interaction("object.move", &p, |s| s.execute("object.move", &p)).unwrap();
+            if replacement {
+                s.preview(command, &params).unwrap();
+            }
+            s.commit_interaction().unwrap();
+            assert_eq!(matches!(s.paint.fill.color(), Some(vectorcraft_color::Color::Cmyk { .. })), replacement);
+            let mut replayed = Session::new();
+            replay_from(&s, 0, &mut replayed);
+            assert_eq!(replayed.paint.fill, s.paint.fill);
+        }
+    }
+}
+
+/// A saved grid baseline survives no-op writes; real view writes remain visible and errors roll back.
+#[test]
+fn review_discard_grid_noop_keeps_saved_snapshot() {
+    for visible in [false, true] {
+        for fail in [false, true] {
+            let (mut s, _, _) = two_squares(true);
+            s.execute("perspective.grid.show", &json!({"visible": true})).unwrap();
+            s.doc_mut().unwrap().mark_saved();
+            let before = s.doc().unwrap().doc.clone();
+            let mut commands = vec![json!({"command": "perspective.grid.show", "params": {"visible": visible}})];
+            if fail {
+                commands.push(json!({"command": "unknown.review"}));
+            }
+            assert_eq!(s.execute("command.batch", &json!({"inside": 0, "discard": true, "commands": commands})).is_err(), fail);
+            if visible || fail {
+                assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
+                assert!(!s.doc().unwrap().is_dirty());
+            }
+            assert_eq!(crate::cmd::distortcmds::grid_of(&s.doc().unwrap().doc).visible, visible || fail);
+        }
+    }
+}
+
+/// Discard restores A's swatches but delivers rename events for edits retained in B.
+#[test]
+fn review_discard_keeps_retained_tab_rename_events() {
+    for fail in [false, true] {
+        let mut s = Session::new();
+        for _ in 0..2 {
+            s.execute("file.new", &json!({})).unwrap();
+            s.execute("swatch.new", &json!({"name": "Ink", "color": "#008080"})).unwrap();
+        }
+        let b = s.doc().unwrap().uid;
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Earlier"})).unwrap();
+        s.execute("swatch.edit", &json!({"name": "Earlier", "newName": "Ink"})).unwrap();
+        let earlier = s.swatch_renames.clone();
+        let mut commands = vec![
+            json!({"command": "swatch.edit", "params": {"name": "Ink", "newName": "Discarded"}}),
+            json!({"command": "document.activate", "params": {"index": 1}}),
+            json!({"command": "swatch.edit", "params": {"name": "Ink", "newName": "Brand"}}),
+        ];
+        if fail {
+            commands.push(json!({"command": "unknown.review"}));
+        }
+        assert_eq!(s.execute("command.batch", &json!({"inside": 0, "discard": true, "commands": commands})).is_err(), fail);
+        assert!(s.docs[0].doc.swatch("Ink").is_some());
+        assert_eq!(s.docs[1].doc.swatch("Brand").is_some(), !fail);
+        let mut expected = earlier;
+        if !fail {
+            expected.push((b, "Ink".into(), "Brand".into()));
+        }
+        assert_eq!(s.take_swatch_renames(), expected);
+    }
+}
+
+/// An allocator may reuse a removed shape's ID for text, which must not trigger the shape panel.
+#[test]
+fn review_discard_does_not_report_reused_shape_ids() {
+    for mode in ["keep", "undo", "redo", "redraw"] {
+        for fail in [false, true] {
+            let mut s = Session::new();
+            for _ in 0..2 {
+                s.execute("file.new", &json!({})).unwrap();
+            }
+            // Undo must be enabled before the batch settles its drawing interaction.
+            // A layer rename records history without consuming a node ID.
+            let layer = s.doc().unwrap().doc.layers[0].id;
+            s.execute("layer.setProps", &json!({"id": layer.0, "name": "History before drawing"})).unwrap();
+            s.execute("document.activate", &json!({"index": 0})).unwrap();
+            s.take_shape_drawn();
+            let mut commands = vec![
+                json!({"command": "document.activate", "params": {"index": 1}}),
+                json!({"command": "shape.rectangle", "params": {"x": 10, "y": 20, "width": 30, "height": 40}}),
+            ];
+            if mode != "keep" {
+                commands.push(json!({"command": "edit.undo"}));
+                if mode == "undo" {
+                    commands.push(json!({"command": "text.create", "params": {"x": 10, "y": 20, "text": "Replacement"}}));
+                } else if mode == "redraw" {
+                    commands.push(json!({"command": "shape.ellipse", "params": {"x": 10, "y": 20, "width": 30, "height": 40}}));
+                } else {
+                    commands.push(json!({"command": "edit.redo"}));
+                }
+            }
+            if fail {
+                commands.push(json!({"command": "unknown.review"}));
+            }
+            let result = s.execute("command.batch", &json!({"inside": 0, "discard": true, "commands": commands}));
+            assert_eq!(result.is_err(), fail, "mode {mode}, fail {fail}: {result:?}");
+            if matches!(mode, "undo" | "redraw") && !fail {
+                let results = result.unwrap()["results"].clone();
+                assert_eq!(results[1]["id"], results[3]["id"], "the replacement reuses the undone shape's allocation");
+            }
+            assert_eq!(s.take_shape_drawn(), mode != "undo" && !fail, "mode {mode}, fail {fail}");
+        }
+    }
+}
+
+/// A batch deletion joins its interaction; Undo does not create a separate deletion history step.
+#[test]
+fn review_discard_shape_notification_matches_history_after_deletion() {
+    for delete in ["edit.clear", "edit.cut"] {
+        for (restore, history, retained) in [
+            ("keep", &[][..], true),
+            ("deleted", &[][..], false),
+            ("undo", &["edit.undo"][..], false),
+            ("redo", &["edit.undo", "edit.redo"][..], false),
+            ("undo-again", &["edit.undo", "edit.redo", "edit.undo"][..], false),
+        ] {
+            for fail in [false, true] {
+                let mut s = Session::new();
+                for _ in 0..2 {
+                    s.execute("file.new", &json!({})).unwrap();
+                }
+                // Enable Undo before the batch settles its drawing, without consuming a node ID.
+                let layer = s.doc().unwrap().doc.layers[0].id;
+                s.execute("layer.setProps", &json!({"id": layer.0, "name": "History before drawing"})).unwrap();
+                s.execute("document.activate", &json!({"index": 0})).unwrap();
+                s.take_shape_drawn();
+                let mut commands = vec![
+                    json!({"command": "document.activate", "params": {"index": 1}}),
+                    json!({"command": "shape.rectangle", "params": {"x": 10, "y": 20, "width": 30, "height": 40}}),
+                    json!({"command": "edit.undo"}),
+                    json!({"command": "edit.redo"}),
+                ];
+                if restore != "keep" {
+                    commands.push(json!({"command": delete}));
+                }
+                for command in history {
+                    commands.push(json!({"command": command}));
+                }
+                if fail {
+                    commands.push(json!({"command": "unknown.review"}));
+                }
+                let result = s.execute("command.batch", &json!({"inside": 0, "discard": true, "commands": commands}));
+                assert_eq!(result.is_err(), fail, "delete {delete}, restore {restore}, fail {fail}: {result:?}");
+                let retained = retained && !fail;
+                if let Ok(result) = result {
+                    let drawn = NodeId(result["results"][1]["id"].as_u64().unwrap());
+                    assert_eq!(s.docs[1].doc.node(drawn).is_some(), retained, "delete {delete}, restore {restore}: {result:?}");
+                } else {
+                    assert!(s.docs[1].doc.layers[0].children().unwrap().is_empty(), "a failed batch rolls back the drawing");
+                }
+                assert_eq!(s.take_shape_drawn(), retained, "delete {delete}, restore {restore}, fail {fail}");
+            }
+        }
+    }
+}
+
+/// Returning to the original content must not attach final paints to an earlier color-mode step.
+#[test]
+fn review_noop_batch_keeps_earlier_redo_paints() {
+    for edit in [false, true] {
+        for fail in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            s.execute("paint.setFill", &json!({"color": "#ff0000", "keepModel": true})).unwrap();
+            s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+            let earlier = s.paint.fill.clone();
+            let history = s.doc().unwrap().history.undo.len();
+            let mut commands = vec![
+                json!({"command": "file.documentColorMode", "params": {"mode": "rgb", "convert": false}}),
+                json!({"command": "file.documentColorMode", "params": {"mode": "cmyk", "convert": false}}),
+                json!({"command": "paint.setFill", "params": {"color": "#3366cc", "keepModel": true, "defaultsOnly": true}}),
+            ];
+            if edit {
+                commands.push(json!({"command": "shape.rectangle", "params": {"x": 10, "y": 20, "width": 30, "height": 40}}));
+            }
+            if fail {
+                commands.push(json!({"command": "unknown.review"}));
+            }
+            assert_eq!(s.execute("command.batch", &json!({"inside": 0, "commands": commands})).is_err(), fail);
+            assert_eq!(s.doc().unwrap().history.undo.len(), history + usize::from(edit && !fail));
+            let expected = if edit && !fail { s.paint.fill.clone() } else { earlier };
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(s.paint.fill, expected);
+        }
+    }
+}
+
+/// keepPreviewPaint uses the converted preview, while inside edits are compared to their own input.
+#[test]
+fn review_discard_keeps_preview_paint_before_inside_reset() {
+    for change in [false, true] {
+        for fail in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            s.execute("paint.setFill", &json!({"color": "#ff0000", "keepModel": true})).unwrap();
+            let before = s.paint.fill.clone();
+            let mut commands = vec![json!({"command": "file.documentColorMode", "params": {"mode": "cmyk"}}), json!({"command": "document.info"})];
+            if change {
+                commands.push(json!({"command": "paint.setFill", "params": {"color": "#3366cc", "keepModel": true, "defaultsOnly": true}}));
+            }
+            if fail {
+                commands.push(json!({"command": "unknown.review"}));
+            }
+            assert_eq!(
+                s.execute(
+                    "command.batch",
+                    &json!({"inside": 1, "discard": true, "keepPreviewPaint": true, "preservePaint": true, "commands": commands})
+                )
+                .is_err(),
+                fail
+            );
+            if fail {
+                assert_eq!(s.paint.fill, before);
+            } else {
+                assert_eq!(matches!(s.paint.fill.color(), Some(vectorcraft_color::Color::Cmyk { .. })), !change);
+            }
+        }
+    }
+}
+
+/// Direct previews with inherited appearance give inside drawing the live RGB defaults.
+#[test]
+fn review_direct_preview_keeps_inherited_paints_until_inside_draw() {
+    for basic in [false, true] {
+        for cancel in [false, true] {
+            let (mut s, _, _) = two_squares(true);
+            s.prefs.new_art_basic = basic;
+            s.begin_interaction("Color Mode").unwrap();
+            s.preview("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": 50, "y": 70, "width": 30, "height": 40})).unwrap();
+            if cancel {
+                s.cancel_interaction().unwrap();
+            } else {
+                s.commit_interaction().unwrap();
+            }
+            let mut replayed = Session::new();
+            replayed.prefs.new_art_basic = basic;
+            replay_from(&s, 0, &mut replayed);
+            assert_eq!(s.doc().unwrap().doc, replayed.doc().unwrap().doc);
+        }
+    }
+}
+
+/// API cancellation writes the same one End as the command; unrecorded scopes are still pruned.
+fn group_cancel_api_and_independent_scope_replay(direct: bool, scope: bool) {
+    let (mut s, _, _) = two_squares(true);
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 35, "dy": 10})).unwrap();
+    if scope {
+        s.execute("document.activate", &json!({"index": 1})).unwrap();
+        let _scope = s.begin_undo_scope().unwrap();
+        s.execute("object.move", &json!({"dx": 45, "dy": 10})).unwrap();
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+    }
+    s.begin_interaction("Rotate").unwrap();
+    s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    if direct {
+        s.end_undo_group(true);
+    } else {
+        s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    }
+    assert_eq!(s.journal.iter().filter(|(id, _)| id == "edit.undoGroup.end").count(), 1);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    for (live, replay) in s.docs.iter().zip(&replayed.docs) {
+        assert_eq!(live.doc, replay.doc, "direct {direct}, scope {scope}");
+        assert!(replay.undo_group.is_none());
+    }
+    assert_eq!(s.clipboard.nodes, replayed.clipboard.nodes);
+}
+
+#[test]
+fn review_group_cancel_api_replays() {
+    for direct in [false, true] {
+        group_cancel_api_and_independent_scope_replay(direct, false);
+    }
+}
+
+#[test]
+fn review_group_cancel_independent_scope_replays() {
+    for direct in [false, true] {
+        group_cancel_api_and_independent_scope_replay(direct, true);
+    }
+}
+
+/// Retained rename events obey the queue bound, and a failed batch restores earlier events.
+#[test]
+fn review_discard_rename_queue_bound() {
+    for count in [1, MAX_SWATCH_RENAMES + 1] {
+        for fail in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            s.execute("swatch.new", &json!({"name": "Before", "color": "#008080"})).unwrap();
+            s.execute("swatch.edit", &json!({"name": "Before", "newName": "Earlier"})).unwrap();
+            let earlier = s.swatch_renames.clone();
+            s.execute("file.new", &json!({})).unwrap();
+            let uid = s.doc().unwrap().uid;
+            s.execute("swatch.new", &json!({"name": "Ink 0", "color": "#008080"})).unwrap();
+            s.execute("document.activate", &json!({"index": 0})).unwrap();
+            let mut commands = vec![json!({"command": "document.activate", "params": {"index": 1}})];
+            let mut expected = earlier.clone();
+            for i in 0..count {
+                let (from, to) = (format!("Ink {i}"), format!("Ink {}", i + 1));
+                commands.push(json!({"command": "swatch.edit", "params": {"name": from, "newName": to}}));
+                expected.push((uid, from, to));
+            }
+            // Discarded renames must not evict the retained tab's events.
+            commands.push(json!({"command": "document.activate", "params": {"index": 0}}));
+            let mut from = "Earlier".to_string();
+            for i in 0..count {
+                let to = format!("Discarded {i}");
+                commands.push(json!({"command": "swatch.edit", "params": {"name": from, "newName": to}}));
+                from = to;
+            }
+            if fail {
+                commands.push(json!({"command": "unknown.review"}));
+            }
+            assert_eq!(s.execute("command.batch", &json!({"inside": 0, "discard": true, "commands": commands})).is_err(), fail);
+            if fail {
+                expected = earlier;
+            } else if expected.len() > MAX_SWATCH_RENAMES {
+                expected.drain(..expected.len() - MAX_SWATCH_RENAMES);
+            }
+            assert_eq!(s.take_swatch_renames(), expected);
+        }
+    }
+}
+
+/// Revert can replace a drawn shape with saved text bearing the same node ID.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn review_discard_shape_notification_after_revert() {
+    for revert in [false, true] {
+        for fail in [false, true] {
+            let dir = vectorcraft_testkit::TempDir::new("discard-shape-lifetime");
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            s.execute("file.new", &json!({})).unwrap();
+            let text = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Saved text"})).unwrap()["id"].clone();
+            s.execute("document.save", &json!({"path": dir.join("text.vectorcraft"), "modified": null})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("document.activate", &json!({"index": 0})).unwrap();
+            s.take_shape_drawn();
+            let mut commands = vec![
+                json!({"command": "document.activate", "params": {"index": 1}}),
+                json!({"command": "shape.rectangle", "params": {"x": 10, "y": 20, "width": 30, "height": 40}}),
+            ];
+            if revert {
+                commands.push(json!({"command": "file.revert"}));
+            }
+            if fail {
+                commands.push(json!({"command": "unknown.review"}));
+            }
+            let result = s.execute("command.batch", &json!({"inside": 0, "discard": true, "commands": commands}));
+            assert_eq!(result.is_err(), fail);
+            if !fail {
+                assert_eq!(result.unwrap()["results"][1]["id"], text, "the shape occupies the saved text's allocation");
+            }
+            assert_eq!(s.take_shape_drawn(), !revert && !fail);
+        }
+    }
+}
+
+/// Node lookups for drawing `count` shapes with selection-only steps between them.
+fn review_shape_batch_lookups(mode: &str, count: usize) -> u64 {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    if mode == "discard" {
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+    }
+    s.take_shape_drawn();
+    let mut commands = Vec::new();
+    if mode == "discard" {
+        commands.push(json!({"command": "document.activate", "params": {"index": 1}}));
+    }
+    for i in 0..count {
+        commands.push(json!({"command": "shape.rectangle", "params": {"x": i, "y": 10, "width": 20, "height": 30}}));
+        commands.push(json!({"command": "select.none"}));
+    }
+    let mut params = json!({"commands": commands});
+    if mode == "discard" {
+        params["discard"] = json!(true);
+        params["inside"] = json!(0);
+    }
+    let before = vectorcraft_doc::path_lookups();
+    if mode == "preview" {
+        s.begin_interaction("Shapes").unwrap();
+        s.preview("command.batch", &params).unwrap();
+    } else {
+        s.execute("command.batch", &params).unwrap();
+    }
+    let lookups = vectorcraft_doc::path_lookups() - before;
+    assert_eq!(objects(&s), count, "the drawn art survives in the active tab");
+    assert_eq!(s.take_shape_drawn(), mode != "preview", "only accepted art notifies");
+    if mode == "preview" {
+        s.cancel_interaction().unwrap();
+        assert_eq!(objects(&s), 0, "cancel restores the document");
+    }
+    lookups
+}
+
+/// Ordinary batches do not need to follow shape allocations through each later step.
+#[test]
+fn review_ordinary_shape_batch_lookups_scale_with_drawings() {
+    let small = review_shape_batch_lookups("ordinary", 128);
+    let large = review_shape_batch_lookups("ordinary", 256);
+    assert!(large <= small * 5 / 2, "doubling drawings took {small} then {large} lookups");
+}
+
+/// Preview batches do not consume shape notifications until the preview is committed.
+#[test]
+fn review_preview_shape_batch_lookups_scale_with_drawings() {
+    let small = review_shape_batch_lookups("preview", 128);
+    let large = review_shape_batch_lookups("preview", 256);
+    assert!(large <= small * 5 / 2, "doubling drawings took {small} then {large} lookups");
+}
+
+/// Discard batches follow allocations only across steps that can remove or replace them.
+#[test]
+fn review_discard_shape_batch_lookups_scale_with_drawings() {
+    let small = review_shape_batch_lookups("discard", 128);
+    let large = review_shape_batch_lookups("discard", 256);
+    assert!(large <= small * 5 / 2, "doubling drawings took {small} then {large} lookups");
+}
+
+/// A perspective drawing notifies only while its tab and the successful batch survive.
+#[test]
+fn review_discard_shape_notification_retires_closed_tabs() {
+    for close in [false, true] {
+        for fail in [false, true] {
+            let mut s = Session::new();
+            for _ in 0..2 {
+                s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+            }
+            s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+            s.execute("document.activate", &json!({"index": 0})).unwrap();
+            s.take_shape_drawn();
+            let mut commands = vec![
+                json!({"command": "document.activate", "params": {"index": 1}}),
+                json!({"command": "perspective.draw", "params": {"command": "shape.rectangle", "plane": "left",
+                    "params": {"x": 300, "y": 320, "width": 50, "height": 80}}}),
+            ];
+            if close {
+                commands.push(json!({"command": "file.close", "params": {"index": 1}}));
+            }
+            if fail {
+                commands.push(json!({"command": "unknown.review"}));
+            }
+            let result = s.execute("command.batch", &json!({"inside": 0, "discard": true, "commands": commands}));
+            assert_eq!(result.is_err(), fail, "close {close}, fail {fail}: {result:?}");
+            assert_eq!(s.take_shape_drawn(), !close && !fail, "only retained drawings notify");
+            assert_eq!(s.docs.len(), if close && !fail { 1 } else { 2 }, "failure restores the closed tab");
+            let art: usize = s.docs.iter().map(|st| st.doc.layers[0].children().unwrap().len()).sum();
+            assert_eq!(art, usize::from(!close && !fail), "notification matches retained art");
+        }
+    }
 }

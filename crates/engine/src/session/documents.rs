@@ -518,6 +518,9 @@ impl Session {
             && let Some(label) = self.explicit_undo_group.clone()
         {
             self.begin_named_undo_group(label);
+            if let Some(g) = self.active_mut().and_then(|st| st.undo_group.as_mut()) {
+                g.replayable = true;
+            }
         }
         self.plugin_events_see_new_documents();
         i

@@ -19,7 +19,8 @@ impl Session {
             && st.undo_group.is_none()
         {
             let isolation = st.isolation;
-            st.undo_group = Some(UndoGroup { first: None, journal: vec![], steps: vec![], label, paint, gradient_marks, isolation });
+            st.undo_group =
+                Some(UndoGroup { replayable: false, first: None, journal: vec![], steps: vec![], label, paint, gradient_marks, isolation });
         }
     }
 
@@ -36,6 +37,7 @@ impl Session {
             if !open.contains(&st.uid) && st.undo_group.is_none() {
                 let isolation = st.isolation;
                 st.undo_group = Some(UndoGroup {
+                    replayable: true,
                     first: None,
                     journal: vec![],
                     steps: vec![],
@@ -104,13 +106,16 @@ impl Session {
                 .any(|(n, _)| self.journal.get(*n).is_some_and(|(id, p)| id == "command.batch" && p.get("discard") == Some(&Value::Bool(true))))
                 || self.held_interaction.as_ref().is_some_and(|held| held.interaction.inside_steps.is_some()));
         if replay_cancel {
-            for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
+            for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()).filter(|g| g.replayable) {
                 g.journal.clear();
                 g.steps.clear();
             }
         }
         self.explicit_undo_group = None;
         self.close_undo_groups(cancel, None);
+        if replay_cancel && self.depth == 0 {
+            self.journal.push(("edit.undoGroup.end".into(), serde_json::json!({"cancel": true})));
+        }
     }
 
     /// [`Session::end_undo_group`] without ending a group begun with `edit.undoGroup.begin`, for the

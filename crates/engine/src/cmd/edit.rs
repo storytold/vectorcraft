@@ -704,7 +704,11 @@ fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(C, "`label` must be a non-empty name of at most 200 characters")),
     };
     s.explicit_undo_group = Some(label.clone());
+    let opens = s.active().is_some_and(|st| st.undo_group.is_none());
     s.begin_named_undo_group(label);
+    if opens && let Some(g) = s.active_mut().and_then(|st| st.undo_group.as_mut()) {
+        g.replayable = true;
+    }
     ok()
 }
 

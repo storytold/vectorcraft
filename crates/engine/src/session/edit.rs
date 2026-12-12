@@ -620,6 +620,9 @@ impl Session {
                 it.selection = Arc::new(st.selection.clone());
             }
             it.preview = None;
+            it.deferred_color_mode = None;
+            it.preview_paint = None;
+            it.color_mode_paints = None;
         } else {
             it.selection = Arc::new(drag_selection(&it.selection, &st.doc));
         }
@@ -631,6 +634,9 @@ impl Session {
         // A preview left naming none has nothing to apply, and the drag records no step.
         if it.preview.as_mut().is_some_and(|(_, p)| !drag_targets(p, &began, &st.doc)) {
             it.preview = None;
+            it.deferred_color_mode = None;
+            it.preview_paint = None;
+            it.color_mode_paints = None;
         }
         it.copies = None;
         it.move_box = std::sync::OnceLock::new();

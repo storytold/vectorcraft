@@ -165,7 +165,9 @@ fn change_view_snapshot(was: &PerspectiveGrid, g: &PerspectiveGrid, snapshot: &m
         before.inferred = g.inferred;
     }
     before.keep_positioning_valid();
-    store_grid(Arc::make_mut(snapshot), &before);
+    if !grid_kept(snapshot, &before) {
+        store_grid(Arc::make_mut(snapshot), &before);
+    }
 }
 
 /// Change view state of the grid without an undo step. An outside command targets view fields it
