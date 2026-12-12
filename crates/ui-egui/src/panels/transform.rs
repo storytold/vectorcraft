@@ -2,10 +2,11 @@
 //! live-shape properties and the Scale Corners / Scale Strokes & Effects / Align to Pixel Grid
 //! options. While the Artboard tool is in use it shows and edits the active artboard's X/Y/W/H
 //! instead (a new W or H resizes every selected artboard), and with only ruler guides selected
-//! their X (vertical guides) and Y (horizontal ones).
+//! their X (vertical guides) and Y (horizontal ones), and a Rotate field that turns them.
 
 use std::ops::RangeInclusive;
 
+use craft::behavior::EditEvent;
 use craft::behavior::IconId;
 use craft::behavior::Mixed;
 use craft::behavior::geometry::BoxState;
@@ -574,7 +575,8 @@ pub(crate) fn selected_guides(app: &VectorcraftApp) -> Option<(Option<f64>, Opti
 }
 
 /// The selected ruler guides' view of the panel (#1597), also the Properties panel's Transform
-/// section for them: X moves the vertical ones and Y the horizontal ones, together.
+/// section for them: X moves the vertical ones and Y the horizontal ones, together, and Rotate
+/// turns them ([`guide_rotate_field`]).
 pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Option<f64>, Option<f64>)) {
     let lengths = general_lengths(app);
     let origin = app.ruler_origin();
@@ -593,6 +595,58 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
                 app.status(e);
             }
         });
+    }
+    guide_rotate_field(app, ui);
+}
+
+/// The selected ruler guides' Rotate field. Ruler guides stand square to the page, so it shows 0°. A new value turns
+/// the selected guides by that angle about the center of their lines together, as `object.rotate` does, in one undo
+/// step: a guide at a multiple of 90° stays a ruler guide, and one at any other angle becomes a selected guide path,
+/// whose own Rotate field then shows the angle. The field drops an unfinished value when its document, content
+/// restore counters or selected guide ids change. Only the last committed value in each input frame applies, with
+/// no preview while it is typed or dragged. A whole turn, like 0°, changes nothing. A nonzero commit is refused in
+/// the status bar while another interaction is open, leaving that interaction's preview running. Cancel leaves any
+/// engine interaction running.
+/// With Transform Pattern Only chosen in the panel menu the field is off, as guides have no pattern tiles and the
+/// guides themselves stay.
+fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let objects = with_pattern_switches(app, json!({}))["objects"] != false;
+    let target = app.session.active().map(|st| {
+        let mut guides = st.selection.guides.clone();
+        guides.sort_unstable();
+        ((st.uid, st.reverts, st.history_restores, st.rollbacks), guides)
+    });
+    let out = Field::new(tl!("Rotate"))
+        .sizing(Sizing::Content)
+        .side(SideLabel::new().tooltip(tl!("Rotate")).scrub(true).kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new("rotate-ccw")))))
+        .enabled(objects)
+        .show(ui, |ui, _| {
+            NumberField::new(tl!("Rotate"), Bind::given(Some(0.0)))
+                .unit("°")
+                .commit_decimals(2)
+                .range(-360.0..=f64::INFINITY)
+                .edit_target(target.clone())
+                .show(ui)
+        })
+        .inner;
+    let Some(out) = out else { return };
+    let mut committed = None;
+    for event in out.edit.events.iter() {
+        match event {
+            EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => {
+                committed = Some(*after);
+            }
+            _ => {}
+        }
+    }
+    if let Some(a) = committed.flatten().map(craft_geom::normalize_deg)
+        && a != 0.0
+    {
+        if app.session.in_interaction() {
+            app.status(tl!("Finish the active edit first."));
+        } else if let Err(e) = app.run("object.rotate", with_pattern_switches(app, json!({"angle": a}))) {
+            app.status(e);
+        }
     }
 }
 

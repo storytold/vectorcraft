@@ -98,7 +98,10 @@ impl eframe::App for App {
         file_access::unconfined(|| self.app.ui(ui));
         // Preferences are written when confirmed, not only at exit: a session ended any other way
         // (the system shutting down, the process ended or crashing) used to lose them (#1747).
-        file_access::unconfined(|| save_tick(&mut self.app, &self.settings, std::time::Instant::now()));
+        let now = std::time::Instant::now();
+        if let Some(due) = file_access::unconfined(|| save_tick(&mut self.app, &self.settings, &mut self.unsaved, now)) {
+            ui.ctx().request_repaint_after(due.saturating_duration_since(now));
+        }
         // The native dialogs the app asked for in this frame show now, over the window, in the
         // interface language.
         let lang = vectorcraft_ui_egui::i18n::current();
@@ -134,7 +137,7 @@ impl App {
         // of a stall the interface came back from is removed.
         let log_dir = super::prefs::log_dir().filter(|_| super::prefs::prefs_enabled());
         super::hang_watch::closing(log_dir.as_deref(), &super::hang_watch::CLOSING, &BEACON);
-        file_access::unconfined(|| flush(&self.app, &self.settings));
+        file_access::unconfined(|| flush(&self.app, &self.settings, &mut self.unsaved));
         // A ready update installs once the process has exited. The macOS exit below skips
         // dropping the app, so the helper is started here.
         self.app.start_pending_update();

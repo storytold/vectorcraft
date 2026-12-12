@@ -482,17 +482,36 @@ pub(crate) fn interpolates_handles(s: &mut Session, p: &Value, cmd: &str) -> Res
     Ok(on)
 }
 
+/// Keep Handle Angles: does a segment reshape keep its handles' directions (`keepAngles` param,
+/// else Selection & Anchor Display › Keep Handle Angles When Reshaping Segments)? Noted in the journal as
+/// [`interpolates_handles`] notes its param, and a saved step without it bends as it did before
+/// the preference existed.
+pub(crate) fn keeps_handle_angles(s: &mut Session, p: &Value, cmd: &str) -> Result<bool> {
+    let default = s.prefs.reshape_keeps_handle_angles && !s.replaying();
+    let on = switch_or(p, "keepAngles", default, cmd)?;
+    s.note_journal("keepAngles", json!(on));
+    Ok(on)
+}
+
 /// [`transform_selected`] on the active document's selection, as one undo step `label`. A
 /// transform other than a move also transforms the selected ruler guides
-/// ([`Document::transform_ruler_guides`]). Returns the ids of the guide paths that adds.
-pub(crate) fn transform_anchors(s: &mut Session, label: &str, xf: craft_geom::Affine, sc: Scaling, interpolate: bool) -> Result<Vec<NodeId>> {
+/// ([`Document::transform_ruler_guides`], with the guide paths' boxes turned when `turn_box`). Returns the ids of the
+/// guide paths that adds.
+pub(crate) fn transform_anchors(
+    s: &mut Session,
+    label: &str,
+    xf: craft_geom::Affine,
+    sc: Scaling,
+    interpolate: bool,
+    turn_box: bool,
+) -> Result<Vec<NodeId>> {
     let sel = s.doc()?.selection.clone();
     // As [`transform_selected`] tells a move apart, which moves the guides itself.
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     s.edit(label, |doc, live| {
         transform_selected(doc, &sel, live, &BTreeSet::new(), xf, sc, interpolate)?;
-        Ok(if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf) })
+        Ok(if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, turn_box) })
     })
 }
 

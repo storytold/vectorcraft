@@ -1509,6 +1509,11 @@ pub(crate) fn popover_body<R>(ui: &mut Ui, mut body: impl FnMut(&mut Ui) -> R) -
     out
 }
 
+/// The active color conversions and registered profile contents used by panel pictures.
+pub(crate) fn color_key() -> u64 {
+    vectorcraft_render::color_settings_key(&vectorcraft_color::cms::active())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
