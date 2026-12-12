@@ -2206,6 +2206,44 @@ fn datasets_csv_graph_data_file_keeps_the_given_series_labels() {
     assert_eq!(graph_data(&mut s, g), json!({"series": ["A"], "categories": ["X"], "rows": [[1.0, 2.0]]}));
 }
 
+/// A comma-separated graph data file whose labels are in quotes keeps each label whole, with the
+/// commas, quotes and line breaks in it, both in the sheet Graph Data's Import Data fills and in
+/// the data a data set gives a bound graph. A number in quotes stays a label, a label that is
+/// itself in quotes keeps them, and quotes inside an unquoted label are kept.
+#[test]
+fn graph_data_files_keep_quoted_labels_whole() {
+    let file: &[u8] = b",\"Sales, net\",\"Say \"\"hi\"\"\"\r\n\"North, West\",12,3\r\n \"2013\",8,\"5\"\r\n\"East\nCoast\",1,2\r\n5\" disks,4,\r\n\"\"\"West\"\"\",6,7\r\n";
+    let grid = crate::cmd::graph_grid_from_text(&crate::cmd::graph_data_text(file));
+    let cells: Vec<Vec<&str>> = grid.iter().map(|r| r.iter().map(String::as_str).collect()).collect();
+    let want_cells = vec![
+        vec!["", "Sales, net", "Say \"hi\""],
+        vec!["North, West", "12", "3"],
+        vec!["\"2013\"", "8", "\"5\""],
+        vec!["East Coast", "1", "2"],
+        vec!["5\" disks", "4", ""],
+        vec!["\"\"West\"\"", "6", "7"],
+    ];
+    assert_eq!(cells, want_cells);
+    let want = json!({
+        "series": ["Sales, net", "Say \"hi\""],
+        "categories": ["North, West", "2013", "East Coast", "5\" disks", "\"West\""],
+        "rows": [[12.0, 3.0], [8.0, null], [1.0, 2.0], [4.0, null], [6.0, 7.0]],
+    });
+    assert_eq!(crate::cmd::graph_data_from_grid(&grid), want, "Import Data");
+
+    let dir = Folder::new("vars-csv-graph-quoted");
+    write(&dir.file("quoted.csv"), file);
+    let path = dir.file("data.csv");
+    write(&path, b"Name,%Chart\na,quoted.csv\n");
+    let mut s = session();
+    let p = json!({"type": "column", "x": 10, "y": 10, "width": 100, "height": 80, "csv": ",B\nY,1"});
+    let g = NodeId(s.execute("graph.create", &p).unwrap()["id"].as_u64().unwrap());
+    s.execute("dataset.import", &json!({"path": path})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Chart", "ids": [g.0]})).unwrap();
+    s.execute("dataset.select", &json!({"name": "Data Set 1"})).unwrap();
+    assert_eq!(graph_data(&mut s, g), want, "Data Sets");
+}
+
 /// A `%` column's file that is missing, a folder, larger than 1 MB, or gives a graph value longer
 /// than 256 KB, a relative path with no
 /// folder to take it from, a `base` that isn't a folder path, and a `%` header whose name is a

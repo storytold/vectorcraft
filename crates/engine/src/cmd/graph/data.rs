@@ -131,11 +131,85 @@ pub fn graph_cell_text(s: &str) -> String {
 }
 
 /// Text from a file or the clipboard as graph data sheet cells: tab-separated when any line holds
-/// a tab, else comma-separated (decided once, so a label with a comma in a tab-separated file
-/// stays whole), at most a graph's rows and columns.
+/// a tab outside quotes, else comma-separated (decided once, so a label with a comma in a
+/// tab-separated file stays whole), at most a graph's rows and columns. A cell that starts with a
+/// straight quote runs to the quote that closes it, separators and line breaks included, and `""`
+/// in it is one quote; the sheet shows the text inside the quotes, and a number in quotes, or text
+/// that is itself in quotes, keeps a pair of quotes, so it stays that label. Other cells are
+/// trimmed, and quotes inside them are kept.
 pub fn graph_grid_from_text(text: &str) -> Vec<Vec<String>> {
-    let sep = if text.contains('\t') { '\t' } else { ',' };
-    text.lines().take(SHEET_ROWS).map(|l| l.trim_end_matches('\r').split(sep).take(SHEET_COLS).map(|c| graph_cell_text(c.trim())).collect()).collect()
+    let tabs = sheet_records(text, '\t');
+    let records = if tabs.iter().any(|r| r.len() > 1) { tabs } else { sheet_records(text, ',') };
+    records
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .take(SHEET_COLS)
+                .map(|(t, quoted)| match quoted {
+                    // The sheet reads a cell in quotes as the label inside them: a number, or text in quotes of its
+                    // own, keeps a pair of quotes for that.
+                    true if t.trim().parse::<f64>().is_ok() || (t.trim().len() >= 2 && t.trim().starts_with('"') && t.trim().ends_with('"')) => {
+                        graph_cell_text(&format!("\"{t}\""))
+                    }
+                    true => graph_cell_text(&t),
+                    false => graph_cell_text(t.trim()),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The first [`SHEET_ROWS`] records of `text` and their first [`SHEET_COLS`] cells, split at `sep` and at line breaks
+/// outside quoted cells, each cell's text with whether it was quoted. A cell is quoted when its
+/// first character other than spaces is a straight quote: it runs to the quote that closes it
+/// (`""` in it is one quote), and text after that quote up to the next separator is added to it.
+/// Other quotes are ordinary characters. A carriage return outside quotes is left out, and a last
+/// line break ends the last record.
+fn sheet_records(text: &str, sep: char) -> Vec<Vec<(String, bool)>> {
+    // A record keeps its first `SHEET_COLS` cells; the text of the others is read past.
+    fn end_cell(row: &mut Vec<(String, bool)>, field: &mut String, quoted: &mut bool) {
+        let cell = (std::mem::take(field), std::mem::take(quoted));
+        if row.len() < SHEET_COLS {
+            row.push(cell);
+        }
+    }
+    let mut records = vec![];
+    let (mut row, mut field, mut quoted, mut inside) = (vec![], String::new(), false, false);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if inside {
+            match ch {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => inside = false,
+                c => field.push(c),
+            }
+            continue;
+        }
+        match ch {
+            '"' if !quoted && field.trim_start_matches(' ').is_empty() => {
+                field.clear();
+                (quoted, inside) = (true, true);
+            }
+            '\r' => {}
+            '\n' => {
+                end_cell(&mut row, &mut field, &mut quoted);
+                records.push(std::mem::take(&mut row));
+                if records.len() == SHEET_ROWS {
+                    return records;
+                }
+            }
+            c if c == sep => end_cell(&mut row, &mut field, &mut quoted),
+            c => field.push(c),
+        }
+    }
+    if !field.is_empty() || quoted || !row.is_empty() {
+        end_cell(&mut row, &mut field, &mut quoted);
+        records.push(row);
+    }
+    records
 }
 
 /// A graph data sheet as `graph.setData` takes it: the first row holds the series labels, the
