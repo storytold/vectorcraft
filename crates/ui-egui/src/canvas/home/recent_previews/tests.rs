@@ -138,3 +138,92 @@ fn home_keeps_cached_previews_while_recent_file_metadata_is_delayed() {
     assert!(source.thumbnails.cache().state(&ctx, &key, removed).shown().is_none());
     assert!(matches!(source.render(&key, &request), ThumbRender::Blank));
 }
+
+#[test]
+fn home_retries_refused_recent_file_probe_without_duplicating_work() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    #[derive(Default)]
+    struct RefuseFirstStart {
+        attempts: AtomicUsize,
+        accepted: ManualJobs,
+    }
+    impl Jobs for RefuseFirstStart {
+        fn spawn(&self, name: &str, job: Box<dyn FnOnce() + Send>) {
+            if self.attempts.fetch_add(1, Ordering::Relaxed) != 0 {
+                self.accepted.spawn(name, job);
+            }
+        }
+    }
+
+    let dir = TempDir::new("home-refused-recent-probe");
+    let path = dir.join("art.vectorcraft");
+    let key = ThumbKey::Recent(path.clone());
+    let recent = [RecentFile::new(path.clone(), "Art")];
+    write_document(&path, Some(([220, 30, 20, 255], 2)));
+    let ctx = egui::Context::default();
+    let jobs = Arc::new(RefuseFirstStart::default());
+    let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
+    let repaints = Arc::new(Mutex::new(Vec::new()));
+    let observed = repaints.clone();
+    ctx.set_repaint_observer(move |info| observed.lock().unwrap().push(info.delay));
+    let request = ThumbRequest::for_cell(32.0, 1.0);
+    let now = Instant::now();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let probe_calls = calls.clone();
+    let (started, running) = mpsc::channel();
+    let (finish, release_probe) = mpsc::channel();
+    let probe = move |path: &Path| {
+        probe_calls.fetch_add(1, Ordering::Relaxed);
+        started.send(()).unwrap();
+        release_probe.recv_timeout(Duration::from_secs(5)).unwrap();
+        FileStamp::at(path)
+    };
+
+    source.collect(&recent, now);
+    assert!(repaints.lock().unwrap().is_empty(), "an idle Home needs no retry");
+    let before = source.revision_with(&key, now, probe);
+    assert_eq!(jobs.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(jobs.accepted.waiting(), 0);
+    assert_eq!(*repaints.lock().unwrap(), [PROBE_RETRY], "the refused start must wake Home again");
+    assert!(matches!(source.render(&key, &request), ThumbRender::Blank));
+
+    let early = now + PROBE_RETRY / 2;
+    source.collect(&recent, early);
+    assert_eq!(source.revision_with(&key, early, FileStamp::at), before);
+    assert_eq!(jobs.attempts.load(Ordering::Relaxed), 1, "a repaint before the deadline must not retry");
+    assert_eq!(repaints.lock().unwrap().last(), Some(&(PROBE_RETRY / 2)));
+
+    let due = now + PROBE_RETRY;
+    source.collect(&recent, due);
+    assert_eq!(jobs.attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(jobs.accepted.waiting(), 1);
+    let later = due + PROBE_RETRY;
+    source.collect(&recent, later);
+    assert_eq!(source.revision_with(&key, later, FileStamp::at), before);
+    assert_eq!(jobs.attempts.load(Ordering::Relaxed), 2, "an accepted lane does not need another start");
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "Home never does the metadata work inline");
+
+    let accepted = jobs.clone();
+    let worker = std::thread::spawn(move || accepted.accepted.run_all());
+    running.recv_timeout(Duration::from_secs(5)).unwrap();
+    let in_flight = later + PROBE_RETRY;
+    repaints.lock().unwrap().clear();
+    source.collect(&recent, in_flight);
+    assert_eq!(source.revision_with(&key, in_flight, FileStamp::at), before);
+    assert_eq!(jobs.attempts.load(Ordering::Relaxed), 2, "a running probe needs no second lane");
+    assert!(repaints.lock().unwrap().is_empty(), "a running probe will wake Home when it finishes");
+
+    finish.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    repaints.lock().unwrap().clear();
+    source.collect(&recent, in_flight);
+    source.collect(&recent, in_flight + PROBE_RETRY);
+    assert!(repaints.lock().unwrap().iter().all(Duration::is_zero), "finished work must not keep a retry active");
+    assert_ne!(source.revision_with(&key, in_flight, FileStamp::at), before);
+    assert!(matches!(source.render(&key, &request), ThumbRender::Later(_)));
+    assert_eq!(jobs.attempts.load(Ordering::Relaxed), 2, "collecting the result needs no more starts");
+}

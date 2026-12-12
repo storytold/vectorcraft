@@ -1,6 +1,6 @@
 //! Home shows the previews already embedded in recent native files.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +16,8 @@ use craft::ui::shell::{RecentFile, ThumbKey};
 const MAX_FILE: u64 = 256 << 20;
 /// Check for replacements while Home is visible without probing on every paint.
 const REFRESH: Duration = Duration::from_secs(2);
+/// A refused lane start has no result to wake Home. Space out attempts to restart it.
+const PROBE_RETRY: Duration = Duration::from_millis(250);
 
 struct Entry {
     stamp: Option<FileStamp>,
@@ -27,6 +29,7 @@ pub(crate) struct RecentPreviews {
     pub(super) ctx: Arc<egui::Context>,
     pub(super) thumbnails: Thumbnails<ThumbKey>,
     probes: JobQueue<PathBuf, Option<FileStamp>>,
+    probe_retry_at: Cell<Option<Instant>>,
     entries: RefCell<HashMap<PathBuf, Entry>>,
 }
 
@@ -49,7 +52,7 @@ impl RecentPreviews {
             }),
             QueueOptions { lanes: 2, name: "recent-preview-stamps", ..QueueOptions::default() },
         );
-        Self { ctx, thumbnails, probes, entries: RefCell::default() }
+        Self { ctx, thumbnails, probes, probe_retry_at: Cell::new(None), entries: RefCell::default() }
     }
 
     pub(super) fn refresh(&mut self, recent: &[RecentFile]) {
@@ -84,6 +87,23 @@ impl RecentPreviews {
             self.thumbnails
                 .retain(&self.ctx, |key| matches!(key, ThumbKey::Recent(path) if wanted.contains(path.as_path()) && !changed.contains(path)));
         }
+        self.retry_waiting_probes(now);
+    }
+
+    fn retry_waiting_probes(&self, now: Instant) {
+        let counts = self.probes.counts();
+        if counts.queued == 0 || counts.running != 0 {
+            self.probe_retry_at.set(None);
+            return;
+        }
+        let mut retry_at = self.probe_retry_at.get().unwrap_or(now + PROBE_RETRY);
+        if now >= retry_at {
+            // Resume the existing queue entry. A lane that already started or was accepted makes this a no-op.
+            self.probes.resume();
+            retry_at = now + PROBE_RETRY;
+        }
+        self.probe_retry_at.set(Some(retry_at));
+        self.ctx.request_repaint_after(retry_at.duration_since(now));
     }
 
     fn revision_with(&self, key: &ThumbKey, now: Instant, probe: impl FnOnce(&Path) -> Option<FileStamp> + Send + 'static) -> Revision {
@@ -101,6 +121,9 @@ impl RecentPreviews {
                 entry.next_check = None;
                 let path = path.clone();
                 self.probes.submit(path.clone(), Priority::VISIBLE, move |_| probe(&path));
+                if self.probe_retry_at.get().is_none() {
+                    self.retry_waiting_probes(now);
+                }
             } else {
                 self.ctx.request_repaint_after(next.duration_since(now));
             }
