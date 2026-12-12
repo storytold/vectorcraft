@@ -17713,8 +17713,8 @@ including geometry retained outside a crop frame and template placement, before 
 An importer returns new paths with geometry and
 without object IDs. An artboard's positive width and height must produce distinct finite endpoints within the canvas.
 In the app, File › Open With lists the installed importers, and
-`file.openWith {importer, path?, params?}` opens `path`, or a file picked among the importer's extensions, with one (on
-the web it opens File › Open's picker) and adds it to Open Recent. With `path` the reply is `document.open`'s result;
+`file.openWith {importer, path?, params?}` opens `path`, or a file picked among the importer's extensions, with one,
+also on the web, and adds a file it reads from disk to Open Recent. With `path` the reply is `document.open`'s result;
 on the desktop a picked file is read off the UI thread and the reply is `{background: true, status}`, and
 `file.cancelOpen` stops the importer. An importer with parameters, given no `params`, first asks for them in the
 `pluginImport` dialog. `params` holds the importer's parameters (their defaults when
