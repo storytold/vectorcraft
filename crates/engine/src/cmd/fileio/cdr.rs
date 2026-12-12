@@ -347,7 +347,7 @@ impl shapes::Builder {
             } else {
                 let mut art = std::mem::take(&mut self.hidden_paths);
                 for g in std::mem::take(&mut self.hidden_guides) {
-                    let kind = NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard };
+                    let kind = NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard, span: g.span };
                     art.push(Arc::new(Node::new(self.doc.alloc_id(), kind)));
                 }
                 let mut out = LayerOut::new(HIDDEN_GUIDES_LAYER.to_string());
@@ -366,7 +366,9 @@ impl shapes::Builder {
         // go on the hidden top layer, with the limit warning.
         let guides: Vec<Arc<Node>> = std::mem::take(&mut self.guide_list)
             .into_iter()
-            .map(|g| Arc::new(Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard })))
+            .map(|g| {
+                Arc::new(Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard, span: g.span }))
+            })
             .collect();
         if !guides.is_empty() && !doc.layers.iter().any(|l| l.visible) && doc.layers.len() < MAX_LAYERS {
             let i = doc.layers.len();

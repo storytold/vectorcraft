@@ -326,7 +326,7 @@ fn remove_many_keeps_the_cache_in_a_layer_with_ruler_guides() {
     let layer = d.layers[0].id;
     let guides: Vec<NodeId> = (0..3)
         .map(|k| {
-            let g = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: k % 2 == 0, pos: k as f64, artboard: None });
+            let g = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: k % 2 == 0, pos: k as f64, artboard: None, span: None });
             d.insert(Some(layer), usize::MAX, g).unwrap()
         })
         .collect();
@@ -366,8 +366,9 @@ fn remove_many_lets_the_cache_go_once_half_of_it_is_removed() {
 
     let (mut d, ids) = squares(100);
     let top = d.add_layer(None);
-    let guides: Vec<Arc<Node>> =
-        (0..200).map(|k| Arc::new(Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: false, pos: k as f64, artboard: None }))).collect();
+    let guides: Vec<Arc<Node>> = (0..200)
+        .map(|k| Arc::new(Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: false, pos: k as f64, artboard: None, span: None })))
+        .collect();
     d.children_mut(Some(top)).unwrap().extend(guides);
     d.drop_lookup_cache();
     d.node(ids[0]);

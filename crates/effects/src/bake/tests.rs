@@ -1205,7 +1205,7 @@ fn placing_symbols_reaches_instances_in_opacity_masks() {
         *c = true;
     }
     d.insert(Some(layer), 3, Node::group(NodeId(704), vec![Arc::new(clipping)])).unwrap();
-    let mut guide = Node::new(NodeId(705), NodeKind::RulerGuide { vertical: false, pos: 5.0, artboard: None });
+    let mut guide = Node::new(NodeId(705), NodeKind::RulerGuide { vertical: false, pos: 5.0, artboard: None, span: None });
     guide.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(instance(905, "S", Affine::IDENTITY), false)));
     d.insert(Some(layer), 4, guide).unwrap();
     add_symbol(&mut d, "S", moved_square(800));

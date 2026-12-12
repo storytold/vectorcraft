@@ -330,7 +330,7 @@ fn rows_list_by_depth_and_ruler_guide_nodes_get_no_object_row() {
     let doc = Arc::make_mut(&mut st.doc);
     let (first, second) = (doc.layers[0].id, doc.add_layer(Some("Guides only")));
     for l in [first, second] {
-        let g = Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 20.0, artboard: None });
+        let g = Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 20.0, artboard: None, span: None });
         doc.insert(Some(l), usize::MAX, g).unwrap();
     }
     let ids: Vec<NodeId> = listed_ids(&app).into_iter().map(|(id, _)| id).collect();

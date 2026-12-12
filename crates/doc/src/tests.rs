@@ -113,7 +113,7 @@ fn ruler_guide_nodes_are_not_art() {
         marquee(&d, all, None, false),
         hit_test(&d, Point::new(5.0, 5.0), opt).map(|h| h.top_object(None)),
     );
-    let guide = |id, vertical, pos| Node::new(id, NodeKind::RulerGuide { vertical, pos, artboard: None });
+    let guide = |id, vertical, pos| Node::new(id, NodeKind::RulerGuide { vertical, pos, artboard: None, span: None });
     let (g1, g2, g3) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
     d.insert(Some(layer), usize::MAX, guide(g1, true, 5.0)).unwrap();
     d.insert(Some(layer), usize::MAX, guide(g2, false, 5.0)).unwrap();
@@ -151,7 +151,7 @@ fn ruler_guide_nodes_are_not_art() {
 fn layer_art_stays_below_its_ruler_guides() {
     let (mut d, a, b) = doc_with_rects();
     let layer = d.layers[0].id;
-    let guide = |id, pos| Node::new(id, NodeKind::RulerGuide { vertical: true, pos, artboard: None });
+    let guide = |id, pos| Node::new(id, NodeKind::RulerGuide { vertical: true, pos, artboard: None, span: None });
     let (g1, g2) = (d.alloc_id(), d.alloc_id());
     d.insert(Some(layer), usize::MAX, guide(g1, 5.0)).unwrap();
     // Asked for the bottom, a guide still goes above the art.
@@ -226,7 +226,7 @@ fn ruler_guides_follow_every_edit() {
 fn strip_ruler_guides_leaves_a_layers_art() {
     let (mut d, a, b) = doc_with_rects();
     let layer = d.layers[0].id;
-    let guide = |id| Node::new(id, NodeKind::RulerGuide { vertical: false, pos: 3.0, artboard: None });
+    let guide = |id| Node::new(id, NodeKind::RulerGuide { vertical: false, pos: 3.0, artboard: None, span: None });
     let sub = d.alloc_id();
     d.insert(Some(layer), usize::MAX, Node::layer(sub, "Sub", LayerColor::Preset(1))).unwrap();
     let (g1, g2) = (d.alloc_id(), d.alloc_id());

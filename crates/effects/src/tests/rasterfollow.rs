@@ -952,7 +952,7 @@ fn a_groups_copies_past_the_budget_each_keep_their_shadow() {
 /// A layer's ruler guides stay once above the copies of its Transform effect, and carry no shadow.
 #[test]
 fn a_layers_guides_stay_once_above_copies_that_carry_its_shadow() {
-    let guide = Node::new(NodeId(152), vectorcraft_doc::NodeKind::RulerGuide { vertical: true, pos: 3.0, artboard: None });
+    let guide = Node::new(NodeId(152), vectorcraft_doc::NodeKind::RulerGuide { vertical: true, pos: 3.0, artboard: None, span: None });
     let l = layer(150, vec![square(151, vec![]), guide], vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 2}))]);
     let art = crate::evaluate_container(None, &l).unwrap();
     let ch = art.children().unwrap();

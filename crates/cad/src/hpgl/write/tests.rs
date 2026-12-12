@@ -350,7 +350,7 @@ fn layers_guides_and_images_that_draw_nothing_are_left_out() {
         if let NodeKind::Path { guide, .. } = &mut guide.kind {
             *guide = true;
         }
-        let ruler = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 50.0, artboard: None });
+        let ruler = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 50.0, artboard: None, span: None });
         let image = vectorcraft_doc::ImageObject {
             key: "raster-1".into(),
             width: 4,
