@@ -1055,6 +1055,9 @@ impl Renderer {
         let pixels = matches!(content.node.kind, NodeKind::Image(_));
         for fx in rfx {
             let RasterFx::InnerGlow { mode, opacity, blur, color, center } = fx else { continue };
+            if *opacity == 0.0 {
+                continue;
+            }
             let filter = shadow_filter(0.0, 0.0, *blur, pcolor(f.ink, color));
             // Composite against the destination outside the isolated, full-resolution clip.
             // Only the source filter goes offscreen: reducing the destination outline can erase
