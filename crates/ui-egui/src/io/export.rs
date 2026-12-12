@@ -3,11 +3,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use vectorcraft_engine::cmd::fileio::ScreenExport;
 
 use super::save::{
-    ReplaceAsk, ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files, report_saved,
-    report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded, write_named,
-    write_reporting,
+    ReplaceAsk, WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files,
+    report_saved, report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded,
+    write_named_for, write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
+use crate::file_asks::Owner;
 use crate::panels::actions::{WriteSnapshot, WrittenStep};
 
 /// The status once an export was cancelled.
@@ -331,9 +332,21 @@ pub(crate) fn save_command_output_named(
     params: Value,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    save_command_output_named_for(app, WriteContext { owner: Owner::Document, over: None }, id, name, params, then)
+}
+
+/// [`save_command_output_named`] with an explicit picker lifetime and error parent.
+pub(crate) fn save_command_output_named_for(
+    app: &mut VectorcraftApp,
+    context: WriteContext,
+    id: &str,
+    name: &str,
+    params: Value,
+    then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
     let mut v = app.session.execute(id, &params).map_err(|e| e.to_string())?;
     let bytes = take_output(&mut v)?;
-    write_named(app, None, name, bytes, move |app, path| {
+    write_named_for(app, context, None, name, bytes, move |app, path| {
         app.status(format!("Saved {path}"));
         then(app, path)
     })

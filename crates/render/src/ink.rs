@@ -450,7 +450,15 @@ pub(crate) fn compose(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, t
         Some(p) => proofed_lut(p),
         None => cached(&DISPLAY, InkLut::build).0,
     };
-    let bg = opts.background.map(|b| (Ink::Cmy.fixed8(b), Ink::K.fixed8(b), crate::proof::under_art(opts, b)));
+    // Match the premultiplied bytes written beneath an empty pixel on each plane.
+    let premultiplied = |rgba| {
+        let mut pixel = [0; 4];
+        crate::renderer::over_background(&mut pixel, rgba);
+        pixel
+    };
+    let bg = opts
+        .background
+        .map(|b| (premultiplied(Ink::Cmy.fixed8(b)), premultiplied(Ink::K.fixed8(b)), premultiplied(crate::proof::under_art(opts, b))));
     let mut out = vec![0; cmy.len().min(k.len()) / 4 * 4];
     let pixels = out.len() / 4;
     let bands = (pixels / BAND_PIXELS).clamp(1, usize::from(threads).max(1));
