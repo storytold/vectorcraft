@@ -144,5 +144,5 @@ tempfile = "3"
 craft = { workspace = true, features = ["ui-testing"] }
 # wgpu's noop backend, for the device-lost test without graphics hardware (src/app.rs). MIT OR
 # Apache-2.0, already in the build through eframe.
-wgpu = { version = "30", default-features = false, features = ["noop"] }
+wgpu = { version = "31", default-features = false, features = ["noop"] }
 pollster = "1"
