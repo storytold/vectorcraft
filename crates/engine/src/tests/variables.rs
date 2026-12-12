@@ -2207,12 +2207,12 @@ fn datasets_csv_graph_data_file_keeps_the_given_series_labels() {
 }
 
 /// A comma-separated graph data file whose labels are in quotes keeps each label whole, with the
-/// commas, quotes and line breaks in it, both in the sheet Graph Data's Import Data fills and in
+/// commas, tabs, quotes and line breaks in it, both in the sheet Graph Data's Import Data fills and in
 /// the data a data set gives a bound graph. A number in quotes stays a label, a label that is
 /// itself in quotes keeps them, and quotes inside an unquoted label are kept.
 #[test]
 fn graph_data_files_keep_quoted_labels_whole() {
-    let file: &[u8] = b",\"Sales, net\",\"Say \"\"hi\"\"\"\r\n\"North, West\",12,3\r\n \"2013\",8,\"5\"\r\n\"East\nCoast\",1,2\r\n5\" disks,4,\r\n\"\"\"West\"\"\",6,7\r\n";
+    let file: &[u8] = b",\"Sales,\tnet\",\"Say \"\"hi\"\"\"\r\n\"North, West\",12,3\r\n \"2013\",8,\"5\"\r\n\"East\nCoast\",1,2\r\n5\" disks,4,\r\n\"\"\"West\"\"\",6,7\r\n";
     let grid = crate::cmd::graph_grid_from_text(&crate::cmd::graph_data_text(file));
     let cells: Vec<Vec<&str>> = grid.iter().map(|r| r.iter().map(String::as_str).collect()).collect();
     let want_cells = vec![
@@ -2242,6 +2242,14 @@ fn graph_data_files_keep_quoted_labels_whole() {
     s.execute("variable.bind", &json!({"variable": "Chart", "ids": [g.0]})).unwrap();
     s.execute("dataset.select", &json!({"name": "Data Set 1"})).unwrap();
     assert_eq!(graph_data(&mut s, g), want, "Data Sets");
+}
+
+/// An unclosed quote after a comma stays literal in a headerless tab-separated graph data file.
+#[test]
+fn a_tab_separated_graph_data_file_with_an_unclosed_quote_after_a_comma_stays_tab_separated() {
+    let grid = crate::cmd::graph_grid_from_text("Size,\"large\t12\nOther\t3");
+    let cells: Vec<Vec<&str>> = grid.iter().map(|r| r.iter().map(String::as_str).collect()).collect();
+    assert_eq!(cells, vec![vec!["Size,\"large", "12"], vec!["Other", "3"]]);
 }
 
 /// A `%` column's file that is missing, a folder, larger than 1 MB, or gives a graph value longer

@@ -130,17 +130,16 @@ pub fn graph_cell_text(s: &str) -> String {
     s.chars().map(|c| if matches!(c, '\t' | '\r' | '\n') { ' ' } else { c }).take(SHEET_CELL).collect()
 }
 
-/// Text from a file or the clipboard as graph data sheet cells: tab-separated when any line holds
-/// a tab outside quotes, else comma-separated (decided once, so a label with a comma in a
-/// tab-separated file stays whole), at most a graph's rows and columns. A cell that starts with a
-/// straight quote runs to the quote that closes it, separators and line breaks included, and `""`
-/// in it is one quote; the sheet shows the text inside the quotes, and a number in quotes, or text
-/// that is itself in quotes, keeps a pair of quotes, so it stays that label. Other cells are
-/// trimmed, and quotes inside them are kept.
+/// Text from a file or the clipboard as graph data sheet cells, at most a graph's rows and columns:
+/// tab-separated when any line holds a tab outside quoted cells (`has_unquoted_tab`), else
+/// comma-separated (decided once, so a label with a comma in a tab-separated file stays whole). A
+/// cell that starts with a straight quote runs to the quote that closes it, separators and line
+/// breaks included, and `""` in it is one quote; the sheet shows the text inside the quotes, and a
+/// number in quotes, or text that is itself in quotes, keeps a pair of quotes, so it stays that
+/// label. Other cells are trimmed, and quotes inside them are kept.
 pub fn graph_grid_from_text(text: &str) -> Vec<Vec<String>> {
-    let tabs = sheet_records(text, '\t');
-    let records = if tabs.iter().any(|r| r.len() > 1) { tabs } else { sheet_records(text, ',') };
-    records
+    let sep = if has_unquoted_tab(text) { '\t' } else { ',' };
+    sheet_records(text, sep)
         .into_iter()
         .map(|r| {
             r.into_iter()
@@ -157,6 +156,43 @@ pub fn graph_grid_from_text(text: &str) -> Vec<Vec<String>> {
                 .collect()
         })
         .collect()
+}
+
+/// Checks whether `text` contains a tab outside quoted cells ([`sheet_records`]) in both the
+/// tab-separated and comma-separated readings. In the comma-separated reading, a quoted cell
+/// hides a tab only if a straight double quote appears after that tab.
+fn has_unquoted_tab(text: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Cell {
+        Start,
+        Unquoted,
+        Quoted,
+        AfterQuote,
+    }
+
+    impl Cell {
+        fn read(&mut self, byte: u8, sep: u8) {
+            *self = match (*self, byte) {
+                (Self::Quoted, b'"') => Self::AfterQuote,
+                (Self::Quoted, _) | (Self::Start | Self::AfterQuote, b'"') => Self::Quoted,
+                (_, b'\n') => Self::Start,
+                (_, byte) if byte == sep => Self::Start,
+                (Self::Start, b' ' | b'\r') => Self::Start,
+                _ => Self::Unquoted,
+            };
+        }
+    }
+
+    let last_quote = text.rfind('"');
+    let (mut tsv, mut csv) = (Cell::Start, Cell::Start);
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\t' && !matches!(tsv, Cell::Quoted) && !(matches!(csv, Cell::Quoted) && last_quote.is_some_and(|quote| quote > index)) {
+            return true;
+        }
+        tsv.read(byte, b'\t');
+        csv.read(byte, b',');
+    }
+    false
 }
 
 /// The first [`SHEET_ROWS`] records of `text` and their first [`SHEET_COLS`] cells, split at `sep` and at line breaks
