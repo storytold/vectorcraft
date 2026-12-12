@@ -6582,7 +6582,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
 
     let doc = app.session.active().unwrap().doc.clone();
     let initial_key = app.canvas.key.clone().expect("first frame initializes key");
-    let key_doc = initial_key.doc;
+    let wanted = initial_key.clone();
 
     // Displayed canvas texture is initially at revision 2.
     let mut displayed_key = initial_key.clone();
@@ -6611,7 +6611,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
         })
         .unwrap();
 
-    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, key_doc));
+    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, &wanted));
     let set_count = out.textures_delta.set.len();
     out.textures_delta.clear();
     assert_eq!(set_count, 1, "intermediate frame 5 is uploaded to texture");
@@ -6636,7 +6636,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
         })
         .unwrap();
 
-    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, key_doc));
+    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, &wanted));
     let set_count = out.textures_delta.set.len();
     out.textures_delta.clear();
     assert_eq!(set_count, 0, "older out-of-order frame 3 emits NO texture upload delta, leaving displayed texture intact");
@@ -6660,7 +6660,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
         })
         .unwrap();
 
-    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, key_doc));
+    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, &wanted));
     let set_count = out.textures_delta.set.len();
     out.textures_delta.clear();
     assert_eq!(set_count, 1, "newer frame 8 is uploaded to texture");
@@ -6684,11 +6684,104 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
         })
         .unwrap();
 
-    let mut out = ctx.run_ui(raw, |ui| poll_worker(&mut app, ui, key_doc));
+    let mut out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, &wanted));
     let set_count = out.textures_delta.set.len();
     out.textures_delta.clear();
     assert_eq!(set_count, 1, "settled frame 10 is uploaded to texture");
     assert_eq!(app.canvas.key.as_ref().unwrap().revision, 10, "settled frame 10 is uploaded");
+
+    // A result for a dismissed Image Trace preview has the same real document revision.
+    let mut ended_preview = app.canvas.key.clone().unwrap();
+    ended_preview.trace_preview = Some(1);
+    done_tx
+        .send(crate::render_worker::Done {
+            key: ended_preview,
+            doc,
+            opts: vectorcraft_render::RenderOptions::default(),
+            img: vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![64; 400] },
+            ms: 2.5,
+            moved: 0,
+            reused: false,
+            view_sized: false,
+            deferred: false,
+        })
+        .unwrap();
+    let out = ctx.run_ui(raw.clone(), |ui| poll_worker(&mut app, ui, &wanted));
+    assert!(out.textures_delta.set.is_empty(), "the dismissed preview must not upload");
+    assert_eq!(app.canvas.key.as_ref().unwrap().trace_preview, None);
+
+    // If preview pixels were already uploaded, they disappear as soon as Preview is dismissed.
+    let painted_preview = CacheKey { trace_preview: Some(1), ..app.canvas.key.clone().unwrap() };
+    app.canvas.key = Some(painted_preview.clone());
+    let art = app.canvas.texture.as_ref().unwrap().id();
+    let paints_art = |key| {
+        let out = ctx.run_ui(raw.clone(), |ui| {
+            let rect = ui.max_rect();
+            let view = CanvasView::new(rect, Point::new(0.0, 0.0), 1.0);
+            super::raster::reproject_frame(&app, ui.painter(), &view, rect, key);
+        });
+        out.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m) if m.texture_id == art))
+    };
+    assert!(paints_art(&painted_preview));
+    assert!(!paints_art(&wanted));
+}
+
+#[test]
+fn dismissing_a_trace_preview_shows_the_source_while_the_worker_renders() {
+    keeping_color_settings(|| {
+        for edit_source in [false, true] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+            app.run("shape.rectangle", json!({"x": 40, "y": 50, "width": 200, "height": 100})).unwrap();
+            app.canvas.worker_started = true;
+            let ctx = crate::testing::ui_context();
+            let paints = |shapes: &[Shape], id| shapes.iter().any(|s| matches!(s, Shape::Mesh(m) if m.texture_id == id));
+            let initial = shapes(&mut app, &ctx);
+            let source = app.canvas.texture.as_ref().unwrap().id();
+            assert!(paints(&initial, source), "the source canvas is visible before Preview");
+
+            let (worker, jobs, done_tx) = crate::render_worker::Worker::test_channel();
+            app.canvas.worker = Some(worker);
+            let source_key = app.canvas.key.clone().unwrap();
+            let preview_key = CacheKey { trace_preview: Some(1), ..source_key.clone() };
+            let (doc, opts) = app.canvas.shown.as_ref().unwrap().clone();
+            let preview_done = || crate::render_worker::Done {
+                key: preview_key.clone(),
+                doc: doc.clone(),
+                opts: opts.clone(),
+                img: vectorcraft_render::Rendered { width: 10, height: 10, pixels: vec![u32::from_ne_bytes([64, 0, 0, 255]); 100] },
+                ms: 40.0,
+                moved: 0,
+                reused: false,
+                view_sized: false,
+                deferred: false,
+            };
+            app.ui.image_trace_preview = true;
+            done_tx.send(preview_done()).unwrap();
+            ctx.run_ui(egui::RawInput::default(), |ui| poll_worker(&mut app, ui, &preview_key)).textures_delta.clear();
+            let preview = app.canvas.texture.as_ref().unwrap().id();
+            assert_ne!(preview, source, "uploading the preview keeps separate source pixels");
+
+            if edit_source {
+                app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 35, "height": 40})).unwrap();
+            }
+            app.ui.image_trace_preview = false;
+            done_tx.send(preview_done()).unwrap(); // A late preview must not upload after dismissal.
+            let waiting = shapes(&mut app, &ctx);
+            let job = jobs.try_recv().expect("the source frame was sent to the worker");
+            assert_eq!(job.key.trace_preview, None);
+            assert_eq!(job.key.revision != source_key.revision, edit_source);
+            assert!(!paints(&waiting, preview), "the dismissed preview must not show");
+            assert_eq!(paints(&waiting, source), !edit_source, "draw only a compatible source while replacement is withheld");
+
+            done_tx.send(finished(&job)).unwrap();
+            let replaced = shapes(&mut app, &ctx);
+            assert_eq!(app.canvas.key.as_ref(), Some(&job.key));
+            assert!(paints(&replaced, app.canvas.texture.as_ref().unwrap().id()), "the source result is shown");
+            assert!(!paints(&replaced, source));
+            assert!(app.canvas.trace_source_frame.is_none(), "the spare texture is released");
+        }
+    });
 }
 
 /// The Contour bar's corner styles and Bake, by name.

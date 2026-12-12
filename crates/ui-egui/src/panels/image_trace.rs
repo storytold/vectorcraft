@@ -5,7 +5,8 @@
 //! change; sliders apply when released); with Preview off, the changes wait in the panel until
 //! Trace applies them, or until Preview is turned on again; they stay with their object while
 //! another one is selected. `imageTrace.preview` turns Preview on or off. Changing the view redraws
-//! the object without tracing again. With an image selected, Trace makes a new Image Trace object.
+//! the object without tracing again. With a plain image selected, Preview shows the trace on the
+//! active canvas and Trace makes the new Image Trace object.
 //! The public documentation of the panel describes Preview as showing the result of the current
 //! settings (<https://web.archive.org/web/20250831090623/https://helpx.adobe.com/illustrator/using/image-trace.html>).
 
@@ -44,6 +45,7 @@ use crate::VectorcraftApp;
 use crate::chrome::rank;
 use crate::edits::{self, EditPath};
 
+pub(crate) mod preview;
 pub(crate) mod rows;
 use rows::{RowsData, RowsHost, RowsOutput, Sampler};
 
@@ -633,18 +635,24 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     true
 }
 
-fn trace(app: &mut VectorcraftApp, st: &mut TraceUi) {
-    // A group the active document does not have traces with All, as the panel shows.
-    if color_group(app, &st.params).is_none() && !st.params["colorGroup"].is_null() {
-        st.params["colorGroup"] = Value::Null;
-    }
+fn command_params(app: &mut VectorcraftApp, st: &TraceUi) -> Value {
     // The settings are complete, so with a preset that no longer exists (a deleted saved one) they
     // are traced over Default, and the object shows Custom.
     let list = presets(app);
     let known = find_preset(&list.presets, &st.preset).map(|p| p.0.as_str());
     let preset = known.filter(|_| st.preset != "Custom").unwrap_or("Default");
-    let p = json!({ "preset": preset, "params": st.params, "view": st.view.id() });
-    match crate::trace_runs::start(app, "imageTrace.make", p, true) {
+    let mut command = json!({ "preset": preset, "params": st.params, "view": st.view.id() });
+    // Use All in a document without the group. Keep the panel choice for drawings that have it.
+    if !st.params["colorGroup"].is_null() && color_group(app, &st.params).is_none() {
+        command["params"]["colorGroup"] = Value::Null;
+    }
+    command
+}
+
+fn trace(app: &mut VectorcraftApp, st: &mut TraceUi) {
+    let p = command_params(app, st);
+    let result = preview::commit(app, &p).unwrap_or_else(|| crate::trace_runs::start(app, "imageTrace.make", p, true));
+    match result {
         // Traced off the UI thread: the result comes to [`traced`].
         Ok(r) if r["background"] == true => {}
         Ok(r) => adopt(st, &target(app), &r),
@@ -885,10 +893,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if expand_clicked {
         run_reporting(app, "imageTrace.expand", json!({}));
     }
-    // Preview turned on (the checkbox, `imageTrace.preview` or `ui.set`): the selected object is
-    // traced with the settings that waited in the panel. With no Image Trace object selected, it is
-    // traced when it is selected again. An object whose settings waited while another object was
-    // selected is traced when it is selected again with Preview on.
+    // Preview keeps existing Image Trace objects in sync with their settings. For a plain image
+    // it prepares only the canvas artwork, until Trace is clicked.
     let preview = app.ui.image_trace_preview;
     retrace |= preview && (st.preview_off || restored) && t.is_trace && st.params != st.synced["params"];
     if t.is_trace || !preview {
@@ -897,6 +903,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     cancel_disabled_ignore_sampler(app, &st.params);
     if retrace && t.is_trace && preview {
         trace(app, &mut st);
+    }
+    if !ui.is_sizing_pass() {
+        // The web build traces synchronously. Automatic preview there needs a worker first.
+        let params = (preview && t.is_image && !trace_clicked && !cfg!(target_arch = "wasm32")).then(|| command_params(app, &st));
+        preview::update(app, ui.ctx(), params);
     }
     app.ui.image_trace_panel.shown = st;
 }

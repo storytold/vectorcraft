@@ -1069,7 +1069,11 @@ impl TraceRun {
     /// Does it still apply: would the command trace the same object, image, pixels and settings
     /// now, in the document it was prepared in, with no File › Revert since?
     pub fn current(&self, s: &Session) -> bool {
-        prepare(s, self.command, &self.params).is_ok_and(|now| now.inputs == self.prepared.inputs)
+        self.matching_prepared(s).is_some()
+    }
+
+    fn matching_prepared(&self, s: &Session) -> Option<Prepared> {
+        prepare(s, self.command, &self.params).ok().filter(|now| now.inputs == self.prepared.inputs)
     }
 
     /// Has File › Revert replaced the content of the document it was prepared in since then? False
@@ -1086,6 +1090,20 @@ impl TraceRun {
         trace_now(&self.prepared.inputs, &self.prepared.trace, steps)
     }
 
+    /// The drawing as it would appear with this trace in place. The returned document is for
+    /// rendering only; the session and the traced result remain available for the actual edit.
+    pub fn preview_document(&self, s: &Session, traced: &Traced) -> Result<Document> {
+        let mismatch = || EngineError::Other("The Image Trace preview no longer matches the drawing".into());
+        if self.command != "imageTrace.make" || traced.inputs != self.prepared.inputs {
+            return Err(mismatch());
+        }
+        // Equivalent 8-bit trace colors can still have different placement paints.
+        let prepared = self.matching_prepared(s).ok_or_else(mismatch)?;
+        let mut doc = s.doc()?.doc.as_ref().clone();
+        place_trace(&mut doc, &prepared, traced, false, false)?;
+        Ok(doc)
+    }
+
     /// How many images this thread has decoded and traced so far.
     #[cfg(test)]
     pub(crate) fn traces_on_this_thread() -> usize {
@@ -1095,7 +1113,7 @@ impl TraceRun {
 
 pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Value> {
     let c = if expand { "imageTrace.makeAndExpand" } else { "imageTrace.make" };
-    let Prepared { inputs, trace, view, params_json, preset_label, library } = prepare(s, c, p)?;
+    let prepared = prepare(s, c, p)?;
     let group_by_color = expand && by_color_param(c, p)?;
     // A saved preset's settings join the journal entry, so a replay traces as this run did after
     // the preset is changed, renamed or deleted.
@@ -1107,179 +1125,192 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     // A trace handed in for these very inputs ([`TraceRun`]), else one made now. A script's trace
     // stops when the script is asked to stop.
     let stop = s.script_in_run.then(|| s.script_interrupt());
-    let Traced { raster, res, seams: seam_fills, .. } = match s.trace_hand_off.take() {
-        Some(traced) if traced.inputs == inputs => traced,
-        _ => trace_now(&inputs, &trace, &|_, _| stop.as_ref().is_none_or(|i| !i.is_set()))?,
+    let traced = match s.trace_hand_off.take() {
+        Some(traced) if traced.inputs == prepared.inputs => traced,
+        _ => trace_now(&prepared.inputs, &prepared.trace, &|_, _| stop.as_ref().is_none_or(|i| !i.is_set()))?,
     };
+    let img = &prepared.inputs.image;
+    let res = &traced.res;
+    let mut warnings = keep_warnings(&prepared.trace, res);
+    warnings.extend(trace_warnings((img.width, img.height), traced.raster, res.worked_at));
+    let (npaths, anchors, colors) = (res.paths.len(), res.anchor_count(), res.palette.len());
+    let label = if expand { "Image Trace (Make and Expand)" } else { "Image Trace" };
+    // A script may stop after the trace's last cancellation check or before a handed-in trace
+    // is applied. In either case leave the document unchanged.
+    if stop.as_ref().is_some_and(|i| i.is_set()) {
+        return Err(EngineError::Cancelled);
+    }
+    let id = s.edit(label, |d, sel| {
+        let id = place_trace(d, &prepared, &traced, expand, group_by_color)?;
+        sel.set([id]);
+        Ok(id)
+    })?;
+    Ok(json!({ "id": id.0, "paths": npaths, "anchors": anchors, "colors": colors, "warnings": warnings }))
+}
+
+/// Replace the target in `d` with the prepared trace art. The caller owns the document and its
+/// selection, history and journal.
+fn place_trace(d: &mut Document, prepared: &Prepared, traced: &Traced, expand: bool, group_by_color: bool) -> Result<NodeId> {
+    let c = if expand { "imageTrace.makeAndExpand" } else { "imageTrace.make" };
+    let Prepared { inputs, view, params_json, preset_label, library, .. } = prepared;
     let TraceInputs { target, image: img, .. } = inputs;
-    let mut warnings = keep_warnings(&trace, &res);
-    warnings.extend(trace_warnings((img.width, img.height), raster, res.worked_at));
-    let xf = raster_xf(&img, raster);
+    let target = *target;
+    let Traced { raster, res, seams: seam_fills, .. } = traced;
+    let xf = raster_xf(img, *raster);
     // Document units per raster pixel (stroke widths).
     let unit = xf.determinant().abs().sqrt();
     // Seam fills: strokes when the image is scaled alike in every direction; on an image stretched
     // more one way, the trace outlined them in raster pixels ([`seams_within`]).
     let seam_unit = seam_unit(img.xf, xf);
-    let (npaths, anchors, colors) = (res.paths.len(), res.anchor_count(), res.palette.len());
-    let label = if expand { "Image Trace (Make and Expand)" } else { "Image Trace" };
     // A library color fills with the swatch's displayed color (its model kept), unlinked.
     // Keep the first swatch that traces as a given color. Build the lookup once per trace.
     let mut by_color: HashMap<[u8; 3], &Paint> = HashMap::new();
-    for (rgb, paint) in &library {
+    for (rgb, paint) in library {
         by_color.entry(*rgb).or_insert(paint);
     }
-    // A stop asked for after the trace's last check, or while a handed-in trace is applied, does
-    // not commit the trace.
-    if stop.as_ref().is_some_and(|i| i.is_set()) {
-        return Err(EngineError::Cancelled);
+    let mut src = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
+    let mut image = if is_trace_group(&src) {
+        src.children()
+            .and_then(|c| c.first())
+            .map(|c| (**c).clone())
+            .ok_or_else(|| EngineError::Other("Image Trace: the traced image is missing".into()))?
+    } else {
+        src.clone()
+    };
+    image.visible = true;
+    let mut children: Vec<Arc<Node>> = vec![];
+    if !expand {
+        let mut hidden = image.clone();
+        hidden.visible = false;
+        children.push(Arc::new(hidden));
     }
-    let id = s.edit(label, |d, sel| {
-        let mut src = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
-        let mut image = if is_trace_group(&src) {
-            src.children()
-                .and_then(|c| c.first())
-                .map(|c| (**c).clone())
-                .ok_or_else(|| EngineError::Other("Image Trace: the traced image is missing".into()))?
-        } else {
-            src.clone()
-        };
-        image.visible = true;
-        let mut children: Vec<Arc<Node>> = vec![];
-        if !expand {
-            let mut hidden = image.clone();
-            hidden.visible = false;
-            children.push(Arc::new(hidden));
-        }
-        let paint_of = |tp: &tr::TracedPath| {
-            let solid =
-                by_color.get(&tp.color).map_or_else(|| Paint::solid(Color::rgb8(tp.color[0], tp.color[1], tp.color[2])), |paint| (*paint).clone());
-            // Gradients: a path the tracer found to be a linear gradient is filled with it.
-            tp.gradient.as_ref().map_or(solid, |g| traced_gradient(g, xf))
-        };
-        // Abutting: the seam fills, in a clip group of their own under every path, clipped to the
-        // image's box within the traced paths' box: strokes, or on an image stretched more one
-        // way, their outlines filled.
-        let strokes: Vec<Arc<Node>> = seam_fills
-            .iter()
-            .flat_map(|f| &f.strokes)
-            .filter_map(|tp| {
-                let outline = match (tp.stroke, seam_unit) {
-                    (Some(width), Some(u)) => {
-                        let mut n = shape_node(d, tp.path.transformed(xf), None);
-                        n.appearance = Appearance {
-                            items: vec![AppearanceItem::Stroke(StrokeLayer {
-                                cap: LineCap::Butt,
-                                join: LineJoin::Round,
-                                ..StrokeLayer::new(paint_of(tp), width * u)
-                            })],
-                            ..Default::default()
-                        }
-                        .into();
-                        return Some(Arc::new(n));
+    let paint_of = |tp: &tr::TracedPath| {
+        let solid =
+            by_color.get(&tp.color).map_or_else(|| Paint::solid(Color::rgb8(tp.color[0], tp.color[1], tp.color[2])), |paint| (*paint).clone());
+        // Gradients: a path the tracer found to be a linear gradient is filled with it.
+        tp.gradient.as_ref().map_or(solid, |g| traced_gradient(g, xf))
+    };
+    // Abutting: the seam fills, in a clip group of their own under every path, clipped to the
+    // image's box within the traced paths' box: strokes, or on an image stretched more one
+    // way, their outlines filled.
+    let strokes: Vec<Arc<Node>> = seam_fills
+        .iter()
+        .flat_map(|f| &f.strokes)
+        .filter_map(|tp| {
+            let outline = match (tp.stroke, seam_unit) {
+                (Some(width), Some(u)) => {
+                    let mut n = shape_node(d, tp.path.transformed(xf), None);
+                    n.appearance = Appearance {
+                        items: vec![AppearanceItem::Stroke(StrokeLayer {
+                            cap: LineCap::Butt,
+                            join: LineJoin::Round,
+                            ..StrokeLayer::new(paint_of(tp), width * u)
+                        })],
+                        ..Default::default()
                     }
-                    // The trace leaves strokes only for an image scaled alike in every direction,
-                    // with these same inputs; a stroke is left out here rather than outlined
-                    // outside the anchor limit.
-                    (Some(_), None) => return None,
-                    (None, _) => tp.path.clone(),
-                };
-                if outline.is_empty() {
-                    return None;
+                    .into();
+                    return Some(Arc::new(n));
                 }
-                let mut n = shape_node(d, outline.transformed(xf), None);
-                n.appearance = fill_only(paint_of(tp)).into();
-                Some(Arc::new(n))
-            })
-            .collect();
-        let mut traced = Vec::with_capacity(res.paths.len());
-        for tp in res.paths {
-            let paint = paint_of(&tp);
-            let path = tp.path.transformed(xf);
-            let mut n = shape_node(d, path, None);
-            // Shapes: a path the tracer found to be a shape is that live shape.
-            if let (Some(shape), NodeKind::Path { path, live, .. }) = (tp.shape, &mut n.kind) {
-                let shape = traced_shape(shape, xf);
-                *path = shape.to_path();
-                *live = Some(Box::new(shape));
-            }
-            n.appearance = match tp.stroke {
-                // Traced lines: round corners, and ends round or square as the tracer found them.
-                Some(width) => Appearance {
-                    items: vec![AppearanceItem::Stroke(StrokeLayer {
-                        cap: if tp.square_caps { LineCap::Square } else { LineCap::Round },
-                        join: LineJoin::Round,
-                        ..StrokeLayer::new(paint, width * unit)
-                    })],
-                    ..Default::default()
-                }
-                .into(),
-                None => fill_only(paint).into(),
+                // The trace leaves strokes only for an image scaled alike in every direction,
+                // with these same inputs; a stroke is left out here rather than outlined
+                // outside the anchor limit.
+                (Some(_), None) => return None,
+                (None, _) => tp.path.clone(),
             };
-            traced.push(n);
-        }
-        // The seam fills' clip is the image's box cut to the box of the traced paths, so the group
-        // stays within the box the paths measure.
-        let art = traced.iter().filter_map(Node::geometric_bounds).reduce(|a, b| a.union(b));
-        if let (Some(f), Some(art)) = (seam_fills.as_ref().filter(|_| !strokes.is_empty()), art) {
-            let corners: Vec<Point> = f.clip.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| xf * a.p)).collect();
-            let inside = within_box(&corners, art);
-            if inside.len() >= 3 {
-                let mut clip = shape_node(d, craft_geom::PathData::single(craft_geom::SubPath::polyline(&inside, true)), None);
-                if let NodeKind::Path { clipping, .. } = &mut clip.kind {
-                    *clipping = true;
-                }
-                let members = std::iter::once(Arc::new(clip)).chain(strokes).collect();
-                let mut g = Node::new(d.alloc_id(), NodeKind::Group { children: members, clip: true });
-                g.name = Some(SEAM_FILLS_NAME.into());
-                children.push(Arc::new(g));
+            if outline.is_empty() {
+                return None;
             }
+            let mut n = shape_node(d, outline.transformed(xf), None);
+            n.appearance = fill_only(paint_of(tp)).into();
+            Some(Arc::new(n))
+        })
+        .collect();
+    let mut traced = Vec::with_capacity(res.paths.len());
+    for tp in &res.paths {
+        let paint = paint_of(tp);
+        let path = tp.path.transformed(xf);
+        let mut n = shape_node(d, path, None);
+        // Shapes: a path the tracer found to be a shape is that live shape.
+        if let (Some(shape), NodeKind::Path { path, live, .. }) = (tp.shape, &mut n.kind) {
+            let shape = traced_shape(shape, xf);
+            *path = shape.to_path();
+            *live = Some(Box::new(shape));
         }
-        children.extend(grouped(d, traced, &res.parents));
-        if group_by_color {
-            children = color_groups(c, d, children)?;
+        n.appearance = match tp.stroke {
+            // Traced lines: round corners, and ends round or square as the tracer found them.
+            Some(width) => Appearance {
+                items: vec![AppearanceItem::Stroke(StrokeLayer {
+                    cap: if tp.square_caps { LineCap::Square } else { LineCap::Round },
+                    join: LineJoin::Round,
+                    ..StrokeLayer::new(paint, width * unit)
+                })],
+                ..Default::default()
+            }
+            .into(),
+            None => fill_only(paint).into(),
+        };
+        traced.push(n);
+    }
+    // The seam fills' clip is the image's box cut to the box of the traced paths, so the group
+    // stays within the box the paths measure.
+    let art = traced.iter().filter_map(Node::geometric_bounds).reduce(|a, b| a.union(b));
+    if let (Some(f), Some(art)) = (seam_fills.as_ref().filter(|_| !strokes.is_empty()), art) {
+        let corners: Vec<Point> = f.clip.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| xf * a.p)).collect();
+        let inside = within_box(&corners, art);
+        if inside.len() >= 3 {
+            let mut clip = shape_node(d, craft_geom::PathData::single(craft_geom::SubPath::polyline(&inside, true)), None);
+            if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+                *clipping = true;
+            }
+            let members = std::iter::once(Arc::new(clip)).chain(strokes).collect();
+            let mut g = Node::new(d.alloc_id(), NodeKind::Group { children: members, clip: true });
+            g.name = Some(SEAM_FILLS_NAME.into());
+            children.push(Arc::new(g));
         }
-        let gid = d.alloc_id();
-        let mut g = Node::group(gid, children);
-        g.name = if expand { None } else { Some(TRACE_NAME.into()) };
-        // Tracing again keeps the tracing's note, tags and URL, including when expanding.
-        // Without expansion, it also keeps the tracing's other object settings.
-        if is_trace_group(&src) {
-            // The attributes move from `src`, this edit's own copy of the tracing, without another copy.
-            if src.extras().attrs.is_some() {
-                g.extras_mut().attrs = src.extras_mut().attrs.take();
-            }
-            if !expand {
-                g.visible = src.visible;
-                g.locked = src.locked;
-                g.opacity = src.opacity;
-                g.blend = src.blend;
-                g.isolate = src.isolate;
-                g.knockout = src.knockout;
-                g.knockout_shape = src.knockout_shape;
-                g.appearance = src.appearance.clone();
-            }
+    }
+    children.extend(grouped(d, traced, &res.parents));
+    if group_by_color {
+        children = color_groups(c, d, children)?;
+    }
+    let gid = d.alloc_id();
+    let mut g = Node::group(gid, children);
+    g.name = if expand { None } else { Some(TRACE_NAME.into()) };
+    // Tracing again keeps the tracing's note, tags and URL, including when expanding.
+    // Without expansion, it also keeps the tracing's other object settings.
+    if is_trace_group(&src) {
+        // The attributes move from `src`, this edit's own copy of the tracing, without another copy.
+        if src.extras().attrs.is_some() {
+            g.extras_mut().attrs = src.extras_mut().attrs.take();
         }
         if !expand {
-            // Tracing again keeps the object's view unless another is asked for, and the Split
-            // view's divider.
-            let view = view.unwrap_or_else(|| src.trace_view());
-            let mut t = json!({ "preset": preset_label, "params": params_json, "view": view.id() });
-            if let Some(split) = src.extras().trace.as_deref().and_then(|t| t.get("split")).filter(|v| !v.is_null()) {
-                t["split"] = split.clone();
-            }
-            g.extras_mut().trace = Some(Box::new(t));
-            // Records the objects this trace made: every object in the tracing.
-            let mut made = vec![];
-            g.walk(&mut |n| made.push(n.id));
-            g.set_trace_made(&vectorcraft_doc::TraceMade::of(made.into_iter().filter(|i| *i != gid)));
+            g.visible = src.visible;
+            g.locked = src.locked;
+            g.opacity = src.opacity;
+            g.blend = src.blend;
+            g.isolate = src.isolate;
+            g.knockout = src.knockout;
+            g.knockout_shape = src.knockout_shape;
+            g.appearance = src.appearance.clone();
         }
-        let (par, idx, _) = d.position(target).ok_or(EngineError::NoNode(target))?;
-        d.remove(target)?;
-        d.insert(par, idx, g)?;
-        sel.set([gid]);
-        Ok(gid)
-    })?;
-    Ok(json!({ "id": id.0, "paths": npaths, "anchors": anchors, "colors": colors, "warnings": warnings }))
+    }
+    if !expand {
+        // Tracing again keeps the object's view unless another is asked for, and the Split
+        // view's divider.
+        let view = view.unwrap_or_else(|| src.trace_view());
+        let mut t = json!({ "preset": preset_label, "params": params_json, "view": view.id() });
+        if let Some(split) = src.extras().trace.as_deref().and_then(|t| t.get("split")).filter(|v| !v.is_null()) {
+            t["split"] = split.clone();
+        }
+        g.extras_mut().trace = Some(Box::new(t));
+        // Record the objects this trace made so scripts can distinguish added artwork.
+        let mut made = vec![];
+        g.walk(&mut |n| made.push(n.id));
+        g.set_trace_made(&vectorcraft_doc::TraceMade::of(made.into_iter().filter(|i| *i != gid)));
+    }
+    let (par, idx, _) = d.position(target).ok_or(EngineError::NoNode(target))?;
+    d.remove(target)?;
+    d.insert(par, idx, g)?;
+    Ok(gid)
 }
 
 /// The part of the convex polygon `poly` inside `r`, as a polygon with at most four more corners

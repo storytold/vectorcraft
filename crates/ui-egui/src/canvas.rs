@@ -117,6 +117,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     // The Home screen and the empty window show no marks: a closed document's text nodes are not kept.
     if app.session.active().is_none() {
+        app.canvas.trace_source_frame = None;
         marks::release_text_marks(app);
     }
     let full = ui.available_rect_before_wrap();
