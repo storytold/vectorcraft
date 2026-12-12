@@ -2497,6 +2497,11 @@ impl Picked {
                 fill: std::mem::take(&mut st.fill),
                 stroke: std::mem::take(&mut st.stroke),
                 stroke_width: st.stroke_width,
+                stroke_cap: st.stroke_cap,
+                stroke_join: st.stroke_join,
+                stroke_miter_limit: st.stroke_miter_limit,
+                stroke_dash: st.stroke_dash.clone(),
+                stroke_align: st.stroke_align,
                 overprint_fill: st.overprint_fill,
                 overprint_stroke: st.overprint_stroke,
                 // The space before a line's first character belongs to where the character is,
@@ -2681,17 +2686,21 @@ fn focal_attrs(to: &mut Appearance, from: &Appearance, a: &AppearanceAttrs, mut 
 }
 
 /// The fill and stroke attributes `a` of `from` onto a type run's characters (their stroke takes
-/// what characters have: paint, weight, cap, join, miter limit, dashes and overprint). Characters
-/// without a painted stroke get no weight, a painted one at least 1 pt.
+/// what characters have: paint, weight, cap, join, miter limit, dashes and overprint). Taking a
+/// stroke color gives an unpainted stroke no weight. Applying stroke attributes gives a painted
+/// stroke at least 1 pt; disabled stroke attributes leave the character stroke untouched.
 fn run_attrs(st: &mut CharStyle, from: &Appearance, a: &AppearanceAttrs) {
     let mut ap = st.basic_appearance();
     focal_attrs(&mut ap, from, a, Focal::default());
     let (Some(f), Some(k)) = (ap.fill(), ap.stroke()) else { return };
-    (st.fill, st.overprint_fill, st.overprint_stroke) = (f.paint.clone(), f.overprint, k.overprint);
-    let width = if a.stroke.color { ap.stroke_width() } else { k.width };
-    st.set_stroke_layer(&StrokeLayer { width, ..k.clone() });
-    if !st.stroke.is_none() {
-        super::gradient::run_stroke_weight(st);
+    (st.fill, st.overprint_fill) = (f.paint.clone(), f.overprint);
+    if a.stroke != StrokeAttrs::NONE {
+        st.overprint_stroke = k.overprint;
+        let width = if a.stroke.color { ap.stroke_width() } else { k.width };
+        st.set_stroke_layer(&StrokeLayer { width, ..k.clone() });
+        if !st.stroke.is_none() {
+            super::gradient::run_stroke_weight(st);
+        }
     }
 }
 

@@ -1447,10 +1447,15 @@ fn a_sampled_color_goes_to_the_active_fill_row_of_type() {
     let mut s = session();
     let (_, dst) = source_and_type_with_a_fill(&mut s);
     let row = s.appearance_item().unwrap();
+    s.execute("appearance.addStroke", &json!({})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffff00"})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+    let before = node(&s, dst);
     click(&mut s, 325.0, 35.0, Mods { shift: true, ..Default::default() });
     let n = node(&s, dst);
     assert_eq!(fill_hex(&n, Some(row)), "#ff0000");
     assert_eq!(character_fill(&n), "#000000");
+    assert_eq!(n.appearance.stroke(), before.appearance.stroke());
 }
 
 /// Exercise both active-row kinds against stacks whose rows differ from the selection anchor.
@@ -2276,6 +2281,118 @@ fn row_history_scope_cancellation_restores_only_its_start_row() {
                     s.end_undo_group(false);
                 }
             }
+        }
+    }
+}
+
+/// A script's single step keeps row remaps, but ordinary and failed runs leave panel choices alone.
+#[test]
+fn row_history_scripts_restore_only_remapped_rows() {
+    for mode in 0..5 {
+        let (mut s, _, dst, pick) = row_history_fixture();
+        if mode == 4 {
+            s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+        }
+        let before = node(&s, dst);
+        let undo = undo_len(&s);
+        let source = match mode {
+            0 | 4 => format!("vc.run('appearance.copyFrom', {pick});"),
+            1 => "vc.run('object.move', {dx: 1, dy: 0});".into(),
+            2 => format!("vc.run('appearance.copyFrom', {pick}); throw new Error('stop');"),
+            _ => format!("vc.run('appearance.copyFrom', {pick}); vc.run('edit.undo', {{}}); vc.run('object.move', {{dx: 1, dy: 0}});"),
+        };
+        let result = s.execute("script.run", &json!({"source": source}));
+        if mode == 2 {
+            assert!(result.is_err());
+            assert_eq!(node(&s, dst), before);
+            assert_eq!(s.appearance_item(), Some(0));
+            assert_eq!(undo_len(&s), undo);
+            continue;
+        }
+        result.unwrap();
+        let after = node(&s, dst);
+        assert_ne!(after, before);
+        assert_eq!(undo_len(&s), undo + 1);
+        assert_eq!(s.appearance_item(), (mode != 4).then_some(usize::from(mode == 0)));
+        s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node(&s, dst), before);
+        assert_eq!(s.appearance_item(), (mode != 4).then_some(usize::from(mode != 0)));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(node(&s, dst), after);
+        assert_eq!(s.appearance_item(), Some(1));
+    }
+}
+
+/// An object-owned or disabled stroke leaves a zero-width character stroke alone; taking a
+/// character stroke still makes it visible, and an invalid pick changes neither paint nor weight.
+#[test]
+fn a_pick_normalizes_only_the_character_stroke_it_applies() {
+    for painted_source in [false, true] {
+        for mode in 0..4 {
+            let mut s = session();
+            let (src, dst) = source_and_type_with_a_fill(&mut s);
+            s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+            s.execute("text.setStyle", &json!({"ids": [dst.0], "stroke": "#ffff00", "strokeWidth": 0})).unwrap();
+            if mode == 0 || mode == 3 {
+                s.execute("appearance.addStroke", &json!({})).unwrap();
+            }
+            if painted_source {
+                s.execute("paint.setStroke", &json!({"ids": [src.0], "color": "#00ff00"})).unwrap();
+            }
+            let before = node(&s, dst);
+            let undo = undo_len(&s);
+            let pick = json!({
+                "source": if mode == 3 { u64::MAX } else { src.0 },
+                "pickUp": {"appearance": {"stroke": if mode == 1 { json!(false) } else { json!({"weight": false}) }}}
+            });
+            let result = s.execute("appearance.copyFrom", &pick);
+            if mode == 3 {
+                assert!(result.is_err());
+                assert_eq!(node(&s, dst), before);
+                assert_eq!(undo_len(&s), undo);
+            } else {
+                result.unwrap();
+            }
+            let n = node(&s, dst);
+            let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+            let NodeKind::Text(b) = &before.kind else { panic!("not type") };
+            if mode == 2 && painted_source {
+                assert_eq!(t.runs[0].style.stroke.color().unwrap().to_hex(), "#00ff00");
+                assert!(t.runs[0].style.stroke_width > b.runs[0].style.stroke_width);
+            } else if mode == 2 {
+                assert!(t.runs[0].style.stroke.is_none());
+            } else {
+                assert_eq!(t.runs[0].style.stroke, b.runs[0].style.stroke);
+                assert_eq!(t.runs[0].style.stroke_width, b.runs[0].style.stroke_width);
+            }
+        }
+    }
+}
+
+/// Character formatting cannot bypass disabled stroke geometry or an object's ownership of it.
+#[test]
+fn a_pick_of_character_formatting_preserves_disabled_stroke_geometry() {
+    for owned in [false, true] {
+        let mut s = session();
+        let src = id_of(s.execute("text.create", &json!({"x": 300, "y": 300, "text": "Source", "size": 30})).unwrap());
+        s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("stroke.set", &json!({"cap": "round", "dash": [4, 2]})).unwrap();
+        let dst = id_of(s.execute("text.create", &json!({"x": 10, "y": 300, "text": "Target", "size": 12})).unwrap());
+        s.execute("stroke.set", &json!({"cap": "butt", "dash": []})).unwrap();
+        if owned {
+            s.execute("appearance.addStroke", &json!({})).unwrap();
+        }
+        let before = node(&s, dst);
+        s.execute("appearance.copyFrom", &json!({"source": src.0, "apply": {"appearance": {"stroke": {"cap": false, "dash": false}}}})).unwrap();
+        let n = node(&s, dst);
+        let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+        let NodeKind::Text(b) = &before.kind else { panic!("not type") };
+        assert_ne!(t.runs[0].style.size, b.runs[0].style.size, "character formatting was copied");
+        assert_eq!(t.runs[0].style.stroke_cap, b.runs[0].style.stroke_cap);
+        assert_eq!(t.runs[0].style.stroke_dash, b.runs[0].style.stroke_dash);
+        if owned {
+            assert_eq!(t.runs[0].style.stroke_layer(), b.runs[0].style.stroke_layer());
         }
     }
 }
