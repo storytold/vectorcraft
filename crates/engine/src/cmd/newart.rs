@@ -344,6 +344,19 @@ impl NewArt {
 }
 
 impl Session {
+    /// With nothing selected, the existing container a newly created path would draw inside.
+    /// Draw Inside reuses a clip group or creates a plain group at the target's position,
+    /// inheriting its parent's drawing.
+    pub fn new_art_parent(&self) -> Option<vectorcraft_doc::NodeId> {
+        let st = self.active()?;
+        if self.draw_mode == crate::DrawMode::Inside
+            && let Some(target) = self.draw_inside.filter(|id| st.doc.node(*id).is_some())
+        {
+            return st.doc.parent_of(target);
+        }
+        st.insertion_parent_for_path()
+    }
+
     /// The template as new art takes it now (an inherited one reduced to basic while New Art Has
     /// Basic Appearance is on).
     fn template(&self) -> Option<Cow<'_, Appearance>> {

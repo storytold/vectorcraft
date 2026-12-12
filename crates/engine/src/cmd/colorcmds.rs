@@ -1156,6 +1156,7 @@ impl Backdrop {
             Some((stain, amount)) => c.lerp(&stain, amount),
             None => *c,
         };
+        let link = link.filter(|_| self.stain.is_none());
         let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n.clone()), *t));
         for map in &self.adjust {
             map.apply_link(&mut c, &mut name, &mut tint, &|n| self.spots.get(n).copied());
@@ -1597,6 +1598,7 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Re
         return Err("the selected objects' colors differ: give `color`".into());
     }
     let (fill, stroke_paint) = s.proxy_paints();
+    let proxy = linked_paint_color(s, if stroke { &stroke_paint } else { &fill });
     // The Fill proxy shows a gradient mesh's picked points, each drawn at its own opacity.
     let points = if stroke { vec![] } else { s.fill_mesh_points() };
     let source = || {
@@ -1611,6 +1613,7 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Re
             .transpose()
     };
     let drawing;
+    let mut measured = None;
     // Selected objects that share a color but draw it differently have no one answer. While the
     // active tool paints with the proxy's color, the selection does not draw it.
     if let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none() && !s.tool_paints(stroke)) {
@@ -1620,9 +1623,25 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Re
         // one gives the opacity and blend modes the answer uses.
         let shown = |id: NodeId| st.doc.ancestry(id).unwrap_or_default().iter().all(|a| st.doc.node(*a).is_some_and(|x| x.visible));
         let mut drawn = vec![];
+        let mut adjusted = vec![];
+        let spots = effects::addons::duotone::swatch_kinds(&st.doc);
         for n in st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)) {
             for (n, item) in shown_sources(n, item, stroke).into_iter().filter(|(c, _)| shown(c.id)) {
                 let d = drawn_settings(s, n, item, stroke)?;
+                let paint = super::paint::proxy_paint(n, stroke, item);
+                // Picked mesh points have their own colors instead of an appearance row's paint.
+                let source = if points.iter().any(|(id, _)| *id == n.id) { proxy.clone() } else { linked_paint_color(s, &paint) };
+                if measured.is_none() {
+                    measured = source.clone();
+                }
+                let color = source.map(|((mut c, link), _)| {
+                    let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n), t));
+                    for map in &d.adjust {
+                        map.apply_link(&mut c, &mut name, &mut tint, &|n| spots.get(n).copied());
+                    }
+                    c
+                });
+                adjusted.push(color);
                 let picked = picked_opacities(n, &points);
                 if picked.is_empty() {
                     drawn.push(d);
@@ -1637,6 +1656,9 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Re
             None if st.selection.objects.is_empty() => new_art_drawn(s, stroke)?,
             None => source()?.unwrap_or_default(),
         };
+        if adjusted.windows(2).any(|pair| pair[0] != pair[1]) {
+            return Err("the selected objects' colors differ: give `color`".into());
+        }
         if !drawn.iter().all(|d| draws_alike(d, &drawing, given_opacity, below)) {
             // With `opacity` given, the opacities are not compared and the background stands for the
             // art below.
@@ -1648,24 +1670,29 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Re
     } else {
         drawing = source()?.unwrap_or_default();
     }
+    let found = measured.or(proxy);
+    Ok(match found {
+        Some((color, opacity)) => (Some(color), at(&drawing, opacity)),
+        None => (None, drawing),
+    })
+}
+
+/// The proxy's color, swatch link and opacity in `paint`, at its selected stop or freeform point.
+fn linked_paint_color(s: &Session, paint: &Paint) -> Option<(LinkedColor, f32)> {
     let linked = |swatch: &Option<String>, tint: f32| swatch.clone().map(|n| (n, tint));
-    let found = match if stroke { stroke_paint } else { fill } {
-        Paint::Solid { color, swatch, tint } => Some(((color, linked(&swatch, tint)), drawing.clone())),
+    match paint {
+        Paint::Solid { color, swatch, tint } => Some(((*color, linked(swatch, *tint)), 1.0)),
         Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Freeform => {
             let f = g.freeform_on(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
             let i = s.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
-            f.points.get(i).map(|pt| ((pt.color, None), at(&drawing, pt.opacity)))
+            f.points.get(i).map(|pt| ((pt.color, None), pt.opacity))
         }
         Paint::Gradient(g) => {
             let i = s.shown_stop().unwrap_or(0).min(g.gradient.stops.len().saturating_sub(1));
-            g.gradient.stops.get(i).map(|st| ((st.color, linked(&st.swatch, st.tint)), at(&drawing, st.opacity)))
+            g.gradient.stops.get(i).map(|st| ((st.color, linked(&st.swatch, st.tint)), st.opacity))
         }
         Paint::None | Paint::Pattern { .. } => None,
-    };
-    Ok(match found {
-        Some((color, drawn)) => (Some(color), drawn),
-        None => (None, drawing),
-    })
+    }
 }
 
 /// The message for an active fill or stroke with no color to measure.
@@ -1819,7 +1846,7 @@ fn enclosing(s: &Session, id: NodeId) -> Vec<Level> {
 /// layer it would go into and the groups and layer around that.
 fn new_art_enclosing(s: &Session) -> Vec<Level> {
     let Some(st) = s.active() else { return vec![] };
-    let Some(parent) = st.insertion_parent_for_path() else { return vec![] };
+    let Some(parent) = s.new_art_parent() else { return vec![] };
     let ids = st.doc.ancestry(parent).unwrap_or_default();
     ids.into_iter().filter_map(|a| st.doc.node(a)).map(|a| Level::of(a, Part::Doc(a.id))).collect()
 }

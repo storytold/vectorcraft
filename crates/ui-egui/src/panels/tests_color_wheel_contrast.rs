@@ -439,3 +439,32 @@ fn ui_color_wheel_answers_junk_params_without_a_panic() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     assert_eq!(app.run("ui.colorWheel", json!({"contrast": true})).unwrap()["contrast"], true);
 }
+
+/// Drawing mode changes do not edit the document, but change which containers draw new art.
+#[test]
+fn the_row_follows_draw_inside_without_a_document_edit() {
+    let mut app = app("#000000");
+    let target = app.session.active().unwrap().selection.objects[0];
+    app.run("object.group", json!({})).unwrap();
+    app.run("transparency.set", json!({"opacity": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.default", json!({})).unwrap();
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("ui.colorWheel", json!({"contrastBackground": "#ffffff"})).unwrap();
+    let mut p = Panel::new(app);
+    assert!(shows(&p, "21.00:1"));
+    let revision = p.app().session.active().unwrap().revision;
+    p.app_mut().session.draw_mode = vectorcraft_engine::DrawMode::Inside;
+    p.app_mut().session.draw_inside = Some(target);
+    p.fx.idle(2);
+    let gray = wcag::ratio_text(wcag::contrast_ratio([0.5; 3], [1.0; 3]));
+    assert!(shows(&p, &gray), "Draw Inside measures through the target's group");
+    p.app_mut().session.draw_inside = Some(vectorcraft_doc::NodeId(u64::MAX));
+    p.fx.idle(2);
+    assert!(shows(&p, "21.00:1"), "a stale target falls back to the layer");
+    p.app_mut().session.draw_mode = vectorcraft_engine::DrawMode::Normal;
+    p.app_mut().session.draw_inside = Some(target);
+    p.fx.idle(2);
+    assert!(shows(&p, "21.00:1"), "Normal ignores the remembered target");
+    assert_eq!(p.app().session.active().unwrap().revision, revision);
+}

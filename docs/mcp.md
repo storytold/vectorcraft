@@ -1450,7 +1450,8 @@ the background when `against` or `opacity` is given;
 inside an object, group or layer that isolates its blending, the modes blend only with the art it holds);
 `opacity` (0 to 100) replaces that opacity. The live color adjustments (Effect › Color Adjustments and the Color
 Effects) of the fill or stroke row, the object, and its groups and layer recolor the color first, innermost first, as
-the canvas draws it, and `fix` answers a color that meets the level once they recolor it. With nothing selected, the
+the canvas draws it, using each paint's own swatch link. A symbol stain replaces a solid paint with an unlinked
+color. `fix` answers a color that meets the level once the adjustments recolor it. With nothing selected, the
 proxy shows the paint new art takes, and the color is drawn as a new path drawn now would draw it: with new art's
 appearance (its row's opacity, blend mode and adjustments), opacity and blend mode, inside the group or layer it would
 go into. A given `color` is drawn in Normal mode, at `opacity` or fully opaque, without adjustments.

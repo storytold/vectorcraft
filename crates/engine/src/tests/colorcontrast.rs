@@ -1344,6 +1344,116 @@ fn with_nothing_selected_the_color_is_drawn_as_new_art() {
     assert!((ratio(&quarter) - light).abs() < 1e-3, "the 50 % layer draws it at 25 %: {quarter}");
 }
 
+/// Staining replaces a spot-linked solid with an unlinked solid, even at a partial tint.
+#[test]
+fn stained_spot_parts_are_recolored_but_unstained_parts_keep_their_link() {
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let mut s = black_square();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#000080", "spot": true})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ink", "tint": 50})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "addon.color.duotone", "params": {"tones": [{"color": "#ffffff"}], "skipSpot": true}})).unwrap();
+    let part = s.active().unwrap().selection.objects[0];
+    let inst = id(s.execute("symbol.new", &json!({"name": "Spot", "ids": [part.0], "type": "dynamic"})).unwrap());
+    // Resolve the painted part whether the symbol wraps its art in a group.
+    let art = &s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Spot").unwrap().art;
+    let path = if art.children().is_some() { vec![0] } else { vec![] };
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: path.clone() });
+    let plain = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!(ratio(&plain) > 1.5, "the unstained spot keeps its link: {plain}");
+    s.active_mut().unwrap().selection.symbol_part = None;
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path });
+    let stained = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!(ratio(&stained) < ratio(&plain) && ratio(&stained) < 1.01, "the unlinked stain is recolored white: {stained}");
+}
+
+/// Two selected navy objects with the same adjustment, one spot-linked and one unlinked.
+fn spot_and_process_pair(stroke: bool, skip_spot: bool) -> (Session, vectorcraft_doc::NodeId) {
+    let mut s = black_square();
+    s.fill_active = !stroke;
+    let paint = if stroke { "paint.setStroke" } else { "paint.setFill" };
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#000080", "spot": true})).unwrap();
+    s.execute(paint, &json!({"swatch": "Ink"})).unwrap();
+    let first = s.active().unwrap().selection.objects[0];
+    let effect = json!({"effect": "addon.color.duotone", "params": {"tones": [{"color": "#ffffff"}], "skipSpot": skip_spot}});
+    s.execute("effect.apply", &effect).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute(paint, &json!({"color": "#000080"})).unwrap();
+    s.execute("effect.apply", &effect).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    (s, first)
+}
+
+/// Identical adjustment maps can produce different colors when only one source is spot-linked.
+#[test]
+fn each_selected_source_uses_its_own_spot_link() {
+    for stroke in [false, true] {
+        let (mut s, first) = spot_and_process_pair(stroke, true);
+        for p in [json!({"against": "#ffffff"}), json!({"against": "#ffffff", "opacity": 100})] {
+            let e = s.execute("color.contrast", &p).unwrap_err().to_string();
+            assert!(e.contains("colors differ: give `color`"), "{e}");
+        }
+        let paint = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        s.execute(paint, &json!({"swatch": "Ink"})).unwrap();
+        assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok(), "matching linked colors agree");
+        s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+        assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok(), "a single source has one answer");
+    }
+}
+
+/// A hidden first source does not supply its link to the visible source's measurement.
+#[test]
+fn the_measured_link_belongs_to_the_first_visible_source() {
+    for stroke in [false, true] {
+        let (mut s, first) = spot_and_process_pair(stroke, true);
+        std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(first).unwrap().visible = false;
+        let shown = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+        assert!(ratio(&shown) < 1.01, "the hidden source's spot link does not replace the shown source's: {shown}");
+    }
+}
+
+/// Different links are accepted when the adjustment recolors both paints to the same color.
+#[test]
+fn different_links_with_equal_adjusted_colors_have_one_answer() {
+    let (mut s, _) = spot_and_process_pair(false, false);
+    let r = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!(ratio(&r) < 1.01, "both colors draw white: {r}");
+}
+
+/// New art inherits the Draw Inside target's containers, including an existing clipping group.
+#[test]
+fn new_art_contrast_uses_draw_inside_and_falls_back_for_a_missing_target() {
+    let mut s = black_square();
+    let target = s.active().unwrap().selection.objects[0];
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.default", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let gray = vectorcraft_color::wcag::contrast_ratio([0.5; 3], [1.0; 3]);
+    let inside = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!((ratio(&inside) - gray).abs() < 0.01, "inside the translucent group: {inside}");
+    let clip = crate::cmd::create::draw_inside_group(std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc), target).unwrap();
+    s.execute("transparency.set", &json!({"ids": [clip.0], "opacity": 50})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let clipped = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!(ratio(&clipped) < ratio(&inside), "the existing clip group's opacity also applies: {clipped}");
+    s.execute("select.set", &json!({"ids": [clip.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"lightness": 100}})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let adjusted = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!(ratio(&adjusted) < ratio(&clipped), "the clip group's live adjustment recolors new art: {adjusted}");
+    s.draw_inside = Some(vectorcraft_doc::NodeId(u64::MAX));
+    let missing = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!(ratio(&missing) > ratio(&inside), "a stale target falls back to the active layer: {missing}");
+    s.draw_mode = crate::DrawMode::Normal;
+    s.draw_inside = Some(target);
+    let normal = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!((ratio(&normal) - ratio(&missing)).abs() < 0.01, "Normal ignores the remembered target");
+}
+
 #[test]
 fn for_takes_only_the_three_categories() {
     let mut s = Session::new();

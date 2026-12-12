@@ -1300,7 +1300,7 @@ fn measure(app: &VectorcraftApp, panel: &mut WheelUi) -> Measured {
         paint: format!("{:?}", super::active_paint(app)),
         new_art: st
             .filter(|d| d.selection.objects.is_empty())
-            .map(|d| format!("{:?}", (app.session.new_art(), app.session.new_art_transparency(), d.insertion_parent_for_path()))),
+            .map(|_| format!("{:?}", (app.session.new_art(), app.session.new_art_transparency(), app.session.new_art_parent()))),
         doc: st.map(|d| (d.uid, d.revision)),
         selection: st.map(|d| d.selection.objects.clone()).unwrap_or_default(),
         symbol_part: st.and_then(picked_part),
