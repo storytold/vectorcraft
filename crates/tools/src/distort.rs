@@ -19,15 +19,15 @@ mod width;
 
 use std::sync::Arc;
 
+use craft_geom::{Homography, Point};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{Homography, Point};
 
 use crate::Tool;
 
 pub use liquify::LiquifyTool;
 pub use perspective::{PerspectiveGridTool, PerspectiveSelectionTool};
 pub use puppet::{PinSet, PuppetWarpTool, mesh_for, mesh_input, rest_and_pins, warp_from_rest};
-pub use width::{WidthTool, stroke_owner};
+pub use width::{KEEPS_SIZE, WidthTool, stroke_owner};
 
 /// Create a distortion tool by id (None = not one of ours).
 pub fn create(id: &str) -> Option<Box<dyn Tool>> {
@@ -147,23 +147,23 @@ pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
 pub(crate) const BLUE: [u8; 3] = [0x4a, 0x7c, 0xff];
 
 /// A small diamond polygon at `p` (half-diagonal `r`).
-pub(crate) fn diamond(p: Point, r: f64) -> vectorcraft_geom::BezPath {
+pub(crate) fn diamond(p: Point, r: f64) -> craft_geom::BezPath {
     crate::xform::polygon(&[Point::new(p.x, p.y - r), Point::new(p.x + r, p.y), Point::new(p.x, p.y + r), Point::new(p.x - r, p.y)], true)
 }
 
 /// A circle / ellipse outline for brush feedback.
-pub(crate) fn ellipse_path(c: Point, rx: f64, ry: f64, angle_deg: f64) -> vectorcraft_geom::BezPath {
-    use vectorcraft_geom::Shape;
-    let e = vectorcraft_geom::kurbo::Ellipse::new(c, (rx.max(0.01), ry.max(0.01)), angle_deg.to_radians());
+pub(crate) fn ellipse_path(c: Point, rx: f64, ry: f64, angle_deg: f64) -> craft_geom::BezPath {
+    use craft_geom::Shape;
+    let e = craft_geom::kurbo::Ellipse::new(c, (rx.max(0.01), ry.max(0.01)), angle_deg.to_radians());
     e.to_path(0.05)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::{Affine, PathData, Rect, shapes};
     use vectorcraft_color::{Gradient, GradientPaint, Paint};
     use vectorcraft_doc::Appearance;
-    use vectorcraft_geom::{Affine, PathData, Rect, shapes};
 
     #[test]
     fn create_covers_all_distort_tools() {

@@ -1,7 +1,7 @@
 //! Puppet Warp: turning the art around a pin (`object.puppetWarp {angles}`) and the tool's pins.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;

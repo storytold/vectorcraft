@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use unicode_segmentation::UnicodeSegmentation;
 use vectorcraft_doc::text::CompositeClasses;
-use vectorcraft_doc::{CharClass, CompositeClass, CompositeFont, CompositePart, TextObject, TextRun};
+use vectorcraft_doc::{CharClass, CompositeClass, CompositeFont, CompositePart, Digits, TextObject, TextRun};
 
 use super::face::FALLBACK_FAMILY;
 use super::{Arc, FontDb, FontFace, FontMatch};
@@ -91,6 +91,8 @@ impl FontDb {
     /// guard's thread uses the fonts it lends and not this one.
     pub fn set_composite_font(&self, font: &CompositeFont) -> bool {
         let key = font.name.to_lowercase();
+        #[cfg(any(test, feature = "test-fonts"))]
+        let _change = crate::test_fonts::font_change();
         {
             let mut map = self.composites.write().unwrap_or_else(|e| e.into_inner());
             if map.get(&key).is_some_and(|f| **f == *font) {
@@ -104,6 +106,8 @@ impl FontDb {
 
     /// Forget the composite font named `name` (any case). Whether there was one.
     pub fn remove_composite_font(&self, name: &str) -> bool {
+        #[cfg(any(test, feature = "test-fonts"))]
+        let _change = crate::test_fonts::font_change();
         let removed = self.composites.write().unwrap_or_else(|e| e.into_inner()).remove(&name.to_lowercase()).is_some();
         if removed {
             self.changed();
@@ -238,6 +242,24 @@ impl FontDb {
     /// match, and the characters (neither whitespace nor control characters, sorted, each once)
     /// that their part's face lacks. `None` when `name` is no composite font.
     pub fn composite_coverage(&self, name: &str, texts: &[&str]) -> Option<CompositeCoverage> {
+        self.coverage_of(name, texts, None)
+    }
+
+    /// [`FontDb::composite_coverage`] of the characters layout draws in numeral system `digits`:
+    /// each grapheme cluster's part is chosen by its own first character, and the part's face is
+    /// checked for the cluster's drawn characters ([`crate::drawn_chars`]).
+    pub fn composite_drawn_coverage(&self, name: &str, texts: &[&str], digits: Digits) -> Option<CompositeCoverage> {
+        self.coverage_of(name, texts, Some((digits, false)))
+    }
+
+    /// [`FontDb::composite_drawn_coverage`] of type set in All Caps when `all_caps` is on: each
+    /// cluster's part is still chosen by its own first character, and the part's face is also
+    /// checked for the capitals layout draws.
+    pub fn composite_cased_coverage(&self, name: &str, texts: &[&str], digits: Digits, all_caps: bool) -> Option<CompositeCoverage> {
+        self.coverage_of(name, texts, Some((digits, all_caps)))
+    }
+
+    fn coverage_of(&self, name: &str, texts: &[&str], digits: Option<(Digits, bool)>) -> Option<CompositeCoverage> {
         let f = self.composite_font(name)?;
         let rank = |m: FontMatch| match m {
             FontMatch::Exact => 0,
@@ -268,7 +290,18 @@ impl FontDb {
             if worst.as_ref().is_none_or(|(w, _)| rank(m) > rank(*w)) {
                 worst = Some((m, found.as_ref().map(|(face, _)| face.clone())));
             }
-            lacking.extend(g.chars().filter(|c| !c.is_whitespace() && !c.is_control() && !found.as_ref().is_some_and(|(face, _)| face.covers(*c))));
+            match digits {
+                Some((d, caps)) => {
+                    let missing = |c: &char| !found.as_ref().is_some_and(|(face, _)| face.covers(*c));
+                    lacking.extend(crate::drawn_chars(g, d).filter(missing));
+                    if caps {
+                        let upper: String = g.chars().flat_map(char::to_uppercase).collect();
+                        lacking.extend(crate::drawn_chars(&upper, d).filter(missing));
+                    }
+                }
+                None => lacking
+                    .extend(g.chars().filter(|c| !c.is_whitespace() && !c.is_control() && !found.as_ref().is_some_and(|(face, _)| face.covers(*c)))),
+            }
         }
         lacking.sort_unstable();
         lacking.dedup();
@@ -348,7 +381,7 @@ impl FontDb {
             }
             // Each lent font is the database's; with as many, none it holds is left out.
             same &= lent.len() == map.len();
-            self.generation.load(Ordering::Relaxed)
+            self.own_generation()
         };
         let number = NEXT_LOAN.fetch_add(1, Ordering::Relaxed);
         let loan = Loan { db: self.id, number, fonts: lent, same_at: same.then_some(generation), print: h.finish() };
@@ -391,8 +424,11 @@ impl FontDb {
         if !self.lends() && self.composites.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
             return None;
         }
-        let fonts: Vec<Option<Arc<CompositeFont>>> =
-            t.runs.iter().map(|r| if r.inline.is_some() { None } else { self.composite_font(&r.style.font_family) }).collect();
+        let fonts: Vec<Option<Arc<CompositeFont>>> = t
+            .runs
+            .iter()
+            .map(|r| if r.inline.is_some() || r.style.file_font_id.is_some() { None } else { self.composite_font(&r.style.font_family) })
+            .collect();
         if fonts.iter().all(Option::is_none) {
             return None;
         }

@@ -33,9 +33,9 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point, Rect, Vec2};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, Scaling, TextKind, Unit, VariableKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, Vec2};
 
 use super::Imported;
 use super::ai::{self, Structure, slot_of};
@@ -43,18 +43,25 @@ use super::ate::{Story, Texts};
 
 mod build;
 pub(super) mod compare;
-mod layers;
+pub(super) mod layers;
 mod plan;
 mod slots;
 
 #[cfg(test)]
+pub(crate) use build::READ_AFRESH;
+#[cfg(test)]
+pub(super) use build::placed_documents;
+#[cfg(test)]
 use build::{Frame, MADE, prune_unseen};
-pub(crate) use build::{scale_document, scale_symbols};
+pub(crate) use build::{MAX_WRAP_WORK, scale_document, scale_symbols};
 #[cfg(test)]
 use compare::{
     MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, PageView, Shares, compare, compared, comparison_render, comparison_samples, differ, differ_in_colour,
 };
-pub use layers::{AiLayers, ai_alone, ai_alone_on_page, ai_alone_with, ai_layers_alone, ai_opened_artboard, layered_ai, layered_ai_from};
+pub use layers::{
+    AiLayers, ai_alone, ai_alone_decoded, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone, ai_layers_alone_decoded,
+    ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, layered_ai, layered_ai_from,
+};
 pub(super) use layers::{layered, program_alone};
 pub(crate) use slots::MAX_TEXT;
 pub use slots::is_loss;
@@ -72,7 +79,7 @@ mod tests {
         let stroke = vectorcraft_color::Paint::solid(color);
         let mut n = Node::path(
             doc.alloc_id(),
-            vectorcraft_geom::shapes::rectangle(at),
+            craft_geom::shapes::rectangle(at),
             vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, stroke, width),
         );
         n.name = name.map(str::to_string);
@@ -161,18 +168,22 @@ mod tests {
             let x = f64::from(i) * 2.5 + 0.5;
             let n = Node::path(
                 vector.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 1.0, 500.0)),
+                craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 1.0, 500.0)),
                 Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
             );
             vector.insert(Some(layer), usize::MAX, n).unwrap();
         }
         let rect = vector.artboards[0].rect;
         let source = vectorcraft_render::Renderer::new().render_region(&vector, rect, 1.6, true);
-        let mut png = Vec::new();
-        image::RgbaImage::from_raw(source.width, source.height, source.to_straight())
-            .unwrap()
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
+        let raw = craft_image_codecs::Image::from_raw(
+            source.width,
+            source.height,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            source.to_straight(),
+        )
+        .unwrap();
+        let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
         let blob = ImageBlob::new("image/png", png);
         let key = blob.content_key();
         let mut page = Document::new(1000.0, 500.0);
@@ -228,19 +239,19 @@ mod tests {
         use vectorcraft_doc::{Appearance, ImageBlob, ImageObject};
         let mut vector = Document::new(width, height);
         let layer = vector.layers[0].id;
-        let n = Node::path(
-            vector.alloc_id(),
-            vectorcraft_geom::shapes::rectangle(object),
-            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
-        );
+        let n = Node::path(vector.alloc_id(), craft_geom::shapes::rectangle(object), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
         vector.insert(Some(layer), usize::MAX, n).unwrap();
         let rect = vector.artboards[0].rect;
         let source = vectorcraft_render::Renderer::new().render_region(&vector, rect, 1.0, true);
-        let mut png = Vec::new();
-        image::RgbaImage::from_raw(source.width, source.height, source.to_straight())
-            .unwrap()
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
+        let raw = craft_image_codecs::Image::from_raw(
+            source.width,
+            source.height,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            source.to_straight(),
+        )
+        .unwrap();
+        let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
         let blob = ImageBlob::new("image/png", png);
         let key = blob.content_key();
         let mut page = Document::new(width, height);

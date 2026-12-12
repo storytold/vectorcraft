@@ -1,8 +1,8 @@
 //! Blend modes and transparency groups in PDF export.
 
+use craft_geom::{Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_geom::{Rect, shapes};
 
 use crate::*;
 
@@ -195,7 +195,8 @@ fn a_knockout_group_without_blending_inside_is_isolated_only_when_it_isolates() 
 
 /// An overprinting element of a knockout group that does not isolate is drawn in a `/K` group
 /// without `/I true`, so it overprints the art below the group, and its graphics state still
-/// overprints (`/OP`, `/op`, `/OPM 1`). An isolated group keeps `/I true`.
+/// overprints (`/OP`, `/op`, `/OPM 1`). An isolated group keeps `/I true`, reads back isolated
+/// and is written with `/I true` again.
 #[test]
 fn an_overprinting_element_of_a_knockout_group_that_does_not_isolate_overprints_the_art_below() {
     for isolate in [false, true] {
@@ -219,6 +220,42 @@ fn an_overprinting_element_of_a_knockout_group_that_does_not_isolate_overprints_
         });
         assert_eq!(overprints, [false, false, false, true], "isolate {isolate}");
         assert_eq!(knockout_groups(&back), [3], "isolate {isolate}");
+        let mut found = vec![];
+        back.walk(|n| {
+            if n.knockout == vectorcraft_doc::Knockout::On {
+                found.push(n.isolate);
+            }
+        });
+        assert_eq!(found, [isolate], "isolate {isolate}");
+        assert_eq!(text(&back).matches("/Itrue").count(), usize::from(isolate), "isolate {isolate}");
+    }
+}
+
+/// An isolated group with nothing blending inside but an overprinting fill reads back as an
+/// isolated group and is written with `/I true` again; a group that does not isolate reads back
+/// as its objects.
+#[test]
+fn an_isolated_group_with_an_overprinting_object_reads_back_isolated() {
+    for isolate in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        add(&mut d, rect(Rect::new(0.0, 0.0, 200.0, 200.0), (0.9, 0.8, 0.2)));
+        let mut top = rect(Rect::new(60.0, 60.0, 160.0, 160.0), (0.0, 0.0, 1.0));
+        top.appearance.fill_mut().unwrap().overprint = true;
+        let mut below = rect(Rect::new(20.0, 20.0, 120.0, 120.0), (1.0, 0.0, 0.0));
+        (below.id, top.id) = (d.alloc_id(), d.alloc_id());
+        let mut g = Node::group(NodeId(0), vec![std::sync::Arc::new(below), std::sync::Arc::new(top)]);
+        g.isolate = isolate;
+        add(&mut d, g);
+        assert_eq!(text(&d).matches("/Itrue").count(), usize::from(isolate), "isolate {isolate}");
+        let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap_or_else(|e| panic!("isolate {isolate}: {e}"));
+        let mut groups = vec![];
+        back.walk(|n| {
+            if matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. }) {
+                groups.push(n.isolate);
+            }
+        });
+        assert_eq!(groups, if isolate { vec![true] } else { vec![] }, "isolate {isolate}");
+        assert_eq!(text(&back).matches("/Itrue").count(), usize::from(isolate), "isolate {isolate}");
     }
 }
 
@@ -365,8 +402,8 @@ fn knockout_mask_copies_of_symbol_instances_leave_the_visible_art_its_object_lim
 /// all nine cells, each copy with a disabled opacity mask of `mask_objects`² + `mask_objects` + 1
 /// objects).
 fn panel_instances(mask_objects: usize, xs: &[f64]) -> Document {
+    use craft_geom::Affine;
     use vectorcraft_color::{Gradient, GradientPaint};
-    use vectorcraft_geom::Affine;
     let mut d = Document::new(300.0, 200.0);
     let leaf = std::sync::Arc::new(rect(Rect::new(0.0, 0.0, 1.0, 1.0), (0.0, 0.0, 0.0)));
     let inner = std::sync::Arc::new(Node::group(NodeId(0), vec![leaf; mask_objects]));
@@ -528,7 +565,7 @@ fn a_brushed_stroke_in_a_pattern_counts() {
         let mut d = Document::new(200.0, 200.0);
         let tile = if brushed_tile { brushed_square() } else { rect(Rect::new(60.0, 50.0, 160.0, 150.0), (1.0, 1.0, 1.0)) };
         d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Tile", vec![std::sync::Arc::new(tile)]));
-        let pattern = Paint::Pattern { pattern: "Tile".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+        let pattern = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
         let filled = Node::path(NodeId(0), shapes::rectangle(Rect::new(60.0, 50.0, 160.0, 150.0)), Appearance::basic(pattern, Paint::None, 0.0));
         assert_eq!(warns_of_brushes(d, filled, true), expected, "brushed tile {brushed_tile}");
     }
@@ -545,7 +582,7 @@ fn strokes_that_draw_no_brush_art_leave_the_masks_as_they_are() {
     assert!(!warns_of_brushes(Document::new(200.0, 200.0), unknown, true));
     let mut d = Document::new(200.0, 200.0);
     d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Tile", vec![std::sync::Arc::new(brushed_square())]));
-    let pattern = Paint::Pattern { pattern: "Tile".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let pattern = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
     let mut thin = rect(Rect::new(60.0, 50.0, 160.0, 150.0), (0.0, 0.0, 1.0));
     thin.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(pattern, 0.0)));
     assert!(!warns_of_brushes(d, thin, true));
@@ -557,7 +594,7 @@ fn strokes_that_draw_no_brush_art_leave_the_masks_as_they_are() {
 fn brushed_strokes_in_type_patterns_and_inline_graphics_count() {
     let text = |d: &mut Document, fill: Paint, inline: bool| {
         let style = vectorcraft_doc::CharStyle { size: 60.0, fill, ..Default::default() };
-        let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(60.0, 120.0), "Type", style.clone());
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(60.0, 120.0), "Type", style.clone());
         if inline {
             d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Brushed".into(), art: std::sync::Arc::new(brushed_square()) });
             let mut run = vectorcraft_doc::TextRun::new("\u{FFFC}", style);
@@ -571,7 +608,7 @@ fn brushed_strokes_in_type_patterns_and_inline_graphics_count() {
     let plain = text(&mut d, black.clone(), false);
     assert!(!warns_of_brushes(d.clone(), plain, true));
     d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Tile", vec![std::sync::Arc::new(brushed_square())]));
-    let patterned = text(&mut d, Paint::Pattern { pattern: "Tile".into(), xf: vectorcraft_geom::Affine::IDENTITY }, false);
+    let patterned = text(&mut d, Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY }, false);
     assert!(warns_of_brushes(d, patterned, true));
     let mut d = Document::new(200.0, 200.0);
     let inline = text(&mut d, black, true);
@@ -582,7 +619,7 @@ fn brushed_strokes_in_type_patterns_and_inline_graphics_count() {
 #[test]
 fn a_brushed_stroke_on_type_counts() {
     let style = vectorcraft_doc::CharStyle { size: 60.0, ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(60.0, 120.0), "Type", style);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(60.0, 120.0), "Type", style);
     let mut n = Node::new(NodeId(0), vectorcraft_doc::NodeKind::Text(Box::new(text)));
     n.appearance = brushed_square().appearance;
     assert!(warns_of_brushes(Document::new(200.0, 200.0), n, true));
@@ -605,10 +642,10 @@ fn brushed_strokes_in_mask_art_count_only_where_the_mask_is_on() {
         let mut upper = if in_symbol {
             let art = Node::group(NodeId(0), vec![std::sync::Arc::new(masked)]);
             d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Masked".into(), art: std::sync::Arc::new(art) });
-            let xf = vectorcraft_geom::Affine::translate((60.0, 50.0));
+            let xf = craft_geom::Affine::translate((60.0, 50.0));
             Node::new(NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Masked".into(), xf })
         } else {
-            masked.transform(vectorcraft_geom::Affine::translate((60.0, 50.0)), false);
+            masked.transform(craft_geom::Affine::translate((60.0, 50.0)), false);
             masked
         };
         (upper.id, upper.opacity, upper.knockout_shape) = (d.alloc_id(), 0.5, true);

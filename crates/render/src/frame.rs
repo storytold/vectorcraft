@@ -1,3 +1,5 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use super::options::{AntiAlias, RenderOptions};
 use super::threads::single_threaded_context;
 use super::{
@@ -157,8 +159,9 @@ pub struct FrameStats {
     /// their object moved, or made over such rasters ([`RenderOptions::interacting`]), and those it
     /// drew at a drag's lower resolution ([`Self::previewed`]).
     pub moved: usize,
-    /// The filtered contents, shadows and glows the frame drew at a drag's lower resolution
-    /// ([`RenderOptions::dragging`]). [`Self::moved`] counts them too.
+    /// The filtered contents, shadows and glows the frame filtered at a drag's lower resolution
+    /// ([`RenderOptions::dragging`]). [`Self::moved`] counts them too, and counts alone a raster a
+    /// drag's earlier frame kept that this frame draws again.
     pub previewed: usize,
     /// What the frame drew in a way that depends on the frame's size: effect rasters and filter
     /// layers cropped to it or made at a lower resolution, blending groups drawn as layers past its
@@ -167,6 +170,8 @@ pub struct FrameStats {
     /// group or an effect's raster. A part of the frame rendered on its own can draw that art with
     /// other pixels than the whole frame does.
     pub view_sized: usize,
+    bounded_view_sized: usize,
+    view_sized_bounds: Option<Rect>,
     /// How many threads composed the frame from its two ink planes, in a CMYK document that shows
     /// transparency; 0 for other frames.
     pub ink_threads: usize,
@@ -180,13 +185,47 @@ pub struct FrameStats {
     /// functions), which this renderer doesn't see. A view that measured what changed through the
     /// renderer ([`crate::Renderer::changed`]) made the art then, and draws it with none made.
     pub three_d_built: usize,
+    /// The images of stacks of colorized images on one pixel grid ([`crate::Renderer::stack_of`])
+    /// the frame drew each on its own, the art below showing between them, because making the
+    /// stack's pixels was past the frame's budget for it: a frame drawn after makes them.
+    pub stacks_deferred: usize,
     pub micros: u64,
+}
+
+impl FrameStats {
+    /// A conservative enclosure in the frame's output pixels, when every view-sized operation has
+    /// a known bound. `None` leaves the choice to render the whole frame.
+    pub fn view_sized_bounds(&self) -> Option<Rect> {
+        self.view_sized_bounds.filter(|_| self.bounded_view_sized == self.view_sized)
+    }
+}
+
+impl super::Renderer {
+    /// Records an operation bounded by its own output clip. A nested effect can affect more than
+    /// its own clip once an ancestor filters or composites it, so only bound direct RGB output.
+    pub(crate) fn note_view_sized_clip(&mut self, f: &Frame, clip: Rect) {
+        self.stats.view_sized += 1;
+        if self.nested == 0 && self.offscreen_live == 0 && f.view == f.output && f.doc.color_mode == vectorcraft_doc::ColorMode::Rgb {
+            let bound = f.output.transform_rect_bbox(clip).inflate(1.0, 1.0);
+            if bound.is_finite() {
+                self.stats.bounded_view_sized += 1;
+                self.stats.view_sized_bounds = craft_geom::union_opt(self.stats.view_sized_bounds, Some(bound));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Frame<'a> {
     /// Drawing into a multithreaded context: vello filter layers must be rendered offscreen.
     pub(crate) mt: bool,
+    /// Drawing offscreen input or output other than an interactive screen view: a raster kept for
+    /// pans is filtered again after a pan by part of a pixel. Only frames drawn into the screen
+    /// view's own context (each ink plane of a CMYK screen view included) draw kept rasters
+    /// resampled at a fractional offset.
+    pub(crate) exact_pans: bool,
+    /// Set the flag if the incomplete paint would need a full render.
+    pub(crate) patch: Option<&'a std::cell::Cell<bool>>,
     pub(crate) doc: &'a Document,
     /// `doc`'s symbol art boxes, which culling measures symbol instances by ([`SymbolBoxes::quick`]).
     pub(crate) symbols: &'a SymbolBoxes<'a>,
@@ -196,6 +235,8 @@ pub(crate) struct Frame<'a> {
     /// Size of one of this frame's pixels in document units.
     pub(crate) px: f64,
     pub(crate) opts: &'a RenderOptions,
+    /// The order-independent fingerprint of `opts.hidden`, shared by this frame's raster lookups.
+    pub(crate) hidden_inputs: u64,
     /// What colours paint as: screen colours, or one ink plane of a CMYK document (see [`ink`]).
     pub(crate) ink: Ink,
     /// Document → pixels of the output being drawn: `view` itself, except while an export draws
@@ -208,6 +249,26 @@ pub(crate) struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    /// Hash the hidden objects once for the options a frame draws with.
+    pub(crate) fn hidden_inputs(opts: &RenderOptions) -> u64 {
+        let mut hidden: Vec<_> = opts.hidden.iter().collect();
+        hidden.sort_unstable();
+        let mut h = DefaultHasher::new();
+        hidden.hash(&mut h);
+        h.finish()
+    }
+
+    pub(crate) fn reject_patch(&self) -> bool {
+        self.patch.is_some_and(|hit| {
+            hit.set(true);
+            true
+        })
+    }
+
+    pub(crate) fn patch_rejected(&self) -> bool {
+        self.patch.is_some_and(std::cell::Cell::get)
+    }
+
     /// Text space → device pixels when type is snapped to the pixel grid (Type anti-aliasing).
     pub(crate) fn text_snap(&self, t: &TextObject) -> Option<Affine> {
         (self.opts.anti_alias == AntiAlias::Type).then(|| self.view * t.xf)

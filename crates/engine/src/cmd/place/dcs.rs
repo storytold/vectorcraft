@@ -6,11 +6,11 @@
 //! opened or embedded (Embed, Place without Link): the image stays linked to its file, which the
 //! Links commands read again ([`raster`]).
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_color::swatch::Swatch;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::separated::PlateFile;
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 
 use super::super::fileio::{self, RasterImage};
 use super::super::{EngineError, Result};
@@ -104,7 +104,8 @@ pub(crate) fn read(bytes: &[u8], path: Option<&str>) -> Result<DcsArt> {
     };
     let blob = ImageBlob::separated_tiff_clipped(&p.separated, p.ppi, &files, clip.as_ref())
         .ok_or_else(|| EngineError::Other("the plates can't be kept".into()))?;
-    let img = RasterImage { key: blob.content_key(), blob, width: p.separated.width, height: p.separated.height, ppi: p.ppi, clip };
+    let clip = clip.map(|path| (path, craft_geom::FillRule::NonZero));
+    let img = RasterImage { key: blob.content_key(), blob, width: p.separated.width, height: p.separated.height, ppi: p.ppi, clip, note: None };
     let spots = p.separated.spots().map(|s| (s.name.clone(), s.cmyk)).collect();
     Ok(DcsArt { img, xf: p.xf, page: p.page, clip: p.clip, spots, warnings: p.warnings })
 }

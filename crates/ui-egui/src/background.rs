@@ -1,19 +1,22 @@
 //! Background Save and Background Export (Preferences → File Handling): a save or an export encodes
 //! and writes a snapshot of the document on a worker thread while editing goes on. The status bar
 //! shows what is in progress; the result is applied on the UI thread when it arrives (a save marks
-//! the document saved as of its snapshot, so edits made meanwhile keep it modified).
+//! the document saved as of its snapshot, so edits made meanwhile keep it modified). Exports and
+//! saves show in the progress window ([`crate::export_progress`]) with Cancel and Continue in
+//! Background.
 //!
 //! It needs a thread-safe writer from the host ([`crate::Services::write_shared`], desktop);
 //! without one (the web, which downloads) the work runs at once, as with the preference off.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::progress::Progress;
 use vectorcraft_engine::file_access::ScopeHandle;
 
-use crate::VectorcraftApp;
+use crate::{VectorcraftApp, export_progress};
 
 /// Writes a file; callable from any thread.
 pub type SharedWriteFn = std::sync::Arc<dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync>;
@@ -36,30 +39,139 @@ type Then = Box<dyn FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result
 /// A job's id and the work's result, back from the worker.
 type Done = (u64, Result<Value, String>);
 
-struct Task {
-    id: u64,
-    work: Work,
-    write: SharedWriteFn,
-    /// The automation roots in force where the work was started, in force where it runs.
-    scope: ScopeHandle,
+/// Work waiting on a [`Lane`].
+type Task = Box<dyn FnOnce() + Send>;
+
+/// What a [`Lane`] shares with the job that drains it.
+#[derive(Default)]
+struct LaneState {
+    queue: VecDeque<Task>,
+    /// A drain job was spawned and has not found the queue empty yet.
+    running: bool,
+}
+
+/// Work that runs one task at a time in the order it was pushed, on one job of the host's
+/// [`craft::host::Jobs`]. `Jobs::spawn` runs jobs side by side and a `JobQueue` runs the newest
+/// first among equals, but a save's result is applied in start order and a batch of large
+/// pictures is decoded in turn.
+#[derive(Default)]
+pub(crate) struct Lane {
+    state: Arc<Mutex<LaneState>>,
+}
+
+impl Lane {
+    /// Queues `task`; when no job drains the lane, spawns one named `name`.
+    pub(crate) fn push(&self, jobs: &dyn craft::host::Jobs, name: &'static str, task: Task) {
+        let spawn = {
+            let Ok(mut state) = self.state.lock() else { return };
+            state.queue.push_back(task);
+            !std::mem::replace(&mut state.running, true)
+        };
+        if spawn {
+            let drainer = Drainer { state: Some(self.state.clone()) };
+            jobs.spawn(name, Box::new(move || drainer.run()));
+        }
+    }
+}
+
+/// The job that drains a [`Lane`]. When the host drops the job without running it (a thread that could not
+/// be started), the lane is drained where the job is dropped. When a task panics, the lane is marked idle, so
+/// the next push starts a new drain.
+struct Drainer {
+    /// The lane, until the job runs.
+    state: Option<Arc<Mutex<LaneState>>>,
+}
+
+impl Drainer {
+    fn run(mut self) {
+        if let Some(state) = self.state.take() {
+            drain_guarded(&state);
+        }
+    }
+}
+
+impl Drop for Drainer {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            drain_guarded(&state);
+        }
+    }
+}
+
+/// [`drain`], marking the lane idle when a task panics.
+fn drain_guarded(state: &Mutex<LaneState>) {
+    let mut idle = Idle { state, armed: true };
+    drain(state);
+    idle.armed = false;
+}
+
+/// Marks the lane idle when a task panics out of [`drain`].
+struct Idle<'a> {
+    state: &'a Mutex<LaneState>,
+    armed: bool,
+}
+
+impl Drop for Idle<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.running = false;
+        }
+    }
+}
+
+/// Runs the lane's tasks until none is left; the lock is not held while one runs, so a task may push
+/// another and an inline `Jobs` may run this inside `push`.
+fn drain(state: &Mutex<LaneState>) {
+    loop {
+        let task = {
+            let Ok(mut state) = state.lock() else { return };
+            match state.queue.pop_front() {
+                Some(task) => task,
+                None => {
+                    state.running = false;
+                    return;
+                }
+            }
+        };
+        task();
+    }
+}
+
+/// What a job that shows in the progress window does: its Cancel and Continue in Background act on
+/// the jobs of its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// An export (Background Export): `file.cancelExport`, `file.exportInBackground`.
+    Export,
+    /// A save (Background Save): `file.cancelSave`, `file.saveInBackground`.
+    Save,
 }
 
 /// A job in progress.
 pub struct Job {
     id: u64,
+    /// What the job does, for the progress window and its commands.
+    pub kind: Kind,
     /// What the status bar and `ui.inspect` show ("Saving Poster.vectorcraft"); empty for work they
     /// don't show.
     pub label: String,
     /// The document the job reads (`DocState::uid`), if any.
     pub doc: Option<u64>,
-    /// How far an export has got, and its Cancel ([`crate::export_progress`] shows it).
+    /// How far an export or a save has got, and its Cancel ([`crate::export_progress`] shows it).
     pub progress: Option<Arc<Progress>>,
     /// Continue in Background: the progress dialog no longer shows this job.
     pub hidden: bool,
+    /// [`export_progress::now`] when the job started, which the progress window waits
+    /// [`export_progress::DELAY`] from.
+    pub(crate) started: f64,
     /// [`crate::state::UiState::status_sets`] before the job set its status line.
     sets: u64,
     /// The status line the job set ("<label>…"); empty when it set none.
     line: String,
+    /// The status generation and text of a print refusal that replaced this job's pending line.
+    failure_note_at: Option<(u64, String)>,
     then: Then,
 }
 
@@ -74,44 +186,25 @@ impl Job {
     }
 }
 
-/// The worker and the jobs it has not finished.
+/// The lane the work runs on and the jobs it has not finished.
 #[derive(Default)]
 pub struct Background {
-    worker: Option<(Sender<Task>, Receiver<Done>)>,
-    /// Jobs in the order they were started (the worker runs them in that order).
+    /// The results' channel, made with the first job.
+    results: Option<(Sender<Done>, Receiver<Done>)>,
+    lane: Lane,
+    /// Jobs in the order they were started (the lane runs them in that order).
     pub jobs: Vec<Job>,
     next_id: u64,
     /// Work started while this is set runs at once, whatever the preferences ([`in_foreground`]).
     foreground: bool,
+    /// [`crate::state::UiState::status_sets`] right after Cancel Save set its line, or after a save
+    /// it reached set the line that followed it; `None` before any Cancel Save.
+    pub(crate) save_cancel_line: Option<u64>,
+    /// The completing job's starting generation and pending line, and the refusal's generation.
+    displaced_status: Option<(u64, String, u64)>,
 }
 
 impl Background {
-    /// The worker's channels, started on first use (`None` on wasm, which has no threads).
-    fn worker(&mut self) -> Option<&Sender<Task>> {
-        if cfg!(target_arch = "wasm32") {
-            return None;
-        }
-        if self.worker.is_none() {
-            let (tx, tasks) = channel::<Task>();
-            let (done_tx, done) = channel();
-            std::thread::Builder::new()
-                .name("vectorcraft-save".into())
-                .spawn(move || {
-                    while let Ok(Task { id, work, write, scope }) = tasks.recv() {
-                        let r = scope
-                            .run(|| vectorcraft_engine::guard::catch_panic(|| work(&mut |p: &str, b: &[u8]| write(p, b))))
-                            .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
-                        if done_tx.send((id, r)).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .ok()?;
-            self.worker = Some((tx, done));
-        }
-        self.worker.as_ref().map(|(tx, _)| tx)
-    }
-
     /// Is a job reading document `uid` still running?
     pub fn busy_with(&self, uid: u64) -> bool {
         self.jobs.iter().any(|j| j.doc == Some(uid))
@@ -119,18 +212,41 @@ impl Background {
 
     /// Cancel every export in progress → how many there were.
     pub fn cancel_exports(&mut self) -> usize {
+        self.cancel(Kind::Export)
+    }
+
+    /// Hide the exports in progress from the progress dialog (they go on) → how many there were.
+    pub fn hide_exports(&mut self) -> usize {
+        self.hide(Kind::Export)
+    }
+
+    /// Cancel every save in progress that the progress window can show → how many there were.
+    pub fn cancel_saves(&mut self) -> usize {
+        self.cancel(Kind::Save)
+    }
+
+    /// Hide the saves in progress from the progress window (they go on) → how many there were.
+    pub fn hide_saves(&mut self) -> usize {
+        self.hide(Kind::Save)
+    }
+
+    /// Is a job of `kind` in progress that can still be canceled?
+    pub fn running(&self, kind: Kind) -> bool {
+        self.jobs.iter().any(|j| j.kind == kind && j.progress.is_some() && !j.cancelled())
+    }
+
+    fn cancel(&mut self, kind: Kind) -> usize {
         let mut n = 0;
-        for p in self.jobs.iter().filter(|j| !j.cancelled()).filter_map(|j| j.progress.as_ref()) {
+        for p in self.jobs.iter().filter(|j| j.kind == kind && !j.cancelled()).filter_map(|j| j.progress.as_ref()) {
             p.cancel();
             n += 1;
         }
         n
     }
 
-    /// Hide the exports in progress from the progress dialog (they go on) → how many there were.
-    pub fn hide_exports(&mut self) -> usize {
+    fn hide(&mut self, kind: Kind) -> usize {
         let mut n = 0;
-        for j in self.jobs.iter_mut().filter(|j| j.progress.is_some() && !j.hidden && !j.cancelled()) {
+        for j in self.jobs.iter_mut().filter(|j| j.kind == kind && j.progress.is_some() && !j.hidden && !j.cancelled()) {
             j.hidden = true;
             n += 1;
         }
@@ -164,30 +280,76 @@ pub fn run_with_progress(
     work: impl FnOnce(Writer) -> Result<Value, String> + Send + 'static,
     then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    let mut work: Work = Box::new(work);
+    start(app, enabled, label, doc, progress, Kind::Export, work, then)
+}
+
+/// [`run_with_progress`] for a save of document `doc`: the progress window shows it as a save, and
+/// its Cancel is `file.cancelSave`.
+pub fn run_saving(
+    app: &mut VectorcraftApp,
+    enabled: bool,
+    label: String,
+    doc: u64,
+    progress: Arc<Progress>,
+    work: impl FnOnce(Writer) -> Result<Value, String> + Send + 'static,
+    then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    start(app, enabled, label, Some(doc), Some(progress), Kind::Save, work, then)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start(
+    app: &mut VectorcraftApp,
+    enabled: bool,
+    label: String,
+    doc: Option<u64>,
+    progress: Option<Arc<Progress>>,
+    kind: Kind,
+    work: impl FnOnce(Writer) -> Result<Value, String> + Send + 'static,
+    then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    let work: Work = Box::new(work);
     let shared = app.services.write_shared.clone().filter(|_| enabled && !app.background.foreground && app.services.download.is_none());
     if let Some(write) = shared {
         let id = app.background.next_id;
-        if let Some(tx) = app.background.worker() {
-            match tx.send(Task { id, work, write, scope: ScopeHandle::capture() }) {
-                Ok(()) => {
-                    let (sets, status) = (app.ui.status_sets, if label.is_empty() { String::new() } else { format!("{label}…") });
-                    let bg = &mut app.background;
-                    bg.next_id += 1;
-                    bg.jobs.push(Job { id, label: label.clone(), doc, progress, hidden: false, sets, line: status.clone(), then: Box::new(then) });
-                    if label.is_empty() {
-                        return Ok(json!({ "background": true }));
-                    }
-                    app.status(status.clone());
-                    return Ok(json!({ "background": true, "status": status }));
-                }
-                // The worker stopped: start a new one next time, and do this one now.
-                Err(e) => {
-                    app.background.worker = None;
-                    work = e.0.work;
-                }
-            }
+        let jobs = app.jobs();
+        let (sets, status) = (app.ui.status_sets, if label.is_empty() { String::new() } else { format!("{label}…") });
+        let started = export_progress::now(app);
+        let bg = &mut app.background;
+        bg.next_id += 1;
+        let tx = bg.results.get_or_insert_with(channel).0.clone();
+        // The automation roots in force here are in force there.
+        let scope = ScopeHandle::capture();
+        bg.lane.push(
+            &*jobs,
+            "vectorcraft-save",
+            Box::new(move || {
+                let r = scope
+                    .run(|| vectorcraft_engine::guard::catch_panic(|| work(&mut |p: &str, b: &[u8]| write(p, b))))
+                    .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
+                // The app may have quit meanwhile: nothing to hand it to.
+                let _ = tx.send((id, r));
+            }),
+        );
+        let line = status.clone();
+        bg.jobs.push(Job {
+            id,
+            kind,
+            label: label.clone(),
+            doc,
+            progress,
+            hidden: false,
+            started,
+            sets,
+            line,
+            failure_note_at: None,
+            then: Box::new(then),
+        });
+        if label.is_empty() {
+            return Ok(json!({ "background": true }));
         }
+        app.status(status.clone());
+        return Ok(json!({ "background": true, "status": status }));
     }
     let services = &mut app.services;
     let r = work(&mut |p: &str, b: &[u8]| crate::io::write_to(services, p, b));
@@ -221,7 +383,7 @@ pub fn in_foreground<T>(app: &mut VectorcraftApp, f: impl FnOnce(&mut Vectorcraf
 
 /// Apply the results that arrived (each frame).
 pub fn poll(app: &mut VectorcraftApp) {
-    while let Some(done) = app.background.worker.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
+    while let Some(done) = app.background.results.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
         finish(app, done);
     }
 }
@@ -232,16 +394,27 @@ pub fn wait_all(app: &mut VectorcraftApp) {
     wait_until(app, |_| false);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once on this thread when [`wait_until`] next starts to wait for a job's result, so a test
+    /// lets a held job finish only once the wait has started.
+    pub(crate) static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Apply the jobs' results as they arrive (in the order the jobs were started) until `ready` holds
 /// or no job is left.
 pub fn wait_until(app: &mut VectorcraftApp, ready: impl Fn(&VectorcraftApp) -> bool) {
     while !ready(app) && !app.background.jobs.is_empty() {
-        let Some(done) = app.background.worker.as_ref().and_then(|(_, rx)| rx.recv().ok()) else {
-            // The worker is gone: its jobs can't finish.
+        #[cfg(test)]
+        if let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take) {
+            waiting();
+        }
+        let Some(done) = app.background.results.as_ref().and_then(|(_, rx)| rx.recv().ok()) else {
+            // No result can arrive: the jobs can't finish.
             for job in std::mem::take(&mut app.background.jobs) {
                 apply(app, job, Err("the background worker stopped".into()));
             }
-            app.background.worker = None;
+            app.background.results = None;
             return;
         };
         finish(app, done);
@@ -259,22 +432,131 @@ fn finish(app: &mut VectorcraftApp, (id, r): Done) {
 /// the job's own `line` ("<label>…"; empty for a job that set none) and it is still shown. A job's
 /// result goes to the status bar only then: a line set since (by another command or another job)
 /// stays, also when it has the same text as an earlier one.
+/// A print refusal stands in for the pending line it replaced during that job's completion.
 pub(crate) fn status_unchanged(app: &VectorcraftApp, sets: u64, line: &str) -> bool {
     let now = app.ui.status_sets;
-    now == sets || (!line.is_empty() && now == sets.wrapping_add(1) && app.ui.status == line)
+    now == sets
+        || (!line.is_empty() && now == sets.wrapping_add(1) && app.ui.status == line)
+        || app.background.displaced_status.as_ref().is_some_and(|(start, pending, refusal)| *start == sets && pending == line && *refusal == now)
+}
+
+/// Show a print refusal and record which pending line it replaced.
+pub(crate) fn show_print_failure(app: &mut VectorcraftApp, show: impl FnOnce(&mut VectorcraftApp)) {
+    let id = app
+        .background
+        .jobs
+        .iter()
+        .find(|job| {
+            (!job.line.is_empty() && status_unchanged(app, job.sets, &job.line))
+                || job.failure_note_at.as_ref().is_some_and(|(sets, line)| *sets == app.ui.status_sets && *line == app.ui.status)
+        })
+        .map(|job| job.id);
+    show(app);
+    if let Some(id) = id
+        && let Some(job) = app.background.jobs.iter_mut().find(|job| job.id == id)
+    {
+        job.failure_note_at = Some((app.ui.status_sets, app.ui.status.clone()));
+    }
 }
 
 /// Hand a job its result; a failure goes to the status bar (the call that started it returned)
 /// while the status bar still shows the job's own line ([`status_unchanged`]) and the job's
-/// callback set no line of its own.
+/// callback set no line of its own. If a print refusal is still shown in place of the pending line,
+/// the callback can report a new line with the refusal in its notes. A failure without a new line
+/// goes in the refusal's notes.
 fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
-    let Job { label, sets, line, then, .. } = job;
+    let Job { label, sets, line, failure_note_at, then, .. } = job;
     let shown = status_unchanged(app, sets, &line);
     let before = app.ui.status_sets;
-    if let Err(e) = then(app, r)
-        && shown
-        && app.ui.status_sets == before
-    {
-        app.status(format!("{label} failed: {e}"));
+    let refusal = failure_note_at.filter(|(at, status)| *at == before && *status == app.ui.status);
+    let displaced = refusal.as_ref().map(|_| (sets, line, before));
+    let previous = std::mem::replace(&mut app.background.displaced_status, displaced);
+    let result = then(app, r);
+    app.background.displaced_status = previous;
+
+    let Some((_, refusal)) = refusal else {
+        if let Err(e) = result
+            && shown
+            && app.ui.status_sets == before
+        {
+            app.status(format!("{label} failed: {e}"));
+        }
+        return;
+    };
+    let note = if app.ui.status_sets != before {
+        refusal
+    } else if let Err(e) = result {
+        format!("{label} failed: {e}")
+    } else {
+        return;
+    };
+    let status = app.ui.status.clone();
+    let tracked = &mut app.ui.script_print_failure_notes;
+    let mut notes =
+        app.ui.status_notes.take().filter(|(noted, _)| *noted == status || !tracked.is_empty()).map(|(_, notes)| notes).unwrap_or_default();
+    let prepend_status = notes.first() != Some(&status);
+    if prepend_status {
+        notes.insert(0, status.clone());
     }
+    notes.insert(1, note);
+    for (_, index) in tracked {
+        if prepend_status {
+            *index += 2;
+        } else if *index >= 1 {
+            *index += 1;
+        }
+    }
+    app.ui.status_notes = Some((status, notes));
 }
+
+/// The progress window's entry for the first export or save it shows.
+pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
+    let live: Vec<&Job> = app.background.jobs.iter().filter(|j| !j.hidden && !j.cancelled() && j.progress.is_some()).collect();
+    let first = *live.first()?;
+    let progress = first.progress.as_ref()?;
+    let more = live.iter().filter(|j| j.kind == first.kind).count().saturating_sub(1) as u64;
+    let (done, total) = progress.counts();
+    let share = progress.fraction().unwrap_or(0.0) as f32;
+    let (fraction, counts, queued, cancel, hide) = match first.kind {
+        // A save counts no steps: a moving bar.
+        Kind::Save => (
+            None,
+            None,
+            (more > 0).then(|| crate::i18n::tn(more, "{n} more save waiting", "{n} more saves waiting").to_string()),
+            "file.cancelSave",
+            "file.saveInBackground",
+        ),
+        Kind::Export => {
+            let (fraction, counts) = if progress.counts_share() && total > 0 {
+                (Some(share), None)
+            } else if total > 1 {
+                // One step says nothing a spinner doesn't: the bar would sit at 0 % until the file is written.
+                let step = if progress.counts_files() { tl!("File {n} of {total}") } else { tl!("Artboard {n} of {total}") };
+                let counts = crate::i18n::fmt(step, &[("n", &(done + 1).min(total).to_string()), ("total", &total.to_string())]);
+                (Some(share), Some(counts.to_string()))
+            } else {
+                (None, None)
+            };
+            (
+                fraction,
+                counts,
+                (more > 0).then(|| crate::i18n::tn(more, "{n} more export waiting", "{n} more exports waiting").to_string()),
+                "file.cancelExport",
+                "file.exportInBackground",
+            )
+        }
+    };
+    Some(export_progress::Shown {
+        title: format!("{}…", crate::i18n::msg(&first.label)),
+        step: tl!("Encoding and writing the file…").to_string(),
+        fraction,
+        counts,
+        queued,
+        started: first.started,
+        cancel,
+        hide: Some(hide),
+    })
+}
+
+#[cfg(test)]
+mod tests;

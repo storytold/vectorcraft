@@ -15,8 +15,12 @@ pub enum Cursor {
     ReshapeSegment,
     /// The Group Selection tool, and Direct Selection with Alt held: the white arrow with a plus.
     GroupSelection,
+    /// The Select by Path tool: a hollow arrow with a curved selection path.
+    SelectByPath,
     /// Alt-dragging a copy with the Selection or Direct Selection tool: a double arrowhead.
     SelectionCopy,
+    /// The Selection arrow over movable artwork.
+    SelectionMove,
     Move,
     Crosshair,
     ResizeH,
@@ -94,6 +98,9 @@ pub enum Cursor {
     /// The Selection tool loaded with the text of area type or type on a path by a click on its out
     /// or in port (a click threads it into a path or a new frame, a drag draws the new frame).
     LoadedText,
+    /// The same loaded Selection tool over a closed path, area type or type on a path that a click
+    /// threads the text into: the loaded text with a link badge.
+    LoadedTextLink,
     /// The Shape Builder: a crosshair with a plus (merge mode)...
     ShapeBuilder,
     /// ...or, with Alt held, a minus (erase mode).
@@ -139,7 +146,7 @@ pub enum Cursor {
     PathEraser,
     /// The Join tool.
     Join,
-    /// The Knife tool.
+    /// The Knife tool and the Trim at Crossings Tool.
     Knife,
     /// The Shaper tool.
     Shaper,
@@ -339,7 +346,6 @@ impl Cursor {
             | Cursor::Smooth
             | Cursor::PathEraser
             | Cursor::Join
-            | Cursor::Knife
             | Cursor::Shaper
             | Cursor::Measure
             | Cursor::ObjectsOnPath

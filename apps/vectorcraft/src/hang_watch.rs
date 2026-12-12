@@ -3,8 +3,8 @@
 //! mark for [`STALL`] while inside a stage of its frame, the thread writes what the app knows to the
 //! log (`logs/vectorcraft.log`) and to `logs/hang-report-<process id>.txt`: the stage, a clipboard
 //! call in progress, the last commands, the last frames' times, the platform, the window system, the
-//! graphics processor and the present mode the app asked for, and how long the session has run with
-//! how many documents open. The process holds a lock on the file until the interface thread answers
+//! graphics processor, its driver when known, and the present mode the app asked for, and how long
+//! the session has run with how many documents open. The process holds a lock on the file until the interface thread answers
 //! again; then the log says after how long and the file is removed. A file nobody holds at a later
 //! launch was left by a session that was closed while it did not answer, and a locked one belongs to
 //! another instance that is stalled now and is left alone. That launch writes the report to the log,
@@ -31,9 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-#[cfg(target_os = "macos")]
-use vectorcraft_ui_egui::hang_beacon::Activity;
-use vectorcraft_ui_egui::hang_beacon::{BEACON, Beacon, FrameTime, Sample, Stage};
+use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON, Beacon, FrameTime, Sample, Stage};
 
 use super::logging::timestamp;
 
@@ -115,6 +113,8 @@ pub struct Facts {
     pub flatpak: bool,
     /// The graphics processor the window draws with.
     pub graphics: Option<String>,
+    /// The active graphics driver's identity, when the backend reports it.
+    graphics_driver: Option<String>,
     /// The present mode and frame queue the app asked the window surface for.
     pub surface: String,
 }
@@ -130,16 +130,31 @@ impl Facts {
             session_type: value("XDG_SESSION_TYPE"),
             flatpak: flatpak_info || env("FLATPAK_ID").is_some_and(|v| !v.is_empty()),
             graphics,
+            graphics_driver: None,
             surface,
         }
+    }
+
+    #[cfg(any(feature = "wgpu", test))]
+    pub fn with_graphics_driver(mut self, driver: &str, info: &str) -> Facts {
+        // D3D12 reports 0.0.0.0 when the driver version could not be read.
+        let mut fields = [driver, info].map(clean).into_iter().filter(|value| !value.is_empty() && value != "0.0.0.0");
+        self.graphics_driver = fields.next().map(|mut detail| {
+            if let Some(info) = fields.next().filter(|info| info != &detail) {
+                detail.push_str(" / ");
+                detail.push_str(&info);
+            }
+            detail
+        });
+        self
     }
 
     /// The facts as report lines.
     pub fn lines(&self) -> String {
         let or_unknown = |v: &Option<String>| v.clone().unwrap_or_else(|| "unknown".to_string());
-        format!(
+        let mut lines = format!(
             "VectorCraft {} on {} {}\nWindow system: {}; desktop: {}; session type: {}; Flatpak: {}\nGraphics: {}; {}\n",
-            env!("CARGO_PKG_VERSION"),
+            vectorcraft_ui_egui::os_window::version(),
             std::env::consts::OS,
             std::env::consts::ARCH,
             self.window_system,
@@ -148,7 +163,13 @@ impl Facts {
             if self.flatpak { "yes" } else { "no" },
             or_unknown(&self.graphics),
             self.surface,
-        )
+        );
+        if let Some(driver) = &self.graphics_driver {
+            lines.push_str("Graphics driver: ");
+            lines.push_str(driver);
+            lines.push('\n');
+        }
+        lines
     }
 }
 
@@ -222,11 +243,20 @@ fn report_path(dir: &Path) -> PathBuf {
     dir.join(format!("{REPORT_PREFIX}{}.txt", std::process::id()))
 }
 
-/// A report file this process wrote and holds locked until the interface answers again.
+/// A report file this process holds locked: the one it wrote, until the interface answers again,
+/// or a left one while it is read. Dropping it unlocks the file. A child process that any thread
+/// starts holds a copy of the file's handle until it runs its program, and the lock is only freed
+/// by closing every copy or by unlocking.
 #[derive(Debug)]
 pub struct Held {
     path: PathBuf,
-    _file: File,
+    file: File,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// Write `text` to this process's report file in `dir` and lock it. Where the file system has no
@@ -239,7 +269,7 @@ fn write_report(dir: &Path, text: &str) -> std::io::Result<Held> {
         log::warn!("the hang report file is written without a lock: {e}");
     }
     file.write_all(text.as_bytes())?;
-    Ok(Held { path, _file: file })
+    Ok(Held { path, file })
 }
 
 /// Whether a report file whose `try_lock` gave `locked` was abandoned: nobody holds it. A file
@@ -255,13 +285,14 @@ fn abandoned(locked: Result<(), std::fs::TryLockError>) -> bool {
 
 /// The report file at `path`, opened and locked, with its length, when it was abandoned
 /// ([`abandoned`]) and is not empty (an empty one may be being written).
-fn open_abandoned(path: &Path) -> Option<(File, u64)> {
+fn open_abandoned(path: &Path) -> Option<(Held, u64)> {
     let file = File::options().read(true).write(true).open(path).ok()?;
     if !abandoned(file.try_lock()) {
         return None;
     }
-    let len = file.metadata().map_or(0, |m| m.len());
-    (len > 0).then_some((file, len))
+    let held = Held { path: path.to_path_buf(), file };
+    let len = held.file.metadata().map_or(0, |m| m.len());
+    (len > 0).then_some((held, len))
 }
 
 /// The reports that sessions closed while they did not answer left in `dir`, oldest first; `None`
@@ -288,20 +319,20 @@ pub fn take_previous(dir: &Path) -> Option<String> {
     // Newest first: only abandoned reports count toward the limit.
     let mut texts = Vec::new();
     for (_, path) in found.into_iter().rev() {
-        let Some((file, len)) = open_abandoned(&path) else { continue };
+        let Some((held, len)) = open_abandoned(&path) else { continue };
         if texts.len() == MAX_REPORT_FILES {
-            drop(file);
+            drop(held);
             remove_quietly(&path);
             continue;
         }
         let mut bytes = Vec::new();
-        let text = if len <= MAX_REPORT_BYTES && (&file).take(MAX_REPORT_BYTES).read_to_end(&mut bytes).is_ok() {
+        let text = if len <= MAX_REPORT_BYTES && (&held.file).take(MAX_REPORT_BYTES).read_to_end(&mut bytes).is_ok() {
             String::from_utf8_lossy(&bytes).into_owned()
         } else {
             format!("The report was larger than {MAX_REPORT_BYTES} bytes and was not read.\n")
         };
         // Closed (and unlocked) before it is moved: Windows moves no open file.
-        drop(file);
+        drop(held);
         if !texts.is_empty() {
             remove_quietly(&path);
         } else if let Err(e) = std::fs::rename(&path, dir.join(PREVIOUS_FILE)) {
@@ -326,8 +357,8 @@ pub static CLOSING: AtomicBool = AtomicBool::new(false);
 
 /// Remove `held`'s file, closing it first. → the error message; a file already gone is none.
 fn remove(held: Held) -> Option<String> {
-    let Held { path, _file: file } = held;
-    drop(file);
+    let path = held.path.clone();
+    drop(held);
     match std::fs::remove_file(&path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(e.to_string()),
         _ => None,
@@ -424,11 +455,9 @@ pub fn start(dir: Option<PathBuf>, shared: Arc<Shared>) {
         let mut held = None;
         loop {
             std::thread::sleep(POLL);
-            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
             let mut sample = BEACON.sample();
             // An open menu of the menu bar waits for the user.
-            #[cfg(target_os = "macos")]
-            if super::mac_menu::is_tracking() {
+            if craft::window::native_menu::menu_tracking() {
                 sample.activity = Activity::Menu;
             }
             if let Some(event) = watch.check(shared.started.elapsed(), sample) {

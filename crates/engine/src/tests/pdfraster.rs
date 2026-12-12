@@ -2,14 +2,15 @@
 //! live objects and single fills and strokes are written with images of their shadows, glows and
 //! blurs (no "left out" warning), and the PDF reads back looking like the canvas.
 
-use std::io::Cursor;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, Node, NodeKind, Symbol, TextObject};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
-use vectorcraft_render::{Rendered, Renderer};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, Node, NodeKind, Symbol, TextObject,
+};
+use vectorcraft_render::{Rendered, Renderer, effects};
 
 use crate::*;
 
@@ -38,7 +39,41 @@ fn with(mut n: Node, fx: Effect) -> Node {
 fn png(w: u32, h: u32) -> Vec<u8> {
     let img = image::RgbaImage::from_fn(w, h, |x, _| image::Rgba([(x * 255 / w) as u8, 60, 160, 255]));
     let mut out = Vec::new();
-    image::DynamicImage::from(img).write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = image::DynamicImage::from(img);
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| out.extend_from_slice(&__b))
+    }
+    .unwrap();
     out
 }
 
@@ -69,6 +104,27 @@ fn assert_written(what: &str, d: &Document) {
     }
     let without = mean_diff(&canvas, &render(&plain));
     assert!(diff < 0.02 && diff < without / 4.0, "{what}: read back {:.2}% off ({:.2}% without the effects)", diff * 100.0, without * 100.0);
+}
+
+#[test]
+fn raster_pass_keeps_layers_and_a_previously_generated_image() {
+    use crate::cmd::rasterfx::{Holds, effect_image};
+
+    let mut d = Document::new(200.0, 200.0);
+    let art = rect(&mut d, Rect::new(40.0, 40.0, 80.0, 80.0), Color::rgb(1.0, 0.0, 0.0));
+    let original_layer = Arc::clone(&d.layers[0]);
+    let first = effect_image(&mut d, &art, Holds::Everything, 1.0).unwrap();
+    let second = effect_image(&mut d, &first, Holds::Everything, 1.0).unwrap();
+
+    assert_eq!(d.layers.len(), 1);
+    assert!(Arc::ptr_eq(&d.layers[0], &original_layer));
+    assert_eq!(d.images.len(), 2);
+
+    add(&mut d, second);
+    let rendered = render(&d);
+    let at = (60 * rendered.width as usize + 60) * 4;
+    let pixel = &rendered.pixels[at..at + 4];
+    assert!(pixel[0] > 240 && pixel[1] < 15 && pixel[2] < 15, "the second pass still reads the first pass's image: {pixel:?}");
 }
 
 #[test]
@@ -159,6 +215,104 @@ fn live_objects_and_single_fills_and_strokes_keep_their_raster_effects() {
     }
 }
 
+/// `n` with a hidden blue fill carrying `fx` on top of its own fills and strokes.
+fn with_hidden_fill(mut n: Node, fx: Effect) -> Node {
+    let mut hidden = FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    hidden.visible = false;
+    hidden.effects = vec![fx];
+    n.appearance.items.push(AppearanceItem::Fill(hidden));
+    n
+}
+
+/// A red square in a document of its own, as `look` changes it.
+fn square(look: impl FnOnce(Node) -> Node) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let n = rect(&mut d, Rect::new(60.0, 60.0, 140.0, 140.0), Color::rgb(1.0, 0.0, 0.0));
+    add(&mut d, look(n));
+    d
+}
+
+/// The width and height of each image in `d`'s layers.
+fn image_sizes(d: &Document) -> Vec<(u32, u32)> {
+    let mut sizes = vec![];
+    d.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            sizes.push((im.width, im.height));
+        }
+    });
+    sizes
+}
+
+/// A Rasterize effect at 600 ppi, finer than the document's raster effects.
+fn fine_rasterize() -> Effect {
+    Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 600}), visible: true }
+}
+
+/// The raster effects of a fill that paints nothing (hidden, or without paint) make no image: the
+/// art stays vector, as it does without them.
+#[test]
+fn the_effects_of_a_hidden_fill_make_no_image() {
+    for fx in [blur(), shadow(), fine_rasterize()] {
+        let d = square(|n| with_hidden_fill(n, fx.clone()));
+        assert!(crate::flatten_raster_effects(&d).is_none(), "{}", fx.id);
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        assert!(r.warnings.is_empty(), "{}: {:?}", fx.id, r.warnings);
+        assert!(!String::from_utf8_lossy(&r.bytes).contains("/Subtype/Image"), "{}: no image XObject", fx.id);
+
+        let shown = |paint: Paint| {
+            square(|n| {
+                let mut n = with_hidden_fill(n, fx.clone());
+                if let Some(AppearanceItem::Fill(f)) = n.appearance.items.last_mut() {
+                    (f.visible, f.paint) = (true, paint);
+                }
+                n
+            })
+        };
+        let painting = crate::flatten_raster_effects(&shown(Paint::solid(Color::BLACK))).unwrap();
+        assert_eq!(image_sizes(&painting).len(), 1, "{}: the fill shown", fx.id);
+        assert!(crate::flatten_raster_effects(&shown(Paint::None)).is_none(), "{}: a fill without paint", fx.id);
+    }
+    // SVG makes images of the effects its filters cannot draw.
+    let radial = Effect { id: "blur.radial".into(), params: json!({}), visible: true };
+    let d = square(|n| with_hidden_fill(n, radial.clone()));
+    assert!(crate::cmd::rasterfx::flatten_pixel_effects(&d).is_none(), "SVG");
+    assert!(crate::cmd::rasterfx::flatten_pixel_effects(&square(|n| with(n, radial))).is_some(), "the object's own Radial Blur");
+}
+
+/// SVG keeps the Darkness shadow of a plain fill as a filter, also under a hidden fill with
+/// effects that change its colors.
+#[test]
+fn svg_keeps_a_darkness_shadow_as_a_filter_under_a_hidden_fill() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let darkness = Effect { params: json!({"shade": "darkness", "darkness": 25}), ..shadow() };
+    for fx in [blur(), Effect { id: "adjust.levels".into(), params: json!({}), visible: true }] {
+        let d = square(|n| with_hidden_fill(with(n, darkness.clone()), fx.clone()));
+        assert!(crate::cmd::rasterfx::flatten_pixel_effects(&d).is_none(), "{}", fx.id);
+        let mut shown = d.clone();
+        let id = shown.layers[0].children().unwrap()[0].id;
+        if let Some(AppearanceItem::Fill(f)) = shown.node_mut(id).unwrap().appearance.items.last_mut() {
+            f.visible = true;
+        }
+        assert!(crate::cmd::rasterfx::flatten_pixel_effects(&shown).is_some(), "{}: the fill shown", fx.id);
+    }
+}
+
+/// Beside raster effects that do draw, a hidden fill's leave the images as they are: a shadow
+/// goes under the vector art, and a blur's image is no larger or finer.
+#[test]
+fn a_hidden_fills_effects_do_not_change_the_images_of_the_others() {
+    let d = square(|n| with_hidden_fill(with(n, shadow()), blur()));
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let kinds: Vec<&NodeKind> = flat.layers[0].children().unwrap()[0].children().expect("the shadow under the art").iter().map(|c| &c.kind).collect();
+    assert!(matches!(kinds[..], [NodeKind::Image(_), NodeKind::Path { .. }]), "{kinds:?}");
+
+    let alone = image_sizes(&crate::flatten_raster_effects(&square(|n| with(n, blur()))).unwrap());
+    for fx in [Effect { params: json!({"radius": 40.0}), ..blur() }, fine_rasterize()] {
+        let flat = crate::flatten_raster_effects(&square(|n| with_hidden_fill(with(n, blur()), fx.clone()))).unwrap();
+        assert_eq!(image_sizes(&flat), alone, "{}", fx.id);
+    }
+}
+
 #[test]
 fn shadows_and_glows_keep_their_blend_modes() {
     // #827: a red Screen glow over grey can't darken it, as Normal would.
@@ -189,6 +343,45 @@ fn shadows_and_glows_keep_their_blend_modes() {
     let modes: Vec<_> =
         flat.layers[0].children().unwrap()[0].children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Image(_))).map(|c| c.blend).collect();
     assert_eq!(modes, [vectorcraft_color::BlendMode::Multiply, vectorcraft_color::BlendMode::Screen]);
+}
+
+/// Each copy of a group's Transform effect has its own image of the shadow listed before the
+/// effect, under that copy: the squares' shadow (40..60) paints over their copy moved 30 pt right
+/// (50..70), as on the canvas, and the copies' objects have ids of their own.
+#[test]
+fn each_copys_shadow_on_a_group_flattens_under_that_copy() {
+    let mut d = Document::new(200.0, 200.0);
+    let members = [20.0, 30.0].map(|x| Arc::new(rect(&mut d, Rect::new(x, 40.0, x + 10.0, 60.0), Color::rgb(1.0, 0.0, 0.0))));
+    let mut g = Node::group(d.alloc_id(), members.to_vec());
+    g.appearance.effects = vec![
+        Effect {
+            id: "stylize.dropShadow".into(),
+            params: json!({"x": 20.0, "y": 0.0, "blur": 0.0, "opacity": 100.0, "mode": "normal", "color": "#00ff00"}),
+            visible: true,
+        },
+        Effect { id: "distort.transform".into(), params: json!({"moveH": 30.0, "copies": 1}), visible: true },
+    ];
+    add(&mut d, g);
+    let canvas = render(&d);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let back = render(&flat);
+    let at = |r: &Rendered, x: usize| {
+        let i = (50 * r.width as usize + x) * 4;
+        (r.pixels[i], r.pixels[i + 1], r.pixels[i + 2])
+    };
+    for x in [55, 65, 85] {
+        let (want, got) = (at(&canvas, x), at(&back, x));
+        assert!(want.0.abs_diff(got.0) < 32 && want.1.abs_diff(got.1) < 32 && want.2.abs_diff(got.2) < 32, "x {x}: {want:?} {got:?}");
+    }
+    assert!(at(&back, 55).1 > 200 && at(&back, 55).0 < 60, "the squares' shadow over the copy: {:?}", at(&back, 55));
+    let (mut seen, mut count) = (std::collections::HashSet::new(), 0);
+    for l in &flat.layers {
+        l.walk(&mut |n| {
+            seen.insert(n.id);
+            count += 1;
+        });
+    }
+    assert_eq!(seen.len(), count, "each object has an id of its own");
 }
 
 #[test]
@@ -228,4 +421,20 @@ fn pdf_resolution_cap_stays_quiet_when_small_effect_meets_requested_ppi() {
 
     assert!(String::from_utf8_lossy(&r.bytes).contains("/Subtype/Image"));
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+/// Checks that PDF export preserves the shadow on a group fill below its members.
+#[test]
+fn a_groups_fill_below_its_members_keeps_its_shadow_in_pdf() {
+    let mut d = Document::new(100.0, 100.0);
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let a = rect(&mut d, Rect::new(20.0, 20.0, 40.0, 40.0), red);
+    let b = rect(&mut d, Rect::new(50.0, 50.0, 70.0, 70.0), red);
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(a), Arc::new(b)]);
+    g.appearance = Appearance::basic(Paint::solid(Color::rgb(0.2, 0.4, 0.9)), Paint::None, 0.0).into();
+    g.appearance.set_contents_at(1);
+    g.appearance.effects_mut(Some(0)).unwrap().push(shadow());
+    add(&mut d, g);
+
+    assert_written("a group's fill below its members", &d);
 }

@@ -1,10 +1,10 @@
 //! Preserve Editing: the native document as an embedded file, found again (also under its legacy
 //! name) and checked against the pages it was written with.
 
+use craft_geom::{Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node};
-use vectorcraft_geom::{Rect, shapes};
 
 use crate::*;
 
@@ -123,13 +123,6 @@ fn the_legacy_name_is_read_and_plain_pdfs_have_no_editing_data() {
     assert_eq!(editing(&r.bytes), None);
 }
 
-#[test]
-fn pdf_a_carries_no_editing_data() {
-    let s: PdfSettings = serde_json::from_value(json!({"standard": "pdfA2b", "preserveEditing": true})).unwrap();
-    assert!(matches!(s.check(), Err(PdfError::BadSetting(m)) if m.contains("editing")));
-    assert!(matches!(s.check_values(), Err(PdfError::BadSetting(_))));
-}
-
 /// A tiny PDF made of the given objects (numbered from 1), with the cross-reference table written.
 fn raw_pdf(objects: &[String]) -> Vec<u8> {
     raw_pdf_bytes(objects.iter().map(|o| o.clone().into_bytes()))
@@ -200,10 +193,12 @@ fn pages_sharing_a_large_content_stream_are_hashed_within_a_budget() {
     stream.extend_from_slice(&packed);
     stream.extend_from_slice(b"\nendstream");
     let bytes = raw_pdf_bytes(objects.into_iter().enumerate().map(|(i, o)| if i == 5 { stream.clone() } else { o.into_bytes() }));
-    let start = std::time::Instant::now();
+    let before = crate::editing::DECODED.get();
     let e = editing(&bytes).unwrap();
     assert_eq!((e.data.as_slice(), e.intact), (&b"hello"[..], false));
-    assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
+    // The content hashed, and the one stream that went past it.
+    let decoded = crate::editing::DECODED.get() - before;
+    assert!(decoded <= (crate::editing::MAX_HASHED + (1 << 20)) as u64, "decoded {decoded} bytes");
 }
 
 #[test]
@@ -236,4 +231,183 @@ fn a_file_name_written_as_utf16_is_found() {
         let e = editing(&raw_pdf(&objects)).unwrap_or_else(|| panic!("/{key}: not found"));
         assert_eq!(e.data, b"hello", "/{key}");
     }
+}
+
+#[test]
+fn an_editing_file_whose_data_cannot_be_resolved_is_still_listed() {
+    // No `EF` dictionary, an `EF` without `F` or `UF`, and an `F` naming no object.
+    for ef in ["", "/EF << >>", "/EF << /F 9 0 R >>"] {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+            "<< /Type /Pages /Kids [5 0 R] /Count 1 >>".to_string(),
+            "<< /Names [(a) 4 0 R] >>".to_string(),
+            format!("<< /Type /Filespec /UF ({EDITING_FILE}) {ef} >>"),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
+        ];
+        let opened = open_pdf(&raw_pdf(&objects), None).unwrap();
+        assert_eq!(opened.editing(), None, "{ef:?}");
+        assert!(opened.has_editing_file(), "{ef:?}");
+    }
+    // A name tree key naming it, with a file specification that names no object or isn't one.
+    for spec in ["9 0 R", "(not a file specification)"] {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+            format!("<< /Names [(a) 9 0 R ({EDITING_FILE}) {spec}] >>"),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
+        ];
+        let opened = open_pdf(&raw_pdf(&objects), None).unwrap();
+        assert_eq!(opened.editing(), None, "{spec}");
+        assert!(opened.has_editing_file(), "{spec}");
+    }
+    // The key written as an indirect string.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        "<< /Names [5 0 R 9 0 R] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
+        format!("({EDITING_FILE})"),
+    ];
+    assert!(open_pdf(&raw_pdf(&objects), None).unwrap().has_editing_file());
+    // A PDF without the editing file, and one with it.
+    assert!(!open_pdf(&export(&doc(), &PdfOptions::default()).unwrap(), None).unwrap().has_editing_file());
+    let opened = open_pdf(&pdf_with(Some(b"native"), false).bytes, None).unwrap();
+    assert!(opened.editing().is_some() && opened.has_editing_file());
+}
+
+#[test]
+fn an_editing_file_deep_in_the_name_tree_is_found() {
+    // Objects 4..=203 are a chain of 200 name tree nodes, each listing the next one; the editing
+    // file sits in the leaf (object 204), with its data or naming data that can't be resolved.
+    for ef in ["/EF << /F 206 0 R >>", "/EF << /F 999 0 R >>"] {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+            "<< /Type /Pages /Kids [207 0 R] /Count 1 >>".to_string(),
+            "<< /Kids [4 0 R] >>".to_string(),
+        ];
+        for node in 4..=203 {
+            objects.push(format!("<< /Kids [{} 0 R] >>", node + 1));
+        }
+        objects.push("<< /Names [(a) 205 0 R] >>".to_string());
+        objects.push(format!("<< /Type /Filespec /UF ({EDITING_FILE}) {ef} >>"));
+        objects.push("<< /Length 5 >>\nstream\nhello\nendstream".to_string());
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string());
+        let opened = open_pdf(&raw_pdf(&objects), None).unwrap();
+        assert!(opened.has_editing_file(), "{ef}");
+        let data = opened.editing().map(|e| e.data);
+        assert_eq!(data.as_deref(), ef.contains("206").then_some(&b"hello"[..]), "{ef}");
+    }
+    // A name tree with more nodes than are searched may list it.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        format!("<< /Kids [{}] >>", "<< /Names [] >> ".repeat(70_000)),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
+    ];
+    let opened = open_pdf(&raw_pdf(&objects), None).unwrap();
+    assert_eq!(opened.editing(), None);
+    assert!(opened.has_editing_file() && opened.editing_search_cut());
+    // One that lists a readable editing file before the nodes left unsearched and another after
+    // them: the first is read, and the search reads as cut short.
+    let leaf = |stream: u32| format!("<< /Names [({EDITING_FILE}) << /Type /Filespec /UF ({EDITING_FILE}) /EF << /F {stream} 0 R >> >>] >>");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [8 0 R] /Count 1 >>".to_string(),
+        format!("<< /Kids [4 0 R {}5 0 R] >>", "<< /Names [] >> ".repeat(70_000)),
+        leaf(6),
+        leaf(7),
+        "<< /Length 5 >>\nstream\nfirst\nendstream".to_string(),
+        "<< /Length 6 >>\nstream\nsecond\nendstream".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
+    ];
+    let opened = open_pdf(&raw_pdf(&objects), None).unwrap();
+    assert_eq!(opened.editing().map(|e| e.data).as_deref(), Some(&b"first"[..]));
+    assert!(opened.has_editing_file() && opened.editing_search_cut());
+    // The same, with the nodes past the limit in a subtree after the one holding the first.
+    let mut objects = objects;
+    objects[2] = format!("<< /Kids [4 0 R << /Kids [{}5 0 R] >>] >>", "<< /Names [] >> ".repeat(70_000));
+    let opened = open_pdf(&raw_pdf(&objects), None).unwrap();
+    assert_eq!(opened.editing().map(|e| e.data).as_deref(), Some(&b"first"[..]));
+    assert!(opened.has_editing_file() && opened.editing_search_cut());
+    // A tree searched to its end.
+    let opened = open_pdf(&pdf_with(Some(b"native"), false).bytes, None).unwrap();
+    assert!(opened.editing().is_some() && !opened.editing_search_cut());
+}
+
+/// A one-page PDF whose only attachment is named `name`, its data the stream with the dictionary
+/// entries `entries` and the data `data`. The page draws a square.
+fn attachment_pdf(name: &str, entries: &str, data: &[u8]) -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [6 0 R] /Count 1 >>".to_string(),
+        "<< /Names [(a) 4 0 R] >>".to_string(),
+        format!("<< /Type /Filespec /UF ({name}) /EF << /F 5 0 R >> >>"),
+        String::new(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 7 0 R >>".to_string(),
+        "<< /Length 20 >>\nstream\n10 10 50 50 re f\n   \nendstream".to_string(),
+    ];
+    let mut stream = format!("<< /Length {} {entries} >>\nstream\n", data.len()).into_bytes();
+    stream.extend_from_slice(data);
+    stream.extend_from_slice(b"\nendstream");
+    raw_pdf_bytes(objects.into_iter().enumerate().map(|(i, o)| if i == 4 { stream.clone() } else { o.into_bytes() }))
+}
+
+#[test]
+fn editing_data_past_256_mb_reopens() {
+    use std::io::Write;
+    // One byte past the most any other stream may decode to.
+    let size = crate::streams::MAX_DECODED + 1;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let chunk = vec![b'v'; 1 << 20];
+    for _ in 0..size >> 20 {
+        z.write_all(&chunk).unwrap();
+    }
+    z.write_all(b"v").unwrap();
+    let packed = z.finish().unwrap();
+    let flate = |params: &str| format!("/Type /EmbeddedFile /Filter /FlateDecode {params}");
+    // The size declared, or none: the data comes back whole, and the page still imports.
+    for params in [format!("/Params << /Size {size} >>"), String::new()] {
+        let bytes = attachment_pdf(EDITING_FILE, &flate(&params), &packed);
+        let e = open_pdf(&bytes, None).unwrap_or_else(|e| panic!("{params:?}: {e}")).editing().unwrap();
+        assert!(e.intact && e.data.len() == size && e.data.iter().all(|&b| b == b'v'), "{params:?}: {} bytes", e.data.len());
+        let imported = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(imported.native.map(|e| e.data.len()), Some(size), "{params:?}");
+        assert_eq!(imported.document.artboards.len(), 1, "{params:?}");
+    }
+    // A declared size it decodes past (and past 256 MB): the file opens, without the editing data.
+    let opened = open_pdf(&attachment_pdf(EDITING_FILE, &flate("/Params << /Size 10 >>"), &packed), None).unwrap();
+    assert!(opened.has_editing_file());
+    assert_eq!(opened.editing().map(|e| e.data.len()), Some(0));
+    // Another attachment as large is still refused.
+    let other = open_pdf(&attachment_pdf("other.bin", &flate(""), &packed), None).map(|_| ()).unwrap_err().to_string();
+    assert!(other.contains("a stream in it (object 5) would decode to more than 256 MB"), "{other}");
+    // Editing data in a stream that may be content (no `/Type /EmbeddedFile`) is looked at as
+    // content is, within the ordinary limit.
+    let content = open_pdf(&attachment_pdf(EDITING_FILE, "/Filter /FlateDecode", &packed), None).map(|_| ()).unwrap_err().to_string();
+    assert!(content.contains("its editing data (object 5) would decode to more than 256 MB"), "{content}");
+}
+
+#[test]
+fn editing_data_with_decode_parameters_is_read_through_them() {
+    use std::io::Write;
+    // Two PNG rows of one byte, each after its filter type (None).
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&[0, b'h', 0, b'i']).unwrap();
+    let entries = "/Type /EmbeddedFile /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1 >>";
+    let e = open_pdf(&attachment_pdf(EDITING_FILE, entries, &z.finish().unwrap()), None).unwrap().editing().unwrap();
+    assert_eq!(e.data, b"hi");
+}
+
+#[test]
+fn editing_data_the_reader_cannot_decode_is_named() {
+    let bytes = attachment_pdf(EDITING_FILE, "/Type /EmbeddedFile /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 0 >>", b"x");
+    let e = open_pdf(&bytes, None).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("its editing data (object 5) has decode parameters that can't be applied"), "{e}");
+}
+
+#[test]
+fn the_writer_embeds_editing_data_past_256_mb_up_to_what_the_reader_reads_back() {
+    let most = crate::streams::MAX_EDITING_DECODED;
+    assert!(crate::editing::fits(crate::streams::MAX_DECODED + 1));
+    assert!(crate::editing::fits(most) && !crate::editing::fits(most + 1));
 }

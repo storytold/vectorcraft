@@ -100,8 +100,8 @@ fn saves_for_older_versions() {
 fn an_older_version_is_pretty_only_when_its_own_json_fits() {
     // One path whose anchors fit the pretty size limit in the current version but not as
     // version 1 writes them (both handles of every anchor as `{x, y}` maps).
-    use vectorcraft_geom::Point;
-    use vectorcraft_geom::path::{PathData, SubPath};
+    use craft_geom::Point;
+    use craft_geom::path::{PathData, SubPath};
     let path_doc = |anchors: usize| {
         let mut b = vectorcraft_testkit::fixtures::DocBuilder::new(1000.0, 1000.0);
         let points: Vec<Point> = (0..anchors).map(|j| Point::new(j as f64, (j % 2) as f64)).collect();
@@ -122,13 +122,24 @@ fn an_older_version_is_pretty_only_when_its_own_json_fits() {
 }
 
 #[test]
-fn preview_is_at_most_256_pixels() {
+fn preview_is_at_most_1024_pixels() {
     let mut s = session();
     let bytes = saved(&mut s, json!({"preview": true, "compress": true}));
     let png = vectorcraft_format::preview(&bytes).expect("a preview");
-    let img = image::load_from_memory(&png).unwrap();
-    assert_eq!((img.width(), img.height()), (256, 128), "the 400×200 artboard fitted into 256 px");
+    let img = craft_image_codecs::decode(&png).unwrap();
+    assert_eq!(img.dimensions(), (1024, 512), "the 400×200 artboard fitted into 1024 px");
     assert!(vectorcraft_format::preview(&saved(&mut s, json!({}))).is_none(), "off by default");
+}
+
+#[test]
+fn preview_is_compressed_at_the_fast_effort() {
+    let mut s = session();
+    let png = vectorcraft_format::preview(&saved(&mut s, json!({"preview": true}))).expect("a preview");
+    let drawn = vectorcraft_render::encode::first_artboard(&s.doc().unwrap().doc, vectorcraft_format::PREVIEW_SIDE).unwrap();
+    let fast = drawn.to_png_with(craft_image_codecs::PngCompression::Fast).unwrap();
+    assert_ne!(fast, drawn.to_png().unwrap(), "the fast effort writes other bytes than the default one");
+    assert_eq!(png, fast);
+    assert_eq!(craft_image_codecs::decode(&png).unwrap().to_rgba8(), drawn.to_straight(), "the same pixels");
 }
 
 #[test]
@@ -154,7 +165,41 @@ fn saving_writes_through_a_temporary_file() {
 fn unused_images_are_left_out_of_saves() {
     let mut s = session();
     let mut png = vec![];
-    image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = (image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]))).into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| png.extend_from_slice(&__b))
+    }
+    .unwrap();
     let r = s.execute("file.place", &json!({"name": "a.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
     let id = r["ids"][0].as_u64().unwrap();
     assert_eq!(json_of(&saved(&mut s, json!({})))["images"].as_object().unwrap().len(), 1);
@@ -191,8 +236,8 @@ fn newer_keys_and_legacy_profiles_survive_open_and_save() {
 /// again it is a document of the current version, and saved for an older file version it is version 1 again.
 #[test]
 fn a_version_1_documents_twist_turns_as_it_was_saved() {
+    use craft_geom::{PathData, Point, Rect, SubPath};
     use vectorcraft_doc::{Appearance, Document, Effect, Node};
-    use vectorcraft_geom::{PathData, Point, Rect, SubPath};
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let id = d.alloc_id();

@@ -1,6 +1,6 @@
+use craft_geom::{Affine, BezPath, Point, Shape};
 use serde_json::json;
 use vectorcraft_doc::{Document, FillLayer, NodeId, StrokeLayer};
-use vectorcraft_geom::{Affine, BezPath, Point, Shape};
 
 use super::*;
 
@@ -461,7 +461,7 @@ fn a_masked_members_fill_and_stroke_faces_go_in_one_order() {
     };
     let cover = Node::path(
         NodeId(900),
-        vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)),
+        craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)),
         Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
     );
     let mut masked = member.clone();
@@ -587,6 +587,30 @@ fn drawn_face_bounds(f: &Node) -> Rect {
     }
 }
 
+/// Under a colored light, an Inflate in a solid color with a graphic on its front lies over an
+/// underlay of its faces, the faces that carry parts of the graphic included.
+#[test]
+fn a_colored_inflate_with_a_graphic_lies_over_an_underlay_of_its_faces() {
+    let mut d = Document::new(1000.0, 1000.0);
+    let mark = Node::path(
+        NodeId(0),
+        craft_geom::shapes::rectangle(Rect::new(500.0, 500.0, 510.0, 510.0)),
+        Appearance::basic(Paint::solid(BLUE), Paint::None, 0.0),
+    );
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut n = Node::path(NodeId(7), square, Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
+    let p = json!({"rotationX": -20, "rotationY": -30, "rotationZ": 0, "lights": [{"color": "#ff8080"}], "graphics": [{"symbol": "Mark", "scale": 300.0}]});
+    n.appearance.effects.push(fx(INFLATE, p));
+    let art = solid_art_in(Some(&d), &n).unwrap();
+    let order = art.children().unwrap()[0].children().unwrap();
+    let faces: Vec<Arc<Node>> = order.iter().flat_map(unsealed).collect();
+    assert!(faces.len() > order.len(), "the faces lie over an underlay");
+    let carrying = faces.iter().filter(|f| matches!(f.kind, NodeKind::Group { clip: false, .. })).count();
+    assert!(carrying > 0, "faces carry parts of the graphic");
+    assert!(order.iter().all(|run| !Arc::ptr_eq(&unsealed(run)[0], run)), "every face is in a sealed run");
+}
+
 /// Under a light that is not white, a solid-color fill and a solid-color stroke, plain, dashed or
 /// with a width profile, draw their faces in one order, the faces of both solids in the order of
 /// their depths where they overlap, in Inflate and in Extrude & Bevel, with and without perspective
@@ -644,7 +668,7 @@ fn colored_solid_fills_and_strokes_share_face_depth_order() {
                 if id == INFLATE && *style == "plain" {
                     let cover = Node::path(
                         NodeId(900),
-                        vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)),
+                        craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)),
                         Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
                     );
                     let mut masked = n.clone();
@@ -770,11 +794,15 @@ fn a_stroke_face_through_a_fill_wall_is_cut_where_their_depths_meet() {
         illumination: [1.0; 3],
         normal,
         rgb_gradient: None,
+        highlight: None,
         outline: None,
         side: true,
         away: false,
         end: None,
+        surface: None,
+        membrane: None,
         plane: Some(DepthPlane { normal, offset, center: Point::ZERO, eye: None }),
+        cell: None,
     };
     let wall = facet(0.0, [0.0, 0.0, 1.0], 0.0);
     // z = x - 8: behind the wall left of x = 8, in front of it right of it.
@@ -880,10 +908,11 @@ fn local_order_puts_overlapping_fill_walls_and_stroke_faces_in_depth_order() {
         .map(|f| Placed { paints: if f.paints == Paints::Other { Paints::Stroke } else { f.paints }, outline: vec![], plane: None, ..*f })
         .collect();
     assert_eq!(draw_order(&covering, false), [2, 1, 0, 3]);
-    // Another shape's stroke, and a stroke face at the same depth where they overlap, move nothing.
+    // Another shape's stroke is ordered by the depth where it overlaps the fill.
     let other_shape: Vec<Placed> =
         faces[..3].iter().map(|f| Placed { member: usize::from(f.paints == Paints::Other), outline: f.outline.clone(), ..*f }).collect();
-    assert_eq!(draw_order(&other_shape, true), [2, 1, 0]);
+    assert_eq!(draw_order(&other_shape, true), [2, 0, 1]);
+    // A stroke face at the same depth where they overlap leaves the order as given.
     let level = [at(5.0, 0.0, 0.0, Paints::Fill), at(2.0, 5.0, 0.0, Paints::Other)];
     assert_eq!(draw_order(&level, true), [1, 0]);
     // A stroke face moved after its fill's wall does not pass a nearer face of another shape that
@@ -896,20 +925,22 @@ fn local_order_puts_overlapping_fill_walls_and_stroke_faces_in_depth_order() {
     // it, 2 the other stroke's face in front.
     let both = [at(3.0, 0.0, 0.0, Paints::Fill), at(3.0, 0.0, -1.0, Paints::Stroke), at(2.0, 5.0, 1.0, Paints::Other)];
     assert_eq!(draw_order(&both, true), [0, 1, 2]);
-    // Faces of a shape's strokes go in the order of their depths where they overlap too, with no
-    // fill face among them: 1 is nearer than 0 there, though sorted before it.
+    // The same depth rule applies without a fill and to an entirely fill-only shape:
+    // 1 is nearer than 0 where they overlap, though sorted before it.
     for (case, (back, front)) in
-        [(Paints::Other, Paints::Other), (Paints::Stroke, Paints::Other), (Paints::Stroke, Paints::Stroke)].into_iter().enumerate()
+        [(Paints::Other, Paints::Other), (Paints::Stroke, Paints::Other), (Paints::Stroke, Paints::Stroke), (Paints::Fill, Paints::Fill)]
+            .into_iter()
+            .enumerate()
     {
-        let strokes = [at(5.0, 0.0, 0.0, back), at(2.0, 5.0, 1.0, front)];
-        assert_eq!(draw_order(&strokes, true), [0, 1], "case {case}");
+        let walls = [at(5.0, 0.0, 0.0, back), at(2.0, 5.0, 1.0, front)];
+        assert_eq!(draw_order(&walls, true), [0, 1], "case {case}");
     }
 }
 
-/// A cycle of overlapping stroke faces is broken at the face that comes first by depth, and a cap
-/// drawn last stays after every wall: 0 at x 0 to 10, flat at z 0; 1 at x 4 to 14, z = x - 8; 2 at
-/// x 8 to 18, flat at z 1. Where they overlap, 0 is nearer than 1, 1 nearer than 2 and 2 nearer
-/// than 0. 3 is the cap.
+/// A cycle of overlapping stroke faces is broken at its own face that comes first by depth, and a
+/// cap drawn last stays after every wall: 0 at x 0 to 10, flat at z 0; 1 at x 4 to 14, z = x - 8;
+/// 2 at x 8 to 18, flat at z 1. Where they overlap, 0 is nearer than 1, 1 nearer than 2 and 2
+/// nearer than 0. 3 is the cap.
 #[test]
 fn a_depth_cycle_keeps_the_cap_last() {
     let square = |x: f64| vec![Point::new(x, 0.0), Point::new(x + 10.0, 0.0), Point::new(x + 10.0, 10.0), Point::new(x, 10.0)];
@@ -935,6 +966,450 @@ fn a_depth_cycle_keeps_the_cap_last() {
     };
     let faces = [at(1.0, 0.0, [0.0, 0.0, 1.0], 0.0), at(2.0, 4.0, [-1.0, 0.0, 1.0], -8.0), at(3.0, 8.0, [0.0, 0.0, 1.0], 1.0), cap];
     assert_eq!(draw_order(&faces, true), [0, 2, 1, 3]);
+}
+
+/// A face that lies in front of a face of a cycle, without being part of the cycle, waits for that
+/// face. 0, 1 and 2 overlap in a cycle (as in `a_depth_cycle_keeps_the_cap_last`); 3, at x 16 to
+/// 26 and flat at z 2, is nearer than 2 where they overlap, but its center is the farthest of all,
+/// so it comes first by depth. The cycle is broken at 0, its first face by depth, and 3 follows 2.
+/// Breaking it at the first face by depth of all the faces left drew 3 first, under 2.
+#[test]
+fn a_face_in_front_of_a_cycle_waits_for_it() {
+    let square = |x: f64| vec![Point::new(x, 0.0), Point::new(x + 10.0, 0.0), Point::new(x + 10.0, 10.0), Point::new(x, 10.0)];
+    let at = |depth: f64, x: f64, normal: [f64; 3], offset: f64| Placed {
+        depth,
+        side: true,
+        away: false,
+        bounds: Rect::new(x, 0.0, x + 10.0, 10.0),
+        member: 0,
+        paints: Paints::Other,
+        outline: square(x),
+        plane: Some(DepthPlane { normal, offset, center: Point::ZERO, eye: None }),
+    };
+    let flat = [0.0, 0.0, 1.0];
+    let walls = || [at(1.0, 0.0, flat, 0.0), at(2.0, 4.0, [-1.0, 0.0, 1.0], -8.0), at(3.0, 8.0, flat, 1.0), at(-5.0, 16.0, flat, 2.0)];
+    assert_eq!(draw_order(&walls(), true), [0, 2, 3, 1]);
+    // With the cap of `a_depth_cycle_keeps_the_cap_last` as well, it still goes last.
+    let cap =
+        Placed { depth: f64::MAX, side: false, bounds: Rect::new(0.0, 0.0, 26.0, 10.0), outline: vec![], plane: None, ..at(0.0, 0.0, flat, 0.0) };
+    let capped: Vec<Placed> = walls().into_iter().chain([cap]).collect();
+    assert_eq!(draw_order(&capped, true), [0, 2, 3, 1, 4]);
+}
+
+/// `order` with the pairs `before` (each first face drawn before the second) in their own order
+/// ([`drawn_in_pairs_order`]), within `room` steps of looking for rings, and the steps taken; the
+/// faces of `last` are drawn last.
+fn in_pairs_order(order: &[usize], before: &[(usize, usize)], last: &[usize], room: usize) -> (Vec<usize>, usize) {
+    let n = order.len();
+    let mut position = vec![0; n];
+    for (at, &k) in order.iter().enumerate() {
+        position[k] = at;
+    }
+    let last: Vec<bool> = (0..n).map(|k| last.contains(&k)).collect();
+    let mut left = room;
+    let drawn = drawn_in_pairs_order(order.to_vec(), &position, &last, narrow(before), &mut left);
+    (drawn, room - left)
+}
+
+/// What [`drawn_in_pairs_order`] is to give with room enough, worked out plainly: at every stop
+/// the faces behind the first face left are followed afresh, with nothing kept and no face taken
+/// out of a list.
+fn in_pairs_order_plainly(order: &[usize], before: &[(usize, usize)], last: &[usize]) -> Vec<usize> {
+    /// The first group completed behind `face`, among the faces `open`: its faces, or `None` while
+    /// its group goes on. `earlier` lists the faces before each face, lowest first.
+    fn group(face: usize, open: &[bool], earlier: &[Vec<usize>], reached: &mut Vec<usize>, low: &mut Vec<usize>) -> Option<Vec<usize>> {
+        let place = reached.len();
+        reached.push(face);
+        low.push(place);
+        for &e in earlier[face].iter().filter(|&&e| open[e]) {
+            match reached.iter().position(|&f| f == e) {
+                Some(at) => low[place] = low[place].min(at),
+                None => {
+                    let found = group(e, open, earlier, reached, low);
+                    if found.is_some() {
+                        return found;
+                    }
+                    low[place] = low[place].min(low[reached.iter().position(|&f| f == e).unwrap()]);
+                }
+            }
+        }
+        (low[place] == place).then(|| reached[place..].to_vec())
+    }
+    let n = order.len();
+    let mut at = vec![0; n];
+    for (place, &k) in order.iter().enumerate() {
+        at[k] = place;
+    }
+    let mut earlier = vec![vec![]; n];
+    for &(first, then) in before {
+        earlier[then].push(first);
+    }
+    earlier.iter_mut().for_each(|list| list.sort_unstable());
+    let mut drawn = vec![false; n];
+    let mut out: Vec<usize> = vec![];
+    while out.len() < n {
+        let left: Vec<usize> = order.iter().copied().filter(|&k| !drawn[k]).collect();
+        let limit = left.iter().find(|k| last.contains(k)).map_or(usize::MAX, |&k| at[k]);
+        let waits = |k: usize| earlier[k].iter().any(|&e| !drawn[e]);
+        let next = match left.iter().copied().find(|&k| at[k] < limit && !waits(k)) {
+            Some(ready) => ready,
+            None if at[left[0]] >= limit => left[0],
+            None => {
+                let open: Vec<bool> = (0..n).map(|k| !drawn[k] && at[k] < limit).collect();
+                let found = group(left[0], &open, &earlier, &mut vec![], &mut vec![]).unwrap();
+                found.into_iter().min_by_key(|&k| at[k]).unwrap()
+            }
+        };
+        drawn[next] = true;
+        out.push(next);
+    }
+    out
+}
+
+/// `pairs` as [`drawn_in_pairs_order`] takes them.
+fn narrow(pairs: &[(usize, usize)]) -> Vec<(u32, u32)> {
+    pairs.iter().map(|&(first, then)| (first as u32, then as u32)).collect()
+}
+
+/// The pairs of `before` that `drawn` draws the wrong way round.
+fn broken(drawn: &[usize], before: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut at = vec![0; drawn.len()];
+    for (place, &k) in drawn.iter().enumerate() {
+        at[k] = place;
+    }
+    before.iter().copied().filter(|&(first, then)| at[first] > at[then]).collect()
+}
+
+/// After a ring's face is released, the faces left are looked at afresh: they may be a smaller
+/// ring and faces in none. Two rings share face 1: 0 before 1 before 4 before 0, and 1 before 2
+/// before 3 before 1. By depth the order is 3, 2, 0, 4, 1. The five wait for no other face, so the
+/// first stop releases 3, the first of them by depth. That leaves the one ring 0, 1, 4 and face
+/// 2, which only waits for 1: 0 is released, and 2 follows 1. Only pairs of a ring are drawn the
+/// wrong way round. Taking the first face left by depth at each stop drew 2 before 1 as well.
+#[test]
+fn the_faces_left_are_looked_at_afresh_after_each_face_released() {
+    let before = [(0, 1), (1, 4), (4, 0), (1, 2), (2, 3), (3, 1)];
+    let (drawn, _) = in_pairs_order(&[3, 2, 0, 4, 1], &before, &[], usize::MAX);
+    assert_eq!(drawn, [3, 0, 1, 2, 4]);
+    assert_eq!(broken(&drawn, &before), [(4, 0), (2, 3)]);
+    assert_eq!(broken(&in_pairs_order(&[3, 2, 0, 4, 1], &before, &[], 0).0, &before), [(4, 0), (1, 2), (2, 3)]);
+}
+
+/// A ring is the one behind the first face left by depth that waits for no face outside it: 0
+/// comes first by depth and waits for the ring 1, 2, 3, which waits for the ring 4, 5, 6. The far
+/// ring is broken first (at 4) and drawn, then the near one (at 1), and 0 follows 1; one pair of
+/// each ring is drawn the wrong way round, and no pair between them. Taking the first face left by
+/// depth drew 0 first, under 1.
+#[test]
+fn the_ring_released_waits_for_no_face_outside_it() {
+    let before = [(1, 0), (1, 2), (2, 3), (3, 1), (4, 1), (4, 5), (5, 6), (6, 4)];
+    let (drawn, _) = in_pairs_order(&[0, 1, 2, 3, 4, 5, 6], &before, &[], usize::MAX);
+    assert_eq!(drawn, [4, 5, 6, 1, 0, 2, 3]);
+    assert_eq!(broken(&drawn, &before), [(3, 1), (6, 4)]);
+    assert_eq!(broken(&in_pairs_order(&[0, 1, 2, 3, 4, 5, 6], &before, &[], 0).0, &before), [(1, 0), (3, 1), (4, 1), (6, 4)]);
+}
+
+/// A ring is looked for among the faces that come before the next face drawn last: 1 comes first
+/// by depth and waits for 4, a face of the ring 2, 3, 4, and for 0, which is drawn last. 0 waits
+/// for no face, so it is a group of its own behind 1, but no face before it by depth can wait for
+/// it. The ring gives up 2, and 1 follows 4; the pair of 1 and 0 cannot be kept. Stopping at 0
+/// drew 1 first, under 4.
+#[test]
+fn a_ring_is_looked_for_before_the_next_face_drawn_last() {
+    let before = [(2, 3), (3, 4), (4, 2), (4, 1), (0, 1)];
+    let (drawn, _) = in_pairs_order(&[1, 2, 3, 4, 0], &before, &[0], usize::MAX);
+    assert_eq!(drawn, [2, 3, 4, 1, 0]);
+    assert_eq!(broken(&drawn, &before), [(4, 2), (0, 1)]);
+    assert_eq!(broken(&in_pairs_order(&[1, 2, 3, 4, 0], &before, &[0], 0).0, &before), [(4, 2), (4, 1), (0, 1)]);
+    // A face that waits only for a face after the one drawn last goes before the faces that wait
+    // for it: 0 waits for 1, 1 for 3, and 2 is drawn last.
+    let before = [(1, 0), (3, 1)];
+    assert_eq!(in_pairs_order(&[0, 1, 2, 3], &before, &[2], usize::MAX).0, [1, 0, 2, 3]);
+    assert_eq!(in_pairs_order(&[0, 1, 2, 3], &before, &[2], 0).0, [0, 1, 2, 3]);
+}
+
+/// Looking for rings is counted, and past the room given the first face not drawn yet goes next,
+/// as before rings were looked for: the pairs of `a_face_in_front_of_a_cycle_waits_for_it`. A
+/// face drawn last keeps every face before it by depth before it, ring or not. An order and
+/// places in it that do not agree (an order that is not each face once), or a pair of a face that
+/// is not in them, give the order back.
+#[test]
+fn breaking_rings_stops_at_its_room() {
+    let before = [(1, 0), (0, 2), (2, 1), (2, 3)];
+    let order = [3, 0, 1, 2];
+    let (drawn, steps) = in_pairs_order(&order, &before, &[], usize::MAX);
+    assert_eq!(drawn, [0, 2, 3, 1]);
+    // The faces and pairs behind 3.
+    assert!((4..=16).contains(&steps), "{steps} steps");
+    assert_eq!(in_pairs_order(&order, &before, &[], steps), (vec![0, 2, 3, 1], steps));
+    for room in [0, 1, steps - 1] {
+        let (drawn, taken) = in_pairs_order(&order, &before, &[], room);
+        assert_eq!(drawn, [3, 0, 2, 1], "{room}");
+        assert!(taken <= room, "{room}");
+    }
+    // 0 is drawn last: 3, before it by depth, goes before it, and the ring's other faces after.
+    assert_eq!(in_pairs_order(&order, &before, &[0], usize::MAX).0, [3, 0, 2, 1]);
+    // 2 is drawn last: every other face is before it by depth, so 3 and 1, which wait only for
+    // it, go when they come first of the faces behind the first face left, and 0 follows 1.
+    assert_eq!(in_pairs_order(&order, &before, &[2], usize::MAX).0, [3, 1, 0, 2]);
+    assert_eq!(in_pairs_order(&order, &before, &[2], 0).0, [3, 0, 1, 2]);
+    let mut room = usize::MAX;
+    let position = [1, 2, 3, 0];
+    assert_eq!(drawn_in_pairs_order(order.to_vec(), &position, &[false; 3], narrow(&before), &mut room), order);
+    assert_eq!(drawn_in_pairs_order(order.to_vec(), &position, &[false; 4], vec![(9, 0)], &mut room), order);
+    assert_eq!(drawn_in_pairs_order(order.to_vec(), &position, &[false; 4], vec![(0, 4)], &mut room), order);
+    assert_eq!(drawn_in_pairs_order(order[..3].to_vec(), &position, &[false; 4], narrow(&before), &mut room), order[..3]);
+    assert_eq!(drawn_in_pairs_order(order.to_vec(), &position[..3], &[false; 4], narrow(&before), &mut room), order);
+    assert_eq!(drawn_in_pairs_order(order.to_vec(), &[1, 2, 0, 3], &[false; 4], narrow(&before), &mut room), order);
+    assert_eq!(drawn_in_pairs_order(vec![0, 0, 1, 2], &[0, 2, 3, 0], &[false; 4], narrow(&before), &mut room), [0, 0, 1, 2]);
+    assert_eq!(drawn_in_pairs_order(vec![0, 1, 2, 4], &[0, 1, 2, 3], &[false; 4], narrow(&before), &mut room), [0, 1, 2, 4]);
+    assert_eq!(room, usize::MAX);
+}
+
+/// A first face left that waits only for the face drawn last goes next with no search: 1,000
+/// such faces before a ring cost nothing, and the ring behind them still has its room. Each face
+/// i < 1,000 waits for 1,004, which is drawn last; 1,000 to 1,003 are the pairs of
+/// `breaking_rings_stops_at_its_room`, where 1,003 comes first by depth and waits for the ring.
+#[test]
+fn a_face_that_waits_only_for_the_face_drawn_last_costs_no_search() {
+    let waiting = 1000usize;
+    let (r, last) = (waiting, waiting + 4);
+    let mut before: Vec<(usize, usize)> = (0..waiting).map(|f| (last, f)).collect();
+    before.extend([(r + 1, r), (r, r + 2), (r + 2, r + 1), (r + 2, r + 3)]);
+    let order: Vec<usize> = (0..waiting).chain([r + 3, r, r + 1, r + 2, last]).collect();
+    let (drawn, steps) = in_pairs_order(&order, &before, &[last], usize::MAX);
+    let expected: Vec<usize> = (0..waiting).chain([r, r + 2, r + 3, r + 1, last]).collect();
+    assert_eq!(drawn, expected);
+    assert!(steps < 20, "{steps} steps");
+    // The room the ring takes is enough, whatever waits before it.
+    assert_eq!(in_pairs_order(&order, &before, &[last], before.len().div_ceil(4).max(steps)).0, expected);
+}
+
+/// The lists of the faces before each face are made only when the room left is at least a
+/// quarter of the pairs: with less, no ring is looked for, however few steps the ring would take.
+/// A ring of three behind 3,000 faces in a chain (each before the next).
+#[test]
+fn the_lists_for_rings_are_made_only_with_room_for_a_quarter_of_the_pairs() {
+    let chain = 3000usize;
+    let r = chain;
+    let mut before: Vec<(usize, usize)> = (0..chain - 1).map(|f| (f, f + 1)).collect();
+    before.extend([(r + 1, r), (r, r + 2), (r + 2, r + 1), (r + 2, r + 3)]);
+    // As in `breaking_rings_stops_at_its_room`: 3 comes first by depth of the four and waits for
+    // the ring.
+    let order: Vec<usize> = (0..chain).chain([r + 3, r, r + 1, r + 2]).collect();
+    let (drawn, steps) = in_pairs_order(&order, &before, &[], usize::MAX);
+    assert_eq!(drawn[chain..], [r, r + 2, r + 3, r + 1]);
+    assert!(steps < 20, "{steps} steps");
+    let quarter = before.len().div_ceil(4);
+    let (drawn, steps) = in_pairs_order(&order, &before, &[], quarter - 1);
+    assert_eq!(drawn[chain..], [r + 3, r, r + 2, r + 1]);
+    assert_eq!(steps, 0);
+    assert_eq!(in_pairs_order(&order, &before, &[], quarter).0[chain..], [r, r + 2, r + 3, r + 1]);
+}
+
+/// A list of the faces before a face is read only when the room left holds it: with less, no
+/// entry of it is read, and the first face left goes next. Face 0 comes first by depth and waits
+/// for 1, which waits for 2,000 faces after it in `order`, each waiting for 1: a ring of 1 with
+/// each of them.
+#[test]
+fn a_list_longer_than_the_room_left_is_not_read() {
+    let wide = 2000usize;
+    let mut before = vec![(1, 0)];
+    before.extend((2..2 + wide).flat_map(|f| [(f, 1), (1, f)]));
+    let order: Vec<usize> = (0..2 + wide).collect();
+    // Room for the lists (a quarter of the pairs) but not for 1's list, and room for it.
+    // With too little room only 0's one-entry list is read; with room for both, 1's list as well.
+    for (room, want) in [(before.len().div_ceil(4), 1), (wide - 1, 1), (wide + 3, wide + 1)] {
+        super::LIST_ENTRIES_READ.with(|read| read.set(0));
+        let (drawn, taken) = in_pairs_order(&order, &before, &[], room);
+        let read = super::LIST_ENTRIES_READ.with(|read| read.get());
+        assert_eq!(read, want, "room {room}: {read} entries read, {taken} steps");
+        assert!(read <= taken && taken <= room, "room {room}: {read} entries read, {taken} steps");
+        assert_eq!(drawn.len(), order.len());
+    }
+}
+
+/// The steps of breaking rings are counted, not timed, and for rings of a few faces they are a
+/// few a face however the rings lie: apart, each with a face in front of it that comes first by
+/// depth; all behind one face, itself in a ring whose other faces come first in its list; and one
+/// behind the other. The search goes on from where it stopped, and a face drawn is dropped from
+/// a list the next time the list is looked at. A ring that is still a ring after it gives up a
+/// face is walked again, so a large ring can take about its pairs for each face it gives up, the
+/// square of its faces even when each waits for few others. With too little room the rings not
+/// reached are broken at the first face left by depth, as before.
+#[test]
+fn breaking_rings_takes_a_few_steps_a_face_but_for_a_ring_of_many_pairs() {
+    // Ring r: faces 4r, 4r + 1 and 4r + 2 in a ring, and 4r + 3 after 4r + 2.
+    let rings = 2000usize;
+    let mut before = vec![];
+    for r in 0..rings {
+        let f = 4 * r;
+        before.extend([(f + 1, f), (f, f + 2), (f + 2, f + 1), (f + 2, f + 3)]);
+    }
+    // By depth: every fourth face first, then the rings.
+    let order: Vec<usize> = (0..rings).map(|r| 4 * r + 3).chain((0..rings).flat_map(|r| [4 * r, 4 * r + 1, 4 * r + 2])).collect();
+    let (drawn, steps) = in_pairs_order(&order, &before, &[], usize::MAX);
+    assert_eq!(broken(&drawn, &before), (0..rings).map(|r| (4 * r + 1, 4 * r)).collect::<Vec<_>>());
+    assert!(steps <= 4 * order.len(), "{steps} steps for {rings} rings apart");
+    // With no room the fourth faces go first, under the faces they are in front of.
+    assert_eq!(broken(&in_pairs_order(&order, &before, &[], 0).0, &before).len(), 2 * rings);
+
+    // Face 0, first by depth, is in a ring with 1 and 2, which come first in its list, and after a
+    // face of each ring r: faces 3r + 3, 3r + 4 and 3r + 5.
+    let rings = 3000usize;
+    let mut before = vec![(1, 0), (0, 2), (2, 1)];
+    for r in 0..rings {
+        let f = 3 * r + 3;
+        before.extend([(f, f + 1), (f + 1, f + 2), (f + 2, f), (f, 0)]);
+    }
+    let order: Vec<usize> = (0..3 * rings + 3).collect();
+    let (drawn, steps) = in_pairs_order(&order, &before, &[], usize::MAX);
+    // One pair of each ring, face 0's among them, and no pair of face 0 with another ring's face.
+    assert_eq!(broken(&drawn, &before), [(1, 0)].into_iter().chain((0..rings).map(|r| (3 * r + 5, 3 * r + 3))).collect::<Vec<_>>());
+    assert!(steps <= 4 * order.len(), "{steps} steps for {rings} rings behind one face");
+    // The same with a face drawn last that every ring's first face waits for: it is passed over
+    // each time, and nothing after it in a list is looked at twice for that.
+    let cap = 3 * rings + 3;
+    let capped: Vec<(usize, usize)> = (0..rings).map(|r| (cap, 3 * r + 3)).chain(before.iter().copied()).collect();
+    let order: Vec<usize> = (0..=cap).collect();
+    let (drawn, steps) = in_pairs_order(&order, &capped, &[cap], usize::MAX);
+    assert_eq!(broken(&drawn, &capped).len(), 2 * rings + 1);
+    assert!(steps <= 5 * order.len(), "{steps} steps for {rings} rings behind one face, before a face drawn last");
+
+    // Ring r: faces 3r, 3r + 1 and 3r + 2, the first after the last face of ring r + 1.
+    let rings = 3000usize;
+    let mut before = vec![];
+    for r in 0..rings {
+        let f = 3 * r;
+        before.extend([(f, f + 1), (f + 1, f + 2), (f + 2, f)]);
+        if r + 1 < rings {
+            before.push((f + 5, f));
+        }
+    }
+    let order: Vec<usize> = (0..3 * rings).collect();
+    let (drawn, steps) = in_pairs_order(&order, &before, &[], usize::MAX);
+    // One pair of each ring, and no pair between rings.
+    assert_eq!(broken(&drawn, &before).len(), rings);
+    assert!(broken(&drawn, &before).iter().all(|&(first, then)| first / 3 == then / 3));
+    assert!(steps <= 4 * order.len(), "{steps} steps for {rings} rings one behind the other");
+    let (short, taken) = in_pairs_order(&order, &before, &[], steps / 2);
+    assert!(broken(&short, &before).len() > rings && taken <= steps / 2, "{} pairs, {taken} steps", broken(&short, &before).len());
+    assert_eq!(short.len(), order.len());
+
+    // One ring: each of 200 faces before the next 99.
+    let faces = 200usize;
+    let before: Vec<(usize, usize)> = (0..faces).flat_map(|f| (1..100).map(move |d| (f, (f + d) % faces))).collect();
+    let order: Vec<usize> = (0..faces).collect();
+    let (drawn, steps) = in_pairs_order(&order, &before, &[], usize::MAX);
+    assert_eq!(drawn, order);
+    // Each face it gives up walks the ring again, so it takes many times its pairs (the cost the
+    // docs name), but no more than about its pairs for each face.
+    assert!(steps < 2 * faces * before.len(), "{steps} steps for a ring of {} pairs", before.len());
+
+    // Pairs at random, about four a face: one large ring and faces around it.
+    let steps_of = |faces: usize| {
+        let mut next = numbers(faces as u64);
+        let before: Vec<(usize, usize)> = (0..2 * faces)
+            .map(|_| ((next() * faces as f64) as usize, (next() * faces as f64) as usize))
+            .filter(|(first, then)| first != then)
+            .collect();
+        let order: Vec<usize> = (0..faces).collect();
+        let (drawn, steps) = in_pairs_order(&order, &before, &[], usize::MAX);
+        assert_eq!(drawn.len(), faces);
+        steps
+    };
+    // No more than the square of the faces.
+    let (few, more) = (steps_of(800), steps_of(1600));
+    assert!(few < 800 * 800 && more < 1600 * 1600, "{few} steps for 800 faces, {more} for 1,600");
+}
+
+/// Numbers from 0 to 1 that are the same on every run.
+fn numbers(mut seed: u64) -> impl FnMut() -> f64 {
+    move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// A ring gives up its own face that comes first by depth, which draws no more pairs the wrong
+/// way round than taking the first face left by depth, ring or not, as before: on 6,000 sets of
+/// pairs at random (4 to 30 faces, sparse and dense, agreeing with the depths mostly or half the
+/// time, the pairs in any order and some twice, with up to four faces drawn last) none has more, and they have fewer in all. Every face
+/// is drawn once, a face drawn last follows every face before it by depth, and the order of every
+/// set is the one that looking afresh at every stop gives. One of them is a
+/// set where the ring's face that waits for the fewest faces drew 4 pairs wrong against 3.
+#[test]
+fn breaking_a_ring_draws_no_more_pairs_wrong_than_the_first_face_by_depth() {
+    let order = [3, 6, 4, 1, 0, 2, 5];
+    let before = [
+        (1, 0),
+        (2, 0),
+        (0, 3),
+        (0, 4),
+        (5, 0),
+        (6, 0),
+        (1, 2),
+        (1, 3),
+        (4, 1),
+        (5, 1),
+        (4, 2),
+        (5, 2),
+        (6, 2),
+        (3, 4),
+        (3, 6),
+        (5, 4),
+        (6, 4),
+        (5, 6),
+    ];
+    assert_eq!(broken(&in_pairs_order(&order, &before, &[], 0).0, &before).len(), 3);
+    assert_eq!(broken(&in_pairs_order(&order, &before, &[], usize::MAX).0, &before).len(), 3);
+
+    let mut next = numbers(7023);
+    let (mut with_rings, mut without, mut fewer) = (0usize, 0usize, 0usize);
+    for set in 0..6000 {
+        let n = 4 + (next() * 27.0) as usize;
+        let (dense, agrees) = (0.05 + 0.8 * next() * next(), if set % 2 == 0 { 0.5 } else { 0.85 });
+        // The order by depth: the faces shuffled.
+        let mut order: Vec<usize> = (0..n).collect();
+        for k in (1..n).rev() {
+            order.swap(k, (next() * (k + 1) as f64) as usize);
+        }
+        let mut before = vec![];
+        for a in 0..n {
+            for b in a + 1..n {
+                if next() < dense {
+                    before.push(if next() < agrees { (order[a], order[b]) } else { (order[b], order[a]) });
+                }
+            }
+        }
+        // The pairs in any order, and in every fifth set some of them twice.
+        for k in (1..before.len()).rev() {
+            before.swap(k, (next() * (k + 1) as f64) as usize);
+        }
+        if set % 5 == 0 {
+            let again: Vec<(usize, usize)> = before.iter().copied().filter(|_| next() < 0.3).collect();
+            before.extend(again);
+        }
+        // No face drawn last, or up to four.
+        let last: Vec<usize> = (0..set % 5).map(|_| order[(next() * n as f64) as usize]).collect();
+        let (drawn, _) = in_pairs_order(&order, &before, &last, usize::MAX);
+        // Keeping the search from stop to stop gives what looking afresh at every stop gives.
+        assert_eq!(drawn, in_pairs_order_plainly(&order, &before, &last), "set {set}: {order:?} {before:?} {last:?}");
+        let (plainly, _) = in_pairs_order(&order, &before, &last, 0);
+        let mut once = drawn.clone();
+        once.sort_unstable();
+        assert_eq!(once, (0..n).collect::<Vec<_>>(), "set {set}");
+        for &cap in &last {
+            let (at, place) = (order.iter().position(|&f| f == cap).unwrap(), drawn.iter().position(|&f| f == cap).unwrap());
+            assert!(order[..at].iter().all(|f| drawn[..place].contains(f)), "set {set}");
+        }
+        let (rings, plain) = (broken(&drawn, &before).len(), broken(&plainly, &before).len());
+        assert!(rings <= plain, "set {set}: {rings} pairs wrong, {plain} with the first face by depth; {order:?} {before:?} {last:?}");
+        with_rings += rings;
+        without += plain;
+        fewer += usize::from(rings < plain);
+    }
+    assert!(fewer > 500 && with_rings < without, "{with_rings} pairs wrong, {without} with the first face by depth, fewer in {fewer} sets");
 }
 
 /// The order keeps depths except where a shape's fill wall turned toward the viewer overlaps a
@@ -1033,7 +1508,7 @@ fn a_stroke_past_the_limits_is_left_out() {
             Point::new(20_000.0 + r * c, 20_000.0 + r * s)
         })
         .collect();
-    let path = PathData::single(vectorcraft_geom::SubPath::polyline(&points, true));
+    let path = PathData::single(craft_geom::SubPath::polyline(&points, true));
     for id in [EXTRUDE, INFLATE] {
         let mut n = Node::path(NodeId(1), path.clone(), Appearance::basic(Paint::solid(RED), Paint::solid(BLUE), 2.0));
         n.appearance.effects.push(fx(id, json!({})));
@@ -1082,7 +1557,8 @@ fn geometry_builds(check: impl FnOnce() -> Result<(), String>) -> (usize, Result
 
 /// The check builds each solid the effect draws once, about the bounds it draws it about: one for
 /// a fill and one for each stroke, on an object, on a group's members and on an appearance item,
-/// with the shadow on or off.
+/// with the shadow on or off. With the shadow on, the shadow is cast from the faces those builds
+/// kept, so no solid is built again for it.
 #[test]
 fn the_check_builds_each_drawn_solid_once() {
     for id in [EXTRUDE, CLASSIC_EXTRUDE, INFLATE] {
@@ -1098,6 +1574,11 @@ fn the_check_builds_each_drawn_solid_once() {
         assert_eq!(geometry_builds(|| validate_three_d_at(&n, id, &json!({}), (Some(0), 0))), (1, Ok(())), "{id}: on the fill");
         let shadow = json!({"shadow": true});
         assert_eq!(geometry_builds(|| validate_solid(&n, id, &shadow)), (2, Ok(())), "{id}: with the shadow on");
+        let mut other = square_node();
+        other.id = NodeId(2);
+        let g = Node::group(NodeId(9999), vec![Arc::new(square_node()), Arc::new(other)]);
+        assert_eq!(geometry_builds(|| validate_solid(&g, id, &shadow)), (4, Ok(())), "{id}: a group with the shadow on");
+        assert_eq!(geometry_builds(|| validate_three_d_at(&n, id, &shadow, (Some(0), 0))), (1, Ok(())), "{id}: the fill with the shadow on");
     }
 }
 
@@ -1161,21 +1642,40 @@ fn polygon_node(id: u64, corners: usize) -> Node {
             Point::new(20_000.0 + 10_000.0 * c, 20_000.0 + 10_000.0 * s)
         })
         .collect();
-    let path = PathData::single(vectorcraft_geom::SubPath::polyline(&points, true));
+    let path = PathData::single(craft_geom::SubPath::polyline(&points, true));
     Node::path(NodeId(id), path, Appearance::basic(Paint::solid(RED), Paint::None, 0.0))
+}
+
+/// Sets the faces the solids of one object keep together ([`OBJECT_FACE_LIMIT`]) to a lower limit
+/// on this thread, and sets [`MAX_OBJECT_FACES`] again when dropped, so that a test of the limit
+/// builds small solids.
+struct FaceLimit(usize);
+
+impl FaceLimit {
+    fn set(limit: usize) -> Self {
+        Self(OBJECT_FACE_LIMIT.with(|l| l.replace(limit)))
+    }
+}
+
+impl Drop for FaceLimit {
+    fn drop(&mut self) {
+        OBJECT_FACE_LIMIT.with(|l| l.set(self.0));
+    }
 }
 
 /// A group whose members' solids each fit, but not all of them together, draws its source art, and
 /// the commands that check the effect report the error, as do its mesh and its wireframe; one
-/// member fewer, within the limit, draws.
+/// member fewer, exactly at the limit, draws. The limit is lowered to three members' faces.
 #[test]
 fn a_groups_solids_together_past_the_limit_draw_the_source() {
-    let member = polygon_node(1, 16_384);
+    let member = polygon_node(1, 64);
     let mut alone = member.clone();
     alone.appearance.effects.push(fx(EXTRUDE, json!({})));
     let [Ok(Some(each))] = solid_faces(EXTRUDE, &alone, MAX_OBJECT_FACES)[..] else { panic!("one solid") };
+    let limit = 3 * each;
+    let _limit = FaceLimit::set(limit);
     // Members stacked in one place each build the same solid.
-    let fits = MAX_OBJECT_FACES / each;
+    let fits = limit / each;
     let group = |count: usize| {
         let members = (0..count)
             .map(|k| {
@@ -1198,17 +1698,47 @@ fn a_groups_solids_together_past_the_limit_draw_the_source() {
     assert_eq!(three_d_wireframe_in(None, &past), Err(vectorcraft_three_d::TOO_COMPLEX_SOLID.to_string()));
 }
 
+/// An Inflate group whose second member's fill is past the limits draws its source art, and its
+/// frame places no graphic handle on the first member's puff.
+#[test]
+fn an_inflate_frame_places_no_handle_when_a_fill_is_past_the_limits() {
+    let mut b = BezPath::new();
+    b.move_to((0.0, 0.0));
+    b.line_to((40_000.0, 0.0));
+    b.line_to((40_000.0, 40_000.0));
+    b.line_to((0.0, 40_000.0));
+    b.close_path();
+    let square = Node::path(NodeId(1), PathData::from_bezpath(&b), Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
+    let view = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    let group = |members: Vec<Node>| {
+        let mut g = Node::group(NodeId(9999), members.into_iter().map(Arc::new).collect());
+        g.appearance.effects.push(fx(INFLATE, view.clone()));
+        g
+    };
+    let center = MappedGraphic::from_value(&json!({"symbol": "Mark"})).unwrap();
+    // The square alone builds, and the graphic's handle sits on its puff.
+    let alone = group(vec![square.clone()]);
+    assert!(graphic_frame(None, &alone, None).unwrap().handle(&center).is_some());
+    // 70,000 corners: more points than a fill's solid takes.
+    let past = group(vec![square, polygon_node(2, 70_000)]);
+    assert!(solid_art(&past).is_none(), "the source art draws");
+    assert!(graphic_frame(None, &past, None).unwrap().handle(&center).is_none());
+}
+
 /// A fill and strokes whose solids each fit, but not all of them together, draw the source art,
-/// and the strokes after the one past the limit are not left out to make room.
+/// and the strokes after the one past the limit are not left out to make room. The limit is
+/// lowered to the fill's faces and three strokes'.
 #[test]
 fn a_fill_and_strokes_together_past_the_limit_draw_the_source() {
-    let mut n = polygon_node(1, 16_384);
+    let mut n = polygon_node(1, 64);
     n.appearance.effects.push(fx(EXTRUDE, json!({})));
     let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(BLUE), 20.0));
     n.appearance.items.push(stroke.clone());
     // Strokes alike each build the same solid.
     let [Ok(Some(fill)), Ok(Some(each))] = solid_faces(EXTRUDE, &n, MAX_OBJECT_FACES)[..] else { panic!("a fill's solid and a stroke's") };
-    let fits = (MAX_OBJECT_FACES - fill) / each;
+    let limit = fill + 3 * each;
+    let _limit = FaceLimit::set(limit);
+    let fits = (limit - fill) / each;
     assert!(fits >= 2, "{fill} + {fits} × {each}");
     n.appearance.items.extend(std::iter::repeat_n(stroke, fits - 1));
     assert!(validate_solid(&n, EXTRUDE, &json!({})).is_ok(), "{fill} + {fits} × {each}");
@@ -1392,7 +1922,7 @@ fn even_odd_shapes(items: Vec<AppearanceItem>) -> [Node; 2] {
 /// Check that `art` draws `item` as one flat child: an even-odd path with a hole in the middle,
 /// below the 3D art after it.
 fn assert_flat_item_keeps_the_hole(art: &Node, item: &AppearanceItem, what: &str) {
-    use vectorcraft_geom::hit::fill_contains;
+    use craft_geom::hit::fill_contains;
     let children = art.children().unwrap();
     let flat: Vec<usize> =
         (0..children.len()).filter(|&i| children[i].appearance.items == [item.clone()] && children[i].path_data().is_some()).collect();
@@ -1586,6 +2116,58 @@ fn parameters_are_validated_and_lengths_scale_with_the_object() {
     assert!(extrude_options(&json!({})).bevel.is_none());
 }
 
+/// `bevel` custom draws the points of `bevelProfile` in both Extrude & Bevels, with the other bevel
+/// settings; bad points, a custom bevel without points and a name that is not a string are refused.
+#[test]
+fn custom_bevels_draw_their_points_and_bad_points_are_refused() {
+    let n = square_node();
+    let notch = json!([[0, 0], [0.2, 0.6], [0.7, 0.4], [1, 1]]);
+    let custom = json!({"bevel": "custom", "bevelName": "Notch", "bevelProfile": notch, "bevelWidth": 10, "bevelRepeat": 2, "bevelBothSides": true});
+    let b = extrude_options(&custom).bevel.unwrap();
+    assert!(matches!(b.shape, BevelShape::Custom(_)));
+    assert_eq!((b.width, b.repeat, b.both_sides), (10.0, 2, true));
+    let points: Vec<(f64, f64)> = match b.shape {
+        BevelShape::Custom(p) => p.points().collect(),
+        _ => vec![],
+    };
+    assert_eq!(points.len(), 4);
+    assert!((points[2].0 - 0.7).abs() < 1e-4 && (points[2].1 - 0.4).abs() < 1e-4, "{points:?}");
+    assert!(matches!(classic_extrude_options(&custom).bevel.map(|b| b.shape), Some(BevelShape::Custom(_))));
+    for id in [EXTRUDE, CLASSIC_EXTRUDE] {
+        let classic_params = json!({"bevel": "classic", "bevelHeight": 10});
+        let custom_params = json!({"bevel": "custom", "bevelProfile": notch, "bevelHeight": 10, "bevelName": "Notch"});
+        assert!(validate_solid(&n, id, &custom_params).is_ok(), "{id}");
+        let art = |p: &Value| {
+            let mut n = square_node();
+            n.appearance.effects.push(fx(id, p.clone()));
+            solid_art(&n).unwrap()
+        };
+        assert_ne!(art(&classic_params), art(&custom_params), "{id}");
+        for (bad, err) in [
+            (json!({"bevel": "custom"}), "bevel custom needs bevelProfile"),
+            (json!({"bevel": "custom", "bevelProfile": [[0, 0]]}), "bevelProfile must be 2 to 64"),
+            (json!({"bevel": "custom", "bevelProfile": [[0.1, 0], [1, 1]]}), "bevelProfile must be 2 to 64"),
+            (json!({"bevel": "custom", "bevelProfile": [[0, 0], [2, 0.5], [1, 1]]}), "bevelProfile must be 2 to 64"),
+            (json!({"bevel": "custom", "bevelProfile": [[0, 0], ["a", 0.5], [1, 1]]}), "bevelProfile must be 2 to 64"),
+            (json!({"bevel": "custom", "bevelProfile": "0,0 1,1"}), "bevelProfile must be 2 to 64"),
+            (json!({"bevel": "custom", "bevelProfile": notch, "bevelName": 3}), "bevelName must be a string"),
+        ] {
+            let e = validate_solid(&n, id, &bad).unwrap_err();
+            assert!(e.contains(err), "{id} {bad}: {e}");
+        }
+    }
+    // A loaded file whose points do not make a profile draws no bevel.
+    assert!(extrude_options(&json!({"bevel": "custom", "bevelProfile": [[0, 0]]})).bevel.is_none());
+    // Changing the type keeps the custom bevel where the new effect takes a bevel, and drops it
+    // where it does not.
+    let classic = three_d_params_as(EXTRUDE, &custom, CLASSIC_EXTRUDE);
+    assert_eq!((&classic["bevel"], &classic[BEVEL_NAME], &classic[BEVEL_PROFILE]), (&json!("custom"), &json!("Notch"), &notch));
+    assert!(validate_solid(&n, CLASSIC_EXTRUDE, &classic).is_ok());
+    assert_eq!(three_d_params_as(CLASSIC_EXTRUDE, &classic, EXTRUDE)[BEVEL_PROFILE], notch);
+    let inflate = three_d_params_as(EXTRUDE, &custom, INFLATE);
+    assert!(inflate.get(BEVEL_PROFILE).is_none() && inflate.get(BEVEL_NAME).is_none());
+}
+
 #[test]
 fn inflate_reads_twist_taper_and_cap() {
     let o = inflate_options(&json!({"twist": 90, "taper": 40, "cap": false}));
@@ -1760,11 +2342,24 @@ fn a_colored_solid_face_on_its_own_keeps_the_composites_colors() {
     assert_eq!(ramps, one.iter().skip(1).collect::<Vec<_>>(), "the same light ramps");
     // The single face's clip holds its seam: the clip reaches past the facet by half the seam.
     let seam = (face.thickness() / 2.0).clamp(0.05, 0.75);
-    let widths: Vec<f64> = paints(&batch).into_iter().filter_map(|(_, w)| w).filter(|w| *w > 0.0 && *w != crate::lighting::UNDERLAY_SEAM).collect();
-    assert!(widths.len() == 3 && widths.iter().all(|w| (w - seam).abs() < 1e-12), "{widths:?}");
     let NodeKind::Group { children, .. } = &single.kind else { panic!("a clip group") };
     let (clip, facet) = (children[0].path_data().and_then(PathData::bounds).unwrap(), face.path().bounds().unwrap());
-    assert!((clip.x0 - (facet.x0 - seam / 2.0)).abs() < 0.1 && (clip.x1 - (facet.x1 + seam / 2.0)).abs() < 0.1, "{clip:?} {facet:?}");
+    let reaches = |b: Rect| (b.x0 - (facet.x0 - seam / 2.0)).abs() < 0.1 && (b.x1 - (facet.x1 + seam / 2.0)).abs() < 0.1;
+    assert!(reaches(clip), "{clip:?} {facet:?}");
+    // In the composite, the facet over the underlay is one fill of the facet and its seam in each
+    // channel: no seam stroke of its own, and a path that reaches past the facet by half the seam.
+    let widths: Vec<f64> = paints(&batch).into_iter().filter_map(|(_, w)| w).filter(|w| *w > 0.0 && *w != crate::lighting::UNDERLAY_SEAM).collect();
+    assert!(widths.is_empty(), "{widths:?}");
+    let mut seamed = vec![];
+    batch.walk(&mut |n| {
+        if let [AppearanceItem::Fill(f)] = n.appearance.items.as_slice()
+            && f.paint != Paint::solid(Color::BLACK)
+            && f.paint != paint
+        {
+            seamed.extend(n.path_data().and_then(PathData::bounds));
+        }
+    });
+    assert!(seamed.len() == 3 && seamed.iter().all(|b| reaches(*b)), "{seamed:?} {facet:?}");
 }
 
 /// `square_node` moved right by `dx`, with id `id` and fill `fill`.
@@ -1902,6 +2497,89 @@ fn classic_shading_color_blend_steps_and_lights() {
     assert_eq!(with(json!({"drawHiddenFaces": true})).len(), 6);
 }
 
+/// The fills, then the strokes, of face `face`.
+fn layers_of(face: &Node) -> (Vec<&vectorcraft_doc::FillLayer>, Vec<&StrokeLayer>) {
+    let fills = face.appearance.items.iter().filter_map(|i| if let AppearanceItem::Fill(f) = i { Some(f) } else { None }).collect();
+    let strokes = face.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None }).collect();
+    (fills, strokes)
+}
+
+/// The black over face `face` with Black Overprint, checked to be opaque and overprinting in
+/// both its fill (multiplied) and its seam stroke (Darken, so it does not darken the face twice);
+/// `None` when the face has none.
+fn overprinted_black(face: &Node) -> Option<f32> {
+    let (fills, strokes) = layers_of(face);
+    assert_eq!(fills.len(), strokes.len(), "each fill has its seam stroke");
+    let shadow = fills.get(1)?;
+    let Some(Color::Gray { k }) = shadow.paint.color() else { panic!("black shading: {:?}", shadow.paint) };
+    assert_eq!((shadow.blend, shadow.overprint, shadow.opacity), (BlendMode::Multiply, true, 1.0));
+    assert_eq!((strokes[1].paint.clone(), strokes[1].blend, strokes[1].overprint), (shadow.paint.clone(), BlendMode::Darken, true));
+    assert!(!fills[0].overprint && !strokes[0].overprint, "the paint itself knocks out");
+    Some(k)
+}
+
+/// Black Overprint keeps the paint on every face and draws the shading over it as black,
+/// overprinting, as strong as the darkening of the shading color Black; the
+/// highlight is not drawn, and No Shading adds no black.
+#[test]
+fn classic_black_overprint_keeps_the_paint_under_overprinting_black() {
+    let diffuse = json!({"surface": "diffuse", "ambient": 20});
+    let mut over = diffuse.clone();
+    over["shadingColor"] = json!("blackOverprint");
+    let darkened: Vec<[f32; 3]> = classic_faces(diffuse).iter().map(fill_rgb).collect();
+    let faces = classic_faces(over);
+    assert_eq!(faces.len(), darkened.len());
+    let mut shaded = 0;
+    for (face, rgb) in faces.iter().zip(&darkened) {
+        assert_eq!(layers_of(face).0[0].paint, Paint::solid(RED), "the paint is kept");
+        let k = overprinted_black(face).unwrap_or(0.0);
+        assert!((rgb[0] - 0.8 * (1.0 - k)).abs() < 1e-3, "black at {k} matches the darkened {rgb:?}");
+        shaded += usize::from(k > 0.0);
+    }
+    assert!(shaded > 0, "faces turned from the light get black");
+    // Plastic: no white layer for the highlight.
+    let shiny = json!({"shadingColor": "blackOverprint", "highlightIntensity": 100, "highlightSize": 100, "lightHeight": 60});
+    for face in classic_faces(shiny) {
+        let (fills, _) = layers_of(&face);
+        assert_eq!(fills[0].paint, Paint::solid(RED));
+        assert!(fills.len() <= 2 && overprinted_black(&face).is_none_or(|k| k > 0.0), "{fills:?}");
+    }
+    // No Shading: the paint alone.
+    for face in classic_faces(json!({"surface": "none", "shadingColor": "blackOverprint"})) {
+        assert_eq!(overprinted_black(&face), None);
+        assert_eq!(layers_of(&face).0[0].paint, Paint::solid(RED));
+    }
+}
+
+/// Black Overprint keeps a gradient fill on every face, with the black over it, and Rotate
+/// (Classic) draws its plane the same way.
+#[test]
+fn classic_black_overprint_keeps_gradients_and_shades_rotate() {
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint};
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Linear,
+        vec![vectorcraft_doc::color::GradientStop::new(0.0, RED), vectorcraft_doc::color::GradientStop::new(1.0, BLUE)],
+    ))));
+    let mut n = classic(json!({"shadingColor": "blackOverprint", "surface": "diffuse"}));
+    if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+        f.paint = gradient.clone();
+    }
+    let art = solid_art(&n).unwrap();
+    let mut shaded = 0;
+    for face in faces(&art) {
+        assert_eq!(layers_of(face).0[0].paint, gradient);
+        shaded += usize::from(overprinted_black(face).is_some());
+    }
+    assert!(shaded > 0);
+    // Rotate (Classic), turned from the light: red with black over it; facing it: red alone.
+    let turned = classic_rotate(json!({"rotationX": 0, "rotationY": 70, "rotationZ": 0, "lightHeight": 90, "shadingColor": "blackOverprint"}));
+    let face = &turned[0].children().unwrap()[0];
+    assert_eq!(layers_of(face).0[0].paint, Paint::solid(RED));
+    assert!(overprinted_black(face).is_some_and(|k| k > 0.05));
+    let lit = classic_rotate(json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "lightHeight": 90, "shadingColor": "blackOverprint"}));
+    assert_eq!(overprinted_black(&lit[0].children().unwrap()[0]), None);
+}
+
 #[test]
 fn classic_bevel_height_extent_and_cap_shape_the_solid() {
     let bounds = |p: Value| solid_art(&classic(p)).unwrap().visual_bounds().unwrap();
@@ -1951,6 +2629,57 @@ fn classic_shading_keeps_a_gradients_transparency() {
             }
         });
         assert!(opaque, "{end}: the faces are drawn opaque");
+    }
+}
+
+/// A gradient without a placement and with a transparent stop, under colored lights or classic
+/// shading, is placed once for the whole surface: every face's color and the surface's opacity mask
+/// share one placement, so the color and transparency ramps line up across the faces. A gradient
+/// placed in the document keeps its placement.
+#[test]
+fn a_transparent_unplaced_gradient_has_one_placement_for_color_and_mask() {
+    use vectorcraft_doc::color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+    // The source's stops carry an unusual midpoint, so its color and mask copies can be told from
+    // the light ramps.
+    const MARK: f32 = 0.37;
+    let mut first = GradientStop::new(0.0, RED);
+    first.midpoint = MARK;
+    let mut end = GradientStop::new(1.0, Color::BLACK);
+    end.opacity = 0.25;
+    let unplaced = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![first, end]));
+    let placed = GradientGeom { start: Point::new(90.0, 100.0), end: Point::new(230.0, 140.0), aspect: 1.0, focal: None };
+    // The placement of each copy of the source gradient: its own, else its fit on the path it fills.
+    fn placements(n: &Node, out: &mut Vec<GradientGeom>) {
+        n.walk(&mut |c| {
+            if let Some(mask) = &c.extras().mask {
+                placements(&mask.art, out);
+            }
+            let bounds = c.path_data().and_then(|p| p.bounds()).unwrap_or(Rect::ZERO);
+            for item in &c.appearance.items {
+                if let Paint::Gradient(g) = paint_ref(item)
+                    && g.gradient.stops.first().is_some_and(|s| s.midpoint == MARK)
+                {
+                    out.push(g.resolve(bounds));
+                }
+            }
+        });
+    }
+    let lit = json!({"lights": [{"color": "#ff8080"}]});
+    for (id, params) in [(EXTRUDE, lit.clone()), (INFLATE, lit.clone()), (ROTATE, lit), (CLASSIC_EXTRUDE, json!({}))] {
+        for geom in [None, Some(placed)] {
+            let mut n = square_node();
+            n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(GradientPaint { geom, ..unplaced.clone() }))))];
+            n.appearance.effects.push(fx(id, params.clone()));
+            let art = solid_art(&n).unwrap_or_else(|| panic!("{id}"));
+            let mut masks = 0;
+            art.walk(&mut |c| masks += usize::from(c.extras().mask.is_some()));
+            assert!(masks > 0, "{id}: the surface carries the gradient's transparency as a mask");
+            let mut found = vec![];
+            placements(&art, &mut found);
+            assert!(found.len() > 2, "{id}: the faces' colors and the mask");
+            let expected = geom.unwrap_or(found[0]);
+            assert!(found.iter().all(|g| *g == expected), "{id} {geom:?}: {found:?}");
+        }
     }
 }
 
@@ -2077,9 +2806,12 @@ fn classic_parameters_are_checked() {
     let check = |p: Value| validate_solid(&n, CLASSIC_EXTRUDE, &crate::merged_params(CLASSIC_EXTRUDE, &p));
     assert!(check(json!({})).is_ok());
     assert!(check(json!({"surface": "wireframe", "shadingColor": "custom", "shadingCustom": "#12aBcd", "blendSteps": 256, "bevel": "ogee"})).is_ok());
+    assert!(check(json!({"shadingColor": "blackOverprint"})).is_ok());
     for (p, says) in [
         (json!({"surface": "glossy"}), "`surface` must be one of wireframe, none, diffuse, plastic"),
-        (json!({"shadingColor": "red"}), "`shadingColor` must be one of black, custom, none"),
+        (json!({"shadingColor": "red"}), "`shadingColor` must be one of black, custom, none, blackOverprint"),
+        (json!({"shadingColor": "blackoverprint"}), "`shadingColor` must be one of"),
+        (json!({"shadingColor": true}), "`shadingColor` must be one of"),
         (json!({"shadingCustom": "blue"}), "`shadingCustom` must be a #rrggbb color"),
         (json!({"shadingCustom": "#fff"}), "`shadingCustom` must be a #rrggbb color"),
         (json!({"depth": 2001}), "`depth` must be between 0 and 2000 (got 2001)"),
@@ -2156,11 +2888,12 @@ fn classic_rotate_parameters_are_checked() {
     let check = |p: Value| validate_solid(&n, CLASSIC_ROTATE, &crate::merged_params(CLASSIC_ROTATE, &p));
     assert!(check(json!({})).is_ok());
     assert!(check(json!({"surface": "none", "shadingColor": "custom", "shadingCustom": "#12aBcd", "blendSteps": 1})).is_ok());
+    assert!(check(json!({"shadingColor": "blackOverprint"})).is_ok());
     for (p, says) in [
         (json!({"surface": "plastic"}), "`surface` must be one of none, diffuse"),
         (json!({"surface": "wireframe"}), "`surface` must be one of none, diffuse"),
         (json!({"surface": 2}), "`surface` must be one of"),
-        (json!({"shadingColor": "red"}), "`shadingColor` must be one of black, custom, none"),
+        (json!({"shadingColor": "red"}), "`shadingColor` must be one of black, custom, none, blackOverprint"),
         (json!({"shadingCustom": "#fff"}), "`shadingCustom` must be a #rrggbb color"),
         (json!({"rotationX": 181}), "`rotationX` must be between -180 and 180 (got 181)"),
         (json!({"perspectiveAngle": 161}), "`perspectiveAngle` must be between 0 and 160 (got 161)"),

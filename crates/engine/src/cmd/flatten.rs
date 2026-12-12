@@ -27,6 +27,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Rect, shapes};
+use craft_pathops as po;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::blend::{cmyk_planes, composite, planes_cmyk};
@@ -34,13 +36,11 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, FillRule, PathData, Rect, shapes};
-use vectorcraft_pathops as po;
 use vectorcraft_render::effects;
 
 use super::edit::roots_of;
 use super::menucmds::{MAX_PIXELS, isolated_doc, unique_key};
-use super::pathops::{node_path, outline_strokes, outline_strokes_under, separate, shape_node};
+use super::pathops::{leaves, node_path, outline_strokes, separate, shape_node};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, targets, unique_name};
 
 mod analysis;

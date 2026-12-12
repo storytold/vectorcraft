@@ -2,9 +2,9 @@
 //! handles turn with them, sizes are measured along their own axes, and Reset Bounding Box squares
 //! the box to the page again.
 
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, OrientedBox};
-use vectorcraft_geom::{Affine, Point, Rect};
 use vectorcraft_tools::bbox::Handle;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -129,7 +129,7 @@ fn free_transform_handles_turn_with_the_object_and_scale_along_its_axes() {
     let b = selection_box(&s);
     // The Right handle of the turned box, dragged 50 pt further out along the object's own x axis.
     let right = b.to_doc() * Handle::Right.pos(b.rect);
-    let to = b.to_doc() * (Handle::Right.pos(b.rect) + vectorcraft_geom::Vec2::new(50.0, 0.0));
+    let to = b.to_doc() * (Handle::Right.pos(b.rect) + craft_geom::Vec2::new(50.0, 0.0));
     let n = undo_len(&s);
     s.select_tool("freeTransform", ViewInfo::default()).unwrap();
     drag_with(&mut s, &[right, to, to], Mods::default());
@@ -155,7 +155,7 @@ fn free_transform_shears_along_the_turned_side() {
     // started (a Cmd press is the temporary Selection tool) slides that side along itself; the
     // bottom side stays.
     let top = b.to_doc() * Handle::Top.pos(b.rect);
-    let along = b.to_doc() * (Handle::Top.pos(b.rect) + vectorcraft_geom::Vec2::new(20.0, 0.0));
+    let along = b.to_doc() * (Handle::Top.pos(b.rect) + craft_geom::Vec2::new(20.0, 0.0));
     let shift = along - top;
     let v = ViewInfo::default();
     s.select_tool("freeTransform", v).unwrap();
@@ -178,7 +178,7 @@ fn free_transform_distort_starts_from_the_turned_box() {
     let [tl, tr, br, bl] = b.corners();
     s.select_tool("freeTransform", ViewInfo::default()).unwrap();
     s.set_tool_option("mode", &json!("distort"));
-    let to = br + vectorcraft_geom::Vec2::new(10.0, 20.0);
+    let to = br + craft_geom::Vec2::new(10.0, 20.0);
     let n = undo_len(&s);
     drag_with(&mut s, &[br, to, to], Mods::default());
     assert_eq!(undo_len(&s), n + 1);
@@ -203,7 +203,7 @@ fn direction(from: Point, to: Point) -> f64 {
 }
 
 fn near_deg(a: f64, b: f64) -> bool {
-    vectorcraft_geom::normalize_deg(a - b).abs() < 1e-6
+    craft_geom::normalize_deg(a - b).abs() < 1e-6
 }
 
 fn json_points(pts: [Point; 4]) -> Value {
@@ -404,7 +404,7 @@ fn distort_angles_undo_redo_and_reopen_together() {
     assert!(near(b.angle, 30.0) && near(b.rect.width(), 100.0) && near(b.rect.height(), 100.0), "{b:?}");
     // The next handle drag scales along the turned box: the Right handle 50 pt further out.
     let right = b.to_doc() * Handle::Right.pos(b.rect);
-    let to = b.to_doc() * (Handle::Right.pos(b.rect) + vectorcraft_geom::Vec2::new(50.0, 0.0));
+    let to = b.to_doc() * (Handle::Right.pos(b.rect) + craft_geom::Vec2::new(50.0, 0.0));
     s.select_tool("selection", ViewInfo::default()).unwrap();
     drag_with(&mut s, &[right, to, to], Mods::default());
     let nb = selection_box(&s);
@@ -426,6 +426,75 @@ fn transform_panel_sizes_follow_the_turned_box() {
     let b = selection_box(&s);
     assert!(b.reference_point(0).distance(Point::new(300.0, 100.0)) < 1e-6, "{b:?}");
     assert!(near(angle(&s, a), 45.0));
+}
+
+#[test]
+fn set_bounds_whole_number_references_match_integer_references() {
+    for direct in [false, true] {
+        for index in 0..=9 {
+            let run = |reference: Value| {
+                let mut s = session();
+                let a = rect(&mut s, 10.0, 20.0, 100.0, 50.0);
+                sel(&mut s, &[a]);
+                if direct {
+                    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0], [0, 2]], "mode": "set"})).unwrap();
+                }
+                let before = anchors(&s, a);
+                let selection = s.doc().unwrap().selection.clone();
+                let n = undo_len(&s);
+                s.execute("object.setBounds", &json!({"x": 200, "y": 300, "reference": reference})).unwrap();
+                assert_eq!(undo_len(&s), n + 1);
+                assert_eq!(s.doc().unwrap().selection, selection);
+                if !direct {
+                    let b = selection_box(&s);
+                    assert!(b.reference_point(index.min(8)).distance(Point::new(200.0, 300.0)) < 1e-6, "{b:?}");
+                }
+                let after = anchors(&s, a);
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(anchors(&s, a), before);
+                s.execute("edit.redo", &json!({})).unwrap();
+                assert_eq!(anchors(&s, a), after);
+                after
+            };
+            assert_eq!(run(json!(index as f64)), run(json!(index)), "reference {index}, direct {direct}");
+            if index == 8 {
+                assert_eq!(run(json!(u64::MAX)), run(json!(8)), "large reference, direct {direct}");
+                assert_eq!(run(json!(1e100)), run(json!(8)), "large float reference, direct {direct}");
+            }
+        }
+    }
+    for reference in [None, Some(Value::Null)] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0, 20.0, 100.0, 50.0);
+        sel(&mut s, &[a]);
+        let mut p = json!({"x": 200, "y": 300});
+        if let Some(reference) = reference {
+            p["reference"] = reference;
+        }
+        s.execute("object.setBounds", &p).unwrap();
+        assert!(selection_box(&s).center().distance(Point::new(200.0, 300.0)) < 1e-6);
+    }
+}
+
+#[test]
+fn set_bounds_rejects_invalid_references_without_changes() {
+    for direct in [false, true] {
+        for reference in [json!(-1), json!(-1.0), json!(0.5), json!(8.5), json!("0"), json!(true), json!([]), json!({})] {
+            let mut s = session();
+            let a = rect(&mut s, 10.0, 20.0, 100.0, 50.0);
+            sel(&mut s, &[a]);
+            if direct {
+                s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0], [0, 2]], "mode": "set"})).unwrap();
+            }
+            let before = anchors(&s, a);
+            let selection = s.doc().unwrap().selection.clone();
+            let n = undo_len(&s);
+            assert!(s.execute("object.setBounds", &json!({"x": 200, "y": 300, "reference": reference})).is_err(), "{reference}, direct {direct}");
+            assert_eq!(anchors(&s, a), before);
+            assert_eq!(s.doc().unwrap().selection, selection);
+            assert_eq!(undo_len(&s), n);
+        }
+    }
 }
 
 #[test]
@@ -484,7 +553,7 @@ fn reset_bounding_box_squares_the_objects_inside_a_group() {
     // The group and both members, in one step.
     assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 3);
     assert_eq!(undo_len(&s), n + 1);
-    assert!(object_angles(&s).iter().all(|a| *a == 0.0), "{:?}", object_angles(&s));
+    assert_eq!(object_angles(&s), [0.0; 3], "the group and both members");
     s.execute("object.ungroup", &json!({})).unwrap();
     assert_eq!(selection_box(&s).angle, 0.0);
     assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 0);
@@ -508,6 +577,159 @@ fn reset_bounding_box_squares_the_turned_members_of_a_square_group() {
     assert_eq!(undo_len(&s), n + 1);
     s.execute("object.ungroup", &json!({})).unwrap();
     assert_eq!(selection_box(&s).angle, 0.0);
+}
+
+#[test]
+fn rotate_bounding_box_turns_the_box_and_leaves_the_art() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    sel(&mut s, &[a]);
+    let art = anchors(&s, a);
+    let n = undo_len(&s);
+    let r = s.execute("object.rotateBoundingBox", &json!({"angle": 90})).unwrap();
+    assert_eq!((r["changed"].as_u64(), r["angle"].as_f64()), (Some(1), Some(90.0)));
+    assert_eq!(undo_len(&s), n + 1);
+    assert_eq!(anchors(&s, a), art, "the art stays where it is");
+    // The box is at 90°, so its width runs along the rectangle's 50 pt side.
+    let b = selection_box(&s);
+    assert!(near(b.angle, 90.0));
+    assert!(near(b.rect.width(), 50.0) && near(b.rect.height(), 100.0), "{b:?}");
+    // By an angle from the box's angle; absolute sets it; the result wraps to (-180, 180].
+    s.execute("object.rotateBoundingBox", &json!({"angle": 20})).unwrap();
+    assert!(near(angle(&s, a), 110.0));
+    let r = s.execute("object.rotateBoundingBox", &json!({"angle": 200, "absolute": true})).unwrap();
+    assert!(near(r["angle"].as_f64().unwrap(), -160.0) && near(angle(&s, a), -160.0));
+    // A box already at the angle changes nothing and adds no step.
+    let n = undo_len(&s);
+    let r = s.execute("object.rotateBoundingBox", &json!({"angle": -160, "absolute": true})).unwrap();
+    assert_eq!(r["changed"], 0);
+    let r = s.execute("object.rotateBoundingBox", &json!({"angle": 360})).unwrap();
+    assert_eq!(r["changed"], 0);
+    assert_eq!(undo_len(&s), n);
+    // Undo turns the box back; Reset Bounding Box squares it.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(angle(&s, a), 110.0));
+    assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 1);
+    assert_eq!(anchors(&s, a), art);
+}
+
+/// Turns that add up to 0 within the tolerance leave the box at exactly 0, so the box measures
+/// square to the page and Reset Bounding Box has nothing to square.
+#[test]
+fn rotate_bounding_box_back_to_zero_stores_zero() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    sel(&mut s, &[a]);
+    for by in [0.3, -0.1] {
+        s.execute("object.rotateBoundingBox", &json!({"angle": by})).unwrap();
+    }
+    let r = s.execute("object.rotateBoundingBox", &json!({"angle": -0.2})).unwrap();
+    assert_eq!((r["angle"].as_f64(), angle(&s, a)), (Some(0.0), 0.0), "{r}");
+    assert_eq!(selection_box(&s).angle, 0.0);
+    let n = undo_len(&s);
+    assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 0);
+    assert_eq!(undo_len(&s), n);
+    // A negative zero is reported and stored as 0.
+    let r = s.execute("object.rotateBoundingBox", &json!({"angle": -0.0, "absolute": true})).unwrap();
+    let got = r["angle"].as_f64().unwrap();
+    assert!(got == 0.0 && got.is_sign_positive(), "{r}");
+    assert_eq!(r["changed"], 0);
+}
+
+#[test]
+fn rotate_bounding_box_gives_a_mixed_selection_one_angle() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    let b = turned_rect(&mut s);
+    sel(&mut s, &[a, b]);
+    // The objects share no angle, so the box is square to the page and turns from 0.
+    assert_eq!(selection_box(&s).angle, 0.0);
+    let n = undo_len(&s);
+    assert_eq!(s.execute("object.rotateBoundingBox", &json!({"angle": 10})).unwrap()["changed"], 2);
+    assert_eq!(undo_len(&s), n + 1, "one step for both");
+    assert!(near(angle(&s, a), 10.0) && near(angle(&s, b), 10.0));
+    assert!(near(selection_box(&s).angle, 10.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(angle(&s, a), 0.0) && near(angle(&s, b), 45.0));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(near(angle(&s, a), 10.0) && near(angle(&s, b), 10.0));
+}
+
+#[test]
+fn rotate_bounding_box_turns_the_objects_inside_a_group_with_it() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    let b = rect(&mut s, 300.0, 100.0, 100.0, 50.0);
+    sel(&mut s, &[a, b]);
+    s.execute("object.rotate", &json!({"angle": 20})).unwrap();
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let art = (anchors(&s, a), anchors(&s, b));
+    // The group and both members, as Reset Bounding Box counts them.
+    assert_eq!(s.execute("object.rotateBoundingBox", &json!({"angle": 30})).unwrap()["changed"], 3);
+    // The members keep their 20° relative to the group's box.
+    assert!(near(angle(&s, g), 30.0) && near(angle(&s, a), 50.0) && near(angle(&s, b), 50.0));
+    assert_eq!((anchors(&s, a), anchors(&s, b)), art);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(angle(&s, g), 0.0) && near(angle(&s, a), 20.0) && near(angle(&s, b), 20.0));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(near(angle(&s, g), 30.0) && near(angle(&s, a), 50.0) && near(angle(&s, b), 50.0));
+    // After Ungroup the members still share a turned box.
+    s.execute("object.ungroup", &json!({})).unwrap();
+    assert!(near(selection_box(&s).angle, 50.0));
+}
+
+/// The art of a linked opacity mask turns with its object; an unlinked mask's art keeps its angle.
+#[test]
+fn rotate_bounding_box_turns_a_linked_masks_art_only() {
+    let mask_angle = |s: &Session, a: NodeId| s.doc().unwrap().doc.node(a).unwrap().extras().mask.as_ref().unwrap().art.bbox_angle;
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    let b = rect(&mut s, 150.0, 120.0, 100.0, 50.0);
+    sel(&mut s, &[a, b]);
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    assert_eq!(s.execute("object.rotateBoundingBox", &json!({"angle": 30})).unwrap()["changed"], 2);
+    assert!(near(angle(&s, a), 30.0) && near(mask_angle(&s, a), 30.0));
+    s.execute("transparency.unlinkOpacityMask", &json!({})).unwrap();
+    assert_eq!(s.execute("object.rotateBoundingBox", &json!({"angle": 10})).unwrap()["changed"], 1);
+    assert!(near(angle(&s, a), 40.0) && near(mask_angle(&s, a), 30.0));
+}
+
+/// Rotate Bounding Box and Reset Bounding Box act on the same boxes: after a turn of a group that
+/// holds an object with a linked opacity mask, Reset squares every box it turned.
+#[test]
+fn reset_bounding_box_squares_every_box_rotate_bounding_box_turned() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    let b = rect(&mut s, 150.0, 120.0, 100.0, 50.0);
+    sel(&mut s, &[a, b]);
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    let c = rect(&mut s, 300.0, 100.0, 100.0, 50.0);
+    sel(&mut s, &[a, c]);
+    s.execute("object.group", &json!({})).unwrap();
+    let art = (anchors(&s, a), anchors(&s, c));
+    // The group, the masked object, its mask's art and the other rectangle.
+    assert_eq!(s.execute("object.rotateBoundingBox", &json!({"angle": 25})).unwrap()["changed"], 4);
+    let turned = object_angles(&s);
+    assert_eq!(turned.len(), 4, "{turned:?}");
+    assert!(turned.iter().all(|x| near(*x, 25.0)), "{turned:?}");
+    assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 4);
+    assert_eq!(object_angles(&s), [0.0; 4]);
+    assert_eq!((anchors(&s, a), anchors(&s, c)), art);
+}
+
+#[test]
+fn rotate_bounding_box_refuses_bad_params() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    sel(&mut s, &[a]);
+    let n = undo_len(&s);
+    for p in [json!({}), json!({"angle": null}), json!({"angle": "30"}), json!({"angle": 30, "absolute": "yes"})] {
+        assert!(s.execute("object.rotateBoundingBox", &p).is_err(), "{p}");
+    }
+    assert_eq!((angle(&s, a), undo_len(&s)), (0.0, n));
+    // Nothing selected: the command is not enabled.
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("object.rotateBoundingBox", &json!({"angle": 30})).is_err());
 }
 
 /// Two rectangles turned 20°, put in a container by `make`, turned 10° with it and reset, then
@@ -1023,4 +1245,100 @@ fn a_shape_being_drawn_reports_whether_a_preview_is_applied() {
         s.pointer(&PointerEvent::new(PointerKind::Up, 180.0, 150.0), v).unwrap();
         assert!(!s.interaction_unapplied(), "{what}: no interaction after the release");
     }
+}
+
+/// #11385: `object.rotate` with no origin turns a single live triangle about the point it was drawn
+/// about, so its centre point (Attributes panel › Show Center) stays put through the turn. An
+/// `origin` still names the point to turn about.
+#[test]
+fn rotating_a_live_triangle_keeps_its_centre_point_in_place() {
+    let mut s = session();
+    let id = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 200, "radius": 60, "sides": 3})).unwrap());
+    sel(&mut s, &[id]);
+    let centre = |s: &Session| {
+        let st = s.doc().unwrap();
+        st.doc.node(id).unwrap().center_point_with(&st.doc.symbol_boxes()).unwrap()
+    };
+    let drawn_about = Point::new(300.0, 200.0);
+    assert!(centre(&s).distance(drawn_about) < 1e-9, "{:?}", centre(&s));
+    s.execute("object.rotate", &json!({"angle": 37})).unwrap();
+    assert!(centre(&s).distance(drawn_about) < 1e-9, "after 37°: {:?}", centre(&s));
+    // The journal names the pivot, so a replay turns about the same point.
+    let (cmd, recorded) = s.journal.last().unwrap().clone();
+    assert_eq!(recorded["pivot"], "shape");
+    s.replay(&cmd, &recorded).unwrap();
+    assert!(centre(&s).distance(drawn_about) < 1e-9, "a replay of it: {:?}", centre(&s));
+    s.execute("object.rotate", &json!({"angle": 90, "origin": [0, 0]})).unwrap();
+    assert!(centre(&s).distance(Point::new(200.0, -300.0)) < 1e-9, "about the origin given: {:?}", centre(&s));
+    assert!(s.execute("object.rotate", &json!({"angle": 10, "pivot": "middle"})).is_err(), "an unknown pivot");
+}
+
+/// #11385: a rotation recorded on a selection that has no shape center (two objects) still notes
+/// `pivot: "shape"`, so the step played later on a single live triangle turns it about its center
+/// point and not about its box. With an `origin` given, no pivot is noted.
+#[test]
+fn a_rotate_recorded_on_two_objects_plays_on_a_live_triangle_about_its_centre() {
+    let mut s = session();
+    let a = id_of(&s.execute("shape.polygon", &json!({"cx": 100, "cy": 100, "radius": 40, "sides": 3})).unwrap());
+    let b = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 100, "radius": 40, "sides": 3})).unwrap());
+    sel(&mut s, &[a, b]);
+    s.execute("object.rotate", &json!({"angle": 37})).unwrap();
+    let (cmd, recorded) = s.journal.last().unwrap().clone();
+    assert_eq!(recorded["pivot"], "shape", "{recorded}");
+    let t = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 400, "radius": 60, "sides": 3})).unwrap());
+    sel(&mut s, &[t]);
+    s.replay(&cmd, &recorded).unwrap();
+    let centre = s.doc().unwrap().doc.node(t).unwrap().live_shape().unwrap().center().unwrap();
+    assert!(centre.distance(Point::new(300.0, 400.0)) < 1e-9, "{centre:?}");
+    s.execute("object.rotate", &json!({"angle": 10, "origin": [0, 0]})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("pivot").is_none(), "{:?}", s.journal.last());
+}
+
+/// A malformed `origin` is an error for Rotate, Scale, Reflect and Shear and changes nothing; it is
+/// not read as an omitted one. A null `origin` gives the default point.
+#[test]
+fn a_malformed_origin_is_an_error() {
+    let mut s = session();
+    let id = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 200, "radius": 60, "sides": 3})).unwrap());
+    sel(&mut s, &[id]);
+    let before = s.doc().unwrap().doc.clone();
+    for (cmd, mut p) in [
+        ("object.rotate", json!({"angle": 30})),
+        ("object.scale", json!({"sx": 50})),
+        ("object.reflect", json!({"axis": "vertical"})),
+        ("object.shear", json!({"angle": 20})),
+    ] {
+        for origin in [json!([0]), json!([10, 20, 30]), json!("centre"), json!({"x": 0, "y": 0})] {
+            p["origin"] = origin;
+            assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
+            assert_eq!(s.doc().unwrap().doc, before, "{cmd} {p}");
+        }
+    }
+    s.execute("object.rotate", &json!({"angle": 30, "origin": null})).unwrap();
+    let centre = s.doc().unwrap().doc.node(id).unwrap().live_shape().unwrap().center().unwrap();
+    assert!(centre.distance(Point::new(300.0, 200.0)) < 1e-9, "a null origin: {centre:?}");
+}
+
+/// #11385: `pivot: "box"`, and a saved `object.rotate` step without `pivot` (recorded before it),
+/// turn a live triangle about its bounding box's center, as before.
+#[test]
+fn a_box_pivot_and_an_old_saved_rotate_turn_a_live_triangle_about_its_box() {
+    let turned = |run: &dyn Fn(&mut Session)| {
+        let mut s = session();
+        let id = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 200, "radius": 60, "sides": 3})).unwrap());
+        sel(&mut s, &[id]);
+        run(&mut s);
+        s.doc().unwrap().doc.node(id).unwrap().live_shape().unwrap().center().unwrap()
+    };
+    // The box's center is (300, 185); turning 90° counter-clockwise about it takes (300, 200) to
+    // (315, 185).
+    let about_box = Point::new(315.0, 185.0);
+    let boxed = turned(&|s| {
+        s.execute("object.rotate", &json!({"angle": 90, "pivot": "box"})).unwrap();
+    });
+    assert!(boxed.distance(about_box) < 1e-9, "{boxed:?}");
+    let replayed = turned(&|s| {
+        s.replay("object.rotate", &json!({"angle": 90})).unwrap();
+    });
+    assert!(replayed.distance(about_box) < 1e-9, "{replayed:?}");
 }

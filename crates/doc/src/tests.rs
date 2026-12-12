@@ -1,5 +1,5 @@
 use super::*;
-use vectorcraft_geom::shapes;
+use craft_geom::shapes;
 
 mod lookups;
 mod slices;
@@ -435,6 +435,204 @@ fn art_on_artboard_tolerates_roundoff_at_each_edge() {
     }
 }
 
+#[test]
+fn art_with_artboard_takes_artwork_larger_than_artboard_or_with_bleed() {
+    let mut d = Document::new(200.0, 200.0);
+    d.setup.bleed = [9.0; 4];
+    let layer = d.layers[0].id;
+    // An oversized background (250x250 centered on the 200x200 artboard, #4479).
+    let bg = d.alloc_id();
+    d.insert(Some(layer), usize::MAX, Node::path(bg, shapes::rectangle(Rect::new(-25.0, -25.0, 225.0, 225.0)), Appearance::default_art())).unwrap();
+    // A shape with 5pt bleed over the top-right corner.
+    let bleed = d.alloc_id();
+    d.insert(Some(layer), usize::MAX, Node::path(bleed, shapes::rectangle(Rect::new(150.0, -5.0, 205.0, 50.0)), Appearance::default_art())).unwrap();
+    // A shape lying entirely in the bleed margin without touching the artboard itself (-8..-2 vs 0..200).
+    let bleed_margin_only = d.alloc_id();
+    d.insert(
+        Some(layer),
+        usize::MAX,
+        Node::path(bleed_margin_only, shapes::rectangle(Rect::new(-8.0, 50.0, -2.0, 100.0)), Appearance::default_art()),
+    )
+    .unwrap();
+    // A small shape hanging 20pt over the left edge (center outside, more than bleed).
+    let hanging = d.alloc_id();
+    d.insert(Some(layer), usize::MAX, Node::path(hanging, shapes::rectangle(Rect::new(-20.0, 90.0, 10.0, 120.0)), Appearance::default_art()))
+        .unwrap();
+    // A straight line hanging 60pt over the left edge (center outside, no area): it lies on the
+    // artboard for 40pt, so it is copied as a thin rectangle there would be.
+    let line = d.alloc_id();
+    d.insert(Some(layer), usize::MAX, Node::path(line, shapes::line(Point::new(-60.0, 150.0), Point::new(40.0, 150.0)), Appearance::default_art()))
+        .unwrap();
+    // A shape completely outside the artboard.
+    let outside = d.alloc_id();
+    d.insert(Some(layer), usize::MAX, Node::path(outside, shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art()))
+        .unwrap();
+
+    // Standard art_on_artboard keeps strict containment: none of the overhanging shapes are on it.
+    let strict_art = d.art_on_artboard(Rect::new(0.0, 0.0, 200.0, 200.0), false);
+    assert!(!strict_art.contains(&bg), "strict art_on_artboard excludes oversized background");
+    assert!(!strict_art.contains(&bleed), "strict art_on_artboard excludes bleed shape");
+    assert!(!strict_art.contains(&bleed_margin_only), "strict art_on_artboard excludes bleed-margin-only shape");
+    assert!(!strict_art.contains(&hanging), "strict art_on_artboard excludes hanging shape");
+    assert!(!strict_art.contains(&outside), "strict art_on_artboard excludes outside shape");
+
+    // Copying the artboard takes the artwork touching this artboard that belongs to it, or within bleed.
+    let copy_art = d.art_with_artboard(0, false);
+    assert!(copy_art.contains(&bg), "oversized background is copied with artboard: {copy_art:?}");
+    assert!(copy_art.contains(&bleed), "bleed shape is copied with artboard: {copy_art:?}");
+    assert!(copy_art.contains(&bleed_margin_only), "bleed-margin-only shape is copied with artboard: {copy_art:?}");
+    assert!(copy_art.contains(&hanging), "touching shape owned by artboard 0 is copied: {copy_art:?}");
+    assert!(copy_art.contains(&line), "a line hanging over the edge is copied: {copy_art:?}");
+    assert!(!copy_art.contains(&outside), "outside shape is not copied: {copy_art:?}");
+
+    // If Artboard 1 is added next to Artboard 0, art primarily on Artboard 1 is not copied with Artboard 0:
+    d.artboards.push(Artboard {
+        id: 2,
+        name: "Artboard 2".into(),
+        rect: Rect::new(200.0, 0.0, 400.0, 200.0),
+        locked: false,
+        show_center_mark: false,
+        show_cross_hairs: false,
+        show_video_safe_areas: false,
+        video_ruler_pixel_aspect_ratio: 1.0,
+        color: None,
+        guide_label: None,
+    });
+    // Shape spanning (190..300) x (50..150): 10pt on Artboard 0, 100pt on Artboard 1.
+    let neighbor_art = d.alloc_id();
+    d.insert(Some(layer), usize::MAX, Node::path(neighbor_art, shapes::rectangle(Rect::new(190.0, 50.0, 300.0, 150.0)), Appearance::default_art()))
+        .unwrap();
+
+    let copy_art0 = d.art_with_artboard(0, false);
+    assert!(!copy_art0.contains(&neighbor_art), "art owned by neighboring Artboard 1 is not copied with Artboard 0");
+    let copy_art1 = d.art_with_artboard(1, false);
+    assert!(copy_art1.contains(&neighbor_art), "art owned by Artboard 1 is copied with Artboard 1");
+}
+
+/// A moved artboard takes an overhanging background, a group crossing its edge, and a clip group
+/// whose clipping path crosses the edge. A partially overlapping object goes with its owner.
+/// Art also on another locked artboard and locked or hidden art stay unless `locked_and_hidden`.
+#[test]
+fn art_moving_with_takes_art_partly_on_the_artboard() {
+    let mut d = Document::new(200.0, 200.0);
+    d.artboards.push(Artboard { id: 2, rect: Rect::new(300.0, 0.0, 500.0, 200.0), ..d.artboards[0].clone() });
+    let layer = d.layers[0].id;
+    let add = |d: &mut Document, n: Node| {
+        let id = n.id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        id
+    };
+    let path = |d: &mut Document, r: Rect| Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default_art());
+    let bg = path(&mut d, Rect::new(-10.0, -10.0, 210.0, 210.0));
+    let bg = add(&mut d, bg);
+    let (g1, g2) = (path(&mut d, Rect::new(150.0, 20.0, 190.0, 40.0)), path(&mut d, Rect::new(190.0, 20.0, 240.0, 40.0)));
+    let group = Node::group(d.alloc_id(), vec![Arc::new(g1), Arc::new(g2)]);
+    let group = add(&mut d, group);
+    // The clip path crosses the left edge; the clipped art reaches the other artboard.
+    let (clip, wide) = (path(&mut d, Rect::new(-20.0, 50.0, 60.0, 100.0)), path(&mut d, Rect::new(-100.0, 50.0, 450.0, 100.0)));
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(wide)], clip: true });
+    let clipped = add(&mut d, clipped);
+    // 20 pt on artboard 0, 100 pt on artboard 1, the center on neither.
+    let span = path(&mut d, Rect::new(180.0, 120.0, 400.0, 140.0));
+    let span = add(&mut d, span);
+    let far = path(&mut d, Rect::new(600.0, 0.0, 700.0, 100.0));
+    let far = add(&mut d, far);
+    // Nothing lies wholly inside artboard 0.
+    assert!(d.art_on_artboard(d.artboards[0].rect, false).is_empty());
+
+    assert_eq!(d.art_moving_with(0, false), vec![bg, group, clipped]);
+    assert_eq!(d.art_moving_with(1, false), vec![span]);
+    assert_eq!(d.art_moving_with(0, false), d.art_with_artboard(0, false), "a move takes what a copy takes");
+    assert_eq!(d.artboard_owning(d.node(span).unwrap().geometric_bounds().unwrap()), Some(1));
+    assert_eq!(d.artboard_owning(d.node(far).unwrap().geometric_bounds().unwrap()), None);
+
+    // Locked and hidden art stays unless `locked_and_hidden`.
+    d.node_mut(bg).unwrap().locked = true;
+    d.node_mut(group).unwrap().visible = false;
+    assert_eq!(d.art_moving_with(0, false), vec![clipped]);
+    assert_eq!(d.art_moving_with(0, true), vec![bg, group, clipped]);
+
+    // Art partly on artboard 0 that also lies on a locked artboard 1 stays unless `locked_and_hidden`.
+    d.artboards[1].locked = true;
+    let mostly0 = path(&mut d, Rect::new(150.0, 160.0, 320.0, 180.0));
+    let mostly0 = add(&mut d, mostly0);
+    assert!(!d.art_moving_with(0, false).contains(&mostly0));
+    assert!(d.art_moving_with(0, true).contains(&mostly0));
+    assert!(d.art_with_artboard(0, false).contains(&mostly0), "a copy takes it");
+}
+
+#[test]
+fn artboard_for_bounds_edge_cases_and_tie_breaks() {
+    let mut d = Document::new(100.0, 100.0);
+    // Artboard 0: (0, 0, 100, 100)
+    // Artboard 1: (200, 0, 300, 100)
+    d.artboards.push(Artboard {
+        id: 2,
+        name: "Artboard 2".into(),
+        rect: Rect::new(200.0, 0.0, 300.0, 100.0),
+        locked: false,
+        show_center_mark: false,
+        show_cross_hairs: false,
+        show_video_safe_areas: false,
+        video_ruler_pixel_aspect_ratio: 1.0,
+        color: None,
+        guide_label: None,
+    });
+
+    // 1. Artwork whose center is outside all boards, but overlaps Artboard 0 most:
+    // Bounds: (50, -100, 150, 50) -> Center: (100, -25) which is outside all artboards.
+    // Overlap with Board 0: 50x50 = 2500; Board 1: 0.
+    let b_center_outside = Rect::new(50.0, -100.0, 150.0, 50.0);
+    assert_eq!(d.artboard_for_bounds(b_center_outside), Some(0));
+
+    // 2. Equal overlap on two boards (defined tie-break: the lower index, board 0):
+    // Bounds: (50, -50, 250, 50) -> Center: (150, 0) outside all boards.
+    // Overlap with Board 0: (50..100) x (0..50) = 2500; Board 1: (200..250) x (0..50) = 2500.
+    let b_equal_overlap = Rect::new(50.0, -50.0, 250.0, 50.0);
+    assert_eq!(d.artboard_for_bounds(b_equal_overlap), Some(0), "equal overlap picks lower index");
+
+    // 3. No overlap at all: returns None.
+    let b_no_overlap = Rect::new(500.0, 500.0, 600.0, 600.0);
+    assert_eq!(d.artboard_for_bounds(b_no_overlap), None);
+
+    // 4. Rotated object bounds (bounds, not the inner geometry):
+    // A 40x40 square rotated 45 deg centered at (50, 50) has bounding box ~56.57x56.57.
+    let b_rotated_bounds = Rect::new(50.0 - 28.28, 50.0 - 28.28, 50.0 + 28.28, 50.0 + 28.28);
+    assert_eq!(d.artboard_for_bounds(b_rotated_bounds), Some(0));
+
+    // 5. Zero-size bounds (a point):
+    // On board 0:
+    let b_zero_on_board = Rect::new(50.0, 50.0, 50.0, 50.0);
+    assert_eq!(d.artboard_for_bounds(b_zero_on_board), Some(0));
+    // Outside all boards:
+    let b_zero_outside = Rect::new(150.0, 50.0, 150.0, 50.0);
+    assert_eq!(d.artboard_for_bounds(b_zero_outside), None);
+
+    // 6. Straight lines whose center is outside every board: owned by the board they lie on most,
+    // as a rectangle of any thickness would be (they have no area to compare).
+    // Horizontal, from x = -100 to 50 on board 0: center (-25, 50).
+    assert_eq!(d.artboard_for_bounds(Rect::new(-100.0, 50.0, 50.0, 50.0)), Some(0));
+    assert_eq!(d.artboard_for_bounds(Rect::new(-100.0, 50.0, 50.0, 50.1)), Some(0), "the same as a thin rectangle");
+    // Vertical, from y = -100 to 50 on board 1: center (250, -25).
+    assert_eq!(d.artboard_for_bounds(Rect::new(250.0, -100.0, 250.0, 50.0)), Some(1));
+    // Below both boards.
+    assert_eq!(d.artboard_for_bounds(Rect::new(80.0, 120.0, 260.0, 120.0)), None);
+    // Across the gap between the boards, 20 pt on board 0 and 60 on board 1.
+    assert_eq!(d.artboard_for_bounds(Rect::new(80.0, 50.0, 260.0, 50.0)), Some(1), "center (170, 50) in the gap: board 1 holds more of it");
+    // Only touching a board's corner from outside: no overlap.
+    let touching = Rect::new(-100.0, 0.0, 0.0, 0.0);
+    assert_eq!(d.artboard_for_bounds(touching), None);
+    assert_eq!(d.artboard_owning(touching), None);
+
+    // Both bleeds hold these unowned bounds. The first match uses the edge tolerance.
+    d.setup.bleed = [60.0; 4];
+    let in_both_bleeds = Rect::new(150.0, 20.0, 160.0 + 0.5e-6, 40.0);
+    assert_eq!(d.artboard_for_bounds(in_both_bleeds), None);
+    assert!(d.artboard_takes(0, in_both_bleeds));
+    assert!(d.artboard_takes(1, in_both_bleeds));
+    assert_eq!(d.artboard_owning(in_both_bleeds), Some(0));
+}
+
 /// The art on a locked artboard (each object of a layer whose bounds overlap it, a group as one
 /// object) can't be edited, and Select All, a click and a marquee pass over it; art flush with
 /// the artboard from outside isn't on it, a layer is on no artboard, and new art isn't on one.
@@ -684,6 +882,65 @@ fn reid_gives_fresh_ids() {
     assert_ne!(copy.id, g);
     let ids: Vec<NodeId> = copy.children().unwrap().iter().map(|c| c.id).collect();
     assert!(!ids.contains(&a) && !ids.contains(&b));
+}
+
+/// A copy of an Image Trace object records the copies of the objects its trace made, nested ones
+/// included, and not the copy of an object added to it later.
+#[test]
+fn reid_remaps_what_a_tracing_records_it_made() {
+    let (mut d, a, b) = doc_with_rects();
+    let na = (*d.remove(a).unwrap()).clone();
+    let nb = (*d.remove(b).unwrap()).clone();
+    let inner = d.alloc_id();
+    let inner = Node::group(inner, vec![Arc::new(na)]);
+    let mut tracing = Node::group(d.alloc_id(), vec![Arc::new(inner.clone()), Arc::new(nb)]);
+    tracing.extras_mut().trace = Some(Box::new(serde_json::json!({"preset": "Default"})));
+    tracing.set_trace_made(&crate::TraceMade::of([inner.id, a]));
+    let copy = d.reid(&tracing);
+    let made = copy.trace_made().unwrap();
+    let ch = copy.children().unwrap();
+    let (inner_copy, added_copy) = (&ch[0], &ch[1]);
+    let a_copy = inner_copy.children().unwrap()[0].id;
+    assert!(made.contains(inner_copy.id) && made.contains(a_copy));
+    assert!(!made.contains(added_copy.id) && !made.contains(inner.id) && !made.contains(a) && !made.contains(b));
+    assert_eq!(made, crate::TraceMade::of([inner_copy.id, a_copy]));
+}
+
+/// A copy of a node in the document takes the Symbol Set Density recorded for it; a node from
+/// another document with the same id does not.
+#[test]
+fn reid_copies_the_set_density_of_the_documents_own_node() {
+    let (mut d, a, _) = doc_with_rects();
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ a.0.to_string(): 2.0 }));
+    let density = |d: &Document, id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).cloned();
+    let own = d.node(a).cloned().unwrap();
+    let copy = d.reid(&own);
+    assert_eq!(density(&d, copy.id), Some(serde_json::json!(2.0)));
+    let foreign = Node::group(a, vec![]);
+    let copy = d.reid(&foreign);
+    assert_eq!(density(&d, copy.id), None);
+}
+
+/// A pasted copy and its descendants take the densities recorded at Copy, and none where Copy
+/// recorded none, whatever [`Document::reid`] found for an identical node in the document.
+#[test]
+fn carry_set_densities_gives_the_densities_recorded_at_copy() {
+    let (mut d, a, b) = doc_with_rects();
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ a.0.to_string(): 2.0 }));
+    let density = |d: &Document, id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).cloned();
+    let (na, nb) = (d.node(a).cloned().unwrap(), d.node(b).cloned().unwrap());
+    // Copy recorded nothing for `a`: the copy reid gave a density loses it.
+    let copy = d.reid(&na);
+    assert_eq!(density(&d, copy.id), Some(serde_json::json!(2.0)));
+    d.carry_set_densities(&na, &copy, &Default::default());
+    assert_eq!(density(&d, copy.id), None);
+    // Copy recorded 7 for `b` inside a group: the group's copy has none, and `b`'s copy has 7.
+    let g = d.alloc_id();
+    let group = Node::group(g, vec![Arc::new(nb)]);
+    let copy = d.reid(&group);
+    d.carry_set_densities(&group, &copy, &[(b, serde_json::json!(7.0))].into_iter().collect());
+    let inner = copy.children().unwrap()[0].id;
+    assert_eq!((density(&d, copy.id), density(&d, inner)), (None, Some(serde_json::json!(7.0))));
 }
 
 #[test]

@@ -2,9 +2,9 @@
 //! count as similar, and edits made to one of them reaching the others in proportion, as one undo
 //! step. Behaviour: <https://helpx.adobe.com/illustrator/desktop/manage-objects/edit-objects/edit-similar-objects.html>.
 
+use craft_geom::{Affine, PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect};
 
 use crate::*;
 
@@ -120,14 +120,250 @@ fn selecting_one_object_highlights_the_similar_objects_before_global_edit_starts
 }
 
 #[test]
+fn after_an_edit_only_the_changed_objects_are_compared_again_from_scratch() {
+    use crate::cmd::globaledit::{FORMS_MADE, OUTLINES_MADE, highlights};
+    let made = || (FORMS_MADE.with(std::cell::Cell::get), OUTLINES_MADE.with(std::cell::Cell::get));
+    let since = |b: (usize, usize)| {
+        let n = made();
+        (n.0 - b.0, n.1 - b.1)
+    };
+    let mut s = session();
+    let key = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let copies: Vec<NodeId> = (1..40).map(|i| rect(&mut s, 20.0 * f64::from(i % 20), 100.0 + 20.0 * f64::from(i / 20), 10.0, 10.0)).collect();
+    sel(&mut s, &[key]);
+    let before = made();
+    assert_eq!(highlights(&s).len(), 39);
+    assert_eq!(since(before), (40, 39), "the first preview measures each object");
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let before = made();
+    assert_eq!(highlights(&s).len(), 39);
+    assert_eq!(since(before), (2, 0), "the selected object before and after the move only: the copies are unchanged");
+    sel(&mut s, &[copies[0]]);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
+    sel(&mut s, &[copies[1]]);
+    s.execute("object.move", &json!({"dx": 300, "dy": 0})).unwrap();
+    sel(&mut s, &[copies[2]]);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    sel(&mut s, &[key]);
+    let before = made();
+    let shown = highlights(&s);
+    assert_eq!(since(before), (4, 2), "the selected object and the three edited copies, two of them still similar");
+    assert_eq!(shown.len(), 38, "the widened copy is another shape; the moved and the enlarged ones still match");
+    let moved = node(&s, copies[1]).stroke_path().unwrap();
+    assert!(shown.groups.iter().flat_map(|(_, paths)| paths.iter()).any(|p| *p == moved), "the moved copy is shown where it is now");
+    s.execute("select.globalEditOptions", &json!({"size": true})).unwrap();
+    assert_eq!(highlights(&s).len(), 37, "with Size, the enlarged copy is left out");
+    assert_eq!(crate::cmd::globaledit::match_count(&s), 38);
+}
+
+#[test]
+fn an_edit_to_the_selected_object_alone_keeps_the_similar_objects_without_a_walk() {
+    use crate::cmd::globaledit::{OBJECTS_WALKED, highlights};
+    let walked = || OBJECTS_WALKED.with(std::cell::Cell::get);
+    // The outlines `highlights` gives, and how many objects it looked at for them.
+    let shown = |s: &Session| {
+        let before = walked();
+        let out = highlights(s);
+        (out, walked() - before)
+    };
+    // The outlines in each layer color.
+    let paths = |h: &crate::cmd::globaledit::Highlights| h.groups.iter().map(|(c, p)| (*c, p.to_vec())).collect::<Vec<_>>();
+    // The outlines a walk finds, the options set again so that nothing is kept.
+    let fresh = |s: &mut Session| {
+        let size = s.global_edit_options.size;
+        s.execute("select.globalEditOptions", &json!({"size": !size})).unwrap();
+        highlights(s);
+        s.execute("select.globalEditOptions", &json!({"size": size})).unwrap();
+        let before = walked();
+        let out = highlights(s);
+        assert!(walked() > before, "a walk");
+        paths(&out)
+    };
+    let mut s = session();
+    let key = rect(&mut s, 0.37, 0.91, 10.3, 10.3);
+    let copies: Vec<NodeId> = (1..40).map(|i| rect(&mut s, 20.0 * f64::from(i % 20), 100.0 + 20.0 * f64::from(i / 20), 10.3, 10.3)).collect();
+    sel(&mut s, &[key]);
+    let (first, n) = shown(&s);
+    assert_eq!(first.len(), 39);
+    assert!(n >= 40, "the first preview walks every object");
+
+    // The move rounds the form in its unit box differently; the same objects are like it.
+    s.execute("object.move", &json!({"dx": 3.17, "dy": 1.29})).unwrap();
+    let (out, n) = shown(&s);
+    assert_eq!(n, 0, "a move of the selected object alone compares the others as before");
+    assert!(std::sync::Arc::ptr_eq(&out, &first), "the canvas keeps the outlines it stroked");
+    assert_eq!(paths(&out), fresh(&mut s));
+
+    // Another object moved: it is shown where it is now.
+    sel(&mut s, &[copies[0]]);
+    s.execute("object.move", &json!({"dx": 300, "dy": 0})).unwrap();
+    sel(&mut s, &[key]);
+    let (out, n) = shown(&s);
+    assert!(n > 0, "another object changed");
+    let moved = node(&s, copies[0]).stroke_path().unwrap();
+    assert!(out.groups.iter().flat_map(|(_, p)| p.iter()).any(|p| *p == moved), "the moved copy is shown where it is now");
+    assert_eq!(paths(&out), fresh(&mut s));
+
+    // The selected object took another shape: none of the squares is like it.
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
+    let (out, n) = shown(&s);
+    assert!(n > 0 && out.is_empty(), "the widened square matches none of the squares");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s).0.len(), 39);
+
+    // With Size, a larger copy of the selected square is another size.
+    s.execute("select.globalEditOptions", &json!({"size": true})).unwrap();
+    assert_eq!(shown(&s).0.len(), 39);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    let (out, n) = shown(&s);
+    assert!(n > 0 && out.is_empty(), "the enlarged square has the size of none of them");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.globalEditOptions", &json!({"size": false})).unwrap();
+
+    // With Appearance, another fill on the selected square leaves the others out.
+    s.execute("select.globalEditOptions", &json!({"appearance": true})).unwrap();
+    assert_eq!(shown(&s).0.len(), 39);
+    s.execute("paint.setFill", &json!({"color": "#12ab34"})).unwrap();
+    let (out, n) = shown(&s);
+    assert!(n > 0 && out.is_empty(), "the others have another fill now");
+    s.execute("select.globalEditOptions", &json!({"appearance": false})).unwrap();
+
+    // Reflected, the selected kite keeps its size but is no longer like its copy.
+    let lone = kite(&mut s, 0.0, 500.0, 1.0);
+    kite(&mut s, 200.0, 500.0, 1.0);
+    sel(&mut s, &[lone]);
+    assert_eq!(shown(&s).0.len(), 1);
+    s.execute("object.reflect", &json!({"axis": "vertical"})).unwrap();
+    let (out, n) = shown(&s);
+    assert!(n > 0 && out.is_empty(), "a reflected copy is not like it");
+}
+
+#[test]
+fn another_layer_locked_leaves_its_objects_out_of_the_similar_objects() {
+    use crate::cmd::globaledit::highlights;
+    let mut s = session();
+    let key = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    rect(&mut s, 20.0, 0.0, 10.0, 10.0);
+    let other = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    rect(&mut s, 40.0, 0.0, 10.0, 10.0);
+    rect(&mut s, 60.0, 0.0, 10.0, 10.0);
+    sel(&mut s, &[key]);
+    assert_eq!(highlights(&s).len(), 3);
+    s.execute("layer.setProps", &json!({"id": other.0, "locked": true})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [key]);
+    assert_eq!(highlights(&s).len(), 1, "the squares on the locked layer are left out");
+}
+
+#[test]
+fn a_new_artboard_brings_the_objects_on_it_into_the_similar_objects() {
+    use crate::cmd::globaledit::highlights;
+    let mut s = session();
+    let key = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    rect(&mut s, 20.0, 0.0, 10.0, 10.0);
+    rect(&mut s, 1100.0, 100.0, 10.0, 10.0);
+    s.execute("select.globalEditOptions", &json!({"includeCanvas": false})).unwrap();
+    sel(&mut s, &[key]);
+    assert_eq!(highlights(&s).len(), 1, "the square on the canvas is left out");
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 400, "height": 400})).unwrap();
+    sel(&mut s, &[key]);
+    assert_eq!(highlights(&s).len(), 2, "the square is on an artboard now");
+}
+
+#[test]
+fn a_symbol_redrawn_brings_its_instances_onto_the_artboard() {
+    use crate::cmd::globaledit::highlights;
+    let mut s = session();
+    let r = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    let key = NodeId(s.execute("symbol.new", &json!({"ids": [r.0], "name": "Tile"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("symbol.place", &json!({"name": "Tile", "x": 1000, "y": 300})).unwrap();
+    s.execute("select.globalEditOptions", &json!({"includeCanvas": false})).unwrap();
+    sel(&mut s, &[key]);
+    assert!(highlights(&s).is_empty(), "the other instance is on the canvas");
+    // The symbol's art drawn 400 pt to the left: the other instance lies on the artboard.
+    let st = s.doc_mut().unwrap();
+    let d = std::sync::Arc::make_mut(&mut st.doc);
+    let art = std::sync::Arc::make_mut(&mut d.symbols[0].art);
+    art.transform(Affine::translate((-400.0, 0.0)), vectorcraft_doc::Scaling::default());
+    st.revision += 1;
+    assert_eq!(highlights(&s).len(), 1, "the other instance is on the artboard now");
+}
+
+#[test]
+fn a_symbol_instance_put_in_perspective_has_another_size() {
+    use crate::cmd::globaledit::highlights;
+    let mut s = session();
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    let r = rect(&mut s, 450.0, 300.0, 100.0, 100.0);
+    let key = NodeId(s.execute("symbol.new", &json!({"ids": [r.0], "name": "Tile"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("symbol.place", &json!({"name": "Tile", "x": 100, "y": 100})).unwrap();
+    s.execute("select.globalEditOptions", &json!({"size": true})).unwrap();
+    sel(&mut s, &[key]);
+    assert_eq!(highlights(&s).len(), 1);
+    let size = |s: &Session| bounds(s, key).size();
+    let was = size(&s);
+    s.execute("perspective.attach", &json!({"ids": [key.0], "plane": "right"})).unwrap();
+    sel(&mut s, &[key]);
+    assert_ne!(size(&s), was, "the projection changes the instance's size");
+    assert!(highlights(&s).is_empty(), "the other instance has the size the selected one had");
+}
+
+#[test]
+fn a_part_of_a_dynamic_symbol_instance_selected_shows_no_similar_objects() {
+    use crate::cmd::globaledit::highlights;
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let b = rect(&mut s, 20.0, 0.0, 10.0, 10.0);
+    let inst = NodeId(s.execute("symbol.new", &json!({"name": "Pair", "ids": [a.0, b.0], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("symbol.place", &json!({"name": "Pair", "x": 300, "y": 300})).unwrap();
+    sel(&mut s, &[inst]);
+    assert_eq!(highlights(&s).len(), 1);
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [inst]);
+    assert!(highlights(&s).is_empty(), "Global Edit does not take a part of the art");
+    sel(&mut s, &[inst]);
+    assert_eq!(highlights(&s).len(), 1, "the whole instance again");
+}
+
+#[test]
+fn a_group_selected_inside_a_group_keeps_its_similar_objects_after_a_move() {
+    use crate::cmd::globaledit::{OBJECTS_WALKED, highlights};
+    let walked = || OBJECTS_WALKED.with(std::cell::Cell::get);
+    let mut s = session();
+    let group = |s: &mut Session, ids: &[NodeId]| {
+        sel(s, ids);
+        NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap())
+    };
+    // A group of two squares inside an outer group with a third square, and a copy of both: the
+    // copy's inner group is like the selected inner group.
+    let a = [rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 20.0, 0.0, 10.0, 10.0)];
+    let inner = group(&mut s, &a);
+    let third = rect(&mut s, 40.0, 0.0, 10.0, 10.0);
+    let outer = group(&mut s, &[inner, third]);
+    let b = [rect(&mut s, 0.0, 100.0, 10.0, 10.0), rect(&mut s, 20.0, 100.0, 10.0, 10.0)];
+    let inner_copy = group(&mut s, &b);
+    let third_copy = rect(&mut s, 40.0, 100.0, 10.0, 10.0);
+    group(&mut s, &[inner_copy, third_copy]);
+    sel(&mut s, &[inner]);
+    let first = highlights(&s);
+    assert_eq!(crate::cmd::globaledit::match_count(&s), 2, "the copy's inner group; the outer group {outer} holds the selected one");
+    assert!(!first.is_empty());
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let before = walked();
+    assert!(std::sync::Arc::ptr_eq(&highlights(&s), &first));
+    assert_eq!(walked(), before, "the outer group changed with the selected group only");
+    s.execute("select.globalEditOptions", &json!({"size": true})).unwrap();
+    s.execute("select.globalEditOptions", &json!({"size": false})).unwrap();
+    assert_eq!(highlights(&s).groups, first.groups, "a walk finds the same");
+    assert!(walked() > before);
+}
+
+#[test]
 fn the_canvas_highlights_similar_objects_before_the_start_with_the_selection_tool_only() {
     let mut s = session();
     let [a, b, ..] = squares(&mut s);
     let outline = node(&s, b).stroke_path().unwrap();
     let shown = |s: &mut Session| {
-        s.overlays(ViewInfo::default())
-            .iter()
-            .any(|o| matches!(o, vectorcraft_tools::Overlay::Path { path, width, .. } if *path == outline && *width == 1.0))
+        s.overlays(ViewInfo::default()).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Outlines { paths, .. } if paths.contains(&outline)))
     };
     sel(&mut s, &[a]);
     s.select_tool("selection", ViewInfo::default()).unwrap();
@@ -136,6 +372,42 @@ fn the_canvas_highlights_similar_objects_before_the_start_with_the_selection_too
     assert!(!shown(&mut s), "not with another tool before Global Edit starts");
     s.execute("select.globalEdit", &json!({})).unwrap();
     assert!(shown(&mut s), "while Global Edit is on, with any tool");
+}
+
+/// Each frame hands the canvas the kept outlines, one overlay per layer color sharing them, with no copy of a path; the
+/// revision changes when the outlines are found again.
+#[test]
+fn every_frame_shares_the_kept_outlines_instead_of_copying_each_one() {
+    use std::sync::Arc;
+    use vectorcraft_tools::Overlay;
+    let outlines = |s: &mut Session| -> Vec<(Arc<[craft_geom::BezPath]>, u64)> {
+        s.overlays(ViewInfo::default())
+            .into_iter()
+            .filter_map(|o| if let Overlay::Outlines { paths, revision, .. } = o { Some((paths, revision)) } else { None })
+            .collect()
+    };
+    let mut s = session();
+    let key = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    for i in 1..200 {
+        rect(&mut s, 20.0 * f64::from(i % 20), 100.0 + 20.0 * f64::from(i / 20), 10.0, 10.0);
+    }
+    sel(&mut s, &[key]);
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    let first = outlines(&mut s);
+    let [(paths, revision)] = &first[..] else { panic!("one overlay for the one layer color, not one per object: {}", first.len()) };
+    assert_eq!(paths.len(), 199);
+    let second = outlines(&mut s);
+    let [(again, same)] = &second[..] else { panic!("{}", second.len()) };
+    assert!(Arc::ptr_eq(paths, again), "the next frame gets the same outlines, not a copy");
+    assert_eq!(same, revision);
+    s.execute("select.globalEdit", &json!({})).unwrap();
+    let on = outlines(&mut s);
+    let [(members, started)] = &on[..] else { panic!("{}", on.len()) };
+    assert_eq!(members.len(), 199);
+    assert_ne!(started, revision, "outlines found again take a new revision");
+    let next = outlines(&mut s);
+    let [(kept, still)] = &next[..] else { panic!("{}", next.len()) };
+    assert!(Arc::ptr_eq(members, kept) && still == started, "and are kept from frame to frame while Global Edit is on");
 }
 
 #[test]
@@ -452,6 +724,24 @@ fn a_stroke_weight_change_leaves_each_members_own_fill_and_stroke_colour() {
     assert_eq!(stroke(&s, b), ("#00ff00".to_string(), 5.0), "and its own stroke colour, with the new weight");
     assert_eq!(stroke(&s, c).1, 5.0, "the weight is the model's, not scaled");
     assert_eq!((fill(&s, a), fill(&s, c)), (a_fill, c_fill));
+}
+
+#[test]
+fn a_brush_change_clears_each_members_own_brush_settings_and_other_changes_keep_them() {
+    let mut s = session();
+    let [a, b, c, ..] = squares(&mut s);
+    s.execute("brush.apply", &json!({"name": "Arrow", "ids": [a.0, b.0, c.0]})).unwrap();
+    s.execute("brush.objectOptions", &json!({"ids": [b.0], "params": {"width": 50}})).unwrap();
+    let own = |s: &Session, id: NodeId| Value::Object(node(s, id).appearance.stroke().unwrap().brush_options.clone());
+    assert_eq!(own(&s, b), json!({"width": 50.0}));
+    start(&mut s, a, json!({}));
+    s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    assert_eq!(own(&s, b), json!({"width": 50.0}), "a weight change keeps the copy's own settings");
+    s.execute("brush.apply", &json!({"name": "Diamonds"})).unwrap();
+    for id in [a, b, c] {
+        assert_eq!(node(&s, id).appearance.stroke().unwrap().brush.as_deref(), Some("Diamonds"));
+        assert_eq!(own(&s, id), json!({}), "the settings for the old brush go with it");
+    }
 }
 
 #[test]
@@ -794,7 +1084,7 @@ fn an_object_added_to_the_group_is_added_to_the_others() {
     let added = s
         .edit("add", |d, _| {
             let id = d.alloc_id();
-            let path = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 80.0, 10.0, 90.0));
+            let path = craft_geom::shapes::rectangle(Rect::new(0.0, 80.0, 10.0, 90.0));
             d.insert(Some(g), usize::MAX, Node::path(id, path, vectorcraft_doc::Appearance::default_art()))
                 .map_err(|e| EngineError::Other(e.to_string()))
         })
@@ -817,7 +1107,7 @@ fn global_edit_takes_at_most_max_members() {
             for i in 0..MAX_MEMBERS + 5 {
                 let (x, y) = ((i % 70) as f64 * 10.0, (i / 70 % 50) as f64 * 10.0);
                 let id = d.alloc_id();
-                let path = vectorcraft_geom::shapes::rectangle(Rect::new(x, y, x + 8.0, y + 8.0));
+                let path = craft_geom::shapes::rectangle(Rect::new(x, y, x + 8.0, y + 8.0));
                 d.insert(layer, usize::MAX, Node::path(id, path, vectorcraft_doc::Appearance::default_art()))
                     .map_err(|e| EngineError::Other(e.to_string()))?;
                 first.get_or_insert(id);

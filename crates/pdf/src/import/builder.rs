@@ -1,16 +1,44 @@
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE,
-    UNNAMED_CHARACTERS_NOTE, max_objects,
+    CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS,
+    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, max_objects,
 };
 use super::reshaped;
-use super::state::{Builder, Frame, FrameKind, GlyphRun, Saved, bounds, grouped, mean_scale, paints, round3, same_stroke, stroke_layer, type_stroke};
+use super::state::{
+    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, grouped, mean_scale, paints, round3, same_stroke, stroke_layer, type_stroke,
+};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
     FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId, NodeKind, OpacityMask, Paint,
     PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextLine, TextOverprint, TilingPattern,
     Upright, Walked, clipped, contains, fold_stop_opacity, function_paint, gradient_shape, is_rectangle, luminance, mask_spec, shading_gradient,
 };
+use crate::import_fonts::program_facts;
+use vectorcraft_text::{FileFontInfo, FileGlyph};
+
+/// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
+/// beyond them the oldest is finished, and strokes over its glyphs come in as type of their own.
+/// They are the lines its fill pass finished, besides the open one: a `TJ` over up to 65 lines is
+/// filled and stroked, one over more is a filled object and a stroked one for each part. The
+/// pass's first stroke goes over a glyph finished so, which can match a glyph kept (a `TJ` that
+/// draws it again where it began): a first stroke that may go over one of them is type of its own
+/// too, and ends the pass ([`Builder::hold_stroke`]).
+const MAX_PARKED: usize = 64;
+
+/// The most strokes of a stroke pass held to be matched to the glyphs they go over
+/// ([`Builder::hold_stroke`]): beyond them, those held are matched to the last glyphs filled one
+/// after another that they go over, with as many glyphs filled from there on as strokes held
+/// ([`Builder::replayed`]), and the pass goes on from there. The reader tells no operator's
+/// start, so the last such run is taken: the operator's fill pass is the one right before its
+/// stroke pass. An operator that fills the same run of more than this many glyphs twice at the
+/// same places may have its first strokes matched to its second copy; such a pass is matched as
+/// well as it can be, not exactly.
+const MAX_HELD: usize = 4096;
+
+/// The most glyphs [`Builder::replayed`] compares to the strokes held, for bounded work on
+/// hostile input: beyond them, each stroke goes over the first glyph it may go over after the one
+/// the stroke before it goes over.
+const MAX_REPLAY_WORK: usize = 1 << 20;
 
 fn is_colour_face(face: &vectorcraft_text::FontFace) -> bool {
     use skrifa::Tag;
@@ -25,6 +53,12 @@ fn is_colour_face(face: &vectorcraft_text::FontFace) -> bool {
 }
 
 impl<'p> Builder<'p> {
+    /// Draw type in the fonts the file embeds (the default) or not ([`crate::ImportOptions::embedded_fonts`]).
+    pub(super) fn with_embedded_fonts(mut self, on: bool) -> Self {
+        self.embedded_fonts = on;
+        self
+    }
+
     pub(super) fn new(next: u64, colors: Colors<'p>, text_as: TextAs, route: bool) -> Self {
         Self {
             colors,
@@ -37,19 +71,28 @@ impl<'p> Builder<'p> {
             type3_run: None,
             text: None,
             text_glyphs: vec![],
+            parked: vec![],
+            held: vec![],
+            lost: None,
             text_as,
+            embedded_fonts: true,
             actual: Default::default(),
             images: HashMap::new(),
             image_keys: HashMap::new(),
             raster_scales: HashMap::new(),
             cmyk_keys: HashSet::new(),
+            jpeg_keys: HashSet::new(),
+            intent_cmyk: None,
             separation_paints: HashMap::new(),
+            fill_overprint: (false, 0),
             opaque: HashSet::new(),
             warnings: vec![],
             fonts: HashMap::new(),
             font_names: HashMap::new(),
             families: None,
             missing_fonts: vec![],
+            file_glyphs: crate::import_fonts::FileFontGlyphs::default(),
+            file_fonts: HashMap::new(),
             cid_text: HashMap::new(),
             font_chars: HashMap::new(),
             matched: HashMap::new(),
@@ -114,10 +157,14 @@ impl<'p> Builder<'p> {
         self.stack = vec![Frame::new(FrameKind::Root)];
         self.root_groups.clear();
         self.blend = BlendMode::Normal;
+        self.fill_overprint = (false, 0);
         self.glyphs = None;
         self.type3_run = None;
         self.text = None;
         self.text_glyphs.clear();
+        self.parked.clear();
+        self.held.clear();
+        self.lost = None;
         self.mask = None;
         self.masked.clear();
         self.marked.clear();
@@ -136,6 +183,21 @@ impl<'p> Builder<'p> {
         }
         self.paint_at += 1;
         self.scan.overprints && self.scan.paints.get(self.paint_at - 1).copied().unwrap_or(false)
+    }
+
+    /// Whether the image the interpreter draws now, colorized by `paint`, overprints: its fill
+    /// overprint, as the interpreter reported it for this image. Off in a nested reading, as for
+    /// paths. A process color (one without a swatch) overprinting in mode 0 is reported as paths
+    /// are ([`OVERPRINT_ZERO_MODE`]).
+    pub(super) fn image_overprint(&mut self, paint: &Paint) -> bool {
+        let (on, mode) = self.fill_overprint;
+        if !on || self.nested > 0 {
+            return false;
+        }
+        if mode == 0 && matches!(paint, Paint::Solid { swatch: None, .. }) {
+            self.warn(OVERPRINT_ZERO_MODE);
+        }
+        true
     }
 
     /// What the interpreter draws now, as the page's walk counts it: the path whose turn comes
@@ -163,9 +225,10 @@ impl<'p> Builder<'p> {
     pub(super) fn end_page(&mut self) -> Vec<(Option<usize>, Vec<Arc<Node>>)> {
         let mut children = self.close_frames();
         // The interpreter drew another number of paths than the file was read to paint: which
-        // of them overprint can't be trusted.
+        // of them overprint can't be trusted. An image's overprint comes from the interpreter
+        // itself, so it stays.
         if self.scan.overprints && self.paint_at != self.scan.paints.len() {
-            children.iter_mut().for_each(vectorcraft_doc::overprint::clear_overprints);
+            children.iter_mut().for_each(vectorcraft_doc::overprint::clear_paint_overprints);
             self.warn(OVERPRINT_UNREAD);
         }
         let groups = std::mem::take(&mut self.root_groups);
@@ -361,8 +424,9 @@ impl<'p> Builder<'p> {
                     Some(MaskSpec::Mask(m)) => (opacity, Some(m.clone())),
                     None => (opacity, None),
                 };
-                // Isolation only shows with blending inside; knockout with several objects.
-                let isolate = isolate && Node::children_blend(&children, &mut |c| c.blends_through());
+                // Isolation only shows with blending or overprinting inside; knockout with several
+                // objects.
+                let isolate = isolate && (Node::children_blend(&children, &mut |c| c.blends_through()) || children_overprint(&children));
                 let knockout = knockout && children.len() > 1;
                 let plain = opacity >= 0.999 && blend == BlendMode::Normal && mask.is_none() && !isolate && !knockout;
                 if children.is_empty() {
@@ -418,7 +482,10 @@ impl<'p> Builder<'p> {
         }
     }
 
+    /// Finish the open run of glyphs kept as outlines, once the strokes held are matched
+    /// ([`Self::settle_strokes`]): whatever is drawn next ends their stroke pass.
     pub(super) fn flush_glyphs(&mut self) {
+        self.settle_strokes();
         let Some(run) = self.glyphs.take() else { return };
         if run.path.elements().is_empty() {
             return;
@@ -442,23 +509,324 @@ impl<'p> Builder<'p> {
         self.push_node(n);
     }
 
+    /// Finish the open line of type ([`Self::finish_text`]) before something else is drawn: a
+    /// path, an image, a Type 3 glyph's art, or a change of blend mode or soft mask. Nothing is
+    /// drawn between a text-showing operator's fill pass and its stroke pass, so no stroke drawn
+    /// after this goes over a glyph finished before it either: the glyphs of lines finished
+    /// before their stroke pass could end are forgotten ([`Self::park_text`]).
     pub(super) fn flush_text(&mut self) {
+        self.finish_text();
+        self.lost = None;
+    }
+
+    /// Finish the open line of type ([`Self::end_text`]) and the outlines it was kept as. Unlike
+    /// [`Self::flush_text`] it keeps the glyphs of lines finished past the most kept: it also
+    /// runs as the next line starts ([`Self::park_text`]), which may be in the middle of a fill
+    /// pass, after one of its glyphs was kept as an outline.
+    fn finish_text(&mut self) {
         if self.end_text() {
             self.flush_glyphs();
         }
     }
 
-    /// Finish the open line of type. `true`: it was kept as outlines instead ([`reshaped`]), which
-    /// are left open as the glyph run for an outline drawn next to join.
+    /// Finish the open line of type, after the lines parked before it ([`Self::park_text`]).
+    /// `true`: the open line was kept as outlines instead ([`reshaped`]), which are left open as
+    /// the glyph run for an outline drawn next to join. It runs in the middle of a fill pass when
+    /// one of its glyphs is kept as an outline: the glyphs of lines finished past the most kept
+    /// before it are not forgotten there, as they are by [`Self::flush_text`].
     pub(super) fn end_text(&mut self) -> bool {
+        self.settle_strokes();
+        self.release_parked(usize::MAX);
         let glyphs = std::mem::take(&mut self.text_glyphs);
-        let Some(mut line) = self.text.take() else { return false };
+        let Some(line) = self.text.take() else { return false };
+        self.end_line(line, glyphs)
+    }
+
+    /// Finish the first `n` parked lines ([`Self::park_text`]), in the order they were drawn.
+    pub(super) fn release_parked(&mut self, n: usize) {
+        let n = n.min(self.parked.len());
+        if n == 0 {
+            return;
+        }
+        let lines: Vec<_> = self.parked.drain(..n).collect();
+        for (line, glyphs) in lines {
+            if self.end_line(line, glyphs) {
+                self.flush_glyphs();
+            }
+        }
+    }
+
+    /// The open line ends where glyph drawn next starts another. The reader fills every glyph of
+    /// a text-showing operator before it strokes them (fill and stroke rendering): a line that a
+    /// stroke may still be drawn over is parked instead of finished, so that the operator's
+    /// stroke pass still finds the glyphs it filled when its kerning started a new line part way
+    /// through (#8543). Any other line, or with `park` false, is finished with the lines parked
+    /// before it.
+    ///
+    /// Parked lines are finished, oldest first, when the stroke pass goes past them (a stroke is
+    /// drawn over a later line or the open one: [`Self::settle_strokes`]; or over none of them:
+    /// [`Self::end_fills`]), when anything else ends the open line ([`Self::end_text`]), and
+    /// beyond [`MAX_PARKED`] lines: the glyphs of those are kept for the stroke after them
+    /// ([`Self::hold_stroke`]). A line finished here keeps them too ([`Self::finish_text`]): the
+    /// next line starting draws nothing else, and after a glyph kept as an outline there is no
+    /// open line, so the operator's next glyph comes here in the middle of its fill pass.
+    pub(super) fn park_text(&mut self, park: bool) {
+        match self.text.take() {
+            Some(line) if park && line.awaits_stroke() => {
+                let glyphs = std::mem::take(&mut self.text_glyphs);
+                self.parked.push((line, glyphs));
+                let over = self.parked.len().saturating_sub(MAX_PARKED);
+                if over > 0 {
+                    let lost = self.lost.get_or_insert_default();
+                    for (line, _) in self.parked.iter().take(over) {
+                        lost.add(line);
+                    }
+                }
+                self.release_parked(over);
+            }
+            line => {
+                self.text = line;
+                self.finish_text();
+            }
+        }
+    }
+
+    /// A boundary of stroke passes: no stroke drawn from now on goes over a glyph filled before
+    /// it. The strokes held are matched ([`Self::settle_strokes`]), the parked lines finished, and
+    /// the open line's glyphs filled so far closed to strokes ([`TextLine::end_fills`]). A stroke
+    /// that goes over no glyph filled (stroked type of its own) is one: a stroke pass replays the
+    /// glyphs its operator filled last, so a stroke after it isn't part of a pass over glyphs
+    /// filled before it, and stroking those would draw it under the type of its own. The start
+    /// and end of an ActualText span are too: a span's glyphs are stroked within it (#8543).
+    pub(super) fn end_fills(&mut self) {
+        self.lost = None;
+        self.settle_strokes();
+        self.release_parked(usize::MAX);
+        if let Some(line) = &mut self.text {
+            line.end_fills();
+        }
+    }
+
+    /// The parked line at `slot` ([`Self::park_text`]), or the open line at the slot after them.
+    fn line_at(&self, slot: usize) -> Option<&TextLine> {
+        match self.parked.get(slot) {
+            Some((line, _)) => Some(line),
+            None if slot == self.parked.len() => self.text.as_ref(),
+            None => None,
+        }
+    }
+
+    /// The glyph filled right after the one at `at` (a line's slot and its index among the line's
+    /// filled glyphs, as [`Self::next_fill`]): the next on its line, else the first of the line
+    /// after it.
+    fn after_fill(&self, (slot, i): (usize, usize)) -> (usize, usize) {
+        match self.line_at(slot) {
+            Some(line) if i.saturating_add(1) < line.filled_len() => (slot, i.saturating_add(1)),
+            _ => (slot.saturating_add(1), 0),
+        }
+    }
+
+    /// The first glyph filled after `after` that stroke `h` may go over
+    /// ([`TextLine::next_filled`]), as its line's slot ([`Self::line_at`]) and its index among
+    /// the line's filled glyphs: the lines in the order they were drawn, each line's glyphs in
+    /// the order they were filled. From the first glyph with no `after`.
+    fn next_fill(&self, after: Option<(usize, usize)>, h: &HeldStroke) -> Option<(usize, usize)> {
+        let first = after.map_or(0, |(slot, _)| slot);
+        (first..=self.parked.len()).find_map(|slot| {
+            let from = match after {
+                Some((s, i)) if s == slot => i.saturating_add(1),
+                _ => 0,
+            };
+            let i = self.line_at(slot)?.next_filled(from, h.font, h.at, h.opacity, &h.text, h.actual)?;
+            Some((slot, i))
+        })
+    }
+
+    /// The last glyph filled before `before` that stroke `h` may go over ([`Self::next_fill`]).
+    /// From the last glyph with no `before`.
+    fn last_fill(&self, before: Option<(usize, usize)>, h: &HeldStroke) -> Option<(usize, usize)> {
+        let last = before.map_or(self.parked.len(), |(slot, _)| slot);
+        (0..=last).rev().find_map(|slot| {
+            let until = match before {
+                Some((s, i)) if s == slot => i,
+                _ => usize::MAX,
+            };
+            let i = self.line_at(slot)?.last_filled(until, h.font, h.at, h.opacity, &h.text, h.actual)?;
+            Some((slot, i))
+        })
+    }
+
+    /// Hold stroke `h`, over a glyph filled on the open line or a parked one, until its stroke
+    /// pass ends ([`Self::settle_strokes`]). `false`: no glyph filled after those the strokes
+    /// held go over is one it may go over (the strokes held are matched first, and if it may go
+    /// over none then, it isn't held either: it goes over the line as it stands).
+    ///
+    /// The reader fills all the glyphs of a text-showing operator, then strokes the same glyphs
+    /// in the same order (fill and stroke rendering, #8015). Which glyph a stroke goes over is
+    /// only told once the pass has ended: a `TJ` can draw the same glyph at the same place twice
+    /// (its kerning goes back), and an operator can fill and stroke a glyph where one filled
+    /// before it stands, which the device can't tell from a glyph the operator filled (#8543).
+    ///
+    /// The first stroke after lines were finished beyond [`MAX_PARKED`] ([`Self::park_text`])
+    /// that may go over a glyph of theirs may be the start of their stroke pass, which no longer
+    /// finds its first glyphs: it ends the pass ([`Self::end_fills`]) and is type of its own, as
+    /// are the pass's strokes after it. Any other first stroke there is matched as ever: no
+    /// stroke pass is due over those lines once another stroke is drawn.
+    pub(super) fn hold_stroke(&mut self, mut h: HeldStroke) -> bool {
+        if self.lost.take().is_some_and(|lost| lost.may_stroke(h.font, h.at, h.opacity, &h.text, h.actual)) {
+            self.end_fills();
+            return false;
+        }
+        if self.held.len() >= MAX_HELD {
+            self.settle(false);
+        }
+        let mut first = self.next_fill(self.held.last().map(|l| l.first), &h);
+        if first.is_none() && !self.held.is_empty() {
+            self.settle_strokes();
+            first = self.next_fill(None, &h);
+        }
+        let Some(first) = first else { return false };
+        h.first = first;
+        self.held.push(h);
+        true
+    }
+
+    /// Match the strokes held ([`Self::hold_stroke`]) to the glyphs they go over, now that their
+    /// stroke pass has ended, and stroke them. The pass strokes the glyphs filled last, in the
+    /// order they were filled: each stroke goes over the last glyph it may go over that is filled
+    /// before the one the stroke after it goes over. So a `TJ` that draws a glyph twice at the
+    /// same place strokes each where it filled it, and a glyph filled and stroked where one
+    /// filled before it stands strokes the one filled last (#8015, #8543).
+    pub(super) fn settle_strokes(&mut self) {
+        self.settle(true);
+    }
+
+    /// The glyphs the strokes `held` go over when they are the start of a stroke pass that goes
+    /// on after them ([`MAX_HELD`]): the last glyphs filled one right after another that they
+    /// may go over, in order, with at least as many glyphs filled from the first of them on as
+    /// there are strokes held. The pass replays its operator's fill pass, the glyphs filled
+    /// last, one right after another, right before the pass, so the strokes don't go over a
+    /// glyph filled before those, nor skip one. The device isn't told where an operator starts:
+    /// an operator before it that filled the same glyphs at the same places stays unstroked, as
+    /// the first glyphs of the pass are the last such run the pass still has room for. `None`
+    /// when there are none, or beyond [`MAX_REPLAY_WORK`].
+    fn replayed(&self, held: &[HeldStroke]) -> Option<Vec<(usize, usize)>> {
+        let (head, rest) = held.split_first()?;
+        let mut work = 0usize;
+        // The glyphs filled from `at` on, up to as many as there are strokes held, each line
+        // looked at counted as work.
+        let left = |(slot, i): (usize, usize), work: &mut usize| {
+            let mut n = 0usize;
+            for s in slot..=self.parked.len() {
+                if n >= held.len() {
+                    break;
+                }
+                *work = work.saturating_add(1);
+                if let Some(line) = self.line_at(s) {
+                    n = n.saturating_add(line.filled_len().saturating_sub(if s == slot { i } else { 0 }));
+                }
+            }
+            n.min(held.len())
+        };
+        let mut start = self.last_fill(None, head);
+        while let Some(first) = start {
+            start = self.last_fill(Some(first), head);
+            work = work.saturating_add(1);
+            // Too few glyphs filled after it for the strokes held: not where the pass starts.
+            let short = left(first, &mut work) < held.len();
+            if work > MAX_REPLAY_WORK {
+                return None;
+            }
+            if short {
+                continue;
+            }
+            let mut places = Vec::with_capacity(held.len());
+            places.push(first);
+            let mut at = first;
+            for h in rest {
+                work = work.saturating_add(1);
+                if work > MAX_REPLAY_WORK {
+                    return None;
+                }
+                at = self.after_fill(at);
+                if !self.line_at(at.0).is_some_and(|line| line.fills_at(at.1, h.font, h.at, h.opacity, &h.text, h.actual)) {
+                    break;
+                }
+                places.push(at);
+            }
+            if places.len() == held.len() {
+                return Some(places);
+            }
+        }
+        None
+    }
+
+    /// [`Self::settle_strokes`], each stroke matched to the last glyph it may go over (`last`),
+    /// or, when too many are held ([`Self::hold_stroke`]), as the start of a pass that goes on
+    /// ([`Self::replayed`]).
+    fn settle(&mut self, last: bool) {
+        if self.held.is_empty() {
+            return;
+        }
+        let held = std::mem::take(&mut self.held);
+        let mut places = vec![];
+        if last {
+            let mut before = None;
+            for h in held.iter().rev() {
+                let Some(p) = self.last_fill(before, h) else { break };
+                places.push(p);
+                before = Some(p);
+            }
+            places.reverse();
+        } else if let Some(p) = self.replayed(&held) {
+            places = p;
+        }
+        // Each held stroke goes over the first glyph it may go over after the one before it
+        // does ([`Self::hold_stroke`]), so the last ones are found too: this is only a guard.
+        if places.len() != held.len() {
+            places = held.iter().map(|h| h.first).collect();
+        }
+        // The slots of the parked lines finished so far, which the later places count in.
+        let mut finished = 0usize;
+        for (h, (slot, index)) in held.into_iter().zip(places) {
+            let slot = slot.saturating_sub(finished);
+            let parked = self.parked.len();
+            // The lines before the one stroked are past the stroke pass: they are finished.
+            self.release_parked(slot);
+            finished = finished.saturating_add(slot.min(parked));
+            let target = match self.parked.first_mut() {
+                Some((line, glyphs)) if slot < parked => Some((line, glyphs)),
+                _ => self.text.as_mut().map(|line| (line, &mut self.text_glyphs)),
+            };
+            if let Some((line, glyphs)) = target
+                && line.stroke_filled_at(index, h.stroke, h.overprint)
+            {
+                // Upright glyphs aren't kept as outlines (nor are those filled only): a vertical
+                // line that came in as its outlines would lose the ones filled only.
+                glyphs.extend(h.glyph);
+            }
+        }
+    }
+
+    /// Finish `line` of type, whose `glyphs` are its outlines ([`Self::keep_glyph`]). `true`:
+    /// it was kept as them ([`Self::end_text`]).
+    fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) -> bool {
         let held = std::mem::take(&mut line.held);
+        let (line_conflict, line_type3) = (line.file_conflict, line.has_type3);
         // Type the file names itself (ActualText) is in reading order as it stands.
         let checked = !glyphs.is_empty() && line.mapped() && !line.has_type3;
         let mut outlined = false;
         if let Some((t, opacity, facts)) = line.finish() {
-            if checked && reshaped::reshapes(&t.plain_text()) && !reshaped::draws_as(&t, &facts.ink) {
+            // A line with a glyph the file's font can't keep (another glyph for the same character)
+            // is kept as outlines too, so each glyph draws as the file does.
+            let conflict = line_conflict && !glyphs.is_empty() && !line_type3;
+            // The warning names why: the glyph conflict, else type that reshapes as it is set.
+            let note = if conflict {
+                Some(CONFLICTING_GLYPHS_NOTE)
+            } else {
+                (checked && reshaped::reshapes(&t.plain_text()) && !reshaped::draws_as(&t, &facts.ink)).then_some(RESHAPED_TEXT_NOTE)
+            };
+            if let Some(note) = note {
                 outlined = true;
                 if self.mask.is_some() {
                     self.flush_glyphs();
@@ -491,7 +859,7 @@ impl<'p> Builder<'p> {
                         self.flush_masked();
                     }
                 }
-                self.warn(RESHAPED_TEXT_NOTE);
+                self.warn(note);
             } else {
                 let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
                 n.opacity = opacity;
@@ -517,12 +885,12 @@ impl<'p> Builder<'p> {
         &mut self,
         path: &BezPath,
         transform: Affine,
-        paint: &craft_pdf::interpret::Paint<'_>,
+        paint: &craft::pdf::interpret::Paint<'_>,
         draw_mode: &PathDrawMode,
         walked: Option<Walked>,
     ) -> bool {
         let PathDrawMode::Stroke(props) = draw_mode else { return false };
-        if self.mask.is_some() || self.blend != BlendMode::Normal || matches!(paint, craft_pdf::interpret::Paint::Pattern(_)) {
+        if self.mask.is_some() || self.blend != BlendMode::Normal || matches!(paint, craft::pdf::interpret::Paint::Pattern(_)) {
             return false;
         }
         let (p, opacity) = self.paint(paint, true, walked);
@@ -550,16 +918,16 @@ impl<'p> Builder<'p> {
 
     /// Convert a hayro paint to a VectorCraft paint and opacity (`stroke`: for a stroke; `walked`:
     /// what it paints in the page's walk, which names its ink).
-    pub(super) fn paint(&mut self, p: &craft_pdf::interpret::Paint<'_>, stroke: bool, walked: Option<Walked>) -> (Paint, f32) {
-        let pattern = matches!(p, craft_pdf::interpret::Paint::Pattern(_));
+    pub(super) fn paint(&mut self, p: &craft::pdf::interpret::Paint<'_>, stroke: bool, walked: Option<Walked>) -> (Paint, f32) {
+        let pattern = matches!(p, craft::pdf::interpret::Paint::Pattern(_));
         let inks = walked.and_then(|w| self.scan.ink(w, stroke, pattern));
         match p {
-            craft_pdf::interpret::Paint::Color(c) => {
+            craft::pdf::interpret::Paint::Color(c) => {
                 let [r, g, b, a] = c.to_rgba().components();
                 let paint = self.colors.solid(c, inks).map_or_else(|| Paint::solid(Color::rgb(round3(r), round3(g), round3(b))), Native::paint);
                 (paint, a)
             }
-            craft_pdf::interpret::Paint::Pattern(pat) => match pat.as_ref() {
+            craft::pdf::interpret::Paint::Pattern(pat) => match pat.as_ref() {
                 Pattern::Shading(sp) => {
                     // The ink names outlive the walk's borrow of `self`.
                     let inks = inks.map(<[String]>::to_vec);
@@ -644,7 +1012,7 @@ impl<'p> Builder<'p> {
 
     /// Function-based shading `sp` (painting with `inks`) as a paint, read the first time it is
     /// used and within the import's budget of function evaluations; `None` for other shadings.
-    fn function_shading(&mut self, sp: &craft_pdf::interpret::pattern::ShadingPattern, inks: Option<&[String]>) -> Option<Paint> {
+    fn function_shading(&mut self, sp: &craft::pdf::interpret::pattern::ShadingPattern, inks: Option<&[String]>) -> Option<Paint> {
         let key = (sp.cache_key(), inks.map(<[String]>::to_vec));
         if let Some(paint) = self.function_paints.get(&key) {
             return Some(paint.clone());
@@ -713,7 +1081,7 @@ impl<'p> Builder<'p> {
     /// ([`crate::import_image::tint_gray`]). `None` for another image, an ink whose colour can't
     /// be told, or tints that can't be read (with a warning): the image opens in RGB. The ink is
     /// only marked used once the tints are read.
-    pub(super) fn separation_image(&mut self, st: &craft_pdf::syntax::object::Stream<'_>, w: u32, h: u32) -> Option<(Paint, Vec<u8>)> {
+    pub(super) fn separation_image(&mut self, st: &craft::pdf::syntax::object::Stream<'_>, w: u32, h: u32) -> Option<(Paint, Vec<u8>)> {
         let space = self.colors.array_space(&crate::import_image::one_ink_space(st)?)?;
         let gray = crate::import_image::tint_gray(st, w, h).map_err(|why| self.warn(why)).ok()?;
         Some((self.colors.native(space, &[1.0])?.paint(), gray))
@@ -723,32 +1091,41 @@ impl<'p> Builder<'p> {
         self.add_image_masked(key, make, xf, None, None);
     }
 
-    /// An image's alpha (its soft mask, stencil mask or colour key, at its own resolution) as a
-    /// greyscale image over the image's `w` × `h` pixels (`transform`): its opacity mask. `None`
-    /// when it masks nothing.
+    /// This returns the image's alpha (its soft mask, stencil mask or color key, at its own resolution)
+    /// as a grayscale image over the image's `w` × `h` pixels (`transform`). `Ok(None)` means the
+    /// decoded alpha is opaque. `Err(())` means the image or mask could not be decoded or stored.
     pub(super) fn alpha_mask(
         &mut self,
         key: u128,
-        r: &craft_pdf::interpret::RasterImage<'_>,
+        r: &craft::pdf::interpret::RasterImage<'_>,
         w: u32,
         h: u32,
         transform: Affine,
-    ) -> Option<OpacityMask> {
+    ) -> Result<Option<OpacityMask>, ()> {
         let mkey = key ^ 0x5_3a5c;
         if self.opaque.contains(&mkey) {
-            return None;
+            return Ok(None);
         }
         let (k, mw, mh) = if let Some(v) = self.image_keys.get(&mkey).cloned() {
             v
         } else {
             let mut alpha = None;
-            r.with_rgba(|_, a| alpha = a, None);
+            r.with_rgba(|_, a| alpha = Some(a), None);
+            let alpha = alpha.ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
             let Some(a) = alpha.filter(|a| a.data.iter().any(|v| *v < 255)) else {
                 self.opaque.insert(mkey);
-                return None;
+                return Ok(None);
             };
-            let mut png = Vec::new();
-            image::GrayImage::from_raw(a.width, a.height, a.data)?.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+            let png = craft_image_codecs::Image::from_raw(
+                a.width,
+                a.height,
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U8,
+                a.data,
+            )
+            .ok()
+            .and_then(|raw| super::state::png(&raw))
+            .ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
             let blob = ImageBlob::new("image/png", png);
             let k = blob.content_key();
             self.images.insert(k.clone(), blob);
@@ -760,11 +1137,12 @@ impl<'p> Builder<'p> {
             self.id(),
             NodeKind::Image(Box::new(ImageObject { key: k, width: mw, height: mh, xf, link: None, placement: Default::default(), pixels: None })),
         );
-        Some(OpacityMask::new(art, true))
+        Ok(Some(OpacityMask::new(art, true)))
     }
 
     /// An image of key `key` (its blob made by `make` the first time), placed by `xf`, with opacity
-    /// mask `mask` and the solid paint that colorizes it (`colorize`, for a grayscale image).
+    /// mask `mask` and the solid paint that colorizes it (`colorize`, for a grayscale image), which
+    /// overprints when the interpreter says the image does ([`Self::image_overprint`]).
     pub(super) fn add_image_masked(
         &mut self,
         key: u128,
@@ -773,6 +1151,7 @@ impl<'p> Builder<'p> {
         mask: Option<OpacityMask>,
         colorize: Option<Paint>,
     ) {
+        let overprint = colorize.as_ref().is_some_and(|p| self.image_overprint(p));
         let (k, w, h) = if let Some(v) = self.image_keys.get(&key).cloned() {
             v
         } else {
@@ -793,6 +1172,7 @@ impl<'p> Builder<'p> {
         );
         n.extras_mut().mask = mask.map(Box::new);
         n.extras_mut().colorize = colorize.map(Box::new);
+        n.extras_mut().colorize_overprint = overprint;
         self.push_node(n);
     }
 
@@ -818,7 +1198,7 @@ impl<'p> Builder<'p> {
     /// name, else the available family its name reads as; whether it is available.
     /// The character of glyph `glyph` of font `key` that no mapping names, found by its outline in
     /// the installed face of the font's name ([`identify_glyph`]); cached per glyph.
-    fn identified_char(&mut self, key: u128, glyph: u32, o: &craft_pdf::interpret::font::OutlineGlyph) -> Option<char> {
+    fn identified_char(&mut self, key: u128, glyph: u32, o: &craft::pdf::interpret::font::OutlineGlyph) -> Option<char> {
         if let Some(c) = self.identified.get(&(key, glyph)) {
             return *c;
         }
@@ -827,18 +1207,14 @@ impl<'p> Builder<'p> {
         c
     }
 
-    fn font_name(&mut self, key: u128, o: &craft_pdf::interpret::font::OutlineGlyph) -> FontInfo {
+    fn font_name(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph) -> FontInfo {
         if let Some(n) = self.font_names.get(&key) {
             return n.clone();
         }
         let data = o.font_data();
         let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.as_ref().and_then(|d| d.postscript_name.clone()));
         let (weight, italic) = data.as_ref().map_or((None, false), |d| (d.weight, d.is_italic));
-        // A subset's six-letter tag.
-        let ps = name.as_deref().map(|n| match n.split_once('+') {
-            Some((tag, rest)) if tag.len() == 6 && tag.chars().all(|c| c.is_ascii_uppercase()) => rest.to_string(),
-            _ => n.to_string(),
-        });
+        let ps = name.as_deref().map(|n| crate::import_scan::without_subset_tag(n).to_string());
         let installed = ps.as_deref().and_then(|ps| vectorcraft_text::FontDb::global().find_postscript(ps));
         let n = match (installed, name) {
             (Some(face), _) => FontInfo { family: face.family.clone(), style: face.style.clone(), face: Some(face) },
@@ -864,20 +1240,16 @@ impl<'p> Builder<'p> {
     /// ([`Self::end_text`]). Nothing for a glyph that shows nothing.
     fn keep_glyph(
         &mut self,
-        o: &craft_pdf::interpret::font::OutlineGlyph,
+        o: &craft::pdf::interpret::font::OutlineGlyph,
         m: Affine,
         drawn: Option<(Paint, Option<StrokeProps>)>,
         opacity: f32,
         scale: f64,
         overprint: bool,
     ) {
-        let Some((paint, stroke)) = drawn else { return };
-        let mut path = o.outline();
-        if path.elements().is_empty() {
-            return;
+        if let Some(g) = glyph_run(o, m, drawn, opacity, scale, overprint) {
+            self.text_glyphs.push(g);
         }
-        path.apply_affine(m);
-        self.text_glyphs.push(GlyphRun { path, paint, opacity, stroke, scale, overprint });
     }
 
     fn type3_font_name(&mut self, key: u128) -> FontInfo {
@@ -911,19 +1283,20 @@ impl<'p> Builder<'p> {
     }
 
     /// Type 3 glyph as live type: added to the line being gathered if it has a ToUnicode mapping.
+    /// `false` in a span whose ActualText is empty, as for [`Self::type_glyph`].
     pub(super) fn type_type3_glyph(
         &mut self,
-        t3: &craft_pdf::interpret::font::Type3Glyph<'_>,
+        t3: &craft::pdf::interpret::font::Type3Glyph<'_>,
         m: Affine,
         scale: f64,
-        paint: Option<&craft_pdf::interpret::Paint<'_>>,
+        paint: Option<&craft::pdf::interpret::Paint<'_>>,
         stroke: Option<&StrokeProps>,
         overprint: bool,
     ) -> bool {
-        if self.text_as != TextAs::Text || self.nested > 0 {
+        if self.text_as != TextAs::Text || self.nested > 0 || self.actual.textless() {
             return false;
         }
-        let t3_key = craft_pdf::interpret::CacheKey::cache_key(t3);
+        let t3_key = craft::pdf::interpret::CacheKey::cache_key(t3);
         let Some(&(font_key, has_to_unicode)) = self.scan.type3_cache_map.get(&t3_key) else {
             return false;
         };
@@ -983,7 +1356,7 @@ impl<'p> Builder<'p> {
         self.flush_type3();
         if let (Some(s), Some(line)) = (&look.stroke, &mut self.text)
             && look.fill.is_none()
-            && line.stroke_last(font_key, at, s.clone(), overprint)
+            && line.stroke_filled(font_key, at, opacity, &text, s.clone(), overprint)
         {
             return true;
         }
@@ -1005,10 +1378,10 @@ impl<'p> Builder<'p> {
     /// type with neither fill nor stroke.
     pub(super) fn type_glyph(
         &mut self,
-        o: &craft_pdf::interpret::font::OutlineGlyph,
+        o: &craft::pdf::interpret::font::OutlineGlyph,
         m: Affine,
         scale: f64,
-        paint: Option<&craft_pdf::interpret::Paint<'_>>,
+        paint: Option<&craft::pdf::interpret::Paint<'_>>,
         stroke: Option<&StrokeProps>,
         overprint: bool,
     ) -> bool {
@@ -1130,10 +1503,8 @@ impl<'p> Builder<'p> {
         // vector's vx (from the font's `W2`, else half its width from `W` or `DW`) to the left of
         // the column's centre (ISO 32000-1 §9.7.4.3); vertical type centres each glyph on the
         // column. Half an em only for a full-width glyph (#722).
-        let top = upright.then(|| {
-            let vx = self.fonts.get(&key).and_then(|f| f.vertical.as_ref()).map_or(500.0, |v| v.centre(glyph));
-            m * kurbo::Point::new(vx, 880.0)
-        });
+        let vx = upright.then(|| self.fonts.get(&key).and_then(|f| f.vertical.as_ref()).map_or(500.0, |v| v.centre(glyph)));
+        let top = vx.map(|vx| m * kurbo::Point::new(vx, 880.0));
         // A horizontal line is gathered in visual order and put back in logical order as a whole:
         // a ligature's characters (lam-alef, lam-lam-heh) go in visual order too (#6072).
         let text = if top.is_none() { visual_glyph_text(text) } else { text };
@@ -1141,23 +1512,66 @@ impl<'p> Builder<'p> {
             Some(top) => line.push_upright(&look, at, opacity, Upright { top }, &text),
             None => line.push(&look, at, opacity, advance, &text),
         };
+        let stroking = look.fill.is_none() && look.stroke.is_some();
+        // A stroke over a glyph filled before it, on the open line or one the same operator's
+        // kerning finished: matched once its stroke pass ends.
+        if let Some(s) = &look.stroke
+            && stroking
+        {
+            let glyph = if top.is_none() { glyph_run(o, m, drawn.clone(), opacity, scale, overprint) } else { None };
+            let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: false, first: (0, 0) };
+            if self.hold_stroke(h) {
+                return true;
+            }
+        }
         self.flush_glyphs();
         // A stroke over the glyph just filled (fill and stroke rendering).
         if let (Some(s), Some(line)) = (&look.stroke, &mut self.text)
-            && look.fill.is_none()
-            && line.stroke_last(key, at, s.clone(), overprint)
+            && stroking
+            && line.stroke_filled(key, at, opacity, &text, s.clone(), overprint)
         {
-            self.keep_glyph(o, m, drawn, opacity, scale, overprint);
+            // Upright glyphs aren't kept as outlines (nor, below, are those filled only): a
+            // vertical line that came in as its outlines would lose the ones filled only.
+            if top.is_none() {
+                self.keep_glyph(o, m, drawn, opacity, scale, overprint);
+            }
             return true;
         }
+        // Stroked type of its own ends the stroke pass of the glyphs filled before it.
+        if stroking {
+            self.end_fills();
+        }
         if !self.text.as_mut().is_some_and(place) {
-            self.flush_text();
+            self.park_text(!stroking);
             let mut line = TextLine::new(at, opacity);
             place(&mut line);
             self.text = Some(line);
         }
+        let outline = o.outline();
+        // A font the file carries for a family that isn't available: the glyph goes into the font
+        // kept with the document, which draws the line as the file does ([`crate::import_fonts`]).
+        if let Some(font) = self.file_font(key, o, &look) {
+            if let Some(line) = &mut self.text {
+                line.file_font = true;
+            }
+            let mut chars = text.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                // A glyph set vertically has no horizontal width: its column's, twice its centre.
+                let advance = match vx {
+                    Some(vx) => 2.0 * vx,
+                    None => width.map_or(500.0, f64::from),
+                };
+                if self.file_glyphs.wants(font, ch) {
+                    self.file_glyphs.add(font, FileGlyph { ch, outline: outline.clone(), advance });
+                } else if self.file_glyphs.conflicts(font, ch, &outline, advance)
+                    && let Some(line) = &mut self.text
+                {
+                    line.file_conflict = true;
+                }
+            }
+        }
         // Its ink: a stroke the file draws as outlines of the glyphs is told by it.
-        let mut ink = o.outline();
+        let mut ink = outline;
         if top.is_none() {
             self.keep_glyph(o, m, drawn, opacity, scale, overprint);
         }
@@ -1169,6 +1583,55 @@ impl<'p> Builder<'p> {
         }
         true
     }
+
+    /// The font among the glyphs gathered for fonts kept with the document that glyphs of font
+    /// `key` (drawn with `look`) go into: when the file carries the font's program, no installed
+    /// face has its PostScript name, and its family and style aren't available as named. Decided
+    /// once per font.
+    fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<usize> {
+        if let Some(f) = self.file_fonts.get(&key) {
+            return *f;
+        }
+        // Not the interpreter's stand-in for a font the file doesn't carry.
+        let carried = self.embedded_fonts && self.fonts.get(&key).is_some_and(|f| f.embedded) && o.font_data().is_none_or(|d| d.embedded);
+        let installed = self.font_names.get(&key).is_some_and(|i| i.face.is_some());
+        let available =
+            || vectorcraft_text::FontDb::global().resolve(&look.family, &look.style).is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact);
+        let font = (carried && !installed && !look.family.trim().is_empty() && !available()).then(|| {
+            let data = o.font_data();
+            let (fs_type, metrics) = data.as_ref().map_or((None, None), |d| program_facts(d.data.as_ref().as_ref(), d.index));
+            let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.and_then(|d| d.postscript_name)).unwrap_or_default();
+            // A subset's six-letter tag.
+            let postscript = match name.split_once('+') {
+                Some((tag, rest)) if tag.len() == 6 && tag.chars().all(|c| c.is_ascii_uppercase()) => rest.to_string(),
+                _ => name,
+            };
+            let (ascent, descent) = metrics.unwrap_or_default();
+            let info = || FileFontInfo { family: look.family.clone(), style: look.style.clone(), postscript, ascent, descent, fs_type };
+            self.file_glyphs.font(&look.family, &look.style, info)
+        });
+        self.file_fonts.insert(key, font);
+        font
+    }
+}
+
+/// Glyph `o` placed by `m` and drawn with `drawn` as the outline it is kept as
+/// ([`Builder::keep_glyph`]). Nothing for a glyph that shows nothing.
+fn glyph_run(
+    o: &craft::pdf::interpret::font::OutlineGlyph,
+    m: Affine,
+    drawn: Option<(Paint, Option<StrokeProps>)>,
+    opacity: f32,
+    scale: f64,
+    overprint: bool,
+) -> Option<GlyphRun> {
+    let (paint, stroke) = drawn?;
+    let mut path = o.outline();
+    if path.elements().is_empty() {
+        return None;
+    }
+    path.apply_affine(m);
+    Some(GlyphRun { path, paint, opacity, stroke, scale, overprint })
 }
 
 /// The characters of one glyph in the order they are drawn: a PDF names a ligature's characters
@@ -1182,4 +1645,18 @@ fn visual_glyph_text(text: String) -> String {
     let Some((order, _)) = vectorcraft_text::logical_order(&text) else { return text };
     let chars: Vec<char> = text.chars().collect();
     order.iter().filter_map(|&i| chars.get(i)).collect()
+}
+
+/// Whether a visible fill or stroke among `children` overprints, characters' and colorized
+/// images' too, directly or through children that don't isolate. In an isolated group an
+/// overprinting object is drawn on the group's empty backdrop, so it covers the inks of the art
+/// below the group that it does not paint; without isolation it leaves them.
+fn children_overprint(children: &[Arc<Node>]) -> bool {
+    children.iter().any(|c| {
+        c.visible
+            && (c.colorize_overprints()
+                || c.appearance.items.iter().any(|i| i.visible() && i.overprint())
+                || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
+                || (!c.isolate && c.children().is_some_and(|ch| children_overprint(ch))))
+    })
 }

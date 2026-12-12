@@ -8,11 +8,11 @@ mod curvature;
 mod family;
 mod gesture;
 
+use craft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
+use craft_pathops as po;
+use craft_pathops::{Cap, Join};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::{Cap, Join};
 
 use crate::{Action, PenPose, Tool, ToolContext};
 
@@ -21,7 +21,7 @@ pub use curvature::{
     CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_remove, curvature_smooth,
 };
 pub use family::FamilyTool;
-pub use gesture::GestureTool;
+pub use gesture::{GestureTool, can_smooth};
 
 /// Colour of tool feedback (Illustrator's selection blue).
 pub const FEEDBACK: [u8; 3] = [0x4f, 0x9d, 0xff];
@@ -39,6 +39,9 @@ pub const MIN_FIT_TOLERANCE: f64 = MIN_FIDELITY / 640.0;
 /// A change to either range changes this bound with it.
 pub const MAX_FIT_TOLERANCE: f64 = 100.0 / 0.0313;
 
+/// The coarsest document-space fit for a fixed Eraser cutter, equal to the closest Simplify slider setting.
+pub const ERASER_MAX_FIT_TOLERANCE: f64 = 1.0 / 32.0;
+
 /// The lowest Fidelity (screen pixels) the Smooth tool takes.
 pub const SMOOTH_MIN_FIDELITY: f64 = 0.05;
 
@@ -49,6 +52,11 @@ pub const SMOOTH_MIN_TOLERANCE: f64 = SMOOTH_MIN_FIDELITY / 640.0;
 /// The coarsest tolerance (points) `path.smoothRegion` refits at: the highest Fidelity (100 screen
 /// pixels) at the lowest zoom (3.13 %).
 pub const SMOOTH_MAX_TOLERANCE: f64 = 100.0 / 0.0313;
+
+/// The range (points) of `path.smoothRegion`'s `radius`, `path.joinScrub`'s `tolerance` and
+/// `path.eraseSegments`' `width`, which the tools send as screen pixels divided by the zoom.
+/// VectorCraft's own range.
+pub const REACH_RANGE: (f64, f64) = (0.001, 1000.0);
 
 /// Whether segment `i` of `sp` is straight, so the Smooth tool leaves it as it is: its handles lie
 /// on the line through its ends, and the segment runs from one end to the other without turning back.
@@ -87,6 +95,11 @@ pub fn pressure_size(size: f64, variation: f64, pressure: f64) -> f64 {
 /// The narrowest a Blob Brush or Eraser stroke gets, in points (their Size field's minimum).
 pub const MIN_BRUSH_SIZE: f64 = 0.1;
 
+/// The modes the Blob Brush's Size takes (`sizeMode`). The Eraser's Size takes every
+/// [`vectorcraft_brush::Variation`].
+pub const BLOB_SIZE_MODES: [vectorcraft_brush::Variation; 3] =
+    [vectorcraft_brush::Variation::Fixed, vectorcraft_brush::Variation::Pressure, vectorcraft_brush::Variation::StylusWheel];
+
 /// A pen's tilt as a lean on the page (each tilt's tangent) and its angle from upright in degrees,
 /// as Pointer Events' tiltX and tiltY convert to an altitude and an azimuth.
 fn pen_lean(tilt: [f32; 2]) -> ([f64; 2], f64) {
@@ -102,17 +115,18 @@ pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
     (from_upright >= 1.0).then(|| (-y).atan2(x).to_degrees())
 }
 
-/// The 0..1 that each of the Eraser's variation modes Pressure, Tilt, Bearing and Rotation reads
-/// from a pen at `pressure` (0..1) held as `pose`, leaning toward `bearing` (degrees, from
-/// [`pen_bearing`]): 0 gives the value less its variation and 1 the value plus it, as
-/// `path.eraseRegion` reads a stroke's points. Tilt reads 1 upright and 0 lying flat; Bearing and
-/// Rotation read ½ plus the angle over 360°, the rotation turned counter-clockwise. What the pen
-/// does not give reads ½, the value itself.
-pub(crate) fn pen_controls(pressure: f64, pose: Option<PenPose>, bearing: Option<f64>) -> [f64; 4] {
+/// The 0..1 that each of the Eraser's variation modes Pressure, Tilt, Bearing, Rotation and Stylus
+/// Wheel reads, in that order, from a pen at `pressure` (0..1) held as `pose`, leaning toward
+/// `bearing` (degrees, from [`pen_bearing`]): 0 gives the value less its variation and 1 the value
+/// plus it, as `path.eraseRegion` reads a stroke's points. Tilt reads 1 upright and 0 lying flat;
+/// Bearing and Rotation read ½ plus the angle over 360°, the rotation turned counter-clockwise;
+/// Stylus Wheel reads the pen's wheel (0..1). What the pen does not give reads ½, the value itself.
+pub(crate) fn pen_controls(pressure: f64, pose: Option<PenPose>, bearing: Option<f64>) -> [f64; 5] {
     let tilt = pose.and_then(|q| q.tilt).map_or(0.5, |t| 1.0 - pen_lean(t).1 / 90.0);
-    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + vectorcraft_geom::normalize_deg(-f64::from(r)) / 360.0);
+    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + craft_geom::normalize_deg(-f64::from(r)) / 360.0);
     let bearing = bearing.map_or(0.5, |b| 0.5 + b / 360.0);
-    [pressure, tilt, bearing, rotation].map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 })
+    let wheel = pose.and_then(|q| q.wheel).map_or(0.5, f64::from);
+    [pressure, tilt, bearing, rotation, wheel].map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 })
 }
 
 /// Create a drawing tool by id (None = not one of ours).
@@ -365,8 +379,19 @@ pub(crate) fn walk_pickable<'a>(cx: &ToolContext<'a>, mut f: impl FnMut(&'a vect
 }
 
 /// Editable path nodes, selected ones first, then the rest top-most first ([`walk_pickable`]).
-fn candidate_paths(cx: &ToolContext) -> Vec<NodeId> {
-    let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(|n| n.path_data().is_some())).collect();
+pub(crate) fn candidate_paths(cx: &ToolContext) -> Vec<NodeId> {
+    candidates(cx, false)
+}
+
+/// [`candidate_paths`], with selected type on a path outside perspective among the selected ones:
+/// the objects whose anchors the Add, Delete and Anchor Point tools edit (#10862).
+pub(crate) fn anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
+    candidates(cx, true)
+}
+
+fn candidates(cx: &ToolContext, path_type: bool) -> Vec<NodeId> {
+    let picks = |n: &vectorcraft_doc::Node| n.path_data().is_some() || (path_type && crate::select::is_path_type(n));
+    let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(picks)).collect();
     let mut rest = vec![];
     walk_pickable(cx, |n| {
         if let NodeKind::Path { guide: false, .. } = &n.kind {
@@ -374,8 +399,10 @@ fn candidate_paths(cx: &ToolContext) -> Vec<NodeId> {
         }
     });
     rest.reverse();
+    // The loop skips ids that are already listed.
+    let mut seen: std::collections::HashSet<NodeId> = v.iter().copied().collect();
     for id in rest {
-        if !v.contains(&id) {
+        if seen.insert(id) {
             v.push(id);
         }
     }
@@ -394,9 +421,28 @@ pub(crate) fn editable_paths<'a>(cx: &'a ToolContext) -> impl Iterator<Item = No
         .filter(move |&id| editable(id) && cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, .. })))
 }
 
+/// [`editable_paths`] with selected type on a path outside perspective: the objects the Pen's Auto
+/// Add/Delete adds anchors to and deletes them from (#10862).
+pub(crate) fn editable_anchor_owners<'a>(cx: &'a ToolContext) -> impl Iterator<Item = NodeId> + 'a {
+    let editable = cx.doc.editable();
+    cx.selection.objects.iter().copied().filter(move |&id| {
+        editable(id) && cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, .. }) || crate::select::is_path_type(n))
+    })
+}
+
 /// The paths whose anchors show with the Pen: the selected ones, and those inside selected groups
-/// and compound paths (not guides, nor locked or hidden ones). Pen + Alt converts their anchors.
+/// and compound paths (not guides, nor locked or hidden ones).
 pub(crate) fn shown_paths(cx: &ToolContext) -> Vec<NodeId> {
+    shown(cx, false)
+}
+
+/// [`shown_paths`] with selected type on a path outside perspective, as the Anchor Point tool the
+/// Pen lends takes it ([`anchor_owners`]): the objects whose anchors Pen + Alt converts (#10862).
+pub(crate) fn shown_anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
+    shown(cx, true)
+}
+
+fn shown(cx: &ToolContext, path_type: bool) -> Vec<NodeId> {
     fn inside(n: &vectorcraft_doc::Node, v: &mut Vec<NodeId>) {
         match &n.kind {
             NodeKind::Path { guide: false, .. } => v.push(n.id),
@@ -411,7 +457,11 @@ pub(crate) fn shown_paths(cx: &ToolContext) -> Vec<NodeId> {
     }
     let mut v = vec![];
     for n in cx.selection.objects.iter().filter_map(|id| cx.doc.node(*id)) {
-        inside(n, &mut v);
+        if path_type && crate::select::is_path_type(n) {
+            v.push(n.id);
+        } else {
+            inside(n, &mut v);
+        }
     }
     let editable = cx.doc.editable();
     v.retain(|id| editable(*id));
@@ -423,11 +473,17 @@ pub(crate) fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId
     anchor_in(cx, candidate_paths(cx), p, tol)
 }
 
-/// Nearest anchor within `tol` on the first of `ids` that has one: (path, subpath, anchor).
+/// [`hit_anchor`] on the [`anchor_owners`], selected type on a path's path included.
+pub(crate) fn hit_owner_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
+    anchor_in(cx, anchor_owners(cx), p, tol)
+}
+
+/// Nearest anchor within `tol` on the first of `ids` that has one: (path, subpath, anchor). Type on
+/// a path among `ids` offers its path's anchors ([`vectorcraft_doc::Node::anchor_path`]).
 pub(crate) fn anchor_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
     let mut best: Option<((NodeId, usize, usize), f64)> = None;
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
+        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
         for (si, ai, a) in pd.anchors() {
             let d = a.p.distance(p);
             if d <= tol && best.is_none_or(|b| d < b.1 - 1e-9) {
@@ -446,11 +502,16 @@ pub(crate) fn hit_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeI
     segment_in(cx, candidate_paths(cx), p, tol)
 }
 
+/// [`hit_segment`] on the [`anchor_owners`], selected type on a path's path included.
+pub(crate) fn hit_owner_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, f64)> {
+    segment_in(cx, anchor_owners(cx), p, tol)
+}
+
 /// Nearest point within `tol` on a segment of the first of `ids` that passes there: (path,
-/// subpath, segment, t).
+/// subpath, segment, t). Type on a path among `ids` offers its path's segments.
 pub(crate) fn segment_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize, f64)> {
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
+        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
         if let Some((si, seg, t, _, d)) = pd.nearest(p)
             && d <= tol
         {
@@ -473,7 +534,7 @@ pub(crate) fn remove_anchor((id, si, ai): (NodeId, usize, usize)) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::ParamCurve;
+    use craft_geom::ParamCurve;
 
     /// A segment is straight only when its handles lie on its line between its ends; a bend of 50 pt
     /// on a segment 100,000,000 pt long is a curve.

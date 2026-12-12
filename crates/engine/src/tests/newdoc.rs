@@ -1,9 +1,9 @@
 //! File → New (`file.new`, `file.newPresets*`): artboard layouts, orientation, bleed, colour mode,
 //! raster effects resolution, background, presets, Recent and Saved.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -90,7 +90,26 @@ fn a_white_background_exports_opaque() {
         let mut s = new_doc(json!({"width": 20, "height": 20, "backgroundContents": bg}));
         let r = s.execute("document.export", &json!({"format": "png"})).unwrap();
         let png = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
-        image::load_from_memory(&png).unwrap().to_rgba8().get_pixel(10, 10).0
+        craft_image_codecs::decode(&png)
+            .map(|__cimg| {
+                let (__w, __h) = __cimg.dimensions();
+                match (__cimg.layout(), __cimg.sample_type()) {
+                    (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                }
+            })
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(10, 10)
+            .0
     };
     assert_eq!(alpha("white"), [255, 255, 255, 255]);
     assert_eq!(alpha("transparent")[3], 0);
@@ -119,6 +138,45 @@ fn a_preset_starts_the_document_and_params_change_it() {
 }
 
 #[test]
+fn a_bad_preset_or_preset_category_is_an_error() {
+    let s = new_doc(json!({"preset": "A4", "presetCategory": "print"}));
+    assert!((s.doc().unwrap().doc.artboards[0].rect.height() - 841.89).abs() < 0.01);
+    for p in [
+        json!({"preset": "A4", "presetCategory": "Napkins"}),
+        json!({"preset": "A4", "presetCategory": 5}),
+        json!({"preset": "A4", "presetCategory": ""}),
+        json!({"preset": "A4", "presetCategory": " Print "}),
+        json!({"presetCategory": "Print"}),
+        json!({"presetCategory": "Napkins"}),
+        json!({"preset": 5}),
+        json!({"preset": true, "presetCategory": "Print"}),
+    ] {
+        assert!(Session::new().execute("file.new", &p).is_err(), "file.new {p}");
+        let mut save = p.clone();
+        save["name"] = json!("Mine");
+        assert!(Session::new().execute("file.newPresets.save", &save).is_err(), "file.newPresets.save {save}");
+    }
+    let e = Session::new().execute("file.new", &json!({"preset": "A4", "presetCategory": "Napkins"})).unwrap_err().to_string();
+    assert!(e.contains("unknown category `Napkins`"), "{e}");
+    // Null leaves a param out.
+    Session::new().execute("file.new", &json!({"preset": null, "presetCategory": null})).unwrap();
+    // A step this version took replays, and one an earlier version took still plays as it did then.
+    let recorded = new_doc(json!({"preset": "A4", "presetCategory": "print"}));
+    let mut s = Session::new();
+    for (id, p) in &recorded.journal {
+        s.replay(id, p).unwrap();
+    }
+    assert_eq!(boards(&s), boards(&recorded));
+    let mut recorded = new_doc(json!({}));
+    recorded.journal.last_mut().unwrap().1["presetCategory"] = json!("Print");
+    let mut s = Session::new();
+    for (id, p) in &recorded.journal {
+        s.replay(id, p).unwrap();
+    }
+    assert_eq!(boards(&s), boards(&recorded));
+}
+
+#[test]
 fn ppi_overprint_preview_and_bad_params() {
     // Overprint Preview is process-wide.
     let _view = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -141,13 +199,94 @@ fn ppi_overprint_preview_and_bad_params() {
         json!({"previewMode": "xray"}),
         json!({"artboardLayout": {"layout": "spiral"}}),
         json!({"artboardLayout": {"columns": 0}}),
-        json!({"artboardLayout": {"rows": 2}}),
+        json!({"artboardLayout": {"rows": 0}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 0.4}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 1001}}),
+        json!({"artboardLayout": {"tiles": 2}}),
         json!({"units": "furlongs"}),
         json!({"width": 160000, "artboards": 1000}),
     ] {
         let mut s = Session::new();
         assert!(s.execute("file.new", &p).is_err(), "{p}");
         assert!(s.active().is_none(), "{p}: no document on an error");
+    }
+}
+
+/// Artboard counts, columns and rows are whole numbers in range: a fraction or a count outside
+/// 1 to 1000 is an error, not rounded or clamped to one.
+#[test]
+fn counts_that_are_not_whole_or_out_of_range_are_errors() {
+    for p in [
+        json!({"artboards": 2.4}),
+        json!({"artboards": 0}),
+        json!({"artboards": -0.5}),
+        json!({"artboards": 1001}),
+        json!({"artboardLayout": {"columns": 2.4}}),
+        json!({"artboardLayout": {"columns": 1001}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 2.4}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 0.6}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 1000.4}}),
+    ] {
+        let mut s = Session::new();
+        assert!(s.execute("file.new", &p).is_err(), "{p}");
+        assert!(s.active().is_none(), "{p}: no document on an error");
+    }
+    let s = new_doc(json!({"artboards": 6.0, "artboardLayout": {"layout": "gridByColumn", "rows": 2.0}}));
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 6, "a whole number written 6.0 is a count");
+}
+
+#[test]
+fn replaying_a_journal_rounds_an_older_artboard_count() {
+    let mut recorded = new_doc(json!({"artboards": 2}));
+    recorded.journal.last_mut().unwrap().1["artboards"] = json!(2.4);
+    let mut s = Session::new();
+    for (id, p) in &recorded.journal {
+        s.replay(id, p).unwrap();
+    }
+    assert_eq!(boards(&s), boards(&recorded));
+    assert_eq!(boards(&s).len(), 2);
+    assert!(s.execute("file.new", &json!({"artboards": 2.4})).is_err());
+}
+
+#[test]
+fn replayed_counts_keep_their_rounding_and_range_rules() {
+    for (key, value, expected) in [
+        ("artboards", 0.0, 1),
+        ("artboards", 1001.0, 1000),
+        ("columns", 2.4, 2),
+        ("columns", 1001.0, 1000),
+        ("rows", 2.4, 2),
+        ("rows", 0.6, 1),
+        ("rows", 1000.4, 1000),
+        ("rows", 1000.6, 1000),
+        ("rows", 5000.0, 1000),
+    ] {
+        let mut p = json!({"width": 10, "height": 10, "artboards": 4,
+            "artboardLayout": {"layout": "gridByColumn", "spacing": 0}});
+        if key == "artboards" {
+            p[key] = json!(value);
+        } else {
+            p["artboardLayout"][key] = json!(value);
+        }
+        let mut s = Session::new();
+        s.replay("file.new", &p).unwrap();
+        assert!(s.execute("file.new", &p).is_err(), "{p}");
+        if key == "artboards" {
+            p[key] = json!(expected);
+        } else {
+            p["artboardLayout"][key] = json!(expected);
+        }
+        assert_eq!(boards(&s), boards(&new_doc(p)));
+        if key == "rows" {
+            assert_eq!(presets(&mut s, "Recent")[0]["artboardLayout"]["rows"], json!(expected), "{value}");
+        }
+    }
+    for layout in [json!({"columns": 0.6}), json!({"rows": 0.4})] {
+        let mut p = json!({"artboardLayout": layout});
+        p["artboardLayout"]["layout"] = json!("gridByColumn");
+        let mut s = Session::new();
+        assert!(s.replay("file.new", &p).is_err(), "{p}");
+        assert!(s.active().is_none(), "{p}");
     }
 }
 
@@ -186,6 +325,37 @@ fn branding_has_the_japanese_business_card() {
     let b = boards(&s)[0];
     let mm = 72.0 / 25.4;
     assert!((b.width() - 91.0 * mm).abs() < 1e-6 && (b.height() - 55.0 * mm).abs() < 1e-6, "{b:?}");
+}
+
+/// The width and height in millimetres of the first artboard `file.new` makes from `p`.
+fn new_doc_mm(s: &mut Session, p: Value) -> (f64, f64) {
+    s.execute("file.new", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let b = boards(s)[0];
+    let mm = |pt: f64| (pt * 25.4 / 72.0 * 1000.0).round() / 1000.0;
+    (mm(b.width()), mm(b.height()))
+}
+
+/// Print lists the ISO and the JIS B4 and B5 by name after A5, and the B4 and B5 of earlier versions
+/// still name the ISO sizes.
+#[test]
+fn print_has_iso_and_jis_b4_and_b5() {
+    let mut s = Session::new();
+    let print = presets(&mut s, "Print");
+    let names: Vec<&str> = print.iter().map(|p| p["name"].as_str().unwrap()).collect();
+    let at = names.iter().position(|n| *n == "A5").unwrap_or_else(|| panic!("{names:?}"));
+    assert_eq!(names[at + 1..at + 5], ["B4 (ISO)", "B5 (ISO)", "B4 (JIS)", "B5 (JIS)"]);
+    assert!(!names.contains(&"B4") && !names.contains(&"B5"), "{names:?}");
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "B4 (JIS)"})), (257.0, 364.0));
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "b5 (jis)"})), (182.0, 257.0));
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "B4 (ISO)"})), (250.0, 353.0));
+    // The old names, with and without the category, any case.
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "B4"})), (250.0, 353.0));
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "b5", "presetCategory": "Print"})), (176.0, 250.0));
+    assert_eq!(presets(&mut s, "Recent")[0]["name"], "B5 (ISO)");
+    // A saved preset called B4 comes before the old name.
+    s.execute("file.newPresets.save", &json!({"name": "B4", "width": 300, "height": 200})).unwrap();
+    s.execute("file.new", &json!({"preset": "B4"})).unwrap();
+    assert_eq!((boards(&s)[0].width(), boards(&s)[0].height()), (300.0, 200.0));
 }
 
 #[test]
@@ -248,6 +418,25 @@ fn a_saved_preset_with_values_out_of_range_reads_in_range() {
     let custom = presets(&mut s, "Recent").into_iter().find(|p| p["name"] == "Custom").unwrap();
     s.execute("file.new", &custom).unwrap();
     assert_eq!(boards(&s).iter().map(|r| r.x0).collect::<Vec<_>>(), [0.0, 100.0, 200.0], "side by side, not overlapping");
+}
+
+/// A saved preset whose rows the preferences hold above the most `file.new` takes reads as that
+/// most, so `file.new` takes the preset as `file.newPresets` lists it; no rows stay no rows.
+#[test]
+fn a_saved_preset_with_too_many_rows_reads_in_range() {
+    let mut s = Session::new();
+    let prefs = json!({
+        "newDocPresets": [
+            {"name": "Tall", "width": 10, "height": 10, "artboards": 4, "layout": "gridByColumn", "rows": 1001},
+            {"name": "Plain", "width": 10, "height": 10, "artboards": 4, "layout": "gridByColumn", "rows": 0},
+        ],
+    });
+    s.apply_prefs(serde_json::from_value(prefs).unwrap());
+    let saved = presets(&mut s, "Saved");
+    assert_eq!(saved[0]["artboardLayout"]["rows"], json!(1000), "{}", saved[0]);
+    assert_eq!(saved[1]["artboardLayout"].get("rows"), None, "{}", saved[1]);
+    s.execute("file.new", &saved[0]).unwrap();
+    assert_eq!(boards(&s).len(), 4);
 }
 
 /// `file.new` and `artboard.new` take the same largest artboard side (the canvas less the largest
@@ -400,6 +589,99 @@ fn align_new_objects_to_pixel_grid_follows_the_preset() {
     assert!(!align(&old));
 }
 
+/// A document of the shipped Film & Video profile starts with the transparency grid shown; the
+/// other shipped profiles and the defaults start with it hidden. An edited profile's own setting
+/// wins, either way, and a profile file that can't be read leaves the shipped setting.
+#[test]
+fn film_and_video_documents_start_with_the_transparency_grid_shown() {
+    let grid = |s: &Session| s.doc().unwrap().transparency_grid;
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"preset": "HDTV 1080p"})).unwrap();
+    assert!(grid(&s));
+    // Recent and saved presets keep the profile, and so the grid.
+    let recent = presets(&mut s, "Recent")[0].clone();
+    s.execute("file.new", &recent).unwrap();
+    assert!(grid(&s));
+    s.execute("file.newPresets.save", &json!({"name": "Reel", "preset": "4K UHD"})).unwrap();
+    s.execute("file.new", &json!({"preset": "Reel"})).unwrap();
+    assert!(grid(&s));
+    s.execute("file.new", &json!({"width": 300, "height": 200, "profile": "film & video"})).unwrap();
+    assert!(grid(&s));
+    s.execute("file.new", &json!({"preset": "HDTV 1080p", "profile": null})).unwrap();
+    assert!(!grid(&s));
+    s.execute("file.new", &json!({"preset": "Letter"})).unwrap();
+    assert!(!grid(&s));
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    assert!(!grid(&s));
+
+    // The shipped profile file has it on; hiding it there and saving starts its documents without it,
+    // and Reset brings it back.
+    let (mut s, dir, _root) = with_profiles("video-grid");
+    s.execute("file.newProfiles.edit", &json!({"name": "Film & Video"})).unwrap();
+    assert!(grid(&s));
+    s.execute("view.transparencyGrid", &json!({"on": false})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    s.execute("file.new", &json!({"preset": "4K UHD"})).unwrap();
+    assert!(!grid(&s));
+    s.execute("file.newProfiles.reset", &json!({"name": "Film & Video"})).unwrap();
+    s.execute("file.new", &json!({"preset": "4K UHD"})).unwrap();
+    assert!(grid(&s));
+    // Another profile edited to show it starts its documents with it shown.
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    assert!(!grid(&s));
+    s.execute("view.transparencyGrid", &json!({"on": true})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    s.execute("file.new", &json!({"preset": "Letter"})).unwrap();
+    assert!(grid(&s));
+    // A damaged Film & Video profile is reported and leaves the shipped setting.
+    std::fs::write(dir.join("Film & Video.vectorcraft"), b"not a document").unwrap();
+    let r = s.execute("file.new", &json!({"preset": "4K UHD"})).unwrap();
+    assert_eq!(r["profileError"]["profile"], "Film & Video", "{r}");
+    assert!(grid(&s));
+}
+
+/// A pixel preset made into an inch or millimeter document does not align new objects to the pixel
+/// grid (#11134): a rectangle with a 1 pt stroke drawn between guides stays on them, and a position
+/// typed for it stays as typed. In pixels, or with the setting given along with the units, new
+/// objects are still aligned.
+#[test]
+fn a_pixel_preset_in_other_units_does_not_align_new_objects() {
+    let align = |s: &Session| s.doc().unwrap().doc.setup.align_new_objects_to_pixel_grid;
+    let side = Unit::Millimeters.to_pt(50.0);
+    for units in ["Inches", "Millimeters"] {
+        let mut s = new_doc(json!({"preset": "Web 1920×1080", "units": units}));
+        assert!(!align(&s), "{units}");
+        let id = NodeId(s.execute("shape.rectangle", &json!({"x": 72, "y": 72, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap());
+        s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+        let bounds = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+        let b = bounds(&s);
+        assert!((b.x0 - 72.0).abs() < 1e-9 && (b.y0 - 72.0).abs() < 1e-9 && (b.width() - side).abs() < 1e-9, "{units}: {b:?}");
+        s.execute("object.setBounds", &json!({"x": 36, "y": 36, "reference": 0})).unwrap();
+        let b = bounds(&s);
+        assert!((b.x0 - 36.0).abs() < 1e-9 && (b.y0 - 36.0).abs() < 1e-9, "{units}: {b:?}");
+    }
+    assert!(align(&new_doc(json!({"preset": "Web 1920×1080"}))));
+    assert!(align(&new_doc(json!({"preset": "Web 1920×1080", "units": "Inches", "alignNewObjectsToPixelGrid": true}))));
+    // Units changed between two units other than pixels leave the setting as it is.
+    assert!(align(&new_doc(json!({"preset": "A4", "units": "Inches", "alignNewObjectsToPixelGrid": true}))));
+}
+
+#[test]
+fn saved_rows_past_the_limit_read_as_the_limit_and_others_stay() {
+    let mut s = Session::new();
+    let saved = json!({"newDocPresets": [
+        {"name": "Many", "width": 100, "height": 100, "artboards": 2, "layout": "gridByColumn", "rows": 1001},
+        {"name": "Four", "width": 100, "height": 100, "artboards": 2, "layout": "gridByColumn", "rows": 4},
+    ]});
+    s.apply_prefs(serde_json::from_value(saved).unwrap());
+    for (name, rows) in [("Many", 1000), ("Four", 4)] {
+        let layout = presets(&mut s, "Saved").iter().find(|p| p["name"] == name).unwrap()["artboardLayout"].clone();
+        assert_eq!(layout["rows"], json!(rows), "{name}");
+        // `file.new` takes the layout `file.newPresets` lists.
+        s.execute("file.new", &json!({"preset": name, "artboardLayout": layout})).unwrap();
+    }
+}
+
 #[test]
 fn rearrange_keeps_its_grid() {
     let mut s = new_doc(json!({"width": 100, "height": 50, "artboards": 3}));
@@ -513,13 +795,110 @@ fn rearrange_that_moves_no_artboard_records_no_undo_step() {
     assert_eq!(history(&s), before);
 }
 
-/// A session whose New Document profiles are in a fresh folder for test `name` (not made yet).
-fn with_profiles(name: &str) -> (Session, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("vc-newdoc-profiles-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+/// Rearrange with `indices` lays out only those artboards, in document order whatever order they
+/// are listed in, with the grid's top-left at `at`: their art and guides go along, and the other
+/// artboards, their art and their guides stay where they are, all in one undo step.
+#[test]
+fn rearrange_lays_out_only_the_listed_artboards() {
+    let mut s = new_doc(json!({"width": 100, "height": 50, "artboards": 4}));
+    let before = boards(&s);
+    let art: Vec<NodeId> = before
+        .iter()
+        .map(|r| {
+            NodeId(
+                s.execute("shape.rectangle", &json!({"x": r.x0 + 10.0, "y": r.y0 + 10.0, "width": 10, "height": 10})).unwrap()["id"]
+                    .as_u64()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    for i in [0, 1] {
+        s.execute("guide.add", &json!({"vertical": true, "pos": before[i].x0 + 5.0, "artboard": i})).unwrap();
+    }
+    let undo = s.doc().unwrap().history.undo.len();
+    let p = json!({"indices": [3, 1], "layout": "row", "spacing": 10, "at": [500, 400]});
+    let r = s.execute("artboard.rearrange", &p).unwrap();
+    assert_eq!(r, json!({"artboards": 4, "indices": [1, 3], "moved": 2, "rows": 1, "columns": 2}));
+    let after = boards(&s);
+    assert_eq!((after[0], after[2]), (before[0], before[2]), "the artboards not listed stay");
+    assert_eq!((after[1], after[3]), (Rect::new(500.0, 400.0, 600.0, 450.0), Rect::new(610.0, 400.0, 710.0, 450.0)));
+    let d = &s.doc().unwrap().doc;
+    for (id, r) in art.iter().zip(&after) {
+        let b = d.node(*id).unwrap().geometric_bounds().unwrap();
+        assert_eq!((b.x0, b.y0), (r.x0 + 10.0, r.y0 + 10.0), "the art is on its artboard");
+    }
+    let guides: Vec<f64> = d.ruler_guides().iter().map(|g| g.pos).collect();
+    assert_eq!(guides, [before[0].x0 + 5.0, 505.0]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(boards(&s), before);
+}
+
+/// Without `at`, the grid of the listed artboards starts at the first one's top-left; one listed
+/// artboard is laid out alone; a listed locked artboard stays and keeps its cell; when every listed
+/// artboard is locked, nothing moves, no undo step is recorded and `moved` is 0.
+#[test]
+fn rearrange_of_listed_artboards_starts_at_the_first_and_keeps_locked_ones() {
+    let mut s = new_doc(json!({"width": 100, "height": 50, "artboards": 4, "artboardLayout": {"layout": "row", "spacing": 20}}));
+    let before = boards(&s);
+    // Artboards 1 and 3 in one column, from artboard 1's corner.
+    let r = s.execute("artboard.rearrange", &json!({"indices": [1, 3], "layout": "column", "spacing": 10})).unwrap();
+    assert_eq!(r["moved"], 1);
+    let after = boards(&s);
+    assert_eq!(after[1], before[1]);
+    assert_eq!(after[3], Rect::new(before[1].x0, before[1].y1 + 10.0, before[1].x1, before[1].y1 + 60.0));
+    // One artboard goes to `at`.
+    s.execute("artboard.rearrange", &json!({"indices": [2], "at": [-300, -200]})).unwrap();
+    assert_eq!(boards(&s)[2], Rect::new(-300.0, -200.0, -200.0, -150.0));
+    // Artboard 0 locked keeps its place and its cell: artboard 2 goes to the second cell from 0's.
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let r = s.execute("artboard.rearrange", &json!({"indices": [0, 2], "layout": "row", "spacing": 5, "at": [1000, 0]})).unwrap();
+    assert_eq!(r["moved"], 1);
+    assert_eq!((boards(&s)[0], boards(&s)[2]), (before[0], Rect::new(1105.0, 0.0, 1205.0, 50.0)));
+    // Every listed artboard locked: nothing moves.
+    let placed = boards(&s);
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("artboard.rearrange", &json!({"indices": [0], "at": [3000, 3000]})).unwrap();
+    assert_eq!(r, json!({"artboards": 4, "indices": [0], "moved": 0, "rows": 1, "columns": 1}));
+    assert_eq!((boards(&s), s.doc().unwrap().history.undo.len()), (placed, undo));
+}
+
+/// Rearrange refuses `indices` that are not a non-empty list of artboards, and an `at` that is not
+/// [x, y], before anything moves, and leaves the document as it was when `at` would put an
+/// artboard past the canvas; a listed index given twice counts once.
+#[test]
+fn rearrange_refuses_bad_indices_and_at() {
+    let mut s = new_doc(json!({"width": 100, "height": 50, "artboards": 3}));
+    let before = (boards(&s), s.doc().unwrap().history.undo.len());
+    for (p, msg) in [
+        (json!({"indices": []}), "invalid parameters for `artboard.rearrange`: `indices` must be a non-empty list of artboard indices"),
+        (json!({"indices": 1}), "invalid parameters for `artboard.rearrange`: `indices` must be a list of artboard indices"),
+        (json!({"indices": [1.5]}), "invalid parameters for `artboard.rearrange`: `indices` must contain whole numbers"),
+        (json!({"indices": [-1]}), "invalid parameters for `artboard.rearrange`: `indices` must contain whole numbers"),
+        (json!({"indices": ["1"]}), "invalid parameters for `artboard.rearrange`: `indices` must contain whole numbers"),
+        (json!({"indices": [0, 3]}), "no such artboard"),
+        (json!({"indices": [0, 1], "at": [1]}), "invalid parameters for `artboard.rearrange`: `at` must be [x, y]"),
+        (json!({"indices": [0, 1], "at": "0,0"}), "invalid parameters for `artboard.rearrange`: `at` must be [x, y]"),
+        (json!({"at": [0, "1"]}), "invalid parameters for `artboard.rearrange`: `at` must be [x, y]"),
+        (json!({"indices": [0], "at": [1e20, 0]}), "result would exceed the canvas (coordinates out of range)"),
+        (json!({"at": [0, -4.000001e6]}), "result would exceed the canvas (coordinates out of range)"),
+    ] {
+        let err = s.execute("artboard.rearrange", &p).unwrap_err().to_string();
+        assert_eq!(err, msg, "{p}");
+        assert_eq!((boards(&s), s.doc().unwrap().history.undo.len()), before, "{p}");
+    }
+    let r = s.execute("artboard.rearrange", &json!({"indices": [2, 2], "at": [0, 500]})).unwrap();
+    assert_eq!((r["indices"].clone(), boards(&s)[2]), (json!([2]), Rect::new(0.0, 500.0, 100.0, 550.0)));
+}
+
+/// A session whose New Document profiles are in a fresh folder for test `name` (not made yet),
+/// inside the returned temporary folder, which is removed when dropped, also when the test fails.
+fn with_profiles(name: &str) -> (Session, std::path::PathBuf, vectorcraft_testkit::TempDir) {
+    let root = vectorcraft_testkit::TempDir::new(&format!("newdoc-profiles-{name}"));
+    let dir = root.join(format!("vc-newdoc-profiles-{name}"));
     let mut s = Session::new();
     s.attach_new_doc_profiles(dir.clone());
-    (s, dir)
+    (s, dir, root)
 }
 
 fn swatch_names(s: &Session) -> Vec<String> {
@@ -540,9 +919,41 @@ fn edit_print_profile(s: &mut Session, dir: &std::path::Path) {
     // One embedded image becomes a symbol's art, another stays on the profile's layer.
     let png = |rgb: [u8; 3]| {
         let mut out = vec![];
-        image::RgbaImage::from_pixel(4, 4, image::Rgba([rgb[0], rgb[1], rgb[2], 255]))
-            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-            .unwrap();
+        {
+            let __dyn: image::DynamicImage = (image::RgbaImage::from_pixel(4, 4, image::Rgba([rgb[0], rgb[1], rgb[2], 255]))).into();
+            let (__w, __h) = (__dyn.width(), __dyn.height());
+            let (__layout, __sample, __raw) = match __dyn {
+                image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+                image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+                image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+                image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+                image::DynamicImage::ImageLuma16(b) => (
+                    craft_image_codecs::ChannelLayout::Gray,
+                    craft_image_codecs::SampleType::U16,
+                    b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+                ),
+                image::DynamicImage::ImageLumaA16(b) => (
+                    craft_image_codecs::ChannelLayout::GrayA,
+                    craft_image_codecs::SampleType::U16,
+                    b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+                ),
+                image::DynamicImage::ImageRgb16(b) => (
+                    craft_image_codecs::ChannelLayout::Rgb,
+                    craft_image_codecs::SampleType::U16,
+                    b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+                ),
+                image::DynamicImage::ImageRgba16(b) => (
+                    craft_image_codecs::ChannelLayout::Rgba,
+                    craft_image_codecs::SampleType::U16,
+                    b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+                ),
+                other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+            };
+            let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+            craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+                .map(|__b| out.extend_from_slice(&__b))
+        }
+        .unwrap();
         vectorcraft_format::base64_encode(&out)
     };
     s.execute("file.place", &json!({"name": "red.png", "dataBase64": png([255, 0, 0]), "link": false})).unwrap();
@@ -555,7 +966,7 @@ fn edit_print_profile(s: &mut Session, dir: &std::path::Path) {
 
 #[test]
 fn an_edited_profile_starts_the_documents_of_its_category() {
-    let (mut s, dir) = with_profiles("edited");
+    let (mut s, dir, _root) = with_profiles("edited");
     let listed = s.execute("file.newProfiles", &json!({})).unwrap();
     let names: Vec<&str> = listed["profiles"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["Mobile", "Web", "Print", "Film & Video", "Art & Illustration", "Branding", "Social"]);
@@ -583,12 +994,73 @@ fn an_edited_profile_starts_the_documents_of_its_category() {
     s.execute("file.new", &json!({"preset": "A4", "colorMode": "rgb"})).unwrap();
     let red = s.doc().unwrap().doc.swatches.iter().find(|w| w.name == "Brand Red").cloned().expect("converted, not dropped");
     assert!(matches!(red.paint, vectorcraft_color::Paint::Solid { color: vectorcraft_color::Color::Rgb { .. }, .. }), "{:?}", red.paint);
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The fill, stroke and weight of `id` in the active document.
+fn look(s: &Session, id: u64) -> (vectorcraft_color::Paint, vectorcraft_color::Paint, Option<f64>) {
+    let n = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).cloned().unwrap();
+    (n.appearance.fill_paint(), n.appearance.stroke_paint(), n.appearance.stroke().map(|st| st.width))
+}
+
+#[test]
+fn a_redefined_default_graphic_style_in_a_profile_is_the_default_fill_and_stroke() {
+    use vectorcraft_color::Paint;
+    let (mut s, _, _root) = with_profiles("default-style");
+    // The Print profile's Default Graphic Style becomes no fill and a 0.25 pt red stroke.
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 0.25})).unwrap();
+    s.execute("graphicStyle.redefine", &json!({"name": "Default Graphic Style"})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    let style = s.doc().unwrap().doc.graphic_styles[0].clone();
+    let red = style.appearance.stroke_paint();
+    assert!(matches!(red, Paint::Solid { .. }), "{red:?}");
+    assert_eq!(style.appearance.stroke().map(|st| st.width), Some(0.25), "{style:?}");
+    // The Mobile profile is saved as shipped.
+    s.execute("file.newProfiles.edit", &json!({"name": "Mobile"})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let green = s.paint.fill.clone();
+
+    // A document from the Print profile starts with the style's fill, stroke and weight, and its art takes them.
+    s.execute("file.new", &json!({"profile": "Print", "colorMode": "cmyk"})).unwrap();
+    assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width), (Paint::None, red.clone(), 0.25));
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(look(&s, id), (Paint::None, red.clone(), Some(0.25)));
+    // Default Fill and Stroke gives the selection and the defaults that look again, as one undo step.
+    s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(look(&s, id), (Paint::None, red.clone(), Some(0.25)));
+    assert_eq!((s.paint.fill.clone(), s.paint.stroke_width), (Paint::None, 0.25));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    // Nothing to change: no undo step.
+    let step = s.doc().unwrap().history.step();
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().history.step(), step);
+    // The new art is not linked to the style.
+    assert!(s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().extras().graphic_style.is_none());
+
+    // A profile with the shipped style, here converted to CMYK, leaves the fill and stroke the user chose.
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "keepModel": true})).unwrap();
+    s.execute("file.new", &json!({"profile": "Mobile", "colorMode": "cmyk"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.color_mode, ColorMode::Cmyk);
+    assert_eq!(s.paint.fill, green);
+    // So does a document without a profile, and Default Fill and Stroke there gives white and 1 pt black.
+    s.execute("file.new", &json!({})).unwrap();
+    assert_eq!(s.paint.fill, green);
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(s.paint, vectorcraft_tools::PaintDefaults::default());
 }
 
 #[test]
 fn the_profile_follows_the_preset_access_and_reset() {
-    let (mut s, dir) = with_profiles("choice");
+    let (mut s, dir, _root) = with_profiles("choice");
     edit_print_profile(&mut s, &dir);
     // A request that may not read the folder gets the defaults, and the reason; edit is refused
     // before anything is written.
@@ -628,12 +1100,218 @@ fn the_profile_follows_the_preset_access_and_reset() {
     assert_eq!(s.execute("file.newProfiles.reset", &json!({"name": "Print"})).unwrap(), json!({"name": "Print", "reset": false}));
     let r = s.execute("file.new", &json!({"preset": "A4"})).unwrap();
     assert!(r.get("profile").is_none() && !swatch_names(&s).contains(&"Brand Red".to_string()), "{r}");
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The first run's style of text object `id`.
+fn first_run(s: &Session, id: &Value) -> vectorcraft_doc::CharStyle {
+    let n = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).cloned().unwrap();
+    let vectorcraft_doc::NodeKind::Text(t) = &n.kind else { panic!("not type: {n:?}") };
+    t.runs[0].style.clone()
+}
+
+#[test]
+fn a_profiles_normal_character_style_is_the_default_font() {
+    let (mut s, _, _root) = with_profiles("default-font");
+    // The Print profile's [Normal Character Style] becomes Source Serif 4 Regular at 9 pt.
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    let attrs = json!({"font_family": "Source Serif 4", "font_style": "Regular", "size": 9, "charAlign": "emBoxBottom"});
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": attrs})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+
+    // New type in a document from the profile takes the font, size and Character Alignment.
+    s.execute("file.new", &json!({"preset": "A4"})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Serif"})).unwrap();
+    assert!(made.get("warning").is_none(), "{made}");
+    let st = first_run(&s, &made["id"]);
+    assert_eq!((st.font_family.as_str(), st.font_style.as_str(), st.size), ("Source Serif 4", "Regular", 9.0));
+    assert_eq!(st.char_align, vectorcraft_doc::CharAlign::EmBoxBottom);
+    // A font, size or Character Alignment given to the command still wins.
+    let made = s
+        .execute("text.create", &json!({"x": 20, "y": 80, "text": "Sans", "font": "Source Sans 3", "size": 14, "charAlign": "romanBaseline"}))
+        .unwrap();
+    let st = first_run(&s, &made["id"]);
+    assert_eq!((st.font_family.as_str(), st.size, st.char_align), ("Source Sans 3", 14.0, vectorcraft_doc::CharAlign::RomanBaseline));
+    // A family given alone starts in Regular, not the style's Bold, and without its axis settings.
+    let attrs = json!({"font_style": "Bold", "fontAxes": {"wght": 700}});
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": attrs})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 20, "y": 120, "text": "Inter", "font": "Inter"})).unwrap();
+    let st = first_run(&s, &made["id"]);
+    assert_eq!((st.font_family.as_str(), st.font_style.as_str()), ("Inter", "Regular"));
+    assert!(st.font_axes.is_empty(), "{:?}", st.font_axes);
+    // A font of the style that isn't available is reported, as one given to the command is.
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"font_family": "No Such Family 7498"}})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 20, "y": 160, "text": "Missing"})).unwrap();
+    assert!(made["warning"].as_str().is_some_and(|w| w.contains("No Such Family 7498")), "{made}");
+
+    // A document from a profile left as shipped starts type in the default font and size.
+    s.execute("file.new", &json!({"profile": "Web"})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Default"})).unwrap();
+    let st = first_run(&s, &made["id"]);
+    let default = vectorcraft_doc::CharStyle::default();
+    assert_eq!((st.font_family, st.size), (default.font_family, default.size));
+}
+
+#[test]
+fn an_open_document_takes_another_profiles_default_fill_stroke_and_font() {
+    use vectorcraft_color::Paint;
+    let (mut s, _, _root) = with_profiles("apply-defaults");
+    const GLOW: &str = r#"<filter id="Glow7653"><feOffset dx="3" dy="3"/></filter>"#;
+    // The CMYK Print profile: no fill and a 0.25 pt stroke of the global swatch Laser Red, with
+    // the SVG filter Glow7653, and red type in Source Serif 4 at 9 pt.
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Laser Red", "color": "#ff0000", "global": true})).unwrap();
+    s.execute("svgFilter.define", &json!({"xml": GLOW})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"swatch": "Laser Red"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 0.25})).unwrap();
+    s.execute("svgFilter.apply", &json!({"name": "Glow7653"})).unwrap();
+    s.execute("graphicStyle.redefine", &json!({"name": "Default Graphic Style"})).unwrap();
+    let serif =
+        s.execute("text.create", &json!({"x": 10, "y": 80, "text": "Serif", "font": "Source Serif 4", "size": 9, "color": "#ff0000"})).unwrap();
+    s.execute("charStyle.redefine", &json!({"name": "[Normal Character Style]", "id": serif["id"]})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+
+    // An RGB document made without a profile, with another filter named Glow7653, type in the
+    // default font and a rectangle linked to its Default Graphic Style.
+    s.execute("file.new", &json!({"colorMode": "rgb"})).unwrap();
+    s.execute("svgFilter.define", &json!({"xml": r#"<filter id="Glow7653"><feOffset dx="9" dy="9"/></filter>"#})).unwrap();
+    let before = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Before"})).unwrap();
+    let linked = s.execute("shape.rectangle", &json!({"x": 20, "y": 80, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("graphicStyle.apply", &json!({"name": "Default Graphic Style"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let default_font = first_run(&s, &before["id"]);
+
+    let steps = s.doc().unwrap().history.undo.len();
+    let r = s.execute("file.newProfiles.applyDefaults", &json!({"name": "print"})).unwrap();
+    assert_eq!((r["name"].clone(), r["changed"].clone()), (json!("Print"), json!(true)), "{r}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
+    // The swatch comes along, in the document's color mode, and the style paints with it.
+    let d = &s.doc().unwrap().doc;
+    let red = d.swatches.iter().find(|w| w.name == "Laser Red").cloned().expect("the style's swatch");
+    assert!(matches!(red.paint, Paint::Solid { color: vectorcraft_color::Color::Rgb { .. }, .. }), "{:?}", red.paint);
+    let stroke = s.paint.stroke.clone();
+    assert!(matches!(&stroke, Paint::Solid { swatch: Some(w), .. } if w == "Laser Red"), "{stroke:?}");
+    // The profile's filter keeps its definition under a free name; the document's keeps its own.
+    let style = d.graphic_style("Default Graphic Style").cloned().unwrap();
+    let filter = style.appearance.effects.iter().find(|e| e.id == "svg.filter").cloned().expect("the style's filter");
+    assert_ne!(filter.params["name"], "Glow7653", "{filter:?}");
+    assert!(filter.params["xml"].as_str().is_some_and(|x| x.contains("dx=\"3\"")), "{filter:?}");
+    assert!(d.svg_filters.iter().any(|f| f.name == "Glow7653" && f.xml.contains("dx=\"9\"")));
+    // New art takes the profile's look; so does the rectangle linked to the style.
+    assert_eq!((s.paint.fill.clone(), s.paint.stroke_width), (Paint::None, 0.25));
+    let id = s.execute("shape.rectangle", &json!({"x": 60, "y": 80, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(look(&s, id), (Paint::None, stroke.clone(), Some(0.25)));
+    assert_eq!(look(&s, linked), (Paint::None, stroke.clone(), Some(0.25)));
+    // New type starts in the profile's font, and type in [Normal Character Style] follows it.
+    let made = s.execute("text.create", &json!({"x": 20, "y": 160, "text": "After"})).unwrap();
+    for id in [&made["id"], &before["id"]] {
+        let st = first_run(&s, id);
+        assert_eq!((st.font_family.as_str(), st.size), ("Source Serif 4", 9.0));
+        // The profile's CMYK red is converted to the document's color mode.
+        assert!(
+            matches!(st.fill, Paint::Solid { color: vectorcraft_color::Color::Rgb { r, g, b }, .. } if r > 0.8 && g < 0.3 && b < 0.3),
+            "a converted red: {:?}",
+            st.fill
+        );
+    }
+    // Again: nothing changes and no undo step is recorded.
+    let step = s.doc().unwrap().history.step();
+    let r = s.execute("file.newProfiles.applyDefaults", &json!({"name": "Print"})).unwrap();
+    assert_eq!(r["changed"], false, "{r}");
+    assert_eq!(s.doc().unwrap().history.step(), step);
+
+    // A category without a profile file gives the shipped defaults back.
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let print_paint = s.paint.clone();
+    let r = s.execute("file.newProfiles.applyDefaults", &json!({"name": "Web"})).unwrap();
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(s.paint, vectorcraft_tools::PaintDefaults::default());
+    let st = first_run(&s, &before["id"]);
+    assert_eq!((st.font_family, st.size), (default_font.font_family.clone(), default_font.size));
+    // Undo goes back to the Print profile's defaults in the document and for new art; Redo
+    // brings the shipped ones again.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(first_run(&s, &before["id"]).font_family, "Source Serif 4");
+    assert_eq!(s.paint, print_paint);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.paint, vectorcraft_tools::PaintDefaults::default());
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // An unknown profile is an error and changes nothing.
+    let step = s.doc().unwrap().history.step();
+    assert!(s.execute("file.newProfiles.applyDefaults", &json!({"name": "Posters"})).is_err());
+    assert!(s.execute("file.newProfiles.applyDefaults", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().history.step(), step);
+}
+
+/// With New Art Has Basic Appearance off, the selected object's look does not replace the profile's
+/// defaults that Use Profile Defaults has just set.
+#[test]
+fn profile_defaults_stay_with_an_unrelated_object_selected() {
+    use vectorcraft_color::Paint;
+    let (mut s, _, _root) = with_profiles("apply-defaults-selected");
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 0.25})).unwrap();
+    s.execute("graphicStyle.redefine", &json!({"name": "Default Graphic Style"})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("prefs.set", &json!({"key": "newArtBasic", "value": false})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 30, "height": 30})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+    let r = s.execute("file.newProfiles.applyDefaults", &json!({"name": "Print"})).unwrap();
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!((s.paint.fill.clone(), s.paint.stroke_width), (Paint::None, 0.25));
+    let id = s.execute("shape.rectangle", &json!({"x": 60, "y": 80, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!((look(&s, id).0, look(&s, id).2), (Paint::None, Some(0.25)));
+}
+
+/// A profile whose [Normal Character Style] is set in one of its composite fonts gives the open
+/// document that composite font too, in place of the document's of the same name.
+#[test]
+fn profile_defaults_bring_the_composite_font_of_the_default_font() {
+    let font = |roman: f64| {
+        json!({"name": "CF Profile 7653", "parts": {
+            "kanji": {"font": "Source Sans 3"},
+            "roman": {"font": "JetBrains Mono", "size": roman},
+        }})
+    };
+    let (mut s, _, _root) = with_profiles("apply-defaults-composite");
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(50.0)]})).unwrap();
+    let t = s.execute("text.create", &json!({"x": 10, "y": 80, "text": "Ab", "font": "CF Profile 7653", "size": 12})).unwrap();
+    s.execute("charStyle.redefine", &json!({"name": "[Normal Character Style]", "id": t["id"]})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(100.0)]})).unwrap();
+    let profile = |s: &Session| s.doc().unwrap().doc.composite_fonts.iter().find(|f| f.name == "CF Profile 7653").map(|f| f.parts.roman.size);
+    assert_eq!(profile(&s), Some(100.0));
+    let r = s.execute("file.newProfiles.applyDefaults", &json!({"name": "Print"})).unwrap();
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(profile(&s), Some(50.0), "the profile's definition");
+    let made = s.execute("text.create", &json!({"x": 20, "y": 160, "text": "Ab"})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).font_family, "CF Profile 7653");
+    let missing = s.execute("text.fonts", &json!({})).unwrap().as_array().unwrap().iter().filter(|f| f["missing"] == true).count();
+    assert_eq!(missing, 0);
+    // Again: nothing changes.
+    let step = s.doc().unwrap().history.step();
+    assert_eq!(s.execute("file.newProfiles.applyDefaults", &json!({"name": "Print"})).unwrap()["changed"], false);
+    assert_eq!(s.doc().unwrap().history.step(), step);
+    // Undone, the document's own definition is back.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(profile(&s), Some(100.0));
 }
 
 #[test]
 fn profile_errors_name_the_file_by_its_name_outside_the_read_roots() {
-    let (mut s, dir) = with_profiles("errors");
+    let (mut s, dir, _root) = with_profiles("errors");
     let elsewhere = dir.with_extension("elsewhere");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::create_dir_all(&elsewhere).unwrap();
@@ -660,22 +1338,19 @@ fn profile_errors_name_the_file_by_its_name_outside_the_read_roots() {
     let inside = crate::file_access::AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
     let e = run(&mut s, &inside, "file.newProfiles.reset");
     assert!(e.starts_with(&format!("{whole}: ")), "{e}");
-    let _ = std::fs::remove_dir_all(&elsewhere);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The new document's links find their files from the profile's file, as a document opened from
 /// that file does; a document without a profile has no such file.
 #[test]
 fn the_new_document_links_from_the_profile_file() {
-    let (mut s, dir) = with_profiles("links");
+    let (mut s, dir, _root) = with_profiles("links");
     edit_print_profile(&mut s, &dir);
     assert_eq!(s.execute("file.new", &json!({"preset": "A4"})).unwrap()["profile"], "Print");
     let file = dir.join("Print.vectorcraft").to_string_lossy().to_string();
     assert_eq!(s.doc().unwrap().links_from.as_deref(), Some(file.as_str()));
     s.execute("file.new", &json!({"preset": "Web 1920×1080"})).unwrap();
     assert_eq!(s.doc().unwrap().links_from, None);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A color profile the profile's file carries is installed when this machine lacks it, as opening
@@ -687,7 +1362,7 @@ fn a_profile_brings_the_color_profile_its_file_carries() {
         return;
     }
     use vectorcraft_color::cms;
-    let (mut s, dir) = with_profiles("icc");
+    let (mut s, dir, _root) = with_profiles("icc");
     let builtin = cms::profiles().into_iter().find(|p| p.kind == cms::ProfileKind::Rgb && p.builtin && p.name != cms::SRGB).unwrap();
     let icc = cms::icc_bytes(&builtin.name).unwrap().to_vec();
     let name = format!("Profile RGB {}", std::process::id());
@@ -716,12 +1391,11 @@ fn a_profile_brings_the_color_profile_its_file_carries() {
     std::fs::write(dir.join("Web.vectorcraft"), serde_json::to_vec(&v).unwrap()).unwrap();
     let r = s.execute("file.new", &json!({"preset": "Web 1920×1080"})).unwrap();
     assert!(r["profile"] == "Web" && r["warnings"][0].as_str().unwrap_or_default().contains(&broken), "{r}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_damaged_or_oversized_profile_leaves_the_defaults_and_is_reported() {
-    let (mut s, dir) = with_profiles("damaged");
+    let (mut s, dir, _root) = with_profiles("damaged");
     s.execute("file.new", &json!({"preset": "Letter", "profile": null})).unwrap();
     let defaults = swatch_names(&s);
     std::fs::create_dir_all(&dir).unwrap();
@@ -738,7 +1412,84 @@ fn a_damaged_or_oversized_profile_leaves_the_defaults_and_is_reported() {
     let r = s.execute("file.new", &json!({"preset": "Web 1920×1080"})).unwrap();
     assert!(r["profileError"]["reason"].as_str().unwrap_or("").contains("larger than"), "{r}");
     assert_eq!(s.doc().unwrap().doc.artboards[0].rect.width(), 1920.0);
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_profile_that_is_a_link_is_not_followed() {
+    let (mut s, dir, root) = with_profiles("link");
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    // A profile the folder held, moved out and linked back in.
+    let outside = root.join("outside.vectorcraft");
+    std::fs::rename(dir.join("Print.vectorcraft"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("Print.vectorcraft")).unwrap();
+    let r = s.execute("file.new", &json!({"preset": "Letter"})).unwrap();
+    assert_eq!(r["profileError"]["reason"], "not a plain file", "{r}");
+    assert!(r.get("profile").is_none(), "{r}");
+}
+
+/// The listing entry of profile `name`.
+fn listed_profile(s: &mut Session, name: &str) -> Value {
+    let listed = s.execute("file.newProfiles", &json!({})).unwrap();
+    listed["profiles"].as_array().unwrap().iter().find(|p| p["name"] == name).cloned().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_profile_is_listed_as_unusable_and_reset_removes_the_link() {
+    use crate::cmd::newdoc::ProfileFile;
+    let (mut s, dir, root) = with_profiles("linked-listing");
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    assert_eq!(s.new_doc_profile_file("Print"), ProfileFile::Plain);
+    assert!(listed_profile(&mut s, "Print").get("unusable").is_none());
+    let outside = root.join("outside.vectorcraft");
+    std::fs::rename(dir.join("Print.vectorcraft"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("Print.vectorcraft")).unwrap();
+
+    // file.new does not read it, so the listing says so, and Edit does not open it.
+    assert_eq!(s.new_doc_profile_file("Print"), ProfileFile::NotPlain);
+    assert!(ProfileFile::NotPlain.resettable());
+    let p = listed_profile(&mut s, "Print");
+    assert_eq!((&p["customized"], &p["unusable"]), (&json!(true), &json!("not a plain file")), "{p}");
+    let e = s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap_err().to_string();
+    assert!(e.contains("not a plain file"), "{e}");
+    // Reset removes the link and leaves the file it led to.
+    assert_eq!(s.execute("file.newProfiles.reset", &json!({"name": "Print"})).unwrap()["reset"], true);
+    assert!(std::fs::symlink_metadata(dir.join("Print.vectorcraft")).is_err() && outside.is_file());
+    assert_eq!(s.new_doc_profile_file("Print"), ProfileFile::None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_profile_link_to_nothing_is_listed_and_edit_does_not_write_through_it() {
+    let (mut s, dir, root) = with_profiles("dangling");
+    std::fs::create_dir_all(&dir).unwrap();
+    let outside = root.join("outside.vectorcraft");
+    std::os::unix::fs::symlink(&outside, dir.join("Web.vectorcraft")).unwrap();
+    let p = listed_profile(&mut s, "Web");
+    assert_eq!((&p["customized"], &p["unusable"]), (&json!(true), &json!("not a plain file")), "{p}");
+    assert!(s.execute("file.newProfiles.edit", &json!({"name": "Web"})).is_err());
+    assert!(!outside.exists(), "Edit wrote the shipped profile where the link leads");
+    assert_eq!(s.execute("file.newProfiles.reset", &json!({"name": "Web"})).unwrap()["reset"], true);
+}
+
+#[test]
+fn a_folder_in_a_profiles_place_is_listed_as_unusable() {
+    let (mut s, dir, _root) = with_profiles("folder");
+    std::fs::create_dir_all(dir.join("Mobile.vectorcraft")).unwrap();
+    let p = listed_profile(&mut s, "Mobile");
+    assert_eq!((&p["customized"], &p["unusable"]), (&json!(true), &json!("not a plain file")), "{p}");
+    let e = s.execute("file.newProfiles.edit", &json!({"name": "Mobile"})).unwrap_err().to_string();
+    assert!(e.contains("not a plain file"), "{e}");
+    let r = s.execute("file.new", &json!({"profile": "Mobile"})).unwrap();
+    assert_eq!(r["profileError"]["reason"], "not a plain file", "{r}");
+    // Reset does not delete a folder, and Manage Profiles turns it off.
+    let file = s.new_doc_profile_file("Mobile");
+    assert_eq!(file, crate::cmd::newdoc::ProfileFile::Folder);
+    assert!(file.customized() && !file.resettable());
+    let e = s.execute("file.newProfiles.reset", &json!({"name": "Mobile"})).unwrap_err().to_string();
+    assert!(e.contains("a folder"), "{e}");
+    assert!(dir.join("Mobile.vectorcraft").is_dir());
 }
 
 #[test]
@@ -773,4 +1524,12 @@ fn the_new_layer_takes_an_id_no_profile_art_has() {
     assert_ne!(d.layers[0].id, vectorcraft_doc::NodeId(next));
     // Ids given out later skip the symbol's art too.
     assert!(d.peek_next_id() > d.layers[0].id.0 && d.peek_next_id() > next);
+}
+
+#[test]
+fn a_saved_presets_rows_are_read_within_the_artboard_limit() {
+    let rows = |n: u32| serde_json::from_value::<crate::cmd::newdoc::DocSettings>(json!({"rows": n})).unwrap().rows;
+    assert_eq!(rows(1001), crate::cmd::newdoc::MAX_ARTBOARDS, "file.new takes the listed rows again");
+    assert_eq!(rows(0), 0, "0 stays: columns in their place");
+    assert_eq!(rows(12), 12, "more rows than artboards stay");
 }

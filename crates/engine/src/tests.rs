@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::*;
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
 
 mod actionset;
@@ -15,6 +15,7 @@ mod assets;
 mod assets_3d;
 mod attributes;
 mod bboxrotate;
+mod bevels;
 mod blendfidelity;
 mod blendopts;
 mod blendspine;
@@ -24,12 +25,14 @@ mod build;
 mod cancel;
 mod caret_kerning;
 mod charstroke;
+mod circle_through;
 pub(super) mod clip;
 mod clipboard;
 mod clipflavours;
 mod clippaint;
 mod cmdsplit;
 mod cmykflatten;
+mod colorcontrast;
 mod colorguide;
 mod colorguidelib;
 mod colorize;
@@ -43,13 +46,17 @@ mod constrain_new;
 mod constrain_tools;
 mod containers;
 mod css;
+mod curvature_circle;
 mod cut;
+mod cutjob;
 mod dashalign;
-mod dcs;
+pub(super) mod dcs;
+mod delete_keeps_joined;
 mod distort;
 mod docsetup;
 mod document_close;
 mod document_move;
+mod double_click_adds_anchor;
 mod draw2;
 mod dynamic_symbols;
 mod dynamic_text;
@@ -59,11 +66,13 @@ mod emptytype;
 mod envelope;
 mod envelope_distort;
 mod envelope_edit;
+mod escape_during_drag;
 pub(super) mod expand;
 mod expand_symbols;
 mod eyedropper;
 mod file;
 mod fileinfo;
+mod fill_area;
 mod flatpresets;
 mod flatpreview;
 mod flatten;
@@ -83,8 +92,11 @@ mod history_document;
 mod history_mem;
 mod ids_without_selection;
 mod inline;
+mod interaction_commands;
 mod interactivity;
+mod interpolate_handles;
 mod intertwine;
+mod isolation_removed;
 mod journal;
 mod keyanchor;
 mod keyguide;
@@ -107,6 +119,9 @@ mod live;
 mod livecorners;
 mod maskview;
 pub(super) mod menucmds;
+mod mesh_picks;
+mod missing_links;
+mod moved;
 mod nativefile;
 mod newart;
 mod newdoc;
@@ -117,11 +132,16 @@ mod outlineobject;
 pub(super) mod outlinestroke;
 mod overprint;
 mod package;
+#[cfg(not(target_arch = "wasm32"))]
+mod packs;
+mod paintopacity;
 mod paintproxy;
 mod panelcmds;
 mod paragraphs;
 mod params;
+mod params_cache;
 mod path_menu_enabled;
+mod pathfinder_clip;
 mod pathops;
 mod pathtype;
 mod pattern;
@@ -137,6 +157,7 @@ mod perspgrid;
 mod pixelalign;
 mod place;
 mod placed_document;
+mod plugin_events;
 mod plugins;
 mod prefs;
 mod prefs_file;
@@ -150,6 +171,7 @@ mod printps;
 mod printtiling;
 mod proxyitems;
 mod puppetwarp;
+mod quickpen;
 mod rasterfilters;
 mod rastersettings;
 mod recolor;
@@ -160,15 +182,39 @@ mod repeat_edit;
 mod save;
 mod saveoptions;
 mod scalestrokes;
+mod script_actions;
 mod script_console;
 mod script_dialogs;
 mod script_dollar;
+mod script_dom;
+mod script_dom_defaults;
+mod script_dom_images;
+mod script_dom_paths;
+mod script_dom_perspective;
+mod script_dom_prefs;
+mod script_dom_resources;
+mod script_dom_tracing;
+mod script_dom_transform;
 mod script_engines;
 mod script_folder;
 mod script_include;
 mod script_io;
+mod script_modules;
+mod script_palettes;
+mod script_print;
+mod script_raster_capture;
 mod script_run;
+mod script_save_open;
+mod script_screens;
+mod script_scriptui;
+mod script_styles;
+mod script_tags;
+mod script_text;
+mod script_threads;
+mod script_variables;
+mod script_xmp;
 mod scripts;
+mod segment_nudge;
 mod select_effects;
 mod select_ids_first;
 mod shaper;
@@ -195,11 +241,15 @@ mod swatchlib;
 mod symbol_nine_slice;
 mod symbolbounds;
 mod symboledit;
+mod symbolism_options;
+mod symbolism_shift;
 mod symbollib;
+mod tangent_line;
 mod targeting;
 mod textcombos;
 mod textedit;
 pub(super) mod textimport;
+mod three_point_arc;
 mod tileedge;
 mod tints;
 mod toolsettings;
@@ -352,15 +402,23 @@ fn unknown_command_names_the_nearest_id() {
     assert!(e.to_string().contains("did you mean `select.all`?"), "{e}");
 }
 
+/// An unknown command id or parameter key of 200,000 characters is answered without measuring
+/// its distance to every id and key: it takes no more character comparisons than one of 20.
 #[test]
 fn a_long_unknown_command_id_is_answered_at_once() {
+    use crate::cmd::params::DISTANCE_CELLS;
     let mut s = session();
-    let long = "x".repeat(200_000);
-    let start = std::time::Instant::now();
-    assert!(matches!(s.execute(&long, &json!({})), Err(EngineError::UnknownCommand(_))));
-    let e = crate::check_params("file.new", &json!({ long.as_str(): 1 })).unwrap_err();
-    assert!(e.to_string().contains("the command takes:"), "{e}");
-    assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+    let mut compared = |id: &str| {
+        DISTANCE_CELLS.set(0);
+        assert!(matches!(s.execute(id, &json!({})), Err(EngineError::UnknownCommand(_))), "{}", id.len());
+        let e = crate::check_params("file.new", &json!({ id: 1 })).unwrap_err();
+        assert!(e.to_string().contains("the command takes:"), "{e}");
+        DISTANCE_CELLS.get()
+    };
+    let short = compared(&"x".repeat(20));
+    let long = compared(&"x".repeat(200_000));
+    assert!(short > 0, "a 20-character id is measured against the ids near its length");
+    assert!(long <= short, "200,000 characters: {long} comparisons, 20 characters: {short}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -368,9 +426,12 @@ fn a_long_unknown_command_id_is_answered_at_once() {
 fn action_batch_names_the_nearest_command_id() {
     let mut s = session();
     let e = s.execute("action.batch", &json!({"source": "dataSets", "commands": [{"command": "select.al"}]})).unwrap_err();
-    assert_eq!(e.to_string(), "invalid parameters for `action.batch`: commands[0]: unknown command `select.al`; did you mean `select.all`?");
+    assert_eq!(
+        e.to_string(),
+        "invalid parameters for `action.batch`: action step 1 (`select.al`) failed: unknown command `select.al`; did you mean `select.all`?"
+    );
     let e = s.execute("action.batch", &json!({"source": "dataSets", "commands": [{"command": "nope"}]})).unwrap_err();
-    assert_eq!(e.to_string(), "invalid parameters for `action.batch`: commands[0]: unknown command `nope`");
+    assert_eq!(e.to_string(), "invalid parameters for `action.batch`: action step 1 (`nope`) failed: unknown command `nope`");
 }
 
 #[test]
@@ -851,12 +912,13 @@ fn align_and_distribute_reject_bad_params_without_changing_state() {
     let h = "`horizontal` must be one of left, center, right";
     let v = "`vertical` must be one of top, center, bottom";
     let to = "`to` must be one of selection, artboard, key";
+    let align_to = "`to` must be one of selection, artboard, key, auto";
     for (cmd, p, msg) in [
         ("object.align", json!({"horizontal": "middle"}), h),
         ("object.align", json!({"vertical": "centre"}), v),
         ("object.align", json!({"horizontal": true}), h),
-        ("object.align", json!({"horizontal": "left", "to": "page"}), to),
-        ("object.align", json!({"horizontal": "left", "to": 0}), to),
+        ("object.align", json!({"horizontal": "left", "to": "page"}), align_to),
+        ("object.align", json!({"horizontal": "left", "to": 0}), align_to),
         ("object.align", json!({"horizontal": "left", "bounds": false}), "`bounds` must be one of preview, geometric"),
         ("object.align", json!({"horizontal": "left", "vertical": "middle"}), v),
         ("object.distribute", json!({"horizontal": "middle"}), h),
@@ -1294,10 +1356,14 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
     for (id, p) in calls {
         assert_eq!(s.execute(id, &p).unwrap(), json!({"ids": [a.0]}), "{id} {p}");
         assert_eq!(history(&s), before, "{id} {p}");
-        // The journal adds the frame a scale acted in, so a replay acts in the same one.
+        // The journal adds the frame a scale acted in and the point a live shape turned about, so a
+        // replay acts in the same one.
         let mut recorded = p;
         if id == "object.scale" {
             recorded["basis"] = json!("box");
+        }
+        if id == "object.rotate" {
+            recorded["pivot"] = json!("shape");
         }
         assert_eq!(s.journal.last().unwrap(), &(id.to_string(), recorded));
     }
@@ -1469,6 +1535,7 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
         ("object.move", json!({"dx": 5, "copy": "true"}), "copy"),
         ("object.move", json!({"dx": 5, "objects": 0}), "objects"),
         ("object.nudge", json!({"dx": 1, "big": "true"}), "big"),
+        ("object.nudge", json!({"dx": 1, "fine": "true"}), "fine"),
         ("object.rotate", json!({"angle": 45, "absolute": "true"}), "absolute"),
         ("object.scale", json!({"sx": 200, "strokes": "false"}), "strokes"),
         ("object.scale", json!({"sx": 200, "corners": [true]}), "corners"),
@@ -1513,7 +1580,7 @@ fn object_properties_live_shapes_and_bounds_refuse_a_number_or_boolean_given_as_
     s.execute("object.setProps", &json!({"id": a.0, "opacity": 50})).unwrap();
     s.execute("object.setBounds", &json!({"width": 40, "reference": 0, "x": null})).unwrap();
     let n = s.doc().unwrap().doc.node(a).unwrap().clone();
-    assert_eq!((n.opacity, n.geometric_bounds().unwrap()), (0.5, vectorcraft_geom::Rect::new(0.0, 0.0, 40.0, 20.0)));
+    assert_eq!((n.opacity, n.geometric_bounds().unwrap()), (0.5, craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0)));
 }
 
 /// The shape tools' commands and the Pen's `path.create` refuse a number or an on/off option given
@@ -2031,7 +2098,7 @@ fn pen_click_on_a_selected_path_adds_an_anchor_unless_disabled() {
 /// Pen interactions exercised through the real preview/commit and undo machinery.
 mod pen_interactions {
     use super::*;
-    use vectorcraft_geom::{AnchorKind, PathData, Point};
+    use craft_geom::{AnchorKind, PathData, Point};
     use vectorcraft_tools::{Cursor, Mods};
 
     fn gesture(s: &mut Session, pts: &[(f64, f64)], mods: Mods, v: ViewInfo) {
@@ -2182,7 +2249,7 @@ mod pen_interactions {
         let moved = path(&s, id);
         let last = moved.subpaths[0].anchors[1];
         assert_eq!(last.h_in, before.subpaths[0].anchors[1].h_in);
-        assert_eq!(last.h_out, last.p + vectorcraft_geom::constrain_angle(Point::new(243.0, 353.0) - last.p, 45.0));
+        assert_eq!(last.h_out, last.p + craft_geom::constrain_angle(Point::new(243.0, 353.0) - last.p, 45.0));
         assert_eq!(moved.to_bezpath(), before.to_bezpath());
         assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "all previews are one undo step");
         s.execute("edit.undo", &json!({})).unwrap();
@@ -2231,7 +2298,7 @@ mod pen_interactions {
         let a = extended.subpaths[0].anchors[2];
         assert_eq!(a.p, Point::new(320.0, 450.0));
         assert_eq!(a.h_in, Point::new(290.0, 430.0), "Alt freezes the incoming handle and Space translates it");
-        assert_eq!(a.h_out, a.p + vectorcraft_geom::constrain_angle(Point::new(380.0, 490.0) - a.p, 45.0));
+        assert_eq!(a.h_out, a.p + craft_geom::constrain_angle(Point::new(380.0, 490.0) - a.p, 45.0));
         assert_eq!(a.kind, AnchorKind::Corner);
         assert!(!s.in_interaction());
         assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
@@ -2396,8 +2463,8 @@ fn direct_selection_moves_one_anchor() {
     s.pointer(&PointerEvent::new(PointerKind::Drag, 90.0, 90.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 90.0, 90.0), v).unwrap();
     let p = s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().clone();
-    assert_eq!(p.subpaths[0].anchors[0].p, vectorcraft_geom::Point::new(90.0, 90.0));
-    assert_eq!(p.subpaths[0].anchors[1].p, vectorcraft_geom::Point::new(200.0, 100.0));
+    assert_eq!(p.subpaths[0].anchors[0].p, craft_geom::Point::new(90.0, 90.0));
+    assert_eq!(p.subpaths[0].anchors[1].p, craft_geom::Point::new(200.0, 100.0));
 }
 
 /// #1816: with Snap to Grid on, a dragged anchor lands on the grid's subdivisions, not on whole
@@ -2417,7 +2484,7 @@ fn direct_selection_snaps_anchors_to_the_grid() {
     let p = s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().clone();
     let moved = p.subpaths[0].anchors[0].p;
     assert!(on_grid(moved.x) && on_grid(moved.y), "anchor at {moved:?}, grid step {step}");
-    assert_eq!(p.subpaths[0].anchors[1].p, vectorcraft_geom::Point::new(201.0, 101.0));
+    assert_eq!(p.subpaths[0].anchors[1].p, craft_geom::Point::new(201.0, 101.0));
 }
 
 /// #2054: with Snap to Grid on, a bounding-box handle dragged with the Selection tool or the Free
@@ -2521,7 +2588,7 @@ fn direct_selection_drags_segments() {
     drag(&mut s, (200.0, 125.0), (200.0, 85.0));
     let sp = s.doc().unwrap().doc.node(arch).unwrap().path_data().unwrap().subpaths[0].clone();
     let (a, b) = (sp.anchors[0], sp.anchors[1]);
-    assert_eq!((a.p, b.p), (vectorcraft_geom::Point::new(100.0, 200.0), vectorcraft_geom::Point::new(300.0, 200.0)), "the anchors stay");
+    assert_eq!((a.p, b.p), (craft_geom::Point::new(100.0, 200.0), craft_geom::Point::new(300.0, 200.0)), "the anchors stay");
     assert!(a.h_out.y < 100.0 && b.h_in.y < 100.0, "the curve bent up: {a:?} {b:?}");
     assert_eq!(steps(&s), before + 1);
     // The square's top edge, 40 up: its two anchors move, the bottom two stay.
@@ -2804,6 +2871,26 @@ fn an_isolated_compound_paths_member_moves_alone() {
     s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
     s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
     assert_eq!((x0(&s, outer), x0(&s, hole)), (5.0, 55.0), "the compound path selected: the whole ring");
+}
+
+/// Rotate Bounding Box and Reset Bounding Box take the same objects as the transforms: a path of
+/// a compound path selected alone turns or squares its own box, and the compound path selected
+/// turns its box and its paths'.
+#[test]
+fn rotate_bounding_box_of_a_compound_paths_member_turns_only_that_path() {
+    let angle = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().bbox_angle;
+    let mut s = session();
+    let (c, outer, hole) = isolated_ring(&mut s);
+    s.execute("object.exitIsolation", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [hole.0]})).unwrap();
+    s.execute("object.rotateBoundingBox", &json!({"angle": 30})).unwrap();
+    assert_eq!((angle(&s, c), angle(&s, outer), angle(&s, hole)), (0.0, 0.0, 30.0), "only the hole's box turned");
+    s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
+    s.execute("object.rotateBoundingBox", &json!({"angle": 10})).unwrap();
+    assert_eq!((angle(&s, c), angle(&s, outer), angle(&s, hole)), (10.0, 10.0, 40.0), "the compound path and its paths");
+    s.execute("select.set", &json!({"ids": [hole.0]})).unwrap();
+    assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 1);
+    assert_eq!((angle(&s, c), angle(&s, outer), angle(&s, hole)), (10.0, 10.0, 0.0), "Reset squared only the hole's box");
 }
 
 /// The X, Y, W and H of the Properties and Transform panels run `object.setBounds`, which takes the
@@ -3192,6 +3279,101 @@ fn every_command_has_unique_id_and_doc() {
     assert!(command_specs().iter().all(|c| !c.params.is_empty() && !c.label.is_empty()));
 }
 
+/// Ids that name no built-in command: commands only the app runs, near misses of real ids and
+/// plug-in command ids of plug-ins that are not installed.
+const NOT_BUILT_IN: &[&str] =
+    &["", "file.save", "file.open", "edit.preferences", "select", "select.none.", "SELECT.NONE", " select.none", "plugin.nobody.cmd", "plugin."];
+
+/// The spec a search of the built-in list in order finds for `id`.
+fn first_built_in(id: &str) -> Option<&'static CommandSpec> {
+    command_specs().iter().find(|c| c.id == id)
+}
+
+#[test]
+fn find_command_finds_the_spec_a_search_of_the_list_finds() {
+    let misses: Vec<String> = NOT_BUILT_IN.iter().map(|id| (*id).to_string()).chain((0..200).map(|i| format!("missing.command{i}"))).collect();
+    for id in command_specs().iter().map(|c| c.id.to_string()).chain(misses) {
+        let (found, first) = (find_command(&id), first_built_in(&id));
+        assert!(found.map(std::ptr::from_ref) == first.map(std::ptr::from_ref), "{id:?}");
+        assert_eq!(found.is_none(), NOT_BUILT_IN.contains(&id.as_str()) || id.starts_with("missing."), "{id:?}");
+    }
+}
+
+#[test]
+fn the_command_index_keeps_the_first_spec_of_an_id() {
+    let base = &command_specs()[0];
+    let specs = [
+        CommandSpec { id: "test.twice", label: "First", ..*base },
+        CommandSpec { id: "test.once", ..*base },
+        CommandSpec { id: "test.twice", label: "Second", ..*base },
+    ];
+    let index = crate::cmd::index_by_id(&specs);
+    assert_eq!(index.len(), 2);
+    assert!(index.get("test.twice").is_some_and(|c| std::ptr::eq(*c, &specs[0])));
+    assert!(index.get("test.once").is_some_and(|c| std::ptr::eq(*c, &specs[1])));
+    assert!(!index.contains_key("test.none"));
+}
+
+/// Times [`find_command`] against a search of the built-in list in order (the lookup before the
+/// index), in one process, over every built-in id and 200 ids that name no command, and
+/// `select.none` run 100,000 times on a document with one rectangle.
+/// Run with `cargo test --release -p vectorcraft-engine --lib command_lookup_timing -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual timing probe; wall-clock performance depends on machine load"]
+fn command_lookup_timing() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    let hits: Vec<&str> = command_specs().iter().map(|c| c.id).collect();
+    let missing: Vec<String> = (0..200 - NOT_BUILT_IN.len()).map(|i| format!("missing.command{i}")).collect();
+    let misses: Vec<&str> = NOT_BUILT_IN.iter().copied().chain(missing.iter().map(String::as_str)).collect();
+    let linear = |id: &str| first_built_in(id).or_else(|| crate::cmd::plugin::find_spec(id));
+    for id in hits.iter().chain(&misses) {
+        assert!(find_command(id).map(std::ptr::from_ref) == linear(id).map(std::ptr::from_ref), "{id:?}");
+    }
+    let per_lookup = |ids: &[&str], f: &dyn Fn(&str) -> Option<&'static CommandSpec>| {
+        let rounds = 50;
+        let start = Instant::now();
+        for _ in 0..rounds {
+            for id in ids {
+                black_box(f(black_box(id)));
+            }
+        }
+        start.elapsed().as_nanos() as f64 / (rounds * ids.len()) as f64
+    };
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    println!("{} built-in ids, {} ids that name no command", hits.len(), misses.len());
+    for (what, ids) in [("built-in id", &hits), ("no such command", &misses)] {
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for run in 0..7 {
+            // Alternates which lookup goes first, so a change in machine load falls on both.
+            if run % 2 == 0 {
+                old.push(per_lookup(ids, &linear));
+                new.push(per_lookup(ids, &find_command));
+            } else {
+                new.push(per_lookup(ids, &find_command));
+                old.push(per_lookup(ids, &linear));
+            }
+        }
+        println!("{what}: search of the list {old:.0?} ns, median {:.0}; index {new:.0?} ns, median {:.0}", median(old.clone()), median(new.clone()));
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let runs: Vec<f64> = (0..7)
+        .map(|_| {
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                black_box(s.execute("select.none", &json!({})).unwrap());
+            }
+            start.elapsed().as_nanos() as f64 / 100_000.0
+        })
+        .collect();
+    println!("select.none: {runs:.0?} ns a command, median {:.0}", median(runs.clone()));
+}
+
 #[test]
 fn every_command_survives_empty_params() {
     // Robustness: no command may panic on {} (with and without a selection).
@@ -3247,7 +3429,7 @@ fn flare_tool_two_step_gesture_is_one_undo() {
 /// center and the rings as they are.
 #[test]
 fn flare_rotation_turns_only_the_rays() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut s = session();
     let parts = |s: &mut Session, rotation: f64| {
         let p = json!({"cx": 200, "cy": 200, "diameter": 60, "rays": 9, "rings": 4, "x2": 400, "y2": 300, "seed": 3, "rotation": rotation});
@@ -3268,6 +3450,208 @@ fn flare_rotation_turns_only_the_rays() {
             assert!(p.distance(*q) < 1e-6, "{name:?}: {p:?} is not {q:?}");
         }
     }
+}
+
+/// A flare keeps its settings: `shape.editFlare` draws it again with the settings changed, in its
+/// place and transformed as it has been since, as one undo step (none when nothing changes). A
+/// flare with a changed part, a locked one and an expanded one are not edited.
+#[test]
+fn edit_flare_draws_a_transformed_flare_again_in_its_place_in_one_undo_step() {
+    let mut s = session();
+    let p = json!({"cx": 200, "cy": 200, "diameter": 60, "rays": 9, "rings": 4, "x2": 400, "y2": 200, "seed": 3});
+    let id = NodeId(s.execute("shape.flare", &p).unwrap()["id"].as_u64().unwrap());
+    // Reflected twice, sheared and back, turned a quarter and moved: it stays a flare.
+    for (c, p) in [
+        ("object.reflect", json!({"axis": "vertical"})),
+        ("object.reflect", json!({"axis": "horizontal"})),
+        ("object.shear", json!({"angle": 30})),
+        ("object.shear", json!({"angle": -30})),
+        ("object.rotate", json!({"angle": 90})),
+        ("object.move", json!({"dx": 50, "dy": 10})),
+    ] {
+        s.execute(c, &p).unwrap();
+    }
+    let spec = |s: &Session| flare_settings(&s.doc().unwrap().doc, id).expect("still a flare");
+    let part = |s: &Session, name: &str| {
+        let g = s.doc().unwrap().doc.node(id).unwrap();
+        g.children().unwrap().iter().filter(|c| c.name.as_deref() == Some(name)).map(|c| c.geometric_bounds().unwrap()).collect::<Vec<_>>()
+    };
+    let (c, e) = (spec(&s).center().unwrap(), spec(&s).end().unwrap());
+    // The quarter turn made the rings run vertically, 200 points from the center.
+    assert!((c.distance(e) - 200.0).abs() < 1e-6 && (c.x - e.x).abs() < 1e-6, "{c:?} {e:?}");
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("shape.editFlare", &json!({"diameter": 100, "rings": 6, "rays": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    assert_eq!(s.doc().unwrap().selection.objects, vec![id]);
+    let centre = part(&s, "Center")[0];
+    assert!(centre.center().distance(c) < 1e-6 && (centre.width() - 100.0).abs() < 1e-6, "{centre:?}");
+    assert_eq!((part(&s, "Ring").len(), part(&s, "Rays").len()), (6, 0));
+    assert!(spec(&s).end().unwrap().distance(e) < 1e-6, "the end point stays");
+    // Each ring lies on the line from the center to the end point.
+    assert!(part(&s, "Ring").iter().all(|r| (r.center().x - c.x).abs() < 1e-6), "{:?}", part(&s, "Ring"));
+    // The center handle, where it is drawn now: the end point stays where it is.
+    s.execute("shape.editFlare", &json!({"ids": [id.0], "cx": c.x + 20.0, "cy": c.y})).unwrap();
+    assert!(spec(&s).center().unwrap().distance(Point::new(c.x + 20.0, c.y)) < 1e-6);
+    assert!(spec(&s).end().unwrap().distance(e) < 1e-6);
+    assert!(part(&s, "Center")[0].center().distance(Point::new(c.x + 20.0, c.y)) < 1e-6);
+    // The end handle, then the path length and direction.
+    s.execute("shape.editFlare", &json!({"x2": c.x + 20.0, "y2": c.y + 80.0})).unwrap();
+    assert!(spec(&s).end().unwrap().distance(Point::new(c.x + 20.0, c.y + 80.0)) < 1e-6);
+    // The path length and direction are where the flare is drawn now, though it was turned.
+    s.execute("shape.editFlare", &json!({"direction": 0, "pathLength": 50})).unwrap();
+    assert!(spec(&s).end().unwrap().distance(Point::new(c.x + 70.0, c.y)) < 1e-6, "{:?}", spec(&s).end());
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Nothing changes: no undo step.
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("shape.editFlare", &json!({"diameter": 100})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    // Bad values are refused.
+    for bad in [json!({"rings": 2.5}), json!({"diameter": "big"}), json!({"cx": 10}), json!({"diameter": 1e20})] {
+        assert!(s.execute("shape.editFlare", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(spec(&s).end().unwrap().distance(e) < 1e-6, "undo puts the end point back");
+    // A changed part: no longer a flare.
+    s.edit("Opacity", |d, _| {
+        let ring = d.node(id).unwrap().children().unwrap().iter().find(|c| c.name.as_deref() == Some("Center")).unwrap().id;
+        d.node_mut(ring).unwrap().opacity = 0.25;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.execute("shape.editFlare", &json!({"rings": 3})).unwrap_err().to_string(), "select a flare");
+    s.execute("edit.undo", &json!({})).unwrap();
+    // A locked flare.
+    s.execute("object.lock", &json!({})).unwrap();
+    assert!(s.execute("shape.editFlare", &json!({"ids": [id.0], "rings": 3})).is_err());
+    s.execute("object.unlockAll", &json!({})).unwrap();
+    // Object › Expand: a plain group that is no longer a flare.
+    s.execute("object.expand", &json!({"object": true, "fill": false, "stroke": false})).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).unwrap().extras().flare.is_none());
+    assert!(s.execute("shape.editFlare", &json!({"rings": 3})).is_err());
+}
+
+/// `shape.flare` reads whole-number counts written as floats, and refuses fractions.
+#[test]
+fn flare_counts_are_whole_numbers() {
+    let mut s = session();
+    let id = NodeId(s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "rays": 4.0, "rings": 2})).unwrap()["id"].as_u64().unwrap());
+    let g = s.doc().unwrap().doc.node(id).unwrap();
+    let rays = g.children().unwrap().iter().find(|c| c.name.as_deref() == Some("Rays")).unwrap();
+    assert_eq!(rays.path_data().unwrap().subpaths.len(), 4);
+    assert!(s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "rays": 2.5})).is_err());
+}
+
+/// `shape.flare` given only one of `x2` and `y2`, the other left out or null, refuses the call
+/// naming the missing one, draws nothing and adds no undo step.
+#[test]
+fn flare_requires_both_endpoint_coordinates() {
+    let mut s = session();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.node_count(), st.history.undo.len(), st.history.redo.len())
+    };
+    let before = state(&s);
+    for (p, key) in [
+        (json!({"cx": 100, "cy": 100, "x2": 300}), "y2"),
+        (json!({"cx": 100, "cy": 100, "x2": 300, "y2": null}), "y2"),
+        (json!({"cx": 100, "cy": 100, "y2": 300}), "x2"),
+        (json!({"cx": 100, "cy": 100, "x2": null, "y2": 300}), "x2"),
+    ] {
+        let err = s.execute("shape.flare", &p).expect_err(&p.to_string()).to_string();
+        assert_eq!(err, format!("invalid parameters for `shape.flare`: missing number `{key}`"), "{p}");
+        assert_eq!(state(&s), before, "{p}");
+    }
+}
+
+/// `shape.flare` with neither `x2` nor `y2` (left out or null) places the rings' end point from
+/// `pathLength` and `direction`; with both it uses them.
+#[test]
+fn flare_omitted_or_null_endpoint_coordinates_use_path_fallback() {
+    let mut s = session();
+    let mut end = |p: serde_json::Value| {
+        let id = NodeId(s.execute("shape.flare", &p).unwrap()["id"].as_u64().unwrap());
+        let spec = flare_settings(&s.doc().unwrap().doc, id).expect("a flare");
+        Point::new(spec.params["x2"].as_f64().unwrap(), spec.params["y2"].as_f64().unwrap())
+    };
+    for p in [
+        json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0}),
+        json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "x2": null}),
+        json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "y2": null}),
+        json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "x2": null, "y2": null}),
+    ] {
+        let e = end(p.clone());
+        assert!((e.x - 300.0).abs() < 1e-9 && (e.y - 100.0).abs() < 1e-9, "{p}: {e:?}");
+    }
+    assert_eq!(end(json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "x2": 40, "y2": 70})), Point::new(40.0, 70.0));
+}
+
+/// Settings a file holds with only one of `x2` and `y2` are not a flare's: the group stays as art,
+/// but is not a flare that can be edited.
+#[test]
+fn flare_settings_with_a_lone_endpoint_coordinate_are_not_a_flare() {
+    let mut s = session();
+    let id = NodeId(s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "rings": 2})).unwrap()["id"].as_u64().unwrap());
+    let mut d = (*s.doc().unwrap().doc).clone();
+    assert!(flare_settings(&d, id).is_some());
+    let mut extras = d.node_mut(id).unwrap().extras_mut();
+    let spec = extras.flare.as_deref_mut().expect("flare settings");
+    spec.params.as_object_mut().unwrap().remove("y2");
+    drop(extras);
+    assert!(flare_settings(&d, id).is_none());
+}
+
+/// `shape.editFlare` on a flare scaled far down: a `pathLength`, an end point or a center that,
+/// taken back to where the flare was drawn, is not a finite number is an error, and the flare keeps
+/// its settings.
+#[test]
+fn edit_flare_end_points_that_are_not_finite_are_errors() {
+    let mut s = session();
+    let id = NodeId(s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "rings": 2})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.scale", &json!({"sx": 1e-4, "sy": 1e-4})).unwrap();
+    let before = flare_settings(&s.doc().unwrap().doc, id).expect("a flare");
+    for (p, key) in [
+        (json!({"pathLength": 1e305}), "x2"),
+        (json!({"x2": 1e305, "y2": 0}), "x2"),
+        (json!({"x2": 0, "y2": -1e305}), "y2"),
+        (json!({"cx": 1e305, "cy": 0}), "cx"),
+    ] {
+        let err = s.execute("shape.editFlare", &p).unwrap_err().to_string();
+        assert!(err.ends_with(&format!("{key} must be a finite coordinate")), "{p}: {err}");
+        assert_eq!(flare_settings(&s.doc().unwrap().doc, id).expect("still a flare"), before, "{p}");
+    }
+}
+
+/// A flare drawn again keeps its parts' pixel-aligned property, whatever the document's Align New
+/// Objects to Pixel Grid is now, and a pixel-aligned flare that was moved is still a flare.
+#[test]
+fn edit_flare_keeps_its_parts_pixel_alignment() {
+    let mut s = session();
+    let aligned = |s: &Session, id: NodeId| -> Vec<bool> {
+        s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().map(|c| c.extras().pixel_aligned).collect()
+    };
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    let on = NodeId(s.execute("shape.flare", &json!({"cx": 100.3, "cy": 200.6, "rings": 2})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.move", &json!({"dx": 10.25, "dy": 3.5})).unwrap();
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": false})).unwrap();
+    let part = |s: &Session, id: NodeId, name: &str| -> NodeId {
+        s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().find(|c| c.name.as_deref() == Some(name)).unwrap().id
+    };
+    let centre = part(&s, on, "Center");
+    s.execute("shape.editFlare", &json!({"rings": 4})).unwrap();
+    assert!(aligned(&s, on).len() > 4 && aligned(&s, on).iter().all(|a| *a));
+    // Each part drawn again keeps its id and its own property: without the rays, the center does
+    // not take theirs.
+    assert_eq!(part(&s, on, "Center"), centre);
+    s.execute("object.setPixelAligned", &json!({"ids": [centre.0], "on": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [on.0]})).unwrap();
+    s.execute("shape.editFlare", &json!({"rays": 0})).unwrap();
+    let node = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned;
+    assert!(!node(&s, centre) && node(&s, part(&s, on, "Halo")));
+    let off = NodeId(s.execute("shape.flare", &json!({"cx": 300.3, "cy": 200.6, "rings": 2})).unwrap()["id"].as_u64().unwrap());
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    s.execute("shape.editFlare", &json!({"rings": 4})).unwrap();
+    assert!(aligned(&s, off).iter().all(|a| !*a));
 }
 
 /// `shape.flare`'s `ringSeed` places the rings along the path anew and keeps their count and
@@ -3308,6 +3692,137 @@ fn flare_ring_seed_moves_only_the_rings() {
         assert!(s.execute("shape.flare", &json!({"cx": 0, "cy": 0, "seed": bad})).is_err(), "{bad}");
     }
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn flare_small_ring_seeds_spread_the_first_ring_along_the_path() {
+    let mut s = session();
+    let mut positions = Vec::new();
+    for seed in [0, 1, 2, 5, 11, (1u64 << 53) - 1] {
+        let p = json!({"cx": 20, "cy": 30, "x2": 1020, "y2": 30, "rays": 0, "rings": 1, "ringSeed": seed});
+        let id = NodeId(s.execute("shape.flare", &p).unwrap()["id"].as_u64().unwrap());
+        let NodeKind::Group { children, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("flare is a group") };
+        let ring = children.iter().find(|n| n.name.as_deref() == Some("Ring")).unwrap();
+        let center = ring.geometric_bounds().unwrap().center();
+        assert!((20.0..=1020.0).contains(&center.x), "seed {seed}: {center:?}");
+        assert!((center.y - 30.0).abs() < 1e-9);
+        positions.push(center.x);
+    }
+    assert!((positions[0] - positions[1]).abs() > 1.0, "neighboring small seeds visibly move the first ring: {positions:?}");
+    let lo = positions[..5].iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = positions[..5].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(hi - lo > 250.0, "small seeds spread the first ring along the path: {positions:?}");
+}
+
+/// A flare drawn with a small `ringSeed` and then drawn again by `shape.editFlare` keeps its first
+/// ring where `shape.flare` put it: the SplitMix64-initialized Xorshift64 stream's first value
+/// along the path, for each seed.
+#[test]
+fn edit_flare_draws_the_first_ring_of_a_small_ring_seed_where_it_was() {
+    let first_t = |seed: u64| {
+        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let mut state = z ^ (z >> 31);
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let ring_x = |s: &Session, id: NodeId| {
+        let NodeKind::Group { children, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("flare is a group") };
+        children.iter().find(|n| n.name.as_deref() == Some("Ring")).unwrap().geometric_bounds().unwrap().center().x
+    };
+    let mut s = session();
+    for seed in [0, 1, 2, 5, 11] {
+        let p = json!({"cx": 20, "cy": 30, "x2": 1020, "y2": 30, "rays": 0, "rings": 1, "ringSeed": seed});
+        let id = NodeId(s.execute("shape.flare", &p).unwrap()["id"].as_u64().unwrap());
+        let expected = 20.0 + 1000.0 * first_t(seed);
+        assert!((ring_x(&s, id) - expected).abs() < 1e-6, "seed {seed}: drawn at {}, expected {expected}", ring_x(&s, id));
+        s.execute("shape.editFlare", &json!({"ids": [id.0], "opacity": 80})).unwrap();
+        assert!((ring_x(&s, id) - expected).abs() < 1e-6, "seed {seed}: drawn again at {}, expected {expected}", ring_x(&s, id));
+        s.execute("shape.editFlare", &json!({"ids": [id.0], "opacity": 40})).unwrap();
+        assert!((ring_x(&s, id) - expected).abs() < 1e-6, "seed {seed}: a second edit keeps the ring");
+    }
+}
+
+/// `shape.ellipse` without `anchors`, or with 4, draws the live ellipse it always drew.
+#[test]
+fn ellipse_with_four_anchors_is_the_live_ellipse() {
+    let mut s = session();
+    let draw = |s: &mut Session, extra: Option<u64>| {
+        let mut p = json!({"x": 40, "y": 30, "width": 120, "height": 80});
+        if let Some(n) = extra {
+            p["anchors"] = json!(n);
+        }
+        let id = NodeId(s.execute("shape.ellipse", &p).unwrap()["id"].as_u64().unwrap());
+        s.doc().unwrap().doc.node(id).unwrap().clone()
+    };
+    let (plain, four) = (draw(&mut s, None), draw(&mut s, Some(4)));
+    for n in [&plain, &four] {
+        assert!(matches!(n.live_shape(), Some(vectorcraft_doc::LiveShape::Ellipse { .. })), "{:?}", n.live_shape());
+        assert_eq!(n.path_data().unwrap().anchor_count(), 4);
+    }
+    assert_eq!(plain.path_data(), four.path_data());
+    assert_eq!(plain.live_shape(), four.live_shape());
+}
+
+/// Any other count draws a closed plain path of that many smooth anchors on the ellipse, its
+/// bounds the typed size, as one undo step.
+#[test]
+fn ellipse_anchors_draw_that_many_anchors_on_the_ellipse() {
+    let mut s = session();
+    let (x, y, w, h) = (40.0, 30.0, 120.0, 80.0);
+    let (c, rx, ry) = (Point::new(x + w / 2.0, y + h / 2.0), w / 2.0, h / 2.0);
+    for n in [2u64, 3, 5, 6, 8] {
+        let undo = s.doc().unwrap().history.undo.len();
+        let id = NodeId(s.execute("shape.ellipse", &json!({"x": x, "y": y, "width": w, "height": h, "anchors": n})).unwrap()["id"].as_u64().unwrap());
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{n}: one undo step");
+        let node = s.doc().unwrap().doc.node(id).unwrap();
+        assert!(node.live_shape().is_none(), "{n}: a plain path");
+        let path = node.path_data().unwrap();
+        assert_eq!(path.subpaths.len(), 1);
+        let sp = &path.subpaths[0];
+        assert!(sp.closed, "{n}");
+        assert_eq!(sp.anchors.len() as u64, n);
+        for a in &sp.anchors {
+            assert_eq!(a.kind, craft_geom::AnchorKind::Smooth, "{n}");
+            let on = ((a.p.x - c.x) / rx).powi(2) + ((a.p.y - c.y) / ry).powi(2);
+            assert!((on - 1.0).abs() < 0.01, "{n}: {:?} is off the ellipse ({on})", a.p);
+        }
+        let b = path.bounds().unwrap();
+        for (got, want) in [(b.x0, x), (b.y0, y), (b.x1, x + w), (b.y1, y + h)] {
+            assert!((got - want).abs() < 1e-6, "{n}: bounds {b:?}");
+        }
+    }
+    // The first anchor is the left one, and they run clockwise on screen, as the live ellipse's do.
+    let id = NodeId(s.execute("shape.ellipse", &json!({"x": x, "y": y, "width": w, "height": h, "anchors": 8})).unwrap()["id"].as_u64().unwrap());
+    let sp = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].clone();
+    assert!(sp.anchors[0].p.distance(Point::new(x, c.y)) < 1e-6, "{:?}", sp.anchors[0].p);
+    assert!(sp.anchors[2].p.distance(Point::new(c.x, y)) < 1e-6, "{:?}", sp.anchors[2].p);
+}
+
+/// An `anchors` that is not a whole number from 2 to 1000 is refused, and nothing is drawn.
+#[test]
+fn ellipse_refuses_a_bad_anchor_count() {
+    let mut s = session();
+    let undo = s.doc().unwrap().history.undo.len();
+    let range = |got: &str| format!("`anchors` must be a whole number between 2 and 1000 (got {got})");
+    for (bad, want) in [
+        (json!(0), range("0")),
+        (json!(1), range("1")),
+        (json!(2.5), range("2.5")),
+        (json!(-3), range("-3")),
+        (json!(1001), range("1001")),
+        (json!("x"), "`anchors` must be a number, not \"x\"".to_string()),
+        (json!("6"), "`anchors` must be a number, not \"6\"".to_string()),
+        (json!(true), "`anchors` must be a number, not true".to_string()),
+    ] {
+        let e = s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 50, "height": 50, "anchors": bad})).unwrap_err().to_string();
+        assert!(e.contains(&want), "{bad}: {e}");
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert!(s.doc().unwrap().doc.layers[0].children().unwrap().is_empty());
 }
 
 /// Through the session, Ctrl/Cmd in the Flare tool's center drag keeps the center's size while the
@@ -3380,7 +3895,7 @@ fn reshape_open_path(s: &mut Session, anchors: Value) -> NodeId {
 }
 
 /// The anchors of the path's first subpath.
-fn reshape_anchors(s: &Session, id: NodeId) -> Vec<vectorcraft_geom::Anchor> {
+fn reshape_anchors(s: &Session, id: NodeId) -> Vec<craft_geom::Anchor> {
     s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.to_vec()
 }
 
@@ -3402,12 +3917,13 @@ fn reshape_of_an_end_stretches_an_open_path_to_its_other_end() {
     s.execute("path.reshape", &json!({"id": id.0, "x": 300.0, "y": 80.0, "dx": 20.0, "dy": 50.0})).unwrap();
     let after = reshape_anchors(&s, id);
     assert_eq!(after.len(), 6);
-    let moved: Vec<vectorcraft_geom::Vec2> = after.iter().zip(&before).map(|(a, b)| a.p - b.p).collect();
-    assert_eq!(moved[0], vectorcraft_geom::Vec2::ZERO, "the other end stays in place: {moved:?}");
+    let moved: Vec<craft_geom::Vec2> = after.iter().zip(&before).map(|(a, b)| a.p - b.p).collect();
+    assert_eq!(moved[0], craft_geom::Vec2::ZERO, "the other end stays in place: {moved:?}");
     for (i, m) in moved.iter().enumerate() {
         let share = reshape_share(i as f64 / 5.0);
         assert!((m.x - 20.0 * share).abs() < 1e-9 && (m.y - 50.0 * share).abs() < 1e-9, "anchor {i} takes {share} of the drag: {moved:?}");
     }
+    assert_eq!(moved.len(), 6, "{moved:?}");
     assert!(moved.windows(2).all(|w| w[0].y < w[1].y), "each anchor moves less than the one after it: {moved:?}");
     // The path has no handles, and gets none.
     assert!(after.iter().all(|a| a.h_in == a.p && a.h_out == a.p), "{after:?}");
@@ -3515,7 +4031,7 @@ fn reshape_keeps_smooth_anchors_on_both_sides_of_the_grabbed_one_in_line() {
     let before = reshape_anchors(&s, id);
     s.execute("path.reshape", &json!({"id": id.0, "x": 250.0, "y": 0.0, "dx": 35.0, "dy": -80.0})).unwrap();
     let a = reshape_anchors(&s, id);
-    let drag = vectorcraft_geom::Vec2::new(35.0, -80.0);
+    let drag = craft_geom::Vec2::new(35.0, -80.0);
     assert_eq!((a[2].p - before[2].p, a[2].h_in - before[2].h_in, a[2].h_out - before[2].h_out), (drag, drag, drag));
     for i in [1, 3] {
         let (to_in, to_out) = (a[i].h_in - a[i].p, a[i].h_out - a[i].p);
@@ -3601,7 +4117,7 @@ fn reshape_of_a_closed_path_selected_whole_moves_all_of_it() {
     s.execute("path.reshape", &json!({"id": r.0, "x": 0.0, "y": 0.0, "dx": 15.0, "dy": -40.0, "focal": []})).unwrap();
     let after = s.doc().unwrap().doc.node(r).unwrap().path_data().unwrap().clone();
     assert_eq!(after.anchor_count(), before.anchor_count(), "a grab on an anchor adds none");
-    let drag = vectorcraft_geom::Vec2::new(15.0, -40.0);
+    let drag = craft_geom::Vec2::new(15.0, -40.0);
     for ((_, _, a), (_, _, b)) in after.anchors().zip(before.anchors()) {
         assert_eq!((a.p - b.p, a.h_in - b.h_in, a.h_out - b.h_out), (drag, drag, drag), "{after:?}");
     }
@@ -3932,7 +4448,7 @@ fn reshape_tool_shift_drag_from_an_anchor_that_is_not_highlighted_moves_only_it(
 fn reshape_tool_click_on_a_curved_segment_highlights_the_anchor_it_adds() {
     // Points on the curve from 0 to 300, away from its anchors, each clicked from off it on a
     // new copy of the path.
-    let c = vectorcraft_geom::CubicBez::new(Point::new(0.0, 0.0), Point::new(40.0, -90.0), Point::new(230.0, 110.0), Point::new(300.0, 0.0));
+    let c = craft_geom::CubicBez::new(Point::new(0.0, 0.0), Point::new(40.0, -90.0), Point::new(230.0, 110.0), Point::new(300.0, 0.0));
     for k in 1..60 {
         let t = 0.05 + 0.015 * f64::from(k);
         for off in [(0.3, -0.2), (-2.1, 1.7), (2.6, 2.2)] {
@@ -3948,7 +4464,7 @@ fn reshape_tool_click_on_a_curved_segment_highlights_the_anchor_it_adds() {
             );
             s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
             s.select_tool("reshape", ViewInfo::default()).unwrap();
-            let q = vectorcraft_geom::ParamCurve::eval(&c, t);
+            let q = craft_geom::ParamCurve::eval(&c, t);
             reshape_gesture(&mut s, (q.x + off.0, q.y + off.1), (q.x + off.0, q.y + off.1), false);
             let a = reshape_anchors(&s, id);
             assert_eq!(a.len(), 4, "t {t}, {off:?}");
@@ -3986,7 +4502,7 @@ fn graph_tool_drag_creates_a_graph_and_asks_for_data() {
     assert_eq!(st.history.undo.len(), undo_before + 1);
     let g = st.doc.node(st.selection.objects[0]).unwrap();
     assert_eq!(g.extras().graph.as_ref().unwrap().kind, vectorcraft_doc::GraphKind::Pie);
-    assert_eq!(g.extras().graph.as_ref().unwrap().rect, vectorcraft_geom::Rect::new(100.0, 100.0, 300.0, 250.0));
+    assert_eq!(g.extras().graph.as_ref().unwrap().rect, craft_geom::Rect::new(100.0, 100.0, 300.0, 250.0));
 }
 
 #[test]
@@ -4000,11 +4516,14 @@ fn stale_current_layer_id_never_targets_a_reused_id() {
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     let c = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     assert_eq!(c, layer, "precondition: id reused");
+    // Undo gives back the layer that was current before New Layer; a remembered id left over
+    // from elsewhere still names the compound path now.
+    s.doc_mut().unwrap().active_layer = Some(c);
     let d = rect(&mut s, 50.0, 50.0, 10.0, 10.0);
     s.execute("select.set", &json!({"ids": [d.0]})).unwrap();
     s.execute("object.arrange.sendToCurrentLayer", &json!({})).unwrap();
     let doc = &s.doc().unwrap().doc;
-    assert!(doc.node(c).unwrap().children().unwrap().iter().all(|n| n.path_data().is_some()));
+    assert_eq!(doc.node(c).unwrap().children().unwrap().len(), 2, "the compound path holds only the two rectangles it was made from");
     assert!(doc.parent_of(d).is_some_and(|p| doc.node(p).unwrap().is_layer()));
     // layer.delete without an id must not delete the compound path.
     s.execute("layer.delete", &json!({})).ok();
@@ -4033,6 +4552,69 @@ fn object_mosaic_tiles_follow_the_image_colours() {
     // 4 pt spacing: each 50 pt tile shrinks to 46 pt; the image is gone.
     assert!((tiles[0].geometric_bounds().unwrap().width() - 46.0).abs() < 1e-6);
     assert!(!st.doc.layers[0].children().unwrap().iter().any(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Image(_))));
+}
+
+/// On an image changed by Perspective Distort, each tile is its cell placed between the image's corners: its four
+/// anchors are the cell's corners mapped as the image's pixels are, in one undo step. A new size resizes the warped
+/// tiles as it resizes the image's bounds, and spacing is measured at the mean length of the image's sides.
+#[test]
+fn object_mosaic_tiles_of_a_distorted_image_follow_its_corners() {
+    use craft_geom::Point;
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": [a.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [a.0]})).unwrap();
+    let b = rect(&mut s, 50.0, 0.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [b.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [b.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[20, 0], [80, 0], [100, 50], [0, 50]]})).unwrap();
+    let image = s.doc().unwrap().selection.objects.clone();
+    let node = s.doc().unwrap().doc.node(image[0]).unwrap().clone();
+    assert!(node.is_distorted_image());
+    let vectorcraft_doc::NodeKind::Image(im) = &node.kind else { panic!("not an image") };
+    let (w, h) = (f64::from(im.width), f64::from(im.height));
+    let map = node.image_map().unwrap();
+    let at = |x: f64, y: f64| map.apply(Point::new(x, y)).unwrap();
+    let anchors = |n: &vectorcraft_doc::Node| n.path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect::<Vec<_>>();
+    let near = |got: &[Point], want: &[Point]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.distance(*w) < 1e-6);
+    let tiles_of = |s: &Session, r: &serde_json::Value| {
+        s.doc().unwrap().doc.node(NodeId(r["id"].as_u64().unwrap())).unwrap().children().unwrap().iter().map(|t| (**t).clone()).collect::<Vec<_>>()
+    };
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 2})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let tiles = tiles_of(&s, &r);
+    assert_eq!(tiles.len(), 4);
+    for (i, t) in tiles.iter().enumerate() {
+        let (x0, y0) = ((i % 2) as f64 * w / 2.0, (i / 2) as f64 * h / 2.0);
+        let want = [at(x0, y0), at(x0 + w / 2.0, y0), at(x0 + w / 2.0, y0 + h / 2.0), at(x0, y0 + h / 2.0)];
+        assert!(near(&anchors(t), &want), "tile {i}: {:?} against {want:?}", anchors(t));
+    }
+    // The first tile starts at the image's top left corner and its right side halves the top edge; the row line is
+    // nearer the narrow top, as the perspective puts the image's middle row there.
+    assert!(anchors(&tiles[0])[0].distance(Point::new(20.0, 0.0)) < 1e-6, "{:?}", anchors(&tiles[0]));
+    assert!((anchors(&tiles[0])[1].x - 50.0).abs() < 1e-6, "{:?}", anchors(&tiles[0]));
+    assert!(anchors(&tiles[0])[2].y < 24.0, "{:?}", anchors(&tiles[0]));
+    let fill = |n: &vectorcraft_doc::Node| n.appearance.fill_paint();
+    assert_eq!(fill(&tiles[0]), vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
+    assert_eq!(fill(&tiles[1]), vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)));
+    // Twice the width: the warped tiles stretch from the left of the image's bounds.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({ "ids": image })).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 2, "width": 200, "percentages": true})).unwrap();
+    let tiles = tiles_of(&s, &r);
+    let stretched = |p: Point| Point::new(p.x * 2.0, p.y);
+    assert!(near(&anchors(&tiles[3]), &[at(w / 2.0, h / 2.0), at(w, h / 2.0), at(w, h), at(w / 2.0, h)].map(stretched)), "{:?}", anchors(&tiles[3]));
+    // 8 pt between columns: the image's top and bottom sides are 60 and 100 pt long, so a pixel is 80 / w pt across
+    // and the gap is w / 10 pixels, half of it on each side of a tile.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({ "ids": image })).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "spacingX": 8})).unwrap();
+    let tiles = tiles_of(&s, &r);
+    let g = w / 20.0;
+    assert!(near(&anchors(&tiles[0]), &[at(g, 0.0), at(w / 2.0 - g, 0.0), at(w / 2.0 - g, h), at(g, h)]), "{:?}", anchors(&tiles[0]));
 }
 
 /// Columns and rows that are not whole numbers (a fraction, a negative number, a string or another value) are an
@@ -4105,6 +4687,124 @@ fn object_mosaic_refuses_a_boolean_given_as_text() {
     }
     let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "gray": true, "deleteRaster": null})).unwrap();
     assert_eq!((r["tiles"].clone(), images(&s)), (json!(2), 1));
+}
+
+/// The size of the mosaic a call makes from the 100 × 50 pt image selected in `s`, with its column and row counts.
+fn mosaic_size(s: &mut Session, p: serde_json::Value) -> (f64, f64, serde_json::Value, serde_json::Value) {
+    let image = s.doc().unwrap().selection.objects.clone();
+    let r = s.execute("object.createObjectMosaic", &p).unwrap();
+    let b = s.doc().unwrap().doc.node(NodeId(r["id"].as_u64().unwrap())).unwrap().geometric_bounds().unwrap();
+    s.execute("select.set", &json!({ "ids": image })).unwrap();
+    ((b.width() * 1e6).round() / 1e6, (b.height() * 1e6).round() / 1e6, r["columns"].clone(), r["rows"].clone())
+}
+
+/// Resize Using Percentages reads the new width and height as percentages of the image's size; Constrain Ratio keeps
+/// the image's proportions, the named side leading; Use Ratio makes the tiles square from the count on the
+/// constrained side (columns by default), and the call answers the counts it used.
+#[test]
+fn object_mosaic_resizes_by_percentages_constrains_the_ratio_and_squares_the_tiles() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 50.0);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    assert_eq!(mosaic_size(&mut s, json!({"columns": 2, "rows": 1})), (100.0, 50.0, json!(2), json!(1)));
+    assert_eq!(mosaic_size(&mut s, json!({"width": 50, "height": 200, "percentages": true})), (50.0, 100.0, json!(10), json!(10)));
+    // A side left out is 100% of the image's.
+    assert_eq!(mosaic_size(&mut s, json!({"width": 150, "percentages": true})).0, 150.0);
+    assert_eq!(mosaic_size(&mut s, json!({"width": 200, "height": 10, "constrain": "width"})), (200.0, 100.0, json!(10), json!(10)));
+    assert_eq!(mosaic_size(&mut s, json!({"width": 10, "height": 25, "constrain": "height"})), (50.0, 25.0, json!(10), json!(10)));
+    assert_eq!(mosaic_size(&mut s, json!({"width": 50, "constrain": "width", "percentages": true})), (50.0, 25.0, json!(10), json!(10)));
+    // Square tiles: 10 columns of 10 pt over 50 pt are 5 rows; 4 rows of 12.5 pt over 100 pt are 8 columns.
+    assert_eq!(mosaic_size(&mut s, json!({"columns": 10, "rows": 3, "useRatio": true})), (100.0, 50.0, json!(10), json!(5)));
+    assert_eq!(mosaic_size(&mut s, json!({"columns": 3, "rows": 4, "useRatio": true, "constrain": "height"})), (100.0, 50.0, json!(8), json!(4)));
+    // A side named for Use Ratio is kept without Constrain Ratio: the size stays as given.
+    assert_eq!(mosaic_size(&mut s, json!({"rows": 4, "height": 100, "useRatio": "height"})), (100.0, 100.0, json!(4), json!(4)));
+    // On a new size: 30 columns over 300 × 50 pt are 5 rows.
+    assert_eq!(mosaic_size(&mut s, json!({"columns": 30, "width": 300, "useRatio": true})), (300.0, 50.0, json!(30), json!(5)));
+    // The count is kept within 1..1000.
+    assert_eq!(mosaic_size(&mut s, json!({"columns": 1, "width": 1, "height": 5000, "useRatio": true})).3, json!(1000));
+    assert_eq!(mosaic_size(&mut s, json!({"columns": 1, "width": 5000, "height": 1, "useRatio": true})).3, json!(1));
+    // A size under 0.1 pt grows in proportion while Constrain Ratio keeps it.
+    let (w, h, ..) = mosaic_size(&mut s, json!({"width": 0.1, "constrain": "width"}));
+    assert!((w - 0.2).abs() < 1e-6 && (h - 0.1).abs() < 1e-6, "{w} × {h}");
+    // A side Constrain Ratio works out above 1,000,000 pt shrinks to it, in proportion: a height of
+    // 1,000,000 pt over the 100 × 50 pt image would need a width of 2,000,000 pt.
+    assert_eq!(mosaic_size(&mut s, json!({"height": 1e6, "constrain": "height"})), (1e6, 5e5, json!(10), json!(10)));
+    // An image 20,000,000 times wider than it is tall has no such size: the call is refused.
+    s.execute("object.scale", &json!({"sx": 1, "sy": 1e-7})).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"width": 1e6, "constrain": "width"}));
+    let msg = "the image's proportions leave no size with both sides between 0.1 and 1000000 pt";
+    assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{r:?}");
+}
+
+/// Use Ratio squares the tiles as drawn: with 4 pt between columns, 10 columns of 10 pt cells draw 6 pt wide, so the
+/// rows are 6 pt plus their own 4 pt apart (5 rows down 50 pt); on an image turned 90°, the tiles are measured along
+/// its own axes.
+#[test]
+fn object_mosaic_use_ratio_takes_spacing_and_turned_images_into_account() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 50.0);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    let image = s.doc().unwrap().selection.objects.clone();
+    let counts = |s: &Session, p: serde_json::Value| crate::cmd::mosaic_counts(s, &p).unwrap();
+    assert_eq!(counts(&s, json!({"columns": 10, "useRatio": true, "spacingX": 4, "spacingY": 4})), (10, 5));
+    assert_eq!(counts(&s, json!({"columns": 10, "useRatio": true, "spacingX": 4})), (10, 8));
+    assert_eq!(counts(&s, json!({"columns": 10, "rows": 7})), (10, 7), "without Use Ratio the counts are kept");
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 10, "useRatio": true, "spacingX": 4})).unwrap();
+    let g = s.doc().unwrap().doc.node(NodeId(r["id"].as_u64().unwrap())).unwrap().clone();
+    let t = g.children().unwrap()[0].geometric_bounds().unwrap();
+    assert!((t.width() - 6.0).abs() < 1e-6 && (t.height() - 6.25).abs() < 1e-6, "{t:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({ "ids": image })).unwrap();
+    // Turned 90°, the image's 100 pt side runs down the page; 10 columns along it are still 5 rows across its 50.
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    assert_eq!(counts(&s, json!({"columns": 10, "useRatio": true})), (10, 5));
+}
+
+#[test]
+fn object_mosaic_square_count_is_the_nearest_whole_count() {
+    use crate::cmd::menucmds::mosaic_square_count;
+    assert_eq!(mosaic_square_count(10, 100.0, 50.0, 0.0, 0.0), 5);
+    assert_eq!(mosaic_square_count(3, 100.0, 50.0, 0.0, 0.0), 2);
+    assert_eq!(mosaic_square_count(0, 100.0, 50.0, 0.0, 0.0), 1);
+    assert_eq!(mosaic_square_count(10, 0.0, 50.0, 0.0, 0.0), 1);
+    assert_eq!(mosaic_square_count(1000, 1.0, 1000.0, 0.0, 0.0), 1000);
+    // Spacing wider than a cell leaves 10% of it, on either side.
+    assert_eq!(mosaic_square_count(10, 100.0, 50.0, 50.0, 0.0), 50);
+    // 10 columns of 1 pt tiles (9 pt gaps) over 100 pt; rows 100 pt apart are capped too, so 10 rows draw 1 pt.
+    assert_eq!(mosaic_square_count(10, 100.0, 100.0, 9.0, 100.0), 10);
+    // 15 pt tiles over 50 pt: 3 rows draw 16.7 pt and 4 rows 12.5 pt, so 3.
+    assert_eq!(mosaic_square_count(1, 15.0, 50.0, 0.0, 0.0), 3);
+}
+
+/// A Constrain Ratio side that is not "width" or "height", a new size of 0 or less, and Use Ratio or Resize Using
+/// Percentages given as text are errors naming the key; no mosaic is made.
+#[test]
+fn object_mosaic_refuses_a_bad_ratio_side_size_or_switch() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 50.0);
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let before = undo(&s);
+    for (p, msg) in [
+        (json!({"constrain": "both"}), "`constrain` must be one of \"width\", \"height\" or null"),
+        (json!({"constrain": 1}), "`constrain` must be one of \"width\", \"height\" or null"),
+        (json!({"width": 0}), "`width` must be between 0.1 and 1000000 (got 0)"),
+        (json!({"height": -5, "percentages": true}), "`height` must be between 0.1 and 1000000 (got -5)"),
+        (json!({"width": 2e6, "percentages": true}), "`width` must be between 0.1 and 1000000 (got 2000000)"),
+        // A side Constrain Ratio works out is not used, but a size given for it is still checked.
+        (json!({"width": 200, "height": 0, "constrain": "width"}), "`height` must be between 0.1 and 1000000 (got 0)"),
+        (json!({"useRatio": "true"}), "`useRatio` must be one of \"width\", \"height\", true, false or null"),
+        (json!({"useRatio": 1}), "`useRatio` must be one of \"width\", \"height\", true, false or null"),
+        (json!({"percentages": 1}), "`percentages` must be true or false"),
+    ] {
+        let r = s.execute("object.createObjectMosaic", &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{p}: {r:?}");
+        assert_eq!(undo(&s), before, "{p}");
+    }
+    let r = s.execute("object.createObjectMosaic", &json!({"constrain": null, "useRatio": null, "percentages": null})).unwrap();
+    assert_eq!(r["tiles"], json!(100));
 }
 
 #[test]
@@ -4499,6 +5199,69 @@ fn malformed_anchor_selection_never_replaces_or_partially_changes_selection() {
     s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 0]]}]})).unwrap();
     assert!(s.doc().unwrap().selection.contains(a));
     assert!(!s.doc().unwrap().selection.contains(b));
+}
+
+/// The selection commands and Curvature edits refuse a mode or op they do not know, and leave the
+/// selection, the document and the undo history as they were.
+#[test]
+fn an_unknown_selection_mode_or_curvature_op_is_refused_without_changes() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 30.0, 20.0);
+    let b = rect(&mut s, 50.0, 10.0, 30.0, 20.0);
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let objects = s.doc().unwrap().selection.objects.clone();
+    let anchors = s.doc().unwrap().selection.anchors.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let mut wrong = vec![];
+    for (cmd, p, says) in [
+        ("select.segments", json!({"id": a.0, "segments": [[0, 0]], "mode": "bogus"}), "unknown mode"),
+        ("select.anchorsMany", json!({"items": [{"id": a.0, "anchors": [[0, 0]]}], "mode": "bogus"}), "unknown mode"),
+        ("select.magicWand", json!({"id": a.0, "mode": "bogus"}), "unknown mode"),
+        ("path.curvatureEdit", json!({"id": a.0, "op": "bogus", "anchor": 0, "x": 0, "y": 0}), "unknown op"),
+    ] {
+        match s.execute(cmd, &p) {
+            Err(e) if e.to_string().contains(says) => {}
+            other => wrong.push(format!("{cmd}: {other:?}")),
+        }
+        let st = s.doc().unwrap();
+        let changed = st.selection.objects != objects || st.selection.anchors != anchors || st.doc != doc || st.history.undo.len() != undo;
+        if changed {
+            wrong.push(format!("{cmd} changed the selection, the document or the undo history"));
+            s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #1232: through the session, Direct Selection's corner widgets pick corners across paths. With
+/// a corner of `a` picked and `b` selected whole, a Shift-click on a widget of `b` deselects that
+/// corner and keeps `b`'s other corners and `a`'s pick; one on a widget of `a` that is not picked
+/// adds its corner. A Ctrl/Cmd-click (the Selection tool, lent) leaves the picks as they are.
+#[test]
+fn corner_widgets_pick_corners_across_paths_through_the_session() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    let b = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    let all = json!([[0, 0], [0, 1], [0, 2], [0, 3]]);
+    let start = json!({"items": [{"id": a.0, "anchors": [[0, 0]]}, {"id": b.0, "anchors": all}]});
+    s.select_tool("directSelection", v).unwrap();
+    let click = |s: &mut Session, x: f64, y: f64, mods: vectorcraft_tools::Mods| {
+        s.execute("select.anchorsMany", &start).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, x, y).with_mods(mods), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, x, y).with_mods(mods), v).unwrap();
+        let sel = &s.doc().unwrap().selection;
+        assert!(sel.contains(a) && sel.contains(b), "both stay selected");
+        (sel.partial(a).cloned(), sel.partial(b).cloned())
+    };
+    let shift = vectorcraft_tools::Mods { shift: true, ..Default::default() };
+    // The top-right widget of b.
+    assert_eq!(click(&mut s, 390.0, 110.0, shift), (Some([(0, 0)].into()), Some([(0, 0), (0, 2), (0, 3)].into())));
+    // The top-right widget of a, not picked.
+    assert_eq!(click(&mut s, 190.0, 110.0, shift), (Some([(0, 0), (0, 1)].into()), None));
+    let cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
+    assert_eq!(click(&mut s, 190.0, 110.0, cmd), (Some([(0, 0)].into()), None), "a Ctrl/Cmd-click leaves the picks");
 }
 
 #[test]

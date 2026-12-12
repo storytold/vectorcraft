@@ -1,5 +1,5 @@
 //! DXF export through the commands: options, artboards, selection, images, and the formats that
-//! can't be written (DWG, PageMaker).
+//! can't be written (PICT, which opens, and PageMaker).
 
 use serde_json::{Value, json};
 
@@ -117,6 +117,24 @@ fn use_artboards_writes_one_drawing_per_artboard() {
 }
 
 #[test]
+fn each_artboard_s_drawing_is_the_drawing_of_that_artboard_alone() {
+    let mut s = two_boards();
+    // A second rectangle on the second artboard, so the two drawings differ.
+    let second = s.doc().unwrap().doc.artboards[1].rect.x0;
+    s.execute("shape.rectangle", &json!({"x": second + 50.0, "y": 50, "width": 20, "height": 20})).unwrap();
+    let r = s.execute("document.export", &json!({"format": "dxf", "useArtboards": true, "unit": "pt"})).unwrap();
+    let files = r["files"].as_array().unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let o = dxf::options(&json!({"unit": "pt"})).unwrap();
+    assert_eq!(files.len(), doc.artboards.len());
+    assert_ne!(b64(&files[0]), b64(&files[1]));
+    for (f, board) in files.iter().zip(&doc.artboards) {
+        let alone = vectorcraft_cad::export(doc, &vectorcraft_cad::DxfOptions { region: board.rect, crop: true, ..o.clone() }).unwrap();
+        assert_eq!(b64(f), alone.bytes, "{}", f["name"]);
+    }
+}
+
+#[test]
 fn selected_only_exports_the_selection_in_its_layers() {
     let mut s = two_boards();
     s.execute("layer.new", &json!({"name": "Top"})).unwrap();
@@ -154,6 +172,27 @@ fn placed_images_come_back_as_linked_files() {
     assert!(png.ends_with(".png") && std::fs::read(png).unwrap().starts_with(b"\x89PNG"));
     assert!(std::fs::read_to_string(&path).unwrap().contains(&png.rsplit(['/', '\\']).next().unwrap().to_string()));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `groupBlocks` writes a group as an INSERT of a block holding its contents; off by default, and
+/// not set by CNC / CAM.
+#[test]
+fn group_blocks_write_a_group_as_an_insert() {
+    let mut s = two_boards();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let plain = s.execute("document.exportDxf", &json!({})).unwrap();
+    assert_eq!(entities(&text(&plain)), ["LWPOLYLINE", "HATCH", "LWPOLYLINE", "HATCH"]);
+    for (cmd, p) in
+        [("document.exportDxf", json!({"groupBlocks": true})), ("document.export", json!({"format": "dxf", "dxfPreset": "cnc", "groupBlocks": true}))]
+    {
+        let dxf = text(&s.execute(cmd, &p).unwrap());
+        assert_eq!(entities(&dxf), ["INSERT"], "{p}");
+        let blocks = &dxf[dxf.find("\nBLOCKS\n").unwrap()..dxf.find("\nENTITIES\n").unwrap()];
+        assert_eq!(blocks.matches("\nLWPOLYLINE\n").count(), 2, "{p}: the group's rectangles are in its block");
+    }
+    let cnc = s.execute("document.exportDxf", &json!({"dxfPreset": "cnc"})).unwrap();
+    assert!(!entities(&text(&cnc)).contains(&"INSERT".to_string()));
 }
 
 /// `includeImages` and `includeHatches` leave out placed images (with their files) and fill
@@ -241,6 +280,7 @@ fn bad_dxf_options_are_refused() {
         json!({"alterPaths": "yes"}),
         json!({"includeImages": "no"}),
         json!({"includeHatches": 0}),
+        json!({"groupBlocks": "yes"}),
     ] {
         let e = s.execute("document.exportDxf", &p).unwrap_err().to_string();
         assert!(e.contains("DXF"), "{p}: {e}");
@@ -268,6 +308,7 @@ fn formats_list_dxf_and_what_can_not_be_written() {
         "preserve",
         "alterPaths",
         "outlineText",
+        "groupBlocks",
         "selectedOnly",
         "useArtboards",
     ] {
@@ -275,19 +316,15 @@ fn formats_list_dxf_and_what_can_not_be_written() {
     }
     assert!(r["writable"].as_array().unwrap().contains(&json!("dxf")));
     let unsupported: Vec<&str> = r["unsupported"].as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap()).collect();
-    assert_eq!(unsupported, ["dwg", "pmd"]);
+    assert_eq!(unsupported, ["pmd"]);
 }
 
 #[test]
-fn dwg_and_pagemaker_say_what_to_use_instead() {
+fn pict_and_pagemaker_say_what_to_use_instead() {
     let mut s = two_boards();
-    for p in [json!({"format": "dwg"}), json!({"path": "/tmp/plan.DWG"})] {
-        let e = s.execute("document.export", &p).unwrap_err().to_string();
-        assert!(e.contains("DWG is not available") && e.contains("DXF"), "{p}: {e}");
-    }
-    // PICT opens; it isn't written.
-    let e = s.execute("document.export", &json!({"format": "pict"})).unwrap_err().to_string();
-    assert!(e.contains("PICT files can be opened but not written"), "{e}");
+    // PCX opens; it isn't written.
+    let e = s.execute("document.export", &json!({"format": "pcx"})).unwrap_err().to_string();
+    assert!(e.contains("PCX files can be opened but not written"), "{e}");
     let e = s
         .execute("document.open", &json!({"name": "old.pct", "dataBase64": vectorcraft_format::base64_encode(&[0u8; 600])}))
         .unwrap_err()
@@ -297,7 +334,8 @@ fn dwg_and_pagemaker_say_what_to_use_instead() {
         .execute("document.open", &json!({"name": "site.dwg", "dataBase64": vectorcraft_format::base64_encode(b"AC1032\0\0")}))
         .unwrap_err()
         .to_string();
-    assert!(e.contains("DWG is not available"), "{e}");
+    // A DWG that can't be converted says so (DWG drawings open: see tests_dwgimport).
+    assert!(e.contains("DWG"), "{e}");
     let e = s
         .execute("document.open", &json!({"name": "brochure.PMD", "dataBase64": vectorcraft_format::base64_encode(b"PageMaker")}))
         .unwrap_err()

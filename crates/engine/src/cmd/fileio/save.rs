@@ -14,7 +14,7 @@ use vectorcraft_doc::Document;
 
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, clock_date, cmd, date_param, has_doc, str_param};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, Loaded, encode_all, file_stem, format, format_for_name, load, read_file, with_compression_pref,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, Loaded, encode_all, file_stem, format, format_for_name, read_file, with_compression_pref,
     write_encoded,
 };
 use crate::{DocState, Prefs};
@@ -85,9 +85,13 @@ pub struct SavePlan {
     /// Where to write. `None` when no path is known (never saved, converted from an older version,
     /// restored by Data Recovery, or a format other than the document's own): the caller asks for one or takes the bytes.
     pub path: Option<String>,
+    pub path_given: bool,
     pub format: &'static Format,
     /// The format's options (only those its encoder reads).
     pub options: Map<String, Value>,
+    /// Whether omitted options may use remembered settings and preferences.
+    pub(crate) use_remembered_options: bool,
+    pub(crate) remember_compression: bool,
     /// Suggested file name: `<name>.<ext>`, `<name> copy.<ext>` or `<name> template.<ext>`.
     pub name: String,
     /// Suggested folder: the document's own, or the Templates folder for a template.
@@ -243,7 +247,7 @@ fn checked(cmd: &str, f: &str) -> Result<&'static Format> {
     save_format_of(f).map_err(|e| bad(cmd, e))
 }
 
-/// Resolve a save of the active document from `{path?, format?, options?}` (see the commands'
+/// Resolve a save of the active document from `{path?, format?, options?, useRememberedOptions?}` (see the commands'
 /// params docs).
 pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let cmd = mode.command();
@@ -282,14 +286,25 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
             );
         }
     }
-    // None given: the ones the document was last saved with in this format.
-    let from_memory = given.is_empty() && format.id == st.format;
+    let use_remembered = match p.get("useRememberedOptions") {
+        None | Some(Value::Bool(true)) => true,
+        Some(Value::Bool(false)) => false,
+        Some(_) => return Err(bad(cmd, "`useRememberedOptions` must be true or false")),
+    };
+    let remember_compression = match p.get("rememberCompression") {
+        None => true,
+        Some(Value::Bool(remember)) if matches!(format.id, "vectorcraft" | "template") => *remember,
+        Some(Value::Bool(_)) => return Err(bad(cmd, "`rememberCompression` applies only to VectorCraft documents and templates")),
+        Some(_) => return Err(bad(cmd, "`rememberCompression` must be true or false")),
+    };
+    // With no options given, use the ones the document was last saved with in this format if requested.
+    let from_memory = use_remembered && given.is_empty() && format.id == st.format;
     let mut options = if from_memory { remembered_save_options(st) } else { given };
     // Remember the effective choice, including the encoder's default, so another document's
     // later save cannot change what this one writes. Invalid non-null values still reach validation.
     if matches!(format.id, "vectorcraft" | "template") {
         let pdf = match options.get("pdfCompatible") {
-            None | Some(Value::Null) => Some(native_pdf_preference(s, Some(st)).unwrap_or(true)),
+            None | Some(Value::Null) => Some(!use_remembered || native_pdf_preference(s, Some(st)).unwrap_or(true)),
             _ => None,
         };
         if let Some(pdf) = pdf {
@@ -348,7 +363,22 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
         }
     }
     let lossy_source = super::lossy_source(st, p);
-    Ok(SavePlan { mode, path, format, options, name, folder, modified, notes, lossy_source, kept })
+    let path_given = str_param(p, "path").is_some_and(|g| !g.is_empty());
+    Ok(SavePlan {
+        mode,
+        path,
+        path_given,
+        format,
+        options,
+        use_remembered_options: use_remembered,
+        remember_compression,
+        name,
+        folder,
+        modified,
+        notes,
+        lossy_source,
+        kept,
+    })
 }
 
 /// The native save options, which a save also takes beside the path.
@@ -594,6 +624,7 @@ pub struct SaveJob {
     doc: Arc<Document>,
     /// The encoder's params.
     params: Value,
+    recording_options: Value,
     /// The document when the job was made: what counts as saved once the file is written.
     snapshot: Arc<Document>,
     /// The live document `snapshot` was made from, and the date stamped on `snapshot` (not on the
@@ -602,6 +633,10 @@ pub struct SaveJob {
     stamped: Option<i64>,
     /// The artboards also saved to files of their own (`separateArtboards`).
     boards: Vec<usize>,
+    /// The client did not give the path ([`SavePlan::path_given`]): a file the file access refuses
+    /// before anything is written is named as [`super::access::naming_in_error`] names it
+    /// ([`SaveJob::naming_refusals`]).
+    redact_paths: bool,
 }
 
 /// Writes the file at a path with what the filler it is given writes into it
@@ -626,6 +661,24 @@ impl<W: std::io::Write> std::io::Write for Counted<W> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
+    }
+}
+
+/// A writer that fails once the work running on this thread is canceled
+/// ([`crate::cancel::is_cancelled`]), so a streamed save stops writing into its temporary file.
+/// It sits under the stream's buffer: it is checked once per buffer written, not per write.
+struct StopsWhenCancelled<W>(W);
+
+impl<W: std::io::Write> std::io::Write for StopsWhenCancelled<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if crate::cancel::is_cancelled() {
+            return Err(std::io::Error::other(crate::cancel::Cancelled));
+        }
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -654,7 +707,7 @@ pub(super) fn artboard_doc(doc: &Document, i: usize) -> Document {
 
 /// Reduce `d` to the objects touching `r`, in their layers (resources are kept), opening
 /// fitted to its artboard rather than at the master file's view.
-pub(super) fn keep_art_on(d: &mut Document, r: vectorcraft_geom::Rect) {
+pub(super) fn keep_art_on(d: &mut Document, r: craft_geom::Rect) {
     d.last_view = None;
     d.layers_open = None;
     for layer in &mut d.layers {
@@ -663,8 +716,8 @@ pub(super) fn keep_art_on(d: &mut Document, r: vectorcraft_geom::Rect) {
 }
 
 /// Keep in layer `n` (and its sublayers) only the objects touching `r`, and those without bounds.
-fn keep_on(n: &mut Arc<vectorcraft_doc::Node>, r: vectorcraft_geom::Rect) {
-    let touches = |b: vectorcraft_geom::Rect| b.x0 <= r.x1 && b.x1 >= r.x0 && b.y0 <= r.y1 && b.y1 >= r.y0;
+fn keep_on(n: &mut Arc<vectorcraft_doc::Node>, r: craft_geom::Rect) {
+    let touches = |b: craft_geom::Rect| b.x0 <= r.x1 && b.x1 >= r.x0 && b.y0 <= r.y1 && b.y1 >= r.y0;
     if let Some(children) = Arc::make_mut(n).children_mut() {
         // An object whose bounds can't be measured (type in a missing font) stays: dropping it loses art.
         children.retain(|c| c.is_layer() || c.visual_bounds().is_none_or(touches));
@@ -889,7 +942,6 @@ pub(crate) fn job_for(s: &Session, st: &DocState, plan: SavePlan) -> Result<Save
 
 fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i64>) -> Result<SaveJob> {
     let cmd = plan.mode.command();
-    super::check_linked_scripts(cmd, plan.format.id, st)?;
     let mut own = doc_to_save(st, plan.format);
     let mut params = plan.options.clone();
     if is_svg(plan.format) {
@@ -897,7 +949,10 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
         params.entry("hiddenLayers").or_insert(Value::Bool(true));
     }
     let params = Value::Object(params);
-    super::check_linked_images(cmd, plan.format.id, st, &own, &params)?;
+    // Other formats are checked below, with the options the encoder reads.
+    if is_svg(plan.format) {
+        super::check_linked_images(cmd, plan.format.id, st, &own, &params)?;
+    }
     // The file the document is saved as (else its own) titles it if New's name is all it has.
     let file = plan.path.as_deref().filter(|_| plan.retargets()).or(st.path.as_deref());
     if let Some(d) = super::titled_for_export(&own, file, plan.format.id) {
@@ -915,11 +970,14 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     let mut params = params;
     if matches!(plan.format.id, "vectorcraft" | "template") {
         // Not remembered with the options: the preference decides each time it isn't given.
-        params = with_compression_pref(&s.prefs, &params);
+        if plan.use_remembered_options {
+            params = with_compression_pref(&s.prefs, &params);
+        }
         super::native::save_options(cmd, plan.format, &doc, &params).map_err(|e| named_for_save(cmd, e))?;
     }
     let boards = separate_boards(cmd, plan.format, &doc, &params)?;
     let mut params = super::pdf::expand_preset(s, cmd, &params)?.into_owned();
+    let recording_options = params.clone();
     let legacy = super::legacy_ai::wanted(cmd, plan.format, &params)?;
     if matches!(plan.format.id, "ai" | "ait") {
         named_artboards_exist(cmd, plan.format, &doc, &params)?;
@@ -934,12 +992,42 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
             o.insert("range".into(), json!("all"));
         }
     }
-    Ok(SaveJob { plan, doc, params, snapshot, source: st.doc.clone(), stamped, boards })
+    // A saved `.ai` or `.ait` file has the artboards as its pages, whatever `useArtboards` says.
+    let checked = match (&params, plan.format.id) {
+        (Value::Object(o), "ai" | "ait") => {
+            std::borrow::Cow::Owned(Value::Object(o.iter().filter(|(k, _)| *k != "useArtboards").map(|(k, v)| (k.clone(), v.clone())).collect()))
+        }
+        _ => std::borrow::Cow::Borrowed(&params),
+    };
+    super::check_linked_scripts(cmd, plan.format.id, st, &checked)?;
+    super::access::check_native_images(cmd, plan.format.id, &st.doc, crate::cmd::links::LinkBase::of(st), &checked)?;
+    let redact_paths = !plan.path_given;
+    Ok(SaveJob { plan, doc, params, recording_options, snapshot, source: st.doc.clone(), stamped, boards, redact_paths })
 }
 
 impl SaveJob {
     pub fn plan(&self) -> &SavePlan {
         &self.plan
+    }
+
+    /// Effective save options before the encoder adjusts the artboard range.
+    pub fn recording_options(&self) -> &Value {
+        &self.recording_options
+    }
+
+    /// Whether replay uses the captured compression for this write only.
+    pub fn records_compression_for_write_only(&self) -> bool {
+        matches!(self.plan.format.id, "vectorcraft" | "template")
+            && self.recording_options.get("compress").is_some_and(Value::is_boolean)
+            && (!self.plan.remember_compression || self.plan.options.get("compress").is_none_or(Value::is_null))
+    }
+
+    /// The job for a save whose path the client did not give: a file the file access refuses
+    /// before anything is written is named in the error as the request being served may see it
+    /// ([`super::access::naming_in_error`]).
+    pub(crate) fn naming_refusals(mut self) -> Self {
+        self.redact_paths = true;
+        self
     }
 
     /// The document when the job was made (what counts as saved once the file is written).
@@ -1015,10 +1103,16 @@ impl SaveJob {
     }
 
     /// [`SaveJob::write`], once `stop` has seen the paths of every file it writes to a path, in
-    /// order: when `stop` returns a value, nothing is written and that value is returned.
+    /// order: when `stop` returns a value, nothing is written and that value is returned. When a
+    /// save writes several files and the file access in force refuses one, none is written. Work
+    /// canceled ([`crate::cancel`]) before the first file is written returns
+    /// [`crate::EngineError::Cancelled`] and writes nothing; once the first file is written, the
+    /// others are written too.
     pub fn write_unless(&self, stop: impl FnOnce(&[&str]) -> Option<Value>, mut write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
         let (plan, doc) = (&self.plan, &*self.doc);
+        crate::cancel::check()?;
         let enc = self.encode()?;
+        crate::cancel::check()?;
         let extra = json!({ "format": plan.format.id, "warnings": enc.notes() });
         let Some(path) = &plan.path else {
             let mut out = write_encoded(None, &plan.name, doc, &enc, extra)?;
@@ -1035,8 +1129,38 @@ impl SaveJob {
         if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>()) {
             return Ok(stopped);
         }
-        for (p, bytes) in &files {
-            write(p, bytes)?;
+        // Every path is checked against the file access in force, and as a write target, before
+        // the first file is written. A refused file, or a folder at a file's path, is not handed to
+        // `write`, so a writer that does not check the file access writes none of the files; the
+        // error is the file access's own refusal, as the writers that check it give.
+        #[cfg(not(target_arch = "wasm32"))]
+        if files.len() > 1 {
+            if let Some(refused) = files.iter().find_map(|(p, _)| {
+                super::access::may_write_file(p).err().map(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })
+            }) {
+                return Err(refused);
+            }
+            super::export_names::distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
+            super::export_names::portal_grants_only(path, files.iter().map(|(p, _)| p.as_str()))
+                .map_err(|e| if self.redact_paths { super::access::naming_in_error(e, path) } else { e })?;
+        }
+        // An existing destination that is a read-only file is refused before any file is written too.
+        #[cfg(not(target_arch = "wasm32"))]
+        if files.len() > 1 {
+            for (p, _) in &files {
+                if std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
+                    let refused = super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                    return Err(if self.redact_paths { super::access::naming_in_error(refused, p) } else { refused });
+                }
+            }
+        }
+        for (i, (p, bytes)) in files.iter().enumerate() {
+            if i == 0 {
+                write(p, bytes)?;
+            } else {
+                // Once a file is in place, a Cancel no longer stops the save: the set is written whole.
+                crate::cancel::scope(&crate::cancel::CancelToken::new(), None, || write(p, bytes))?;
+            }
         }
         let bytes = files.first().map_or(0, |f| f.1.len());
         let mut out = super::merge(json!({ "path": path, "bytes": bytes }), extra);
@@ -1059,11 +1183,15 @@ impl SaveJob {
     /// [`SaveJob::write`] through `stream`, which writes the file at a path with what the filler
     /// it is given writes (atomically, as [`vectorcraft_format::write_atomic_with`]). A native
     /// file goes into it as it is encoded ([`SaveJob::streams`]), never held whole in memory;
-    /// other files are encoded first, then written into it.
+    /// other files are encoded first, then written into it. Work canceled ([`crate::cancel`])
+    /// while the native file is encoded, or before its filler returns, returns
+    /// [`crate::EngineError::Cancelled`]: the filler fails, so `stream` keeps the file as it was
+    /// (the atomic writer checks once more before it puts the file in place).
     pub fn write_streamed(&self, stream: StreamWrite) -> Result<Value> {
         let (Some(path), true) = (&self.plan.path, self.streams()) else {
             return self.write(|p, b| stream(p, &mut |w| w.write_all(b)));
         };
+        crate::cancel::check()?;
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
         let doc = self.doc.without_edit_modes();
         let doc = match f.id {
@@ -1080,16 +1208,22 @@ impl SaveJob {
         let mut failed = None;
         let mut written = 0u64;
         let mut fill = |w: &mut dyn std::io::Write| {
-            let mut out = Counted { inner: std::io::BufWriter::with_capacity(STREAM_BUFFER, w), n: 0 };
+            let mut out = Counted { inner: std::io::BufWriter::with_capacity(STREAM_BUFFER, StopsWhenCancelled(w)), n: 0 };
             let r = super::native::encode_to(cmd, f, &doc, &self.params, &mut out);
             written = out.n;
-            match r {
+            let r = match r {
                 Ok(()) => out.inner.flush(),
                 Err(e) => {
                     failed = Some(e);
                     Err(std::io::Error::other("the file couldn't be encoded"))
                 }
+            };
+            // The last check before the file is replaced: a canceled save leaves it as it was.
+            if crate::cancel::is_cancelled() {
+                failed = Some(crate::EngineError::Cancelled);
+                return Err(std::io::Error::other(crate::cancel::Cancelled));
             }
+            r
         };
         let r = stream(path, &mut fill);
         r.map_err(|e| failed.take().unwrap_or(e))?;
@@ -1099,19 +1233,30 @@ impl SaveJob {
     /// Once written: Save and Save As (except to a template) make the file `st`'s own: path,
     /// title, format, options, and the snapshot as the saved state (edits made since the job was
     /// made keep the document modified; changes that are not edits to save don't,
-    /// [`DocState::same_content`]).
+    /// [`DocState::same_content`]). Saved outside a command a script runs, from the document's
+    /// content as it is now, the document is as the person left it ([`DocState::by_script`]).
     pub fn finish(self, st: &mut DocState) {
         let retargets = self.plan.retargets();
         if let (true, Some(path)) = (retargets, self.plan.path) {
+            if !crate::file_access::in_script_command() && st.same_content(&self.source) {
+                st.by_script = None;
+            }
             st.path = Some(path);
             st.format = self.plan.format.id;
             st.save_options = self.plan.options;
             st.save_options.extend(self.plan.kept);
+            if !self.plan.remember_compression {
+                st.save_options.remove("compress");
+            }
             // A later save rounds only when it gives `precision` too.
             st.save_options.remove("precision");
             st.save_artboards = self.snapshot.artboards.iter().map(|a| a.id).collect();
             st.converted = false;
             st.recovered = false;
+            // The document's file is now the one written, by this app: File › Revert reads it as it
+            // opens by default.
+            st.opened_text_as = Default::default();
+            st.opened_from_pdf_content = false;
             if let Some(at) = self.stamped {
                 if Arc::ptr_eq(&st.doc, &self.source) {
                     st.doc = self.snapshot.clone();
@@ -1134,27 +1279,35 @@ impl SaveJob {
     }
 
     /// [`SaveJob::finish`] for document `uid` of `s`, if it is still open; a file that became
-    /// its own also ends its Data Recovery copy.
+    /// its own also ends its Data Recovery copy if no unsaved edits remain.
     pub fn complete(self, s: &mut Session, uid: u64) {
         let saved = self.plan.retargets() && self.plan.path.is_some();
         if saved && self.plan.format.id == "vectorcraft" {
             let mut last = self.plan.options.clone();
-            last.retain(|k, _| !ARTBOARD_PARAMS.contains(&k.as_str()) && !matches!(k.as_str(), "separateArtboards" | "compress" | "precision"));
+            last.retain(|k, _| carried_to_new_documents(k));
             s.prefs.native_save_options = last;
         }
         // The other open documents that place this one show the new version.
         let written = self.plan.path.clone().filter(|_| matches!(self.plan.format.id, "vectorcraft" | "template"));
-        // A save of the arrowheads file lists its heads in the arrowhead menus.
+        // A save of the arrowheads file lists its heads in the arrowhead menus, and one of the
+        // bevels file its bevels in the Bevel Shape menus.
         let native = self.plan.format.id == "vectorcraft";
         if let Some(st) = s.document_mut(uid) {
             self.finish(st);
         }
         if saved {
-            crate::cmd::recovery::forget(s, uid);
+            // A background save may have written an older snapshot. Keep the recovery copy
+            // while newer edits are still unsaved, including if the next save fails.
+            if s.document_mut(uid).is_none_or(|st| !st.is_dirty()) {
+                crate::cmd::recovery::forget(s, uid);
+            }
+            // Also when the document closed while its file was being written.
+            s.note_plugin_event(vectorcraft_plugins::Event::DocumentSaved, uid);
         }
         if let Some(path) = written {
             if native {
                 s.arrowheads_saved(&path);
+                s.bevels_saved(&path);
             }
             crate::cmd::links::refresh_placed(s, uid, &path);
         }
@@ -1175,8 +1328,9 @@ pub fn save_with(s: &mut Session, plan: SavePlan, write: impl FnMut(&str, &[u8])
 pub(crate) fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> {
     let plan = save_plan(s, mode, p)?;
     let job = save_job(s, plan)?;
+    let given = job.plan.path_given;
+    let job = if given { job } else { job.naming_refusals() };
     let uid = s.doc()?.uid;
-    let given = str_param(p, "path").is_some_and(|g| !g.is_empty());
     // Without a path, the files written are the document's own file and those beside it.
     let mut write = |path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
         super::write_save_file_with(path, fill).map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })
@@ -1232,19 +1386,27 @@ fn can_revert(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// File → Revert: read and decode the saved file first (on any failure the document is left as it
-/// is), then replace the document in its tab.
+/// is), then replace the document in its tab. A PDF's text is read as it was when the document
+/// opened (`textAs`).
 fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let index = s.active_index().ok_or(crate::EngineError::NoDocument)?;
     let path = s.doc()?.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
+    let text_as = s.doc()?.opened_text_as;
     let bytes = read_file(&path).map_err(|e| super::access::naming_in_error(e, &path))?;
-    let Loaded { mut doc, native_pdf_compatible, .. } = load(&path, &bytes)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    let opts = super::LoadOptions { text_as, ..Default::default() };
+    let Loaded { mut doc, native_pdf_compatible, format, restored, editing_data, editor_copy, warnings, .. } =
+        super::load_with(&path, &bytes, &opts)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     doc.template = false;
-    // The color management policies apply as when the file is opened.
-    let (notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);
+    // The color management policies apply as when the file is opened, after the notes of reading it.
+    let (policy_notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);
+    let notes: Vec<String> = warnings.into_iter().chain(policy_notes).collect();
     // Back to the saved file: its recovery copy has nothing left to recover.
     let uid = s.doc()?.uid;
     crate::cmd::recovery::forget(s, uid);
     s.replace_document(index, doc);
+    let st = s.doc_mut()?;
+    st.opened_text_as = text_as;
+    st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy;
     if policy_changed {
         s.doc_mut()?.mark_unsaved();
     }
@@ -1258,6 +1420,13 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// Does a native save's option `key` carry over to the next document's Save Options? The
+/// artboards it picked, Use Compression (its preference decides), the precision and the format
+/// version stay with the document that was saved: a new document starts at the current version.
+fn carried_to_new_documents(key: &str) -> bool {
+    !ARTBOARD_PARAMS.contains(&key) && !matches!(key, "separateArtboards" | "compress" | "precision" | "version")
+}
+
 /// `file.formatOptions`: a writable format's options with the values Save would use.
 fn format_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.formatOptions";
@@ -1267,11 +1436,12 @@ fn format_options(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|f| f.write || SAVE_FORMATS.contains(&f.id) || TEMPLATE_FORMATS.contains(&f.id))
         .ok_or_else(|| bad(C, format!("`{id}` is no writable format (see document.formats)")))?;
     // A document not yet saved as a native file starts from the native options used last.
-    let saved = st
-        .filter(|d| d.format == f.id)
-        .map(remembered_save_options)
-        .filter(|m| !m.is_empty())
-        .or_else(|| (f.id == "vectorcraft" && !s.prefs.native_save_options.is_empty()).then(|| s.prefs.native_save_options.clone()));
+    let saved = st.filter(|d| d.format == f.id).map(remembered_save_options).filter(|m| !m.is_empty()).or_else(|| {
+        let mut last = s.prefs.native_save_options.clone();
+        // Preferences written by an older release can still hold its version.
+        last.retain(|k, _| carried_to_new_documents(k));
+        (f.id == "vectorcraft" && !last.is_empty()).then_some(last)
+    });
     // A native save compresses as Use Compression says, unless told otherwise.
     let prefs = with_compression_pref(&s.prefs, &json!({}));
     let native_pdf = matches!(f.id, "vectorcraft" | "template").then(|| native_pdf_preference(s, st)).flatten();
@@ -1318,7 +1488,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Save Document",
             [],
             None,
-            "{path?, format?: vectorcraft|template|pdf|svg|svgz|ai|eps (default: the path's extension, else the document's own format), options?: {…the format's options, see file.formatOptions; default: as last saved}, svg?: {…SVG options} (an SVG save keeps hidden layers, display:none, unless hiddenLayers is false), …the SVG and PDF options given flat instead (an option given flat or in svg and in options with different values is an error), compress?: bool (native, also in options: gzip; default: the useCompression preference; warnings name an option given flat or in options that the file doesn't read: a legacy .ai reads only its own options, and other .ai files don't read outlineText, hiddenObjects, transparentImages or preserveEditing), version?: 4 (3, 2 or 1: for older VectorCraft versions; 1 and 2 are never compressed), preview?: false (embed a PNG of the first artboard, at most 256 px), precision?: 0..9 (native: round path anchors and handles to this many decimal places, a smaller file; colors, transforms and type stay exact; default: exact, and a later save without it writes exactly again), separateArtboards?: false (native and .ai: also save each artboard of `range` to <name>-<artboard>.<ext> beside the file, holding that artboard and the art touching it; the result's files lists every file written), range?: \"1-3, 5\"|\"all\" (default; with separateArtboards), includeLinked?: false (keep linked files' own pixels, not just their previews; they stay linked), embedProfiles?: true (carry the ICC profiles loaded from files that the document is tagged with; opening the file installs them where missing), pdfCompatible?: true (native: also carry a PDF of every artboard; false omits it) | true for .ai (false: blank pages, only the native document; a .ai file's compress, default true, is its compression.compressText), modified?: Unix seconds|null (the File Info modified date, and created date when there is none, a save to a file stamps; default now, recorded in the journal so a replay matches; null: leave the dates)} → {path, format, bytes, warnings, files?: [path…] (the file and its artboards' files), linked?: [path…] (images an SVG links to)}. Save writes one artboard, except a .ai file and EPS (below): a .ai file is a PDF-compatible file of every artboard carrying the native document (preserveEditing always on; PDF options flat or in options), which document.open restores exactly, on the active artboard (the app's, else the one the document opened on; with editingData: false, the first); separateArtboards writes more files, one per artboard. EPS takes the options of document.exportEps: by default one file whose bounding box fits the visible art (the first artboard when no art shows), carrying the whole editable document; useArtboards: true (also when artboard, artboards or range names artboards; file.formatOptions then reports it true) makes the chosen artboard the page, drawn with its background color (without Use Artboards, only the first artboard's page when no art shows has its color), and with two or more chosen the file at the path is the central file of the visible art (again the first artboard when none shows) and each artboard is also written to <name>_<artboard>.eps beside it, holding that artboard; selectedOnly is refused; its PostScript appearance flattens transparency, as EPS requires. Without a path it writes the document's own file in its own format: a document opened from or saved as SVG/PDF/EPS saves as that again (warnings name what the format loses). No path known (never saved, converted from an older version, restored by Data Recovery, or another format) → {dataBase64, format, name, folder?, warnings} and the document stays modified. Under automation read roots, a reply leaves out the document's own file outside them when no path is given (files and linked then name the files by their file names), and a suggested folder outside them; an svg or svgz save (a document whose own format is SVG or SVGZ included) is refused, before any file is written, while the document links a JavaScript file outside them (svgInteractivity; a URL is not checked), or while the file would name a linked image's file outside them (images: link, preserveEditing, or an image whose pixels the document doesn't hold; a URL is not checked), also by file.saveAs and file.saveCopy. A key that no save format takes, beside the path or in options, and an unknown key inside a PDF option's object or svg, are refused. A terminal filesystem permission/read-only refusal returns READ_ONLY_LOCATION: followed by the reason; recovery-copy failures keep their original error. Non-UI callers never open a save panel",
+            "{path?, format?: vectorcraft|template|pdf|svg|svgz|ai|eps (default: the path's extension, else the document's own format), options?: {…the format's options, see file.formatOptions; default: as last saved}, useRememberedOptions?: bool (default true; false uses format defaults for omitted options, including native pdfCompatible: true and compress: false), rememberCompression?: bool (VectorCraft documents and templates only, default true. With false, `compress` applies to this write and later saves use the preference unless given `compress`), svg?: {…SVG options} (an SVG save keeps hidden layers, display:none, unless hiddenLayers is false), …the SVG and PDF options given flat instead (an option given flat or in svg and in options with different values is an error), compress?: bool (native, also in options: gzip; default: the useCompression preference unless useRememberedOptions is false; warnings name an option given flat or in options that the file doesn't read: a legacy .ai reads only its own options, and other .ai files don't read outlineText, hiddenObjects, transparentImages or preserveEditing), version?: 4 (3, 2 or 1: for older VectorCraft versions; 1 and 2 are never compressed), preview?: false (embed a PNG of the first artboard, at most 1024 px), precision?: 0..9 (native: round path anchors and handles to this many decimal places, a smaller file; colors, transforms and type stay exact; default: exact, and a later save without it writes exactly again), separateArtboards?: false (native and .ai: also save each artboard of `range` to <name>-<artboard>.<ext> beside the file, holding that artboard and the art touching it; the result's files lists every file written), range?: \"1-3, 5\"|\"all\" (default; with separateArtboards), includeLinked?: false (keep linked files' own pixels, not just their previews; they stay linked), embedProfiles?: true (carry the ICC profiles loaded from files that the document is tagged with; opening the file installs them where missing), pdfCompatible?: true (native: also carry a PDF of every artboard; false omits it) | true for .ai (false: blank pages, only the native document; a .ai file's compress, default true, is its compression.compressText), modified?: Unix seconds|null (the File Info modified date, and created date when there is none, a save to a file stamps; default now, recorded in the journal so a replay matches; null: leave the dates)} → {path, format, bytes, warnings, files?: [path…] (the file and its artboards' files), linked?: [path…] (images an SVG links to)}. Save writes one artboard, except a .ai file and EPS (below): a .ai file is a PDF-compatible file of every artboard carrying the native document (preserveEditing always on; PDF options flat or in options), which document.open restores exactly, on the active artboard (the app's, else the one the document opened on; with editingData: false, the first); separateArtboards writes more files, one per artboard; an access-rule, file-type (a directory), read-only (an existing read-only file) or destination-collision failure found before writing leaves every file unchanged; a later write failure can leave earlier files written. EPS takes the options of document.exportEps: by default one file whose bounding box fits the visible art (the first artboard when no art shows), carrying the whole editable document; useArtboards: true (also when artboard, artboards or range names artboards; file.formatOptions then reports it true) makes the chosen artboard the page, drawn with its background color (without Use Artboards, only the first artboard's page when no art shows has its color), and with two or more chosen the file at the path is the central file of the visible art (again the first artboard when none shows) and each artboard is also written to <name>_<artboard>.eps beside it, holding that artboard; selectedOnly is refused; its PostScript appearance flattens transparency, as EPS requires. Without a path it writes the document's own file in its own format: a document opened from or saved as SVG/PDF/EPS saves as that again (warnings name what the format loses). No path known (never saved, converted from an older version, restored by Data Recovery, or another format) → {dataBase64, format, name, folder?, warnings} and the document stays modified. Under automation read roots, a reply leaves out the document's own file outside them when no path is given (files and linked then name the files by their file names), and a suggested folder outside them; an svg or svgz save (a document whose own format is SVG or SVGZ included), and a save whose file carries the native document (vectorcraft, template, eps, ai but a version 7 file, pdf of every artboard with preserveEditing on and useArtboards not false), is refused, before any file is written, while the document links a JavaScript file outside them (svgInteractivity; a URL is not checked), or while the file would name a linked image's file outside them (images: link, preserveEditing, or an image whose pixels the document doesn't hold; a URL is not checked), also by file.saveAs and file.saveCopy. A key that no save format takes, beside the path or in options, and an unknown key inside a PDF option's object or svg, are refused. A terminal filesystem permission/read-only refusal returns READ_ONLY_LOCATION: followed by the reason; recovery-copy failures keep their original error. Non-UI callers never open a save panel",
             has_doc,
             |s, p| save(s, SaveMode::Save, p)
         ),
@@ -1345,7 +1515,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Save as Template…",
             ["File"],
             None,
-            "{…as document.save} {path? (saved with the format's extension: one naming another format is replaced, and one is added to a name without it), format?: template (default) | ait (also when format is not given and the path ends in .ait), compress?, version?, preview?, precision?} a template that opens as a new untitled document: a native template (.vctemplate), or a PDF-compatible .ait written as a .ai file is (the .ai options and the PDF options, as document.save takes them for .ai; aiVersion 7 is an error); the document is unchanged → {path, format, bytes, warnings}; no path → {dataBase64, format, name: \"<name> template.<ext>\", folder: the Templates folder (preference templatesFolder), warnings}",
+            "{…as document.save} {path? (saved with the format's extension: one naming another format is replaced, and one is added to a name without it), format?: template (default) | ait (also when format is not given and the path ends in .ait), compress?, version?, preview?, precision?} a template that opens as a new untitled document: a native template (.vctemplate), or a PDF-compatible .ait written as a .ai file is (the .ai options and the PDF options, as document.save takes them for .ai; aiVersion 7 is an error); the document is unchanged → {path, format, bytes, warnings}; no path → {dataBase64, format, name: \"<name> template.<ext>\", folder: the Templates folder (preference templatesFolder), warnings}. Under automation read roots, it is refused, before any file is written, while the document links a JavaScript file outside them, as document.save refuses it",
             has_doc,
             |s, p| save(s, SaveMode::Template, p)
         ),
@@ -1363,7 +1533,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Revert",
             ["File"],
             Some("F12"),
-            "{confirmed?: bool (the app's own: it asks first, then runs the command with it)} discard the changes: reload the saved file into the same tab (history cleared; the tab keeps its place and view). Saved, modified documents only; if the file can't be read the document is left as it is → {path, warnings?: the notes of the color management policies of edit.colorSettings, which apply as at document.open}. The app asks first (a confirm dialog) unless confirmed: true",
+            "{confirmed?: bool (the app's own: it asks first, then runs the command with it)} discard the changes: reload the saved file into the same tab (history cleared; the tab keeps its place and view; a PDF's text is read with the text choice it was opened with, until the document is saved). Saved, modified documents only; if the file can't be read the document is left as it is → {path, warnings?: the notes of reading the file, as document.open gives them, then those of the color management policies of edit.colorSettings, which apply as at document.open}. The app asks first (a confirm dialog) unless confirmed: true",
             can_revert,
             revert
         ),

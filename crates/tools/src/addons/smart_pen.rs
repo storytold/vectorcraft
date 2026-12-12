@@ -22,13 +22,13 @@
 //!
 //! Each gesture is one undo step (`addon.pen.*`, and `path.*` where the standard command does it).
 
+use craft_geom::{Anchor, BezPath, Point, Rect, SubPath, Vec2, constrain_angle_from};
+use craft_pathops::addons::pathtools::SMOOTH_RATIO;
+use craft_pathops::addons::pen::{leave_handle, straighten_segment};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::{Anchor, BezPath, Point, Rect, SubPath, Vec2, constrain_angle_from};
-use vectorcraft_pathops::addons::pathtools::SMOOTH_RATIO;
-use vectorcraft_pathops::addons::pen::{leave_handle, straighten_segment};
 
-use crate::direct::hit_handle;
+use crate::direct::hit_handle_over;
 use crate::draw2::{anchor_in, hit_segment, segment_in, shown_paths};
 use crate::guides::{DrawSnap, Leave};
 use crate::pen::{active_path, close_drag, continue_from, first_anchor, open_end_at};
@@ -228,7 +228,7 @@ impl SmartPenTool {
         {
             return Hit::Close(id, si, first.p);
         }
-        if let Some((id, si, ai, out)) = hit_handle(cx, p, point) {
+        if let Some((id, si, ai, out)) = hit_handle_over(cx, p, point, || shown_paths(cx)) {
             return Hit::Handle(id, si, ai, out);
         }
         let shown = shown_paths(cx);
@@ -624,6 +624,10 @@ impl Tool for SmartPenTool {
                 _ => {}
             }
         }
+    }
+
+    fn check_option(&self, key: &str, v: &Value) -> Result<(), String> {
+        if key == "next" { crate::option_check::one_of(key, v, &["curved", "straight"]) } else { Err(crate::option_check::unknown(key)) }
     }
 }
 

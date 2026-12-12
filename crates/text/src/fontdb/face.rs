@@ -4,7 +4,20 @@ use super::traits::{FaceKeys, FontTraits};
 use super::{Arc, GlyphId, HashMap, Location, LocationRef, MetadataProvider, Size, StringId};
 
 /// The most glyphs one [`outline_points`] lookup reads, composite components included.
-const MAX_OUTLINE_VISITS: usize = 65_536;
+pub(crate) const MAX_OUTLINE_VISITS: usize = 65_536;
+
+#[cfg(test)]
+thread_local! {
+    /// How many glyphs [`outline_points`] read on this thread ([`outline_glyphs_read`]).
+    static OUTLINE_GLYPHS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many glyphs [`outline_points`] lookups have read on this thread, composite components
+/// included.
+#[cfg(test)]
+pub(crate) fn outline_glyphs_read() -> usize {
+    OUTLINE_GLYPHS_READ.get()
+}
 
 /// Unhinted TrueType contour points in glyph order, including transformed composite components.
 /// A point cap, a depth bound and `visits`, the number of glyphs the whole lookup may still read,
@@ -20,6 +33,8 @@ fn outline_points(font: &skrifa::FontRef<'_>, gid: GlyphId, depth: usize, visits
         return None;
     }
     *visits = visits.checked_sub(1)?;
+    #[cfg(test)]
+    OUTLINE_GLYPHS_READ.set(OUTLINE_GLYPHS_READ.get() + 1);
     let glyph = font.loca(None).ok()?.get(gid, &font.glyf().ok()?)?.into_glyph()?;
     match glyph {
         Glyph::Simple(simple) => {
@@ -70,6 +85,10 @@ fn outline_points(font: &skrifa::FontRef<'_>, gid: GlyphId, depth: usize, visits
 /// The family used when a requested family is unknown (Illustrator's Myriad Pro analogue).
 pub const FALLBACK_FAMILY: &str = "Source Sans 3";
 
+/// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too.
+#[cfg(feature = "bundled-fonts")]
+pub(crate) static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+
 /// The fonts every database starts with (feature `bundled-fonts`, on by default).
 #[cfg(feature = "bundled-fonts")]
 pub(super) static BUNDLED: &[&[u8]] = &[
@@ -78,7 +97,7 @@ pub(super) static BUNDLED: &[&[u8]] = &[
     include_bytes!("../../../../assets/fonts/SourceSans3-Bold.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSans3-It.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"),
+    INTER_REGULAR,
     include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
     include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
@@ -113,9 +132,10 @@ pub struct VariationAxis {
 }
 
 /// Faces of variable fonts instanced at axis settings their named instances don't have
-/// ([`FontDb::instance`]). Each setting of a face keeps its id for the life of the process, so a
+/// ([`FontDb::instance`]). Each setting of a face keeps its id while the face is loaded, so a
 /// laid-out glyph's face can be found again ([`FontDb::face_by_id`]) after the built face was
-/// dropped to bound the memory the cache holds.
+/// dropped to bound the memory the cache holds. A rescan that drops the face drops its settings
+/// too, and the settings of the faces instanced from them ([`FontDb::load_system_fonts`]).
 #[derive(Default)]
 pub(super) struct Instances {
     /// The id of each face and setting.
@@ -131,6 +151,19 @@ pub(super) type InstanceKey = (u32, Vec<([u8; 4], u32)>);
 
 /// How many instanced faces [`Instances::live`] holds at most.
 pub(crate) const MAX_LIVE_INSTANCES: usize = 256;
+
+/// A font file's size in bytes (a suitcase font's resource fork's) and its modification time, or
+/// `None` for the time when the file system does not give one ([`FontFace::file_stamp`]).
+pub(super) type FileStamp = (u64, Option<std::time::SystemTime>);
+
+/// The [`FileStamp`] of the file at `path` now; `None` when its metadata cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    // A suitcase font has nothing in its data fork: its fonts are in the resource fork.
+    let len = if meta.len() == 0 { crate::suitcase::fork_len(path) } else { meta.len() };
+    Some((len, meta.modified().ok()))
+}
 
 /// One loaded font face.
 pub struct FontFace {
@@ -152,10 +185,15 @@ pub struct FontFace {
     /// usWeightClass-style weight (400 = regular).
     pub weight: f32,
     pub italic: bool,
-    pub(super) data: craft_font_catalog::FaceData,
+    pub(super) data: craft::font_catalog::FaceData,
     /// The file the face was read from (cataloged system fonts); `None` for the bundled fonts and
     /// fonts added as bytes.
     pub(super) path: Option<std::path::PathBuf>,
+    /// The [`FileStamp`] [`Self::path`] had just before the face's bytes were read from it; `None`
+    /// without a path, or when the file's metadata could not be read then. A rescan drops a face
+    /// whose file now has another stamp, or whose metadata can no longer be read, and a face
+    /// without a stamp whose file's metadata can now be read ([`FontDb::load_system_fonts`]).
+    pub(super) file_stamp: Option<FileStamp>,
     pub(crate) upem: f64,
     /// Ascender in font units (positive = up).
     pub(crate) ascent: f64,
@@ -178,7 +216,7 @@ pub struct FontFace {
     /// [`Self::variations`] for the shaper (advances, kerning, feature variations).
     pub(crate) instance: Option<harfrust::ShaperInstance>,
     /// The shaping plans made for this face, newest last ([`Self::shape_plan`]).
-    pub(super) plans: craft_font_catalog::ShapePlanCache,
+    pub(super) plans: craft::font_catalog::ShapePlanCache,
     /// [`Self::ideographic_centre`], read once: layout asks for it per glyph.
     pub(super) ideographic_centre: std::sync::OnceLock<f64>,
     /// [`Self::icf_margins`], read once.
@@ -196,8 +234,22 @@ pub struct FontFace {
     pub(super) gsub: std::sync::OnceLock<super::gsub::GsubIndex>,
     /// [`Self::unencoded_glyphs`], read once.
     pub(super) unencoded: std::sync::OnceLock<std::sync::Arc<[u32]>>,
+    /// [`Self::mapped_chars`], read once.
+    pub(super) char_list: std::sync::OnceLock<Arc<[(char, u32)]>>,
     /// [`Self::name_owner`]'s glyph names to characters, read once.
     pub(super) named_chars: std::sync::OnceLock<std::collections::HashMap<String, char>>,
+    /// [`Self::glyph_name`]'s names by glyph id, read once.
+    pub(super) glyph_names: std::sync::OnceLock<Vec<Option<Box<str>>>>,
+}
+
+impl vectorcraft_doc::FileFontFace for FontFace {
+    fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.data()
+    }
 }
 
 /// Where the ideographic character face (ICF) lies inside the ideographic em box: its distance
@@ -249,7 +301,7 @@ impl FontFace {
     }
     /// The shaping plan for a buffer of `direction`, `script` and `language` shaped with
     /// `features` by `shaper` (made from this face at [`Self::instance`]): the plan made earlier for
-    /// the same properties, else a new one, which the face keeps for later (at most 32).
+    /// the same properties, else a new one, which the face keeps for later (at most [`craft::font_catalog::ShapePlanCache::CAPACITY`]).
     /// A plan depends on these properties alone, so text shaped with it comes out as with a plan
     /// made for it.
     pub(crate) fn shape_plan(
@@ -328,18 +380,60 @@ impl FontFace {
     pub fn x_height(&self) -> f64 {
         self.x_height
     }
+    /// The height of the capital letters in font units, positive (estimated from the ascent when
+    /// the font has no OS/2 value).
+    pub fn cap_height(&self) -> f64 {
+        self.cap_height
+    }
     /// The line gap the font asks for between lines, in font units (from the same table as
     /// [`vertical_metrics`](Self::vertical_metrics); 0 when it has none).
     pub fn line_gap(&self) -> f64 {
         self.skrifa().map_or(0.0, |f| f64::from(f.metrics(Size::unscaled(), self.location()).leading)).max(0.0)
     }
+    /// The height of the face's character cell on Windows (the OS/2 table's `usWinAscent` plus
+    /// `usWinDescent`, at the face's location in a variable font), in font units; `None` when the
+    /// font has no OS/2 table or the sum isn't positive.
+    pub fn win_cell_height(&self) -> Option<f64> {
+        self.win_ascent_descent().map(|(a, d)| a + d)
+    }
+    /// The face's character cell on Windows above and below the baseline (the OS/2 table's
+    /// `usWinAscent` and `usWinDescent`, at the face's location in a variable font), in font
+    /// units; `None` when the font has no OS/2 table or the sum isn't positive.
+    pub fn win_ascent_descent(&self) -> Option<(f64, f64)> {
+        use skrifa::raw::TableProvider;
+        let f = self.skrifa()?;
+        let o = f.os2().ok()?;
+        // A variable font's MVAR table moves usWinAscent (`hcla`) and usWinDescent (`hcld`):
+        // https://learn.microsoft.com/en-us/typography/opentype/spec/mvar
+        let varied = |tag: &[u8; 4]| {
+            f.mvar().ok().and_then(|m| m.metric_delta(skrifa::Tag::new(tag), self.location().coords()).ok()).map_or(0.0, |d| d.to_f64())
+        };
+        let (a, d) = (f64::from(o.us_win_ascent()) + varied(b"hcla"), f64::from(o.us_win_descent()) + varied(b"hcld"));
+        (a + d > 0.0 && (a + d).is_finite()).then_some((a, d))
+    }
+    /// The average width of the face's characters (the OS/2 table's `xAvgCharWidth`), in font
+    /// units; `None` when the font has no OS/2 table or gives no positive width.
+    pub fn average_char_width(&self) -> Option<f64> {
+        use skrifa::raw::TableProvider;
+        let w = f64::from(self.skrifa()?.os2().ok()?.x_avg_char_width());
+        (w > 0.0).then_some(w)
+    }
     /// Every mapped character and its glyph id, sorted by code point (the Glyphs panel).
     pub fn chars(&self) -> Vec<(char, u32)> {
-        let Some(f) = self.skrifa() else { return vec![] };
-        let mut v: Vec<(char, u32)> = f.charmap().mappings().filter_map(|(cp, g)| char::from_u32(cp).map(|c| (c, g.to_u32()))).collect();
-        v.sort_unstable_by_key(|x| x.0);
-        v.dedup_by_key(|x| x.0);
-        v
+        self.mapped_chars().to_vec()
+    }
+    /// [`Self::chars`], read from the font once for the face and shared by every caller. Empty when
+    /// the font cannot be read or maps no character.
+    pub fn mapped_chars(&self) -> Arc<[(char, u32)]> {
+        self.char_list
+            .get_or_init(|| {
+                let Some(f) = self.skrifa() else { return Arc::from([]) };
+                let mut v: Vec<(char, u32)> = f.charmap().mappings().filter_map(|(cp, g)| char::from_u32(cp).map(|c| (c, g.to_u32()))).collect();
+                v.sort_unstable_by_key(|x| x.0);
+                v.dedup_by_key(|x| x.0);
+                v.into()
+            })
+            .clone()
     }
     /// Advance width of glyph `gid` in font units.
     pub fn advance(&self, gid: u32) -> f64 {
@@ -686,5 +780,55 @@ impl FontFace {
     pub fn is_truetype(&self) -> bool {
         use skrifa::raw::TableProvider;
         self.skrifa().is_some_and(|f| f.glyf().is_ok())
+    }
+    /// The kind of outlines the face's glyphs are drawn from ([`outline_format_of`]).
+    pub fn outline_format(&self) -> Option<OutlineFormat> {
+        self.skrifa().and_then(|f| outline_format_of(&f))
+    }
+}
+
+/// The kind of outlines a face's glyphs are drawn from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutlineFormat {
+    /// Quadratic outlines in a `glyf` table.
+    TrueType,
+    /// PostScript outlines in a `CFF ` or `CFF2` table.
+    Cff,
+}
+
+/// The kind of outlines `font`'s glyphs are drawn from: TrueType when it has a `glyf` table, else
+/// CFF when it has a `CFF ` or `CFF2` table. None for a font with neither (outlines in `VARC`
+/// alone, color bitmaps only).
+pub(crate) fn outline_format_of(font: &skrifa::FontRef<'_>) -> Option<OutlineFormat> {
+    let has = |tag: &[u8; 4]| font.table_data(skrifa::Tag::new(tag)).is_some();
+    if has(b"glyf") {
+        Some(OutlineFormat::TrueType)
+    } else if has(b"CFF ") || has(b"CFF2") {
+        Some(OutlineFormat::Cff)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The outline format comes from the tables the font holds.
+    #[test]
+    fn outline_format_follows_the_outline_tables() {
+        let format = |tables: &[(&[u8; 4], &[u8])]| {
+            let font = crate::fontdb::sfnt_of(tables).unwrap_or_default();
+            outline_format_of(&skrifa::FontRef::new(&font).unwrap())
+        };
+        let table = [0_u8; 4];
+        assert_eq!(format(&[(b"glyf", &table), (b"loca", &table)]), Some(OutlineFormat::TrueType));
+        assert_eq!(format(&[(b"CFF ", &table)]), Some(OutlineFormat::Cff));
+        assert_eq!(format(&[(b"CFF2", &table)]), Some(OutlineFormat::Cff));
+        assert_eq!(format(&[(b"VARC", &table)]), None);
+        assert_eq!(format(&[(b"sbix", &table)]), None);
+        // The built-in faces are TrueType.
+        let face = crate::FontDb::global().resolve("Source Sans 3", "Regular").map(|(f, _)| f).unwrap();
+        assert_eq!(face.outline_format(), Some(OutlineFormat::TrueType));
     }
 }

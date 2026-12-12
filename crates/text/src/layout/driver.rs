@@ -99,6 +99,8 @@ pub fn fit_source_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
 /// own underline and strikeout metrics through the glyph's transform (so the size, baseline shift
 /// and scaling follow) → (run, bar in text space). Type on a path and vertical type have none yet.
 pub fn decorations(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, BezPath)> {
+    #[cfg(any(test, feature = "test-fonts"))]
+    crate::test_fonts::count_decorations();
     let mut out = vec![];
     if layout.on_path || layout.vertical {
         return out;
@@ -151,7 +153,7 @@ pub fn decorations(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usi
 /// flattened to within 1/1000 of their size, and images, color glyphs and inline graphics count by
 /// their boxes' corners. What an envelope maps type from ([`register_envelope_ink`]). `None` when
 /// nothing draws.
-pub fn envelope_ink(t: &TextObject, m: Affine, projection: Option<(vectorcraft_geom::Homography, Affine)>) -> Option<Rect> {
+pub fn envelope_ink(t: &TextObject, m: Affine, projection: Option<(craft_geom::Homography, Affine)>) -> Option<Rect> {
     let db = FontDb::global();
     let laid = layout(db, t);
     let bars = decorations(&laid, db, t).into_iter().map(|(_, bar)| bar);
@@ -201,6 +203,13 @@ pub fn layout_inputs() -> u64 {
     FontDb::global().generation().rotate_left(32) ^ crate::hyphen::exceptions_generation()
 }
 
+/// [`layout_inputs`] without the composite fonts that guards on this thread lend
+/// ([`FontDb::lend_composite_fonts`]): the same on every thread. Caches shared between threads
+/// whose entries are drawn with their own documents' composite fonts key on it.
+pub fn shared_layout_inputs() -> u64 {
+    FontDb::global().own_generation().rotate_left(32) ^ crate::hyphen::exceptions_generation()
+}
+
 /// Most layout passes Shrink Text to Fit runs past the first (bisection plus the final pass).
 const SHRINK_PASSES: usize = 11;
 
@@ -213,6 +222,9 @@ pub fn layout_with(db: &FontDb, t: &TextObject, opts: &LayoutOptions) -> TextLay
     // The sizes the fits step and limit are the ones the Character panel shows (`shown`), whatever
     // em size a font height reference sets them at.
     let shown = t;
+    // Keep the verified faces alive throughout fitting and resolve their height references too.
+    let file = in_file_fonts(db, t);
+    let t = file.as_ref().map_or(t, |(text, _)| text);
     let resolved = db.font_heights_resolved(t);
     let t = &*resolved;
     let first = layout_once(db, t, opts);
@@ -375,6 +387,24 @@ pub fn scaled(t: &TextObject, f: f64) -> TextObject {
     s
 }
 
+/// `t` with the runs a font its file carried draws ([`FontDb::file_faces`]) set in that font;
+/// `None` when none is.
+fn in_file_fonts(db: &FontDb, t: &TextObject) -> Option<(TextObject, Vec<Option<std::sync::Arc<crate::FontFace>>>)> {
+    let faces = db.file_faces(t);
+    if faces.is_empty() {
+        return None;
+    }
+    let mut out = t.clone();
+    for (r, face) in out.runs.iter_mut().zip(&faces) {
+        let Some(face) = face else { continue };
+        r.style.file_font_id = Some(face.id());
+        r.style.font_style = face.style.clone();
+        r.style.font_version = None;
+        r.style.font_axes.clear();
+    }
+    Some((out, faces))
+}
+
 /// `t` in the styles its layout draws it in: [`scaled`] by the layout's
 /// [`TextLayout::fit_scale`] when Shrink Text to Fit (area type) or Dynamic Text (type on a path)
 /// scales it, `t` itself otherwise. Text with neither setting is not laid out.
@@ -428,6 +458,14 @@ fn layout_once(db: &FontDb, t: &TextObject, opts: &LayoutOptions) -> TextLayout 
     let original = |run: &mut usize| *run = from.get(*run).copied().unwrap_or(*run);
     l.glyphs.iter_mut().chain(l.ruby.iter_mut()).for_each(|g| original(&mut g.run));
     l.inlines.iter_mut().for_each(|i| original(&mut i.run));
+    let mut ink: Vec<Option<Rect>> = vec![None; t.runs.len()];
+    for (mut run, bounds) in std::mem::take(&mut l.run_ink_bounds).into_iter().enumerate() {
+        original(&mut run);
+        if let (Some(ink), Some(bounds)) = (ink.get_mut(run), bounds) {
+            *ink = Some(ink.map_or(bounds, |ink| ink.union(bounds)));
+        }
+    }
+    l.run_ink_bounds = ink;
     l
 }
 
@@ -551,6 +589,6 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
         cx.out.line_xf = line_xf;
     }
     keep_lone_ligature_carets(&mut cx.out.glyphs);
-    finish_bounds(&mut cx.out);
+    finish_bounds(&mut cx.out, t.runs.len());
     cx.out
 }

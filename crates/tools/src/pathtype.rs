@@ -10,10 +10,10 @@
 //! it there. With more than 10,000 type on a path objects selected, they neither draw nor hit-test
 //! any bracket.
 
+use craft_geom::kurbo::{Line, ParamCurveNearest};
+use craft_geom::{Affine, ArcPath, Point, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, TextKind};
-use vectorcraft_geom::kurbo::{Line, ParamCurveNearest};
-use vectorcraft_geom::{Affine, ArcPath, Point, Vec2};
 
 use crate::{Action, Overlay, PointerEvent, ToolContext};
 
@@ -191,7 +191,7 @@ pub fn overlays(cx: &ToolContext, hover: Option<Point>, drag: Option<&BracketDra
         for which in Bracket::ALL {
             let lines = b.lines(which, cx.zoom);
             if hot == Some((b.id, which)) {
-                let mut path = vectorcraft_geom::kurbo::BezPath::new();
+                let mut path = craft_geom::kurbo::BezPath::new();
                 for (a, c) in lines {
                     path.move_to(a);
                     path.line_to(c);

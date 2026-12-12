@@ -2,10 +2,10 @@ use super::face::{FontFace, Variation};
 use super::names::{name, norm};
 use super::traits::FaceStyle;
 use super::{HashMap, Location, MetadataProvider, NEXT_ID, Ordering, Size, StringId, Tag};
-use craft_font_catalog::FaceData;
+use craft::font_catalog::{FaceData, ShapePlanCache};
 
-/// `face` at the axis settings `variations` (user units), as face `id`: its names, kind, italic
-/// and file, and its weight the `wght` setting when there is one.
+/// `face` at the axis settings `variations` (user units), as face `id`: its names, kind, italic,
+/// file and file stamp, and its weight the `wght` setting when there is one.
 pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) -> Option<FontFace> {
     let weight = variations.iter().find(|(t, _)| t == b"wght").map_or(face.weight, |(_, v)| *v);
     let spec = FaceStyle {
@@ -20,9 +20,13 @@ pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) ->
     };
     let mut f = make_face(face.data.clone(), spec, face.path.clone())?;
     f.id = id;
+    f.file_stamp = face.file_stamp;
     Some(f)
 }
 
+/// The font face `data`, styled as `spec`, read from the file `path` when known. Its
+/// [`FontFace::file_stamp`] is `None`: a caller that read the bytes from `path` sets the stamp it
+/// took before reading them.
 pub(super) fn make_face(data: FaceData, spec: FaceStyle, path: Option<std::path::PathBuf>) -> Option<FontFace> {
     let f = data.skrifa()?;
     let FaceStyle { family, native_family, style, keys, variations, weight, italic, traits } = spec;
@@ -68,7 +72,8 @@ pub(super) fn make_face(data: FaceData, spec: FaceStyle, path: Option<std::path:
         shaper,
         data,
         path,
-        plans: craft_font_catalog::ShapePlanCache::default(),
+        file_stamp: None,
+        plans: ShapePlanCache::default(),
         ideographic_centre: std::sync::OnceLock::new(),
         icf_margins: std::sync::OnceLock::new(),
         path_align: std::sync::OnceLock::new(),
@@ -77,7 +82,9 @@ pub(super) fn make_face(data: FaceData, spec: FaceStyle, path: Option<std::path:
         svg_glyphs,
         gsub: std::sync::OnceLock::new(),
         unencoded: std::sync::OnceLock::new(),
+        char_list: std::sync::OnceLock::new(),
         named_chars: std::sync::OnceLock::new(),
+        glyph_names: std::sync::OnceLock::new(),
     })
 }
 

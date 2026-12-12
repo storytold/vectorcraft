@@ -8,20 +8,31 @@ pub(crate) fn lookup(key: &images::ImageKey, touch: bool) -> Option<Arc<Pixmap>>
 }
 
 /// The key of `blob`'s decoded pixels in the shared store, the display table a CMYK image's inks
-/// show through (its generation is in the key), and the pixels' size once decoded.
+/// show through for working-profile images, and the pixels' size once decoded. Embedded
+/// conversions live in the key and sample their table only when needed.
 pub(crate) fn blob_key(blob: &vectorcraft_doc::ImageBlob) -> (images::ImageKey, Option<Arc<ink::InkLut>>, Option<(u16, u16)>) {
+    blob_key_with(blob, false)
+}
+
+/// [`blob_key`] of the image of an image object; with `embedded`
+/// ([`vectorcraft_doc::NodeExtras::embedded_profile`]) a CMYK image's inks show through the CMYK
+/// profile it embeds ([`ink::source_profile`]) when it has a usable one.
+pub(crate) fn blob_key_with(blob: &vectorcraft_doc::ImageBlob, embedded: bool) -> (images::ImageKey, Option<Arc<ink::InkLut>>, Option<(u16, u16)>) {
     let id = images::blob_id(blob);
-    let lut = id.cmyk.then(ink::display_lut);
+    let source = (id.cmyk && embedded).then(|| ink::source_profile(blob, &id.content)).flatten();
+    let lut = (id.cmyk && source.is_none()).then(ink::display_lut);
     let key = images::ImageKey {
         content: id.content,
         adjust: None,
         grey: false,
         tint: None,
         ink: Ink::Display,
-        luts: (lut.as_ref().map_or(0, |l| l.1), 0),
+        luts: (source.as_ref().map_or_else(|| lut.as_ref().map_or(0, |l| l.1), |s| s.generation()), 0),
+        source,
         plates: 0,
         mip: 0,
         tile: None,
+        stack: 0,
     };
     (key, lut.map(|l| l.0), id.size)
 }
@@ -31,7 +42,12 @@ pub(crate) fn blob_key(blob: &vectorcraft_doc::ImageBlob) -> (images::ImageKey, 
 /// pixels can't be decoded is noted in the store and not decoded again; each request for it counts
 /// a failure in [`decode_failures`].
 pub(crate) fn blob_pixmap(blob: &vectorcraft_doc::ImageBlob, touch: bool) -> Option<(images::ImageKey, Arc<Pixmap>)> {
-    let (key, lut, size) = blob_key(blob);
+    blob_pixmap_with(blob, false, touch)
+}
+
+/// [`blob_pixmap`] of the image of an image object, its inks shown as [`blob_key_with`] says.
+pub(crate) fn blob_pixmap_with(blob: &vectorcraft_doc::ImageBlob, embedded: bool, touch: bool) -> Option<(images::ImageKey, Arc<Pixmap>)> {
+    let (key, lut, size) = blob_key_with(blob, embedded);
     let pm = match lookup(&key, touch) {
         Some(pm) => pm,
         None => {
@@ -42,13 +58,8 @@ pub(crate) fn blob_pixmap(blob: &vectorcraft_doc::ImageBlob, touch: bool) -> Opt
             // Decoded outside the lock: other renderers carry on meanwhile. The inks and the pixels
             // shown from them are admitted together, as other images are, before either is made:
             // without room the image is read as other images are (which reduces it).
-            let room = || {
-                image::ImageReader::new(std::io::Cursor::new(blob.bytes.as_slice()))
-                    .with_guessed_format()
-                    .ok()
-                    .and_then(|r| r.into_dimensions().ok())
-                    .is_some_and(|(w, h)| paint::within_allowance(w, h.saturating_mul(2)))
-            };
+            let room = || blob.header_size().is_some_and(|(w, h)| paint::within_allowance(w, h.saturating_mul(2)));
+            let lut = key.source.as_ref().map(|s| s.table()).or(lut);
             let pm = match lut.filter(|_| room()).and_then(|lut| ink::cmyk_pixmap(blob, &lut)) {
                 Some(pm) => pm,
                 None => match paint::decode_pixmap_or_why(&blob.bytes) {

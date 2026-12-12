@@ -46,6 +46,7 @@
 //! it, so each enclosed outline is fitted once. An area that holds a transparent pixel or a color
 //! left out stays a hole.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod centerline;
 mod contour;
@@ -64,15 +65,15 @@ mod subpixel;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use craft_geom::PathData;
 use serde::{Deserialize, Serialize};
-use vectorcraft_geom::PathData;
 
 pub use contour::{Component, Loop, trace_mask};
 pub use gradient::TracedGradient;
 pub use mosaic::mosaic;
 pub use opaque::{ALPHA_MAX_DECODE_BYTES, OUTLINE_MAX_ANCHORS, OUTLINE_MAX_PIXELS, decode_alpha, opaque_outline};
 pub use quantize::{FULL_TONE_MAX, Quantized, TRANSPARENT, denoise, quantize};
-pub use seam::{SEAM_WIDTH, seam_fills};
+pub use seam::{SeamFills, seam_fills};
 pub use shapes::TracedShape;
 use subpixel::Crack;
 
@@ -87,7 +88,7 @@ use layers::parallel_map_at_most;
 #[cfg(test)]
 pub(crate) use layers::shift_probe;
 pub use params::{Method, Mode, PRESET_NAMES, Palette, TraceParams, enhanced_preset, preset, presets};
-pub use pipeline::{TraceResult, TracedPath, trace, trace_watched, trace_within};
+pub use pipeline::{TraceResult, TraceSteps, TracedPath, trace, trace_watched, trace_within};
 #[cfg(test)]
 use pipeline::{clear_background, label_extents};
 #[cfg(test)]

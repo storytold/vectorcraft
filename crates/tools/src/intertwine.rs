@@ -16,13 +16,13 @@
 
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData, Point, Rect, SubPath, shapes};
+use craft_pathops as po;
 use kurbo::BezPath;
 use serde_json::{Value, json};
 use vectorcraft_doc::intertwine::tier_at;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_effects as effects;
-use vectorcraft_geom::{FillRule, PathData, Point, Rect, SubPath, shapes};
-use vectorcraft_pathops as po;
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -89,7 +89,7 @@ pub fn nonempty(p: PathData) -> Option<PathData> {
 
 /// Does area `a` (filled non-zero) contain `p`?
 pub fn contains(a: &PathData, p: Point) -> bool {
-    vectorcraft_geom::hit::fill_contains(&a.to_bezpath(), FillRule::NonZero, p)
+    craft_geom::hit::fill_contains(&a.to_bezpath(), FillRule::NonZero, p)
 }
 
 /// One overlap area: its outline, a point inside it, and the members (child indices, bottom
@@ -151,7 +151,7 @@ pub const MENU_MEMBERS: usize = 3;
 /// The member of `face` whose outline (what it paints, `areas` from [`painted_areas`]) is nearest
 /// to `p`.
 pub fn nearest_member(areas: &[Option<PathData>], face: &Face, p: Point) -> Option<usize> {
-    let dist = |i: usize| areas.get(i).and_then(Option::as_ref).map(|a| vectorcraft_geom::hit::distance_to_outline(&a.to_bezpath(), p));
+    let dist = |i: usize| areas.get(i).and_then(Option::as_ref).map(|a| craft_geom::hit::distance_to_outline(&a.to_bezpath(), p));
     face.members.iter().filter_map(|i| Some((*i, dist(*i)?))).filter(|(_, d)| d.is_finite()).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
 }
 
@@ -175,6 +175,27 @@ pub fn selected_group(doc: &Document, selected: &[NodeId]) -> Option<NodeId> {
 
 pub fn is_intertwine(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Intertwine { .. })
+}
+
+/// Why `n` can't be in an Intertwine group, if it can't: it is or holds an Intertwine group, a
+/// Repeat, a graph or a Live Paint group (the help page's limits).
+pub fn refused_member(n: &Node) -> Option<&'static str> {
+    let mut why = None;
+    n.walk(&mut |c| {
+        why = why.or(match &c.kind {
+            NodeKind::Intertwine { .. } => Some("an Intertwine group"),
+            NodeKind::Repeat(_) => Some("a Repeat"),
+            NodeKind::Group { .. } if c.extras().graph.is_some() => Some("a graph"),
+            NodeKind::Group { .. } if crate::builder::is_live_paint(c) => Some("a Live Paint group"),
+            _ => None,
+        });
+    });
+    why
+}
+
+/// Whether `id` is an Intertwine group or lies inside one.
+pub fn in_intertwine(doc: &Document, id: NodeId) -> bool {
+    doc.ancestry(id).unwrap_or_default().iter().any(|a| doc.node(*a).is_some_and(is_intertwine))
 }
 
 // ---------- the tool ----------
@@ -341,6 +362,10 @@ impl Tool for IntertwineTool {
         if key == "prev" {
             self.prev = value.as_str().filter(|t| *t != "intertwine").map(str::to_string);
         }
+    }
+
+    fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
+        if key == "prev" { crate::option_check::string_or_null(key, value) } else { Err(crate::option_check::unknown(key)) }
     }
 
     fn busy(&self) -> bool {

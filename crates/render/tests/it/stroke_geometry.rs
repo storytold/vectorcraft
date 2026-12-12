@@ -1,9 +1,9 @@
 //! Pixel tests for the shared stroke geometry (`vectorcraft_effects::stroke`) on the canvas:
 //! dotted lines (zero-length dashes) and arrowheads (hollow kinds, alignment, compositing).
 
+use craft_geom::{Point, Rect, Shape, shapes};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, Dash, Document, LineCap, StrokeLayer};
-use vectorcraft_geom::{Point, Rect, Shape, shapes};
 use vectorcraft_render::{Renderer, effects};
 use vectorcraft_testkit::fixtures::DocBuilder;
 use vectorcraft_testkit::raster::{Image, assert_similar, render_region};
@@ -187,14 +187,14 @@ fn a_head_past_the_end_counts_in_the_visual_bounds_and_is_never_culled() {
 fn shapes_far_beyond_the_page_are_left_undrawn_without_crashing() {
     let mut d = Document::new(100.0, 100.0);
     let layer = d.layers[0].id;
-    let mut far = vectorcraft_geom::BezPath::new();
+    let mut far = craft_geom::BezPath::new();
     far.move_to((13607718712.4, 13.2));
     far.curve_to((-0.03, 720.96), (-3.08e17, -8.36e20), (-3.35e20, -1.0));
     far.close_path();
     let black =
         || Appearance { items: vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK)))], ..Default::default() };
     for (path, app) in [
-        (vectorcraft_geom::PathData::from_bezpath(&far), black()),
+        (craft_geom::PathData::from_bezpath(&far), black()),
         (shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), black()),
         (shapes::rectangle(Rect::new(50.0, 50.0, 60.0, 60.0)), stroked(1e30, |_| {})),
     ] {

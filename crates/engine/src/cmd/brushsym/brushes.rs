@@ -1,19 +1,21 @@
 use super::{
     AppearanceItem, Arc, BTreeSet, Bristle, Brush, BrushKind, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, Result, Session, Value,
     anchor, bad, brush, check_numbers, find_command, ids_json, json, name_param, names_param, ok, roots, selection_art, set_unknown, str_param,
+    switch_or,
 };
 
 // ---------- brushes ----------
 
-/// Brushable nodes (paths and compound paths) under `ids`.
+/// Brushable nodes (paths and compound paths) under `ids`, in walk order, each listed once where it is first reached.
 pub(crate) fn brush_targets(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let mut out = vec![];
+    let mut seen = std::collections::HashSet::new();
     for id in ids {
         let Some(n) = d.node(*id) else { continue };
         n.walk(&mut |c| {
             let own = matches!(c.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
             let in_compound = d.parent_of(c.id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-            if own && !in_compound && !out.contains(&c.id) {
+            if own && !in_compound && seen.insert(c.id) {
                 out.push(c.id);
             }
         });
@@ -30,7 +32,15 @@ pub(super) fn brush_list(s: &mut Session, _: &Value) -> Result<Value> {
 pub(super) fn brush_get(s: &mut Session, p: &Value) -> Result<Value> {
     let name = name_param(p, "brush.get")?;
     let b = brush::find(&s.doc()?.doc, name).ok_or_else(|| EngineError::Other(format!("no brush named `{name}`")))?;
-    Ok(serde_json::to_value(b).unwrap_or_default())
+    let mut v = serde_json::to_value(&b).unwrap_or_default();
+    // A scatter brush saves its hue, saturation and brightness jitter only when they are not 0;
+    // brush.get shows them either way.
+    if let (BrushKind::Scatter(sc), Some(o)) = (&b.kind, v.as_object_mut()) {
+        o.entry("hue_jitter").or_insert(json!(sc.hue_jitter));
+        o.entry("saturation_jitter").or_insert(json!(sc.saturation_jitter));
+        o.entry("brightness_jitter").or_insert(json!(sc.brightness_jitter));
+    }
+    Ok(v)
 }
 
 /// The art `brush.new` takes from `ids` or `id`, else from the selection ([`selection_art`]).
@@ -56,6 +66,8 @@ pub(crate) fn apply_brush(d: &mut Document, ids: &[NodeId], name: &str, stroke: 
                 st.width = 1.0;
             }
             st.brush = Some(name.to_string());
+            // The path's own brush settings (Options of Selected Object) go with the brush they set.
+            st.brush_options.clear();
         }
     }
 }
@@ -68,10 +80,11 @@ pub(super) fn brush_apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
     let stroke = stroke_paint(s);
-    s.edit("Apply Brush", |d, _| {
+    crate::cmd::colorcmds::edit_if_changed(s, "Apply Brush", |before, d| {
         d.unknown.insert(brush::CURRENT_KEY.into(), json!(name));
         apply_brush(d, &ids, &name, &stroke);
-        Ok(())
+        let changed = brush::current(before).as_deref() != Some(name.as_str()) || ids.iter().any(|id| before.node(*id) != d.node(*id));
+        Ok(((), changed))
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))
 }
@@ -84,6 +97,7 @@ pub(super) fn brush_remove(s: &mut Session, p: &Value) -> Result<Value> {
                 for it in &mut n.appearance.items {
                     if let AppearanceItem::Stroke(st) = it {
                         st.brush = None;
+                        st.brush_options.clear();
                     }
                 }
             }
@@ -128,13 +142,17 @@ fn merge(base: &mut Value, patch: &Value) {
     }
 }
 
-/// Sets brush `to` on the strokes in `items` that paint with brush `from`.
+/// Sets brush `to` on the strokes in `items` that paint with brush `from`. A renamed brush keeps
+/// each stroke's own settings for it; a stroke left without a brush loses them.
 fn set_stroke_brush(items: &mut [AppearanceItem], from: &str, to: Option<&str>) {
     for it in items {
         if let AppearanceItem::Stroke(st) = it
             && st.brush.as_deref() == Some(from)
         {
             st.brush = to.map(str::to_string);
+            if to.is_none() {
+                st.brush_options.clear();
+            }
         }
     }
 }
@@ -196,6 +214,7 @@ fn rename_brush_strokes(d: &mut Document, lib: &mut [Brush], from: &str, to: Opt
     }
 }
 
+/// Stores `lib` and applies `renames` as one undo step named `label`.
 fn save_library(s: &mut Session, label: &str, mut lib: Vec<Brush>, renames: &[(String, Option<String>)]) -> Result<()> {
     s.edit(label, |d, _| {
         for (from, to) in renames {
@@ -486,11 +505,183 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
         v["name"] = json!(name);
     }
     v["type"] = json!(lib[i].kind.type_id());
-    lib[i] = parse_brush(C, v)?;
-    let out = lib[i].name.clone();
+    let edited = parse_brush(C, v)?;
+    let out = edited.name.clone();
+    // Options that leave the brush as it is change nothing and add no undo step.
+    if new_name.is_none() && edited == lib[i] {
+        return Ok(json!({ "name": out }));
+    }
+    lib[i] = edited;
     let rename = new_name.map(|nn| (name, Some(nn)));
     save_library(s, "Brush Options", lib, rename.as_slice())?;
     Ok(json!({ "name": out }))
+}
+
+/// Options of Selected Object: set the brush settings of the brushed strokes of the selected paths
+/// (or `ids`) on those strokes only, leaving the brush as it is. `params` adds to each stroke's
+/// own settings, `reset` clears them; without either, nothing changes and the settings are given.
+pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "brush.objectOptions";
+    let params = match p.get("params") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(o)) => o.clone(),
+        Some(_) => {
+            let key = "params";
+            return Err(bad(C, format!("`{key}` must be an object")));
+        }
+    };
+    let reset = switch_or(p, "reset", false, C)?;
+    if reset && !params.is_empty() {
+        return Err(bad(C, "give `params` or `reset`, not both"));
+    }
+    let d = &s.doc()?.doc;
+    let lib = brush::library(d);
+    let ids = brush_targets(d, &roots(s, p)?);
+    // Each brushed stroke: its path, its place in the appearance, its brush and its settings now.
+    let mut strokes = vec![];
+    for id in &ids {
+        let Some(n) = d.node(*id) else { continue };
+        for (i, it) in n.appearance.items.iter().enumerate() {
+            let AppearanceItem::Stroke(st) = it else { continue };
+            if let Some(b) = st.brush.as_deref().and_then(|name| lib.iter().find(|b| b.name == name)) {
+                strokes.push((*id, i, b, &st.brush_options));
+            }
+        }
+    }
+    let Some(&(_, _, first, _)) = strokes.first() else { return Err(bad(C, "no path painted with a brush is selected")) };
+    if strokes.iter().any(|(_, _, b, _)| b.kind.type_id() != first.kind.type_id()) {
+        return Err(bad(C, "the selected paths are painted with brushes of different types"));
+    }
+    // Only a bristle brush has none.
+    if first.kind.stroke_option_keys().is_empty() {
+        return Err(bad(C, "a bristle brush has no options of its own on a path"));
+    }
+    let out: Vec<NodeId> = ids.iter().copied().filter(|id| strokes.iter().any(|(s, ..)| s == id)).collect();
+    // Without params or reset the settings are only given: nothing is normalized or changed.
+    if !reset && params.is_empty() {
+        let keys = first.kind.stroke_option_keys();
+        let own: serde_json::Map<String, Value> =
+            strokes[0].3.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        return Ok(json!({ "ids": ids_json(&out), "changed": [], "options": own }));
+    }
+    let mut changes = vec![];
+    let mut options = None;
+    for (id, i, b, own) in &strokes {
+        let next = if reset {
+            serde_json::Map::new()
+        } else {
+            // Settings saved for another type of brush are left out.
+            let keys = b.kind.stroke_option_keys();
+            let mut merged: serde_json::Map<String, Value> =
+                own.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let was = merged.clone();
+            // A colorization object changes only the fields it gives, and a null item of an
+            // array keeps the stroke's own item (else the brush's).
+            for (k, v) in &params {
+                let next = match (merged.get(k), v) {
+                    (Some(Value::Object(mine)), Value::Object(fields)) if k == "colorization" => {
+                        let mut c = mine.clone();
+                        c.extend(fields.clone());
+                        Value::Object(c)
+                    }
+                    (Some(mine), _) => brush::keep_items(v, mine),
+                    (None, _) => v.clone(),
+                };
+                merged.insert(k.clone(), next);
+            }
+            keep_drawn_modes(b, &was, &params, &mut merged);
+            keep_second_value(b, &was, &params, &mut merged);
+            b.stroke_options_that_differ(&merged).map_err(|e| bad(C, e))?
+        };
+        options.get_or_insert_with(|| next.clone());
+        if &next != *own {
+            changes.push((*id, *i, next));
+        }
+    }
+    let changed: Vec<NodeId> = ids.iter().copied().filter(|id| changes.iter().any(|(c, ..)| c == id)).collect();
+    if !changes.is_empty() {
+        s.edit("Options of Selected Object", |d, _| {
+            for (id, i, next) in changes {
+                if let Some(AppearanceItem::Stroke(st)) = d.node_mut(id).and_then(|n| n.appearance.items.get_mut(i)) {
+                    st.brush_options = next;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(json!({ "ids": ids_json(&out), "changed": ids_json(&changed), "options": options.unwrap_or_default() }))
+}
+
+/// The modes brush `b` draws with, for a Calligraphic or a Scatter brush.
+fn drawn_modes(b: &Brush) -> Option<Vec<Value>> {
+    let modes = match &b.kind {
+        BrushKind::Calligraphic(c) => serde_json::to_value(c.modes()),
+        BrushKind::Scatter(s) => serde_json::to_value(s.modes()),
+        _ => return None,
+    };
+    match modes {
+        Ok(Value::Array(m)) => Some(m),
+        _ => None,
+    }
+}
+
+/// Keep each mode a stroke of brush `b` draws with (with its own settings `was`) that `params`
+/// does not set (no `modes`, or a `null` item) and that `merged`, its settings with `params`,
+/// would change. A mode the stroke leaves to its values follows them, so without this a changed
+/// variation or range would also change the mode.
+fn keep_drawn_modes(
+    b: &Brush,
+    was: &serde_json::Map<String, Value>,
+    params: &serde_json::Map<String, Value>,
+    merged: &mut serde_json::Map<String, Value>,
+) {
+    let given = match params.get("modes") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Array(m)) => m.clone(),
+        // A value of the wrong kind is refused when the settings are checked.
+        Some(_) => return,
+    };
+    let (Some(before), Some(after)) =
+        (b.with_stroke_options(was).ok().as_ref().and_then(drawn_modes), b.with_stroke_options(merged).ok().as_ref().and_then(drawn_modes))
+    else {
+        return;
+    };
+    if before == after {
+        return;
+    }
+    let kept = before.into_iter().zip(after).enumerate().map(|(j, (w, a))| if given.get(j).is_some_and(|g| !g.is_null()) { a } else { w }).collect();
+    merged.insert("modes".into(), Value::Array(kept));
+}
+
+/// Keep the second value a stroke of brush `b` draws with (with its own settings `was`) when
+/// `params` sets the first and not the second: an art brush's `width` and `width_max`, a pattern
+/// brush's `scale` and `scale_max`. Without a second value of its own the second value is the
+/// first, so without this a changed first value would also change the second.
+fn keep_second_value(
+    b: &Brush,
+    was: &serde_json::Map<String, Value>,
+    params: &serde_json::Map<String, Value>,
+    merged: &mut serde_json::Map<String, Value>,
+) {
+    let (first, second) = match b.kind {
+        BrushKind::Art(_) => ("width", "width_max"),
+        BrushKind::Pattern(_) => ("scale", "scale_max"),
+        _ => return,
+    };
+    if params.get(first).is_none_or(Value::is_null) || params.get(second).is_some_and(|m| !m.is_null()) {
+        return;
+    }
+    // The first value, the second value of its own, and whether the value follows the pen.
+    let values = |o: &serde_json::Map<String, Value>| match b.with_stroke_options(o).ok().map(|b| b.kind) {
+        Some(BrushKind::Art(a)) => Some((a.width, a.width_max, a.width_mode.is_some_and(|m| m.follows_pen()))),
+        Some(BrushKind::Pattern(p)) => Some((p.scale, p.scale_max, p.scale_mode.is_some_and(|m| m.follows_pen()))),
+        _ => None,
+    };
+    let (Some(before), Some(after)) = (values(was), values(merged)) else { return };
+    // Only a value that followed the pen has a second value, and only one that still does uses it.
+    if before.1.is_none() && before.2 && after.2 && after.0 != before.0 {
+        merged.insert(second.into(), json!(before.0));
+    }
 }
 
 /// The name `brush.placeArt` gives each pattern brush tile it places, by tile, in the order it
@@ -506,7 +697,7 @@ fn no_art(name: &str) -> String {
 }
 
 /// Tile `i` of `p` ([`TILE_NAMES`] order): its art and its repeat frame, when it has art.
-fn tile(p: &brush::PatternBrush, i: usize) -> Option<(&Node, Option<vectorcraft_geom::Rect>)> {
+fn tile(p: &brush::PatternBrush, i: usize) -> Option<(&Node, Option<craft_geom::Rect>)> {
     match i {
         0 => Some((&p.side, p.side_frame)),
         1 => p.outer_corner.as_ref().map(|n| (n, p.outer_corner_frame)),
@@ -518,7 +709,7 @@ fn tile(p: &brush::PatternBrush, i: usize) -> Option<(&Node, Option<vectorcraft_
 
 /// Gives tile `i` of `p` ([`TILE_NAMES`] order) the art `art` and the repeat frame `frame`. The tile
 /// no longer comes from a pattern swatch, and a corner draws its own art.
-fn set_tile(p: &mut brush::PatternBrush, i: usize, art: Node, frame: Option<vectorcraft_geom::Rect>) {
+fn set_tile(p: &mut brush::PatternBrush, i: usize, art: Node, frame: Option<craft_geom::Rect>) {
     match i {
         0 => (p.side, p.side_frame, p.side_swatch) = (art, frame, None),
         1 => (p.outer_corner, p.outer_corner_frame, p.outer_corner_swatch, p.outer_source) = (Some(art), frame, None, None),
@@ -544,11 +735,8 @@ fn placed_art(b: &Brush, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<Node>
                 let Some((art, frame)) = tile(pb, i) else { continue };
                 let mut children = vec![];
                 if let Some(f) = frame {
-                    let marker = Node::path(
-                        NodeId(0),
-                        vectorcraft_geom::shapes::rectangle(f),
-                        vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 1.0),
-                    );
+                    let marker =
+                        Node::path(NodeId(0), craft_geom::shapes::rectangle(f), vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 1.0));
                     children.push(Arc::new(marker));
                 }
                 children.push(Arc::new(art.clone()));
@@ -556,7 +744,7 @@ fn placed_art(b: &Brush, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<Node>
                 g.name = Some((*tile_name).to_string());
                 let Some(r) = g.geometric_bounds_with(symbols) else { continue };
                 // Each tile sits right of the one before it, centered on the line y = 0.
-                g.transform(vectorcraft_geom::Affine::translate((x - r.x0, -r.center().y)), false);
+                g.transform(craft_geom::Affine::translate((x - r.x0, -r.center().y)), false);
                 x += r.width() + TILE_GAP;
                 tiles.push(Arc::new(g));
             }
@@ -579,7 +767,7 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     let symbols = d.symbol_boxes();
     let mut art = placed_art(&b, &symbols).ok_or_else(|| bad(C, no_art(&name)))?;
     if let Some(r) = art.geometric_bounds_with(&symbols) {
-        art.transform(vectorcraft_geom::Affine::translate(at - r.center()), false);
+        art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
     let parent = s.doc()?.target_parent()?;
     let id = s.edit("Place Brush Art", |d, sel| {
@@ -592,10 +780,12 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "id": id.0 }))
 }
 
-/// The repeat frame an unpainted rectangle at the back of a tile group marks ([`placed_art`]): the
+/// The repeat frame an unpainted rectangle at the back of a tile group marks ([`placed_art`]), and
+/// the tile such a rectangle at the back of a pattern's art marks (`object.pattern.replaceArt`): the
 /// rectangle's bounds, when `n` is a path of one closed subpath through the four corners of its
-/// bounds, without curves, whose fills and strokes paint nothing and that has no other appearance.
-fn frame_marker(n: &Node) -> Option<vectorcraft_geom::Rect> {
+/// bounds in order around them (either way), without curves, whose fills and strokes paint nothing
+/// and that has no other appearance.
+pub(crate) fn frame_marker(n: &Node) -> Option<craft_geom::Rect> {
     let NodeKind::Path { path, guide: false, clipping: false, .. } = &n.kind else { return None };
     let unpainted = n.appearance.effects.is_empty()
         && n.appearance.items.iter().all(|i| match i {
@@ -607,7 +797,9 @@ fn frame_marker(n: &Node) -> Option<vectorcraft_geom::Rect> {
     let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)];
     let at_corners = sp.anchors.len() == 4
         && sp.anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p)
-        && corners.iter().all(|c| sp.anchors.iter().any(|a| (a.p.x, a.p.y) == *c));
+        && corners.iter().all(|c| sp.anchors.iter().any(|a| (a.p.x, a.p.y) == *c))
+        // Each side, the closing one included, joins two corners that share an edge.
+        && sp.anchors.iter().zip(sp.anchors.iter().cycle().skip(1)).all(|(a, b)| a.p.x == b.p.x || a.p.y == b.p.y);
     (unpainted && sp.closed && at_corners && r.width() > 1e-9 && r.height() > 1e-9).then_some(r)
 }
 
@@ -616,14 +808,14 @@ fn frame_marker(n: &Node) -> Option<vectorcraft_geom::Rect> {
 /// rectangle at its back marks the tile's frame, [`frame_marker`], and is left out of the art; a
 /// group left with one member gives that member), and so is each member of a group whose members
 /// are all such groups; any other art is the side tile.
-fn tiles_of(art: Node) -> Vec<(usize, Node, Option<vectorcraft_geom::Rect>)> {
+fn tiles_of(art: Node) -> Vec<(usize, Node, Option<craft_geom::Rect>)> {
     let named = |c: &Node| matches!(c.kind, NodeKind::Group { clip: false, .. }) && c.name.as_deref().is_some_and(|n| TILE_NAMES.contains(&n));
     let tiles = match &art.kind {
         _ if named(&art) => vec![Arc::new(art)],
         NodeKind::Group { children, clip: false } if !children.is_empty() && children.iter().all(|c| named(c)) => children.clone(),
         _ => return vec![(0, art, None)],
     };
-    let mut out: Vec<(usize, Node, Option<vectorcraft_geom::Rect>)> = vec![];
+    let mut out: Vec<(usize, Node, Option<craft_geom::Rect>)> = vec![];
     for t in tiles {
         let Some(i) = t.name.as_deref().and_then(|n| TILE_NAMES.iter().position(|x| *x == n)) else { continue };
         let mut g = (*t).clone();
@@ -747,4 +939,93 @@ pub(super) fn brush_freehand(s: &mut Session, p: &Value) -> Result<Value> {
     let spec = find_command("path.freehand").ok_or_else(|| EngineError::UnknownCommand("path.freehand".into()))?;
     let checked = crate::schemas::check(spec, p, s.replaying())?;
     crate::cmd::draw2::freehand_brushed(s, checked.as_ref().unwrap_or(p), name.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::PathData;
+    use vectorcraft_doc::Appearance;
+
+    /// The collector with a linear search of its output, kept to compare results with.
+    fn listed_targets(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+        let mut out = vec![];
+        for id in ids {
+            let Some(n) = d.node(*id) else { continue };
+            n.walk(&mut |c| {
+                let own = matches!(c.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
+                let in_compound = d.parent_of(c.id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
+                if own && !in_compound && !out.contains(&c.id) {
+                    out.push(c.id);
+                }
+            });
+        }
+        out
+    }
+
+    fn path(d: &mut Document) -> Node {
+        Node::path(d.alloc_id(), PathData::default(), Appearance::default())
+    }
+
+    fn compound(d: &mut Document, children: Vec<Node>) -> Node {
+        Node::new(d.alloc_id(), NodeKind::Compound { children: children.into_iter().map(Arc::new).collect(), rule: Default::default() })
+    }
+
+    fn add(d: &mut Document, node: Node) -> NodeId {
+        let layer = d.layers.first().map(|l| l.id);
+        d.insert(layer, usize::MAX, node).unwrap()
+    }
+
+    #[test]
+    fn brush_targets_list_each_target_once_in_first_reached_order() {
+        let mut d = Document::new(400.0, 300.0);
+        let a = path(&mut d);
+        let a = add(&mut d, a);
+        let mut guide = path(&mut d);
+        if let NodeKind::Path { guide: g, .. } = &mut guide.kind {
+            *g = true;
+        }
+        let guide = add(&mut d, guide);
+        let mut clip = path(&mut d);
+        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+            *clipping = true;
+        }
+        let clip = add(&mut d, clip);
+        // A group holding a path and a compound path of two members.
+        let p1 = path(&mut d);
+        let p1_id = p1.id;
+        let (m1, m2) = (path(&mut d), path(&mut d));
+        let m1_id = m1.id;
+        let cp1 = compound(&mut d, vec![m1, m2]);
+        let cp1_id = cp1.id;
+        let group = Node::group(d.alloc_id(), vec![Arc::new(p1), Arc::new(cp1)]);
+        let group = add(&mut d, group);
+        // A compound path holding a compound path.
+        let m3 = path(&mut d);
+        let cp3 = compound(&mut d, vec![m3]);
+        let cp3_id = cp3.id;
+        let cp2 = compound(&mut d, vec![cp3]);
+        let cp2 = add(&mut d, cp2);
+
+        let ids = [cp1_id, a, group, p1_id, a, guide, clip, m1_id, cp2, cp3_id, NodeId(u64::MAX)];
+        let got = brush_targets(&d, &ids);
+        assert_eq!(got, [cp1_id, a, p1_id, cp2], "repeats keep their first place; guides, clipping paths and compound members are left out");
+        assert_eq!(got, listed_targets(&d, &ids));
+        assert!(brush_targets(&d, &[]).is_empty());
+
+        // Many paths in groups, each group listed with some of its members.
+        let mut ids = vec![];
+        for _ in 0..50 {
+            let members: Vec<Node> = (0..20).map(|_| path(&mut d)).collect();
+            let member_ids: Vec<NodeId> = members.iter().map(|m| m.id).collect();
+            let g = Node::group(d.alloc_id(), members.into_iter().map(Arc::new).collect());
+            let g = add(&mut d, g);
+            ids.push(member_ids[7]);
+            ids.push(g);
+            ids.push(member_ids[3]);
+        }
+        let got = brush_targets(&d, &ids);
+        assert_eq!(got.len(), 50 * 20);
+        assert_eq!(got, listed_targets(&d, &ids));
+    }
 }

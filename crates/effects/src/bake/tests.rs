@@ -1,8 +1,8 @@
 use super::*;
+use craft_geom::{Point, Rect, Shape, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, NodeId, TextObject};
-use vectorcraft_geom::{Point, Rect, Shape, shapes};
 
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
@@ -79,7 +79,7 @@ fn path_fills(d: &Document) -> Vec<Color> {
 fn a_stained_instance_is_baked_in_its_stained_colors() {
     let blue = Color::rgb8(30, 90, 220);
     let art = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(blue), Paint::None, 0.0));
-    let mut inst = Node::new(NodeId(50), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: vectorcraft_geom::Affine::translate((20.0, 20.0)) });
+    let mut inst = Node::new(NodeId(50), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::translate((20.0, 20.0)) });
     inst.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
     inst.appearance.items.retain(|i| i.is_fill());
     if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut inst.appearance.items[0] {
@@ -670,7 +670,7 @@ fn a_baked_transform_copy_keeps_its_scaled_stroke() {
 
 #[test]
 fn a_baked_transform_copy_keeps_its_moved_pattern() {
-    let paint = Paint::Pattern { pattern: "p".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let paint = Paint::Pattern { pattern: "p".into(), xf: craft_geom::Affine::IDENTITY };
     let n = transformed(paint, Paint::None, 0.0, json!({"moveH": 30, "copies": 1, "patterns": true}));
     let m = bake_appearance(None, &n).unwrap();
     let xs: Vec<f64> = baked_paths(&m)
@@ -776,7 +776,7 @@ fn type_outlined_next_to_type_that_stays_type_keeps_its_look() {
     let mut shadowed = type_node(55);
     shadowed.opacity = 0.5;
     shadowed.appearance.effects.push(fx("stylize.dropShadow", json!({})));
-    // Type that clips a group is outlined as the plain outlines it clips by.
+    // Type that clips a group is outlined as a plain path of the region it clips by.
     let square = Node::path(NodeId(57), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
     let clip = Node::new(NodeId(58), NodeKind::Group { children: vec![Arc::new(type_node(56)), Arc::new(square)], clip: true });
     g.children_mut().unwrap().extend([Arc::new(shadowed), Arc::new(clip)]);
@@ -789,7 +789,10 @@ fn type_outlined_next_to_type_that_stays_type_keeps_its_look() {
     let b = o.geometric_bounds().unwrap();
     assert!(b.x0 < 30.0 && b.x1 > 220.0, "{b:?}");
     let clipped = d.node(NodeId(58)).and_then(|n| n.children()).and_then(|c| c.first()).unwrap();
-    assert!(matches!(clipped.kind, NodeKind::Group { .. }) && clipped.opacity == 1.0, "{clipped:?}");
+    assert!(matches!(clipped.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && clipped.opacity == 1.0, "{clipped:?}");
+    // The region is copied with the type.
+    let b = clipped.geometric_bounds().unwrap();
+    assert!(b.x0 < 30.0 && b.x1 > 220.0, "{b:?}");
 }
 
 #[test]
@@ -1066,7 +1069,7 @@ fn type_is_copied_only_when_the_effect_makes_every_copy() {
     // A 10 pt line with `n` anchors.
     let line = |n: usize| {
         let pts: Vec<Point> = (0..n).map(|i| Point::new(i as f64 * 10.0 / n as f64, 0.0)).collect();
-        PathData::new(vec![vectorcraft_geom::SubPath::polyline(&pts, false)])
+        PathData::new(vec![craft_geom::SubPath::polyline(&pts, false)])
     };
     let right = json!({"moveH": 10, "copies": 1000});
     let down = json!({"moveV": 10, "copies": 1});
@@ -1123,7 +1126,7 @@ fn moved_square(id: u64) -> Node {
     n
 }
 
-fn instance(id: u64, symbol: &str, xf: vectorcraft_geom::Affine) -> Node {
+fn instance(id: u64, symbol: &str, xf: craft_geom::Affine) -> Node {
     Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
 }
 
@@ -1144,7 +1147,7 @@ fn near_rect(a: Rect, b: Rect) -> bool {
 /// it, not 200 pt. Plain baking leaves the instances and the symbols' art as they are.
 #[test]
 fn placing_symbols_bakes_their_art_where_each_instance_places_it() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, instance(901, "S", Affine::translate((0.0, 100.0)) * Affine::scale(2.0))).unwrap();
@@ -1161,7 +1164,7 @@ fn placing_symbols_bakes_their_art_where_each_instance_places_it() {
 /// art with its effects too.
 #[test]
 fn placing_symbols_reaches_the_art_of_nested_instances() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Outer", Affine::IDENTITY));
     add_symbol(&mut d, "Inner", moved_square(800));
     add_symbol(&mut d, "Outer", Node::group(NodeId(801), vec![Arc::new(instance(802, "Inner", Affine::translate((0.0, 100.0))))]));
@@ -1190,7 +1193,7 @@ fn mask_art(n: &Node) -> (bool, Option<Rect>) {
 /// a ruler guide's mask, stays as it is.
 #[test]
 fn placing_symbols_reaches_instances_in_opacity_masks() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(masked_square(700, instance(900, "S", Affine::IDENTITY), false));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 1, masked_square(701, instance(901, "S", Affine::IDENTITY), true)).unwrap();
@@ -1221,7 +1224,7 @@ fn placing_symbols_reaches_instances_in_opacity_masks() {
 /// instance in its mask is placed with it.
 #[test]
 fn placing_symbols_reaches_instances_in_the_masks_of_symbol_art() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Outer", Affine::IDENTITY));
     add_symbol(&mut d, "Inner", moved_square(800));
     add_symbol(&mut d, "Outer", masked_square(803, instance(802, "Inner", Affine::IDENTITY), false));
@@ -1241,7 +1244,7 @@ fn placing_symbols_reaches_instances_in_the_masks_of_symbol_art() {
 /// ends.
 #[test]
 fn placing_a_symbol_that_holds_itself_stops() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Loop", Affine::IDENTITY));
     add_symbol(
         &mut d,
@@ -1266,7 +1269,7 @@ fn placing_a_symbol_that_holds_itself_stops() {
 /// paints in the instance's red, and its sibling keeps the symbol's paint.
 #[test]
 fn placing_symbols_keeps_dynamic_instances_changes() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
     let mut square = Node::path(NodeId(800), shapes::rectangle(Rect::new(10.0, 40.0, 20.0, 50.0)), Appearance::default_art());
     if let Some(AppearanceItem::Fill(f)) = square.appearance.items.iter_mut().find(|i| matches!(i, AppearanceItem::Fill(_))) {
@@ -1296,7 +1299,7 @@ fn placing_symbols_keeps_dynamic_instances_changes() {
 /// inverts the stained color.
 #[test]
 fn placing_symbols_keeps_the_instances_stain() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let blue = Color::rgb8(30, 90, 220);
     let mut inst = instance(900, "Mark", Affine::IDENTITY);
     inst.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
@@ -1328,7 +1331,7 @@ fn placing_symbols_keeps_the_instances_stain() {
 }
 
 /// Every layer written, as DXF writes them (template layers are never written).
-const ALL: WrittenLayers = WrittenLayers { hidden: true, non_printing: true };
+const ALL: WrittenLayers = WrittenLayers { hidden: true, non_printing: true, hidden_objects: false };
 
 fn is_instance(d: &Document, id: u64) -> bool {
     d.node(NodeId(id)).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }))
@@ -1339,7 +1342,7 @@ fn is_instance(d: &Document, id: u64) -> bool {
 /// holds the baked art of the instances placed, exactly.
 #[test]
 fn placing_symbols_counts_the_baked_art() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, instance(901, "S", Affine::translate((0.0, 100.0)))).unwrap();
@@ -1358,7 +1361,7 @@ fn placing_symbols_counts_the_baked_art() {
 /// the outer instance's baked art places both.
 #[test]
 fn placing_symbols_counts_nested_art_once() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Outer", Affine::IDENTITY));
     add_symbol(&mut d, "Inner", gradient_copies(800));
     add_symbol(&mut d, "Outer", Node::group(NodeId(801), vec![Arc::new(instance(802, "Inner", Affine::IDENTITY))]));
@@ -1375,7 +1378,7 @@ fn placing_symbols_counts_nested_art_once() {
 /// placed around it.
 #[test]
 fn placing_symbols_holds_the_outer_art_while_it_bakes() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Outer", Affine::IDENTITY));
     add_symbol(&mut d, "Inner", Node::group(NodeId(803), vec![Arc::new(gradient_copies(800))]));
     let mut art: Vec<Arc<Node>> = (0..5)
@@ -1398,7 +1401,7 @@ fn placing_symbols_holds_the_outer_art_while_it_bakes() {
 /// room for both places both.
 #[test]
 fn placing_symbols_counts_the_art_it_drops() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(901, "Small", Affine::IDENTITY));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, instance(900, "Big", Affine::IDENTITY)).unwrap();
@@ -1422,7 +1425,7 @@ fn placing_symbols_counts_the_art_it_drops() {
 /// is placed. An export that writes those layers places their instances first.
 #[test]
 fn placing_symbols_skips_instances_the_export_leaves_out() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
     add_symbol(&mut d, "S", gradient_copies(800));
     let each = bake(&d, Some((true, u64::MAX, ALL))).unwrap().node(NodeId(900)).map_or(0, |n| n.count_with_masks() as u64);
@@ -1455,9 +1458,19 @@ fn placing_symbols_skips_instances_the_export_leaves_out() {
     }
     // An export that writes the layers that do not print, or the hidden layers, places that
     // layer's instance first; the template layer's instance is never placed.
-    for (layers, first) in [(WrittenLayers { non_printing: true, hidden: false }, 921), (WrittenLayers { non_printing: false, hidden: true }, 931)] {
+    for (layers, first) in
+        [(WrittenLayers { non_printing: true, ..WrittenLayers::default() }, 921), (WrittenLayers { hidden: true, ..WrittenLayers::default() }, 931)]
+    {
         let out = bake(&d, Some((true, each, layers))).unwrap();
         assert!(!is_instance(&out, first) && is_instance(&out, 900) && is_instance(&out, 911), "{layers:?}");
+    }
+    // An export that writes hidden objects (SVG keeping hidden layers) places the hidden instance
+    // first, and the instance in the hidden group would come next; the hidden layer's instance
+    // stays, since that layer is still left out.
+    let out = bake(&d, Some((true, each, WrittenLayers { hidden_objects: true, ..WrittenLayers::default() }))).unwrap();
+    assert!(!is_instance(&out, 901), "the hidden instance is placed");
+    for id in [900, 903, 911, 921, 931] {
+        assert!(is_instance(&out, id), "{id} stays as it is");
     }
 }
 
@@ -1470,8 +1483,8 @@ fn in_groups(id: u64, levels: u64, leaf: Node) -> Node {
 /// a level past it stays an instance, and the instances around it are placed.
 #[test]
 fn placing_symbols_keeps_the_baked_art_within_the_drawn_depth() {
+    use craft_geom::Affine;
     use vectorcraft_doc::depth::{DrawnHeights, MAX_DRAWN_DEPTH};
-    use vectorcraft_geom::Affine;
     // The instance on the layer is 2 deep; A to D each hold the next 31 objects down, and E's
     // square is 2 deep in its art: 2 + 4 × 31 + 2 = MAX_DRAWN_DEPTH.
     let mut d = doc_with(instance(900, "A", Affine::IDENTITY));
@@ -1498,7 +1511,7 @@ fn placing_symbols_keeps_the_baked_art_within_the_drawn_depth() {
 /// not once they do.
 #[test]
 fn placing_symbols_counts_art_dropped_for_depth_against_later_baked_art() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     // The chain of placing_symbols_keeps_the_baked_art_within_the_drawn_depth, then F, whose
     // square becomes a group of copies once baked.
     let mut d = doc_with(instance(900, "A", Affine::IDENTITY));
@@ -1524,4 +1537,126 @@ fn placing_symbols_counts_art_dropped_for_depth_against_later_baked_art() {
     assert!(is_instance(&short, 901), "E's dropped {e} objects count, so F's baked {f} do not fit");
     let room = bake(&d, Some((true, a + e + f, ALL))).unwrap();
     assert!(!is_instance(&room, 900) && !is_instance(&room, 901));
+}
+
+/// Instance `id` of `symbol` with a geometry effect, so baking it reshapes its art.
+fn offset_instance(id: u64, symbol: &str) -> Node {
+    let mut n = instance(id, symbol, craft_geom::Affine::IDENTITY);
+    n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+    n
+}
+
+/// `n` baked as an instance inside another instance's art, with `spent` objects of nested symbol
+/// art already baked: the baked object, and the objects counted after it, art baked and dropped
+/// included.
+fn bake_nested(d: &mut Document, n: &Node, spent: u64) -> (Option<Node>, u64) {
+    INSTANCE_DEPTH.with(|c| c.set(1));
+    NESTED_NODES.with(|c| c.set(spent));
+    NESTED_DROPPED.with(|c| c.set(0));
+    let out = bake_node(d, n);
+    INSTANCE_DEPTH.with(|c| c.set(0));
+    (out, NESTED_NODES.with(|c| c.replace(0)).saturating_add(NESTED_DROPPED.with(|c| c.replace(0))))
+}
+
+/// The object with id `id` in `n`'s subtree.
+fn find(n: &Node, id: u64) -> Option<&Node> {
+    if n.id == NodeId(id) {
+        return Some(n);
+    }
+    n.children().into_iter().flatten().find_map(|c| find(c, id))
+}
+
+/// Is `n` an object other than a symbol instance?
+fn baked(n: Option<&Node>) -> bool {
+    n.is_some_and(|n| !matches!(n.kind, NodeKind::SymbolInstance { .. }))
+}
+
+/// An instance baked inside another instance's art counts the art it bakes to, the copies its
+/// symbol's effects make included: art that fits exactly takes the last of the budget, and art
+/// whose symbol fits but whose baked art does not leaves the instance as it is and still counts.
+#[test]
+fn nested_reshape_counts_baked_art() {
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Inner", gradient_copies(800));
+    let n = offset_instance(900, "Inner");
+    let source = d.symbols[0].art.count() as u64;
+    let (all, spent) = bake_nested(&mut d, &n, 0);
+    let baked = all.map_or(0, |m| m.count() as u64);
+    assert!(baked > source + 1, "the copies are objects of their own: {baked} > {source} + 1");
+    assert_eq!(spent, baked, "the baked art is counted in place of the symbol's art");
+    let max = crate::SYMBOL_ART_MAX_NODES;
+    let (exact, spent) = bake_nested(&mut d, &n, max - baked);
+    assert!(exact.is_some(), "{baked} objects fit in {baked}");
+    assert_eq!(spent, max);
+    let (short, spent) = bake_nested(&mut d, &n, max - baked + 1);
+    assert!(short.is_none(), "the symbol's {source} objects fit, the {baked} baked ones do not");
+    assert_eq!(spent, max + 1, "the art baked for the instance left as it is still counts");
+}
+
+/// An instance left as it is because its baked art does not fit still counts the art baked for
+/// it: an instance after it is left as it is too, before its art bakes.
+#[test]
+fn nested_reshape_refusal_keeps_its_work_counted() {
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Big", gradient_copies(800));
+    add_symbol(&mut d, "Small", moved_square(810));
+    let (big, small) = (offset_instance(900, "Big"), offset_instance(901, "Small"));
+    let count = |d: &mut Document, n: &Node| bake_nested(d, n, 0).0.map_or(0, |m| m.count() as u64);
+    let (b, s) = (count(&mut d, &big), count(&mut d, &small));
+    assert!(s < b, "{s} < {b}");
+    let first = crate::SYMBOL_ART_MAX_NODES - b + 1;
+    let (refused, spent) = bake_nested(&mut d, &big, first);
+    assert!(refused.is_none(), "the big art passes the budget");
+    assert_eq!(spent, first + b, "the big art baked and dropped counts");
+    let (later, after) = bake_nested(&mut d, &small, spent);
+    assert!(later.is_none(), "the small art does not fit after the dropped art");
+    assert_eq!(after, spent, "the small instance is refused before it bakes");
+}
+
+/// Sibling instances inside other instances' art whose baked art each passes what is left: the
+/// first is baked and dropped, and its art counts, so the others are left as they are before
+/// their art bakes. With room for all of them, every one is baked.
+#[test]
+fn nested_reshape_refused_siblings_bake_once() {
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Big", gradient_copies(800));
+    let one = offset_instance(900, "Big");
+    let b = bake_nested(&mut d, &one, 0).0.map_or(0, |m| m.count() as u64);
+    let siblings: Vec<Arc<Node>> = (0..16).map(|i| Arc::new(offset_instance(1000 + i, "Big"))).collect();
+    let group = Node::group(NodeId(999), siblings);
+    let first = crate::SYMBOL_ART_MAX_NODES - b + 1;
+    let (refused, spent) = bake_nested(&mut d, &group, first);
+    let refused = refused.unwrap_or_else(|| group.clone());
+    assert!((0..16).all(|i| !baked(find(&refused, 1000 + i))), "no sibling fits: {refused:?}");
+    assert_eq!(spent, first + b, "only the first sibling's art is baked and counted: {spent}");
+    let (room, spent) = bake_nested(&mut d, &group, 0);
+    let room = room.unwrap_or_else(|| panic!("the siblings are baked"));
+    assert!((0..16).all(|i| baked(find(&room, 1000 + i))), "every sibling is baked");
+    assert_eq!(spent, 16 * b);
+}
+
+/// An instance inside another instance's art whose own art holds a reshaped instance counts that
+/// instance's baked art once: a budget of exactly the outer art's baked objects bakes both, and
+/// with one object less the art baked and dropped still counts.
+#[test]
+fn nested_reshape_counts_successful_descendants_once() {
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Inner", gradient_copies(800));
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Outer", Node::group(NodeId(801), vec![Arc::new(offset_instance(802, "Inner")), Arc::new(square)]));
+    let outer = offset_instance(900, "Outer");
+    let (all, spent) = bake_nested(&mut d, &outer, 0);
+    let all = all.unwrap_or_else(|| panic!("the outer instance is baked"));
+    assert!(baked(find(&all, 802)), "the inner instance is baked: {all:?}");
+    let total = all.count() as u64;
+    assert_eq!(spent, total);
+    let max = crate::SYMBOL_ART_MAX_NODES;
+    let (exact, spent) = bake_nested(&mut d, &outer, max - total);
+    let exact = exact.unwrap_or_else(|| panic!("{total} objects fit in {total}"));
+    assert!(baked(find(&exact, 802)), "the inner instance is baked too");
+    assert_eq!(spent, max);
+    let (short, spent) = bake_nested(&mut d, &outer, max - total + 1);
+    assert!(short.as_ref().is_none_or(|m| !baked(find(m, 802))), "with one object less, not both are baked");
+    assert!(spent > max, "the art baked and dropped counts: {spent}");
+    assert!(spent <= max - total + 1 + 2 * total, "at most the outer and the inner art are dropped: {spent}");
 }

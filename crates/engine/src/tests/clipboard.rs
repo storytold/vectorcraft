@@ -1,10 +1,10 @@
 //! Copy and paste between documents (resources, swatch conflicts) and paste placement (M4.22,
 //! M4.23).
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::*;
 
@@ -468,7 +468,7 @@ fn styles_symbols_and_images_of_the_same_name_are_renamed() {
     assert_eq!(key(&s, img2), src_key);
 }
 
-/// A graph whose series fill, value labels and legend rows paint with global swatch "Brand" and
+/// A graph whose series fill, value labels, legend rows and axis and ring line rows paint with global swatch "Brand" and
 /// whose value labels are set in character style "Emphasis" and paragraph style "Body", as a
 /// later redraw would give them to its marks and labels.
 fn styled_graph(s: &mut Session) -> NodeId {
@@ -484,8 +484,9 @@ fn styled_graph(s: &mut Session) -> NodeId {
     let l = &mut g.label_styles;
     l.values = Some(vectorcraft_doc::CharStyle { fill: brand.clone(), style_name: Some("Emphasis".into()), ..Default::default() });
     l.values_para = Some(vectorcraft_doc::ParaStyle { style_name: Some("Body".into()), ..Default::default() });
-    let rows = vectorcraft_doc::SeriesPaint { stroke: Some(brand), ..Default::default() };
-    l.legend_rows = Some(vectorcraft_doc::graph::LabelRows { paint: rows, ..Default::default() });
+    let paint = vectorcraft_doc::SeriesPaint { stroke: Some(brand), ..Default::default() };
+    let rows = vectorcraft_doc::graph::LabelRows { paint, ..Default::default() };
+    (l.legend_rows, l.axis_rows, l.ring_rows) = (Some(rows.clone()), Some(rows.clone()), Some(rows));
     id
 }
 
@@ -515,7 +516,7 @@ fn a_pasted_graph_brings_and_follows_its_label_styles_and_paints() {
     let d = doc(&s);
     assert!(d.swatch("Brand").is_some(), "{v}");
     assert!(d.char_styles.iter().any(|x| x.name == "Emphasis") && d.para_styles.iter().any(|x| x.name == "Body"), "{v}");
-    let brand = vec!["Brand".to_string(); 3];
+    let brand = vec!["Brand".to_string(); 5];
     assert_eq!(graph_links(&s, ids_of(&v)[0]), (brand.clone(), Some("Emphasis".into()), Some("Body".into())));
 
     // Into a document that gives each name something else: they come in renamed.
@@ -524,15 +525,15 @@ fn a_pasted_graph_brings_and_follows_its_label_styles_and_paints() {
     s.execute("charStyle.new", &json!({"name": "Emphasis", "attrs": {"size": 8.0}})).unwrap();
     s.execute("paraStyle.new", &json!({"name": "Body", "attrs": {"space_after": 2.0}})).unwrap();
     let v = s.execute("edit.pasteInPlace", &json!({"swatchConflict": "add"})).unwrap();
-    let brand2 = vec!["Brand 2".to_string(); 3];
+    let brand2 = vec!["Brand 2".to_string(); 5];
     assert_eq!(graph_links(&s, ids_of(&v)[0]), (brand2, Some("Emphasis 2".into()), Some("Body 2".into())), "{v}");
 
     // Without formatting: the labels' text styles stay behind.
     new_doc(&mut s);
     let v = s.execute("edit.pasteWithoutFormatting", &json!({})).unwrap();
     assert!(doc(&s).char_styles.is_empty() && doc(&s).para_styles.is_empty(), "{v}");
-    // The value labels' red characters stay behind too; the series fill and the legend rows keep Brand.
-    assert_eq!(graph_links(&s, ids_of(&v)[0]), (vec!["Brand".to_string(); 2], None, None));
+    // The value labels' red characters stay behind too; the series fill, the legend rows and the line rows keep Brand.
+    assert_eq!(graph_links(&s, ids_of(&v)[0]), (vec!["Brand".to_string(); 4], None, None));
 }
 
 /// Each label of graph `id` (the text of its Axes and Legend groups) with its size and its first paragraph's format.
@@ -596,8 +597,8 @@ fn a_graph_pasted_without_formatting_keeps_plain_labels_when_drawn_again() {
     let r = node(&s, p).extras().graph.as_deref().unwrap().rect;
     let off = [r.x0 - plot.x0 - 10.0, r.y0 - plot.y0 - 20.0, r.x1 - plot.x1 - 10.0, r.y1 - plot.y1 - 20.0];
     assert!(off.iter().all(|d| d.abs() < 1e-6), "the plot moves by the offset and keeps its size: {plot:?} → {r:?}");
-    s.execute("graph.setType", &json!({"id": p.0, "type": "column"})).unwrap();
-    assert_eq!(graph_label_looks(&s, p), pasted, "a change of type draws them the same way");
+    s.execute("graph.setType", &json!({"id": p.0, "type": "column", "dropShadow": true})).unwrap();
+    assert_eq!(graph_label_looks(&s, p), pasted, "a change of graph type options draws them the same way");
 
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
@@ -639,7 +640,7 @@ fn a_graph_pasted_without_formatting_keeps_its_art() {
     let pasted = art(&s, p);
     let dx = pasted[0].2.unwrap().x0 - copied[0].2.unwrap().x0;
     let dy = pasted[0].2.unwrap().y0 - copied[0].2.unwrap().y0;
-    let moved: Vec<_> = copied.into_iter().map(|(k, f, b)| (k, f, b.map(|b| b + vectorcraft_geom::Vec2::new(dx, dy)))).collect();
+    let moved: Vec<_> = copied.into_iter().map(|(k, f, b)| (k, f, b.map(|b| b + craft_geom::Vec2::new(dx, dy)))).collect();
     assert_eq!(pasted.len(), moved.len());
     for (a, b) in pasted.iter().zip(&moved) {
         assert_eq!((&a.0, &a.1), (&b.0, &b.1));
@@ -766,6 +767,165 @@ fn a_legend_fill_of_its_own_stays_behind_when_pasted_without_formatting() {
     s.execute("text.setStyle", &json!({"ids": [north.0], "size": 11})).unwrap();
     s.execute("graph.setData", &json!({"id": p.0, "csv": csv})).unwrap();
     assert_eq!(label(&s, p, "North").1, Paint::solid(Color::WHITE), "still white when the pie is drawn again");
+}
+
+/// A pie pasted into a document whose swatch of the same name is another color takes that color on its linked wedges
+/// (Merge), and its legend labels in those wedges take the contrast a redraw gives them there: white on a wedge that
+/// turned dark. Pasting with Add, which keeps the copied color, keeps the labels as they were.
+#[test]
+fn pie_legend_labels_follow_wedges_that_take_the_documents_swatch() {
+    let mut s = session();
+    let csv = ",North,South\nP,1,1";
+    s.execute("swatch.new", &json!({"name": "Brand", "color": "#ffff66", "global": true})).unwrap();
+    let g = id_of(&s.execute("graph.create", &json!({"type": "pie", "x": 50, "y": 50, "width": 200, "height": 200, "csv": csv})).unwrap());
+    s.execute("graph.setType", &json!({"id": g.0, "pieLegend": "wedges"})).unwrap();
+    /// The fill of the legend label of graph `id` that says `name`.
+    fn label(s: &Session, id: NodeId, name: &str) -> Paint {
+        let mut out = None;
+        node(s, id).walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind
+                && t.plain_text() == name
+            {
+                out = Some(t.first_style().fill.clone());
+            }
+        });
+        out.unwrap()
+    }
+    // The North wedge, black when drawn, takes the light Brand swatch, and a redraw sets its label black.
+    let mut wedges = vec![];
+    for c in node(&s, g).children().unwrap().iter().filter(|c| c.extras().series_index == Some(0)) {
+        c.walk(&mut |m| {
+            if matches!(m.kind, NodeKind::Path { .. }) {
+                wedges.push(m.id.0);
+            }
+        });
+    }
+    assert!(!wedges.is_empty());
+    s.execute("paint.setFill", &json!({"ids": wedges, "swatch": "Brand"})).unwrap();
+    s.execute("graph.setData", &json!({"id": g.0, "csv": csv})).unwrap();
+    assert_eq!(label(&s, g, "North"), Paint::solid(Color::BLACK), "black on the light wedge");
+    assert_eq!(label(&s, g, "South"), Paint::solid(Color::BLACK));
+    copy(&mut s, &[g]);
+
+    for (cmd, choice, north) in [
+        ("edit.pasteWithoutFormatting", "merge", Color::WHITE),
+        ("edit.paste", "merge", Color::WHITE),
+        ("edit.pasteWithoutFormatting", "add", Color::BLACK),
+        ("edit.paste", "add", Color::BLACK),
+    ] {
+        new_doc(&mut s);
+        s.execute("swatch.new", &json!({"name": "Brand", "color": "#202020", "global": true})).unwrap();
+        let p = ids_of(&s.execute(cmd, &json!({"swatchConflict": choice})).unwrap())[0];
+        assert_eq!(label(&s, p, "North"), Paint::solid(north), "{cmd} {choice}");
+        assert_eq!(label(&s, p, "South"), Paint::solid(Color::BLACK), "{cmd} {choice}");
+        s.execute("graph.setData", &json!({"id": p.0, "csv": csv})).unwrap();
+        assert_eq!(label(&s, p, "North"), Paint::solid(north), "{cmd} {choice}: as a redraw sets it");
+    }
+
+    // A copy of the pie in the opacity mask of a rectangle follows the same way.
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let r = rect(&mut s, 10.0, 10.0, 300.0, 300.0);
+    let art = {
+        let d = doc_mut(&mut s);
+        let pie = d.node(g).unwrap().clone();
+        d.reid(&pie)
+    };
+    doc_mut(&mut s).node_mut(r).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+    copy(&mut s, &[r]);
+    new_doc(&mut s);
+    s.execute("swatch.new", &json!({"name": "Brand", "color": "#202020", "global": true})).unwrap();
+    let p = ids_of(&s.execute("edit.paste", &json!({"swatchConflict": "merge"})).unwrap())[0];
+    let mask = node(&s, p).extras().mask.as_deref().unwrap().art.clone();
+    let mut north = None;
+    mask.walk(&mut |n| {
+        if let NodeKind::Text(t) = &n.kind
+            && t.plain_text() == "North"
+        {
+            north = Some(t.first_style().fill.clone());
+        }
+    });
+    assert_eq!(north, Some(Paint::solid(Color::WHITE)), "in an opacity mask");
+}
+
+/// A pie in the art of a symbol or a pattern that a paste brings in follows the document's swatch as a pasted pie does:
+/// with Merge, its legend label in the wedge that turned dark is white, and pasting again uses the symbol or pattern the
+/// first paste added. With Add the label stays black.
+#[test]
+fn pie_legend_labels_in_a_pasted_symbol_or_pattern_follow_wedges_that_take_the_documents_swatch() {
+    let csv = ",North,South\nP,1,1";
+    /// A pie with Legends in Wedges whose first wedge is filled with the global swatch "Brand", light yellow.
+    fn branded_pie(s: &mut Session, csv: &str) -> NodeId {
+        if doc(s).swatch("Brand").is_none() {
+            s.execute("swatch.new", &json!({"name": "Brand", "color": "#ffff66", "global": true})).unwrap();
+        }
+        let g = id_of(&s.execute("graph.create", &json!({"type": "pie", "x": 50, "y": 50, "width": 200, "height": 200, "csv": csv})).unwrap());
+        s.execute("graph.setType", &json!({"id": g.0, "pieLegend": "wedges"})).unwrap();
+        let mut wedges = vec![];
+        for c in node(s, g).children().unwrap().iter().filter(|c| c.extras().series_index == Some(0)) {
+            c.walk(&mut |m| {
+                if matches!(m.kind, NodeKind::Path { .. }) {
+                    wedges.push(m.id.0);
+                }
+            });
+        }
+        assert!(!wedges.is_empty());
+        s.execute("paint.setFill", &json!({"ids": wedges, "swatch": "Brand"})).unwrap();
+        s.execute("graph.setData", &json!({"id": g.0, "csv": csv})).unwrap();
+        g
+    }
+    /// The fill of the legend label that says `name` in `art`.
+    fn label_in(art: &[std::sync::Arc<Node>], name: &str) -> Paint {
+        let mut out = None;
+        for a in art {
+            a.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind
+                    && t.plain_text() == name
+                {
+                    out = Some(t.first_style().fill.clone());
+                }
+            });
+        }
+        out.unwrap()
+    }
+    let symbol_art = |s: &Session| vec![doc(s).symbols.iter().find(|x| x.name == "Chart").unwrap().art.clone()];
+    let pattern_art = |s: &Session| doc(s).pattern("Chart").unwrap().art.clone();
+
+    let mut s = session();
+    let g = branded_pie(&mut s, csv);
+    sel(&mut s, &[g]);
+    let instance = id_of(&s.execute("symbol.new", &json!({"name": "Chart"})).unwrap());
+    assert_eq!(label_in(&symbol_art(&s), "North"), Paint::solid(Color::BLACK), "black on the light wedge");
+    copy(&mut s, &[instance]);
+    for (choice, north) in [("merge", Color::WHITE), ("add", Color::BLACK)] {
+        new_doc(&mut s);
+        s.execute("swatch.new", &json!({"name": "Brand", "color": "#202020", "global": true})).unwrap();
+        s.execute("edit.paste", &json!({"swatchConflict": choice})).unwrap();
+        assert_eq!(label_in(&symbol_art(&s), "North"), Paint::solid(north), "symbol {choice}");
+        assert_eq!(label_in(&symbol_art(&s), "South"), Paint::solid(Color::BLACK), "symbol {choice}");
+        // Pasting again uses the symbol the first paste added.
+        s.execute("edit.paste", &json!({"swatchConflict": choice})).unwrap();
+        let names: Vec<&str> = doc(&s).symbols.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["Chart"], "symbol {choice}");
+    }
+
+    let mut s = session();
+    let g = branded_pie(&mut s, csv);
+    s.execute("object.pattern.make", &json!({"name": "Chart", "edit": false, "ids": [g.0]})).unwrap();
+    assert_eq!(label_in(&pattern_art(&s), "North"), Paint::solid(Color::BLACK), "black on the light wedge");
+    let r = rect(&mut s, 300.0, 300.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"ids": [r.0], "swatch": "Chart"})).unwrap();
+    copy(&mut s, &[r]);
+    for (choice, north) in [("merge", Color::WHITE), ("add", Color::BLACK)] {
+        new_doc(&mut s);
+        s.execute("swatch.new", &json!({"name": "Brand", "color": "#202020", "global": true})).unwrap();
+        s.execute("edit.paste", &json!({"swatchConflict": choice})).unwrap();
+        assert_eq!(label_in(&pattern_art(&s), "North"), Paint::solid(north), "pattern {choice}");
+        assert_eq!(label_in(&pattern_art(&s), "South"), Paint::solid(Color::BLACK), "pattern {choice}");
+        // Pasting again uses the pattern the first paste added.
+        s.execute("edit.paste", &json!({"swatchConflict": choice})).unwrap();
+        let names: Vec<&str> = doc(&s).patterns.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["Chart"], "pattern {choice}");
+    }
 }
 
 /// A two-line legend label in a narrow dark wedge, whose text sits off the wedge's middle line, stays white when its graph
@@ -1032,6 +1192,68 @@ fn a_repainted_wedge_sets_its_label_color_when_pasted_without_formatting() {
     let pasted = labels(&s, p);
     s.execute("graph.setData", &json!({"id": p.0, "csv": csv})).unwrap();
     assert_eq!(pasted, labels(&s, p), "copied as {before:?}");
+}
+
+/// Wedges linked to a global swatch that the destination document gives a dark color, merged on Paste without
+/// Formatting, give their legend labels white characters, as a redraw does; added under a new name, they keep the
+/// copied light color and black labels.
+#[test]
+fn wedges_merged_into_a_dark_swatch_give_white_labels_when_pasted_without_formatting() {
+    let csv = ",North,South\nP,1,1";
+    fn labels(s: &Session, id: NodeId) -> Vec<(String, Paint)> {
+        let mut out = vec![];
+        node(s, id).walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind
+                && ["North", "South"].contains(&t.plain_text().as_str())
+            {
+                out.push((t.plain_text(), t.first_style().fill.clone()));
+            }
+        });
+        out
+    }
+    let both = |c: Color| vec![("North".to_string(), Paint::solid(c)), ("South".to_string(), Paint::solid(c))];
+    for (conflict, expected) in [("merge", Color::WHITE), ("add", Color::BLACK)] {
+        let mut s = session();
+        let g = id_of(&s.execute("graph.create", &json!({"type": "pie", "x": 50, "y": 50, "width": 200, "height": 200, "csv": csv})).unwrap());
+        s.execute("graph.setType", &json!({"id": g.0, "pieLegend": "wedges"})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#ffffff", "global": true})).unwrap();
+        let mut wedges = vec![];
+        node(&s, g).walk(&mut |m| {
+            if let NodeKind::Path { .. } = m.kind {
+                wedges.push(m.id.0);
+            }
+        });
+        s.execute("paint.setFill", &json!({"ids": wedges, "swatch": "Ink"})).unwrap();
+        s.execute("graph.setData", &json!({"id": g.0, "csv": csv})).unwrap();
+        assert_eq!(labels(&s, g), both(Color::BLACK), "light wedges have black labels");
+        copy(&mut s, &[g]);
+        new_doc(&mut s);
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#000000", "global": true})).unwrap();
+        let p = ids_of(&s.execute("edit.pasteWithoutFormatting", &json!({"swatchConflict": conflict})).unwrap())[0];
+        let pasted = labels(&s, p);
+        assert_eq!(pasted, both(expected), "{conflict}");
+        s.execute("graph.setData", &json!({"id": p.0, "csv": csv})).unwrap();
+        assert_eq!(pasted, labels(&s, p), "{conflict}: as a redraw sets them");
+    }
+}
+
+/// An object linked to a graphic style and to a swatch merged with the document's keeps its graphic style link when
+/// pasted without formatting, and its color shows the document's swatch.
+#[test]
+fn a_merged_swatch_keeps_graphic_style_links_when_pasted_without_formatting() {
+    let mut s = session();
+    let r = swatched_rect(&mut s, "Ink", "#ffffff");
+    sel(&mut s, &[r]);
+    s.execute("graphicStyle.new", &json!({"name": "Sun"})).unwrap();
+    copy(&mut s, &[r]);
+    new_doc(&mut s);
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#000000", "global": true})).unwrap();
+    let v = s.execute("edit.pasteWithoutFormatting", &json!({})).unwrap();
+    assert_eq!(v["merged"], 1);
+    let p = ids_of(&v)[0];
+    let style = node(&s, p).extras().graphic_style.and_then(|id| doc(&s).graphic_style_by_id(id)).map(|g| g.name.clone());
+    assert_eq!(style.as_deref(), Some("Sun"));
+    assert_eq!(fill(&s, p), linked(hex("#000000"), "Ink", 1.0));
 }
 
 /// When one pie's wedge of a series is repainted and another pie's wedge of that series is not, each pasted legend label
@@ -1555,6 +1777,72 @@ fn clipboard_svg_carries_its_own_patterns() {
     assert!(svg.contains("<pattern"), "{svg}");
 }
 
+/// The number in `attr="…"` of the first `<tag …>` of `svg`, and its unit suffix.
+fn svg_length<'a>(svg: &'a str, tag: &str, attr: &str) -> (f64, &'a str) {
+    let el = &svg[svg.find(&format!("<{tag} ")).unwrap_or_else(|| panic!("no <{tag}> in {svg}"))..];
+    let el = &el[..el.find('>').unwrap()];
+    let v = &el[el.find(&format!(" {attr}=\"")).unwrap_or_else(|| panic!("no {attr} on {el}")) + attr.len() + 3..];
+    let v = &v[..v.find('"').unwrap()];
+    let end = v.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).unwrap_or(v.len());
+    (v[..end].parse().unwrap(), &v[end..])
+}
+
+/// Millimeters per user unit of the root, as SVG readers that treat unitless lengths as CSS
+/// pixels (96 per inch) scale the `viewBox` to the root `width`, and the `viewBox` width.
+fn mm_per_user_unit(svg: &str) -> (f64, f64) {
+    let (w, unit) = svg_length(svg, "svg", "width");
+    let mm = match unit {
+        "" | "px" => w * 25.4 / 96.0,
+        "pt" => w * 25.4 / 72.0,
+        "pc" => w * 25.4 / 6.0,
+        "in" => w * 25.4,
+        "cm" => w * 10.0,
+        "mm" => w,
+        u => panic!("unit {u}"),
+    };
+    let vb = &svg[svg.find("viewBox=\"").unwrap() + 9..];
+    let vb_w: f64 = vb[..vb.find('"').unwrap()].split(' ').nth(2).unwrap().parse().unwrap();
+    (mm / vb_w, vb_w)
+}
+
+#[test]
+fn clipboard_svg_keeps_a_millimeter_documents_size() {
+    let mut s = session();
+    s.execute("document.setUnits", &json!({"units": "millimeters"})).unwrap();
+    let dot = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    sel(&mut s, &[dot]);
+    s.execute("object.pattern.make", &json!({"name": "Dots", "width": 20, "height": 20})).unwrap();
+    s.execute("object.pattern.done", &json!({})).unwrap();
+    // 20 mm square, its tile 20 pt.
+    let side = 20.0 * 72.0 / 25.4;
+    let r = rect(&mut s, 20.0, 20.0, side, side);
+    s.execute("paint.setFill", &json!({"ids": [r.0], "swatch": "Dots"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [r.0], "none": true})).unwrap();
+    copy(&mut s, &[r]);
+    new_doc(&mut s);
+    let svg = s.clipboard_svg().unwrap();
+    let (scale, art_w) = mm_per_user_unit(&svg);
+    assert!((art_w * scale - 20.0).abs() < 1e-3, "the square reads as {} mm: {svg}", art_w * scale);
+    let (tile, _) = svg_length(&svg, "pattern", "width");
+    assert!((tile * scale - 20.0 * 25.4 / 72.0).abs() < 1e-3, "the tile reads as {} mm: {svg}", tile * scale);
+
+    // VectorCraft reads it back at the same size.
+    let mut t = session();
+    t.execute("clipboard.importSvg", &json!({"svg": svg, "center": [200, 150]})).unwrap();
+    t.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let st = t.doc().unwrap();
+    let b = st.doc.bounds_of(&st.selection.in_paint_order(&st.doc), false).unwrap();
+    assert!((b.width() - side).abs() < 1e-3 && (b.height() - side).abs() < 1e-3, "{b:?}");
+}
+
+#[test]
+fn clipboard_svg_of_a_points_document_stays_one_pixel_per_point() {
+    let mut s = session();
+    let r = rect(&mut s, 20.0, 20.0, 100.0, 80.0);
+    copy(&mut s, &[r]);
+    assert_eq!(svg_length(&s.clipboard_svg().unwrap(), "svg", "width").1, "");
+}
+
 #[test]
 fn a_failed_batch_puts_the_clipboard_back() {
     let mut s = session();
@@ -1646,6 +1934,51 @@ fn front_and_back_beside_a_compound_paths_member_go_beside_the_compound_path() {
     sel(&mut s, &[before[0]]);
     let path = ids_of(&s.execute("edit.pasteInFront", &json!({})).unwrap());
     assert_eq!(members(&s), [before[0], path[0], before[1]]);
+}
+
+/// The ids of `n`, its members and its opacity-mask art, in depth.
+fn ids_in(n: &Node, out: &mut Vec<NodeId>) {
+    out.push(n.id);
+    n.children().into_iter().flatten().for_each(|c| ids_in(c, out));
+    if let Some(m) = n.extras().mask.as_deref() {
+        ids_in(&m.art, out);
+    }
+}
+
+#[test]
+fn a_copied_member_of_a_compound_path_pastes_with_its_transparency_and_opacity_mask() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    let b = rect(&mut s, 10.0, 0.0, 40.0, 40.0);
+    sel(&mut s, &[a, b]);
+    let c = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let art = rect(&mut s, 5.0, 5.0, 20.0, 20.0);
+    sel(&mut s, &[c, art]);
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("transparency.setOpacityMask", &json!({"ids": [c.0], "invert": true})).unwrap();
+    let set = json!({"ids": [c.0], "opacity": 30, "blend": "screen", "isolate": true, "knockout": "on"});
+    s.execute("object.setProps", &set).unwrap();
+    let member = node(&s, c).children().unwrap()[0].id;
+    copy(&mut s, &[member]);
+    s.execute("edit.paste", &json!({})).unwrap();
+    let pasted = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(pasted.len(), 1);
+    let p = node(&s, pasted[0]);
+    assert!(matches!(p.kind, NodeKind::Path { .. }), "the member pastes as a path");
+    assert!((p.opacity - 0.3).abs() < 1e-6, "opacity {}", p.opacity);
+    assert_eq!(p.blend, vectorcraft_color::BlendMode::Screen);
+    assert!(p.isolate, "Isolate Blending");
+    assert_eq!(p.knockout, vectorcraft_doc::Knockout::On, "Knockout Group");
+    let m = p.extras().mask.as_deref().expect("the pasted path has the compound path's opacity mask");
+    assert!(m.invert, "Invert Mask comes along");
+    assert_ne!(m.art.id, art, "the pasted mask art has an id of its own");
+    // Every id in the document, mask art included, is used once.
+    let mut ids = vec![];
+    doc(&s).layers.iter().for_each(|l| ids_in(l, &mut ids));
+    let count = ids.len();
+    ids.sort_by_key(|i| i.0);
+    ids.dedup();
+    assert_eq!(ids.len(), count, "ids are unique");
 }
 
 #[test]

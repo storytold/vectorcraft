@@ -8,23 +8,32 @@
 //! An effect whose manifest declares `"paintOutput": true` returns painted pieces instead
 //! ([`apply_painted`], [`crate::painted`]): each is drawn by itself with paints of its own.
 //!
+//! Besides geometry, or instead of it, an effect that returns geometry may return an [`Overlay`]:
+//! lines the canvas shows above the artwork and nothing else draws. The canvas shows those of the
+//! runs drawing made, from the cache ([`cached`]), and never runs a plug-in for them.
+//!
 //! Drawing evaluates effects often (every frame, hit tests, bounds), so results are cached by
 //! plug-in installation, parameters, input geometry and paints: the plug-in runs again only when
 //! one of them changes. Failures are cached too (the geometry is then drawn unchanged) and
 //! reported by [`last_error`]. The swatches and patterns a painted result names are checked
 //! against the document each time it is used. While a document is drawn on screen, its first view
-//! shares a time budget and stages without a result are deferred ([`crate::deferred`]).
+//! shares a time budget and stages without a result are deferred ([`crate::deferred`]). The cache
+//! starts over when it holds a few hundred results. Past overlays of a few million points in all,
+//! it lets the oldest results with an overlay go and keeps the others ([`cache_generation`] tells
+//! when it changes).
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use craft_geom::{FillRule, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document};
-use vectorcraft_geom::{FillRule, PathData, Rect};
 
 use crate::deferred::{Allowance, Reason, Stage};
-use crate::objects::{decode, output_geometry, paint_lists};
+use crate::objects::{declined, decode_value, output_geometry, paint_lists};
+pub use crate::overlay::Overlay;
 use crate::painted::{self, Piece, Scope};
 use crate::{Error, Kind, Limits, Result, registry};
 
@@ -40,6 +49,10 @@ const CACHE_SIZE: usize = 512;
 /// 50 MB). A plug-in can return far more than it was given, so a count of results alone let a few
 /// hundred small inputs keep gigabytes. A result past a quarter of this isn't kept.
 const CACHE_ANCHORS: usize = 1 << 20;
+
+/// Overlay points the cached results hold in all: four overlays as large as one may be. Past them,
+/// the oldest results with an overlay go, and results without one stay ([`Cache::keep`]).
+const CACHE_POINTS: usize = 4 * crate::overlay::MAX_POINTS;
 
 /// The plug-in id of effect id `id` (`plugin.<id>`).
 pub fn plugin_id(effect_id: &str) -> Option<&str> {
@@ -121,6 +134,19 @@ struct Key {
 }
 
 impl Key {
+    /// The key of a run of `plugin` with its resolved `params` on `path` (whose reference box is
+    /// `bounds`), given the paints `given`.
+    fn of(plugin: &crate::Plugin, params: &Value, given: &Given, path: &PathData, (bounds, rule): (Rect, FillRule)) -> Self {
+        Key {
+            serial: plugin.serial(),
+            params: params.to_string(),
+            paints: json!([given.fills, given.strokes, given.item]).to_string(),
+            bounds: [bounds.x0, bounds.y0, bounds.x1, bounds.y1].map(f64::to_bits),
+            rule,
+            path: path.clone(),
+        }
+    }
+
     fn hash64(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (self.serial, &self.params, &self.paints, self.bounds, self.rule).hash(&mut h);
@@ -136,11 +162,11 @@ impl Key {
     }
 }
 
-/// What one run of a live effect gave: geometry, or the painted pieces of an effect that declares
-/// `paintOutput` ([`crate::painted`]).
+/// What one run of a live effect gave: geometry and the overlay shown with it, or the painted
+/// pieces of an effect that declares `paintOutput` ([`crate::painted`]).
 #[derive(Clone, Debug, PartialEq)]
 enum Out {
-    Path(PathData),
+    Path { path: PathData, overlay: Option<Arc<Overlay>> },
     Pieces(Arc<Vec<Piece>>),
 }
 
@@ -148,21 +174,99 @@ impl Out {
     /// The geometry: the path, or every piece's path in order.
     fn geometry(&self) -> PathData {
         match self {
-            Out::Path(p) => p.clone(),
+            Out::Path { path, .. } => path.clone(),
             Out::Pieces(pieces) => PathData::new(pieces.iter().flat_map(|p| p.path.subpaths.iter().cloned()).collect()),
+        }
+    }
+
+    /// The points of its overlay ([`CACHE_POINTS`]).
+    fn points(&self) -> usize {
+        match self {
+            Out::Path { overlay: Some(o), .. } => o.points(),
+            _ => 0,
         }
     }
 }
 
+/// What drawing made of an object's geometry with a live effect, as the cache keeps it
+/// ([`cached`]): its geometry, and the overlay the effect showed with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ran {
+    pub path: PathData,
+    pub overlay: Option<Arc<Overlay>>,
+}
+
 #[derive(Default)]
 struct Cache {
-    /// Each result, or why the run gave none ([`Reason::Timeout`] or [`Reason::Failed`]).
-    entries: HashMap<u64, (Key, std::result::Result<Out, Reason>)>,
+    /// Each result, or why the run gave none ([`Reason::Timeout`] or [`Reason::Failed`]), and
+    /// when it was kept ([`Cache::kept`]).
+    entries: HashMap<u64, (Key, std::result::Result<Out, Reason>, u64)>,
     /// The anchors of the entries' inputs and results ([`CACHE_ANCHORS`]).
     anchors: usize,
+    /// The points of the entries' overlays ([`CACHE_POINTS`]).
+    points: usize,
+    /// Counts the entries kept: the oldest overlays go first.
+    kept: u64,
+}
+
+impl Cache {
+    /// The entry of `key` (whose hash is `h`).
+    fn get(&self, h: u64, key: &Key) -> Option<std::result::Result<Out, Reason>> {
+        self.entries.get(&h).filter(|(k, ..)| k == key).map(|(_, out, _)| out.clone())
+    }
+
+    /// Keeps `out` under `key` (whose hash is `h`), an entry of `size` units ([`weight`]), in place
+    /// of what the key held. The cache first starts over when it holds [`CACHE_SIZE`] entries or
+    /// `out` would take their units past [`CACHE_ANCHORS`]. When `out`'s overlay would take their
+    /// points past `max_points`, the oldest entries with an overlay go until it fits: a large
+    /// overlay doesn't make every other effect run again.
+    fn keep(&mut self, h: u64, key: Key, out: std::result::Result<Out, Reason>, size: usize, max_points: usize) {
+        let points = out.as_ref().map_or(0, Out::points);
+        self.remove(h);
+        if self.entries.len() >= CACHE_SIZE || self.anchors + size > CACHE_ANCHORS {
+            *self = Cache { kept: self.kept, ..Cache::default() };
+        }
+        if self.points.saturating_add(points) > max_points {
+            let mut shown: Vec<(u64, u64)> = self
+                .entries
+                .iter()
+                .filter(|(_, (_, out, _))| out.as_ref().is_ok_and(|o| o.points() > 0))
+                .map(|(&h, (.., kept))| (*kept, h))
+                .collect();
+            shown.sort_unstable();
+            for (_, h) in shown {
+                if self.points.saturating_add(points) <= max_points {
+                    break;
+                }
+                self.remove(h);
+            }
+        }
+        self.kept += 1;
+        self.entries.insert(h, (key, out, self.kept));
+        self.anchors += size;
+        self.points = self.points.saturating_add(points);
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Lets the entry under hash `h` go, with its units and points.
+    fn remove(&mut self, h: u64) {
+        if let Some((old, old_out, _)) = self.entries.remove(&h) {
+            self.anchors = self.anchors.saturating_sub(weight(&old, old_out.as_ref().ok()));
+            self.points = self.points.saturating_sub(old_out.as_ref().map_or(0, Out::points));
+        }
+    }
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+/// Counts the entries the cache has kept ([`cache_generation`]).
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Changes whenever the cache keeps a result, or starts over: what [`cached`] didn't find may be
+/// there now.
+pub fn cache_generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
 
 /// Cache units a path takes: its anchors, and one for each subpath's own allocation.
 fn anchors(p: &PathData) -> usize {
@@ -175,7 +279,7 @@ fn anchors(p: &PathData) -> usize {
 fn weight(key: &Key, out: Option<&Out>) -> usize {
     let out = match out {
         None => 0,
-        Some(Out::Path(p)) => anchors(p),
+        Some(Out::Path { path, .. }) => anchors(path),
         Some(Out::Pieces(pieces)) => pieces.iter().map(|p| anchors(&p.path) + 1).sum::<usize>() + painted::paint_count(pieces),
     };
     anchors(&key.path) + out + (key.params.len() + key.paints.len()) / 50 + 1
@@ -386,23 +490,9 @@ fn evaluate(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: FillR
     };
     let resolved = Value::Object(resolved);
     let given = paints.given();
-    let key = Key {
-        serial: plugin.serial(),
-        params: resolved.to_string(),
-        paints: json!([given.fills, given.strokes, given.item]).to_string(),
-        bounds: [bounds.x0, bounds.y0, bounds.x1, bounds.y1].map(f64::to_bits),
-        rule,
-        path: path.clone(),
-    };
+    let key = Key::of(&plugin, &resolved, &given, path, (bounds, rule));
     let h = key.hash64();
-    let cached = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .and_then(|c| c.entries.get(&h))
-        .filter(|(k, _)| *k == key)
-        .map(|(_, out)| out.clone());
-    match cached {
+    match lookup(h, &key) {
         // A result from the cache counts as a run that gave it.
         Some(Ok(o)) => {
             if let Some(v) = &view {
@@ -464,16 +554,34 @@ fn evaluate(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: FillR
     if size > CACHE_ANCHORS / 4 {
         return out.ok().map(|o| (plugin, o));
     }
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = cache.get_or_insert_with(Cache::default);
-    if cache.entries.len() >= CACHE_SIZE || cache.anchors + size > CACHE_ANCHORS {
-        *cache = Cache::default();
-    }
-    if let Some((old, old_out)) = cache.entries.insert(h, (key, out.clone())) {
-        cache.anchors = cache.anchors.saturating_sub(weight(&old, old_out.as_ref().ok()));
-    }
-    cache.anchors += size;
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Cache::default).keep(h, key, out.clone(), size, CACHE_POINTS);
     out.ok().map(|o| (plugin, o))
+}
+
+/// The cache's entry of `key` (whose hash is `h`).
+fn lookup(h: u64, key: &Key) -> Option<std::result::Result<Out, Reason>> {
+    CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()?.get(h, key)
+}
+
+/// What drawing made of `path` with live-effect plug-in `id` (the run [`apply`] used), from the
+/// cache alone: this never runs the plug-in, and leaves a document view's deferred stages
+/// ([`crate::deferred`]) as they are. One that isn't installed, isn't an effect, refuses `params`,
+/// failed or is skipped in Safe Mode leaves the geometry as it is and shows nothing, and a painted
+/// effect's result gives its pieces' geometry and shows nothing. `None` when it hasn't run on these
+/// inputs, or the cache has let the result go since.
+pub fn cached(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: FillRule, paints: Paints) -> Option<Ran> {
+    let unchanged = || Ran { path: path.clone(), overlay: None };
+    if crate::safe_mode::active() {
+        return Some(unchanged());
+    }
+    let Some(plugin) = registry::get(id).filter(|p| p.manifest().kind == Kind::Effect) else { return Some(unchanged()) };
+    let Ok(resolved) = plugin.manifest().resolve_params(params) else { return Some(unchanged()) };
+    let key = Key::of(&plugin, &Value::Object(resolved), &paints.given(), path, (bounds, rule));
+    Some(match lookup(key.hash64(), &key)? {
+        Ok(Out::Path { path, overlay }) => Ran { path, overlay },
+        Ok(pieces) => Ran { path: pieces.geometry(), overlay: None },
+        Err(_) => unchanged(),
+    })
 }
 
 /// One run of `plugin` on `path` (reference box and fill rule `(bounds, rule)`), with the object's
@@ -503,16 +611,32 @@ fn run(
     tests::RUNS_STARTED.with(|n| n.set(n.get() + 1));
     let output = plugin.run_limited(&input, &params, &limits)?;
     if plugin.manifest().paint_output {
-        return Ok(Out::Pieces(Arc::new(painted::decode(&output, scope, rule)?)));
+        let looks = plugin.manifest().appearance_output.then(painted::effect_check);
+        return Ok(Out::Pieces(Arc::new(painted::decode_with(&output, scope, rule, looks)?)));
     }
-    Ok(Out::Path(output_geometry(decode(&output)?)))
+    read(&output, path, plugin.manifest().api)
+}
+
+/// The output of a live effect at API level `api`: `{"objects": [...], "overlay"?: …}`, or an
+/// overlay alone, which leaves the geometry (`input`) as it is ([`Overlay::from_output`]).
+fn read(bytes: &[u8], input: &PathData, api: u32) -> Result<Out> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| Error::Output(format!("not JSON: {e}")))?;
+    if let Some(e) = declined(&v) {
+        return Err(e);
+    }
+    let overlay = Overlay::from_output(&v, api)?.map(Arc::new);
+    let path = match (v.get("objects").filter(|o| !o.is_null()), &overlay) {
+        (None, Some(_)) => input.clone(),
+        _ => output_geometry(decode_value(&v)?),
+    };
+    Ok(Out::Path { path, overlay })
 }
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Point, SubPath};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{FillLayer, StrokeLayer};
-    use vectorcraft_geom::{Point, SubPath};
 
     use super::*;
 
@@ -713,12 +837,16 @@ mod tests {
         let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::safe_mode::set_active(None);
         const ID: &str = "test.effect.deferfailed";
-        // Runs to its instruction budget.
+        // Runs to its instruction budget: 100,000 instructions, not the default 50 million and 4,000
+        // per byte of input. The view's budget is measured in real time, and a run that the view's
+        // budget cuts short is deferred for time, not as failed.
         let src = crate::wat::spinning(&crate::wat::manifest(ID, "effect", "{}"), 1_000_000_000, r#"{"objects":[]}"#);
-        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
+        let limits = Limits { fuel_base: 100_000, fuel_per_byte: 0, ..Limits::default() };
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), limits).unwrap()).unwrap();
         let view = crate::deferred::Deferrals::with_clock(stepping(1));
         assert!(!view.view(|| drawn(ID, &line(2), 0)));
-        assert!(last_error(ID).is_some());
+        let e = last_error(ID).unwrap_or_default();
+        assert!(e.contains("instruction budget"), "{e}");
         assert!(!view.view(|| drawn("test.effect.notinstalled", &line(2), 1)));
         let reasons = |v: &crate::deferred::Deferrals| v.list().iter().map(|d| d.reason).collect::<Vec<_>>();
         assert_eq!(reasons(&view), [Reason::Failed, Reason::Missing]);
@@ -807,7 +935,7 @@ mod tests {
         crate::safe_mode::set_active(None);
         let dir = std::env::temp_dir().join(format!("vc-effect-overlap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(crate::safe_mode::begin_launch(&dir), None);
+        assert_eq!(crate::safe_mode::begin_launch(&dir), []);
         let marker = || {
             let files = std::fs::read_dir(&dir).unwrap().filter_map(|e| Some(e.ok()?.path()));
             let json = files.filter(|p| p.extension().is_some_and(|x| x == "json")).collect::<Vec<_>>();
@@ -816,8 +944,8 @@ mod tests {
         };
         let src = crate::wat::returning(&crate::wat::manifest("test.effect.overlap", "effect", "{}"), r#"{"objects":[]}"#);
         let plugin = registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
-        let named = Some(crate::safe_mode::Item::of(&plugin));
-        assert_eq!(marker(), None);
+        let named = vec![crate::safe_mode::Item::of(&plugin)];
+        assert_eq!(marker(), []);
 
         assert!(begin_run(&plugin), "the first run is guarded");
         assert!(begin_run(&plugin), "a run that starts while the first is running is guarded");
@@ -829,13 +957,89 @@ mod tests {
         end_run(plugin.serial(), true);
         assert_eq!(marker(), named, "the third run is still running");
         end_run(plugin.serial(), false);
-        assert_eq!(marker(), None, "no run is running");
+        assert_eq!(marker(), [], "no run is running");
         assert!(!begin_run(&plugin), "later runs aren't guarded");
-        assert_eq!(marker(), None);
+        assert_eq!(marker(), []);
 
         crate::safe_mode::end_launch();
         crate::safe_mode::forget_previous();
         registry::remove("test.effect.overlap");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The key of a test entry, told apart by `serial`.
+    fn cache_key(serial: u64) -> Key {
+        Key { serial, params: String::new(), paints: String::new(), bounds: [0; 4], rule: FillRule::NonZero, path: PathData::default() }
+    }
+
+    /// A result that shows an overlay of `points` points (none for 0).
+    fn showing(points: usize) -> std::result::Result<Out, Reason> {
+        let line = crate::overlay::Line { color: [0; 4], width: 0.0, points: vec![[0.0, 0.0]; points] };
+        let overlay = (points > 0).then(|| Arc::new(Overlay { lines: vec![line] }));
+        Ok(Out::Path { path: PathData::default(), overlay })
+    }
+
+    /// The cached overlays hold at most so many points: a result whose overlay would take them
+    /// further lets the oldest overlays go, a result kept again under its key gives back the points
+    /// of the one it replaces, and each result kept changes the generation.
+    #[test]
+    fn the_cache_holds_overlays_of_so_many_points() {
+        let mut cache = Cache::default();
+        cache.keep(1, cache_key(1), showing(60), 1, 100);
+        cache.keep(2, cache_key(2), showing(30), 1, 100);
+        assert_eq!((cache.entries.len(), cache.points), (2, 90));
+        cache.keep(3, cache_key(3), showing(20), 1, 100);
+        assert_eq!((cache.entries.len(), cache.points), (2, 50), "past 100 points the oldest overlay goes");
+        assert!(cache.get(1, &cache_key(1)).is_none() && cache.get(2, &cache_key(2)).is_some() && cache.get(3, &cache_key(3)).is_some());
+        cache.keep(3, cache_key(3), showing(5), 1, 100);
+        assert_eq!((cache.entries.len(), cache.points), (2, 35), "the same key kept again");
+        let before = cache_generation();
+        cache.keep(4, cache_key(4), Err(Reason::Failed), 1, 100);
+        assert_eq!(cache.points, 35, "a failed run holds no points");
+        assert!(cache_generation() > before);
+    }
+
+    /// Results as large as an overlay may be, one more than the cache holds, let only the oldest
+    /// overlays go: results without an overlay stay, so their effects don't run again on every
+    /// frame (#3807's review).
+    #[test]
+    fn the_largest_overlays_let_only_overlays_go() {
+        let mut cache = Cache::default();
+        cache.keep(0, cache_key(0), showing(0), 1, CACHE_POINTS);
+        let fit = CACHE_POINTS / crate::overlay::MAX_POINTS;
+        let last = fit as u64 + 1;
+        for i in 1..=last {
+            cache.keep(i, cache_key(i), showing(crate::overlay::MAX_POINTS), 1, CACHE_POINTS);
+        }
+        assert!(cache.get(0, &cache_key(0)).is_some(), "the result without an overlay stays");
+        assert!(cache.get(1, &cache_key(1)).is_none(), "the oldest overlay went");
+        let newer: Vec<u64> = (2..=last).collect();
+        assert!(!newer.is_empty(), "more than one overlay of the largest size fits");
+        assert!(newer.iter().all(|&i| cache.get(i, &cache_key(i)).is_some()), "the newer ones stay");
+        assert!(cache.points <= CACHE_POINTS);
+    }
+
+    /// Looking an effect's result up for the canvas leaves a document view as it is: it runs no
+    /// plug-in, and defers no stage, not even one whose plug-in is missing.
+    #[test]
+    fn a_cached_lookup_runs_nothing_and_defers_nothing() {
+        let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::safe_mode::set_active(None);
+        const ID: &str = "test.effect.cachedlookup";
+        let manifest = format!(r#"{{"id":"{ID}","name":"Test","version":"1","kind":"effect","params":{{}}}}"#);
+        registry::install_bytes(&wat::parse_str(crate::wat::returning(&manifest, r#"{"objects":[]}"#)).unwrap()).unwrap();
+        let view = crate::deferred::Deferrals::with_clock(Arc::new(|| Some(0)));
+        let at = Stage { object: 3, effect: 0, item: None };
+        let path = line(4);
+        let b = path.bounds().unwrap_or_default();
+        let runs = RUNS_STARTED.with(std::cell::Cell::get);
+        let looked = view.view(|| {
+            [ID, "test.effect.cachedlookup.missing"]
+                .map(|id| cached(id, &json!({}), &path, b, FillRule::NonZero, Paints { at: Some(at), ..Paints::default() }).map(|r| r.path))
+        });
+        assert_eq!(looked, [None, Some(path.clone())], "not run yet; a missing plug-in leaves the geometry");
+        assert_eq!(RUNS_STARTED.with(std::cell::Cell::get), runs, "no run");
+        assert!(view.list().is_empty(), "nothing deferred");
+        registry::remove(ID);
     }
 }

@@ -132,20 +132,20 @@ fn artboards_are_added_and_duplicated_on_a_side() {
     let src = board(&s, 0);
     let before = undo(&s);
     assert_eq!(s.execute("artboard.new", &json!({"beside": 0, "side": "bottom"})).unwrap()["index"], 1);
-    assert_eq!(board(&s, 1), src + vectorcraft_geom::Vec2::new(0.0, src.height() + 20.0), "same size, 20 pt below");
+    assert_eq!(board(&s, 1), src + craft_geom::Vec2::new(0.0, src.height() + 20.0), "same size, 20 pt below");
     assert_eq!(undo(&s), before + 1, "one undo step");
     assert!(!s.doc().unwrap().doc.artboard_has_art(board(&s, 1)), "the new artboard is empty");
     s.execute("artboard.new", &json!({"beside": 0, "side": "left"})).unwrap();
-    assert_eq!(board(&s, 2), src + vectorcraft_geom::Vec2::new(-(src.width() + 20.0), 0.0));
+    assert_eq!(board(&s, 2), src + craft_geom::Vec2::new(-(src.width() + 20.0), 0.0));
     s.execute("artboard.new", &json!({"side": "top"})).unwrap();
-    assert_eq!(board(&s, 3), board(&s, 2) + vectorcraft_geom::Vec2::new(0.0, -(src.height() + 20.0)), "by default beside the last");
+    assert_eq!(board(&s, 3), board(&s, 2) + craft_geom::Vec2::new(0.0, -(src.height() + 20.0)), "by default beside the last");
     s.execute("artboard.new", &json!({"side": "top", "beside": null, "x": null})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
 
     let before = undo(&s);
     let out = s.execute("artboard.duplicate", &json!({"index": 0, "side": "right", "art": true})).unwrap();
     assert_eq!(out["index"], 4);
-    let dv = vectorcraft_geom::Vec2::new(src.width() + 20.0, 0.0);
+    let dv = craft_geom::Vec2::new(src.width() + 20.0, 0.0);
     assert_eq!(board(&s, 4), src + dv, "the copy sits 20 pt right of the artboard it copies");
     let copies: Vec<NodeId> = out["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
     assert_eq!(copies.len(), 1);
@@ -264,6 +264,52 @@ fn a_color_with_an_alpha_part_is_refused() {
     s.execute("document.export", &json!({"format": "gif", "matte": "#ff0000"})).unwrap();
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute("object.rasterize", &json!({"ppi": 72, "background": "#ff0000"})).unwrap();
+}
+
+/// A color param with a component too large to store (past `f32::MAX`, which would be stored as an
+/// infinity) is refused and changes nothing, in every form a color is given in: CMYK, `[r, g, b]`,
+/// Gray, Lab and a color object. The ends of each range still set the color.
+#[test]
+fn a_color_with_a_component_too_large_to_store_is_refused() {
+    let mut s = session();
+    let id = rect(&mut s);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for bad in [
+        json!({"c": f64::MAX, "m": 0, "y": 0, "k": 0}),
+        json!({"c": 0, "m": 0, "y": 0, "k": 1e308}),
+        json!([1e300, 0, 0]),
+        json!([0, 0, -1e300]),
+        json!({"gray": 1e300}),
+        json!({"l": 1e300, "a": 0, "b": 0}),
+        json!({"l": 50, "a": 0, "b": -1e300}),
+        json!({"model": "rgb", "r": 1e300, "g": 0, "b": 0}),
+        json!({"model": "cmyk", "c": 0, "m": 1e300, "y": 0, "k": 0}),
+    ] {
+        for (cmd, p) in [
+            ("artboard.setProps", json!({"index": 0, "color": bad})),
+            ("artboard.new", json!({"color": bad})),
+            ("paint.setFill", json!({"ids": [id.0], "color": bad})),
+            ("paint.setStroke", json!({"ids": [id.0], "color": bad})),
+            ("swatch.new", json!({"name": "Far", "color": bad})),
+            ("swatch.new", json!({"colors": ["#00ff00", bad]})),
+            ("text.create", json!({"x": 10, "y": 10, "text": "a", "color": bad})),
+        ] {
+            assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
+        }
+    }
+    assert_eq!(*s.doc().unwrap().doc, *before, "a color too large to store changes nothing");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "and records no undo step");
+    let fill = |s: &Session| node(s, id).appearance.fill_paint().color();
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(fill(&s), Some(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": [1, 0, 0]})).unwrap();
+    assert_eq!(fill(&s).map(|c| c.to_hex()).as_deref(), Some("#ff0000"));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"gray": 100}})).unwrap();
+    assert_eq!(fill(&s), Some(Color::gray(1.0)));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"l": 100, "a": -128, "b": 127}})).unwrap();
+    assert_eq!(fill(&s), Some(Color::lab(100.0, -128.0, 127.0)));
 }
 
 /// The native format writes an artboard's background color and reads it back. An artboard without
@@ -473,6 +519,37 @@ fn duplicate_artboard_copies_its_art() {
     s.set_tool_options(Some("artboard"), json!({"moveArt": false}).as_object().unwrap());
     assert_eq!(s.execute("artboard.duplicate", &json!({})).unwrap()["ids"], json!([]));
     assert_eq!(ids(&s.execute("artboard.duplicate", &json!({"index": 0, "art": true})).unwrap()["ids"]).len(), 1);
+}
+
+#[test]
+fn duplicate_artboard_and_alt_drag_copy_artwork_larger_than_artboard() {
+    let mut s = session();
+    // Default artboard is 800x600 at (0, 0).
+    // An oversized background (900x700 centered at (400, 300), hanging 50pt off all 4 edges, #4479).
+    let bg = s.execute("shape.rectangle", &json!({"x": -50, "y": -50, "width": 900, "height": 700})).unwrap();
+    let bg_id = bg["id"].as_u64().unwrap();
+    // An oversized banner across the artboard with overhang (900x100 at x: -50, y: 100).
+    let banner = s.execute("shape.rectangle", &json!({"x": -50, "y": 100, "width": 900, "height": 100})).unwrap();
+    let banner_id = banner["id"].as_u64().unwrap();
+
+    // 1. Menu duplication (artboard.duplicate with art: true).
+    let dup = s.execute("artboard.duplicate", &json!({"index": 0, "art": true})).unwrap();
+    let dup_copies = ids(&dup["ids"]);
+    assert_eq!(dup_copies.len(), 2, "copies both oversized background and banner artwork: {dup_copies:?}");
+    assert!(!dup_copies.contains(&bg_id) && !dup_copies.contains(&banner_id));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // 2. Alt-drag with Artboard tool (artboard.move with copy: true and moveArt: true).
+    let alt_drag = s.execute("artboard.move", &json!({"index": 0, "dx": 1000, "dy": 0, "copy": true, "moveArt": true})).unwrap();
+    let alt_copies = ids(&alt_drag["moved"]);
+    assert_eq!(alt_copies.len(), 2, "Alt-drag copies both oversized background and banner artwork: {alt_copies:?}");
+    assert!(!alt_copies.contains(&bg_id) && !alt_copies.contains(&banner_id));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // 3. Move artboard with Artboard tool / command (artboard.move with moveArt: true): the move
+    // takes the overhanging art the copy takes (#1295).
+    let moved = s.execute("artboard.move", &json!({"index": 0, "dx": 200, "dy": 100, "moveArt": true})).unwrap();
+    assert_eq!(ids(&moved["moved"]), vec![bg_id, banner_id], "the move takes the overhanging artwork");
 }
 
 /// New Artboard and Artboard Options trim the name they are given, as the Artboards panel's rename
@@ -967,6 +1044,21 @@ fn a_locked_artboard_protects_the_art_on_it() {
     assert!(!tile.is_empty() && !tile.contains(&a), "{tile:?}");
 }
 
+/// Art on a locked artboard stays unselected when `select.add` adds it after another object.
+#[test]
+fn art_on_a_locked_artboard_added_after_another_object_stays_unselected() {
+    let mut s = session();
+    let a = rect(&mut s);
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 200, "height": 200})).unwrap();
+    let b = NodeId(s.execute("shape.rectangle", &json!({"x": 1010, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    for id in [a, b] {
+        s.execute("select.add", &json!({"ids": [id.0]})).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().selection.objects, [a]);
+}
+
 /// New art on a locked artboard stays selected and editable until the selection leaves it: a
 /// second Pen click goes on the path the first one started, and pasted art moves. Once another
 /// object is clicked, a click, a marquee, `select.set` and Select All pass over that art. Undo, in
@@ -1041,6 +1133,30 @@ fn new_art_on_a_locked_artboard_stays_editable_until_the_selection_leaves_it() {
     s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
     assert_eq!(left(&s, pasted[0]), 1160.0);
     batches_and_isolation_keep_new_art_protected(&mut s, pasted);
+}
+
+/// A compound path pasted onto a locked artboard takes a path through node.move while it is still
+/// selected, and is refused as a destination once the selection leaves it out.
+#[test]
+fn node_move_into_new_compound_path_on_a_locked_artboard() {
+    let mut s = session();
+    let p = rect(&mut s);
+    let q = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 200, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    let c = NodeId(s.execute("shape.rectangle", &json!({"x": 300, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let e = NodeId(s.execute("shape.rectangle", &json!({"x": 340, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [c.0, e.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 400, "height": 400})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
+    let pasted = ids(&s.execute("edit.paste", &json!({"center": [1200, 200]})).unwrap()["ids"]);
+    assert_eq!(pasted.len(), 2);
+    let compound = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>(), [compound], "the new compound path is selected");
+    s.execute("node.move", &json!({"id": p.0, "parent": compound, "index": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(p), Some(NodeId(compound)), "new art takes the path");
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("node.move", &json!({"id": q.0, "parent": compound, "index": 0})).is_err(), "no longer new art");
+    assert_ne!(s.doc().unwrap().doc.parent_of(q), Some(NodeId(compound)));
 }
 
 /// The batch, isolation and group cases of [`new_art_on_a_locked_artboard_stays_editable_until_the_selection_leaves_it`],
@@ -1135,7 +1251,7 @@ fn locked_art_session(on: bool) -> Session {
 }
 
 /// The bounds of every object in the document, and how many objects the clipboard holds.
-fn art_and_clipboard(s: &Session) -> (Vec<Option<vectorcraft_geom::Rect>>, usize) {
+fn art_and_clipboard(s: &Session) -> (Vec<Option<craft_geom::Rect>>, usize) {
     let mut art = vec![];
     for layer in &s.doc().unwrap().doc.layers {
         layer.walk(&mut |n| {
@@ -2288,8 +2404,8 @@ fn delete_empty_artboards_check_matches_measuring_after_varied_changes() {
 /// [`Document::any_artboard_without_art`] answers as asking [`Document::artboard_has_art`] of each.
 #[test]
 fn empty_artboard_checks_match_the_visual_bounds_on_varied_strokes() {
+    use craft_geom::Rect;
     use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
-    use vectorcraft_geom::Rect;
     let mut seed: u64 = 0xa27b_0a2d_e6b7;
     let mut next = |n: u64| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

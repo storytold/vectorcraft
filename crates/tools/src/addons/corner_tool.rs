@@ -10,11 +10,11 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use craft_geom::corners::Corner;
+use craft_geom::shapes::CornerKind;
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveCorners, NodeId, NodeKind};
-use vectorcraft_geom::corners::Corner;
-use vectorcraft_geom::shapes::CornerKind;
-use vectorcraft_geom::{Affine, Point, Rect};
 
 use crate::builder::HIGHLIGHT_RED;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -380,6 +380,16 @@ impl Tool for CornerTool {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn check_option(&self, key: &str, v: &Value) -> Result<(), String> {
+        use crate::option_check as c;
+        match key {
+            "radius" => c::number(key, v, 0.0, MAX_RADIUS),
+            "kind" if serde_json::from_value::<CornerKind>(v.clone()).is_ok() => Ok(()),
+            "kind" => Err("`kind` must be one of `round`, `invertedRound`, `chamfer`".into()),
+            _ => Err(c::unknown(key)),
         }
     }
 }

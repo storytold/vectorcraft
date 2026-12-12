@@ -1,9 +1,9 @@
 //! SVG import units: physical lengths keep their printed size, pixels and user units map 1:1 to
 //! points, and the document's units follow the file's.
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, Node, NodeKind, Unit};
-use vectorcraft_geom::Rect;
-use vectorcraft_svg::import;
+use vectorcraft_svg::{ExportOptions, SizeUnit, export, import};
 
 fn art(d: &Document) -> Vec<&Node> {
     let mut v = Vec::new();
@@ -129,4 +129,240 @@ fn absolute_lengths_in_a_pixel_document_keep_their_size() {
     let n = art(&d)[0];
     assert!(close_rect(n.geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 72.0, 720.0 / 25.4)), "{:?}", n.geometric_bounds());
     assert!(close(n.appearance.stroke_width(), 2.0));
+}
+
+/// A document opened from an SVG sized in points exports its size in points again, so a browser
+/// does not show it at 75 % (#11605). A document in points that no file sized writes bare numbers.
+#[test]
+fn a_point_sized_svg_exports_in_points_again() {
+    let src =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="216pt" height="172.8pt" viewBox="0 0 216 172.8"><rect width="10" height="10"/></svg>"#;
+    let d = import(src).unwrap();
+    assert_eq!((d.units, d.svg_size_in_points), (Unit::Points, true));
+    let out = export(&d, &ExportOptions::default());
+    assert!(out.contains(r#"width="216pt" height="172.8pt""#), "{out}");
+    let again = import(&out).unwrap();
+    assert_eq!(again.units, Unit::Points);
+    assert!(close_rect(again.artboards[0].rect, d.artboards[0].rect), "{:?}", again.artboards[0].rect);
+    // An explicit unit still wins over the file's.
+    let px = export(&d, &ExportOptions { units: Some(SizeUnit::Px), ..ExportOptions::default() });
+    assert!(px.contains(r#"width="216" height="172.8""#), "{px}");
+    // Switched to Pixels it writes bare numbers.
+    let mut pixels = d.clone();
+    pixels.units = Unit::Pixels;
+    let out = export(&pixels, &ExportOptions::default());
+    assert!(out.contains(r#"width="216" height="172.8""#), "{out}");
+    // Switched to Inches it writes inches, not points.
+    let mut inches = d.clone();
+    inches.units = Unit::Inches;
+    let out = export(&inches, &ExportOptions::default());
+    assert!(out.contains(r#"width="3in" height="2.4in""#), "{out}");
+
+    // The root width decides: a point height alone does not, a point width with a bare height does.
+    let d = import(r#"<svg xmlns="http://www.w3.org/2000/svg" width="216" height="100pt"/>"#).unwrap();
+    assert!(!d.svg_size_in_points);
+    assert!(!export(&d, &ExportOptions::default()).contains(r#"pt""#));
+    let d = import(r#"<svg xmlns="http://www.w3.org/2000/svg" width="216pt" height="100"/>"#).unwrap();
+    assert!(d.svg_size_in_points);
+    let out = export(&d, &ExportOptions::default());
+    assert!(out.contains(r#"width="216pt""#) && out.contains(r#"pt" viewBox"#), "{out}");
+
+    let mut fresh = Document::new(216.0, 172.8);
+    fresh.units = Unit::Points;
+    let out = export(&fresh, &ExportOptions::default());
+    assert!(out.contains(r#"width="216" height="172.8""#), "{out}");
+    for w in ["216", "216px"] {
+        let d = import(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="100"/>"#)).unwrap();
+        assert!(!d.svg_size_in_points, "{w}");
+        assert!(export(&d, &ExportOptions::default()).contains(r#"width="216" height="100""#), "{w}");
+    }
+    // A millimeter SVG switched to Points was not sized in points: bare numbers.
+    let mut mm = import(r#"<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="30mm"/>"#).unwrap();
+    assert!(!mm.svg_size_in_points);
+    mm.units = Unit::Points;
+    let out = export(&mm, &ExportOptions::default());
+    assert!(!out.contains(r#"pt""#) && !out.contains(r#"mm""#), "{out}");
+}
+
+#[test]
+fn export_physical_units_writes_unit_suffixes() {
+    // Millimeters (#864 / G11: avoid 75% scale in external tools like LightBurn, LaserGRBL, Inkscape)
+    let mut d = Document::new(50.0 * 72.0 / 25.4, 30.0 * 72.0 / 25.4);
+    d.units = Unit::Millimeters;
+    let s = export(&d, &ExportOptions::default());
+    assert!(s.contains("width=\"50mm\" height=\"30mm\""), "{s}");
+    assert!(s.contains("viewBox=\"0 0 141.732 85.039\""), "{s}");
+
+    // Inches
+    let mut d = Document::new(8.5 * 72.0, 11.0 * 72.0);
+    d.units = Unit::Inches;
+    let s = export(&d, &ExportOptions::default());
+    assert!(s.contains("width=\"8.5in\" height=\"11in\""), "{s}");
+    assert!(s.contains("viewBox=\"0 0 612 792\""), "{s}");
+
+    // Centimeters
+    let mut d = Document::new(5.0 * 72.0 / 2.54, 3.0 * 72.0 / 2.54);
+    d.units = Unit::Centimeters;
+    let s = export(&d, &ExportOptions::default());
+    assert!(s.contains("width=\"5cm\" height=\"3cm\""), "{s}");
+
+    // Picas
+    let mut d = Document::new(10.0 * 12.0, 20.0 * 12.0);
+    d.units = Unit::Picas;
+    let s = export(&d, &ExportOptions::default());
+    assert!(s.contains("width=\"10pc\" height=\"20pc\""), "{s}");
+
+    // Points and pixels remain unitless
+    let mut d = Document::new(100.0, 200.0);
+    d.units = Unit::Points;
+    let s = export(&d, &ExportOptions::default());
+    assert!(s.contains("width=\"100\" height=\"200\""), "{s}");
+
+    d.units = Unit::Pixels;
+    let s = export(&d, &ExportOptions::default());
+    assert!(s.contains("width=\"100\" height=\"200\""), "{s}");
+
+    // Responsive export omits width and height even with physical units
+    d.units = Unit::Millimeters;
+    let s = export(&d, &ExportOptions { responsive: true, ..Default::default() });
+    assert!(!s.contains("width="), "{s}");
+    assert!(!s.contains("height="), "{s}");
+
+    // Non-zero small dimensions do not round to zero
+    let mut d = Document::new(0.001 * 72.0 / 25.4, 0.002 * 72.0 / 25.4);
+    d.units = Unit::Millimeters;
+    let s = export(&d, &ExportOptions::default());
+    assert!(s.contains("width=\"0.001mm\" height=\"0.002mm\""), "{s}");
+
+    // Extreme small dimension below 8 decimal places preserves non-zero width and viewBox
+    let mut d = Document::new(1e-9 * 72.0 / 25.4, 1e-9 * 72.0 / 25.4);
+    d.units = Unit::Millimeters;
+    let s = export(&d, &ExportOptions::default());
+    assert!(!s.contains("width=\"0mm\""), "{s}");
+    assert!(!s.contains("viewBox=\"0 0 0 0\""), "{s}");
+
+    // Re-importing preserved physical units
+    let back = import(&s).unwrap();
+    assert_eq!(back.units, Unit::Millimeters);
+
+    // A small positive size in pixels keeps a nonzero width and height, with the document unit
+    // and with Pixels chosen in the SVG options
+    for (w, h) in [(0.0004, 0.0002), (1e-17, 2e-17), (5.1e-17, 1e-17), (5.1e-15, 4.9e-15)] {
+        let mut d = Document::new(w, h);
+        d.units = Unit::Pixels;
+        for opts in [ExportOptions::default(), ExportOptions { units: Some(SizeUnit::Px), ..Default::default() }] {
+            let s = export(&d, &opts);
+            let num = |name: &str| -> f64 { root_attr(&s, name).and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("{name}: {s}")) };
+            let view: Vec<f64> = root_attr(&s, "viewBox").unwrap_or_default().split(' ').filter_map(|v| v.parse().ok()).collect();
+            for (got, want) in [(num("width"), w), (num("height"), h), (view[2], w), (view[3], h)] {
+                assert!((got - want).abs() <= want * 1e-3, "{got} for {want}: {s}");
+            }
+        }
+    }
+}
+
+/// The value of attribute `name` on `svg`'s root element.
+fn root_attr<'a>(svg: &'a str, name: &str) -> Option<&'a str> {
+    let start = svg.find("<svg")?;
+    let tag = svg[start..].split('>').next()?;
+    tag.split(&format!(" {name}=\"")).nth(1)?.split('"').next()
+}
+
+/// The `width` of `svg`'s root as a length in points, read by the SVG and CSS absolute units
+/// (96 px per inch). `None` when it has no unit an SVG reader takes as physical.
+fn root_width_in_points(svg: &str) -> Option<f64> {
+    let start = svg.find("<svg")?;
+    let w = svg[start..].split("width=\"").nth(1)?.split('"').next()?;
+    let (points_per_unit, number) = [("mm", 72.0 / 25.4), ("cm", 72.0 / 2.54), ("in", 72.0), ("pc", 12.0), ("pt", 1.0)]
+        .into_iter()
+        .find_map(|(suffix, pt)| w.strip_suffix(suffix).map(|v| (pt, v)))?;
+    number.parse::<f64>().ok().map(|v| v * points_per_unit)
+}
+
+#[test]
+fn root_sizes_keep_their_written_digits_through_an_explicit_unit_export() {
+    // 172.8 has no exact single-precision value: read at that precision it exports as 172.800007pt.
+    let pt = ExportOptions { units: Some(SizeUnit::Pt), ..Default::default() };
+    let d = import(r#"<svg xmlns="http://www.w3.org/2000/svg" width="345.6pt" height="172.8pt" viewBox="0 0 460.8 230.4"/>"#).unwrap();
+    let s = export(&d, &pt);
+    assert_eq!((root_attr(&s, "width"), root_attr(&s, "height")), (Some("345.6pt"), Some("172.8pt")), "{s}");
+    // The other ways the root gives its size: millimeters, centimeters, bare numbers, the viewBox
+    // alone, a percentage of it, and one side with the other from the viewBox's aspect ratio.
+    let mm = ExportOptions { units: Some(SizeUnit::Mm), ..Default::default() };
+    let cm = ExportOptions { units: Some(SizeUnit::Cm), ..Default::default() };
+    let cases = [
+        (r#"width="123.4mm" height="56.7mm""#, &mm, "123.4mm", "56.7mm"),
+        (r#"width="12.34cm" height="5.67cm""#, &cm, "12.34cm", "5.67cm"),
+        (r#"width="172.8" height="100.1""#, &pt, "172.8pt", "100.1pt"),
+        (r#"viewBox="0 0 172.8 100.1""#, &pt, "172.8pt", "100.1pt"),
+        (r#"width="50%" height="100%" viewBox="0 0 345.6 100.1""#, &pt, "172.8pt", "100.1pt"),
+        (r#"width="172.8" viewBox="0 0 345.6 200.2""#, &pt, "172.8pt", "100.1pt"),
+        (r#"height="100.1" viewBox="0 0 345.6 200.2""#, &pt, "172.8pt", "100.1pt"),
+        (r#"width="oops" height="100.1" viewBox="0 0 345.6 200.2""#, &pt, "172.8pt", "100.1pt"),
+        (r#"width="2.4in" height="14.4pc""#, &pt, "172.8pt", "172.8pt"),
+    ];
+    for (attrs, opts, w, h) in cases {
+        let d = import(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" {attrs}/>"#)).unwrap();
+        let s = export(&d, opts);
+        assert_eq!((root_attr(&s, "width"), root_attr(&s, "height")), (Some(w), Some(h)), "{attrs}: {s}");
+    }
+    // A size in font-relative units still opens at the size usvg resolves (12 px per em).
+    let d = import(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10em" height="5em"/>"#).unwrap();
+    assert_eq!(d.artboards[0].rect, Rect::new(0.0, 0.0, 120.0, 60.0));
+    // The missing side follows the viewBox's aspect ratio.
+    let d = import(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10em" viewBox="0 0 100 50"/>"#).unwrap();
+    assert_eq!(d.artboards[0].rect, Rect::new(0.0, 0.0, 120.0, 60.0));
+    // Each side is read on its own: the other keeps its written digits.
+    let d = import(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10em" height="100.1"/>"#).unwrap();
+    assert_eq!(d.artboards[0].rect, Rect::new(0.0, 0.0, 120.0, 100.1));
+    // A percentage side without a viewBox leaves both sides sized from the art.
+    let d = import(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100.00001" height="100%"><rect width="100" height="100"/></svg>"#).unwrap();
+    assert_eq!(d.artboards[0].rect, Rect::new(0.0, 0.0, 100.0, 100.0));
+    // A missing or malformed side without a viewBox also sizes both sides from the art.
+    for attrs in [r#"width="100.00001""#, r#"height="100.00001""#, r#"width="100.00001" height="oops""#] {
+        let d = import(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" {attrs}><rect width="100" height="100"/></svg>"#)).unwrap();
+        assert_eq!(d.artboards[0].rect, Rect::new(0.0, 0.0, 100.0, 100.0), "{attrs}");
+    }
+    // A viewBox whose width vanishes next to its origin also leaves the size to the art.
+    let d = import(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="1e20 0 100.00001 100.00001"><rect width="100" height="100"/></svg>"#).unwrap();
+    assert_eq!(d.artboards[0].rect, Rect::new(0.0, 0.0, 100.0, 100.0));
+    // So does a viewBox whose origin overflows single precision.
+    let d =
+        import(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="1e100 0 100.00001 100.00001"><rect width="100" height="100"/></svg>"#).unwrap();
+    assert_eq!(d.artboards[0].rect, Rect::new(0.0, 0.0, 100.0, 100.0));
+}
+
+#[test]
+fn root_viewbox_validation_preserves_art_derived_sizes() {
+    // Valid rectangles keep their written precision. Rejected or malformed viewBoxes leave
+    // both dimensions sized from the art, even when one attribute is close to that size.
+    let cases = [
+        ("0 0 100.00001 100.00001", 100.00001, 100.00001),
+        ("0 0 3.4028234663852886e38 100.00001", 100.0, 100.0),
+        ("0 0 100.00001 3.4028234663852886e38", 100.0, 100.0),
+        ("-1.7014117331926443e38 0 3.4028234663852886e38 100.00001", 100.0, 100.0),
+        ("0 -1.7014117331926443e38 100.00001 3.4028234663852886e38", 100.0, 100.0),
+        ("0 0 0 100.00001", 100.0, 100.0),
+        ("0 0 100.00001 -1", 100.0, 100.0),
+        ("invalid", 100.0, 100.0),
+    ];
+    for (view_box, width, height) in cases {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{view_box}"><rect width="100" height="100"/></svg>"#);
+        let d = import(&svg).unwrap();
+        assert_eq!(d.artboards[0].rect, Rect::new(0.0, 0.0, width, height), "{view_box}");
+    }
+}
+
+#[test]
+fn every_physical_document_unit_exports_its_printed_size() {
+    // 100 inches by 50: feet, yards, meters, Q and Ha have no SVG unit of their own.
+    for unit in [Unit::Feet, Unit::FeetInches, Unit::Yards, Unit::Meters, Unit::Q, Unit::Ha, Unit::Inches, Unit::Millimeters] {
+        let mut d = Document::new(7200.0, 3600.0);
+        d.units = unit;
+        let s = export(&d, &ExportOptions::default());
+        let width = root_width_in_points(&s).unwrap_or_else(|| panic!("{unit:?}: no physical width in {s}"));
+        assert!((width - 7200.0).abs() < 0.01, "{unit:?}: {width} pt in {s}");
+        let back = import(&s).unwrap();
+        assert!(close_rect(back.artboards[0].rect, d.artboards[0].rect), "{unit:?}: {:?}", back.artboards[0].rect);
+    }
 }

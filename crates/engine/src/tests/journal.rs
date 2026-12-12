@@ -173,7 +173,7 @@ fn fit_steps_take_the_batchs_artboard_and_actions_leave_out_their_index() {
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 610, "height": 30})).unwrap();
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
     let boards = |s: &Session| s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect::<Vec<_>>();
-    let (was, art) = (boards(&s), vectorcraft_geom::Rect::new(10.0, 10.0, 620.0, 40.0));
+    let (was, art) = (boards(&s), craft_geom::Rect::new(10.0, 10.0, 620.0, 40.0));
     let step = |command: &str, params: Value| json!({"command": command, "params": params});
     s.execute("command.batch", &json!({"artboard": 9, "commands": [step("artboard.fitToArt", json!({}))]})).unwrap();
     assert_eq!(boards(&s), [was[0], was[1], art], "artboard 3, the last one, for a batch's artboard past it");
@@ -193,7 +193,7 @@ fn fit_steps_take_the_batchs_artboard_and_actions_leave_out_their_index() {
 }
 
 /// A document of three artboards with art of its own on each → its artboards before any fit.
-fn three_artboards_with_art(s: &mut Session) -> Vec<vectorcraft_geom::Rect> {
+fn three_artboards_with_art(s: &mut Session) -> Vec<craft_geom::Rect> {
     s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 3, "created": null})).unwrap();
     for (x, h) in [(10, 30), (130, 20), (250, 40)] {
         s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": h})).unwrap();
@@ -205,8 +205,8 @@ fn three_artboards_with_art(s: &mut Session) -> Vec<vectorcraft_geom::Rect> {
 }
 
 /// The artboards of [`three_artboards_with_art`], each fitted to its art.
-fn three_fitted_artboards() -> [vectorcraft_geom::Rect; 3] {
-    let rect = vectorcraft_geom::Rect::new;
+fn three_fitted_artboards() -> [craft_geom::Rect; 3] {
+    let rect = craft_geom::Rect::new;
     [rect(10.0, 10.0, 30.0, 40.0), rect(130.0, 10.0, 150.0, 30.0), rect(250.0, 10.0, 270.0, 50.0)]
 }
 
@@ -392,6 +392,30 @@ fn a_save_in_a_batch_records_its_date_and_replays_it() {
     let action = s.journal_for_action(0);
     assert_eq!(action[1].1["commands"][1]["params"], json!({ "path": path }));
     assert_eq!(action[1].1["commands"][0], steps[0]);
+}
+
+/// A batch with `fileAccess: false` refuses a step that writes a file and rolls back, its journal
+/// entry keeps the flag (a replay and an action run as confined), and a value other than a bool is
+/// refused before any step runs.
+#[test]
+fn a_batch_without_file_access_writes_no_file_and_journals_it() {
+    let dir = vectorcraft_testkit::TempDir::new("journal-batch-nofiles");
+    let path = dir.join("a.vectorcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let rect = json!({"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 50, "height": 40}});
+    let save = json!({"command": "document.save", "params": {"path": path}});
+    let nodes = s.doc().unwrap().doc.node_count();
+    assert!(s.execute("command.batch", &json!({"commands": [rect, save], "fileAccess": false})).is_err());
+    assert!(!dir.join("a.vectorcraft").exists(), "no file is written");
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes, "the batch rolls back");
+    let e = s.execute("command.batch", &json!({"commands": [rect], "fileAccess": "no"})).unwrap_err();
+    assert!(e.to_string().contains("fileAccess"), "{e}");
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes, "a bad value runs no step");
+    s.execute("command.batch", &json!({"commands": [rect], "fileAccess": false})).unwrap();
+    let (id, p) = s.journal.last().unwrap().clone();
+    assert_eq!((id.as_str(), &p["fileAccess"]), ("command.batch", &json!(false)));
+    assert_eq!(s.journal_for_action(0).last().unwrap().1["fileAccess"], json!(false));
 }
 
 #[test]
@@ -829,6 +853,190 @@ fn canceling_undo_groups_in_two_documents_drops_the_edits_of_both_from_the_journ
     assert_eq!(ids.last(), Some(&"edit.undoGroup.end"));
 }
 
+/// Exit Symbol Editing Mode with nothing changed takes back the entering step, which puts back an older snapshot, so
+/// it advances `rollbacks`; leaving after an edit adds a step and leaves it as it is.
+#[test]
+fn leaving_symbol_editing_advances_rollbacks_only_when_taking_back_the_entering_step() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    for edited in [false, true] {
+        let rollbacks = s.doc().unwrap().rollbacks;
+        s.execute("symbol.edit", &json!({})).unwrap();
+        if edited {
+            s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        }
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+        if edited {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "leaving after an edit keeps the rollback count");
+        } else {
+            assert!(s.doc().unwrap().rollbacks > rollbacks, "taking back the entering step advances the rollback count");
+        }
+    }
+}
+
+/// Discard Empty Type advances `rollbacks` when it takes back the step that made the empty text, which frees the
+/// text's node ID; when it removes the text as a new step instead, it leaves the count as it is.
+#[test]
+fn discard_empty_type_advances_rollbacks_only_when_taking_back_the_step_that_made_the_text() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 10, "y": 40, "text": ""})).unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    s.execute("text.discardEmpty", &json!({"id": made["id"]})).unwrap();
+    assert!(s.doc().unwrap().rollbacks > rollbacks, "taking back the step that made the text advances the rollback count");
+    let kept = s.execute("text.create", &json!({"x": 10, "y": 80, "text": ""})).unwrap();
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    s.execute("text.discardEmpty", &json!({"id": kept["id"]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(NodeId(kept["id"].as_u64().unwrap())).is_none(), "the empty text is removed");
+    assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "removing the text as a new step keeps the rollback count");
+}
+
+/// A command that panics after changing a document advances that document's `rollbacks` when the document is put
+/// back; one that panics before changing it leaves the count as it is.
+#[test]
+fn a_panicking_command_advances_rollbacks_only_when_it_changed_the_document() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = NodeId(s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap()["id"].as_u64().unwrap());
+    for changed in [false, true] {
+        let rollbacks = s.doc().unwrap().rollbacks;
+        let r = s.run_guarded("test.panic", |s| {
+            if changed {
+                let st = s.doc_mut()?;
+                std::sync::Arc::make_mut(&mut st.doc).remove(a)?;
+            }
+            s.run_nested(|_| panic!("boom"))
+        });
+        assert!(matches!(r, Err(EngineError::Internal { .. })), "the panic is returned as an internal error");
+        if changed {
+            assert!(s.doc().unwrap().rollbacks > rollbacks, "putting back the changed document advances the rollback count");
+        } else {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "a panic before any change keeps the rollback count");
+        }
+    }
+}
+
+/// Canceling an interaction whose preview changed the document advances `rollbacks`; canceling one that changed
+/// nothing leaves it as it is.
+#[test]
+fn interaction_cancellation_advances_rollbacks_only_when_restoring() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for previewed in [true, false] {
+        let rollbacks = s.doc().unwrap().rollbacks;
+        s.begin_interaction("Rectangle").unwrap();
+        if previewed {
+            s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap();
+        }
+        s.cancel_interaction().unwrap();
+        if previewed {
+            assert!(s.doc().unwrap().rollbacks > rollbacks, "a canceled preview advances the rollback count");
+        } else {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "a cancel with no preview keeps the rollback count");
+        }
+    }
+}
+
+/// A preview advances `rollbacks` when it discards earlier art and frees its node IDs, whether it
+/// succeeds or fails. A failed preview also advances it when it discards an earlier document change
+/// without freeing IDs. A successful preview that draws the earlier art again also advances the count.
+#[test]
+fn a_preview_that_discards_earlier_art_and_frees_its_ids_advances_rollbacks() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    assert!(s.preview("unknown.command", &json!({})).is_err(), "an unknown preview command returns an error");
+    assert!(s.doc().unwrap().rollbacks > rollbacks, "a failed preview after a drawn preview advances the rollback count");
+    s.cancel_interaction().unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    s.begin_interaction("Rectangle").unwrap();
+    assert!(s.preview("unknown.command", &json!({})).is_err(), "an unknown preview command returns an error");
+    assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "a failed preview with nothing previewed keeps the rollback count");
+    s.cancel_interaction().unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    s.preview("shape.rectangle", &rect_step(30)["params"]).unwrap();
+    assert_eq!(s.doc().unwrap().rollbacks, rollbacks + 1, "a preview that replaces earlier drawn art advances the rollback count");
+    s.cancel_interaction().unwrap();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    let starting_doc = s.doc().unwrap().doc.clone();
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    s.preview("select.set", &json!({"ids": []})).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &starting_doc), "a selection-only preview leaves the starting document Arc");
+    assert_eq!(
+        s.doc().unwrap().rollbacks,
+        rollbacks + 1,
+        "a preview that leaves the starting document after a drawn preview advances the rollback count"
+    );
+    s.cancel_interaction().unwrap();
+    let kept = s.execute("shape.rectangle", &rect_step(5)["params"]).unwrap()["id"].clone();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    let starting_doc = s.doc().unwrap().doc.clone();
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    let steps = json!({"commands": [
+        {"command": "select.set", "params": {"ids": [kept]}},
+        {"command": "object.move", "params": {"dx": 5, "dy": 0}}
+    ]});
+    s.preview("command.batch", &steps).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &starting_doc), "the move changes the document");
+    assert_eq!(s.doc().unwrap().rollbacks, rollbacks + 1, "a preview that moves art instead of drawing it advances the rollback count");
+    s.cancel_interaction().unwrap();
+}
+
+/// A command run during a tool interaction sets the preview aside and can reuse the node IDs the
+/// preview allocated, so it advances `rollbacks`; with no IDs allocated by the preview it does not.
+#[test]
+fn a_command_outside_a_tool_interaction_advances_rollbacks_only_when_the_preview_allocated_ids() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.begin_interaction("Rectangle").unwrap();
+    // A tool interaction routes the command through outside_interaction.
+    s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+    let preview_id = s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap()["id"].clone();
+    let rollbacks = s.doc().unwrap().rollbacks;
+    let command_id = s.execute("shape.rectangle", &rect_step(30)["params"]).unwrap()["id"].clone();
+    assert_eq!(command_id, preview_id, "a command outside a tool interaction reuses the rectangle preview's node ID");
+    assert_eq!(s.doc().unwrap().rollbacks, rollbacks + 1, "setting aside a preview that allocated IDs advances the rollback count");
+    s.cancel_interaction().unwrap();
+
+    for previewed in [true, false] {
+        s.begin_interaction("Rectangle").unwrap();
+        s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+        if previewed {
+            s.preview("select.none", &json!({})).unwrap();
+        }
+        let rollbacks = s.doc().unwrap().rollbacks;
+        s.execute("shape.rectangle", &rect_step(50)["params"]).unwrap();
+        assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "a command with no preview IDs keeps the rollback count, previewed: {previewed}");
+        s.cancel_interaction().unwrap();
+    }
+}
+
+/// A preview that activates another document advances rollbacks in the document whose art it discards.
+#[test]
+fn a_preview_that_activates_another_document_advances_only_the_source_rollbacks() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let source_rollbacks = s.documents()[0].rollbacks;
+    let destination_rollbacks = s.documents()[1].rollbacks;
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    s.preview("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!(s.active_index(), Some(1), "the activation preview makes the destination document active");
+    assert!(s.documents()[0].rollbacks > source_rollbacks, "discarding the rectangle preview advances the source document's rollback count");
+    assert_eq!(s.documents()[1].rollbacks, destination_rollbacks, "the activation preview keeps the destination document's rollback count unchanged");
+}
+
 /// A cancel drops only the canceled groups' own entries from the journal: an edit made in another
 /// document while a group was open stays in that document and in the journal.
 #[test]
@@ -966,6 +1174,45 @@ fn canceling_an_undo_group_keeps_a_batchs_steps_in_other_documents() {
     assert_eq!(r.active_index(), s.active_index());
 }
 
+/// A batch step in the canceled group that leaves another document in front (switching to the
+/// grouped document measures its type again in its own composite font) is dropped from the batch's
+/// journal entry and replaced by that switch, so the edit made after the group replays in the
+/// document it was made in.
+#[test]
+fn canceling_an_undo_group_keeps_the_switch_of_a_dropped_batch_step() {
+    let mut s = Session::new();
+    let fonts = |size: i32| {
+        let parts = json!({"kanji": {"font": "Source Sans 3"}, "roman": {"font": "JetBrains Mono", "size": size}});
+        json!({"fonts": [{"name": "CF Undo Group", "parts": parts}]})
+    };
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("type.compositeFonts.set", &fonts(50)).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": "CF Undo Group"})).unwrap();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("type.compositeFonts.set", &fonts(75)).unwrap();
+    let objects = |s: &Session| s.documents().iter().map(|d| d.doc.node_count()).collect::<Vec<_>>();
+    let before = objects(&s);
+    let activate = |index: usize| json!({"command": "document.activate", "params": {"index": index}});
+    let steps = json!([rect_step(10), activate(0)]);
+    for (id, p) in [
+        ("document.activate", json!({"index": 0})),
+        ("edit.undoGroup.begin", json!({})),
+        ("shape.rectangle", rect_step(50)["params"].clone()),
+        ("document.activate", json!({"index": 1})),
+        ("command.batch", json!({ "commands": steps })),
+        ("edit.undoGroup.end", json!({"cancel": true})),
+        ("shape.rectangle", rect_step(30)["params"].clone()),
+    ] {
+        s.execute(id, &p).unwrap();
+    }
+    assert_eq!(objects(&s), vec![before[0] + 1, before[1] + 1]);
+    let (_, batch) = s.journal.iter().find(|(id, _)| id == "command.batch").unwrap();
+    assert_eq!(batch["commands"], json!([steps[0], activate(0)]));
+    let r = replayed(&s);
+    assert_eq!(documents(&r), documents(&s));
+    assert_eq!(r.active_index(), s.active_index());
+}
+
 /// The edits made in an undo group (a scrubbed numeric field, #400) are one undo step, journaled
 /// one by one; a cancelled group undoes them and leaves the journal as it was.
 #[test]
@@ -1072,6 +1319,25 @@ fn an_undo_group_begun_by_command_opens_in_each_document_created_before_its_end(
     assert!(s.execute("command.batch", &json!({ "commands": steps })).is_err());
     s.execute("file.new", &new).unwrap();
     assert!(s.doc().unwrap().undo_group.is_none());
+}
+
+/// Between `edit.undoGroup.begin` and `edit.undoGroup.end`, a document added outside a command (a
+/// template the app opens itself) opens an undo group with the begun group's name too: its edits are
+/// one undo step there.
+#[test]
+fn an_undo_group_begun_by_command_opens_in_a_document_added_outside_a_command() {
+    let mut s = Session::new();
+    let rect = json!({"x": 10, "y": 10, "width": 100, "height": 50});
+    let labels = |s: &Session| s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+    let objects = |s: &Session| s.doc().unwrap().doc.layers[0].children().map_or(0, |c| c.len());
+    s.execute("edit.undoGroup.begin", &json!({"label": "Job"})).unwrap();
+    s.add_document(vectorcraft_doc::Document::new(400.0, 300.0), None);
+    s.execute("shape.rectangle", &rect).unwrap();
+    s.execute("shape.ellipse", &rect).unwrap();
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    assert_eq!(labels(&s), ["Job"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(objects(&s), 0, "one undo takes back both edits");
 }
 
 /// Between `edit.undoGroup.begin` and `edit.undoGroup.end`, a command that creates a document and
@@ -1289,4 +1555,133 @@ fn a_failed_preview_is_not_journaled_at_commit() {
     assert!(s.preview("no.such.command", &json!({})).is_err());
     s.commit_interaction().unwrap();
     assert_eq!(s.journal.len(), journal);
+}
+
+/// `take_shape_drawn` is true once after a shape tool's drag is released, a shape command runs (alone
+/// or as a batch step), and false after a drag in progress, a canceled or failed one, a click (which
+/// opens the tool's dialog), other commands and saved steps that play.
+#[test]
+fn take_shape_drawn_follows_the_shapes_that_were_drawn() {
+    use vectorcraft_tools::{Action, PointerEvent, PointerKind};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    assert!(!s.take_shape_drawn(), "a new document draws no shape");
+    let v = crate::tooling::ViewInfo { smart_guides: false, ..Default::default() };
+    for (tool, kind) in [
+        ("rectangle", "Rectangle"),
+        ("roundedRectangle", "Rectangle"),
+        ("ellipse", "Ellipse"),
+        ("polygon", "Polygon"),
+        ("star", "Star"),
+        ("lineSegment", "Line"),
+    ] {
+        s.select_tool(tool, v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 120.0, 110.0), v).unwrap();
+        assert!(!s.take_shape_drawn(), "{tool}: a drag in progress");
+        s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 130.0), v).unwrap();
+        assert!(s.take_shape_drawn(), "{tool} ({kind}): the released drag");
+        assert!(!s.take_shape_drawn(), "{tool}: once");
+        // Nothing selected, so the next press is not on the new shape's bounding box.
+        s.execute("select.none", &json!({})).unwrap();
+        // A click asks for the tool's dialog and draws nothing yet.
+        s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 200.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 200.0), v).unwrap();
+        assert!(!s.take_shape_drawn(), "{tool}: a click");
+    }
+    // A canceled drag, and a drag whose preview failed.
+    let rect = json!({"x": 10, "y": 10, "width": 40, "height": 30});
+    s.apply_actions(vec![Action::Begin("Rectangle".into()), Action::Preview("shape.rectangle".into(), rect.clone()), Action::Cancel]).unwrap();
+    assert!(!s.take_shape_drawn(), "a canceled drag");
+    let bad = json!({"x": 10, "y": 10, "width": "wide", "height": 30});
+    s.apply_actions(vec![Action::Begin("Rectangle".into()), Action::Preview("shape.rectangle".into(), bad.clone()), Action::Commit]).unwrap();
+    assert!(!s.take_shape_drawn(), "a failed drag");
+    // Commands: each shape command, a failed one, a batch with and without a shape, other edits.
+    for (id, p) in [
+        ("shape.rectangle", rect.clone()),
+        ("shape.ellipse", rect.clone()),
+        ("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 30})),
+        ("shape.star", json!({"cx": 100, "cy": 100, "radius1": 30, "radius2": 15, "points": 5})),
+        ("shape.line", json!({"x1": 0, "y1": 0, "x2": 50, "y2": 50})),
+    ] {
+        s.execute(id, &p).unwrap();
+        assert!(s.take_shape_drawn(), "{id}");
+    }
+    assert!(s.execute("shape.rectangle", &bad).is_err());
+    assert!(!s.take_shape_drawn(), "a failed command");
+    s.execute(
+        "command.batch",
+        &json!({"commands": [{"command": "shape.ellipse", "params": rect}, {"command": "object.move", "params": {"dx": 5, "dy": 0}}]}),
+    )
+    .unwrap();
+    assert!(s.take_shape_drawn(), "a batch that draws");
+    s.execute("command.batch", &json!({"commands": [{"command": "object.move", "params": {"dx": 5, "dy": 0}}]})).unwrap();
+    assert!(!s.take_shape_drawn(), "a batch that draws nothing");
+    s.execute("shape.rectangularGrid", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(!s.take_shape_drawn(), "other commands, undo and redo");
+    // Saved steps that play.
+    s.replay("shape.rectangle", &rect).unwrap();
+    s.replay(
+        "command.batch",
+        &json!({"commands": [{"command": "shape.star", "params": {"cx": 50, "cy": 50, "radius1": 20, "radius2": 10, "points": 5}}]}),
+    )
+    .unwrap();
+    assert!(!s.take_shape_drawn(), "saved steps");
+    // A script's commands.
+    let count = |s: &Session| s.doc().unwrap().doc.layers[0].children().map_or(0, |c| c.len());
+    let shapes = count(&s);
+    s.execute("script.run", &json!({"source": "vc.run('shape.rectangle', {x:100,y:0,width:5,height:5});", "name": "t.js"})).unwrap();
+    assert_eq!(count(&s), shapes + 1, "the script drew");
+    assert!(!s.take_shape_drawn(), "a script");
+}
+
+/// With the perspective grid shown and a plane active, a shape tool's drag journals
+/// `perspective.draw` naming the shape command: `take_shape_drawn` is true for a Rectangle drawn on
+/// the plane and for `perspective.draw` naming a shape command (alone or as a batch step), and false
+/// for one naming a shape outside [`crate::DRAWS_SHAPE`].
+#[test]
+fn take_shape_drawn_counts_shapes_drawn_in_perspective() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, _) = super::persp_select::persp_session();
+    s.execute("perspective.grid.show", &json!({"visible": true})).unwrap();
+    s.execute("perspective.plane.set", &json!({"plane": "left"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.take_shape_drawn();
+    let v = crate::tooling::ViewInfo { smart_guides: false, ..Default::default() };
+    s.select_tool("rectangle", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 250.0, 350.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 280.0, 380.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 300.0, 410.0), v).unwrap();
+    assert_eq!(s.journal.last().unwrap().0, "perspective.draw");
+    assert!(s.take_shape_drawn(), "a Rectangle drawn on the plane");
+    let rect = json!({"x": 260, "y": 360, "width": 30, "height": 30});
+    s.execute("perspective.draw", &json!({"command": "shape.rectangle", "params": rect})).unwrap();
+    assert!(s.take_shape_drawn(), "perspective.draw naming shape.rectangle");
+    s.execute("command.batch", &json!({"commands": [{"command": "perspective.draw", "params": {"command": "shape.ellipse", "params": rect}}]}))
+        .unwrap();
+    assert!(s.take_shape_drawn(), "a batch step drawing in perspective");
+    s.execute("perspective.draw", &json!({"command": "shape.flare", "params": {"cx": 300, "cy": 380, "diameter": 40}})).unwrap();
+    assert!(!s.take_shape_drawn(), "perspective.draw naming a flare");
+}
+
+/// Show on Shape Creation (`showOnShapeCreation`) is off until set, is set and read through
+/// `prefs.set` and `prefs.get`, refuses a value that is not a boolean, and is kept with the saved
+/// preferences.
+#[test]
+fn show_on_shape_creation_is_a_saved_preference() {
+    let mut s = Session::new();
+    assert!(!s.prefs.show_on_shape_creation);
+    assert_eq!(s.execute("prefs.get", &json!({"key": "showOnShapeCreation"})).unwrap(), json!(false));
+    s.execute("prefs.set", &json!({"key": "showOnShapeCreation", "value": true})).unwrap();
+    assert!(s.prefs.show_on_shape_creation);
+    assert_eq!(s.execute("prefs.get", &json!({"key": "showOnShapeCreation"})).unwrap(), json!(true));
+    assert!(s.execute("prefs.set", &json!({"key": "showOnShapeCreation", "value": "yes"})).is_err());
+    assert!(s.prefs.show_on_shape_creation, "a refused value changes nothing");
+    let saved = serde_json::to_value(&s.prefs).unwrap();
+    assert_eq!(saved["showOnShapeCreation"], json!(true));
+    let read: Prefs = serde_json::from_value(saved).unwrap();
+    assert!(read.show_on_shape_creation);
 }

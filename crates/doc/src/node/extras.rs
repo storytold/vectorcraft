@@ -3,6 +3,7 @@ use super::kind::NodeKind;
 use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
 use super::{Node, PathData};
+use craft_geom::Point;
 
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
@@ -10,8 +11,9 @@ use super::{Node, PathData};
 pub struct NodeExtras {
     /// Opacity mask (Transparency panel). Its art lives here, outside the layer tree.
     pub mask: Option<Box<OpacityMask>>,
-    /// Image Trace object: `{preset, params, view?}` it was traced with (the Image Trace panel shows
-    /// them; `view` is its [`crate::TraceView`] id, absent for the tracing result).
+    /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
+    /// panel shows them; `view` is its [`crate::TraceView`] id, absent for the tracing result, and
+    /// `split` the Split view's divider, [`crate::TraceView::split_of`]).
     pub trace: Option<Box<serde_json::Value>>,
     /// Object → Text Wrap: area type below this object (in the same layer) flows around it.
     pub wrap: Option<crate::text::TextWrap>,
@@ -20,9 +22,16 @@ pub struct NodeExtras {
     /// Index of the graph series this generated group belongs to. Axes, the legend and other
     /// children leave it unset, so a series named "Legend" or "Axes" is not mistaken for them.
     pub series_index: Option<u32>,
+    /// This object is a generated copy of a graph column or marker design.
+    pub graph_design_art: bool,
     /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
     /// the placed gradients in it with the outlines.
     pub type_outlines: bool,
+    /// A group of type converted to outlines ([`Self::type_outlines`]) that shares its id with
+    /// live type, as generated art can make it: Outline view draws it hollow while the glyph
+    /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
+    /// it draws; documents do not save it.
+    pub converted_type: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
     pub pixelated: bool,
@@ -41,6 +50,9 @@ pub struct NodeExtras {
     /// Dimension object: the live measurement it draws; its ordinary group children hold its
     /// exportable appearance (Object › Dimensions, the Dimension tool).
     pub dimension: Option<Box<crate::dimension::Dimension>>,
+    /// Flare object: the settings its group was drawn with (the Flare tool); its ordinary group
+    /// children hold its art.
+    pub flare: Option<Box<crate::flare::FlareSpec>>,
     /// Object › Intertwine: as a member of an Intertwine group, the area (document coordinates,
     /// filled non-zero) where this object is drawn over the group's other members.
     pub intertwine: Option<Box<PathData>>,
@@ -58,6 +70,10 @@ pub struct NodeExtras {
     /// colorizes it. Each pixel is drawn in this color, as opaque as the pixel is dark, so white
     /// pixels are transparent. `None`: the image shows its own pixels.
     pub colorize: Option<Box<vectorcraft_color::Paint>>,
+    /// Attributes panel › Overprint Fill on a colorized image: its color prints over the inks
+    /// below instead of knocking them out. It counts only while [`Self::colorize`] is set
+    /// ([`crate::Node::colorize_overprints`]).
+    pub colorize_overprint: bool,
     /// Pathfinder panel › Make Compound Shape: this group is a compound shape
     /// ([`Node::is_compound_shape`], [`crate::compound_shape`]).
     pub compound_shape: bool,
@@ -83,6 +99,19 @@ pub struct NodeExtras {
     /// are applied, one path or compound path per fill and stroke: as the clipping path of a clip group it paints
     /// those pieces as the path paints its fills and strokes ([`Node::clip_paint`]).
     pub clip_pieces: bool,
+    /// As an image after Perspective Distort or Free Distort, where its pixel rectangle's corners
+    /// (top left, top right, bottom right, bottom left in pixel space) stand on the page when they
+    /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
+    pub image_quad: Option<Box<[Point; 4]>>,
+    /// A CMYK image whose inks show through the CMYK ICC profile its file embeds instead of the
+    /// working CMYK profile: a CMYK TIFF opened as a document while Color Settings' CMYK policy is
+    /// Preserve Embedded Profiles. Its inks and profile are kept as the file has them; separations
+    /// and exports of its inks are unchanged. Unset, and for an image without a usable embedded
+    /// profile, its inks show through the working CMYK profile.
+    pub embedded_profile: bool,
+    /// Generated art object: the generator plug-in and parameters its group's children were drawn
+    /// with (`plugin.generate`); its ordinary group children hold its art ([`crate::generated`]).
+    pub generated: Option<Box<crate::generated::GeneratedArt>>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -92,7 +121,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     wrap: None,
     graph: None,
     series_index: None,
+    graph_design_art: false,
     type_outlines: false,
+    converted_type: false,
     pixelated: false,
     shaper: None,
     graphic_style: None,
@@ -100,11 +131,13 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     slice: None,
     perspective: None,
     dimension: None,
+    flare: None,
     intertwine: None,
     intertwine_tiers: Vec::new(),
     live_paint_gaps: None,
     objects_on_path: None,
     colorize: None,
+    colorize_overprint: false,
     compound_shape: false,
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),
@@ -113,6 +146,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     color_mask: None,
     warp_piece: false,
     clip_pieces: false,
+    image_quad: None,
+    embedded_profile: false,
+    generated: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

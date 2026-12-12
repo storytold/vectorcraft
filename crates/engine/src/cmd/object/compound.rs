@@ -12,7 +12,7 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
     let id = s.edit("Make Compound Path", |d, sel| {
         d.node(backmost).ok_or(EngineError::NoNode(backmost))?;
         let mut units: Vec<Vec<Arc<Node>>> = vec![];
-        let mut appearance = None;
+        let mut backmost = None;
         // The compound path is pixel-aligned when any of its paths was, or any compound path whose
         // paths it takes; its paths snap with its stroke, so they do not keep the property themselves.
         let mut aligned = false;
@@ -22,11 +22,19 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
                 return Err(EngineError::Other("compound paths can only contain paths".into()));
             }
             n.walk(&mut |c| aligned |= c.extras().pixel_aligned);
-            compound_members(n, &mut appearance, &mut units);
+            compound_members(n, &mut backmost, &mut units);
         }
         let cid = d.alloc_id();
         let mut c = Node::new(cid, NodeKind::Compound { children: vec![], rule: FillRule::NonZero });
-        c.appearance = appearance.unwrap_or_default();
+        // The compound path takes the paint and the transparency of the backmost object, its opacity
+        // mask included. A backmost path gives its mask up: mask art is stored art, and its ids are
+        // in the document once.
+        let mut mask_from = None;
+        if let Some(b) = &backmost {
+            c.appearance = b.appearance.clone();
+            copy_transparency(&mut c, b);
+            mask_from = matches!(b.kind, NodeKind::Path { .. }).then_some(b.id);
+        }
         let ch = c.children_mut().ok_or(EngineError::NoNode(cid))?;
         // The paths in front run against the backmost one, so where they overlap it they cut holes
         // under the non-zero fill rule (#1197). A compound path's paths turn together, by its
@@ -45,6 +53,9 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
                 let pn = Arc::make_mut(&mut p);
                 pn.appearance = Appearance::default().into();
                 pn.extras_mut().pixel_aligned = false;
+                if mask_from == Some(pn.id) {
+                    pn.extras_mut().mask = None;
+                }
                 if let NodeKind::Path { path, live, .. } = &mut pn.kind {
                     *live = None;
                     if flip {
@@ -66,17 +77,50 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// The paths in `n` (a path, a compound path, or a group searched in depth) onto `out`, in paint
-/// order: each path alone, a compound path's paths together. Into `paint` goes the appearance of
-/// the backmost found so far: the path's own, or its compound path's, which is what painted it. A
+/// order: each path alone, a compound path's paths together. Into `backmost` goes the backmost
+/// path or compound path found so far, whose appearance and transparency are what painted it. A
 /// group has no paint of its own to give: a group of outlined type made a compound path that drew
-/// nothing.
-fn compound_members(n: &Node, paint: &mut Option<vectorcraft_doc::Shared<Appearance>>, out: &mut Vec<Vec<Arc<Node>>>) {
+/// nothing. A group's transparency applies to all of its members, so the backmost found in it
+/// takes that transparency too (see [`take_group_transparency`]).
+fn compound_members(n: &Node, backmost: &mut Option<Node>, out: &mut Vec<Vec<Arc<Node>>>) {
     match (&n.kind, n.children()) {
         (NodeKind::Path { .. }, _) => out.push(vec![Arc::new(n.clone())]),
         (NodeKind::Compound { .. }, Some(paths)) if !paths.is_empty() => out.push(paths.clone()),
-        (_, children) => return children.into_iter().flatten().for_each(|c| compound_members(c, paint, out)),
+        (_, children) => {
+            let found = backmost.is_some();
+            children.into_iter().flatten().for_each(|c| compound_members(c, backmost, out));
+            if !found && let Some(b) = backmost {
+                take_group_transparency(b, n);
+            }
+            return;
+        }
     }
-    paint.get_or_insert_with(|| n.appearance.clone());
+    backmost.get_or_insert_with(|| n.clone());
+}
+
+/// Give `member` the transparency of `group`, which holds it: the two opacities multiply, and the
+/// group's blend mode, Knockout Group and opacity mask apply where the member has none of its own.
+/// Isolate Blending and Knockout Shape are on when either has them on.
+fn take_group_transparency(member: &mut Node, group: &Node) {
+    member.opacity *= group.opacity;
+    if member.blend == Default::default() {
+        member.blend = group.blend;
+    }
+    if member.knockout == Default::default() {
+        member.knockout = group.knockout;
+    }
+    member.isolate |= group.isolate;
+    member.knockout_shape |= group.knockout_shape;
+    if member.extras().mask.is_none() && group.extras().mask.is_some() {
+        member.extras_mut().mask = group.extras().mask.clone();
+    }
+}
+
+/// Give `to` the object-level transparency of `from` (Transparency panel): its opacity, blend
+/// mode, Isolate Blending, Knockout Group, Knockout Shape and opacity mask.
+pub(crate) fn copy_transparency(to: &mut Node, from: &Node) {
+    (to.opacity, to.blend, to.isolate, to.knockout, to.knockout_shape) = (from.opacity, from.blend, from.isolate, from.knockout, from.knockout_shape);
+    to.extras_mut().mask = from.extras().mask.clone();
 }
 
 /// Is `n` a compound path to release: a compound path, or a path of several subpaths (an SVG `d`
@@ -105,9 +149,25 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
             let mut parts = vec![];
             match &n.kind {
                 NodeKind::Compound { children, .. } => {
-                    for c in children {
+                    for (k, c) in children.iter().enumerate() {
                         let mut c = (**c).clone();
                         c.appearance = n.appearance.clone();
+                        // A path keeps its own opacity mask when the compound path has none.
+                        let own_mask = c.extras().mask.clone();
+                        copy_transparency(&mut c, &n);
+                        if n.extras().mask.is_none() && own_mask.is_some() {
+                            c.extras_mut().mask = own_mask;
+                        }
+                        // Each path keeps the compound path's opacity mask; after the first, a copy
+                        // of its art with ids of its own.
+                        if k > 0
+                            && let Some(m) = n.extras().mask.as_deref()
+                        {
+                            let art = Arc::new(d.reid(&m.art));
+                            if let Some(mask) = c.extras_if_any().and_then(|e| e.mask.as_mut()) {
+                                mask.art = art;
+                            }
+                        }
                         // Each path keeps the compound path's pixel-aligned property.
                         if n.extras().pixel_aligned {
                             c.extras_mut().pixel_aligned = true;
@@ -194,18 +254,31 @@ pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
 
 pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
-    // With no clip group selected, the document and its undo history stay as they are.
+    // With no clip group and no stray clipping path selected, the document and its undo history
+    // stay as they are.
     let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| d.node(*id).is_some_and(Node::clips)) {
+    if !ids.iter().any(|id| d.node(*id).is_some_and(Node::clips) || stray_clipping_path(d, *id)) {
         return ok();
     }
     s.edit("Release Clipping Mask", |d, _| {
         for id in &ids {
+            if stray_clipping_path(d, *id)
+                && let Some(NodeKind::Path { clipping, .. }) = d.node_mut(*id).map(|n| &mut n.kind)
+            {
+                *clipping = false;
+            }
             release_clip(d, *id);
         }
         Ok(())
     })?;
     ok()
+}
+
+/// Whether `id` is a path marked as a clipping path that clips nothing: not the bottom child of a
+/// clip group or clipping layer. A paste made one before #9227; the path commands skip it.
+fn stray_clipping_path(d: &Document, id: NodeId) -> bool {
+    let marked = d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. }));
+    marked && !d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
 }
 
 /// Selects the clipping path (`mask`) or the clipped contents of every selected clip group (or of the

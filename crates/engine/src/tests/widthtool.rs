@@ -40,6 +40,24 @@ fn the_width_tool_edits_a_compound_paths_stroke() {
     assert_eq!(s.journal.last().unwrap().1["id"], json!(c.0));
 }
 
+/// A compound path whose stroke draws with a brush: a press or a double-click on a member puts the
+/// tool's reason in the status bar and leaves the stroke and the undo history as they were.
+#[test]
+fn the_width_tool_says_why_it_leaves_a_brushed_compound_path_alone() {
+    let (mut s, c, _) = compound();
+    s.execute("brush.apply", &json!({"ids": [c.0], "name": "3 pt. Round"})).unwrap();
+    let steps = s.journal.len();
+    let v = ViewInfo::default();
+    s.select_tool("width", v).unwrap();
+    for (kind, reason) in [(PointerKind::Down, true), (PointerKind::Drag, false), (PointerKind::Up, false), (PointerKind::DoubleClick, true)] {
+        let ui = s.pointer(&PointerEvent::new(kind, 200.0, 301.0), v).unwrap();
+        let said = ui.iter().any(|r| matches!(r, UiRequest::Status(m) if m == vectorcraft_tools::distort::KEEPS_SIZE));
+        assert_eq!(said, reason, "{kind:?}: {ui:?}");
+    }
+    assert_eq!(profile(&s, c), None);
+    assert_eq!(s.journal.len(), steps, "no command ran");
+}
+
 #[test]
 fn width_point_commands_given_a_member_edit_the_compound() {
     let (mut s, c, members) = compound();
@@ -49,4 +67,28 @@ fn width_point_commands_given_a_member_edit_the_compound() {
     assert_eq!(profile(&s, c).unwrap().len(), 2);
     s.execute("stroke.widthProfile.set", &json!({"ids": [members[0].0, members[1].0], "points": [[0, 0, 0], [1, 2, 2]]})).unwrap();
     assert_eq!(profile(&s, c).unwrap(), vec![(0.0, 0.0, 0.0), (1.0, 2.0, 2.0)]);
+}
+
+#[test]
+fn alt_shift_click_adds_width_marker_in_one_undo_step_without_dialog() {
+    let (mut s, c, _) = compound();
+    let v = ViewInfo::default();
+    s.select_tool("width", v).unwrap();
+    let alt_shift = vectorcraft_tools::Mods { alt: true, shift: true, ..Default::default() };
+    let steps = s.journal.len();
+
+    // Alt+Shift+Click on the second member at t = 0.25 (x = 150, y = 300) adds a width marker without opening a dialog.
+    let down = s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 300.5).with_mods(alt_shift), v).unwrap();
+    let up = s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 300.5).with_mods(alt_shift), v).unwrap();
+    for ui in [down, up] {
+        assert!(!ui.iter().any(|r| matches!(r, UiRequest::Dialog(..))), "Alt+Shift+Click must not open a dialog: {ui:?}");
+    }
+    let p = profile(&s, c).expect("Alt+Shift+Click created a profile with the new marker");
+    assert_eq!(p.len(), 3, "{p:?}");
+    assert!(p.iter().any(|q| (q.0 - 0.25).abs() < 1e-3 && (q.1 - 1.0).abs() < 1e-6 && (q.2 - 1.0).abs() < 1e-6), "{p:?}");
+    assert_eq!(s.journal.len(), steps + 1, "one undoable command recorded");
+
+    // One undo removes the added width marker cleanly.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(profile(&s, c), None);
 }

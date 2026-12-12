@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{PathData, Point, Rect, shapes};
 use kurbo::{PathEl, Shape as _};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, LayerColor, Node, NodeKind, TextObject};
-use vectorcraft_geom::{PathData, Point, Rect, shapes};
 
 use super::*;
 
@@ -110,6 +110,21 @@ fn each_new_color_is_the_next_pen_and_pens_draw_in_turn() {
     assert_eq!(table.pens, [[0, 0, 0], [0, 0, 255]]);
     assert!(text(&table).starts_with("IN;PU;SP1;PU141,1270;"), "{}", text(&table));
     assert!(!text(&table).contains("SP2"), "{}", text(&table));
+}
+
+#[test]
+fn classic_hpgl_preserves_explicit_pen_gaps_and_path_order() {
+    let d = doc_with(|d| {
+        vec![
+            stroked(d, line((130.0, 70.0), (140.0, 80.0)), Color::rgb8(0, 0, 255)),
+            stroked(d, line((10.0, 20.0), (20.0, 40.0)), Color::rgb8(255, 0, 0)),
+            stroked(d, line((80.0, 60.0), (90.0, 70.0)), Color::rgb8(0, 0, 255)),
+        ]
+    });
+    let out =
+        plot(&d, &HpglOptions { version: Version::Hpgl, origin: Origin::Center, pens: vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]], ..opts(&d) });
+    // The empty green pen must leave the two blue paths on pen three.
+    assert_eq!(out.bytes, b"IN;PU;SP1;PU-1270,423;PD-1129,141;PU;SP3;PU423,-282;PD564,-423;PU-282,-141;PD-141,-282;PU;SP0;");
 }
 
 #[test]
@@ -481,6 +496,23 @@ fn a_pattern_takes_the_color_of_its_first_visible_fill() {
     let layer = d.layers[0].id;
     d.insert(Some(layer), usize::MAX, path).unwrap();
     assert_eq!(plot(&d, &opts(&d)).pens, [[0, 0, 255]]);
+}
+
+/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
+/// without one.
+#[test]
+fn a_hidden_fills_raster_effect_gives_no_warning() {
+    for visible in [true, false] {
+        let d = doc_with(|d| {
+            let mut n = filled(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK);
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            fill.visible = visible;
+            vec![n, stroked(d, line((70.0, 20.0), (150.0, 80.0)), Color::BLACK)]
+        });
+        let warnings = plot(&d, &opts(&d)).warnings;
+        assert_eq!(warnings.iter().any(|w| w == RASTER_FX), visible, "{warnings:?}");
+    }
 }
 
 #[test]
@@ -855,6 +887,31 @@ fn symbols_nested_too_deep_are_left_out_with_a_warning() {
     assert_eq!(text(&out), "IN;PU;SP0;");
 }
 
+#[test]
+fn rejected_symbol_keeps_the_budget_for_a_later_fitting_symbol() {
+    let mut d = doc_with(|_| vec![]);
+    let leaf = stroked(&mut d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK);
+    let big = Node::group(d.alloc_id(), vec![Arc::new(leaf.clone()), Arc::new(leaf.clone())]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "big".into(), art: Arc::new(big) });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "small".into(), art: Arc::new(leaf) });
+    let mut first = None;
+    for name in ["big", "small"] {
+        let id = d.alloc_id();
+        first.get_or_insert(id);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })).unwrap();
+    }
+    let mut expected = d.clone();
+    expected.remove(first.unwrap()).unwrap();
+    crate::expansion_test::with_used(vectorcraft_doc::MAX_SYMBOL_NODES - 1, || {
+        let actual = plot(&d, &opts(&d));
+        let control = plot(&expected, &opts(&expected));
+        assert!(actual.warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT), "{:?}", actual.warnings);
+        assert_ne!(text(&control), "IN;PU;SP0;");
+        assert_eq!(text(&actual), text(&control), "HP-GL keeps the later fitting instance");
+    });
+}
+
 /// A symbol instance stained by its fill draws in the stained color.
 #[test]
 fn a_stained_symbol_instance_takes_its_stain() {
@@ -1177,6 +1234,25 @@ fn encoded_numbers_follow_the_reference_guide() {
     pe_number(&mut out, 0);
     // The sign in the low bit: -1 is 3.
     assert_eq!(out, [194, 191]);
+}
+
+/// The app adapter must preserve raw bytes and position across the one-based pen table.
+#[test]
+fn hpgl2_shared_writer_preserves_raw_bytes_and_pen_indices() {
+    let paths = vec![vec![vec![(32, -32)]], vec![], vec![vec![(33, -31)], vec![(34, -30)]]];
+    let pens = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+    assert_eq!(encoded(&paths, &pens), b"IN;NP4;PC1,1,2,3;PC2,4,5,6;PC3,7,8,9;PU;SP1;PE<=?\xc0@\xc0;PU;SP3;PE<\xc1\xc1<\xc1\xc1;PU;SP0;");
+}
+
+#[test]
+fn hpgl2_shared_writer_preserves_empty_and_last_admitted_pen() {
+    assert_eq!(encoded(&[], &[]), b"IN;PU;SP0;");
+    let pens = vec![[0, 0, 0]; MAX_PENS];
+    let mut paths = vec![vec![]; MAX_PENS];
+    paths[MAX_PENS - 1] = vec![vec![(0, 0)]];
+    let bytes = encoded(&paths, &pens);
+    assert!(bytes.starts_with(b"IN;NP256;PC1,0,0,0;"));
+    assert!(bytes.ends_with(b"PC255,0,0,0;PU;SP255;PE<=\xbf\xbf;PU;SP0;"));
 }
 
 #[test]

@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Homography, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Node, NodeKind, OrientedBox, Scaling};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
+use vectorcraft_doc::{Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
+use vectorcraft_tools::distort::project_node;
 
 use super::edit::{outermost, selected_roots};
 use super::{
@@ -21,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Free Distort",
             [],
             None,
-            "{corners: [[x,y]×4] (TL, TR, BR, BL), from?: [x0,y0,x1,y1] (default: selection bounds), angle?: degrees (counter-clockwise; `from`, or the selection bounds, is then a box in the frame turned by it, as a rotated bounding box is; default 0), ids?} projective warp of anchors and handles; a linked opacity mask's art is warped with its object, an unlinked one stays; each warped object's bounding box (the objects inside groups and the art of linked masks too) turns as the warp turns the art at its center (object.resetBoundingBox squares it again); corners where the box already stands change nothing and add no undo step",
+            "{corners: [[x,y]×4] (TL, TR, BR, BL), from?: [x0,y0,x1,y1] (default: selection bounds), angle?: degrees (counter-clockwise; `from`, or the selection bounds, is then a box in the frame turned by it, as a rotated bounding box is; default 0), ids?} projective warp of anchors and handles; an image's four corners go exactly where the warp takes them and its pixels are drawn in perspective between them (an error, and nothing changes, when an image's corners would fold over, fall on one line, cross the warp's horizon or lie too close together for a perspective map); the corners of a type object's or symbol instance's box go exactly where the warp takes them too, and it stays type or an instance, drawn through the warp after any projection it had (the same errors, naming the object); a linked opacity mask's art is warped with its object, an unlinked one stays; each warped object's bounding box (the objects inside groups and the art of linked masks too) turns as the warp turns the art at its center (object.resetBoundingBox squares it again); corners where the box already stands change nothing and add no undo step",
             has_doc,
             distort
         ),
@@ -30,7 +31,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sample Color",
             [],
             None,
-            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, stop?: index, clearStroke?: bool} sample a color into the active fill/stroke (and the selection; `ids: []` changes only the paint default); `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill; with `stop`, recolor that stop of the gradient behind the proxy instead (paint.editGradient); in a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
+            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, defaultsOnly?: bool, stop?: index, clearStroke?: bool} sample a color into the active fill/stroke (and the selection; `ids: []` changes only the paint default, and so does a sample without ids while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool or with `defaultsOnly: true` (refused with ids), `stop` included); `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill; with `stop`, recolor that stop of the gradient behind the proxy instead (paint.editGradient); with `stop` and objects in `ids`, whatever tool is active, the stops come from the topmost fill (or stroke) of the first object that paint.editGradient edits for those ids (a compound path for its member); in a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
             has_doc,
             sample_color
         ),
@@ -48,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Artboard",
             [],
             None,
-            "{index | indices: [index…], dx, dy, moveArt?: bool, copy?: bool, patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard)} move artboards (and the art fully inside them; locked and hidden art, and art also on another locked artboard, only with lockedAndHidden), several in one step (an error when one is locked); `copy` (Alt-drag) leaves them and moves copies, which start unlocked → {index (the first), indices: the artboards moved or the copies, moved: the art moved or the copies}",
+            "{index | indices: [index…], dx, dy, moveArt?: bool, copy?: bool, patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard)} move artboards (and the art on them: fully inside, within the bleed, or partly on an artboard that holds its center or, its center on none, overlaps it most, the art Alt-drag copies; locked and hidden art, and art also on another locked artboard, only with lockedAndHidden), several in one step (an error when one is locked); `copy` (Alt-drag) leaves them and moves copies, which start unlocked. With moveArt, screen print marks go with their recorded owner artboard even outside its bounds, subject to lockedAndHidden → {index (the first), indices: the artboards moved or the copies, moved: the art moved or the copies}",
             has_doc,
             artboard_move
         ),
@@ -86,6 +87,15 @@ impl Projective {
         Self { m: [a, b, p0.x, d, e, p0.y, g, h], src, pre: bx.to_doc().inverse() }
     }
 
+    /// Whether `p` maps in front of the warp's horizon, on the side the box's own corners are.
+    fn in_front(&self, p: Point) -> bool {
+        let [.., g, h] = self.m;
+        let p = self.pre * p;
+        let u = if self.src.width().abs() > 1e-12 { (p.x - self.src.x0) / self.src.width() } else { 0.0 };
+        let v = if self.src.height().abs() > 1e-12 { (p.y - self.src.y0) / self.src.height() } else { 0.0 };
+        g * u + h * v + 1.0 > 1e-9
+    }
+
     pub fn apply(&self, p: Point) -> Point {
         let [a, b, c, d, e, f, g, h] = self.m;
         let p = self.pre * p;
@@ -94,6 +104,21 @@ impl Projective {
         let w = g * u + h * v + 1.0;
         let w = if w.abs() < 1e-9 { 1e-9_f64.copysign(w) } else { w };
         Point::new((a * u + b * v + c) / w, (d * u + e * v + f) / w)
+    }
+
+    /// Whether the warp is a perspective map rather than an affine one.
+    fn is_projective(&self) -> bool {
+        let [.., g, h] = self.m;
+        g != 0.0 || h != 0.0
+    }
+
+    /// The warp as one page-to-page map, which [`Self::apply`] matches in front of the horizon.
+    fn homography(&self) -> Homography {
+        let [a, b, c, d, e, f, g, h] = self.m;
+        let scale = |len: f64| if len.abs() > 1e-12 { 1.0 / len } else { 0.0 };
+        let (sx, sy) = (scale(self.src.width()), scale(self.src.height()));
+        let to_unit = Affine::new([sx, 0.0, 0.0, sy, -self.src.x0 * sx, -self.src.y0 * sy]) * self.pre;
+        Homography([[a, b, c], [d, e, f], [g, h, 1.0]]).then_after(&Homography::from_affine(to_unit))
     }
 
     /// Affine approximation at a point (for objects that can't be warped: text, images, symbols).
@@ -118,6 +143,8 @@ fn warp_node(n: &mut Node, pr: &Projective) -> Option<Rect> {
     n.pin_gradients();
     // The children before these are left out of a group's or compound path's bounds.
     let skip = n.children().map_or(0, Vec::len) - n.editing_children().len();
+    // Type and symbol instances drawn through the warp keep their gradients in their own art.
+    let mut projected = false;
     let before = match &mut n.kind {
         NodeKind::Path { path, live, .. } => {
             let b = path.bounds();
@@ -138,6 +165,24 @@ fn warp_node(n: &mut Node, pr: &Projective) -> Option<Rect> {
         // A clip group is bounded by its clip path.
         NodeKind::Group { children, clip: true } => warp_children(children, pr, |i| i == 0),
         NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => warp_children(children, pr, |i| i >= skip),
+        // An image's corners follow the warp exactly ([`Node::set_image_corners`]); [`distort`]
+        // has checked that they stay convex.
+        NodeKind::Image(_) => {
+            let b = n.geometric_bounds();
+            if let Some(q) = n.image_corners() {
+                let _ = n.set_image_corners(q.map(|p| pr.apply(p)));
+            }
+            b
+        }
+        // Type and symbol instances keep their art and are drawn through the warp, after the
+        // projection they had ([`project_node`]), so the corners of their box follow it exactly;
+        // [`distort`] has checked that the projection stays finite and their corners in front of
+        // the horizon.
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if pr.is_projective() => {
+            let b = n.geometric_bounds();
+            projected = project_node(n, &pr.homography());
+            b
+        }
         _ => {
             // No editable points: the affine approximation (which maps the gradients too).
             let b = n.geometric_bounds();
@@ -153,8 +198,25 @@ fn warp_node(n: &mut Node, pr: &Projective) -> Option<Rect> {
     if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked) {
         warp_node(Arc::make_mut(&mut m.art), pr);
     }
-    n.appearance.warp_gradients(&|p| pr.affine_near(p));
+    if !projected {
+        n.appearance.warp_gradients(&|p| pr.affine_near(p));
+    }
     before
+}
+
+/// Whether the warp from `src` to `q` ([`Projective::from_box`]) takes the corners of `src` to `q`,
+/// within a millionth of `q`'s shortest side plus the rounding error of coordinates as far from `q`'s
+/// first corner as the others. The warp is solved and measured with `src` and `q` moved to the
+/// origin, so coordinates far from it do not widen the allowance.
+fn reaches_corners(src: OrientedBox, q: [Point; 4]) -> bool {
+    let origin = q[0].to_vec2();
+    let q = q.map(|p| p - origin);
+    let src = OrientedBox { rect: src.rect - src.rect.origin().to_vec2(), ..src };
+    let pr = Projective::from_box(src, q);
+    let side = (0..4).map(|i| q[i].distance(q[(i + 1) % 4])).fold(f64::INFINITY, f64::min);
+    let far = q.iter().map(|p| p.x.abs().max(p.y.abs())).fold(0.0, f64::max);
+    let tol = side * 1e-6 + far * 1e-12;
+    side.is_finite() && side > 0.0 && src.corners().iter().zip(q).all(|(c, want)| pr.apply(*c).distance(want) <= tol)
 }
 
 /// Warps each of `children` and returns the union of the pre-warp bounds of those `counts` picks
@@ -162,8 +224,139 @@ fn warp_node(n: &mut Node, pr: &Projective) -> Option<Rect> {
 fn warp_children(children: &mut [Arc<Node>], pr: &Projective, counts: impl Fn(usize) -> bool) -> Option<Rect> {
     children.iter_mut().enumerate().fold(None, |acc, (i, c)| {
         let b = warp_node(Arc::make_mut(c), pr);
-        if counts(i) { vectorcraft_geom::union_opt(acc, b) } else { acc }
+        if counts(i) { craft_geom::union_opt(acc, b) } else { acc }
     })
+}
+
+/// The first image, type object or symbol instance in `n` (its children and the art of linked
+/// opacity masks, as [`warp_node`] reaches them) whose corners `pr` would fold, collapse or carry
+/// past the warp's horizon, or type being edited flat, with why. `symbols` measures the boxes of
+/// symbol instances.
+fn unwarpable(n: &Node, pr: &Projective, symbols: &SymbolBoxes) -> Option<(vectorcraft_doc::NodeId, Cornered, Unwarpable)> {
+    if let (Some(q), NodeKind::Image(im)) = (n.image_corners(), &n.kind) {
+        if !q.iter().all(|p| pr.in_front(*p)) {
+            return Some((n.id, Cornered::Image, Unwarpable::Horizon));
+        }
+        if let Err(e) = vectorcraft_doc::image_quad::check_for(im, &q.map(|p| pr.apply(p))) {
+            return Some((
+                n.id,
+                Cornered::Image,
+                match e {
+                    vectorcraft_doc::image_quad::QuadError::NotFinite | vectorcraft_doc::image_quad::QuadError::NotConvex => Unwarpable::NotConvex,
+                    vectorcraft_doc::image_quad::QuadError::TooNarrow => Unwarpable::TooNarrow,
+                },
+            ));
+        }
+    }
+    // Type and symbol instances are drawn through the warp ([`warp_node`]): their box's corners
+    // must stay in front of its horizon, and the projection they end with must be one that draws.
+    if let Some(kind) = Cornered::of(n).filter(|k| *k != Cornered::Image && pr.is_projective()) {
+        if kind == Cornered::Type && n.extras().perspective.as_deref().is_some_and(|p| p.editing) {
+            return Some((n.id, kind, Unwarpable::EditingFlat));
+        }
+        if n.drawn_corners(symbols).is_some_and(|q| !q.iter().all(|p| pr.in_front(*p))) {
+            return Some((n.id, kind, Unwarpable::Horizon));
+        }
+        let had = n.extras().perspective.as_deref().and_then(|p| p.homography()).unwrap_or(Homography::IDENTITY);
+        let Some(after) = pr.homography().checked_then_after(&had).and_then(|h| Homography::from_array(h.to_array())) else {
+            return Some((n.id, kind, Unwarpable::TooNarrow));
+        };
+        // The map it ends with must place its flat corners by the rules it is drawn with.
+        let flat = match n.extras().perspective.is_some() {
+            true => {
+                let mut flat = n.clone();
+                flat.extras_mut().perspective = None;
+                flat.drawn_corners(symbols)
+            }
+            false => n.drawn_corners(symbols),
+        };
+        if flat.is_some_and(|q| q.iter().any(|p| after.apply(*p).is_none())) {
+            return Some((n.id, kind, Unwarpable::Horizon));
+        }
+    }
+    warped_parts(n).into_iter().find_map(|c| unwarpable(c, pr, symbols))
+}
+
+/// The first image, type object or symbol instance in `n` that [`warp_node`] reaches (its children
+/// and the art of linked opacity masks), whose corners follow the warp exactly.
+fn first_cornered(n: &Node) -> Option<(vectorcraft_doc::NodeId, Cornered)> {
+    if let Some(kind) = Cornered::of(n) {
+        return Some((n.id, kind));
+    }
+    warped_parts(n).into_iter().find_map(first_cornered)
+}
+
+/// The objects whose corners follow a distort exactly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cornered {
+    Image,
+    Type,
+    Symbol,
+}
+
+impl Cornered {
+    fn of(n: &Node) -> Option<Self> {
+        match n.kind {
+            NodeKind::Image(_) => Some(Self::Image),
+            NodeKind::Text(_) => Some(Self::Type),
+            NodeKind::SymbolInstance { .. } => Some(Self::Symbol),
+            _ => None,
+        }
+    }
+
+    /// The object's name in an error.
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Type => "type object",
+            Self::Symbol => "symbol instance",
+        }
+    }
+}
+
+/// The objects inside `n` that [`warp_node`] warps point by point: the children of layers, groups
+/// and compound paths, and the art of a linked opacity mask on those, paths, images, type and
+/// symbol instances. Other objects (blends, envelopes, repeats and the rest) take the warp's affine
+/// approximation whole.
+fn warped_parts(n: &Node) -> Vec<&Node> {
+    let inside = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. });
+    let mask_too = inside || matches!(n.kind, NodeKind::Path { .. } | NodeKind::Image(_) | NodeKind::Text(_) | NodeKind::SymbolInstance { .. });
+    let children = n.children().filter(|_| inside).into_iter().flatten().map(|c| &**c);
+    let mask = n.extras().mask.as_deref().filter(|m| mask_too && m.linked).map(|m| &*m.art);
+    children.chain(mask).collect()
+}
+
+/// The error of `command` on image `id`, which is distorted (Perspective Distort or Free Distort)
+/// in a way the command cannot keep.
+pub(crate) fn distorted_image_error(command: &str, id: vectorcraft_doc::NodeId) -> EngineError {
+    bad(command, format!("object {} is an image changed by Perspective Distort or Free Distort, which this command does not work on", id.0))
+}
+
+/// Why an image, type object or symbol instance cannot follow the corners of a distort.
+#[derive(Clone, Copy)]
+enum Unwarpable {
+    /// Type is being edited flat in Edit Text.
+    EditingFlat,
+    /// Its corners would fold over, meet or fall on one line.
+    NotConvex,
+    /// A corner would cross the warp's horizon.
+    Horizon,
+    /// Its corners would be too close together for a perspective map to place them.
+    TooNarrow,
+}
+
+/// The error of `object.distort` when object `id` (`kind`) cannot follow its corners.
+fn unwarpable_error(id: vectorcraft_doc::NodeId, kind: Cornered, why: Unwarpable) -> EngineError {
+    const C: &str = "object.distort";
+    let noun = kind.noun();
+    match why {
+        Unwarpable::EditingFlat => bad(C, format!("{noun} {} cannot be distorted this way: it is being edited flat in Edit Text", id.0)),
+        Unwarpable::NotConvex => bad(C, format!("{noun} {} cannot be distorted this way: its corners would not make a convex shape", id.0)),
+        Unwarpable::Horizon => bad(C, format!("{noun} {} cannot be distorted this way: its corners would cross the warp's horizon", id.0)),
+        Unwarpable::TooNarrow => {
+            bad(C, format!("{noun} {} cannot be distorted this way: its corners would be too close together for a perspective map", id.0))
+        }
+    }
 }
 
 fn distort(s: &mut Session, p: &Value) -> Result<Value> {
@@ -180,17 +373,15 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "nothing to distort"));
     }
-    let angle = p.get("angle").filter(|v| !v.is_null()).map(|_| f64_req(p, "angle", C)).transpose()?.map_or(0.0, vectorcraft_geom::normalize_deg);
+    let angle = p.get("angle").filter(|v| !v.is_null()).map(|_| f64_req(p, "angle", C)).transpose()?.map_or(0.0, craft_geom::normalize_deg);
     let src = match p.get("from").filter(|v| !v.is_null()) {
         None if angle == 0.0 => OrientedBox::aligned(s.doc()?.doc.bounds_of(&ids, false).ok_or_else(|| bad(C, "nothing to distort"))?),
         None => {
             // The selection's bounds square to the turned frame.
             let doc = &s.doc()?.doc;
             let (symbols, to_local) = (doc.symbol_boxes(), OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse());
-            let rect = ids
-                .iter()
-                .filter_map(|id| doc.node(*id))
-                .fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.bounds_in(&symbols, to_local, false)));
+            let rect =
+                ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| craft_geom::union_opt(acc, n.bounds_in(&symbols, to_local, false)));
             OrientedBox { angle, rect: rect.ok_or_else(|| bad(C, "nothing to distort"))? }
         }
         Some(v) => {
@@ -208,6 +399,27 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(ids_json);
     }
     let pr = Projective::from_box(src, [tl, tr, br, bl]);
+    // The corners of an image, a type object or a symbol instance follow the handles exactly, so
+    // they must stay a convex shape: nothing changes when one would not.
+    let doc = &s.doc()?.doc;
+    // Corners that do not make a convex shape give no perspective map (the warp falls back to an
+    // affine one), so such an object cannot follow them.
+    if vectorcraft_doc::image_quad::check(&[tl, tr, br, bl]).is_err()
+        && let Some((id, kind)) = ids.iter().filter_map(|id| doc.node(*id)).find_map(first_cornered)
+    {
+        return Err(unwarpable_error(id, kind, Unwarpable::NotConvex));
+    }
+    // Corners so close together that the map falls back to an affine one: the box's corners do
+    // not reach the handles, so such an object cannot follow them either.
+    if !reaches_corners(src, [tl, tr, br, bl])
+        && let Some((id, kind)) = ids.iter().filter_map(|id| doc.node(*id)).find_map(first_cornered)
+    {
+        return Err(unwarpable_error(id, kind, Unwarpable::TooNarrow));
+    }
+    let symbols = doc.symbol_boxes();
+    if let Some((id, kind, why)) = ids.iter().filter_map(|id| doc.node(*id)).find_map(|n| unwarpable(n, &pr, &symbols)) {
+        return Err(unwarpable_error(id, kind, why));
+    }
     s.edit("Free Distort", |d, _| {
         for id in &ids {
             if let Some(n) = d.node_mut(*id) {
@@ -233,6 +445,7 @@ pub struct FillAttrs {
 
 impl FillAttrs {
     pub const ALL: Self = Self { color: true, transparency: true, overprint: true };
+    pub const NONE: Self = Self { color: false, transparency: false, overprint: false };
 }
 
 impl Default for FillAttrs {
@@ -260,6 +473,8 @@ pub struct StrokeAttrs {
 
 impl StrokeAttrs {
     pub const ALL: Self = Self { color: true, transparency: true, overprint: true, weight: true, cap: true, join: true, miter: true, dash: true };
+    pub const NONE: Self =
+        Self { color: false, transparency: false, overprint: false, weight: false, cap: false, join: false, miter: false, dash: false };
 }
 
 impl Default for StrokeAttrs {
@@ -397,15 +612,27 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
     if clear_stroke && (stroke || p.get("stroke") != Some(&Value::Bool(false)) || p.get("ids") != Some(&json!([])) || p.get("stop").is_some()) {
         return Err(bad(C, "`clearStroke` requires `stroke: false`, `ids: []` and no `stop`"));
     }
+    let only = super::switch_or(p, "defaultsOnly", false, C)?;
+    if only && p.get("ids").is_some_and(|v| !v.is_null()) {
+        return Err(bad(C, "`defaultsOnly` cannot be combined with `ids`, `id` or `item`"));
+    }
     let c = p.get("color").ok_or_else(|| bad(C, "missing color"))?;
     let (id, mut q) = match p.get("stop") {
         None | Some(Value::Null) => (if stroke { "paint.setStroke" } else { "paint.setFill" }, json!({ "color": c })),
         Some(v) => {
             let i = v.as_u64().map(index).ok_or_else(|| bad(C, "`stop` must be a stop index"))?;
             let color = super::paint::new_color(s, p, color_value(c).ok_or_else(|| bad(C, format!("bad color {c}")))?);
-            let (fill, stroke_paint) = s.proxy_paints();
-            let Paint::Gradient(g) = (if stroke { stroke_paint } else { fill }) else {
-                return Err(bad(C, "the paint behind the proxy is not a gradient"));
+            let (paint, source) = match given_stop_paint(s, p, stroke)? {
+                Some(paint) => (paint, "the paint of the first object in `ids`"),
+                None => {
+                    // The default's gradient with `defaultsOnly`, as the proxies show it while the Live
+                    // Paint Bucket paints.
+                    let (fill, stroke_paint) = if only { (s.paint.fill.clone(), s.paint.stroke.clone()) } else { s.proxy_paints() };
+                    (if stroke { stroke_paint } else { fill }, "the paint behind the proxy")
+                }
+            };
+            let Paint::Gradient(g) = paint else {
+                return Err(bad(C, format!("{source} is not a gradient")));
             };
             let mut stops = g.gradient.stops;
             let n = stops.len();
@@ -416,12 +643,31 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(ids) = p.get("ids") {
         q["ids"] = ids.clone();
     }
+    let q = super::paint::with_defaults_only(q, only);
     let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
     let result = super::run_checked(s, spec, &q)?;
     if clear_stroke {
         s.paint.stroke = Paint::None;
     }
     Ok(result)
+}
+
+/// The paint whose gradient `paint.sampleColor` recolors a stop of when `p` gives `stop` and
+/// objects in `ids`: the fill (or stroke, `stroke`) of the first object `paint.editGradient` edits
+/// for those ids (a compound path for its member, a group's painted objects, not the art of a graph
+/// design in a series). None without `stop` or without objects in `ids`: the gradient behind the
+/// proxy is used.
+fn given_stop_paint(s: &Session, p: &Value, stroke: bool) -> Result<Option<Paint>> {
+    const C: &str = "paint.sampleColor";
+    if p.get("stop").is_none_or(Value::is_null) || p.get("ids").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+        return Ok(None);
+    }
+    let q = json!({ "ids": p.get("ids"), "stroke": stroke });
+    let item = super::appearance::item_target(s, &q, C)?.of_kind(s, !stroke);
+    let ids = super::appearance::drop_design_art_rows(s, item.targets_for(s, &q, !stroke)?, item, !stroke, C)?;
+    let d = &s.doc()?.doc;
+    let Some(n) = ids.first().and_then(|id| d.node(*id)) else { return Ok(None) };
+    Ok(Some(super::paint::proxy_paint(n, stroke, None)))
 }
 
 // ---------- artboards ----------
@@ -437,13 +683,8 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
     if !copy {
         super::panelcmds::refuse_locked(&s.doc()?.doc, &indices)?;
     }
-    // Each artboard's art, an object counted once (artboards can overlap).
-    let mut arts: Vec<(usize, Vec<NodeId>)> = vec![];
-    for &i in &indices {
-        let art = super::panelcmds::artboard_art(s, i, move_art, locked_art, !copy)?;
-        let art = art.into_iter().filter(|id| !arts.iter().any(|(_, a)| a.contains(id))).collect();
-        arts.push((i, art));
-    }
+    // Each artboard takes its art once and its own eligible screen print marks group.
+    let arts = super::panelcmds::artboards_art(s, &indices, move_art, locked_art, !copy)?;
     let ids: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
     let (index, moved) = s.edit(if copy { "Duplicate Artboard" } else { "Move Artboard" }, |d, _| {

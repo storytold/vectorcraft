@@ -152,6 +152,9 @@ pub(crate) struct Out {
     pub(super) tilings: HashMap<u64, Vec<Tiling>>,
     /// How deep art drawn apart (a pattern's cell, a Type 3 glyph) is nested.
     pub apart: u32,
+    /// The glyphs of fonts the file carries for families that aren't available, gathered for the
+    /// fonts kept with the document (see `file_fonts`).
+    pub file_glyphs: super::super::file_fonts::FileFontGlyphs,
 }
 
 fn sane(r: Rect) -> bool {
@@ -201,6 +204,7 @@ impl Out {
             shadings: HashSet::new(),
             tilings: HashMap::new(),
             apart: 0,
+            file_glyphs: Default::default(),
         }
     }
 
@@ -311,7 +315,7 @@ impl Out {
     pub(super) fn clip(&mut self, path: BezPath, rule: FillRule) -> Option<Arc<Clip>> {
         // Only a polygon that really covers the page: a diamond touching its edges has the page as
         // its bounding box but cuts its corners away (#1542).
-        if path.elements().len() <= 6 && vectorcraft_geom::hit::polygon_covers_rect(&path, self.frame, 0.5) {
+        if path.elements().len() <= 6 && craft_geom::hit::polygon_covers_rect(&path, self.frame, 0.5) {
             return None;
         }
         self.next_clip += 1;

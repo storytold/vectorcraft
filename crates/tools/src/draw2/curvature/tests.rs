@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
+use craft_geom::{ParamCurve, PathData};
 use vectorcraft_doc::{Appearance, Document, Node, Selection};
-use vectorcraft_geom::{ParamCurve, PathData};
 
 /// The Curvature tool has its own cursor, not the Pen's start-a-path one.
 #[test]
@@ -137,6 +137,98 @@ fn moving_a_corner_without_handles_keeps_its_sides_straight() {
     assert!(curvature_move(&mut sp, 0, pt(80.0, 70.0)));
     assert!((0..sp.segment_count()).all(|i| sp.segment_is_line(i)));
     assert_eq!(sp.anchors[0], Anchor::corner(pt(80.0, 70.0)));
+}
+
+/// A circle's top point dragged far up stretches it into a shape that narrows from its sides
+/// toward the point (#6192), instead of swinging out wider than the circle first. The moved point
+/// stays smooth, and its segments meet the neighbors' unchanged tangents.
+#[test]
+fn stretching_a_circle_narrows_toward_the_dragged_point() {
+    let k = 100.0 * 0.552_284_749_830_793_4;
+    let circle = SubPath::new(
+        vec![
+            Anchor::with_handles(pt(0.0, -100.0), pt(-k, -100.0), pt(k, -100.0)),
+            Anchor::with_handles(pt(100.0, 0.0), pt(100.0, -k), pt(100.0, k)),
+            Anchor::with_handles(pt(0.0, 100.0), pt(k, 100.0), pt(-k, 100.0)),
+            Anchor::with_handles(pt(-100.0, 0.0), pt(-100.0, k), pt(-100.0, -k)),
+        ],
+        true,
+    );
+    // On the circle, the neighbors' tangents match it, and the point keeps the circle's handles.
+    let mut near = circle.clone();
+    assert!(curvature_move(&mut near, 0, pt(0.0, -100.0)));
+    for (a, b) in near.anchors.iter().zip(&circle.anchors) {
+        assert!(a.h_in.distance(b.h_in) < 1e-6 && a.h_out.distance(b.h_out) < 1e-6, "{a:?} != {b:?}");
+    }
+    for top in [-150.0, -250.0, -400.0, -800.0] {
+        let mut sp = circle.clone();
+        assert!(curvature_move(&mut sp, 0, pt(0.0, top)));
+        let a = sp.anchors[0];
+        assert_eq!(a.kind, AnchorKind::Smooth);
+        assert!(collinear(a.h_in - a.p, a.h_out - a.p) && (a.h_in - a.p).dot(a.h_out - a.p) < 0.0);
+        // Segment 0 runs from the top to the right point, segment 3 from the left point to the top.
+        for (seg, side) in [(0, 1.0), (3, -1.0)] {
+            let c = sp.segment(seg);
+            let mut last: Option<f64> = None;
+            for j in 0..=200 {
+                let t = j as f64 / 200.0;
+                let p = c.eval(if side > 0.0 { t } else { 1.0 - t });
+                assert!(p.x.abs() <= 100.0 + 1e-9, "top {top}: segment {seg} swings out to x = {}", p.x);
+                // From the top down to the side the width only grows.
+                if let Some(l) = last {
+                    assert!(p.x.abs() >= l - 1e-9, "top {top}: segment {seg} narrows again at t = {t}");
+                }
+                last = Some(p.x.abs());
+            }
+        }
+    }
+}
+
+/// The moved point's handles change continuously while it crosses a neighbor's tangent line, while
+/// the line its own handle runs along passes through the neighbor, and while the two lines turn
+/// parallel.
+#[test]
+fn a_moved_point_s_handles_change_continuously() {
+    let handles = |sp: &SubPath, q: Point| -> (Vec2, Vec2) {
+        let mut sp = sp.clone();
+        assert!(curvature_move(&mut sp, 1, q));
+        (sp.anchors[1].h_in - q, sp.anchors[1].h_out - q)
+    };
+    let near = |a: (Vec2, Vec2), b: (Vec2, Vec2)| (a.0 - b.0).hypot() < 0.05 && (a.1 - b.1).hypot() < 0.05;
+    // The neighbor's handle points away from the moved point: its line passes through it at y = 0.
+    let away = SubPath::new(
+        vec![
+            Anchor::corner(pt(-100.0, 0.0)),
+            Anchor::with_handles(pt(0.0, -20.0), pt(-30.0, -20.0), pt(30.0, -20.0)),
+            Anchor::with_handles(pt(100.0, 0.0), pt(200.0, 10.0), pt(0.0, -10.0)),
+        ],
+        false,
+    );
+    assert!(near(handles(&away, pt(0.0, -0.001)), handles(&away, pt(0.0, 0.001))));
+    // The neighbor's handle runs the same way as the moved point's: their lines are parallel at x = 0.
+    let parallel = SubPath::new(
+        vec![
+            Anchor::corner(pt(-100.0, 0.0)),
+            Anchor::with_handles(pt(0.0, -50.0), pt(-30.0, -50.0), pt(30.0, -50.0)),
+            Anchor::with_handles(pt(100.0, 0.0), pt(150.0, 0.0), pt(50.0, 0.0)),
+        ],
+        false,
+    );
+    assert!(near(handles(&parallel, pt(-0.001, -50.0)), handles(&parallel, pt(0.001, -50.0))));
+    // A circle's top dragged across the right point's tangent line, x = 100.
+    let k = 100.0 * 0.552_284_749_830_793_4;
+    let circle = SubPath::new(
+        vec![
+            Anchor::with_handles(pt(-100.0, 0.0), pt(-100.0, k), pt(-100.0, -k)),
+            Anchor::with_handles(pt(0.0, -100.0), pt(-k, -100.0), pt(k, -100.0)),
+            Anchor::with_handles(pt(100.0, 0.0), pt(100.0, -k), pt(100.0, k)),
+            Anchor::with_handles(pt(0.0, 100.0), pt(k, 100.0), pt(-k, 100.0)),
+        ],
+        true,
+    );
+    for y in [-150.0, -300.0] {
+        assert!(near(handles(&circle, pt(99.999, y)), handles(&circle, pt(100.001, y))), "y {y}");
+    }
 }
 
 #[test]

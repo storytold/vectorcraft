@@ -20,7 +20,6 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, Node, NodeId, TextStyleDef};
 
-use super::clipboard::SwatchChoices;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
 use crate::Clipboard;
 
@@ -109,6 +108,16 @@ pub struct LibraryColor {
     /// A spot colour's tint (0..1; 1 for a process colour).
     #[serde(default = "full_tint", skip_serializing_if = "is_full_tint")]
     pub tint: f32,
+}
+
+/// Color `c` in words: its hex value for an RGB color, else its values in its own model
+/// ("C=10 M=20 Y=30 K=0", "Gray K=40", "L=52 a=70 b=-30"), as a new swatch of it is named. A
+/// library color without a swatch is named this, and the Libraries panel shows it beside a name.
+pub fn color_values(c: Color) -> String {
+    match c {
+        Color::Rgb { .. } => c.to_hex(),
+        _ => vectorcraft_doc::swatches::color_name(c),
+    }
 }
 
 fn full_tint() -> f32 {
@@ -704,7 +713,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Library",
             [],
             None,
-            "{library?: id or name (default: the current library, made when there is none), kind: graphic|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle, ids?: objects (default: the selection), name?, color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the spot swatch it is, kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects with every resource they use; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's)}",
+            "{library?: id or name (default: the current library, made when there is none), kind: graphic|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle, ids?: objects (default: the selection), name?, color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects with every resource they use; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's)}",
             has_doc,
             add
         ),
@@ -713,7 +722,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic; default: the first artboard's centre), to?: fill|stroke (colors, gradients, patterns; default: the kind's), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along, selected, one undo step; colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document (a name the document gives another pattern gets a number; the same pattern is reused) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked) and apply it to the selected text, one undo step → {kind, ids?, style?}",
+            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic; default: the first artboard's centre), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along, selected, one undo step; colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document (a name the document gives another pattern gets a number; the same pattern is reused, also when its art links to the document's own color of a name; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked) and apply it to the selected text, one undo step → {kind, ids?, style?}",
             has_doc,
             use_item
         ),
@@ -1037,27 +1046,28 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
         _ => String::new(),
     };
     let name = if name.trim().is_empty() || name.starts_with('<') { "Graphic".to_string() } else { name };
-    let thumbnail = super::fileio::preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
+    let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(LibraryGraphic { id: String::new(), name, width: bounds.width(), height: bounds.height(), data, thumbnail })
 }
 
-/// The first selected object's solid fill (`stroke`: stroke) colour, else the default one, with a
-/// name: its swatch's, else its hex. A colour linked to a spot swatch keeps the ink (the swatch's
-/// name and full-strength colour) and its tint.
+/// The first selected object's solid fill (`stroke`: stroke) color, else the default one, with a
+/// name: its swatch's, else its values ([`color_values`]). A color linked to a spot swatch keeps
+/// the ink (the swatch's name and full-strength color) and its tint.
 fn color_of(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<NewColor> {
-    // A colour given (a swatch dropped on the panel), with its spot swatch's name when it has one.
+    // A color given (a swatch dropped on the panel), with its swatch's name when it has one.
     if let Some(c) = p.get("color").filter(|v| !v.is_null()) {
         let color = color_value(c).ok_or_else(|| bad(cmd, "bad colour"))?;
-        let swatch = str_param(p, "swatch").map(str::to_string);
+        let swatch = str_param(p, "swatch").filter(|n| !n.is_empty()).map(str::to_string);
         let tint = super::paint::tint_param(p, cmd)?.unwrap_or(1.0);
-        let given = NewColor { name: color.to_hex(), color, spot: None, tint: 1.0 };
+        let name = swatch.clone().unwrap_or_else(|| color_values(color));
+        let given = NewColor { name, color, spot: None, tint: 1.0 };
         return Ok(spot_color(s, given, swatch, tint));
     }
     match selected_paint(s, p, stroke, cmd)? {
         Paint::Solid { color, swatch, tint } => {
             let swatch = swatch.filter(|n| !n.is_empty());
-            let name = swatch.clone().unwrap_or_else(|| color.to_hex());
+            let name = swatch.clone().unwrap_or_else(|| color_values(color));
             Ok(spot_color(s, NewColor { name, color, spot: None, tint: 1.0 }, swatch, tint))
         }
         Paint::None => Err(bad(cmd, if stroke { "the selection has no stroke colour" } else { "the selection has no fill colour" })),
@@ -1093,7 +1103,7 @@ fn selected_paint(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Pai
         // Type's characters paint in its own space: a gradient there takes its placement in the
         // document, so that it keeps the direction it shows.
         match paint {
-            Paint::Gradient(g) if to_doc != vectorcraft_geom::Affine::IDENTITY => {
+            Paint::Gradient(g) if to_doc != craft_geom::Affine::IDENTITY => {
                 let mut geom = g.resolve(bounds);
                 geom.transform(to_doc, g.gradient.kind);
                 Some(Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..(**g).clone() })))
@@ -1149,16 +1159,16 @@ fn pattern_of(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Library
     };
     let def = d.pattern(&name).ok_or_else(|| bad(cmd, format!("no pattern swatch `{name}`")))?;
     let (w, h) = def.period();
-    let r = vectorcraft_geom::Rect::from_origin_size((0.0, 0.0), (w, h));
+    let r = craft_geom::Rect::from_origin_size((0.0, 0.0), (w, h));
     let paint = vectorcraft_doc::pattern::pattern_paint(&name);
-    let node = Node::path(NodeId(1), vectorcraft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
+    let node = Node::path(NodeId(1), craft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
     let mut doc = Clipboard::gather(d, vec![node]).to_document();
     doc.artboards.truncate(1);
     match doc.artboards.first_mut() {
         Some(a) => a.rect = r,
         None => return Err(bad(cmd, "the graphic's document has no artboard")),
     }
-    let thumbnail = super::fileio::preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
+    let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(LibraryPattern { name: name.clone(), pattern: name, data, thumbnail })
 }
@@ -1186,6 +1196,7 @@ fn item_param<'a>(s: &Session, p: &'a Value, cmd: &str) -> Result<(String, Kind,
 
 fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.use";
+    super::switch_or(p, "defaultsOnly", false, C)?;
     // A replay (the journal) carries what the item was, so it doesn't depend on the library.
     let recorded = p.get("recorded").cloned();
     let (kind, data) = match recorded {
@@ -1247,18 +1258,20 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Kind::FillColor | Kind::StrokeColor => {
             let stroke = to_stroke(p, kind)?;
+            let only = super::paint::defaults_only(s, p, C, stroke)?;
             let color = data.get("color").cloned().ok_or_else(|| bad(C, "no colour"))?;
             let set = if stroke { "paint.setStroke" } else { "paint.setFill" };
             match str_param(&data, "spot").map(str::trim).filter(|n| !n.is_empty()) {
-                Some(ink) => use_spot(s, set, ink, &color, &data)?,
+                Some(ink) => use_spot(s, set, ink, &color, &data, only)?,
                 None => {
-                    s.execute(set, &json!({ "color": color }))?;
+                    s.execute(set, &super::paint::with_defaults_only(json!({ "color": color }), only))?;
                 }
             }
             Ok(json!({ "kind": if stroke { "strokeColor" } else { "fillColor" } }))
         }
         Kind::FillGradient | Kind::StrokeGradient => {
             let stroke = to_stroke(p, kind)?;
+            let only = super::paint::defaults_only(s, p, C, stroke)?;
             let damaged = || bad(C, "the library item is damaged");
             let mut g: GradientPaint = data.get("gradient").cloned().and_then(|v| serde_json::from_value(v).ok()).ok_or_else(damaged)?;
             if !clean_gradient(&mut g) {
@@ -1268,12 +1281,13 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             for st in &mut g.gradient.stops {
                 st.color = super::paint::new_color(s, &json!({}), st.color);
             }
-            super::paint::apply_paint(s, &json!({}), Paint::Gradient(Box::new(g)), !stroke)?;
+            super::paint::apply_paint(s, &super::paint::with_defaults_only(json!({}), only), Paint::Gradient(Box::new(g)), !stroke)?;
             Ok(json!({ "kind": if stroke { "strokeGradient" } else { "fillGradient" } }))
         }
         Kind::FillPattern | Kind::StrokePattern => {
             let stroke = to_stroke(p, kind)?;
-            let pattern = use_pattern(s, &data, stroke)?;
+            let only = super::paint::defaults_only(s, p, C, stroke)?;
+            let pattern = use_pattern(s, &data, stroke, only)?;
             Ok(json!({ "kind": if stroke { "strokePattern" } else { "fillPattern" }, "pattern": pattern }))
         }
         Kind::CharStyle | Kind::ParaStyle => {
@@ -1304,8 +1318,8 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
 /// Paint with library spot colour `ink` (`color` its full-strength colour, `data`'s `tint` its
 /// tint) through `set` (paint.setFill or paint.setStroke), linked to the document's spot swatch of
 /// that name: the one it has when it is the same colour, else a new one (a name taken by another
-/// colour gets a number), one undo step (#5812).
-fn use_spot(s: &mut Session, set: &str, ink: &str, color: &Value, data: &Value) -> Result<()> {
+/// colour gets a number), one undo step (#5812). With `only`, only the default takes it.
+fn use_spot(s: &mut Session, set: &str, ink: &str, color: &Value, data: &Value, only: bool) -> Result<()> {
     const C: &str = "library.use";
     let c = color_value(color).ok_or_else(|| bad(C, "the library item is damaged"))?;
     let tint = data.get("tint").and_then(Value::as_f64).filter(|t| t.is_finite()).map_or(1.0, |t| t.clamp(0.0, 1.0));
@@ -1322,7 +1336,7 @@ fn use_spot(s: &mut Session, set: &str, ink: &str, color: &Value, data: &Value) 
         if tint < 1.0 {
             p["tint"] = json!(tint * 100.0);
         }
-        s.execute(set, &p)?;
+        s.execute(set, &super::paint::with_defaults_only(p, only))?;
         Ok(())
     })
 }
@@ -1340,8 +1354,8 @@ fn to_stroke(p: &Value, kind: Kind) -> Result<bool> {
 /// Add library pattern `data` (`{pattern, data}`) to the document, with its swatch and the
 /// resources its art uses (the same pattern there already is reused; a name the document gives
 /// another one gets a number), and paint the selection's fill (`stroke`: stroke) and the default
-/// with it, one undo step → the pattern's name in the document.
-fn use_pattern(s: &mut Session, data: &Value, stroke: bool) -> Result<String> {
+/// with it (with `only`, only the default), one undo step → the pattern's name in the document.
+fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Result<String> {
     const C: &str = "library.use";
     let damaged = || bad(C, "the library item is damaged");
     let bytes = data.get("data").and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or_else(damaged)?;
@@ -1353,12 +1367,13 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool) -> Result<String> {
     if clip.nodes.is_empty() {
         return Err(damaged());
     }
-    let choices = SwatchChoices::default();
-    // The pattern's name in the document, worked out on a copy: nothing to add is no edit.
-    let mut probe = (*s.doc()?.doc).clone();
-    let imported = clip.import_into(&mut probe, &choices, false)?;
-    let renamed = imported.renamed.iter().find(|r| r["kind"] == "pattern" && r["from"] == name.as_str()).and_then(|r| r["to"].as_str());
-    let target = renamed.unwrap_or(&name).to_string();
+    // The pattern's name in the document, worked out on a copy: nothing to add is no edit. A global
+    // or spot color the pattern's art links to keeps the library's color, as Add to Swatches brings
+    // a library pattern's colors.
+    let current = s.doc()?.doc.clone();
+    let (choices, probe, imported) = super::patternlib::probe_import(&current, &doc, &name, &clip, &Default::default())?;
+    drop(current);
+    let target = super::patternlib::imported_name(&imported, &name);
     let paint = vectorcraft_doc::pattern::pattern_paint(&target);
     // A pattern the document holds without a swatch (an imported SVG's) gets one.
     let has_swatch =
@@ -1378,7 +1393,7 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool) -> Result<String> {
         }
         // The pattern itself, not a swatch of its name (a color swatch can share it); `swatch` keeps
         // the placement of a pattern the targets already have, as picking its swatch does.
-        super::paint::apply_paint(s, &json!({ "swatch": target }), paint.clone(), !stroke)
+        super::paint::apply_paint(s, &super::paint::with_defaults_only(json!({ "swatch": target }), only), paint.clone(), !stroke)
     })?;
     Ok(target)
 }

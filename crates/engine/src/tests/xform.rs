@@ -1,9 +1,9 @@
 //! Transform & utility tools driven through `Session::pointer`, and their commands.
 
+use craft_geom::{Point, Rect, Vec2, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Node};
-use vectorcraft_geom::{Point, Rect, Vec2, shapes};
 use vectorcraft_tools::distort::perspective::{self as persp, Plane};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -76,6 +76,89 @@ fn rotate_tool_alt_release_copies() {
     s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 225.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 225.0).with_mods(alt), v).unwrap();
     assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 2);
+}
+
+/// The angle of `id`'s bounding box, in degrees: 0 for art square to the page.
+fn box_angle(s: &Session, id: NodeId) -> f64 {
+    s.doc().unwrap().doc.oriented_bounds(&[id], false).expect("oriented bounds").angle
+}
+
+/// Turns the selection with the Selection tool from just outside the top-left corner (100, 100) of
+/// its box: the press with no modifier, a drag with `drag` held, and the release with `release`.
+/// Returns the ids on the bottom layer just before the release.
+fn turn_box(s: &mut Session, drag: Mods, release: Mods) -> Vec<NodeId> {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("selection", v).unwrap();
+    // 8.49 pt outside the corner, past the handle.
+    s.pointer(&PointerEvent::new(PointerKind::Down, 94.0, 94.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 60.0).with_mods(drag), v).unwrap();
+    let during = layer_kids(s, 0);
+    s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 60.0).with_mods(release), v).unwrap();
+    during
+}
+
+/// A turn from the rotate zone just outside a corner of the Selection tool's bounding box, with
+/// Alt down at the release, turns a copy about the box's centre and leaves the original where it
+/// was, in one undo step: whether Alt went down during the drag (the preview shows the copy) or
+/// only once the pointer had stopped. The copy goes above its original, or directly below it in
+/// Draw Behind, as an Alt-drag move's copy does. A turn without Alt, and one with Alt let go before
+/// the release, turn the object itself, with no copy.
+#[test]
+fn an_alt_turn_of_the_bounding_box_turns_a_copy() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    for (alt_during_drag, mode) in [(true, "normal"), (false, "normal"), (true, "behind")] {
+        let mut s = session();
+        let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+        s.execute("view.drawMode", &json!({"mode": mode})).unwrap();
+        let before = bounds(&s, a);
+        let n = undo_len(&s);
+        let during = turn_box(&mut s, if alt_during_drag { alt } else { Mods::default() }, alt);
+        let what = format!("Alt during the drag: {alt_during_drag}, {mode}");
+        assert_eq!(during.len(), if alt_during_drag { 2 } else { 1 }, "{what}: the preview copies only with Alt");
+        let kids = layer_kids(&s, 0);
+        assert_eq!(kids.len(), 2, "{what}: a copy");
+        let copy = *kids.iter().find(|id| **id != a).expect("the copy");
+        let want = if mode == "behind" { vec![copy, a] } else { vec![a, copy] };
+        assert_eq!(kids, want, "{what}: the copy's place in the stack");
+        assert!(close(bounds(&s, a), before), "{what}: the original stays: {:?}", bounds(&s, a));
+        assert_eq!(box_angle(&s, a), 0.0, "{what}: the original is not turned");
+        assert!(box_angle(&s, copy).abs() > 1.0, "{what}: the copy is turned: {}", box_angle(&s, copy));
+        let centre = bounds(&s, copy).center();
+        assert!((centre - before.center()).hypot() < 1e-6, "{what}: about the box's centre: {centre:?}");
+        assert_eq!(undo_len(&s), n + 1, "{what}: one undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(layer_kids(&s, 0), vec![a], "{what}: undo removes the copy");
+        assert!(close(bounds(&s, a), before), "{what}");
+        // The next turn, with no Alt, turns the object itself.
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        turn_box(&mut s, Mods::default(), Mods::default());
+        assert_eq!(layer_kids(&s, 0), vec![a], "{what}: no copy without Alt");
+        assert!(box_angle(&s, a).abs() > 1.0, "{what}: the object turned: {}", box_angle(&s, a));
+    }
+    // Alt held during the drag and let go before the release: the object itself turns.
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    assert_eq!(turn_box(&mut s, alt, Mods::default()).len(), 2, "the preview copies while Alt is down");
+    assert_eq!(layer_kids(&s, 0), vec![a], "no copy");
+    assert!(box_angle(&s, a).abs() > 1.0, "the object turned: {}", box_angle(&s, a));
+    // An Alt turn canceled with Escape, then a press and release in the rotate zone with no drag:
+    // nothing is copied or turned, and no undo step is added.
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    let before = bounds(&s, a);
+    let n = undo_len(&s);
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("selection", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 94.0, 94.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 60.0).with_mods(alt), v).unwrap();
+    s.tool_key(ToolKey::Escape, alt, v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 60.0).with_mods(alt), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 94.0, 94.0).with_mods(alt), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 94.0, 94.0).with_mods(alt), v).unwrap();
+    assert_eq!(layer_kids(&s, 0), vec![a], "no copy");
+    assert!(close(bounds(&s, a), before), "not turned: {:?}", bounds(&s, a));
+    assert_eq!(box_angle(&s, a), 0.0);
+    assert_eq!(undo_len(&s), n, "no undo step");
 }
 
 /// Returns a session with a group of two rectangles and a rectangle to its right, both selected.
@@ -252,6 +335,170 @@ fn canceling_an_alt_drag_leaves_the_document_as_it_was() {
     assert_eq!(st.selection, selection);
     assert_eq!(undo_len(&s), undo);
     assert!(s.doc().unwrap().interaction.is_none());
+}
+
+/// Returns the ids of the children of the document's layer `layer` (0 is the bottom one).
+fn layer_kids(s: &Session, layer: usize) -> Vec<NodeId> {
+    s.doc().unwrap().doc.layers[layer].children().unwrap().iter().map(|n| n.id).collect()
+}
+
+/// Returns a session with three squares side by side, `a`, `b` and `c` from the bottom of the
+/// stack up, and `b` selected; and their ids.
+fn three_squares() -> (Session, [NodeId; 3]) {
+    let mut s = session();
+    let ids = [100.0, 200.0, 300.0].map(|x| rect(&mut s, x, 100.0, 40.0, 40.0));
+    s.execute("select.set", &json!({"ids": [ids[1].0]})).unwrap();
+    (s, ids)
+}
+
+/// Alt-drags the selection 80 pt down with `tool`, pressing at `press`.
+fn alt_drag(s: &mut Session, tool: &str, press: (f64, f64)) {
+    s.select_tool(tool, ViewInfo::default()).unwrap();
+    drag_at(s, PointerKind::Down, press, true);
+    for dy in [20.0, 50.0, 80.0] {
+        drag_at(s, PointerKind::Drag, (press.0, press.1 + dy), true);
+    }
+    drag_at(s, PointerKind::Up, (press.0, press.1 + 80.0), true);
+}
+
+/// In Draw Behind, an Alt-drag with the Selection tool, or with Direct Selection on an object
+/// selected whole, puts the copy directly below its original, selected, in one undo step. In Draw
+/// Normal and Draw Inside the copy goes directly above it, as before.
+#[test]
+fn an_alt_drag_in_draw_behind_puts_the_copy_directly_below_its_original() {
+    for (tool, press) in [("selection", (220.0, 120.0)), ("directSelection", (200.0, 100.0))] {
+        for mode in ["behind", "normal", "inside"] {
+            let (mut s, [a, b, c]) = three_squares();
+            s.execute("view.drawMode", &json!({"mode": mode})).unwrap();
+            let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+            alt_drag(&mut s, tool, press);
+            let what = format!("{tool}, {mode}");
+            let kids = layer_kids(&s, 0);
+            let copy = s.doc().unwrap().selection.objects.clone();
+            assert_eq!(copy.len(), 1, "{what}: the copy is selected");
+            let want = if mode == "behind" { vec![a, copy[0], b, c] } else { vec![a, b, copy[0], c] };
+            assert_eq!(kids, want, "{what}");
+            assert!(close(bounds(&s, copy[0]), Rect::new(200.0, 180.0, 240.0, 220.0)), "{what}: {:?}", bounds(&s, copy[0]));
+            assert!(close(bounds(&s, b), Rect::new(200.0, 100.0, 240.0, 140.0)), "{what}: the original stays");
+            assert_eq!(undo_len(&s), undo + 1, "{what}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(*s.doc().unwrap().doc == *before, "{what}: Undo gives back the document");
+        }
+    }
+}
+
+/// In Draw Behind, an Alt-drag of several objects puts each copy directly below its own original,
+/// in the original's group or layer: objects side by side in one layer, a group (copied whole) and
+/// an object in another layer.
+#[test]
+fn an_alt_drag_in_draw_behind_puts_each_copy_below_its_own_original() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 40.0, 40.0);
+    let x = rect(&mut s, 200.0, 100.0, 40.0, 40.0);
+    let y = rect(&mut s, 260.0, 100.0, 40.0, 40.0);
+    s.execute("select.set", &json!({"ids": [x.0, y.0]})).unwrap();
+    let g = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let c = rect(&mut s, 400.0, 100.0, 40.0, 40.0);
+    s.execute("layer.new", &json!({})).unwrap();
+    let d = rect(&mut s, 500.0, 100.0, 40.0, 40.0);
+    assert_eq!(layer_kids(&s, 0), vec![a, g, c]);
+    assert_eq!(layer_kids(&s, 1), vec![d]);
+    s.execute("select.set", &json!({"ids": [a.0, g.0, c.0, d.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    let undo = undo_len(&s);
+    alt_drag(&mut s, "selection", (120.0, 120.0));
+    let (bottom, top) = (layer_kids(&s, 0), layer_kids(&s, 1));
+    assert_eq!(bottom.len(), 6, "{bottom:?}");
+    assert_eq!([bottom[1], bottom[3], bottom[5], top[1]], [a, g, c, d], "the originals keep their order");
+    let copies = [bottom[0], bottom[2], bottom[4], top[0]];
+    let mut selected = s.doc().unwrap().selection.objects.clone();
+    selected.sort_unstable();
+    let mut want = copies.to_vec();
+    want.sort_unstable();
+    assert_eq!(selected, want, "the copies are selected");
+    let group_copy = s.doc().unwrap().doc.node(copies[1]).unwrap().children().map(Vec::len);
+    assert_eq!(group_copy, Some(2), "the group is copied whole, once");
+    assert_eq!(undo_len(&s), undo + 1);
+}
+
+/// `drawBehind` puts the copies of an interaction's previews below their originals only in Draw
+/// Behind and only with `copy`: a later preview without it does not reuse the copies made below,
+/// and a transform with `copy` but without `drawBehind`, `object.move` with `copy`, and Transform
+/// Again after an Alt-drag in Draw Behind put their copies above. A `drawBehind` that is not true or
+/// false is refused, and the document and its undo history stay as they were.
+#[test]
+fn only_an_alt_drag_copy_follows_draw_behind() {
+    let (mut s, [a, b, c]) = three_squares();
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    s.begin_interaction("Copy").unwrap();
+    let below = json!({"matrix": [1, 0, 0, 1, 0, 80], "copy": true, "drawBehind": true});
+    s.preview("object.transform", &below).unwrap();
+    let first = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(layer_kids(&s, 0), vec![a, first[0], b, c]);
+    s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 90], "copy": true})).unwrap();
+    let second = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(layer_kids(&s, 0), vec![a, b, second[0], c], "a copy without `drawBehind` goes above");
+    s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 90], "copy": false, "drawBehind": true})).unwrap();
+    assert_eq!(layer_kids(&s, 0), vec![a, b, c], "without `copy`, nothing is copied");
+    s.cancel_interaction().unwrap();
+
+    let (mut s, [a, b, c]) = three_squares();
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    for (cmd, params) in
+        [("object.transform", json!({"matrix": [1, 0, 0, 1, 0, 80], "copy": true})), ("object.move", json!({"dx": 0, "dy": 80, "copy": true}))]
+    {
+        s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+        let copy = ids_of(&s.execute(cmd, &params).unwrap());
+        assert_eq!(layer_kids(&s, 0), vec![a, b, copy[0], c], "{cmd}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    // An object listed twice is copied twice, each copy directly below it in turn.
+    let twice =
+        ids_of(&s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 80], "copy": true, "drawBehind": true, "ids": [b.0, b.0]})).unwrap());
+    assert_eq!(layer_kids(&s, 0), vec![a, twice[0], twice[1], b, c]);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    alt_drag(&mut s, "selection", (220.0, 120.0));
+    let copy = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(layer_kids(&s, 0), vec![a, copy[0], b, c]);
+    let Some(LastTransform::Matrix(_, options)) = s.doc().unwrap().last_transform.clone() else { panic!("the drag is kept for Transform Again") };
+    assert!(options.get("drawBehind").is_none(), "{options}");
+    let again = ids_of(&s.execute("object.transformAgain", &json!({})).unwrap());
+    assert_eq!(layer_kids(&s, 0), vec![a, copy[0], again[0], b, c], "Transform Again copies above");
+
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    let e = s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 80], "copy": true, "drawBehind": "yes"})).unwrap_err();
+    assert!(e.to_string().contains("`drawBehind` must be true or false"), "{e}");
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+    assert_eq!(undo_len(&s), undo);
+}
+
+/// In Draw Behind, the copy of a clip group's clipping path goes directly above it, so the clipping
+/// path stays the group's bottom child; the copy of the clipped art goes below that art.
+#[test]
+fn a_copy_in_draw_behind_leaves_the_clipping_path_at_the_bottom() {
+    let mut s = session();
+    let art = rect(&mut s, 100.0, 100.0, 80.0, 80.0);
+    rect(&mut s, 110.0, 110.0, 40.0, 40.0);
+    s.execute("select.all", &json!({})).unwrap();
+    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let kids = |s: &Session| -> Vec<NodeId> { s.doc().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect() };
+    let [mask, clipped] = kids(&s)[..] else { panic!("{:?}", kids(&s)) };
+    assert_eq!(clipped, art);
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    let params = |ids: [NodeId; 2]| json!({"matrix": [1, 0, 0, 1, 0, 80], "copy": true, "drawBehind": true, "ids": [ids[0].0, ids[1].0]});
+    let copies = ids_of(&s.execute("object.transform", &params([mask, art])).unwrap());
+    assert_eq!(kids(&s), vec![mask, copies[0], copies[1], art]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    // An object listed twice is copied one at a time, over the clipping path too.
+    let copies = ids_of(&s.execute("object.transform", &params([mask, mask])).unwrap());
+    assert_eq!(kids(&s), vec![mask, copies[1], copies[0], art]);
+}
+
+/// Returns the `ids` of a command's reply.
+fn ids_of(r: &Value) -> Vec<NodeId> {
+    r["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect()
 }
 
 /// Returns a session with the grid and the square of [`persp_session`], the grid shown with its
@@ -480,8 +727,43 @@ fn reflect_and_shear_tools() {
     assert!((b.width() - 150.0).abs() < 1e-6, "{b:?}");
 }
 
-/// Reflect and Shear return an error for an `axis` they don't take (Reflect's names it and also
-/// takes an angle): nothing moves and no undo step is recorded. A null `axis` counts as not given: Reflect
+/// Two clicks with the Reflect tool reflect the selection across the line through both points as
+/// one undo step; with Alt on the second click, a copy is reflected and Undo removes it.
+#[test]
+fn two_reflect_clicks_reflect_across_their_line_as_one_undo_step() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    s.select_tool("reflect", ViewInfo::default()).unwrap();
+    let click = |s: &mut Session, x: f64, y: f64, alt: bool| {
+        drag_at(s, PointerKind::Down, (x, y), alt);
+        drag_at(s, PointerKind::Up, (x, y), alt);
+    };
+    let n = undo_len(&s);
+    click(&mut s, 300.0, 50.0, false);
+    assert_eq!(undo_len(&s), n);
+    assert!(close(bounds(&s, a), Rect::new(100.0, 100.0, 200.0, 150.0)));
+    click(&mut s, 300.0, 250.0, false);
+    assert!(close(bounds(&s, a), Rect::new(400.0, 100.0, 500.0, 150.0)), "{:?}", bounds(&s, a));
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(close(bounds(&s, a), Rect::new(100.0, 100.0, 200.0, 150.0)));
+
+    let children = |s: &Session| s.doc().unwrap().doc.layers[0].children().unwrap().len();
+    click(&mut s, 50.0, 300.0, false);
+    click(&mut s, 350.0, 300.0, true);
+    assert_eq!(children(&s), 2);
+    assert!(close(bounds(&s, a), Rect::new(100.0, 100.0, 200.0, 150.0)));
+    // The copy is selected and reflected across y = 300.
+    let copy = s.doc().unwrap().selection.objects.clone();
+    assert!(copy.len() == 1 && copy[0] != a, "{copy:?}");
+    assert!(close(bounds(&s, copy[0]), Rect::new(100.0, 450.0, 200.0, 500.0)), "{:?}", bounds(&s, copy[0]));
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(children(&s), 1);
+}
+
+/// Reflect and Shear return an error for an `axis` they don't take, naming it (both also take an
+/// angle, Shear's from -359° to 359°): nothing moves and no undo step is recorded. A null `axis` counts as not given: Reflect
 /// then reflects across the vertical axis and Shear shears along the horizontal one.
 #[test]
 fn reflect_and_shear_reject_unknown_axes_without_changing_state() {
@@ -489,13 +771,17 @@ fn reflect_and_shear_reject_unknown_axes_without_changing_state() {
     let a = rect(&mut s, 10.0, 20.0, 30.0, 10.0);
     let n = undo_len(&s);
     let reflect = "axis must be \"vertical\", \"horizontal\" or an angle in degrees";
-    let shear = "`axis` must be one of horizontal, vertical";
+    let shear = "axis must be \"horizontal\", \"vertical\" or an angle in degrees from -359 to 359";
     for (cmd, p, msg) in [
         ("object.reflect", json!({"axis": "diagonal", "origin": [0, 0]}), format!("{reflect}, not `diagonal`")),
         ("object.reflect", json!({"axis": "45", "origin": [0, 0]}), format!("{reflect}, not `45`")),
         ("object.reflect", json!({"axis": true, "origin": [0, 0]}), format!("{reflect}, not `true`")),
-        ("object.shear", json!({"angle": 30, "axis": "diagonal"}), shear.to_string()),
-        ("object.shear", json!({"angle": 30, "axis": 90}), shear.to_string()),
+        ("object.shear", json!({"angle": 30, "axis": "diagonal"}), format!("{shear}, not `diagonal`")),
+        ("object.shear", json!({"angle": 30, "axis": "90"}), format!("{shear}, not `90`")),
+        ("object.shear", json!({"angle": 30, "axis": 360}), format!("{shear}, not `360`")),
+        ("object.shear", json!({"angle": 30, "axis": -359.5}), format!("{shear}, not `-359.5`")),
+        ("object.shear", json!({"angle": 30, "axis": [45]}), format!("{shear}, not `[45]`")),
+        ("object.shear", json!({"angle": 30, "axis": false}), format!("{shear}, not `false`")),
     ] {
         let e = s.execute(cmd, &p).expect_err(&format!("{cmd} {p}"));
         assert_eq!(e.to_string(), format!("invalid parameters for `{cmd}`: {msg}"));
@@ -509,6 +795,119 @@ fn reflect_and_shear_reject_unknown_axes_without_changing_state() {
     s.execute("object.shear", &json!({"angle": 45, "axis": null, "origin": [0, 0]})).unwrap();
     let b = bounds(&s, a);
     assert!((b.y0 + 30.0).abs() < 1e-6 && (b.y1 + 20.0).abs() < 1e-6 && b.width() > 30.0, "along the horizontal axis: {b:?}");
+}
+
+/// Shear takes an angle from -359 to 359 degrees and shears by its tangent: 60 and -60 slant
+/// opposite ways, and 120 and 300 slant as -60 does.
+#[test]
+fn shear_angles_slant_by_their_tangent() {
+    let run = 100.0 * 60f64.to_radians().tan();
+    for (angle, want) in [
+        (60.0, Rect::new(-run, 0.0, 100.0, 100.0)),
+        (-60.0, Rect::new(0.0, 0.0, 100.0 + run, 100.0)),
+        (120.0, Rect::new(0.0, 0.0, 100.0 + run, 100.0)),
+        (300.0, Rect::new(0.0, 0.0, 100.0 + run, 100.0)),
+        (-359.0, Rect::new(-100.0 * 1f64.to_radians().tan(), 0.0, 100.0, 100.0)),
+    ] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        s.execute("object.shear", &json!({"angle": angle, "origin": [0, 0]})).unwrap();
+        assert!(close(bounds(&s, a), want), "{angle}: {:?}, want {want:?}", bounds(&s, a));
+    }
+}
+
+/// Shear returns an error for an angle outside -359 to 359 and for ±90 and ±270, which have no
+/// finite shear (within a billionth of a degree too); nothing moves and no undo step is recorded.
+#[test]
+fn shear_rejects_angles_with_no_shear_or_out_of_range() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 20.0, 30.0, 10.0);
+    let n = undo_len(&s);
+    let none = |v: f64| format!("invalid parameters for `object.shear`: `angle` cannot be {v}: ±90 and ±270 degrees have no shear");
+    let range = |v: f64| format!("invalid parameters for `object.shear`: `angle` must be from -359 to 359 degrees, not {v}");
+    for (angle, msg) in [
+        (90.0, none(90.0)),
+        (-90.0, none(-90.0)),
+        (270.0, none(270.0)),
+        (-270.0, none(-270.0)),
+        (90.0 + 1e-12, none(90.0 + 1e-12)),
+        (360.0, range(360.0)),
+        (-359.5, range(-359.5)),
+        (1e300, range(1e300)),
+    ] {
+        let e = s.execute("object.shear", &json!({"angle": angle})).expect_err(&angle.to_string());
+        assert_eq!(e.to_string(), msg);
+    }
+    assert!(s.execute("object.shear", &json!({"angle": "45"})).is_err(), "a string is not an angle");
+    assert!(close(bounds(&s, a), Rect::new(10.0, 20.0, 40.0, 30.0)), "nothing moved: {:?}", bounds(&s, a));
+    assert_eq!(undo_len(&s), n, "no undo step");
+}
+
+/// Shear by 0, 180 or -180 degrees, along either axis, has no slant: the art keeps its exact
+/// coordinates and no undo step is recorded.
+#[test]
+fn shear_by_0_and_180_changes_nothing() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 20.0, 30.0, 10.0);
+    let before = bounds(&s, a);
+    let n = undo_len(&s);
+    for angle in [180.0, -180.0, 0.0, 180.0 + 1e-12, -180.0 - 1e-12] {
+        for axis in ["horizontal", "vertical"] {
+            s.execute("object.shear", &json!({"angle": angle, "axis": axis})).unwrap();
+            assert_eq!(bounds(&s, a), before, "{angle} {axis}");
+            assert_eq!(undo_len(&s), n, "{angle} {axis}: no undo step");
+        }
+    }
+}
+
+/// Shear along an axis at an angle, counter-clockwise from horizontal on the page: each point
+/// slides along the axis by the tangent of the shear angle times its distance across the axis
+/// from the origin. -359° and 359° are taken, the shear is one undo step and Transform Again
+/// repeats it; 0° and 90° shear as the named axes do, and a copy leaves the original in place.
+#[test]
+fn shear_along_an_axis_at_an_angle() {
+    let anchors = |s: &Session, id: NodeId| -> Vec<Point> {
+        s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().map(|(_, _, an)| an.p).collect()
+    };
+    // The axis's direction and the direction a quarter turn counter-clockwise from it, with y down.
+    let sheared = |p: Point, o: Point, axis: f64, angle: f64| {
+        let (a, k) = (axis.to_radians(), angle.to_radians().tan());
+        let (along, across) = (Vec2::new(a.cos(), -a.sin()), Vec2::new(-a.sin(), -a.cos()));
+        p + along * (k * (p - o).dot(across))
+    };
+    let near = |a: &[Point], b: &[Point]| a.len() == b.len() && a.iter().zip(b).all(|(p, q)| p.distance(*q) < 1e-9);
+    let o = Point::new(20.0, 30.0);
+    for (axis, angle) in [(45.0, 30.0), (-120.5, 20.0), (359.0, 30.0), (-359.0, -30.0), (30.0, 30.0)] {
+        let mut s = session();
+        let a = rect(&mut s, 100.0, 100.0, 60.0, 20.0);
+        let before = anchors(&s, a);
+        let n = undo_len(&s);
+        s.execute("object.shear", &json!({"angle": angle, "axis": axis, "origin": [o.x, o.y]})).unwrap();
+        let want: Vec<Point> = before.iter().map(|p| sheared(*p, o, axis, angle)).collect();
+        assert!(near(&anchors(&s, a), &want), "{axis}° {angle}°: {:?}, not {want:?}", anchors(&s, a));
+        assert_eq!(undo_len(&s), n + 1, "one undo step");
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        let again: Vec<Point> = want.iter().map(|p| sheared(*p, o, axis, angle)).collect();
+        assert!(near(&anchors(&s, a), &again), "Transform Again at {axis}°: {:?}", anchors(&s, a));
+    }
+    for (named, axis) in [("horizontal", 0.0), ("vertical", 90.0), ("vertical", -270.0)] {
+        let mut s = session();
+        let a = rect(&mut s, 100.0, 100.0, 60.0, 20.0);
+        s.execute("object.shear", &json!({"angle": 30, "axis": named, "origin": [o.x, o.y]})).unwrap();
+        let by_name = anchors(&s, a);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("object.shear", &json!({"angle": 30, "axis": axis, "origin": [o.x, o.y]})).unwrap();
+        assert!(near(&anchors(&s, a), &by_name), "{axis}° shears as {named}: {:?}, not {by_name:?}", anchors(&s, a));
+    }
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 60.0, 20.0);
+    let before = anchors(&s, a);
+    s.execute("object.shear", &json!({"angle": 30, "axis": 45, "origin": [o.x, o.y], "copy": true})).unwrap();
+    assert!(near(&anchors(&s, a), &before), "the original stays: {:?}", anchors(&s, a));
+    let copy = *s.doc().unwrap().selection.objects.first().unwrap();
+    assert_ne!(copy, a, "the copy is selected");
+    let want: Vec<Point> = before.iter().map(|p| sheared(*p, o, 45.0, 30.0)).collect();
+    assert!(near(&anchors(&s, copy), &want), "the copy is sheared: {:?}", anchors(&s, copy));
 }
 
 #[test]
@@ -600,6 +999,600 @@ fn distort_perspective_midpoint_is_projective() {
     let c = bounds(&s, probe).center();
     assert!((c.x - 50.0).abs() < 1e-6);
     assert!((c.y - 100.0 / 6.0).abs() < 1e-3, "{c:?}");
+}
+
+/// A 2 × 2 px image placed at (0, 0)–(100, 100), selected.
+fn placed_image(s: &mut Session) -> NodeId {
+    s.edit("Place", |d, sel| {
+        d.images.insert("pic".into(), vectorcraft_doc::ImageBlob::png(vec![]));
+        let id = d.alloc_id();
+        let im = vectorcraft_doc::ImageObject {
+            key: "pic".into(),
+            width: 2,
+            height: 2,
+            xf: craft_geom::Affine::scale(50.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        d.insert(d.default_layer(), 0, Node::new(id, vectorcraft_doc::NodeKind::Image(Box::new(im))))?;
+        sel.set([id]);
+        Ok(id)
+    })
+    .unwrap()
+}
+
+fn corners(s: &Session, id: NodeId) -> [Point; 4] {
+    s.doc().unwrap().doc.node(id).unwrap().image_corners().unwrap()
+}
+
+fn assert_corners(got: [Point; 4], want: [(f64, f64); 4]) {
+    for (g, (x, y)) in got.iter().zip(want) {
+        assert!(g.distance(Point::new(x, y)) < 1e-9, "{got:?} against {want:?}");
+    }
+}
+
+/// Perspective Distort and Free Distort put an image's corners exactly on the handles, in one
+/// undo step; the image is bounded and clicked by its corners, and a move takes them along.
+#[test]
+fn distort_puts_an_images_corners_on_the_handles() {
+    for want in [[(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)], [(10.0, 5.0), (90.0, 0.0), (120.0, 110.0), (0.0, 100.0)]] {
+        let mut s = session();
+        let img = placed_image(&mut s);
+        let undo = undo_len(&s);
+        let corners_json: Vec<[f64; 2]> = want.iter().map(|(x, y)| [*x, *y]).collect();
+        s.execute("object.distort", &json!({ "corners": corners_json })).unwrap();
+        assert_eq!(undo_len(&s), undo + 1);
+        assert_corners(corners(&s, img), want);
+        assert!(s.doc().unwrap().doc.node(img).unwrap().is_distorted_image());
+        let b = bounds(&s, img);
+        let xs = want.map(|c| c.0);
+        let ys = want.map(|c| c.1);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(b.x0, xs.iter().copied().fold(f64::MAX, f64::min)) && near(b.x1, xs.iter().copied().fold(f64::MIN, f64::max)), "{b:?}");
+        assert!(near(b.y0, ys.iter().copied().fold(f64::MAX, f64::min)) && near(b.y1, ys.iter().copied().fold(f64::MIN, f64::max)), "{b:?}");
+        s.execute("object.move", &json!({"dx": 10, "dy": 20})).unwrap();
+        assert_corners(corners(&s, img), want.map(|(x, y)| (x + 10.0, y + 20.0)));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_corners(corners(&s, img), [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
+        assert!(!s.doc().unwrap().doc.node(img).unwrap().is_distorted_image());
+    }
+    // Clicks: inside the trapezoid hits the image; inside its old square but outside the
+    // trapezoid does not.
+    let mut s = session();
+    let img = placed_image(&mut s);
+    s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let opt = vectorcraft_doc::hit::HitOptions::default();
+    assert_eq!(vectorcraft_doc::hit::hit_test(doc, Point::new(50.0, 50.0), opt).map(|h| h.leaf), Some(img));
+    assert_eq!(vectorcraft_doc::hit::hit_test(doc, Point::new(5.0, 10.0), opt).map(|h| h.leaf), None);
+}
+
+/// Distorted together with a path, the image's corners and the path's anchors follow one warp.
+#[test]
+fn distort_moves_an_image_and_a_path_as_one() {
+    let mut s = session();
+    let img = placed_image(&mut s);
+    let path = rect(&mut s, 100.0, 0.0, 100.0, 100.0);
+    s.execute("select.set", &json!({"ids": [img.0, path.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[0, 0], [200, 0], [200, 100], [50, 100]]})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let anchors: Vec<Point> = d.node(path).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect();
+    let q = corners(&s, img);
+    // The image's right edge and the path's left edge were one line, and stay one where the warp
+    // moves it.
+    assert!(q[2].distance(Point::new(100.0, 100.0)) > 1.0, "{q:?}");
+    for p in [q[1], q[2]] {
+        assert!(anchors.iter().any(|a| a.distance(p) < 1e-9), "{p:?} not in {anchors:?}");
+    }
+}
+
+/// Corners that would fold an image over are refused: nothing changes and no undo step is kept.
+/// A distorted image keeps its distortion where commands that cannot keep it are asked to work.
+#[test]
+fn distort_refuses_a_folded_image_and_crop_and_trace_refuse_a_distorted_one() {
+    let mut s = session();
+    let img = placed_image(&mut s);
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    let e = s.execute("object.distort", &json!({"corners": [[0, 0], [100, 0], [0, 100], [100, 100]]})).unwrap_err().to_string();
+    assert!(e.contains("convex"), "{e}");
+    assert_eq!(undo_len(&s), undo);
+    assert_eq!(s.doc().unwrap().doc, before);
+    // Three corners on one line give no perspective map at all.
+    let e = s.execute("object.distort", &json!({"corners": [[0, 0], [200, 0], [100, 50], [0, 100]]})).unwrap_err().to_string();
+    assert!(e.contains("convex"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    // A convex shape too small for a perspective map: the corners could not reach the handles.
+    let e = s.execute("object.distort", &json!({"corners": [[0, 0], [1e-7, 0], [8e-8, 1e-7], [0, 1e-7]]})).unwrap_err().to_string();
+    assert!(e.contains("too close together"), "{e}");
+    // The same shape far from the origin: its distance from it does not hide the missed corner.
+    let x = 1_000_000.0;
+    let e = s.execute("object.distort", &json!({"corners": [[x, 0], [x + 1e-7, 0], [x + 8e-8, 1e-7], [x, 1e-7]]})).unwrap_err().to_string();
+    assert!(e.contains("too close together"), "{e}");
+    // A long, thin shape with one side all but gone.
+    let e = s.execute("object.distort", &json!({"corners": [[0, 0], [1_000_000, 0], [1_000_000, 1e-19], [0, 1]]})).unwrap_err().to_string();
+    assert!(e.contains("too close together"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), undo);
+    // A small shape near the edge of the canvas is still distorted.
+    let o = vectorcraft_doc::MAX_COORD - 2.0;
+    let far = [[o, o], [o + 1.0, o], [o + 0.2130712, o + 1.0], [o, o + 1.0]];
+    s.execute("object.distort", &json!({ "from": [0, 0, 100, 100], "corners": far })).unwrap();
+    assert!(s.doc().unwrap().doc.node(img).unwrap().is_distorted_image());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(undo_len(&s), undo);
+    s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+    for (cmd, params) in [
+        ("object.cropImage", json!({})),
+        ("imageTrace.make", json!({})),
+        ("object.mesh.create", json!({})),
+        // Vector art has no pixels to put between the corners.
+        (
+            "file.place",
+            json!({"replace": true, "name": "b.svg", "dataBase64": vectorcraft_format::base64_encode(b"<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect width='9' height='9'/></svg>")}),
+        ),
+    ] {
+        let e = s.execute(cmd, &params).unwrap_err().to_string();
+        // Every command gives the one shared refusal, which the complete-message catalogs translate.
+        assert!(e.contains("is an image changed by Perspective Distort or Free Distort, which this command does not work on"), "{cmd}: {e}");
+    }
+    assert!(s.doc().unwrap().doc.node(img).unwrap().is_distorted_image());
+    assert_eq!(undo_len(&s), undo + 1);
+    // Type replaces a distorted image by its bounds, which the corners give: not refused.
+    let text = json!({"replace": true, "name": "note.txt", "dataBase64": vectorcraft_format::base64_encode(b"Hello")});
+    let out = s.execute("file.place", &text).unwrap();
+    let id = NodeId(out["ids"][0].as_u64().unwrap());
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, vectorcraft_doc::NodeKind::Text(_)));
+}
+
+/// Create Gradient Mesh on a path and a distorted image converts the path and names the image it
+/// left as it is, with the shared refusal.
+#[test]
+fn mesh_create_reports_the_distorted_image_it_skips() {
+    let mut s = session();
+    let img = placed_image(&mut s);
+    s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+    let path = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    s.execute("select.set", &json!({"ids": [img.0, path.0]})).unwrap();
+    let out = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    assert_eq!(out["ids"].as_array().map(Vec::len), Some(1), "{out}");
+    let skipped = out["skipped"].as_array().expect("the skipped image");
+    assert_eq!(skipped.len(), 1, "{out}");
+    assert_eq!(skipped[0]["id"], json!(img.0));
+    assert!(skipped[0]["reason"].as_str().unwrap().contains("Perspective Distort or Free Distort"), "{out}");
+    assert!(s.doc().unwrap().doc.node(img).unwrap().is_distorted_image());
+    // Without a distorted image, no `skipped`.
+    let other = rect(&mut s, 400.0, 0.0, 100.0, 100.0);
+    let out = s.execute("object.mesh.create", &json!({"ids": [other.0], "rows": 1, "cols": 1})).unwrap();
+    assert!(out.get("skipped").is_none(), "{out}");
+}
+
+/// A blend takes the warp's affine approximation whole, so an image inside it does not stop a
+/// distort whose corners an image could not follow.
+#[test]
+fn distort_of_a_blend_holding_an_image_is_not_refused() {
+    let mut s = session();
+    let img = placed_image(&mut s);
+    let r = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let out = s.execute("object.blend.make", &json!({"ids": [img.0, r.0]})).unwrap();
+    let blend = NodeId(out["id"].as_u64().unwrap());
+    let undo = undo_len(&s);
+    s.execute("object.distort", &json!({"ids": [blend.0], "corners": [[0, 0], [300, 0], [100, 50], [0, 100]]})).unwrap();
+    assert_eq!(undo_len(&s), undo + 1);
+    assert!(!s.doc().unwrap().doc.node(img).unwrap().is_distorted_image());
+}
+
+/// The Control bar's Mask clips a distorted image to the shape between its corners.
+#[test]
+fn mask_on_a_distorted_image_follows_its_corners() {
+    let mut s = session();
+    let img = placed_image(&mut s);
+    let want = [(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+    s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+    let out = s.execute("object.maskImage", &json!({})).unwrap();
+    let path = NodeId(out["path"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    let anchors: Vec<Point> = d.node(path).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect();
+    assert_eq!(anchors.len(), 4, "{anchors:?}");
+    for (x, y) in want {
+        assert!(anchors.iter().any(|a| a.distance(Point::new(x, y)) < 1e-9), "{x},{y} not in {anchors:?}");
+    }
+    assert!(d.node(img).unwrap().is_distorted_image());
+}
+
+/// A Transform effect moves a distorted image's corners with it: expanded, the image stands
+/// where the effect drew it.
+#[test]
+fn a_transform_effect_moves_a_distorted_images_corners() {
+    let mut s = session();
+    let img = placed_image(&mut s);
+    s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+    s.execute("effect.apply", &json!({"ids": [img.0], "effect": "distort.transform", "params": {"moveH": 200}})).unwrap();
+    s.execute("select.set", &json!({"ids": [img.0]})).unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let mut found = vec![];
+    for layer in &s.doc().unwrap().doc.layers {
+        layer.walk(&mut |n| {
+            if let Some(q) = n.image_corners() {
+                found.push(q);
+            }
+        });
+    }
+    let want = [(240.0, 0.0), (260.0, 0.0), (300.0, 100.0), (200.0, 100.0)];
+    assert!(found.iter().any(|q| q.iter().zip(want).all(|(p, (x, y))| p.distance(Point::new(x, y)) < 1e-6)), "{found:?}");
+}
+
+/// A Transform effect after a Warp effect moves a distorted image's warped pixels once: the art
+/// stands where the Warp alone draws it, moved by the Transform.
+#[test]
+fn a_transform_after_a_warp_moves_a_distorted_image_once() {
+    let expanded_bounds = |transform: bool| {
+        let mut s = session();
+        let img = placed_image(&mut s);
+        s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+        s.execute("effect.apply", &json!({"ids": [img.0], "effect": "warp.bulge", "params": {"bend": 50}})).unwrap();
+        if transform {
+            s.execute("effect.apply", &json!({"ids": [img.0], "effect": "distort.transform", "params": {"moveH": 200}})).unwrap();
+        }
+        s.execute("select.set", &json!({"ids": [img.0]})).unwrap();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let mut images = None;
+        for layer in &s.doc().unwrap().doc.layers {
+            layer.walk(&mut |n| {
+                if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+                    let r = im.xf.transform_rect_bbox(craft_geom::Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)));
+                    images = Some(images.map_or(r, |b: craft_geom::Rect| b.union(r)));
+                }
+            });
+        }
+        images.expect("the warped pieces")
+    };
+    let (alone, moved) = (expanded_bounds(false), expanded_bounds(true));
+    assert!((moved.x0 - alone.x0 - 200.0).abs() < 1e-6 && (moved.x1 - alone.x1 - 200.0).abs() < 1e-6, "{alone:?} {moved:?}");
+    assert!((moved.y0 - alone.y0).abs() < 1e-6 && (moved.y1 - alone.y1).abs() < 1e-6, "{alone:?} {moved:?}");
+}
+
+/// A raster effect's baked pixels already show the distortion: the image that replaces a
+/// distorted one is placed by its own transform.
+#[test]
+fn baked_raster_effect_pixels_replace_a_distortion() {
+    let mut s = session();
+    let img = placed_image(&mut s);
+    s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+    let v = s.doc().unwrap().doc.node(img).unwrap().clone();
+    let baked = Node::new(NodeId(99), v.kind.clone());
+    let out = crate::cmd::rasterfx::replace_with_image(v, baked);
+    assert!(!out.is_distorted_image());
+    assert!(out.extras().image_quad.is_none());
+}
+
+/// A distorted image is saved with its corners and reads back the same.
+#[test]
+fn a_distorted_image_saves_and_reads_back() {
+    let mut s = session();
+    let img = placed_image(&mut s);
+    s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let bytes = vectorcraft_format::save(doc, false);
+    let back = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(back.node(img).unwrap().image_corners(), doc.node(img).unwrap().image_corners());
+    assert!(back.node(img).unwrap().is_distorted_image());
+    assert!(String::from_utf8_lossy(&bytes).contains("image_quad"));
+    // An image without a distortion is saved without the field, and opens as it was.
+    let mut plain = session();
+    let img = placed_image(&mut plain);
+    let doc = &plain.doc().unwrap().doc;
+    let bytes = vectorcraft_format::save(doc, false);
+    assert!(!String::from_utf8_lossy(&bytes).contains("image_quad"));
+    let back = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(back.node(img), doc.node(img));
+    // Corners in a file that fold the image over leave it placed by its transform.
+    let mut bad = (**doc).clone();
+    bad.node_mut(img).unwrap().extras_mut().image_quad =
+        Some(Box::new([(0.0, 0.0), (100.0, 0.0), (0.0, 100.0), (100.0, 100.0)].map(|(x, y)| Point::new(x, y))));
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&bad, false)).unwrap();
+    assert!(!back.node(img).unwrap().is_distorted_image());
+    assert_corners(back.node(img).unwrap().image_corners().unwrap(), [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
+}
+
+/// A distort whose corners cross the warp's horizon at the image is refused with that reason, and
+/// a distort that leaves a distorted image where it is records nothing.
+#[test]
+fn distort_names_the_horizon_and_an_unchanged_distort_of_a_distorted_image_records_nothing() {
+    let mut s = session();
+    let img = placed_image(&mut s);
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    // The box (0, 0)-(10, 10) widens toward its bottom so fast that the warp's horizon lies at
+    // y = 15, inside the image.
+    let e = s.execute("object.distort", &json!({"from": [0, 0, 10, 10], "corners": [[0, 0], [10, 0], [20, 10], [-10, 10]]})).unwrap_err().to_string();
+    assert!(e.contains("horizon"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), undo);
+    s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    let b = bounds(&s, img);
+    let at = [[b.x0, b.y0], [b.x1, b.y0], [b.x1, b.y1], [b.x0, b.y1]];
+    s.execute("object.distort", &json!({ "from": [b.x0, b.y0, b.x1, b.y1], "corners": at })).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), undo);
+}
+
+/// A type object or (`symbol`) a symbol instance made of a 100 × 60 rectangle, selected alone.
+fn type_or_instance(s: &mut Session, symbol: bool) -> NodeId {
+    let r = if symbol {
+        rect(s, 20.0, 30.0, 100.0, 60.0);
+        s.execute("symbol.new", &json!({"name": "Box"})).unwrap()
+    } else {
+        s.execute("text.create", &json!({"x": 20, "y": 80, "text": "Distort", "size": 40})).unwrap()
+    };
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    id
+}
+
+/// Where the corners of `id`'s box are drawn (top left, top right, bottom right, bottom left).
+fn drawn_corners(s: &Session, id: NodeId) -> [Point; 4] {
+    let doc = &s.doc().unwrap().doc;
+    doc.node(id).unwrap().drawn_corners(&doc.symbol_boxes()).unwrap()
+}
+
+fn assert_near_corners(got: [Point; 4], want: [Point; 4]) {
+    for (g, w) in got.iter().zip(want) {
+        assert!(g.distance(w) < 1e-6, "{got:?} against {want:?}");
+    }
+}
+
+/// Perspective Distort and Free Distort put the corners of a type object's box and of a symbol
+/// instance's box exactly on the handles, in one undo step: the object stays type or an instance,
+/// drawn through the warp, it is bounded by those corners, a move takes them along, and undo gives
+/// back the flat object.
+#[test]
+fn distort_puts_the_corners_of_type_and_symbol_instances_on_the_handles() {
+    // Perspective Distort, then Free Distort, as fractions of the box.
+    let quads = [[(0.4, 0.0), (0.6, 0.0), (1.0, 1.0), (0.0, 1.0)], [(0.1, 0.05), (0.9, 0.0), (1.2, 1.1), (0.0, 1.0)]];
+    for symbol in [false, true] {
+        for quad in quads {
+            let mut s = session();
+            let id = type_or_instance(&mut s, symbol);
+            let b = bounds(&s, id);
+            let flat = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| Point::new(x, y));
+            assert_near_corners(drawn_corners(&s, id), flat);
+            let want = quad.map(|(u, v)| Point::new(b.x0 + u * b.width(), b.y0 + v * b.height()));
+            let undo = undo_len(&s);
+            s.execute("object.distort", &json!({ "corners": want.map(|p| [p.x, p.y]) })).unwrap();
+            assert_eq!(undo_len(&s), undo + 1);
+            assert_near_corners(drawn_corners(&s, id), want);
+            let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+            assert!(matches!(n.kind, vectorcraft_doc::NodeKind::Text(_) | vectorcraft_doc::NodeKind::SymbolInstance { .. }), "{:?}", n.kind);
+            assert!(n.projection().is_some());
+            let got = bounds(&s, id);
+            let (xs, ys) = (want.map(|p| p.x), want.map(|p| p.y));
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+            assert!(
+                near(got.x0, xs.iter().copied().fold(f64::MAX, f64::min)) && near(got.x1, xs.iter().copied().fold(f64::MIN, f64::max)),
+                "{got:?}"
+            );
+            assert!(
+                near(got.y0, ys.iter().copied().fold(f64::MAX, f64::min)) && near(got.y1, ys.iter().copied().fold(f64::MIN, f64::max)),
+                "{got:?}"
+            );
+            s.execute("object.move", &json!({"dx": 10, "dy": 20})).unwrap();
+            assert_near_corners(drawn_corners(&s, id), want.map(|p| p + Vec2::new(10.0, 20.0)));
+            // Distorted type opens flat in Edit Text.
+            assert_eq!(s.execute("perspective.editText", &json!({"id": id.0})).is_ok(), !symbol);
+            if !symbol {
+                assert!(s.doc().unwrap().doc.node(id).unwrap().projection().is_none());
+                s.execute("object.exitIsolation", &json!({})).unwrap();
+                assert_near_corners(drawn_corners(&s, id), want.map(|p| p + Vec2::new(10.0, 20.0)));
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            if !symbol {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+            assert!(s.doc().unwrap().doc.node(id).unwrap().projection().is_none());
+            assert_near_corners(drawn_corners(&s, id), flat);
+        }
+    }
+}
+
+/// Distorted together with paths, the corners of a type object's box and of a symbol instance's
+/// box follow the same warp as the anchors of a path drawn on that box.
+#[test]
+fn distort_moves_type_and_symbol_instances_with_a_path_as_one() {
+    for symbol in [false, true] {
+        let mut s = session();
+        let id = type_or_instance(&mut s, symbol);
+        let b = bounds(&s, id);
+        // A path on the object's box, and one beside it so that the box is not the selection's.
+        let frame = rect(&mut s, b.x0, b.y0, b.width(), b.height());
+        let side = rect(&mut s, b.x1 + 50.0, b.y0 - 40.0, 80.0, 80.0);
+        s.execute("select.set", &json!({"ids": [id.0, frame.0, side.0]})).unwrap();
+        let all = s.doc().unwrap().doc.bounds_of(&[id, frame, side], false).unwrap();
+        let corners = [[all.x0 + 30.0, all.y0], [all.x1 - 10.0, all.y0 + 20.0], [all.x1 + 40.0, all.y1], [all.x0, all.y1 - 5.0]];
+        s.execute("object.distort", &json!({ "corners": corners })).unwrap();
+        let anchors = match &s.doc().unwrap().doc.node(frame).unwrap().kind {
+            vectorcraft_doc::NodeKind::Path { path, .. } => path.subpaths[0].anchors.iter().map(|a| a.p).collect::<Vec<_>>(),
+            k => panic!("not a path: {k:?}"),
+        };
+        let got = drawn_corners(&s, id);
+        // The rectangle's first anchor may be any of its corners: each drawn corner is one of them.
+        for c in got {
+            assert!(anchors.iter().any(|p| p.distance(c) < 1e-6), "{got:?} against {anchors:?}");
+        }
+    }
+}
+
+/// Corners that would carry a type object's or a symbol instance's box past the warp's horizon,
+/// or fold it over, are refused, and nothing changes.
+#[test]
+fn distort_refuses_corners_type_and_symbol_instances_cannot_follow() {
+    for symbol in [false, true] {
+        let mut s = session();
+        let id = type_or_instance(&mut s, symbol);
+        let noun = if symbol { "symbol instance" } else { "type object" };
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        // The box (0, 0)-(10, 10) widens toward its bottom so fast that the warp's horizon lies at
+        // y = 15, across the object.
+        let e =
+            s.execute("object.distort", &json!({"from": [0, 0, 10, 10], "corners": [[0, 0], [10, 0], [20, 10], [-10, 10]]})).unwrap_err().to_string();
+        assert!(e.contains(&format!("{noun} {}", id.0)) && e.contains("horizon"), "{e}");
+        let b = bounds(&s, id);
+        let folded = [[b.x0, b.y0], [b.x1, b.y1], [b.x1, b.y0], [b.x0, b.y1]];
+        let e = s.execute("object.distort", &json!({ "corners": folded })).unwrap_err().to_string();
+        assert!(e.contains(&format!("{noun} {}", id.0)) && e.contains("convex"), "{e}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_len(&s), undo);
+        // Near the edge of the canvas, the corners still reach the handles.
+        s.execute("object.move", &json!({"dx": 0, "dy": 3.9e6})).unwrap();
+        let b = bounds(&s, id);
+        let want = [(0.4, 0.0), (0.6, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| Point::new(b.x0 + u * b.width(), b.y0 + v * b.height()));
+        s.execute("object.distort", &json!({ "corners": want.map(|p| [p.x, p.y]) })).unwrap();
+        let got = drawn_corners(&s, id);
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert!(got.iter().zip(want).all(|(g, w)| g.distance(w) < 1e-3), "{got:?} against {want:?}");
+    }
+}
+
+/// Projective distort refuses type being edited flat without changing the document or history;
+/// the same warp works after Edit Text ends.
+#[test]
+fn distort_refuses_type_being_edited_flat() {
+    let mut s = session();
+    let id = type_or_instance(&mut s, false);
+    let b = bounds(&s, id);
+    let corners = [(0.2, 0.0), (0.8, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| [b.x0 + u * b.width(), b.y0 + v * b.height()]);
+    let p = json!({"ids": [id.0], "from": [b.x0, b.y0, b.x1, b.y1], "corners": corners});
+    s.execute("object.distort", &p).unwrap();
+    s.execute("perspective.editText", &json!({"id": id.0})).unwrap();
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    let e = s.execute("object.distort", &p).unwrap_err().to_string();
+    assert!(e.contains("object.distort") && e.contains(&format!("type object {}", id.0)) && e.contains("being edited flat in Edit Text"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), undo);
+    s.execute("object.exitIsolation", &json!({})).unwrap();
+    let before = drawn_corners(&s, id);
+    let undo = undo_len(&s);
+    s.execute("object.distort", &p).unwrap();
+    assert_ne!(drawn_corners(&s, id), before);
+    assert_eq!(undo_len(&s), undo + 1);
+}
+
+/// An unplaced gradient in a fill of its own, added to a type object or a symbol instance that a
+/// distort already put in perspective, is fixed to the object's flat box by the next distort or
+/// turn: its art is drawn flat and then projected, so the gradient is placed where the art is.
+#[test]
+fn distort_and_turn_pin_the_gradient_of_type_and_symbol_instances_in_perspective_to_their_flat_box() {
+    let fill_geom = |s: &Session, id: NodeId| match s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => g.geom,
+        p => panic!("expected a gradient fill, got {p:?}"),
+    };
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    for symbol in [false, true] {
+        for turn in [false, true] {
+            let mut s = session();
+            let id = type_or_instance(&mut s, symbol);
+            let b = bounds(&s, id);
+            let quad = [(0.1, 0.05), (0.9, 0.0), (1.2, 1.1), (0.0, 1.0)].map(|(u, v)| [b.x0 + u * b.width(), b.y0 + v * b.height()]);
+            s.execute("object.distort", &json!({ "corners": quad })).unwrap();
+            s.execute("appearance.addFill", &json!({})).unwrap();
+            s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+            assert!(fill_geom(&s, id).is_none(), "the new gradient is unplaced");
+            let mut flat = s.doc().unwrap().doc.node(id).unwrap().clone();
+            flat.extras_mut().perspective = None;
+            let flat = flat.geometric_bounds().unwrap();
+            assert!((bounds(&s, id).width() - flat.width()).abs() > 1.0, "the drawn box is not the flat one");
+            if turn {
+                s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+                let g = fill_geom(&s, id).expect("placed by the turn");
+                assert!((g.length() - flat.width()).abs() < 1e-6, "{g:?} against the flat box {flat:?}");
+            } else {
+                let b = bounds(&s, id);
+                let quad = [(0.0, 0.0), (1.0, 0.1), (0.9, 1.0), (0.1, 0.9)].map(|(u, v)| [b.x0 + u * b.width(), b.y0 + v * b.height()]);
+                s.execute("object.distort", &json!({ "corners": quad })).unwrap();
+                let g = fill_geom(&s, id).expect("placed by the distort");
+                let want = vectorcraft_color::GradientGeom::fit(vectorcraft_color::GradientKind::Linear, flat, 0.0);
+                assert!(g.start.distance(want.start) < 1e-6 && g.end.distance(want.end) < 1e-6, "{g:?} against {want:?}");
+            }
+        }
+    }
+}
+
+/// Image info gives a distorted image's resolution at its middle, not the resolution it had
+/// before the distort.
+#[test]
+fn image_info_measures_a_distorted_image_at_its_middle() {
+    let mut s = session();
+    placed_image(&mut s);
+    // 2 pixels across 100 pt: 1.44 ppi.
+    let ppi = |s: &mut Session| {
+        let out = s.execute("image.info", &json!({})).unwrap();
+        [out["ppi"][0].as_f64().unwrap(), out["ppi"][1].as_f64().unwrap()]
+    };
+    assert!((ppi(&mut s)[0] - 1.44).abs() < 1e-9);
+    // The top squeezed to half the width: the middle of the pixels spans less than 100 pt across,
+    // so the resolution across there is higher.
+    s.execute("object.distort", &json!({ "corners": [[25, 0], [75, 0], [100, 100], [0, 100]] })).unwrap();
+    let [x, _] = ppi(&mut s);
+    assert!(x > 1.44 * 1.1, "{x}");
+}
+
+/// Rasterize draws a distorted image's pixels between its corners, and the image it makes is a
+/// plain one.
+#[test]
+fn rasterize_draws_a_distorted_image_between_its_corners() {
+    let mut s = session();
+    let img = placed_image(&mut s);
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    s.edit("Pixels", |d, _| {
+        d.images.insert("pic".into(), vectorcraft_doc::ImageBlob::png(png.into_inner()));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+    s.execute("select.set", &json!({ "ids": [img.0] })).unwrap();
+    let out = s.execute("object.rasterize", &json!({ "ppi": 72, "background": "transparent", "addAround": 0 })).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let id = NodeId(out["id"].as_u64().unwrap());
+    let n = d.node(id).unwrap();
+    assert!(!n.is_distorted_image());
+    let vectorcraft_doc::NodeKind::Image(im) = &n.kind else { panic!("an image") };
+    // The raster covers the corners' bounds.
+    let b = n.geometric_bounds().unwrap();
+    assert!([b.x0, b.y0, b.x1 - 100.0, b.y1 - 100.0].iter().all(|v| v.abs() <= 1.0), "{b:?}");
+    let px = craft_image_codecs::decode(&d.images[&im.key].bytes).unwrap();
+    let (w, h) = px.dimensions();
+    let rgba = px.to_rgba8();
+    let alpha = |x: f64, y: f64| {
+        let p = im.xf.inverse() * Point::new(x, y);
+        assert!(p.x >= 0.0 && p.y >= 0.0 && p.x < f64::from(w) && p.y < f64::from(h), "({x}, {y}) is outside the raster: {p:?}");
+        let (i, j) = (p.x as u32, p.y as u32);
+        rgba[((j * w + i) * 4 + 3) as usize]
+    };
+    assert_eq!(alpha(50.0, 90.0), 255, "inside the corners");
+    assert_eq!(alpha(10.0, 10.0), 0, "inside the old rectangle, outside the corners");
+}
+
+/// A Free Transform drag in Free Distort mode on an image puts the dragged corner where the drag
+/// ends, in one undo step, also when a position on the way would have folded the image.
+#[test]
+fn free_transform_distort_drag_on_an_image_is_one_undo_step() {
+    let mut s = session();
+    let img = placed_image(&mut s);
+    let undo = undo_len(&s);
+    let v = ViewInfo::default();
+    s.select_tool("freeTransform", v).unwrap();
+    s.set_tool_option("mode", &json!("distort"));
+    s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0), v).unwrap();
+    // Past the top left corner: the image would fold over.
+    s.pointer(&PointerEvent::new(PointerKind::Drag, -50.0, -50.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 130.0, 120.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 130.0, 120.0), v).unwrap();
+    assert_corners(corners(&s, img), [(0.0, 0.0), (100.0, 0.0), (130.0, 120.0), (0.0, 100.0)]);
+    assert!(s.doc().unwrap().doc.node(img).unwrap().is_distorted_image());
+    assert_eq!(undo_len(&s), undo + 1);
 }
 
 #[test]
@@ -854,6 +1847,26 @@ fn artboard_move_copy_reports_the_copies_and_follows_move_art() {
     assert_eq!(ids.len(), 3, "every artboard has an id of its own");
 }
 
+/// Move Artwork with Artboard takes the art partly on the artboard, as an Alt-drag copy does
+/// (#1295): an overhanging background moves, art the other artboard owns stays, in one undo step.
+#[test]
+fn artboard_move_takes_art_partly_on_the_artboard() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 900, "y": 0, "width": 200, "height": 200})).unwrap();
+    let background = rect(&mut s, -10.0, -10.0, 820.0, 620.0);
+    // 20 pt on artboard 1 and 100 pt on artboard 2, its center on neither.
+    let span = rect(&mut s, 780.0, 50.0, 220.0, 20.0);
+    let before = s.doc().unwrap().doc.clone();
+    let out = s.execute("artboard.move", &json!({"index": 0, "dx": 0, "dy": 1000, "moveArt": true})).unwrap();
+    assert_eq!(out["moved"], json!([background.0]));
+    assert_eq!(bounds(&s, background), Rect::new(-10.0, 990.0, 810.0, 1610.0));
+    assert_eq!(bounds(&s, span), Rect::new(780.0, 50.0, 1000.0, 70.0), "artboard 2 owns it");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(*s.doc().unwrap().doc, *before, "one undo step");
+    let out = s.execute("artboard.move", &json!({"index": 1, "dx": 0, "dy": 1000, "moveArt": true})).unwrap();
+    assert_eq!(out["moved"], json!([span.0]), "the background stays with artboard 1");
+}
+
 fn stroke_width(s: &Session, id: NodeId) -> f64 {
     s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().width
 }
@@ -862,26 +1875,28 @@ fn guide_positions(s: &Session) -> Vec<f64> {
     s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.pos).collect()
 }
 
-/// Scale Artwork with Artboard (#602): `artboard.setProps {scaleArt}` takes the art fully inside the
-/// artboard and its guides from the old rectangle onto the new one, each side by its own ratio, in
-/// one undo step; art partly outside and canvas guides stay.
+/// Scale Artwork with Artboard (#602): `artboard.setProps {scaleArt}` takes the art on the artboard
+/// (partly on it too, as Move Artboard takes it, #1295) and its guides from the old rectangle onto
+/// the new one, each side by its own ratio, in one undo step; art off it and canvas guides stay.
 #[test]
 fn artboard_set_props_scales_the_art_and_guides_with_the_artboard() {
     let mut s = session();
     let inside = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
     s.execute("stroke.set", &json!({"weight": 4})).unwrap();
     let partly = rect(&mut s, 700.0, 500.0, 200.0, 200.0);
+    let outside = rect(&mut s, 900.0, 100.0, 50.0, 50.0);
     for (vertical, pos, artboard) in [(true, 400.0, json!(0)), (false, 300.0, json!(0)), (true, 400.0, json!(null))] {
         s.execute("guide.add", &json!({"vertical": vertical, "pos": pos, "artboard": artboard})).unwrap();
     }
     let before = s.doc().unwrap().doc.clone();
     // Half the size: half the art, half the stroke (Scale Strokes & Effects).
     let out = s.execute("artboard.setProps", &json!({"index": 0, "width": 400, "height": 300, "scaleArt": true, "strokes": true})).unwrap();
-    assert_eq!(out["scaled"], json!([inside.0]));
+    assert_eq!(out["scaled"], json!([inside.0, partly.0]));
     assert_eq!(s.doc().unwrap().doc.artboards[0].rect, Rect::new(0.0, 0.0, 400.0, 300.0));
     assert_eq!(bounds(&s, inside), Rect::new(50.0, 50.0, 150.0, 100.0));
     assert_eq!(stroke_width(&s, inside), 2.0);
-    assert_eq!(bounds(&s, partly), Rect::new(700.0, 500.0, 900.0, 700.0), "art partly outside stays");
+    assert_eq!(bounds(&s, partly), Rect::new(350.0, 250.0, 450.0, 350.0), "art partly on it scales too");
+    assert_eq!(bounds(&s, outside), Rect::new(900.0, 100.0, 950.0, 150.0), "art off it stays");
     assert_eq!(guide_positions(&s), vec![200.0, 150.0, 400.0], "the artboard's guides scale, the canvas guide stays");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(*s.doc().unwrap().doc, *before, "one undo step");
@@ -953,20 +1968,23 @@ fn artboard_set_props_resizes_several_artboards_and_scales_each_object_once() {
     }
 }
 
-/// Move Artwork is independent of scaling and takes only fully contained art and board guides.
+/// Move Artwork is independent of scaling and takes the art on the artboard (partly on it too,
+/// as Move Artboard takes it, #1295) and board guides; art off it stays.
 #[test]
 fn coordinate_moves_honor_move_art_and_keep_resize_behavior() {
     let mut s = session();
     let inside = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
     s.execute("stroke.set", &json!({"weight": 4})).unwrap();
     let partly = rect(&mut s, 700.0, 500.0, 200.0, 200.0);
+    let outside = rect(&mut s, 900.0, 100.0, 50.0, 50.0);
     s.execute("guide.add", &json!({"vertical": true, "pos": 400, "artboard": 0})).unwrap();
     s.execute("guide.add", &json!({"vertical": true, "pos": 400})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     for scale in [false, true] {
         let out = s.execute("artboard.setProps", &json!({"index": 0, "x": 30, "y": -10, "moveArt": true, "scaleArt": scale})).unwrap();
         assert_eq!(bounds(&s, inside), Rect::new(130.0, 90.0, 330.0, 190.0));
-        assert_eq!(bounds(&s, partly), Rect::new(700.0, 500.0, 900.0, 700.0));
+        assert_eq!(bounds(&s, partly), Rect::new(730.0, 490.0, 930.0, 690.0));
+        assert_eq!(bounds(&s, outside), Rect::new(900.0, 100.0, 950.0, 150.0));
         assert_eq!(stroke_width(&s, inside), 4.0);
         assert_eq!(guide_positions(&s), vec![430.0, 400.0]);
         assert_eq!(out, if scale { json!({"scaled": []}) } else { Value::Null });
@@ -1255,9 +2273,11 @@ fn direct_selection_shift_marquee_toggles_anchors() {
     let st = s.doc().unwrap();
     assert_eq!(st.selection.objects, vec![a]);
     assert_eq!(st.selection.partial(a), None);
-    // Group Selection's marquee toggles the same way.
+    // Group Selection's marquee toggles the paths it touches whole: a leaves, b joins (#8047).
     gesture(&mut s, "groupSelection", &top, shift);
-    assert_eq!(s.doc().unwrap().selection.partial(a).map(|p| p.len()), Some(2));
+    let st = s.doc().unwrap();
+    assert_eq!(st.selection.objects, vec![b]);
+    assert_eq!(st.selection.partial(b), None);
 }
 
 /// The Lasso: Shift adds anchors, Alt takes them away, and neither drops the rest of the
@@ -1365,7 +2385,7 @@ fn several_artboards_move_and_delete_together() {
     assert_eq!(d.artboards[0].rect, before[0]);
     assert_eq!(
         (d.artboards[1].rect, d.artboards[2].rect),
-        (before[1] + vectorcraft_geom::Vec2::new(10.0, 20.0), before[2] + vectorcraft_geom::Vec2::new(10.0, 20.0))
+        (before[1] + craft_geom::Vec2::new(10.0, 20.0), before[2] + craft_geom::Vec2::new(10.0, 20.0))
     );
     assert_eq!(d.node(r).unwrap().geometric_bounds().unwrap().x0, 1060.0, "the art on artboard 2 moved with it");
     s.execute("edit.undo", &json!({})).unwrap();

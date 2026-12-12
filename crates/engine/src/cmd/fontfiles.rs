@@ -19,23 +19,6 @@ use crate::DocState;
 const MAX_FONTS: usize = 1_000;
 /// The longest family or style name listed or given (bytes).
 const MAX_NAME: usize = 256;
-/// The CSS generic font families (CSS Fonts Module Level 4), which SVG and HTML files name in place
-/// of a font and no font file provides; compared in any ASCII case. The list leaves out
-/// `fangsong`, which is also the family name of a Chinese font (FangSong).
-const GENERIC_FAMILIES: &[&str] = &[
-    "serif",
-    "sans-serif",
-    "monospace",
-    "cursive",
-    "fantasy",
-    "system-ui",
-    "ui-serif",
-    "ui-sans-serif",
-    "ui-monospace",
-    "ui-rounded",
-    "math",
-    "emoji",
-];
 /// The longest folder path given (bytes).
 const MAX_PATH: usize = 4096;
 /// The most files one `text.addFontFiles` copies: as many as a search keeps.
@@ -105,10 +88,10 @@ pub struct MissingFont {
 
 /// The fonts the type of `d` uses, in its layers, symbols and patterns, opacity masks included (a composite font's parts, those
 /// its characters are drawn in, in place of its name), that aren't available as named (sorted by family and style, each once whatever version its type names; at most 1000). CSS generic families such as `sans-serif`
-/// ([`GENERIC_FAMILIES`]) and names longer than 256 bytes are left out.
+/// ([`vectorcraft_text::GENERIC_FAMILIES`]) and names longer than 256 bytes are left out.
 pub fn missing_fonts(d: &Document) -> Vec<MissingFont> {
     let db = FontDb::global();
-    let generic = |family: &str| GENERIC_FAMILIES.iter().any(|g| g.eq_ignore_ascii_case(family.trim()));
+    let generic = vectorcraft_text::is_generic_family;
     let mut used: Vec<(String, String)> = super::fonts::used_fonts(d).into_iter().map(|(family, style, _)| (family, style)).collect();
     // Sorted by family and style: the versions type names of one face are neighbors.
     used.dedup();
@@ -131,7 +114,17 @@ pub fn missing_fonts(d: &Document) -> Vec<MissingFont> {
 /// `text.missingFonts`'s answer for the open document `st`, where searches go by `rules` (this
 /// computer's when `None`).
 pub fn missing_fonts_of(st: &DocState, rules: Option<&findfiles::Rules>) -> Value {
-    let fonts: Vec<Value> = missing_fonts(&st.doc)
+    let fonts = missing_font_rows(&st.doc);
+    let mut out = json!({ "count": fonts.len(), "fonts": fonts });
+    if let Some(dir) = fonts_next_to_document(st, rules) {
+        out["fontsNextToDocument"] = json!(dir);
+    }
+    out
+}
+
+/// `text.missingFonts`'s `fonts` rows for `d` ([`missing_fonts`]).
+pub fn missing_font_rows(d: &Document) -> Vec<Value> {
+    missing_fonts(d)
         .into_iter()
         .map(|m| {
             json!({
@@ -139,26 +132,29 @@ pub fn missing_fonts_of(st: &DocState, rules: Option<&findfiles::Rules>) -> Valu
                 "resolved": m.resolved.map(|(family, style)| json!({ "family": family, "style": style })),
             })
         })
-        .collect();
-    let mut out = json!({ "count": fonts.len(), "fonts": fonts });
-    // File › Package puts the fonts in a `Fonts` folder next to the packaged document. The folder
-    // is made absolute against the working folder when the document's path is relative. It is
+        .collect()
+}
+
+/// `text.missingFonts`'s `fontsNextToDocument` for the open document `st`, where searches go by
+/// `rules` (this computer's when `None`).
+pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -> Option<String> {
+    // File › Package puts the fonts in a `Fonts` folder next to the packaged document. A document
+    // with no file of its own looks beside the file it was read from. The folder is made
+    // absolute against the working folder when the path is relative. It is
     // offered when a search may start there, as far as the rules tell without listing a folder.
-    if let Some(dir) = st.path.as_deref().and_then(|p| Path::new(p).parent()).map(|d| d.join("Fonts")).filter(|d| d.is_dir()) {
-        let dir = super::fileio::absolute_path(&dir.to_string_lossy());
-        let system;
-        let rules = match rules {
-            Some(rules) => rules,
-            None => {
-                system = findfiles::Rules::system();
-                &system
-            }
-        };
-        if std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()) {
-            out["fontsNextToDocument"] = json!(dir);
+    let beside = st.path.as_deref().or(st.links_from.as_deref());
+    let dir = beside.and_then(|p| Path::new(p).parent()).map(|d| d.join("Fonts")).filter(|d| d.is_dir())?;
+    let dir = super::fileio::absolute_path(&dir.to_string_lossy());
+    let system;
+    let rules = match rules {
+        Some(rules) => rules,
+        None => {
+            system = findfiles::Rules::system();
+            &system
         }
-    }
-    out
+    };
+    // A confined caller is offered only a folder it may read.
+    (std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()) && crate::file_access::check_read(&dir).is_ok()).then_some(dir)
 }
 
 fn missing(s: &mut Session, _: &Value) -> Result<Value> {

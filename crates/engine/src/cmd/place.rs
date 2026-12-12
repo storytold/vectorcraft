@@ -10,11 +10,12 @@
 //!   [`fileio::psd_slices`]).
 //! - An SVG becomes one group of its art; so does a DXF drawing, read with the DXF options
 //!   (`dxf`, [`fileio::dxfimport`]), and an HP-GL plot file (`vectorcraft_cad::hpgl`).
-//! - An EMF, WMF or PICT picture becomes one group, clipped to its frame (`crop: "crop"`) or
+//! - An EMF, WMF, PICT or CGM picture becomes one group, clipped to its frame (`crop: "crop"`) or
 //!   bounded by its art (`crop: "bounding"`).
 //! - An EPS file (or a PostScript .ai) becomes one group, clipped to its bounding box or bounded by
 //!   its art: the document an EPS file of ours carries, else what its PostScript draws, else its
-//!   preview ([`fileio::load`]).
+//!   preview ([`fileio::load`]). With Link, one placed from a file becomes a placed document
+//!   instead, as a PDF page does.
 //! - A DCS file, an EPS file with one program per printing plate, becomes one linked image of its
 //!   plates ([`dcs`]); it is never embedded.
 //! - A PDF/.ai/.ait page or a native document's artboard becomes one group, clipped to the page
@@ -31,6 +32,9 @@
 //! - A VectorCraft document placed from a file with Link (the default) becomes a placed document:
 //!   one locked object showing the artboard `page`, linked to the file and read again when it
 //!   changes ([`document`]); without Link, an editable copy of its art.
+//! - A file an importer plug-in whose manifest sets `place` reads (the one `importer` names, else
+//!   the first by id that lists the extension of a file no built-in format reads) becomes one group
+//!   of the objects it returned, embedded ([`fileio::importer`]).
 //!
 //! The art lands centred on `at`, fitted into `rect`, or (Replace) where the replaced object was,
 //! with its transform; Template puts it on a new template layer. The images, symbols, patterns and
@@ -45,12 +49,15 @@ pub(crate) mod docx;
 mod rtf;
 pub(super) mod text;
 
+#[cfg(test)]
+pub(crate) use doc::PRLS_READ;
+
 use std::sync::Arc;
 
+use craft_geom::{Affine, Homography, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, Document, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_pdf::CropTo;
 
 use super::fileio::{self, Format, RasterImage};
@@ -71,6 +78,8 @@ const MAX_QUEUE: usize = 100;
 const MAX_THUMBNAIL: f64 = 512.0;
 /// A text file's natural box (`file.place.info`, the place cursor): a letter page less 1 in margins.
 const TEXT_FRAME: Rect = Rect::new(0.0, 0.0, 468.0, 648.0);
+/// An encrypted PDF's box in the place cursor, which reads it without its password: a letter page.
+const LOCKED_PAGE: Rect = Rect::new(0.0, 0.0, 612.0, 792.0);
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -79,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place…",
             ["File"],
             Some("Cmd+Shift+P"),
-            "{path | name | dataBase64 (a file's path, or its name with its bytes), link?: true (a raster image keeps its file's path; a VectorCraft document at path becomes one locked placed document showing artboard `page`, linked to the file and read again when it changes (links.update; saving it in this app updates it at once), drawn as vectors in every output; so does a PDF/.ai page at path, showing its `crop` box, unless password or textAs: \"outlines\" is given; false: an editable copy of its art, as from dataBase64; other files are embedded), text?: {characterSet?: \"unicode\" (UTF-8, or UTF-16 with a byte-order mark, or without one by dataset.import's rule: an even length, at least half of its two-byte units holding a NUL byte, the byte order that reads a line break, valid UTF-16 with no NUL character; other bytes as the platform's 8-bit set) | \"ansi\" (the platform's 8-bit set), platform?: \"windows\" (Windows-1252) | \"mac\" (Mac Roman), removeLineReturns?: false (each block of lines becomes one paragraph; blank lines end paragraphs), removeParagraphReturns?: false (drop blank lines), replaceSpaces?: n (runs of n ≥ 2 spaces become a tab)} (a .txt file, placed as area type filling rect, the replaced object's bounds, or else the artboard less a 36 pt margin), template?: false (onto a new locked template layer below the current layer), replace?: false (swap the one selected object, keeping its stacking place and transform; no at/rect; refused while an object of a symbol instance's art is selected), at?: [x, y] centre (default: the first artboard's centre), rect?: [x, y, width, height] fit inside; aspect kept (wins over at), page?: 1 (PDF/.ai page, or a native document's artboard), crop?: \"crop\" (clipped to that page or artboard, default; an SVG, only when given: framed and clipped by its viewBox, else by its art's bounds) | \"bounding\" (the bounds of the art that shows, with its strokes and effects, as an export measures them: hidden objects and guides left out) | \"art\" | \"trim\" | \"bleed\" | \"media\" (a PDF page's boxes), password? (an encrypted PDF), layers?: false (a PSD or PSB file: true embeds its layers as one group named after the file, read as document.open reads them: an image for each layer and a group for each layer group, with the layer's name, visibility, opacity, blend mode and opacity mask, at the place its merged image would take and clipped to the canvas when layers, hidden ones included, reach past it; never linked: link is then false unless given, and link: true is refused; a file without layers is embedded as its merged image, and so are one whose layers are all left out and one whose layers can't be read, with a warning), hiddenLayers?: false (with layers: true, the hidden layers come in hidden instead of being left out; refused without it), importSlices?: bool (a PSD or PSB file: its slices become user slices, moved and scaled with the placed art, in the same undo step; default true when the file is embedded, false when it is linked, and true with link is refused; slices the file generated automatically are left out), dxf?: {…the DXF options of document.open} (a .dxf drawing: fit fills the artboard under at, else the first; fitted or uncentred art lands with its drawing's artboard on that artboard, else it is centred on at), showImportOptions?: true (in the app, a text file without text, a DXF drawing without dxf, a PSD or PSB file embedded without layers (with two layers or more, or with slices) and a PDF with several pages or a password and no page ask for those options first; false places them with the options last confirmed, a PDF on page 1 (or page), and asks only an encrypted PDF's password)} → {ids, name, format, linked, width, height, warnings, image?: the id of the image of a DCS file or PSD/PSB file placed in a clip group, which the Links commands take, slices?: [the ids of the user slices a PSD file brought in]}. A PSD or PSB file that names a clipping path places in a clip group of that path (even-odd), as does its merged image in document.open. Raster images come in at 100% of their physical size (the file's ppi, else 72); SVG, DXF, HP-GL (.plt, .hpgl, .hgl, .hpg), PDF/.ai, EMF/WMF and PICT (.pct, .pic, .pict; clipped to the picture's frame), EPS (clipped to its bounding box; as document.open reads it), a .ai saved without PDF compatibility (from its editing data, as document.open reads it: the art of the layers that show on artboard `page`, clipped to that artboard unless crop is \"bounding\") and native documents as one group, with the images, symbols, patterns, swatches and brushes they use. A DCS file (an EPS file with one program per printing plate, DCS 1.0 or 2.0) is placed only from its path with link (else an error, as are document.open and links.embed): one linked image of its plates mixed into CMYK, clipped by the clipping path its composite is drawn through, its spot plates added as spot swatches in the process equivalents the file gives (a swatch of the same name is kept, with a warning); print separations and Separations Preview show each plate on its own ink, and plate files of their own are read from its folder. One undo step; selects what it placed (unless on a template layer); never touches the clipboard. A PNG, JPEG, GIF or WebP image whose pixels can't be read (a file cut short) is an error, and nothing is placed",
+            "{path | name | dataBase64 (a file's path, or its name with its bytes), link?: true (a raster image keeps its file's path; a VectorCraft document at path becomes one locked placed document showing artboard `page`, linked to the file and read again when it changes (links.update; saving it in this app updates it at once), drawn as vectors in every output; so does a PDF/.ai page at path, showing its `crop` box, unless password or textAs: \"outlines\" is given, and an EPS file, a PostScript file or a PostScript .ai at path, showing the art false gives; false: an editable copy of its art, as from dataBase64; other files are embedded), text?: {characterSet?: \"unicode\" (UTF-8, or UTF-16 with a byte-order mark, or without one by dataset.import's rule: an even length, at least half of its two-byte units holding a NUL byte, the byte order that reads a line break, valid UTF-16 with no NUL character; other bytes as the platform's 8-bit set) | \"ansi\" (the platform's 8-bit set) | \"shiftJis\" | \"gb2312\" (read as GBK) | \"chineseBig5\" | \"cyrillic\" (windows-1251, x-mac-cyrillic on mac) | \"gb18030\" | \"greek\" (windows-1253) | \"turkish\" (windows-1254) | \"baltic\" (windows-1257) | \"centralEuropean\" (windows-1250) (the WHATWG Encoding Standard's decoders: a byte-order mark is read as ordinary bytes, a malformed sequence as U+FFFD), platform?: \"windows\" (ANSI is Windows-1252) | \"mac\" (ANSI is Mac Roman), removeLineReturns?: false (each block of lines becomes one paragraph; blank lines end paragraphs), removeParagraphReturns?: false (drop blank lines), replaceSpaces?: n (runs of n ≥ 2 spaces become a tab)} (a .txt file, placed as area type filling rect, the replaced object's bounds, or else the artboard less a 36 pt margin), template?: false (onto a new locked template layer below the current layer), replace?: false (swap the one selected object, keeping its stacking place and transform; an image changed by Perspective Distort or Free Distort keeps its corners, which a raster image or a DCS file's image fills, with its file's clipping path drawn through them, and other files but text are refused; no at/rect; refused while an object of a symbol instance's art is selected), at?: [x, y] center (default: the first artboard's center; all retained geometry, including art outside a crop frame, must stay within ±4,000,000 pt on either axis after transformation, including template placement), rect?: [x, y, width, height] fit inside; aspect kept (wins over at), page?: 1 (PDF/.ai page, or a native document's artboard), crop?: \"crop\" (clipped to that page or artboard, default; an SVG, only when given: framed and clipped by its viewBox, else by its art's bounds) | \"bounding\" (the bounds of the art that shows, with its strokes and effects, as an export measures them: hidden objects and guides left out) | \"art\" | \"trim\" | \"bleed\" | \"media\" (a PDF page's boxes), password? (an encrypted PDF), textAs?: \"text\" | \"outlines\" (what a PDF page's text becomes), textAsDefault?: \"text\" | \"outlines\" (without textAs: what the text of a PDF placed embedded becomes, unless the PDF carries an editor's copy of its art or a VectorCraft document; it does not embed a linked page; the app sends its pdfTextAs preference), layers?: false (a PSD or PSB file: true embeds its layers as one group named after the file, read as document.open reads them: an image for each layer and a group for each layer group, with the layer's name, visibility, opacity, blend mode and opacity mask, at the place its merged image would take and clipped to the canvas when layers, hidden ones included, reach past it; never linked: link is then false unless given, and link: true is refused; a file without layers is embedded as its merged image, and so are one whose layers are all left out and one whose layers can't be read, with a warning), hiddenLayers?: false (with layers: true, the hidden layers come in hidden instead of being left out; refused without it), importSlices?: bool (a PSD or PSB file: its slices become user slices, moved and scaled with the placed art, in the same undo step; default true when the file is embedded, false when it is linked, and true with link is refused; slices the file generated automatically are left out), dxf?: {…the DXF options of document.open} (a .dxf drawing: fit fills the artboard under at, else the first; fitted or uncentred art lands with its drawing's artboard on that artboard, else it is centred on at), showImportOptions?: true (in the app, a text file without text, a DXF drawing without dxf, a PSD or PSB file embedded without layers (with two layers or more, or with slices) and a PDF with several pages or a password and no page ask for those options first, and an encrypted PDF given page and no password asks for its password; false places them with the options last confirmed, a PDF on page 1 (or page), and asks only an encrypted PDF's password), importer?: \"plugin.<id>\" (an importer plug-in whose manifest sets place, see document.formats: it reads the file, which must have an extension it lists, also one a built-in format reads; without importer, a file no built-in format reads, by its content or its extension, is read by the first such importer by id that lists its extension; it is given the file, at most 128 MiB, with _context.mode \"place\", and its visible layers' objects (all objects without layers), guides left out, are placed as one group named after the file, from the bottom layer upward in each layer's listed order (returned object order without layers), embedded whatever link says), params?: {…} (the importer's own parameters, see plugin.info)} → {ids, name, format, linked, width, height, warnings, image?: the id of the image of a DCS file or PSD/PSB file placed in a clip group, which the Links commands take, slices?: [the ids of the user slices a PSD file brought in]}. A PSD or PSB file that names a clipping path places in a clip group of that path (even-odd), as does its merged image in document.open. Raster images come in at 100% of their physical size (the file's ppi, else 72); SVG, DXF, HP-GL (.plt, .hpgl, .hgl, .hpg; each page in its own place in rows; placed at its size, the pages that would pass ±4,000,000 pt where the group goes (centered on at, else the first artboard's center, or where replace puts it) are left out from the first such page on, with a warning; with rect, every page), PDF/.ai, EMF/WMF and PICT (.pct, .pic, .pict; clipped to the picture's frame), EPS (clipped to its bounding box; as document.open reads it), a .ai saved without PDF compatibility (from its editing data, as document.open reads it: the art of the layers that show on artboard `page`, clipped to that artboard unless crop is \"bounding\") and native documents as one group, with the images, symbols, patterns, swatches and brushes they use. A DCS file (an EPS file with one program per printing plate, DCS 1.0 or 2.0) is placed only from its path with link (else an error, as are document.open and links.embed): one linked image of its plates mixed into CMYK, clipped by the clipping path its composite is drawn through, its spot plates added as spot swatches in the process equivalents the file gives (a swatch of the same name is kept, with a warning); print separations and Separations Preview show each plate on its own ink, and plate files of their own are read from its folder. One undo step; selects what it placed (unless on a template layer); never touches the clipboard. A PNG, JPEG, GIF or WebP image whose pixels can't be read (a file cut short) is an error, and nothing is placed",
             has_doc,
             place
         ),
@@ -88,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Placed File Info",
             [],
             None,
-            "{path | name | dataBase64 (a file's path, or its name with its bytes), page?, crop?, password?, thumbnail?: px, link?: bool, dxf?: {…}, layers?, hiddenLayers?, importSlices? (all as file.place)} what file.place would place, without placing it → {name, format, width, height (pt at 100%), pixelWidth?, pixelHeight?, ppi?: [x, y], colorMode?: RGB|Grayscale|CMYK (raster images), plates?: [ink names] (a DCS file), slices?: the user slices a PSD or PSB file would bring in, warnings, thumbnailBase64?: PNG of at most `thumbnail` (≤ 512) px on its longer side}",
+            "{path | name | dataBase64 (a file's path, or its name with its bytes), page?, crop?, password?, thumbnail?: px, link?: bool, dxf?: {…}, layers?, hiddenLayers?, importSlices? (all as file.place)} what file.place would place, without placing it → {name, format, width, height (pt at 100%), pixelWidth?, pixelHeight?, ppi?: [x, y], colorMode?: RGB|Grayscale|CMYK (raster images; opaque CMYK PSD/PSB merged images keep 8- or 16-bit inks within VectorCraft's 67,108,864-pixel native CMYK limit and allocation allowance; other CMYK composites use the RGB decoder's allocation limit), plates?: [ink names] (a DCS file), slices?: the user slices a PSD or PSB file would bring in, warnings, thumbnailBase64?: PNG of at most `thumbnail` (≤ 512) px on its longer side}",
             always,
             info
         ),
@@ -106,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Place Cursor",
             [],
             None,
-            "{paths?: [path…], files?: [{name, dataBase64}…], link?, template?, page?, crop?, text?, dxf?, layers?, hiddenLayers?, importSlices?, thumbnail?: px} load the place cursor (the `place` tool) with up to 100 files (as file.place reads them): a click places the current file at 100% with its top-left corner there, a drag places it at the dragged size (aspect kept), ←/→ and ↑/↓ cycle the files, Esc discards the current one; each placement is a file.place, and the previous tool returns after the last → {count, files: [{name, format, width, height, thumbnailBase64?}], skipped: [{name, error}]}",
+            "{paths?: [path…], files?: [{name, dataBase64}…], link?, template?, page?, crop?, text?, dxf?, layers?, hiddenLayers?, importSlices?, thumbnail?: px} load the place cursor (the `place` tool) with up to 100 files (as file.place reads them): a click places the current file at 100% with its top-left corner there, except an HP-GL plot is centered where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning; a drag places it at the dragged size (aspect kept), ←/→ and ↑/↓ cycle the files, Esc discards the current one; each placement is a file.place, and the previous tool returns after the last; headless, a click's placement notes (warnings from file.place), if any, appear as one {\"status\": \"message\"} entry in the pointer_gesture reply's requests; an encrypted PDF, .ai or .ait file stays in the cursor at 612 × 792 pt (VectorCraft's own size) with needsPassword: true and no thumbnail, and a click on it in the app asks for its password (headless, its file.place fails for want of the password) → {count, files: [{name, format, width, height, thumbnailBase64?, needsPassword?}], skipped: [{name, error}]}",
             has_doc,
             queue
         ),
@@ -119,12 +128,12 @@ pub fn specs() -> Vec<CommandSpec> {
 enum Art {
     /// An image, with the clipping path its file names, in its pixel space (a PSD or PSB file's,
     /// [`fileio::psdread::clipping_path`]).
-    Image(RasterImage, Option<vectorcraft_geom::PathData>),
+    Image(RasterImage, Option<craft_geom::PathData>),
     /// A text file's, an RTF file's or a Word document's text, placed as area type filling the
     /// natural box.
     Text(text::Story),
-    /// A VectorCraft document or a PDF/.ai page placed linked: the file read, the link, and
-    /// whether the art's bounds (not the artboard or page) are shown.
+    /// A VectorCraft document, a PDF/.ai page or an EPS file placed linked: the file read, the
+    /// link, and whether the art's bounds (not the artboard or page) are shown.
     Document(document::Source, LinkInfo, bool),
     /// A DCS file: one linked image of its plates, clipped by its clipping path ([`dcs`]).
     Dcs(Box<dcs::DcsArt>),
@@ -156,6 +165,16 @@ struct Loaded {
 /// of its art, and their options.
 type Slices = Vec<(Rect, SliceOptions)>;
 
+/// The most bytes [`head_is_dcs`] reads from the start of a file.
+pub const DCS_HEAD_BYTES: usize = dcs::HEAD_BYTES;
+
+/// Does `head`, the start of a file `size` bytes long (at most [`DCS_HEAD_BYTES`] of it, or all of
+/// it), name DCS plates? `file.place` places such a file as a linked image, never as a placed
+/// document. `None` when `head` can't tell.
+pub fn head_is_dcs(head: &[u8], size: u64) -> Option<bool> {
+    dcs::head_is_dcs(head, size)
+}
+
 /// Points per pixel of a raster image at the resolution it declares (72 ppi when none).
 pub(crate) fn pt_per_px(ppi: Option<(f64, f64)>) -> (f64, f64) {
     let (x, y) = ppi.unwrap_or((72.0, 72.0));
@@ -164,59 +183,165 @@ pub(crate) fn pt_per_px(ppi: Option<(f64, f64)>) -> (f64, f64) {
 
 /// [`load_sliced`] without the slices.
 fn load(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool) -> Result<Loaded> {
-    load_into(p, cmd, board, link_pdf, &mut vec![])
+    load_into(p, cmd, board, link_pdf, None, &mut vec![], None)
 }
 
 /// [`load_into`], with the slices of a PSD or PSB file that `importSlices` brings in.
-fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool) -> Result<(Loaded, Slices)> {
+fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: Option<&[u8]>) -> Result<(Loaded, Slices)> {
     let mut slices = vec![];
-    let l = load_into(p, cmd, board, link_pdf, &mut slices)?;
+    let l = load_into(p, cmd, board, link_pdf, given, &mut slices, None)?;
     Ok((l, slices))
 }
 
-/// The file `p` names, read into placeable art; a DXF drawing's Fit to Artboard fills `board`
-/// (unless the params name their own box). A PDF/.ai page read from a path is placed linked with
-/// Link when `link_pdf` (false for the queries, which read it embedded). A PSD or PSB file's slices
-/// go to `slices`.
-fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_out: &mut Slices) -> Result<Loaded> {
-    let src = fileio::source(p, cmd)?;
-    let name = fileio::file_name(src.name);
+/// The initial transform for [`vectorcraft_cad::hpgl::import_to_place`] moves the plot from the
+/// origin to `at` or to the center of `board` (the first artboard). The first read keeps every
+/// page with `rect`, which scales the plot to fit, or with Replace. `apply` reads the plot again
+/// with the transform of the object it replaces, or when the artboard moves before ordinary
+/// placement.
+fn hpgl_placed(p: &Value, board: Option<Rect>, cmd: &str) -> Result<Option<Affine>> {
+    let replace = switch_or(p, "replace", false, cmd)?;
+    if rect_param(p)?.is_some() || replace {
+        return Ok(None);
+    }
+    let c = at_param(p)?.or_else(|| board.map(|b| b.center())).unwrap_or_default();
+    Ok(Some(Affine::translate(c.to_vec2())))
+}
+
+/// Convert an HP-GL cursor click's native-size rectangle to placement at its center.
+/// Drags, other formats and malformed rectangles keep their parameters.
+pub fn hpgl_cursor_click_at_full_size(p: &mut Value) {
+    if p.get(vectorcraft_tools::place::CLICK) != Some(&Value::Bool(true)) {
+        return;
+    }
+    let hpgl = match p.get(vectorcraft_tools::place::FORMAT) {
+        Some(format) => format == "hpgl",
+        None => p
+            .get("path")
+            .or_else(|| p.get("name"))
+            .and_then(Value::as_str)
+            .and_then(|name| fileio::readable_format(&fileio::extension(name)))
+            .is_some_and(|f| f.id == "hpgl"),
+    };
+    if !hpgl {
+        return;
+    }
+    let Some([x, y, w, h]) = p.get("rect").and_then(finite_numbers) else { return };
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    if w <= 0.0 || h <= 0.0 || !cx.is_finite() || !cy.is_finite() {
+        return;
+    }
+    if let Some(params) = p.as_object_mut() {
+        params.remove("rect");
+        params.insert("at".into(), json!([cx, cy]));
+    }
+}
+
+/// The story of the text, RTF or Word file `name` holding `bytes`, with its format and warnings; a
+/// text file is decoded with the `text` options of `p` (errors of command `cmd`). `None` when the
+/// file is none of these.
+fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(text::Story, &'static Format, Vec<String>)>> {
     // An Affinity file is recognised by its signature, whatever its name says.
-    if fileio::TEXT_EXTS.contains(&fileio::extension(src.name).as_str()) && !vectorcraft_affinity::is_affinity(&src.bytes) {
-        let text = text::import(&src.bytes, text::TextOptions::parse(p, cmd)?, cmd)?;
-        if text.trim().is_empty() {
-            return Err(bad(cmd, format!("`{name}` has no text to place")));
-        }
-        let art = Art::Text(text::Story::plain(text));
-        return Ok(Loaded { name, format: &text::FORMAT, art, natural: TEXT_FRAME, warnings: vec![], link: None, board: None });
+    if fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str()) && !vectorcraft_affinity::is_affinity(bytes) {
+        let text = text::import(bytes, text::TextOptions::parse(p, cmd)?, cmd)?;
+        return Ok(Some((text::Story::plain(text), &text::FORMAT, vec![])));
     }
     // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
-    if rtf::is_rtf(&src.bytes) {
-        let story = rtf::import(&src.bytes, cmd)?;
-        if story.plain_text().trim().is_empty() {
-            return Err(bad(cmd, format!("`{name}` has no text to place")));
-        }
-        return Ok(Loaded { name, format: &rtf::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings: vec![], link: None, board: None });
+    if rtf::is_rtf(bytes) {
+        return Ok(Some((rtf::import(bytes, cmd)?, &rtf::FORMAT, vec![])));
     }
     // A Word document is recognized by its name or by its package's `word/document.xml`.
-    if docx::is_docx(src.name, &src.bytes) {
-        let story = docx::import(&src.bytes, cmd)?;
-        if story.plain_text().trim().is_empty() {
-            return Err(bad(cmd, format!("`{name}` has no text to place")));
-        }
-        return Ok(Loaded { name, format: &docx::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings: vec![], link: None, board: None });
+    if docx::is_docx(name, bytes) {
+        return Ok(Some((docx::import(bytes, cmd)?, &docx::FORMAT, vec![])));
     }
     // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
     // stream.
-    if doc::is_doc(src.name, &src.bytes) {
-        let (story, warnings) = doc::import(&src.bytes, cmd)?;
+    if doc::is_doc(name, bytes) {
+        let (story, warnings) = doc::import(bytes, cmd)?;
+        return Ok(Some((story, &doc::FORMAT, warnings)));
+    }
+    Ok(None)
+}
+
+/// Whether File › Open reads the file `name` holding `bytes` as a text, RTF or Word document: its
+/// extension is one of [`fileio::TEXT_DOCUMENT_EXTS`], and it does not start with a PDF header
+/// (`%PDF-`, a digit, `.`, and a digit) or an Affinity signature (such a file opens as that format,
+/// whatever its name says).
+pub fn opens_as_text(name: &str, bytes: &[u8]) -> bool {
+    let pdf = bytes.starts_with(b"%PDF-")
+        && bytes.get(5).is_some_and(u8::is_ascii_digit)
+        && bytes.get(6) == Some(&b'.')
+        && bytes.get(7).is_some_and(u8::is_ascii_digit);
+    fileio::TEXT_DOCUMENT_EXTS.contains(&fileio::extension(name).as_str()) && !pdf && !vectorcraft_affinity::is_affinity(bytes)
+}
+
+/// The size of the document File › Open makes of a text, RTF or Word file: a letter page.
+const TEXT_DOCUMENT: (f64, f64) = (612.0, 792.0);
+
+/// File › Open of the text, RTF or Word file `name` holding `bytes` (`document.open`, whose params
+/// `p` give a text file's `text` options): a new letter-size document whose first layer holds the
+/// file's text as area type, in a frame 36 pt inside the artboard, as File › Place sets it, with
+/// the file's format and warnings. `None` when the file's extension is not one of
+/// [`fileio::TEXT_DOCUMENT_EXTS`], when it starts with a PDF or Affinity signature
+/// ([`opens_as_text`]), or when its content is none of these files.
+pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Option<(Document, &'static Format, Vec<String>)>> {
+    const C: &str = "document.open";
+    if !opens_as_text(name, bytes) {
+        return Ok(None);
+    }
+    let Some((story, format, warnings)) = text_story(name, bytes, p, C)? else { return Ok(None) };
+    // The RTF reader places what it reads of a file cut short; File › Open refuses it as damaged.
+    if format.id == rtf::FORMAT.id && !rtf::is_complete(bytes) {
+        return Err(bad(C, format!("`{}` is damaged: it ends inside an RTF group", fileio::file_name(name))));
+    }
+    if story.plain_text().trim().is_empty() {
+        return Err(bad(C, format!("`{}` has no text to open", fileio::file_name(name))));
+    }
+    let mut d = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
+    let frame = text_frame(d.artboards.first().map(|a| a.rect));
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup))));
+    let node = transformed(node, Affine::translate(frame.origin().to_vec2()));
+    let layer = d.layers.first().map(|l| l.id);
+    d.insert(layer, usize::MAX, node)?;
+    d.title = fileio::file_name(name);
+    Ok(Some((d, format, warnings)))
+}
+
+/// The file `p` names, read into placeable art; a DXF drawing's Fit to Artboard fills `board`
+/// (unless the params name their own box). A PDF/.ai page or an EPS file read from a path is placed
+/// linked with Link when `link_pdf` (false for the queries, which read it embedded). A PSD or PSB
+/// file's slices go to `slices`. A file an importer plug-in places (the one `importer` names, or one
+/// no built-in format reads) is read by it ([`plugin_art`]). `given`: the bytes of the file `p`'s
+/// `path` names, read already ([`PlaceJob::with_bytes`]). `placed`: the transform an HP-GL plot
+/// takes once its center is at the origin, when `apply` knows it, else [`hpgl_placed`]'s.
+fn load_into(
+    p: &Value,
+    cmd: &str,
+    board: Option<Rect>,
+    link_pdf: bool,
+    given: Option<&[u8]>,
+    slices_out: &mut Slices,
+    placed: Option<Affine>,
+) -> Result<Loaded> {
+    let src = fileio::importer::place_source(p, cmd, given)?;
+    let name = fileio::file_name(src.name);
+    if let Some(plugin) = fileio::importer::named_for_place(src.name, p, cmd)? {
+        return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
+    }
+    if let Some((story, format, warnings)) = text_story(src.name, &src.bytes, p, cmd)? {
         if story.plain_text().trim().is_empty() {
             return Err(bad(cmd, format!("`{name}` has no text to place")));
         }
-        return Ok(Loaded { name, format: &doc::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings, link: None, board: None });
+        return Ok(Loaded { name, format, art: Art::Text(story), natural: TEXT_FRAME, warnings, link: None, board: None });
     }
-    let format = fileio::detect(src.name, &src.bytes)
-        .ok_or_else(|| bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)")))?;
+    let format = fileio::detect(src.name, &src.bytes);
+    if format.is_none_or(|f| !fileio::reads(f))
+        && let Some(plugin) = fileio::importer::for_place(src.name)
+    {
+        return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
+    }
+    let Some(format) = format else {
+        return Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)")));
+    };
     let page = match p.get("page") {
         None => 1,
         Some(v) => v.as_u64().filter(|n| (1..=100_000).contains(n)).ok_or_else(|| bad(cmd, "page must be a whole number from 1"))? as usize,
@@ -302,9 +427,9 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
         let (sx, sy) = pt_per_px(img.ppi);
         let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
         let link = src.path.filter(|_| !embed).map(|path| super::links::link_info(path, &src.bytes));
-        let mut warnings: Vec<String> = unread.into_iter().chain(fileio::size_note(&img.blob.bytes)).collect();
+        let mut warnings: Vec<String> = unread.into_iter().chain(img.note.clone()).chain(fileio::size_note(&img.blob.bytes)).collect();
         *slices_out = psd_slices(slices_from, natural, &mut warnings);
-        let clip = fileio::psdread::clipping_path(&src.bytes);
+        let clip = img.clip.clone().map(|(path, _)| path);
         return Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link, board: None });
     }
     if pdf {
@@ -318,14 +443,43 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
             let (natural, warnings) = (s.frame, s.warnings.clone());
             return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
         }
-        let a = pdf_art(src.name, (&src.bytes, None), src.path, page, opts, !crop, cmd)?;
+        // Embedded without `textAs`, `textAsDefault` decides the text of a PDF the reader opens that
+        // carries neither an editor's copy of its art nor a VectorCraft document
+        // ([`fileio::LoadOptions::text_as_for`]); the file read for that check is the one the page
+        // is read from.
+        let opened = (opts.text_as_default.is_some_and(|t| t != opts.text_as) && format.id == "pdf")
+            .then(|| vectorcraft_pdf::open_pdf(&src.bytes, opts.password.as_deref()).ok())
+            .flatten();
+        if let Some(o) = &opened {
+            opts.text_as = opts.text_as_for(format.id, fileio::carries_copy(o));
+        }
+        let a = pdf_art(src.name, (&src.bytes, opened.as_ref()), src.path, page, opts, !crop, cmd)?;
         let art = Art::Vector { src: Box::new(a.doc), nodes: a.nodes, clip: a.clip };
         return Ok(Loaded { name, format, art, natural: a.frame, warnings: a.warnings, link: None, board: None });
     }
-    let anchored = format.id == "dxf" && (opts.dxf.fit || !opts.dxf.center);
-    let (mut doc, warnings) = {
-        // Of the open options, only a DXF drawing's apply (the colour mode stays the file's).
-        let o = fileio::LoadOptions { dxf: opts.dxf, ..Default::default() };
+    // An EPS file (or a PostScript .ai) with Link: placed like a PDF page, its art read as below.
+    if let Some(path) = src.path.filter(|_| link_pdf && bool_or(p, "link", true) && document::is_postscript(&src.bytes)) {
+        let page = page as u32;
+        let s = document::source(src.name, &src.bytes, Some(path), page, !crop, PageBox::Crop, cmd)?;
+        let link = LinkInfo { page: Some(page), ..super::links::link_info(path, &src.bytes) };
+        let (natural, warnings) = (s.frame, s.warnings.clone());
+        return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
+    }
+    let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
+    let (mut doc, warnings) = if format.id == "hpgl" {
+        // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
+        // or with Replace, every page; else the pages whose art stays on the canvas where `apply`
+        // places it.
+        let placed = match placed {
+            Some(m) => Some(m),
+            None => hpgl_placed(p, board, cmd)?,
+        };
+        let i = vectorcraft_cad::hpgl::import_to_place(&src.bytes, placed).map_err(|e| bad(cmd, e))?;
+        (i.document, i.warnings)
+    } else {
+        // Of the open options, only a DXF or DWG drawing's apply (the colour mode stays the file's).
+        // Its path finds the files it links to (a DXF drawing's external references, an SVG's images).
+        let o = fileio::LoadOptions { dxf: opts.dxf, path: src.path.map(str::to_string), ..Default::default() };
         let mut l = fileio::load_with(src.name, &src.bytes, &o)?;
         // An Affinity file whose native document couldn't be read is only its preview: it
         // must never silently stand in for the art.
@@ -338,14 +492,18 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
             ));
         }
         // Linked images show their files, found from its folder.
-        super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
+        let links = super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
+        if matches!(format.id, "dxf" | "dwg") {
+            l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
+            super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
+        }
         (l.doc, l.warnings)
     };
     doc.drop_edit_modes();
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
     let layers = std::mem::take(&mut doc.layers);
     let symbols = doc.symbol_boxes();
-    let (nodes, clip) = if matches!(format.id, "svg" | "svgz" | "dxf" | "hpgl") {
+    let (nodes, clip) = if matches!(format.id, "svg" | "svgz" | "dxf" | "hpgl") || fileio::reads_as_dwg(format.id) {
         // An SVG with `crop: "crop"` asked for is framed and clipped by its viewBox (its artboard),
         // as a PDF by its page: art drawn on a shared canvas keeps its place and scale (#788). By
         // default, as Illustrator places one, it is its art's bounds.
@@ -360,8 +518,26 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, slices_o
         (on_artboard(&symbols, &layers, board), crop.then_some(board))
     };
     let natural = clip.or_else(|| shown_bounds(&symbols, &nodes));
-    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
+    // What the read left out (a referenced drawing not found) can be why nothing is left.
+    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| {
+        let none = format!("`{name}` has no art to place");
+        bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
+    })?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip }, natural, warnings, link: None, board })
+}
+
+/// The file `src` (named `name`) holding `bytes`, read by importer plug-in `plugin` with `p`'s
+/// `params`, as art to place: its objects in paint order, guides left out, in a group whose natural
+/// box is the bounds of what they draw. It is embedded: an importer reads the file once, so there is
+/// nothing to link to.
+fn plugin_art(name: String, src: &str, bytes: &[u8], plugin: &vectorcraft_plugins::Plugin, p: &Value, cmd: &str) -> Result<Loaded> {
+    let (format, mut doc, warnings) = fileio::importer::read_for_place(src, bytes, plugin, p, cmd)?;
+    let layers = std::mem::take(&mut doc.layers);
+    let nodes = art_of(layer_art(&layers));
+    let natural = shown_bounds(&doc.symbol_boxes(), &nodes)
+        .filter(|r| r.width() > 0.0 || r.height() > 0.0)
+        .ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
+    Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip: None }, natural, warnings, link: None, board: None })
 }
 
 /// A PSD or PSB file's layers, read as `document.open` reads them into `doc`, as art to place: an
@@ -374,7 +550,7 @@ fn psd_groups(mut doc: Document) -> Option<(Art, Rect)> {
     let nodes = psd_objects(&std::mem::take(&mut doc.layers));
     // Hidden layers count too: showing one later must not draw past the canvas.
     let symbols = doc.symbol_boxes();
-    let reached = nodes.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, reach(&symbols, n)))?;
+    let reached = nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, reach(&symbols, n)))?;
     let past = reached.union(canvas) != canvas;
     Some((Art::Vector { src: Box::new(doc), nodes, clip: past.then_some(canvas) }, canvas))
 }
@@ -391,7 +567,7 @@ fn psd_slices(bytes: Option<&[u8]>, canvas: Rect, warnings: &mut Vec<String>) ->
 /// The bounds of `n` and every object inside it, hidden ones included.
 fn reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     match n.children() {
-        Some(kids) => kids.iter().fold(None, |acc, k| vectorcraft_geom::union_opt(acc, reach(symbols, k))),
+        Some(kids) => kids.iter().fold(None, |acc, k| craft_geom::union_opt(acc, reach(symbols, k))),
         None => n.geometric_bounds_with(symbols),
     }
 }
@@ -475,7 +651,7 @@ pub(crate) fn pdf_art(
 /// ([`vectorcraft_render::encode::drawn_bounds`]): hidden objects, guides and template layers
 /// left out, symbol instances measured by their art in `symbols`.
 pub(crate) fn shown_bounds(symbols: &SymbolBoxes, nodes: &[Node]) -> Option<Rect> {
-    nodes.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, vectorcraft_render::encode::drawn_bounds(symbols, n)))
+    nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, vectorcraft_render::encode::drawn_bounds(symbols, n)))
 }
 
 /// The placeable art of `layers` that lies on `board`: each object whose drawn bounds
@@ -529,7 +705,7 @@ fn art_of<'a>(nodes: impl Iterator<Item = &'a Arc<Node>>) -> Vec<Node> {
 }
 
 /// The art as one object of `d` (its resources added), at its natural size and position.
-fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Node {
+fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
     let mut node = match l.art {
         Art::Image(img, clip) => {
             let (sx, sy) = pt_per_px(img.ppi);
@@ -564,7 +740,7 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Node {
         Art::Text(t) => Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(t, l.natural, &d.setup)))),
         Art::Document(s, link, bounding) => document::node(d, &s, link, bounding),
         Art::Vector { src, mut nodes, clip } => {
-            adopt::adopt(d, &src, &mut nodes);
+            adopt::adopt(d, &src, &mut nodes, PLACE)?;
             let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
             if let Some(r) = clip {
                 children.insert(0, Arc::new(clip_path(d.alloc_id(), r)));
@@ -573,7 +749,7 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Node {
         }
     };
     node.name = Some(l.name);
-    node
+    Ok(node)
 }
 
 /// `node` moved and scaled by `m` as a whole: strokes, effects and pattern tiles go along.
@@ -606,13 +782,39 @@ fn at_param(p: &Value) -> Result<Option<Point>> {
 
 /// The transform that puts new art with the natural box `natural` where `old` is: an image's scale
 /// and rotation relative to its 100% size (its resolution's) and its centre are kept (with
-/// `image_xf`), also for an image alone in a clip group when the new art is an image, clipped by
-/// its file's clipping path or not (`new_image`); other objects keep their centre.
+/// `image_xf`), also for an image alone in a clip group when the new art is a raster or DCS image, clipped by
+/// its file's clipping path or not (`new_image`). A placed document's scale and rotation relative
+/// to its 100% box and its box's center are kept the same way (with `image_xf`), whatever the new
+/// art is. Other objects keep their centre.
 fn replace_xf(d: &Document, old: &Node, natural: Rect, image_xf: bool, new_image: bool) -> Affine {
-    // An image alone in a clip group (as a PSD or PSB file's clipping path places it,
-    // [`fileio::file_clipped`]) is measured as the image when the new art is an image; a DCS
-    // file's plates are not.
-    let image = match &old.kind {
+    let image = replace_measured(d, old, new_image);
+    if image_xf && let NodeKind::Image(im) = &image.kind {
+        let (sx, sy) = pt_per_px(d.images.get(&im.key).and_then(|b| fileio::ppi::resolution(&b.bytes)));
+        let full = Affine::scale_non_uniform(sx, sy);
+        let centre = full * Point::new(im.width as f64 / 2.0, im.height as f64 / 2.0);
+        if Homography::affine_is_invertible(im.xf) {
+            return im.xf * full.inverse() * Affine::translate(centre - natural.center());
+        }
+    }
+    if image_xf
+        && let NodeKind::PlacedDocument(placed) = &image.kind
+        && placed.width.is_finite()
+        && placed.height.is_finite()
+        && placed.width > 0.0
+        && placed.height > 0.0
+        && Homography::affine_is_invertible(placed.xf)
+    {
+        return placed.xf * Affine::translate(placed.natural().center() - natural.center());
+    }
+    let c = old.geometric_bounds_with(&d.symbol_boxes()).map_or(natural.center(), |b| b.center());
+    Affine::translate(c - natural.center())
+}
+
+/// The object [`replace_xf`] measures when Replace swaps `old`: an image alone in a clip group (as
+/// a PSD or PSB file's clipping path places it, [`fileio::file_clipped`]) when the new art is a
+/// raster or DCS image (`new_image`), except a DCS file's plates; else `old` itself.
+fn replace_measured<'a>(d: &Document, old: &'a Node, new_image: bool) -> &'a Node {
+    match &old.kind {
         NodeKind::Group { children, clip: true } if new_image => match &children[..] {
             [path, image] if matches!(path.kind, NodeKind::Path { clipping: true, .. }) => match &image.kind {
                 NodeKind::Image(im) if d.images.get(&im.key).is_none_or(|b| b.separated().is_none()) => image,
@@ -621,17 +823,61 @@ fn replace_xf(d: &Document, old: &Node, natural: Rect, image_xf: bool, new_image
             _ => old,
         },
         _ => old,
-    };
-    if image_xf && let NodeKind::Image(im) = &image.kind {
-        let (sx, sy) = pt_per_px(d.images.get(&im.key).and_then(|b| fileio::ppi::resolution(&b.bytes)));
-        let full = Affine::scale_non_uniform(sx, sy);
-        let centre = full * Point::new(im.width as f64 / 2.0, im.height as f64 / 2.0);
-        if im.xf.determinant().abs() > 1e-12 {
-            return im.xf * full.inverse() * Affine::translate(centre - natural.center());
-        }
     }
-    let c = old.geometric_bounds_with(&d.symbol_boxes()).map_or(natural.center(), |b| b.center());
-    Affine::translate(c - natural.center())
+}
+
+/// What Replace does when the image it measures, `old`, is distorted and the art placed is a
+/// raster image or a DCS file's image (`art`): the transform that puts the new pixels on `old`'s
+/// transform scaled to their size, as Update Links scales it, the corners the new image takes, and
+/// the map from the art's natural box to the page through those corners, which a PSD file's slices
+/// follow. `None` for other art, for an image with no pixels, and for corners the new pixels can't
+/// fill ([`Node::set_image_corners`]).
+fn distorted_replace(old: &Node, art: &Art) -> Option<(Affine, [Point; 4], Homography)> {
+    let NodeKind::Image(im) = &old.kind else { return None };
+    let q = old.image_quad()?;
+    let (pixels, width, height) = match art {
+        Art::Image(img, _) => {
+            let (sx, sy) = pt_per_px(img.ppi);
+            (Affine::scale_non_uniform(sx, sy), img.width, img.height)
+        }
+        Art::Dcs(a) => (a.xf, a.img.width, a.img.height),
+        _ => return None,
+    };
+    if width == 0 || height == 0 || !Homography::affine_is_invertible(pixels) {
+        return None;
+    }
+    let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width) / f64::from(width), f64::from(im.height) / f64::from(height));
+    let new = ImageObject { key: String::new(), width, height, xf, link: None, placement: Default::default(), pixels: None };
+    let mut probe = Node::new(old.id, NodeKind::Image(Box::new(new)));
+    probe.set_image_corners(q).ok()?;
+    let page = probe.image_map()?.checked_then_after(&Homography::from_affine(pixels.inverse()))?;
+    Some((xf * pixels.inverse(), q, page))
+}
+
+/// Placed raster `node` (an image, or an image in a clip group of its file's clipping path, as
+/// [`build`] makes them) with the image's corners at `q`: the pixels fill them, and the clipping
+/// path is drawn through them as the pixels are. `None` when the corners can't hold the image.
+fn with_corners(mut node: Node, q: [Point; 4]) -> Option<Node> {
+    match &mut node.kind {
+        NodeKind::Image(_) => node.set_image_corners(q).ok()?,
+        NodeKind::Group { children, clip: true } => {
+            let [path, image] = &mut children[..] else { return None };
+            let image = Arc::make_mut(image);
+            let NodeKind::Image(im) = &image.kind else { return None };
+            if !Homography::affine_is_invertible(im.xf) {
+                return None;
+            }
+            // The clipping path in the image's pixels, which its transform placed on the page.
+            let to_pixels = im.xf.inverse();
+            image.set_image_corners(q).ok()?;
+            let map = image.image_map()?;
+            let NodeKind::Path { path: p, .. } = &mut Arc::make_mut(path).kind else { return None };
+            p.transform(to_pixels);
+            *p = super::links::warped(p, &map)?;
+        }
+        _ => return None,
+    }
+    Some(node)
 }
 
 /// `rect` fitted with `natural`'s aspect, centred.
@@ -653,7 +899,12 @@ pub struct PlaceJob {
     /// The object Replace swaps as it was when Place started.
     replaced: Option<Node>,
     target: Option<Rect>,
+    /// The bytes of the file `path` names, read already ([`PlaceJob::with_bytes`]).
+    bytes: Option<GivenBytes>,
 }
+
+/// The bytes of a file read already, shared with whoever read them ([`PlaceJob::with_bytes`]).
+pub type GivenBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 /// A file [`PlaceJob::read`] read, which [`Session::place_read`] places.
 pub struct PlaceRead {
@@ -668,13 +919,22 @@ impl PlaceJob {
         str_param(&self.params, "path").or_else(|| str_param(&self.params, "name")).map(fileio::file_name).unwrap_or_else(|| "Untitled".into())
     }
 
+    /// The job placing `bytes` as the file its `path` names, which [`PlaceJob::read`] then does not
+    /// read again: the placed object's link and the journaled params keep the path. Without a
+    /// `path` the bytes are not used.
+    pub fn with_bytes(mut self, bytes: GivenBytes) -> Self {
+        self.bytes = Some(bytes);
+        self
+    }
+
     /// Read and decode the file, as `file.place` does, without the session. The pixels of a PNG,
     /// JPEG, GIF or WebP file are decoded here to check that they can be read (an error when they
     /// can't), a linked image's preview is made from that decode, and the decoded pixels are kept in
     /// the renderers' image store for the first frame that draws them
     /// ([`super::links::readable_and_kept`]).
     pub fn read(self) -> Result<PlaceRead> {
-        let (mut loaded, slices) = load_sliced(&self.params, PLACE, self.target, true)?;
+        crate::cancel::check()?;
+        let (mut loaded, slices) = load_sliced(&self.params, PLACE, self.target, true, self.bytes.as_deref().map(AsRef::as_ref))?;
         let linked = loaded.link.is_some() && bool_or(&self.params, "link", true);
         match &mut loaded.art {
             Art::Image(img, _) => {
@@ -709,22 +969,86 @@ impl Session {
         if self.doc()?.uid != read.job.doc {
             return Err(bad(PLACE, NOT_ACTIVE));
         }
-        let params = read.job.params.clone();
         if let Some(old) = read.job.old {
-            let st = self.doc()?;
-            // Deleted, changed, or another object with its id: an undo that removes the object frees
-            // its id for the next object made.
-            if st.doc.node(old) != read.job.replaced.as_ref() {
+            // Keep the asynchronous target check against the drawing currently on show.
+            if self.doc()?.doc.node(old) != read.job.replaced.as_ref() {
                 return Err(bad(PLACE, "replace: the object to replace was changed or deleted"));
             }
+        }
+        let params = read.job.params.clone();
+        // Provisional reselection and placement are one outside command. Deferring their
+        // notifications must not make an asynchronous handoff part of an unrelated tool drag.
+        if self.depth == 0 && !self.previewing && !self.in_tool_actions {
+            self.command_with_settled_warnings(|s| s.outside_interaction(PLACE, &params, |s| s.place_read_handoff(read, &params)))
+        } else {
+            self.place_read_handoff(read, &params)
+        }
+    }
+
+    fn place_read_handoff(&mut self, read: PlaceRead, params: &Value) -> Result<Value> {
+        let mut rollback = None;
+        let mut reselect = None;
+        if let Some(old) = read.job.old {
+            let st = self.doc()?;
             if st.selection.objects != [old] || st.selection.symbol_part.is_some() {
-                self.execute("select.set", &json!({ "ids": [old.0] }))?;
+                // Adoption may now fail. Its provisional selection must not escape that error.
+                rollback = Some((
+                    self.active,
+                    st.clone(),
+                    self.paint.clone(),
+                    self.fill_active,
+                    self.pending_paint.clone(),
+                    self.active_appearance_item.clone(),
+                    self.batch_paint_docs.clone(),
+                    self.journal.len(),
+                    self.journal.held(),
+                ));
+                self.journal.hold(Some(self.journal.first_kept()));
+                reselect = Some(old);
             }
         }
-        self.place_hand_off = Some(read);
-        let r = self.execute(PLACE, &params);
+        let outer_tool_actions = self.in_tool_actions;
+        if reselect.is_some() {
+            self.in_tool_actions = true;
+        }
+        let result = (|| {
+            if let Some(old) = reselect {
+                self.execute("select.set", &json!({ "ids": [old.0] }))?;
+            }
+            self.place_hand_off = Some(read);
+            self.execute(PLACE, params)
+        })();
         self.place_hand_off = None;
-        r
+        if let Some((active, before, paint, fill_active, pending, appearance, paint_docs, journal, held)) = rollback {
+            if result.is_err() {
+                if let Some(st) = self.docs.iter_mut().find(|st| st.uid == before.uid) {
+                    let revision = st.revision.max(before.revision);
+                    *st = before;
+                    st.revision = revision + 1;
+                }
+                self.active = active;
+                self.paint = paint;
+                self.fill_active = fill_active;
+                self.pending_paint = pending;
+                self.active_appearance_item = appearance;
+                self.batch_paint_docs = paint_docs;
+                self.journal.truncate(journal);
+                for group in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
+                    group.journal.retain(|&(n, _)| n < journal);
+                    group.steps.retain(|&(n, _)| n < journal);
+                }
+                self.clear_deferred_overlay_cache();
+                self.decoded_images.empty();
+                self.sync_front_profiles();
+                super::compositefonts::sync(self);
+            }
+            self.journal.hold(held);
+        }
+        if reselect.is_some() {
+            self.in_tool_actions = outer_tool_actions;
+            self.after_command(result.is_ok().then_some(PLACE));
+        }
+        result
     }
 }
 
@@ -733,6 +1057,15 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
         Some(read) => read,
         None => prepare(s, p)?.read()?,
     };
+    let image = match read.loaded.art {
+        Art::Image(..) => read.loaded.link.is_some(),
+        Art::Dcs(_) => true,
+        _ => false,
+    };
+    if s.image_only.get().is_some() && !image {
+        s.image_only.set(Some(false));
+        return Err(bad(PLACE, "the file is not an image"));
+    }
     apply(s, read)
 }
 
@@ -760,12 +1093,12 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         (true, _) => return Err(bad(PLACE, "replace: select the one object to replace")),
     };
     let replaced = old.and_then(|id| st.doc.node(id)).cloned();
-    Ok(PlaceJob { doc: st.uid, params: p.clone(), old, replaced, target: board_at(&st.doc, at) })
+    Ok(PlaceJob { doc: st.uid, params: s.prefs.with_pdf_font_choice(p), old, replaced, target: board_at(&st.doc, at), bytes: None })
 }
 
 /// Place the file `read` holds in the active document.
 fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
-    let PlaceRead { job: PlaceJob { params, old, target: read_for, .. }, mut loaded, slices: read_slices } = read;
+    let PlaceRead { job: PlaceJob { params, old, target: read_for, bytes, .. }, mut loaded, slices: read_slices } = read;
     let p = &params;
     let template = bool_or(p, "template", false);
     let at = at_param(p)?;
@@ -776,10 +1109,25 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         None => None,
     };
     // The artboard under `at` as it is now, as a replay of the journal finds it: a DXF drawing laid
-    // out on the artboard it was read for is read again when that artboard changed meanwhile.
+    // out on the artboard it was read for is read again when that artboard changed meanwhile, from
+    // the same bytes when the job was given them.
     let target = board_at(&st.doc, at);
     if loaded.board.is_some() && target != read_for {
-        loaded = load(p, PLACE, target, true)?;
+        loaded = load_into(p, PLACE, target, true, bytes.as_deref().map(AsRef::as_ref), &mut vec![], None)?;
+    }
+    // An HP-GL plot at its size keeps the pages that stay on the canvas where it is placed: it is
+    // read again when Replace places it elsewhere (maybe scaled or turned with the image it
+    // replaces) or the first artboard moved since it was read. Both transforms are taken with the
+    // art's center at the origin, so they don't depend on which pages were kept.
+    if loaded.format.id == "hpgl" && rect.is_none() {
+        let centred = Affine::translate(loaded.natural.center().to_vec2());
+        let placed = match old_node {
+            Some(o) => replace_xf(&st.doc, o, loaded.natural, true, false) * centred,
+            None => Affine::translate(at.or_else(|| st.doc.artboards.first().map(|a| a.rect.center())).unwrap_or_default().to_vec2()),
+        };
+        if hpgl_placed(p, read_for, PLACE)?.is_none_or(|m| m.as_coeffs() != placed.as_coeffs()) {
+            loaded = load_into(p, PLACE, target, true, bytes.as_deref().map(AsRef::as_ref), &mut vec![], Some(placed))?;
+        }
     }
     // Type reflows rather than scales: its frame takes the size it is placed at.
     let is_text = matches!(loaded.art, Art::Text(_));
@@ -792,8 +1140,24 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         loaded.natural = Rect::from_origin_size(Point::ORIGIN, size);
     }
     let natural = loaded.natural;
+    // Replace keeps the transform of the image it measures (`replace_measured`). When that image
+    // is distorted, a raster placed in its place takes its corners ([`distorted_replace`]); other
+    // art is refused. Type, and any other object it measures, is placed by the bounds of what it
+    // replaces, so a distorted image there is not refused.
+    let mut distorted = None;
+    let new_image = matches!(loaded.art, Art::Image(..) | Art::Dcs(..));
+    if let Some(o) = old_node
+        && !is_text
+    {
+        let image = replace_measured(&st.doc, o, new_image);
+        if image.is_distorted_image() {
+            let fit = distorted_replace(image, &loaded.art).ok_or_else(|| super::xform::distorted_image_error(PLACE, image.id))?;
+            distorted = Some((image.id, fit));
+        }
+    }
     let m = match (old_node, rect) {
-        (Some(o), _) => replace_xf(&st.doc, o, natural, !is_text, matches!(loaded.art, Art::Image(..))),
+        (Some(_), _) if let Some((_, (m, ..))) = distorted => m,
+        (Some(o), _) => replace_xf(&st.doc, o, natural, !is_text, new_image),
         (None, Some(r)) => fit(natural, r),
         // Its artboard's bottom-left corner on the target's.
         (None, None) if let (Some(src), Some(to)) = (loaded.board, target) => Affine::translate((to.x0 - src.x0, to.y1 - src.y1)),
@@ -802,6 +1166,38 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             Affine::translate(c - natural.center())
         }
     };
+    let mut retained = natural;
+    match &loaded.art {
+        Art::Vector { src, nodes, .. } => {
+            let symbols = src.symbol_boxes();
+            for node in nodes {
+                node.walk(&mut |node| {
+                    if let Some(bounds) = node.geometric_bounds_with(&symbols) {
+                        retained = retained.union(bounds);
+                    }
+                });
+            }
+        }
+        Art::Image(image, _) => {
+            let (sx, sy) = pt_per_px(image.ppi);
+            retained = retained.union(Rect::new(0.0, 0.0, f64::from(image.width) * sx, f64::from(image.height) * sy));
+        }
+        Art::Dcs(art) => {
+            let pixels = Rect::new(0.0, 0.0, f64::from(art.img.width), f64::from(art.img.height));
+            retained = retained.union(art.xf.transform_rect_bbox(pixels));
+            if let Some(clip) = &art.clip {
+                clip.walk(&mut |node| {
+                    if let Some(bounds) = node.geometric_bounds() {
+                        retained = retained.union(bounds);
+                    }
+                });
+            }
+        }
+        Art::Text(_) | Art::Document(..) => {}
+    }
+    if !crate::sanity::rect_in_range(m.transform_rect_bbox(retained)) {
+        return Err(bad(PLACE, "placed art lies outside the canvas"));
+    }
     let parent = st.insertion_parent();
     let below = st.current_layer().or_else(|| parent.and_then(|p| st.doc.layer_of(p)));
     let link = loaded.link.take().filter(|_| bool_or(p, "link", true));
@@ -811,13 +1207,19 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     if let Art::Dcs(a) = &loaded.art {
         warnings.extend(dcs::swatch_notes(&st.doc, &a.spots));
     }
-    // A PSD file's slices move and scale with its art; one that would leave the canvas is left out.
+    // A PSD file's slices move and scale with its art, through a distorted image's corners when
+    // it takes them; one that would leave the canvas is left out.
     let read_count = read_slices.len();
     let slices: Slices = read_slices
         .into_iter()
         .filter_map(|(r, o)| {
-            let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)].map(|c| m * c);
-            let placed = corners.iter().skip(1).fold(Rect::from_points(corners[0], corners[0]), |acc, c| acc.union_pt(*c));
+            let placed = match distorted {
+                Some((_, (_, _, page))) => page.map_rect_bbox(r)?,
+                None => {
+                    let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)].map(|c| m * c);
+                    corners.iter().skip(1).fold(Rect::from_points(corners[0], corners[0]), |acc, c| acc.union_pt(*c))
+                }
+            };
             super::slices::slice_rect_ok(placed).then_some((placed, o))
         })
         .collect();
@@ -827,7 +1229,10 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         n => warnings.push(format!("{n} slices would lie outside the canvas and were left out")),
     }
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
-        let node = transformed(build(d, loaded, link), m);
+        let mut node = transformed(build(d, loaded, link)?, m);
+        if let Some((old_image, (_, q, _))) = distorted {
+            node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
+        }
         let size = node.geometric_bounds_with(&d.symbol_boxes()).unwrap_or_default();
         let (into, index) = match old {
             Some(old) => {
@@ -955,7 +1360,7 @@ fn read_queue(doc: u64, p: Value, queued: Vec<Value>) -> Result<QueueRead> {
     let thumbnail = p.get("thumbnail").and_then(Value::as_f64);
     let (mut entries, mut files, mut skipped) = (vec![], vec![], vec![]);
     for mut q in queued {
-        for k in ["link", "template", "page", "crop", "text", "dxf", "layers", "hiddenLayers", "importSlices"] {
+        for k in ["link", "template", "page", "crop", "text", "dxf", "layers", "hiddenLayers", "importSlices", "importer", "params"] {
             if let Some(v) = p.get(k) {
                 q[k] = v.clone();
             }
@@ -980,7 +1385,7 @@ fn read_queue(doc: u64, p: Value, queued: Vec<Value>) -> Result<QueueRead> {
             Ok(l) => {
                 let (w, h) = (l.natural.width(), l.natural.height());
                 let mut f = json!({ "name": l.name, "format": l.format.id, "width": w, "height": h });
-                entries.push(json!({ "params": q, "name": l.name, "width": w, "height": h }));
+                entries.push(json!({ "params": q, "name": l.name, "width": w, "height": h, "format": l.format.id }));
                 if let Some(px) = thumbnail {
                     f["thumbnailBase64"] = json!(thumbnail_png(l, px)?);
                 }
@@ -988,11 +1393,35 @@ fn read_queue(doc: u64, p: Value, queued: Vec<Value>) -> Result<QueueRead> {
             }
             Err(e) => {
                 let name = str_param(&q, "path").or(str_param(&q, "name")).map(fileio::file_name).unwrap_or_default();
+                // An encrypted PDF stays, at a size of its own, so that a click in the app can ask
+                // for its password.
+                if let Some(format) = locked_pdf(&q, &e) {
+                    let (w, h) = (LOCKED_PAGE.width(), LOCKED_PAGE.height());
+                    files.push(json!({ "name": name, "format": format, "width": w, "height": h, "needsPassword": true }));
+                    entries.push(json!({ "params": q, "name": name, "width": w, "height": h, "format": format }));
+                    continue;
+                }
                 skipped.push(json!({ "name": name, "error": e.to_string() }));
             }
         }
     }
     Ok(QueueRead { doc, params: p, entries, files, skipped })
+}
+
+/// The format id of the file `q` names when it is a PDF, `.ai` or `.ait` file (a path with one of
+/// those extensions, as the app's password dialog reads it) that opens only with a password, and
+/// reading it failed with `e` for want of that password (not for a bad option).
+fn locked_pdf(q: &Value, e: &EngineError) -> Option<&'static str> {
+    if !e.to_string().contains(&vectorcraft_pdf::PdfError::NeedsPassword.to_string()) {
+        return None;
+    }
+    let src = fileio::source(q, QUEUE).ok()?;
+    if src.path.is_some() && !matches!(fileio::extension(src.name).as_str(), "pdf" | "ai" | "ait") {
+        return None;
+    }
+    let format = fileio::detect(src.name, &src.bytes)?;
+    let locked = matches!(vectorcraft_pdf::open_pdf(&src.bytes, None).map(|_| ()), Err(vectorcraft_pdf::PdfError::NeedsPassword));
+    (matches!(format.id, "pdf" | "ai" | "ait") && locked).then_some(format.id)
 }
 
 impl Session {
@@ -1042,18 +1471,24 @@ fn queue(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- queries ----------
 
-/// The colour mode an image file stores its pixels in.
-fn color_mode(bytes: &[u8]) -> &'static str {
-    use image::{ExtendedColorType as E, ImageDecoder as _};
-    let kind = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|r| r.into_decoder().ok())
-        .map(|d| d.original_color_type());
-    match kind {
-        Some(E::L1 | E::La1 | E::L2 | E::La2 | E::L4 | E::La4 | E::L8 | E::La8 | E::L16 | E::La16) => "Grayscale",
-        Some(E::Cmyk8 | E::Cmyk16) => "CMYK",
-        _ => "RGB",
+/// The colour mode an image file stores its pixels in. A PNG, JPEG, TIFF, PSD, GIF or BMP file's
+/// header says it and a WebP file is always RGB, so their pixels are not decoded; the Control bar
+/// and the Properties panel ask `image.info` again after every change, each step of a drag
+/// included. A file in another format is decoded.
+pub(crate) fn color_mode(bytes: &[u8]) -> &'static str {
+    use craft_image_codecs::{ChannelLayout as L, RasterColorType as T};
+    match craft_image_codecs::inspect_raster(bytes) {
+        Ok(Some(i)) => match i.color_type {
+            T::Bitmap | T::Gray | T::GrayAlpha => "Grayscale",
+            T::Cmyk | T::CmykAlpha => "CMYK",
+            _ => "RGB",
+        },
+        _ if craft_image_codecs::detect(bytes) == Some(craft_image_codecs::Format::WebP) => "RGB",
+        _ => match craft_image_codecs::decode(bytes).ok().map(|img| img.layout()) {
+            Some(L::Gray | L::GrayA) => "Grayscale",
+            Some(L::Cmyk | L::CmykA) => "CMYK",
+            _ => "RGB",
+        },
     }
 }
 
@@ -1062,7 +1497,7 @@ fn thumbnail_png(l: Loaded, px: f64) -> Result<String> {
     let natural = l.natural;
     let mut d = Document::new(natural.width().max(1.0), natural.height().max(1.0));
     let layer = d.layers.first().map(|l| l.id);
-    let node = build(&mut d, l, None);
+    let node = build(&mut d, l, None)?;
     d.insert(layer, 0, node)?;
     let k = px.clamp(1.0, MAX_THUMBNAIL) / natural.width().max(natural.height()).max(1e-9);
     let png = vectorcraft_render::Renderer::new().render_region(&d, natural, k, false).to_png().map_err(EngineError::Other)?;
@@ -1079,7 +1514,7 @@ pub fn read_info(p: &Value) -> Result<Value> {
     check_switches(p, &["link"], "file.place.info")?;
     check_numbers(p, &["thumbnail"], "file.place.info")?;
     // A PDF/.ai page linked or not has the same size and art.
-    let (mut l, slices) = load_sliced(p, "file.place.info", None, false)?;
+    let (mut l, slices) = load_sliced(p, "file.place.info", None, false, None)?;
     let natural = l.natural;
     let mut out = json!({
         "name": l.name,
@@ -1113,6 +1548,13 @@ pub fn read_info(p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// Resolution at a placed image's transform: 72 points per inch over each pixel axis.
+pub(super) fn effective_ppi(xf: Affine) -> [f64; 2] {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let ppi = |x: f64, y: f64| Some(x.hypot(y)).filter(|l| *l > 1e-12).map_or(0.0, |l| 72.0 / l);
+    [ppi(a, b), ppi(c, d)]
+}
+
 pub(crate) fn image_info(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "image.info";
     let st = s.doc()?;
@@ -1126,9 +1568,8 @@ pub(crate) fn image_info(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = super::links::with_brush_art(&st.doc);
     let n = doc.stored_node(id).map(|(n, _)| &**n).ok_or(EngineError::NoNode(id))?;
     let NodeKind::Image(im) = &n.kind else { return Err(bad(C, format!("object {} is not an image", id.0))) };
-    // Effective resolution: 72 pt per inch over the points one pixel spans along each axis.
-    let [a, b, c, d, ..] = im.xf.as_coeffs();
-    let ppi = |x: f64, y: f64| Some(x.hypot(y)).filter(|l| *l > 1e-12).map_or(0.0, |l| 72.0 / l);
+    // Effective resolution at the middle of a distorted image.
+    let xf = vectorcraft_doc::image_quad::nearest_affine(n).unwrap_or(im.xf);
     let size = n.geometric_bounds().unwrap_or_default();
     // A linked file outside the read roots of the caller asking now is left unnamed, as in Link Info.
     let doc_path = super::links::LinkBase::of(st).doc;
@@ -1140,7 +1581,7 @@ pub(crate) fn image_info(s: &mut Session, p: &Value) -> Result<Value> {
         "colorMode": st.doc.images.get(&im.key).map_or("RGB", |b| color_mode(&b.bytes)),
         "pixelWidth": im.width,
         "pixelHeight": im.height,
-        "ppi": [ppi(a, b), ppi(c, d)],
+        "ppi": effective_ppi(xf),
         "width": size.width(),
         "height": size.height(),
     }))

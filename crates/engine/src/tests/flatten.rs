@@ -1,10 +1,10 @@
 //! Object → Flatten Transparency (M3.91): atomic regions with the composited colours, rasterized
 //! complex regions, the options and presets, undo and the look of the result.
 
+use craft_geom::{BezPath, Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
-use vectorcraft_geom::{BezPath, Point, Rect, Shape};
 use vectorcraft_render::{Rendered, Renderer};
 
 use crate::tests_expand::{RANDOM_CASES, random_transforms};
@@ -350,6 +350,41 @@ fn gradients_rasterize_and_flat_areas_stay_vector() {
     }
 }
 
+/// A rasterized area is stored as a PNG written with fast compression: its zlib header (RFC 1950)
+/// gives compression level 0, the fastest.
+#[test]
+fn rasterized_areas_are_png_with_fast_compression() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    run(
+        &mut s,
+        "paint.setFill",
+        json!({"ids": [g], "gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
+    );
+    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 40}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 1);
+    let mut keys = vec![];
+    node(&s, ids[0]).walk(&mut |c| {
+        if let NodeKind::Image(im) = &c.kind {
+            keys.push(im.key.clone());
+        }
+    });
+    let [key] = &keys[..] else { panic!("one image: {keys:?}") };
+    let png = &s.doc().unwrap().doc.images[key].bytes;
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "a PNG");
+    let mut at = 8;
+    let level = loop {
+        let (Some(len), Some(kind)) = (png.get(at..at + 4), png.get(at + 4..at + 8)) else { panic!("a PNG with image data") };
+        if kind == b"IDAT" {
+            break png[at + 9] >> 6;
+        }
+        at += 12 + u32::from_be_bytes(len.try_into().unwrap()) as usize;
+    };
+    assert_eq!(level, 0, "zlib FLEVEL of the stored PNG");
+}
+
 #[test]
 fn a_long_rasterized_area_is_placed_whole() {
     let _settings = settings_lock();
@@ -420,6 +455,25 @@ fn flattening_objects_that_share_an_id_removes_both() {
     let art = flat.layers[0].children().unwrap();
     assert_eq!(art.len(), 1, "one group where the two objects were");
     assert!(matches!(art[0].kind, NodeKind::Group { .. }) && art[0].id != NodeId(a));
+}
+
+/// A blurred fill draws nothing while it is hidden: the see-through art over its object still
+/// flattens to vector regions, and an object its blur would reach when shown is left alone.
+#[test]
+fn a_hidden_blurred_fill_is_not_rasterized_and_reaches_nothing() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 60.0, 60.0, "#ff0000");
+    let b = rect(&mut s, 40.0, 40.0, 60.0, 60.0, "#0000ff");
+    run(&mut s, "transparency.set", json!({"ids": [b], "opacity": 50}));
+    let near = rect(&mut s, 105.0, 10.0, 20.0, 20.0, "#00ff00");
+    run(&mut s, "appearance.addFill", json!({"ids": [b]}));
+    let row = node(&s, b).appearance.items.len() - 1;
+    run(&mut s, "effect.apply", json!({"ids": [b], "item": row, "effect": "blur.gaussian", "params": {"radius": 10}}));
+    run(&mut s, "appearance.setItem", json!({"ids": [b], "index": row, "visible": false}));
+    let (_, vector, rasterized) = flatten(&mut s, json!({"ids": [a, b, near]}));
+    assert_eq!((vector, rasterized), (3, 0));
+    assert!(exists(&s, near), "the opaque object beside it stays");
 }
 
 #[test]

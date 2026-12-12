@@ -54,6 +54,27 @@ fn a_pdf_saved_with_preserve_editing_reopens_as_the_same_document() {
 }
 
 #[test]
+fn opening_a_preserve_editing_pdf_without_editing_data_imports_its_pages() {
+    let mut s = rich();
+    assert!(!s.doc().unwrap().doc.symbols.is_empty());
+    let exported = s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap();
+    let reopened = s
+        .execute(
+            "document.open",
+            &json!({
+                "name": "rich.pdf",
+                "dataBase64": exported["dataBase64"],
+                "cropTo": "media",
+                "editingData": false,
+            }),
+        )
+        .unwrap();
+
+    assert_eq!(reopened["restored"], false, "{reopened}");
+    assert!(s.doc().unwrap().doc.symbols.is_empty(), "the PDF page has no native symbol definitions");
+}
+
+#[test]
 fn pages_changed_elsewhere_open_as_artwork_with_a_warning() {
     let mut s = rich();
     let pdf = b64(&s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap());
@@ -721,7 +742,7 @@ fn paint_outline(doc: &vectorcraft_doc::Document) -> Vec<String> {
         Some(sw) if matches!(sw.paint, Paint::Gradient(_)) => sw.name.clone(),
         _ => "-".into(),
     };
-    let drawn = |p: &Paint, b: vectorcraft_geom::Rect| match p {
+    let drawn = |p: &Paint, b: craft_geom::Rect| match p {
         Paint::Gradient(g) => {
             let geom = g.resolve(b);
             let at: Vec<f64> = [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1), (b.center().x, b.center().y)]
@@ -785,7 +806,7 @@ fn paint_outline(doc: &vectorcraft_doc::Document) -> Vec<String> {
             // A gradient swatch reads back linked to itself.
             Paint::Gradient(g) => {
                 let own = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(g.gradient.clone())));
-                out.push(format!("swatch {} {}", sw.name, drawn(&own, vectorcraft_geom::Rect::ZERO)));
+                out.push(format!("swatch {} {}", sw.name, drawn(&own, craft_geom::Rect::ZERO)));
             }
             Paint::Pattern { pattern, .. } => out.push(format!("swatch {} pattern {pattern}", sw.name)),
             _ => {}
@@ -801,13 +822,34 @@ fn image_outline(doc: &vectorcraft_doc::Document) -> Vec<String> {
     let mut out = vec![];
     doc.walk(|n| {
         if let NodeKind::Image(im) = &n.kind {
-            let r = vectorcraft_geom::Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
+            let r = craft_geom::Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
             let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1)].map(|(x, y)| {
-                let p = im.xf * vectorcraft_geom::Point::new(x, y);
+                let p = im.xf * craft_geom::Point::new(x, y);
                 ((p.x * 100.0).round() / 100.0, (p.y * 100.0).round() / 100.0)
             });
             let link = im.link.as_ref().map(|l| (l.path.clone(), l.relative.clone()));
-            let pixels = doc.image_blob(im).and_then(|b| image::load_from_memory(&b.bytes).ok()).map(|i| i.to_rgba8().into_raw());
+            let pixels = doc
+                .image_blob(im)
+                .and_then(|b| {
+                    craft_image_codecs::decode(&b.bytes)
+                        .map(|__cimg| {
+                            let (__w, __h) = __cimg.dimensions();
+                            match (__cimg.layout(), __cimg.sample_type()) {
+                                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                                }
+                                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                                }
+                                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                                }
+                                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                            }
+                        })
+                        .ok()
+                })
+                .map(|i| i.to_rgba8().into_raw());
             out.push(format!("{}x{} {corners:?} {link:?} {pixels:?}", im.width, im.height));
         }
     });
@@ -825,7 +867,41 @@ fn images_come_back_from_the_editing_copy() {
     std::fs::create_dir_all(format!("{dir}/art")).unwrap();
     let png = |w: u32, h: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| {
         let mut out = vec![];
-        image::RgbaImage::from_fn(w, h, |x, y| image::Rgba(f(x, y))).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        {
+            let __dyn: image::DynamicImage = (image::RgbaImage::from_fn(w, h, |x, y| image::Rgba(f(x, y)))).into();
+            let (__w, __h) = (__dyn.width(), __dyn.height());
+            let (__layout, __sample, __raw) = match __dyn {
+                image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+                image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+                image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+                image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+                image::DynamicImage::ImageLuma16(b) => (
+                    craft_image_codecs::ChannelLayout::Gray,
+                    craft_image_codecs::SampleType::U16,
+                    b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+                ),
+                image::DynamicImage::ImageLumaA16(b) => (
+                    craft_image_codecs::ChannelLayout::GrayA,
+                    craft_image_codecs::SampleType::U16,
+                    b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+                ),
+                image::DynamicImage::ImageRgb16(b) => (
+                    craft_image_codecs::ChannelLayout::Rgb,
+                    craft_image_codecs::SampleType::U16,
+                    b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+                ),
+                image::DynamicImage::ImageRgba16(b) => (
+                    craft_image_codecs::ChannelLayout::Rgba,
+                    craft_image_codecs::SampleType::U16,
+                    b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+                ),
+                other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+            };
+            let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+            craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+                .map(|__b| out.extend_from_slice(&__b))
+        }
+        .unwrap();
         out
     };
     let linked = format!("{dir}/art/linked.png");

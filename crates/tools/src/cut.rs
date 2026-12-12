@@ -9,8 +9,8 @@
 //! - Line Cut: the drag draws the cut line (Shift: 45° steps).
 //! - Rectangle Cut: the drag draws the rectangle (Shift: a square, Alt: from its centre).
 
+use craft_geom::{Point, Vec2, constrain_angle_from};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Vec2, constrain_angle_from};
 
 use crate::draw2::FEEDBACK;
 use crate::shape::drag_rect;
@@ -212,6 +212,15 @@ impl Tool for CutTool {
                 }
             }
             _ => {}
+        }
+    }
+    /// Mirror & Cut's `axis` and `keep`; the other cutting tools have no options.
+    fn check_option(&self, key: &str, v: &Value) -> Result<(), String> {
+        use crate::option_check as c;
+        match (self.id, key) {
+            ("mirrorCut", "axis") => c::one_of(key, v, &["vertical", "horizontal", "free"]),
+            ("mirrorCut", "keep") => c::one_of(key, v, &["left", "right", "top", "bottom"]),
+            _ => Err(c::unknown(key)),
         }
     }
 }

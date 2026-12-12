@@ -27,6 +27,27 @@ fn steps(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
 }
 
+/// Inline and encoded files share the same raw byte limit; rejection changes no fonts or history.
+#[test]
+fn import_file_byte_boundaries_preserve_the_document_on_refusal() {
+    let mut s = session();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font("Existing")]})).unwrap();
+    let before = steps(&s);
+    let large = " ".repeat(super::MAX_FILE_BYTES + 1);
+    for params in [json!({"data": large}), json!({"dataBase64": vectorcraft_format::base64_encode(large.as_bytes())})] {
+        let error = s.execute("type.compositeFonts.import", &params).unwrap_err();
+        assert!(error.to_string().contains("the file is larger than 4 MB"), "{error}");
+        assert_eq!(names(&s), ["Existing"]);
+        assert_eq!(steps(&s), before);
+    }
+    let mut exact = json!({"compositeFonts": [font("Imported")]}).to_string();
+    exact.extend(std::iter::repeat_n(' ', super::MAX_FILE_BYTES - exact.len()));
+    let imported = s.execute("type.compositeFonts.import", &json!({"data": exact, "apply": false})).unwrap();
+    assert_eq!(imported["fonts"][0]["name"], "Imported");
+    assert_eq!(names(&s), ["Existing"]);
+    assert_eq!(steps(&s), before);
+}
+
 fn text(s: &Session, id: u64) -> vectorcraft_doc::TextObject {
     match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
         NodeKind::Text(t) => (**t).clone(),
@@ -416,7 +437,7 @@ fn opening_leaves_type_in_an_unrelated_missing_font_as_measured() {
     let id =
         s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": "No Such Family CF"})).unwrap()["id"].as_u64().unwrap();
     let mut doc = (*s.doc().unwrap().doc).clone();
-    let kept = vectorcraft_geom::Rect::new(1.0, 2.0, 3.0, 4.0);
+    let kept = craft_geom::Rect::new(1.0, 2.0, 3.0, 4.0);
     if let NodeKind::Text(t) = &mut doc.node_mut(NodeId(id)).unwrap().kind {
         t.cached_bounds = Some(kept);
     }
@@ -485,7 +506,7 @@ fn label(doc: &vectorcraft_doc::Document, id: u64) -> vectorcraft_doc::TextObjec
 }
 
 /// The center of label `t`'s measured box on the page.
-fn label_center(t: &vectorcraft_doc::TextObject) -> vectorcraft_geom::Point {
+fn label_center(t: &vectorcraft_doc::TextObject) -> craft_geom::Point {
     t.xf * t.cached_bounds.unwrap().center()
 }
 
@@ -498,7 +519,7 @@ fn label_in_cmyk(t: &vectorcraft_doc::TextObject) -> bool {
 /// dimension whose label is set in it and whose label's characters are saved in RGB, so opening
 /// the file draws the dimension again → (the file, the dimension's id, the center of its label as
 /// drawn in the document's own composite font).
-fn dimension_file(name: &str) -> (Vec<u8>, u64, vectorcraft_geom::Point) {
+fn dimension_file(name: &str) -> (Vec<u8>, u64, craft_geom::Point) {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 400, "colorMode": "cmyk"})).unwrap();
     let mut full = font(name);

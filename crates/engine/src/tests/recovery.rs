@@ -69,6 +69,77 @@ fn native_recovery_copies_leave_out_the_pdf() {
     assert_eq!(vectorcraft_format::load(&bytes).unwrap().node_count(), s.doc().unwrap().doc.node_count());
 }
 
+const RECOVERY_FONT_FAMILY: &str = "Recovery Carried Font Regression";
+const RECOVERY_FONT_BYTES: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+
+fn carried_font_copy() -> (Arc<MemoryStore>, vectorcraft_doc::NodeId) {
+    use vectorcraft_doc::{CharStyle, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
+
+    let (mut s, store) = session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.images.insert("recovered-font".into(), ImageBlob::new(FILE_FONT_MIME, RECOVERY_FONT_BYTES.to_vec()));
+    // An uninstalled family ensures the fixture must be read from the recovered resource.
+    let style = CharStyle { font_family: RECOVERY_FONT_FAMILY.into(), size: 20.0, ..Default::default() };
+    let mut text = TextObject::point(kurbo::Point::new(10.0, 40.0), "x", style);
+    text.file_fonts = Some(Box::new(FileFonts::new(
+        vec![FileFont { family: RECOVERY_FONT_FAMILY.into(), style: "Regular".into(), key: "recovered-font".into() }],
+        "x",
+    )));
+    let id = doc.alloc_id();
+    doc.insert(Some(doc.layers[0].id), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+    let file = saved["saved"][0]["file"].as_str().unwrap();
+    let lean = vectorcraft_format::load(&store.read(&format!("{file}.vectorcraft")).unwrap()).unwrap();
+    assert!(lean.images.is_empty(), "the font travels in the recovery store, not the document entry");
+    drop(s);
+    (store, id)
+}
+
+#[test]
+fn recovered_carried_fonts_bind_after_their_resources_are_restored() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_text::FontDb;
+
+    let (store, id) = carried_font_copy();
+    let mut s = relaunch(&store);
+    let reply = s.execute("file.recovery.restore", &json!({})).unwrap();
+    assert_eq!(reply["restored"].as_array().unwrap().len(), 1, "{reply}");
+    assert!(reply["failed"].as_array().unwrap().is_empty(), "{reply}");
+    assert!(reply["restored"][0]["warnings"].as_array().unwrap().is_empty(), "{reply}");
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.images["recovered-font"].bytes.as_slice(), RECOVERY_FONT_BYTES);
+    let NodeKind::Text(text) = &doc.node(id).unwrap().kind else { panic!("text") };
+    let db = FontDb::global();
+    let laid = vectorcraft_text::layout(db, text);
+    assert_eq!(laid.glyphs.len(), 1);
+    let face = db.face_by_id(laid.glyphs[0].font_id).unwrap();
+    assert_eq!(face.file_data(), RECOVERY_FONT_BYTES, "layout uses the recovered font's exact bytes");
+}
+
+#[test]
+fn recovered_missing_or_corrupt_carried_fonts_report_the_actual_refusal() {
+    for missing in [true, false] {
+        let (store, id) = carried_font_copy();
+        let blob = store.list().unwrap().into_iter().find(|name| name.ends_with(".blob")).unwrap();
+        if missing {
+            store.remove(&blob).unwrap();
+        } else {
+            store.write(&blob, b"not a font").unwrap();
+        }
+        let mut s = relaunch(&store);
+        let reply = s.execute("file.recovery.restore", &json!({})).unwrap();
+        assert_eq!(reply["restored"].as_array().unwrap().len(), 1, "{reply}");
+        assert!(reply["failed"].as_array().unwrap().is_empty(), "{reply}");
+        let warnings = reply["restored"][0]["warnings"].as_array().unwrap();
+        assert!(
+            warnings.iter().any(|note| note.as_str().is_some_and(|note| note.contains(RECOVERY_FONT_FAMILY) && note.contains("substitute"))),
+            "missing={missing}: {reply}"
+        );
+        let vectorcraft_doc::NodeKind::Text(text) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("text") };
+        assert!(vectorcraft_text::FontDb::global().file_faces(text).is_empty(), "missing={missing}");
+    }
+}
+
 #[test]
 fn restored_recovery_copies_keep_the_original_pdf_preference() {
     let dir = crate::tests_links::Folder::new("recovered-pdf-preference");
@@ -230,6 +301,23 @@ fn a_restored_copy_still_refuses_to_replace_the_file_an_import_left_things_out_o
     let st = s.doc().unwrap();
     assert_eq!(st.imported_from.as_deref(), Some("/art/Poster.eps"));
     assert_eq!(st.import_losses, ["hidden layers have art this can't read"]);
+}
+
+/// A restored copy of a PDF opened with its text as outlines reverts to the PDF that way.
+#[test]
+fn a_restored_copy_keeps_the_text_choice_its_pdf_opened_with() {
+    let (mut s, store) = session();
+    s.doc_mut().unwrap().path = Some("/art/Flyer.pdf".into());
+    s.doc_mut().unwrap().format = "pdf";
+    s.doc_mut().unwrap().opened_text_as = vectorcraft_pdf::TextAs::Outlines;
+    s.doc_mut().unwrap().opened_from_pdf_content = true;
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+
+    let mut s = relaunch(&store);
+    s.execute("file.recovery.restore", &json!({})).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!((st.opened_text_as, st.opened_from_pdf_content), (vectorcraft_pdf::TextAs::Outlines, true));
 }
 
 #[test]
@@ -500,6 +588,22 @@ fn the_folder_store_reads_no_linked_entries() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A write to an entry that is a link (the copy's metadata names it) must not follow it out of the
+/// store: the file behind the link keeps its bytes.
+#[cfg(unix)]
+#[test]
+fn the_folder_store_writes_no_linked_entries() {
+    let base = std::env::temp_dir().join(format!("vc-recovery-write-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let store = FolderStore::new(&base);
+    store.write("1-1/Untitled-1-1.vectorcraft", b"copy").unwrap();
+    std::fs::write(base.join("outside"), b"private").unwrap();
+    std::os::unix::fs::symlink(base.join("outside"), base.join("1-1").join("img")).unwrap();
+    assert!(store.write("1-1/img", b"copy").is_err());
+    assert_eq!(std::fs::read(base.join("outside")).unwrap(), b"private");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A file where a folder of the store's path should be: the error names that file, not the area
 /// folder or the copy below it, for a write, a lock, a read, a listing, a removal and a recovery
 /// save.
@@ -699,6 +803,23 @@ fn an_area_tidied_away_before_it_is_locked_is_busy() {
         assert!(matches!(FolderStore::take(opened, &path), Ok(Lock::Busy)));
         assert!(matches!(FolderStore::take(open(false), &path), Ok(Lock::Held(_))));
     }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A dropped hold frees its area while a copy of the lock file's handle is open, as a child
+/// process that is starting holds one: the area can be locked again.
+#[test]
+fn a_dropped_hold_frees_the_area_while_a_copy_of_its_handle_is_open() {
+    use cmd::recovery::Lock;
+    let base = std::env::temp_dir().join(format!("vc-recovery-copied-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let store = FolderStore::new(&base);
+    let Ok(Lock::Held(hold)) = store.lock("6-1") else { panic!("the area is locked") };
+    let copy = hold.downcast_ref::<crate::store::LockedFile>().map(|locked| locked.file().try_clone().unwrap());
+    assert!(copy.is_some(), "the hold is the locked file");
+    drop(hold);
+    assert!(matches!(store.lock("6-1"), Ok(Lock::Held(_))), "a dropped hold frees the area");
+    drop(copy);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -1248,8 +1369,8 @@ fn a_complex_documents_copy_left_behind_is_asked_for_once() {
     let layer = d.layers[0].id;
     for i in 0..cmd::recovery::COMPLEX_OBJECTS {
         let id = d.alloc_id();
-        let r = vectorcraft_geom::Rect::new((i % 200) as f64, (i / 200) as f64, (i % 200) as f64 + 1.0, (i / 200) as f64 + 1.0);
-        let n = vectorcraft_doc::Node::path(id, vectorcraft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
+        let r = craft_geom::Rect::new((i % 200) as f64, (i / 200) as f64, (i % 200) as f64 + 1.0, (i / 200) as f64 + 1.0);
+        let n = vectorcraft_doc::Node::path(id, craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
         d.insert(Some(layer), i, n).unwrap();
     }
     a.add_document(d, None);
@@ -1294,6 +1415,64 @@ fn a_copy_finished_after_the_folder_changed_goes_from_its_own_folder() {
     assert!(new.join(format!("{mine}.vectorcraft")).is_file());
     drop(a);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A pending save writes an older snapshot. Its completion must keep the newer recovery copy,
+/// including when the next save (such as Save in the close prompt) fails.
+#[test]
+fn overlapping_saves_keep_recovery_until_the_current_edits_are_written() {
+    use crate::cmd::fileio::{SaveMode, save_job, save_plan, save_with};
+
+    let dir = crate::tests_links::Folder::new("overlap-recovery");
+    for modified in [json!(null), json!(123)] {
+        let (mut s, store) = session();
+        let uid = s.doc().unwrap().uid;
+        let params = json!({"path": dir.file("overlap.vectorcraft"), "pdfCompatible": false, "modified": modified});
+        let plan = save_plan(&s, SaveMode::Save, &params).unwrap();
+        let earlier = save_job(&mut s, plan).unwrap();
+        let mut written = Vec::new();
+        earlier
+            .write(|_, bytes| {
+                written = bytes.to_vec();
+                Ok(())
+            })
+            .unwrap();
+        s.execute("shape.ellipse", &json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap();
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        let before = store.list().unwrap();
+        let nodes = s.doc().unwrap().doc.node_count();
+        assert!(nodes > vectorcraft_format::load(&written).unwrap().node_count());
+        // A clean tab in front must not make this document's unsaved edits count as saved.
+        s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        earlier.complete(&mut s, uid);
+        assert!(s.documents()[0].is_dirty());
+        assert!(s.documents()[0].recovery.is_some());
+        assert_eq!(store.list().unwrap(), before, "the older save must leave the newer copy intact");
+
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        let plan = save_plan(&s, SaveMode::Save, &params).unwrap();
+        let error = save_with(&mut s, plan, |_, _| Err(EngineError::Other("disk full".into()))).unwrap_err();
+        assert_eq!(error.to_string(), "disk full");
+        assert!(s.doc().unwrap().is_dirty());
+        assert_eq!(store.list().unwrap(), before, "a failed later save must keep the copy too");
+        drop(s);
+
+        let mut recovered = relaunch(&store);
+        assert_eq!(restored(recovered.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        assert_eq!(recovered.doc().unwrap().doc.node_count(), nodes, "recovery includes the edits after the earlier snapshot");
+        let plan = save_plan(&recovered, SaveMode::Save, &params).unwrap();
+        let current = save_job(&mut recovered, plan).unwrap();
+        current.write(|_, _| Ok(())).unwrap();
+        let uid = recovered.doc().unwrap().uid;
+        // An unsaved tab in front must not prevent cleanup of the document that was saved.
+        recovered.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        recovered.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        current.complete(&mut recovered, uid);
+        assert!(!recovered.documents()[0].is_dirty());
+        assert!(recovered.documents()[0].recovery.is_none());
+        assert!(recovered.doc().unwrap().is_dirty());
+        assert!(copies(store.as_ref()).is_empty(), "writing the current edits removes the copy");
+    }
 }
 
 #[test]
@@ -1353,8 +1532,8 @@ fn complex_documents_are_skipped_when_the_preference_says() {
     let layer = d.layers[0].id;
     for i in 0..cmd::recovery::COMPLEX_OBJECTS {
         let id = d.alloc_id();
-        let r = vectorcraft_geom::Rect::new((i % 200) as f64, (i / 200) as f64, (i % 200) as f64 + 1.0, (i / 200) as f64 + 1.0);
-        let n = vectorcraft_doc::Node::path(id, vectorcraft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
+        let r = craft_geom::Rect::new((i % 200) as f64, (i / 200) as f64, (i % 200) as f64 + 1.0, (i / 200) as f64 + 1.0);
+        let n = vectorcraft_doc::Node::path(id, craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
         d.insert(Some(layer), i, n).unwrap();
     }
     s.add_document(d, None);
@@ -1550,7 +1729,7 @@ fn recovery_brush_links_keep_proxy_and_embedded_full_bytes() {
                     key: "k".into(),
                     width: 4,
                     height: 4,
-                    xf: vectorcraft_geom::Affine::IDENTITY,
+                    xf: craft_geom::Affine::IDENTITY,
                     link,
                     placement: Default::default(),
                     pixels: None,
@@ -1712,5 +1891,72 @@ fn a_crash_between_a_copys_document_and_its_details_keeps_every_image() {
         let mut s = relaunch(&store);
         assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1, "first copy: {first}");
         assert_eq!(images_of(&s), images, "first copy: {first}");
+    }
+}
+
+/// A crash between writing a copy's document and its details, after a script's command changed
+/// the document since the last copy, restores the document as one a script opened.
+#[test]
+fn a_crash_between_a_copys_document_and_its_details_keeps_a_scripts_change() {
+    let store = Arc::new(MemoryStore::default());
+    let mut s = session_in(&store);
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    let source = "vc.run('shape.ellipse', {x: 80, y: 20, width: 20, height: 20});";
+    s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+    assert!(s.doc().unwrap().by_script.is_some(), "the script's command changed the document");
+    let doc = vectorcraft_doc::Document::clone(&s.doc().unwrap().doc);
+    s.recovery.set_store(Arc::new(DiesAfterDocument { inner: store.clone(), dead: Default::default() }));
+    assert!(s.execute("file.recovery.save", &json!({})).is_err(), "the details weren't written");
+    drop(s);
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    let count = |d: &vectorcraft_doc::Document| d.layers.iter().map(|l| l.count()).sum::<usize>();
+    assert_eq!(count(&s.doc().unwrap().doc), count(&doc), "the new document is in");
+    assert!(s.doc().unwrap().by_script.is_some(), "restored as a document a script opened");
+}
+
+/// A crash while a restore moves a copy into the app's own area leaves no copy that a later
+/// restore opens without its details: a script's change is kept.
+#[test]
+fn a_crash_while_a_copy_is_restored_keeps_a_scripts_change() {
+    let store = Arc::new(MemoryStore::default());
+    let mut s = session_in(&store);
+    let source = "vc.run('shape.ellipse', {x: 80, y: 20, width: 20, height: 20});";
+    s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+    let mut s = Session::new();
+    s.recovery.set_store(Arc::new(DiesAfterDocument { inner: store.clone(), dead: Default::default() }));
+    let _ = s.execute("file.recovery.restore", &json!({}));
+    drop(s);
+    let mut s = relaunch(&store);
+    assert!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()) >= 1);
+    for st in s.documents().iter().filter(|st| st.recovered) {
+        assert!(st.by_script.is_some(), "every restored copy keeps the script's change: {}", st.title());
+    }
+}
+
+/// A copy whose details entry is missing or can't be parsed restores as a document a script
+/// opened, and so does the copy that restore writes, after a later crash; a valid details entry
+/// without the script's mark restores as the person left it.
+#[test]
+fn a_copy_without_readable_details_restores_as_a_scripts_document() {
+    let cases: [Option<&[u8]>; 3] = [Some(b"{ not json"), None, Some(b"{}")];
+    for details in cases {
+        let store = Arc::new(MemoryStore::default());
+        let mut s = session_in(&store);
+        let r = s.execute("file.recovery.save", &json!({})).unwrap();
+        let entry = format!("{}.json", r["saved"][0]["file"].as_str().unwrap());
+        drop(s);
+        match details {
+            Some(bytes) => store.write(&entry, bytes).unwrap(),
+            None => store.remove(&entry).unwrap(),
+        }
+        let by_script = details != Some(b"{}".as_slice());
+        for round in 1..=2 {
+            let mut s = relaunch(&store);
+            assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1, "{details:?}, restore {round}");
+            assert_eq!(s.doc().unwrap().by_script.is_some(), by_script, "{details:?}, restore {round}");
+        }
     }
 }

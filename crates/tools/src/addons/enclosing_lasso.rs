@@ -4,14 +4,15 @@
 
 mod region;
 
+use craft_geom::kurbo::{ParamCurve, PathEl};
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape};
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
 use serde_json::json;
 use vectorcraft_doc::hit::enclosure_candidates;
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind, SymbolBoxes};
-use vectorcraft_geom::kurbo::{ParamCurve, PathEl};
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape};
-use vectorcraft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
+use vectorcraft_doc::{AppearanceItem, Node, NodeId, NodeKind, SymbolBoxes};
 
 use self::region::Region;
+use crate::select::opens_for_deselection;
 use crate::xform::{BLUE, polygon};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, json_ids};
@@ -134,7 +135,7 @@ impl Tool for EnclosingLassoTool {
                 let symbols = cx.doc.symbol_boxes();
                 let region = (points.len() >= 3).then(|| Region::new(polygon(&points, true))).flatten();
                 let mut ids = if let Some(region) = region {
-                    enclosure_candidates(cx.doc, region.path.bounding_box(), cx.isolation, cx.outline)
+                    enclosure_candidates(cx.doc, region.path.bounding_box(), cx.isolation, cx.outline, !cx.guides)
                         .into_iter()
                         .filter(|id| cx.doc.node(*id).is_some_and(|n| node_inside(n, &symbols, &region)))
                         .collect()
@@ -142,8 +143,8 @@ impl Tool for EnclosingLassoTool {
                     vec![]
                 };
                 let command = if ev.mods.alt {
-                    ids.retain(|id| cx.selection.contains(*id));
-                    "select.toggle"
+                    ids.retain(|id| can_deselect(cx, *id));
+                    "select.remove"
                 } else if ev.mods.shift {
                     "select.add"
                 } else {
@@ -177,6 +178,14 @@ impl Tool for EnclosingLassoTool {
     fn cursor(&self, _cx: &ToolContext, _p: Point, _m: Mods) -> Cursor {
         Cursor::Lasso
     }
+}
+
+fn can_deselect(cx: &ToolContext, id: NodeId) -> bool {
+    let Some(mut around) = cx.doc.ancestry(id) else { return false };
+    around.pop();
+    // A member selected beside its live ancestor must not open that ancestor either.
+    let Some(top) = around.iter().position(|a| cx.selection.contains(*a)) else { return cx.selection.contains(id) };
+    around[top..].iter().all(|a| cx.doc.node(*a).is_some_and(opens_for_deselection))
 }
 
 #[cfg(test)]

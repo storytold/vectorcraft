@@ -1,19 +1,65 @@
-use super::bar::home_key;
-use super::invoke::menu_dialog;
+use craft::behavior::dock::Action;
+use craft::ui::canvas::{ViewCommands, ViewRequest};
+use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
+
+use super::invoke::open_menu_dialog;
+use super::model::home_key;
 use super::slots::{recent_readable, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::state::{checked, selected_image};
 use super::ui_commands::UI_COMMANDS;
 use super::{Brightness, Face, SaveMode, Value, VectorcraftApp, io, json, next_zoom};
+use crate::UiState;
+use crate::i18n::LangExt as _;
+
+/// Zoom In (`up`) and Zoom Out: the next zoom stop, the selection in the middle (Selection & Anchor Display › Zoom to
+/// Selection), eased from the view before. The keyboard's own path: it does not wait for a tool edit to finish.
+pub(crate) fn zoom_view(app: &mut VectorcraftApp, up: bool, ease: bool) -> Result<Value, String> {
+    let print = app.print_ppi();
+    let focus = if app.session.prefs.zoom_to_selection { app.selection_box().map(|b| b.center()) } else { None };
+    let before = app.view().copied();
+    let result = match app.view_mut() {
+        Some(v) => {
+            v.zoom = next_zoom(v.zoom, up, print);
+            v.fit_zoom = None;
+            if let Some(c) = focus {
+                v.center = c;
+            }
+            Ok(json!({"zoom": crate::state::zoom_display_percent(v.zoom, print)}))
+        }
+        None => Err("no document".into()),
+    };
+    if ease
+        && let Some(before) = before
+        && app.view().is_some_and(|v| v.zoom != before.zoom || v.center != before.center)
+    {
+        app.ease_view(before);
+    }
+    result
+}
 
 /// Canonical panel id for `window.panel`: a dock tab's or an icon panel's id or display label,
-/// matched case-insensitively (`"Layers"`, `"swatches"`, `"Color Guide"`), or a library panel's id
-/// as it is (`library:swatches:pastels`).
-pub(crate) fn normalize_panel(input: &str) -> Option<&'static str> {
+/// matched case-insensitively (`"Layers"`, `"swatches"`, `"Color Guide"`), or a library or plug-in
+/// panel's id as it is (`library:swatches:pastels`, `plugin:org.example.shapes`).
+pub(crate) fn normalize_panel(input: &str) -> Option<&str> {
     let name = input.trim();
     crate::state::all_panels()
         .find(|(id, label)| name.eq_ignore_ascii_case(id) || name.eq_ignore_ascii_case(label))
         .map(|(id, _)| id)
-        .or_else(|| crate::panels::library_panel::intern(input))
+        .or_else(|| crate::panels::library_panel::parse(input).map(|_| input))
+        .or_else(|| crate::panels::plugin_panel::parse(input).map(|_| input))
+}
+
+/// The dock panel of the `toolbar` param: a toolbar made with New Toolbar, or the Tools panel.
+pub(super) fn toolbar_panel(ui: &UiState, p: &Value) -> Result<String, String> {
+    let name = crate::custom_toolbars::target(ui, p)?;
+    Ok(name
+        .and_then(|n| crate::custom_toolbars::find(ui, &n))
+        .map_or_else(|| crate::toolbar::TOOLS.to_owned(), |b| crate::custom_toolbars::panel_id(b.id)))
+}
+
+/// Whether the toolbar in dock panel `panel` lays its tools out in two columns.
+pub(super) fn toolbar_double(ui: &UiState, panel: &str) -> bool {
+    crate::panel_docking::column_of(crate::panel_docking::layout_of(ui), panel).is_some_and(|(_, column)| column.steps == Some(2))
 }
 
 /// An optional `{key?: bool}` param: none when it is omitted or null (the commands then toggle).
@@ -42,11 +88,11 @@ pub(crate) fn opt_index(p: &Value, key: &str) -> Result<Option<usize>, String> {
 }
 
 /// An optional `{key?: [x, y]}` param: none when it is omitted or null.
-fn opt_point(p: &Value, key: &str) -> Result<Option<vectorcraft_geom::Point>, String> {
+fn opt_point(p: &Value, key: &str) -> Result<Option<craft_geom::Point>, String> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_array().map(Vec::as_slice) {
-            Some([x, y]) => x.as_f64().zip(y.as_f64()).map(|(x, y)| Some(vectorcraft_geom::Point::new(x, y))),
+            Some([x, y]) => x.as_f64().zip(y.as_f64()).map(|(x, y)| Some(craft_geom::Point::new(x, y))),
             _ => None,
         }
         .ok_or_else(|| format!("`{key}` must be [x, y] numbers")),
@@ -115,6 +161,8 @@ pub fn run_ui_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
         .or_else(|| crate::edit_toolbar::command(app, id, p))
         .or_else(|| crate::custom_toolbars::command(app, id, p))
         .or_else(|| crate::panels::learn::command(app, id, p))
+        .or_else(|| crate::panels::discover::command(app, id, p))
+        .or_else(|| crate::panels::run_menu_command(app, id, p))
     {
         return Some(r);
     }
@@ -131,6 +179,26 @@ pub fn run_ui_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
         .or_else(|| run_ui_part11(app, id, p))
         .or_else(|| run_ui_part12(app, id, p))
         .or_else(|| run_ui_part13(app, id, p))
+}
+
+/// Why Show/Hide Guides and Show/Hide Grid refuse to run while Trim View is on.
+pub(crate) const TRIM_VIEW_HIDES: &str = "Trim View hides the guides and the grid; turn it off first";
+
+/// Drops the selection when it holds ruler guides or guide paths that no longer draw (Hide Guides,
+/// Trim View): their selection overlay would otherwise reveal the geometry just hidden.
+fn deselect_hidden_guides(app: &mut VectorcraftApp) {
+    let hidden_selection = !app.ui.view.guides_shown()
+        && app.session.active().is_some_and(|d| {
+            !d.selection.guides.is_empty()
+                || d.selection
+                    .objects
+                    .iter()
+                    .any(|id| matches!(d.doc.node(*id).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Path { guide: true, .. })))
+        });
+    if hidden_selection {
+        // Deselecting a document that is open cannot fail.
+        let _ = app.run("select.none", json!({}));
+    }
 }
 
 /// UI commands, part 1.
@@ -151,7 +219,7 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 Some(params) => io::open_path_with(app, &path, params),
                 None => io::open_path(app, &path),
             },
-            None => io::open_dialog(app).map(|_| Value::Null),
+            None => io::open_dialog(app),
         },
         "file.openWith" => io::open_with(app, p),
         // Saves write through the app (save panel, download); with no path known the panel and the
@@ -174,7 +242,7 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         // Without params the save panel picks the file, then its format's options dialog follows.
         "document.exportSelection" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::export_selection(app),
         "document.exportSelection" => {
-            io::save_command_output(app, id, "png", if p.is_object() { p.clone() } else { json!({}) }).map(|p| json!({"path": p}))
+            io::save_command_output(app, id, "png", if p.is_object() { p.clone() } else { json!({}) }, |_, path| Ok(json!({ "path": path })))
         }
         // Bytes sent by an agent go straight to the engine; a path or nothing opens it here.
         "file.newFromTemplate" if p.get("dataBase64").is_none() => io::new_from_template(app, s("path")),
@@ -182,8 +250,11 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "file.reveal" => io::reveal(app),
         "file.cancelExport" => Ok(io::cancel_exports(app)),
         "file.exportInBackground" => Ok(io::hide_exports(app)),
+        "file.cancelSave" => Ok(io::cancel_saves(app)),
+        "file.saveInBackground" => Ok(io::hide_saves(app)),
         "file.cancelOpen" => Ok(crate::opening::cancel_all(app)),
         "file.openInBackground" => Ok(crate::opening::hide_all(app)),
+        "file.cancelPlace" => Ok(crate::placing::cancel_all(app)),
         id if id.starts_with("file.openRecent") => match recent_slot(app, id).filter(|path| recent_readable(path)).cloned() {
             Some(path) => io::open_reporting(app, &path),
             None => Err("no such recent file".into()),
@@ -219,38 +290,46 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Ok(Value::Null)
         }
         "file.export.svg" => io::export(app, Some("svg"), s("path"), p),
+        "file.export.svg.browser" => crate::dialogs::svg_options::browser_preview(app, p),
         "file.exportForScreens" if p.as_object().is_none_or(|o| o.is_empty()) => {
             crate::dialogs::open_export_for_screens(app);
             Ok(Value::Null)
         }
         "file.exportForScreens" => io::export_for_screens(app, p.clone()),
-        "file.export.png" if s("path").is_none() => io::target_path(app, None, "png").and_then(|path| {
-            let f = vectorcraft_engine::cmd::fileio::format("png").ok_or("no PNG encoder")?;
+        "file.export.png" if s("path").is_none() => {
             let mut params = if p.is_object() { p.clone() } else { json!({}) };
-            params["format"] = json!("png");
-            params["path"] = json!(path);
-            // No artboard named: the artboard in use rather than the first (#5502), or each one the
-            // Artboard tool has selected, one file each.
-            let named = ["useArtboards", "rect"].iter().chain(vectorcraft_engine::cmd::fileio::ARTBOARD_PARAMS.iter()).any(|k| !params[*k].is_null());
-            let n = app.session.active().map_or(0, |d| d.doc.artboards.len());
-            if !named && n > 0 {
-                match crate::panels::artboards::picked(app, n).as_slice() {
-                    [i] => params["artboard"] = json!(i),
-                    several => {
-                        params["artboards"] = json!(several);
-                        params["useArtboards"] = json!(true);
+            io::target_path(app, None, "png", move |app, path| {
+                let f = vectorcraft_engine::cmd::fileio::format("png").ok_or("no PNG encoder")?;
+                params["format"] = json!("png");
+                params["path"] = json!(path);
+                // No artboard named: the artboard in use rather than the first (#5502), or each one the
+                // Artboard tool has selected, one file each.
+                let named =
+                    ["useArtboards", "rect"].iter().chain(vectorcraft_engine::cmd::fileio::ARTBOARD_PARAMS.iter()).any(|k| !params[*k].is_null());
+                let n = app.session.active().map_or(0, |d| d.doc.artboards.len());
+                if !named && n > 0 {
+                    match crate::panels::artboards::picked(app, n).as_slice() {
+                        [i] => params["artboard"] = json!(i),
+                        several => {
+                            params["artboards"] = json!(several);
+                            params["useArtboards"] = json!(true);
+                        }
                     }
                 }
-            }
-            crate::dialogs::open_raster_options(app, f, params);
-            Ok(Value::Null)
-        }),
+                crate::dialogs::open_raster_options(app, f, params);
+                Ok(Value::Null)
+            })
+        }
         "file.export.png" => io::export(app, Some("png"), s("path"), p),
         "file.documentSetup" => crate::dialogs::open_document_setup(app),
         "edit.preferences" => {
             crate::prefs_dialog::open(app, s("category").as_deref());
             Ok(Value::Null)
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        "prefs.agents" => crate::agents::command(app, p),
+        #[cfg(target_arch = "wasm32")]
+        "prefs.agents" => Err("agents in the open window need the desktop app".into()),
         // Edit → Color Settings… / Assign Profile… (no params): show the colour-management panel
         // wherever it is, as Window › Separations Preview does (it isn't in an icon column, so a
         // flyout for it never opened: #4542), scrolled to its Color Settings section, which a short
@@ -261,6 +340,13 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 app.session.execute(id, p).map_err(|e| e.to_string())
             })
         }
+        // Edit › Refresh Monitor Profile: the desktop app's next frame reads the display's profile.
+        "view.refreshMonitorProfile" => app.display_profile.request_read(app.session.prefs.monitor_profile_display).map(|()| {
+            if let Some(ctx) = &app.ui_ctx {
+                ctx.request_repaint();
+            }
+            json!({ "requested": true })
+        }),
         // Outline or Preview is a setting of the active document's view.
         "view.outline" => match app.view_mut() {
             Some(v) => flag(&mut v.outline),
@@ -279,8 +365,19 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
     };
     let r = match id {
         "view.pixelPreview" => flag(&mut app.ui.view.pixel_preview),
-        "view.trimView" => flag(&mut app.ui.view.trim_view),
+        // Trim View hides the guides while it is on (#8363), and hidden guides cannot stay selected.
+        "view.trimView" => {
+            let r = flag(&mut app.ui.view.trim_view);
+            deselect_hidden_guides(app);
+            r
+        }
         "view.cornerWidget" => flag(&mut app.ui.view.corner_widgets),
+        // Hide/Show Shape Widgets: `on` sets the state, and without it the state flips.
+        "view.shapeWidgets" => opt_bool(p, "on").map(|on| {
+            let v = &mut app.ui.view.shape_widgets;
+            *v = on.unwrap_or(!*v);
+            json!(*v)
+        }),
         // New View: the engine stores the current zoom, centre and rotation under the given name.
         "view.saved.new" if p.get("zoom").is_none() => {
             let Some(v) = app.view().copied() else { return Some(Err("no document".into())) };
@@ -322,9 +419,12 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "type.bold" => crate::panels::character::toggle_face(app, Face::Bold),
         "type.italic" => crate::panels::character::toggle_face(app, Face::Italic),
         "type.highlightFontName" => crate::panels::character::highlight(app, crate::panels::character::Field::FontName),
+        "type.highlightFontSize" => crate::panels::character::highlight(app, crate::panels::character::Field::FontSize),
         "type.highlightKerning" => crate::panels::character::highlight(app, crate::panels::character::Field::Kerning),
         "type.highlightTracking" => crate::panels::character::highlight(app, crate::panels::character::Field::Tracking),
         "type.underline" => crate::panels::character::toggle_underline(app),
+        "type.superscript" => crate::panels::character::toggle_position(app, "superscript"),
+        "type.subscript" => crate::panels::character::toggle_position(app, "subscript"),
         "type.lineComposer" => crate::panels::paragraph::toggle_composer(app),
         "type.hyphenate" => crate::panels::paragraph::toggle_hyphenate(app),
         id if let Some((_, justify)) = crate::panels::paragraph::ALIGN_COMMANDS.iter().find(|c| c.0 == id) => {
@@ -339,7 +439,7 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
 }
 
 /// UI commands, part 4.
-fn run_ui_part4(app: &mut VectorcraftApp, id: &str, _p: &Value) -> Option<Result<Value, String>> {
+fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let flag = |b: &mut bool| {
         *b = !*b;
         Ok(json!(*b))
@@ -347,18 +447,13 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, _p: &Value) -> Option<Result
     let r = match id {
         "type.convertListToText" => crate::panels::paragraph::convert_list_to_text(app),
         id if let Some(b) = crate::panels::align::button(id) => crate::panels::align::run_button(app, b),
+        id if let Some(v) = crate::panels::align::align_to_command(id) => crate::panels::align::run_align_to(app, v),
         "view.gradientAnnotator" => flag(&mut app.ui.view.gradient_annotator),
         "view.livePaintGaps" => flag(&mut app.ui.view.live_paint_gaps),
+        "view.curvatureComb" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => Err("view.curvatureComb takes no parameters".into()),
+        "view.curvatureComb" => flag(&mut app.ui.view.curvature_comb),
         "effect.last" => match app.last_effect.clone() {
-            Some((e, params)) => {
-                let label = vectorcraft_effects::effect_info(&e).map(|i| i.label.trim_end_matches('…').to_string()).unwrap_or_else(|| e.clone());
-                let mut fields = params.as_object().cloned().unwrap_or_default();
-                fields.insert("__effect".into(), json!(e));
-                fields.insert("__label".into(), json!(label));
-                fields.insert("preview".into(), json!(true));
-                app.ui.dialog = Some(crate::state::Dialog { kind: "effect".into(), fields });
-                Ok(Value::Null)
-            }
+            Some((e, params)) => crate::dialogs::effect::open_last(app, &e, params),
             None => Err("no effect applied yet".into()),
         },
         id if id.starts_with("type.recentFont") => {
@@ -380,22 +475,12 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, _p: &Value) -> Option<Result
             Ok(json!(show))
         }
         "view.boundingBox" => flag(&mut app.ui.view.bounding_box),
+        // Trim View hides the guides and the grid while it is on, and their Show/Hide items wait
+        // until it is off (#8363).
+        "view.guides" | "view.grid" if app.ui.view.trim_view => Err(TRIM_VIEW_HIDES.into()),
         "view.guides" => {
             let r = flag(&mut app.ui.view.guides);
-            // Hidden ruler guides and guide paths cannot stay selected: their selection overlay
-            // would otherwise reveal geometry that Hide Guides just hid.
-            let hidden_selection = !app.ui.view.guides
-                && app.session.active().is_some_and(|d| {
-                    !d.selection.guides.is_empty()
-                        || d.selection
-                            .objects
-                            .iter()
-                            .any(|id| matches!(d.doc.node(*id).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Path { guide: true, .. })))
-                });
-            if hidden_selection {
-                // Deselecting a document that is open cannot fail.
-                let _ = app.run("select.none", json!({}));
-            }
+            deselect_hidden_guides(app);
             r
         }
         "view.smartGuides" => flag(&mut app.ui.view.smart_guides),
@@ -415,24 +500,9 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
     };
     let r = match id {
         "view.snapToPoint" => flag(&mut app.ui.view.snap_to_point),
-        "view.zoomIn" | "view.zoomOut" => {
-            let up = id == "view.zoomIn";
-            let print = app.session.prefs.display_print_size;
-            // Selection & Anchor Display › Zoom to Selection: the selection comes to the middle.
-            let focus = if app.session.prefs.zoom_to_selection { app.selection_box().map(|b| b.center()) } else { None };
-            match app.view_mut() {
-                Some(v) => {
-                    v.zoom = next_zoom(v.zoom, up);
-                    if let Some(c) = focus {
-                        v.center = c;
-                    }
-                    Ok(json!({"zoom": crate::state::zoom_display_percent(v.zoom, print)}))
-                }
-                None => Err("no document".into()),
-            }
-        }
+        "view.zoomIn" | "view.zoomOut" => zoom_view(app, id == "view.zoomIn", false),
         "view.setZoom" => {
-            let print = app.session.prefs.display_print_size;
+            let print = app.print_ppi();
             let (zoom, center) = match opt_number(p, "zoom").and_then(|z| Ok((z, opt_point(p, "center")?))) {
                 Ok(given) => given,
                 Err(e) => return Some(Err(e)),
@@ -441,6 +511,8 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             match app.view_mut() {
                 Some(v) => {
                     v.zoom = z.clamp(0.0313, 640.0);
+                    // A percentage, not a fit: the first reading of the display keeps it.
+                    v.fit_zoom = None;
                     v.fitted = true;
                     if let Some(c) = center {
                         v.center = c;
@@ -451,7 +523,12 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
         }
         "view.fitArtboard" | "view.fitAll" | "view.actualSize" => {
-            crate::canvas::fit(app, id);
+            let command = match id {
+                "view.fitArtboard" => ViewCommands::FitArtboard,
+                "view.fitAll" => ViewCommands::FitOnScreen,
+                _ => ViewCommands::ActualPixels,
+            };
+            app.request_view(ViewRequest::Command(command), None);
             Ok(Value::Null)
         }
         "view.goToArtboard" => go_to_artboard(app, p),
@@ -489,7 +566,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             };
             match app.view_mut() {
                 Some(v) => {
-                    v.rotation = vectorcraft_geom::normalize_deg(angle);
+                    v.rotation = craft_geom::normalize_deg(angle);
                     Ok(json!({ "angle": v.rotation }))
                 }
                 None => Err("no document".into()),
@@ -502,7 +579,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             if st.selection.objects.is_empty() {
                 return Some(Err("nothing selected".into()));
             }
-            let angle = vectorcraft_geom::normalize_deg(st.doc.bbox_angle(&st.selection.objects));
+            let angle = craft_geom::normalize_deg(st.doc.bbox_angle(&st.selection.objects));
             match app.view_mut() {
                 Some(v) => {
                     v.rotation = angle;
@@ -553,27 +630,31 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 }
             }
         }
-        "window.toolbar" => flag(&mut app.ui.toolbar),
+        "window.toolbar" => {
+            let on = !crate::toolbar::shown(&app.ui);
+            crate::toolbar::set_shown(app, on);
+            Ok(json!(on))
+        }
+        "window.toolbarCompact" => opt_bool(p, "on").map(|on| {
+            let on = on.unwrap_or(!app.ui.toolbar_compact);
+            app.ui.toolbar_compact = on;
+            json!(on)
+        }),
         "window.toolbarColumns" => {
-            let toolbar = match crate::custom_toolbars::target(&app.ui, p) {
-                Ok(t) => t,
+            let panel = match toolbar_panel(&app.ui, p) {
+                Ok(panel) => panel,
                 Err(e) => return Some(Err(e)),
             };
-            let double = match toolbar.as_deref().and_then(|name| crate::custom_toolbars::find_mut(&mut app.ui, name)) {
-                Some(b) => &mut b.double,
-                None => &mut app.ui.toolbar_double,
-            };
-            opt_bool(p, "double").map(|on| {
-                let on = on.unwrap_or(!*double);
-                *double = on;
-                json!(on)
+            opt_bool(p, "double").and_then(|on| {
+                let on = on.unwrap_or(!toolbar_double(&app.ui, &panel));
+                let ctx = app.ui_ctx.clone();
+                crate::panel_docking::apply(app, ctx.as_ref(), vec![Action::set_column_steps(panel, if on { 2 } else { 1 })])?;
+                Ok(json!(on))
             })
         }
-        "window.toolbarAdvanced" => flag(&mut app.ui.toolbar_advanced),
-        "window.toolsBesideCanvas" => opt_bool(p, "on").map(|on| {
-            let on = on.unwrap_or(!app.ui.tools_beside_canvas);
-            app.ui.tools_beside_canvas = on;
-            json!(on)
+        "window.toolbarAdvanced" => opt_bool(p, "advanced").and_then(|advanced| match advanced {
+            Some(advanced) => crate::edit_toolbar::pick_layout(app, advanced).map(|()| json!(advanced)),
+            None => flag(&mut app.ui.toolbar_advanced),
         }),
         "imageTrace.preview" => opt_bool(p, "on").map(|on| {
             let on = on.unwrap_or(!app.ui.image_trace_preview);
@@ -597,6 +678,16 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
     Some(r)
 }
 
+/// Pins or unpins a canvas bar (`{pinned?}`, none toggles). The bar settles it on its next pass: pinned where it
+/// shows, or unpinned following its anchor from there.
+fn pin_bar(place: &mut crate::canvas::bar_place::KeyedPlace, p: &Value) -> Result<Value, String> {
+    opt_bool(p, "pinned").map(|pinned| {
+        let pinned = pinned.unwrap_or(!place.place.pinned);
+        place.place.pinned = pinned;
+        json!(pinned)
+    })
+}
+
 /// UI commands, part 6.
 fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
@@ -607,72 +698,127 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
     let r = match id {
         "window.taskBar" => flag(&mut app.ui.task_bar),
         "window.pathfinder.compoundShapes" => flag(&mut app.ui.shape_modes_compound),
-        "window.taskBar.pin" => {
-            let place = &mut app.ui.task_bar_place;
-            opt_bool(p, "pinned").map(|pinned| {
-                let pinned = pinned.unwrap_or(!place.pinned);
-                // Pinning holds the bar where it shows; unpinning lets it follow the selection from
-                // there (the bar turns its pinned spot into an offset when it is next drawn).
-                if pinned && !place.pinned {
-                    place.pin_at = place.shown_at;
-                }
-                place.pinned = pinned;
-                json!(pinned)
-            })
-        }
+        "window.taskBar.pin" => pin_bar(&mut app.ui.task_bar_place, p),
         "window.taskBar.reset" => {
             app.ui.task_bar_place = Default::default();
             Ok(Value::Null)
         }
-        "window.dock" => {
-            let ui = &mut app.ui;
-            // The bars the last Tab hid show again, unless the toolbar or the Control bar was shown
-            // another way since then (Window › Tools, Window › Control). Panels shown with Shift+Tab
-            // in between stay shown. Switching workspaces clears the record (`workspaces::apply`).
-            // A shown toolbar made with New Toolbar counts as a bar Tab hides, so a record with none
-            // of the three bars is of the toolbars made with New Toolbar alone.
-            let custom = ui.custom_toolbars.iter().any(|b| b.shown);
-            let hid = ui.tab_hid.take().filter(|_| !ui.toolbar && !ui.control_bar);
-            let on = if let Some(h) = hid {
-                ui.dock |= h.dock;
-                ui.toolbar = h.toolbar;
-                ui.control_bar = h.control_bar;
-                true
-            } else if ui.dock || ui.toolbar || ui.control_bar || custom {
-                ui.tab_hid = Some(crate::state::TabHid { dock: ui.dock, toolbar: ui.toolbar, control_bar: ui.control_bar });
-                ui.dock = false;
-                ui.toolbar = false;
-                ui.control_bar = false;
-                ui.open_panel = None;
-                false
-            } else {
-                ui.dock = true;
-                ui.toolbar = true;
-                ui.control_bar = true;
-                true
-            };
-            Ok(json!(on))
-        }
-        "window.panels" => {
-            let on = !app.ui.dock;
-            app.ui.dock = on;
-            if !on {
-                app.ui.open_panel = None;
+        // More Options › Bar Actions: one of the bar's actions or chips on or off.
+        "window.taskBar.actions" => match (s("action").filter(|a| crate::canvas::is_task_bar_action(a)), opt_bool(p, "visible")) {
+            (None, _) => {
+                let ids = crate::canvas::TASK_BAR_ACTIONS.iter().map(|a| a.0).chain(crate::canvas::TASK_BAR_CHIPS);
+                Err(format!("`action` must be one of {}", ids.collect::<Vec<_>>().join(", ")))
             }
-            Ok(json!(on))
+            (_, Err(e)) => Err(e),
+            (Some(action), Ok(visible)) => {
+                let hidden = &mut app.ui.task_bar_hidden_actions;
+                let visible = visible.unwrap_or_else(|| hidden.contains(&action));
+                if visible {
+                    hidden.remove(&action);
+                } else {
+                    hidden.insert(action.clone());
+                }
+                Ok(json!({ "action": action, "visible": visible }))
+            }
+        },
+        // More Options › Reset Bar Actions: every action and chip shows again.
+        "window.taskBar.resetActions" => Ok(json!(std::mem::take(&mut app.ui.task_bar_hidden_actions))),
+        "window.quickPenToolbar" => flag(&mut app.ui.quick_pen_bar),
+        "window.quickPenToolbar.pin" => pin_bar(&mut app.ui.quick_pen_bar_place, p),
+        "window.quickPenToolbar.reset" => {
+            app.ui.quick_pen_bar_place = Default::default();
+            Ok(Value::Null)
         }
+        "tool.quickPen.flipArc" => {
+            // C's flip, for the toolbar's Flip Arc button: false, with nothing changed beyond the
+            // edit finished first, while the last piece of the path being drawn is not a sharp-corner
+            // arc. Input held for an edit is finished first, so the key is made now rather than
+            // held; when that fails the error is returned and the flip is not made.
+            match app.session.finish_tool_edit() {
+                Ok(reqs) => crate::canvas::apply_requests(app, Ok(reqs)),
+                Err(e) => return Some(Err(e.to_string())),
+            }
+            let view = app.view_info();
+            let key = vectorcraft_tools::ToolKey::Letter('c');
+            if app.session.tool_id() != vectorcraft_tools::quickpen::ID || !app.session.tool_claims_key(key, view) {
+                return Some(Ok(json!(false)));
+            }
+            match app.session.tool_key(key, vectorcraft_tools::Mods::default(), view) {
+                Ok(reqs) => {
+                    crate::canvas::apply_requests(app, Ok(reqs));
+                    Ok(json!(true))
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        "tool.quickPen.arcLarger" | "tool.quickPen.arcSmaller" => {
+            // `]` or `[`, for Ctrl+wheel over the canvas: the arc size 15° larger or smaller. Input
+            // held for an edit is finished first, as for Flip Arc. False, with nothing changed beyond
+            // that, while the Quick Pen tool is not active or the step would leave 1° to 359°.
+            match app.session.finish_tool_edit() {
+                Ok(reqs) => crate::canvas::apply_requests(app, Ok(reqs)),
+                Err(e) => return Some(Err(e.to_string())),
+            }
+            if app.session.tool_id() != vectorcraft_tools::quickpen::ID {
+                return Some(Ok(json!(false)));
+            }
+            let key =
+                if id == "tool.quickPen.arcLarger" { vectorcraft_tools::ToolKey::BracketRight } else { vectorcraft_tools::ToolKey::BracketLeft };
+            // A step changes the tool's size, or draws the arc again: as an edit between presses, or
+            // as the preview of a drag (applied, or kept for the release with Real-time Drawing off).
+            let state = |app: &VectorcraftApp| {
+                let d = app.session.active();
+                (
+                    app.session.tool_options()["turn"].clone(),
+                    d.map(|d| d.revision),
+                    d.and_then(|d| d.interaction.as_ref()).and_then(|it| it.preview.clone()),
+                )
+            };
+            let before = state(app);
+            let view = app.view_info();
+            match app.session.tool_key(key, vectorcraft_tools::Mods::default(), view) {
+                Ok(reqs) => {
+                    crate::canvas::apply_requests(app, Ok(reqs));
+                    Ok(json!(state(app) != before))
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        "window.dock" => match app.ui_ctx.clone() {
+            // Tab: hide the panels, the toolbars and the Control bar, or show what the last Tab
+            // hid; the window's shell applies it in its next pass.
+            Some(ctx) => {
+                let hidden = crate::panel_docking::tab_hidden(app);
+                request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::Panels });
+                Ok(json!(hidden))
+            }
+            None => Err("no window".into()),
+        },
+        "window.panels" => match app.ui_ctx.clone() {
+            // Shift+Tab: hide or show the panels, leaving the toolbars and the Control bar.
+            Some(ctx) => {
+                let hidden = craft::ui::shell::chrome_state(&ctx, egui::ViewportId::ROOT).panels_hidden;
+                request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::PanelsKeepTools });
+                if !hidden {
+                    app.ui.open_panel = None;
+                }
+                Ok(json!(hidden))
+            }
+            None => Err("no window".into()),
+        },
         "window.brightness" => match s("brightness").as_deref().and_then(Brightness::parse) {
             Some(b) => {
                 app.ui.brightness = b;
                 app.session.prefs.ui_brightness = b.id().into();
                 app.canvas.key = None;
+                app.canvas.isolation_frame = None;
                 Ok(json!(b.id()))
             }
             None => Err("brightness must be dark|mediumDark|mediumLight|light".into()),
         },
         "window.newWindow" => crate::doc_windows::new_window(app),
         "window.arrange.cascade" => crate::doc_windows::cascade(app),
-        "window.arrange.tile" => crate::canvas::tile(app),
+        "window.arrange.tile" => crate::canvas::tile(app, p),
         "window.arrange.floatInWindow" => crate::doc_windows::float_in_window(app, p),
         "window.arrange.floatAllInWindows" => crate::doc_windows::float_all(app),
         "window.arrange.consolidateAllWindows" if p.get("index").is_some_and(|i| !i.is_null()) => crate::doc_windows::dock(app, p),
@@ -684,6 +830,15 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(t) => Err(format!("unknown tool `{t}`")),
             None => Err("missing `tool`".into()),
         },
+        "tool.selectLastSelection" => {
+            let id = app.session.last_selection_tool();
+            let switched = if app.session.tool_id() == id { Ok(()) } else { app.try_select_tool(id) };
+            switched.map(|()| json!({"tool": app.session.tool_id()}))
+        }
+        "tool.switchSelectionTools" => {
+            let tool = if app.session.tool_id() == "selection" { "directSelection" } else { "selection" };
+            app.try_select_tool(tool).map(|()| json!({"tool": app.session.tool_id()}))
+        }
         crate::touch::TOGGLE_MODE => crate::touch::toggle_mode(app),
         crate::addons::pathtools::corner::COMMAND => crate::addons::pathtools::corner::open(app),
         crate::addons::pathtools::shared_edge::COMMAND => crate::addons::pathtools::shared_edge::open(app),
@@ -695,16 +850,12 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "tool.setOption" => app.session.set_tool_option_cmd(p),
         "effect.dialog" => crate::dialogs::open_effect_dialog(app, p),
         "ui.recolorDialog" => crate::dialogs::recolor::open(app, p),
+        crate::panels::concept_vector::OPEN => crate::panels::concept_vector::open(app),
+        crate::panels::concept_vector::GENERATE => crate::panels::concept_vector::generate_run(app),
+        crate::panels::concept_vector::CANCEL => Ok(crate::panels::concept_vector::cancel_run(app)),
         "ui.cropImage" if !selected_image(app, |_| true) => Err("select an image".into()),
         "ui.cropImage" => app.try_select_tool(vectorcraft_tools::cropimage::ID).map(|()| json!({"tool": app.session.tool_id()})),
-        "ui.paramDialog" => {
-            let cmd = s("command").unwrap_or_default();
-            let mut fields = p.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
-            fields.insert("__command".into(), json!(cmd));
-            fields.insert("__label".into(), json!(s("label").unwrap_or(cmd.clone())));
-            app.ui.dialog = Some(crate::state::Dialog { kind: "command".into(), fields });
-            Ok(Value::Null)
-        }
+        "ui.paramDialog" => param_dialog(app, p),
         "effect.applyLast" => match app.last_effect.clone() {
             Some((e, params)) => app.run("effect.apply", json!({"effect": e, "params": params})),
             None => Err("no effect applied yet".into()),
@@ -717,20 +868,72 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
     Some(r)
 }
 
+/// `ui.paramDialog`: the parameter dialog of `command`. A missing, empty or unknown `command`, a `label` that is
+/// neither a string nor null and `params` that are neither an object nor null are errors, and no dialog opens or closes.
+/// A null `label` or `params` is treated as omitted.
+fn param_dialog(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let cmd = match p.get("command") {
+        None | Some(Value::Null) => return Err("missing `command`".into()),
+        Some(Value::String(c)) if c.is_empty() => return Err("`command` must name a command".into()),
+        Some(Value::String(c)) => c.clone(),
+        Some(_) => return Err("`command` must be a string".into()),
+    };
+    let label = match p.get("label") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(l)) => Some(l.clone()),
+        Some(_) => return Err("`label` must be a string".into()),
+    };
+    let fields = match p.get("params") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => return Err("`params` must be an object".into()),
+    };
+    // A plug-in command is known once the plug-ins still loading are installed, as `Session::execute` waits for them.
+    let known = |cmd: &str| vectorcraft_engine::find_command(cmd).is_some() || UI_COMMANDS.iter().any(|c| c.0 == cmd);
+    if !known(&cmd) && app.session.plugins_loading() && vectorcraft_engine::cmd::plugin::is_command_id(&cmd) {
+        app.session.finish_plugin_loads();
+    }
+    if !known(&cmd) {
+        return Err(format!("unknown command `{cmd}`"));
+    }
+    // A plug-in command with parameters, given none or only `ids`, opens its own dialog: the manifest's rows at their
+    // defaults, with Preview, as its menu item does.
+    if vectorcraft_engine::cmd::plugin::is_command_id(&cmd)
+        && let Some(opened) = crate::dialogs::plugin::try_open_command(app, &cmd, &Value::Object(fields.clone()))
+    {
+        return opened.map(|()| Value::Null);
+    }
+    // Create Object Mosaic… has a dialog of its own, opened on the selected image.
+    if cmd == crate::dialogs::object_mosaic::COMMAND {
+        return crate::dialogs::object_mosaic::open(app, p.get("params").unwrap_or(&Value::Null));
+    }
+    // Find and Replace has a dialog of its own, which stays open from match to match.
+    if cmd == crate::dialogs::find_replace::COMMAND {
+        return crate::dialogs::find_replace::open(app, &fields);
+    }
+    let label = label.unwrap_or_else(|| cmd.clone());
+    crate::dialogs::command::open(app, &cmd, &label, fields)
+}
+
 /// UI commands, part 7.
 fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let r = match id {
         "help.about" => {
-            app.ui.about = true;
+            crate::credits::open(app);
             Ok(Value::Null)
         }
         "help.checkForUpdates" => crate::updates_ui::check(app),
         "help.safeMode" => crate::dialogs::safe_mode::open(app),
         "help.copyTroubleshootingInfo" => crate::troubleshooting::copy(app),
         "help.commandPalette" => {
-            app.ui.palette_open = !app.ui.palette_open;
-            app.ui.palette_query.clear();
+            crate::palette::toggle(app);
+            Ok(Value::Null)
+        }
+        // A pick of it in the search is recorded and counted first, and then cleared with the rest.
+        "help.clearRecentCommands" => {
+            app.ui.recent_commands.clear();
+            app.ui.command_uses = Default::default();
             Ok(Value::Null)
         }
         // Closing asks Save / Don't Save / Cancel for modified documents first (`unsaved`).
@@ -760,6 +963,7 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             let names = p.get("swatches").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
             crate::dialogs::new_color_group::open(app, names.unwrap_or_default())
         }
+        "ui.colorGroupOptions" => crate::dialogs::color_group_options::open(app, p),
         "ui.colorPicker" => crate::dialogs::open_color_picker(app, p),
         "ui.sampleScreenColor" => crate::screen_color::start(app, p),
         "ui.graphicStyleOptions" => crate::dialogs::graphic_style_options::open(app, s("name").as_deref()),
@@ -781,15 +985,27 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 Ok(edit) => edit.unwrap_or(false),
                 Err(e) => return Some(Err(e)),
             };
+            let keep_art = match opt_bool(p, "keepArt") {
+                Ok(keep) => keep.unwrap_or(false),
+                Err(e) => return Some(Err(e)),
+            };
             if edit || name.is_some() {
+                if keep_art {
+                    return Some(Err("`keepArt` applies only to a new symbol".into()));
+                }
                 crate::dialogs::symbol_options::open_edit(app, name.as_deref())
             } else {
-                crate::dialogs::symbol_options::open(app)
+                crate::dialogs::symbol_options::open(app, keep_art)
             }
         }
         "ui.newBrush" => crate::dialogs::new_brush::open(app, p.get("ids").cloned()),
         "ui.brushOptions" => crate::dialogs::brush_options::open(app, s("name").as_deref()),
-        "tool.options" => crate::toolbar::open_options(app, &s("tool").unwrap_or_default()),
+        "ui.brushObjectOptions" => crate::dialogs::brush_options::open_object(app),
+        "tool.options" => match p.get("tool") {
+            None | Some(Value::Null) => Err("missing `tool`".into()),
+            Some(Value::String(t)) => crate::toolbar::open_options(app, t),
+            Some(_) => Err("`tool` must be a string".into()),
+        },
         _ => return None,
     };
     Some(r)
@@ -811,11 +1027,16 @@ fn run_ui_part8(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             crate::dialogs::saturate::open(app);
             Ok(Value::Null)
         }
+        "ui.proofSetupDialog" => {
+            crate::dialogs::proof_setup::open(app);
+            Ok(Value::Null)
+        }
         "ui.indexedColorDialog" => {
             crate::dialogs::indexed_color::open(app);
             Ok(Value::Null)
         }
         "window.swatchLibrary" => crate::panels::swatches::open_library(app, p),
+        "window.pluginPanel" => crate::panels::plugin_panel::open_command(app, p),
         "window.swatchLibrary.other" => crate::panels::swatches::other_library(app, s("path")),
         "ui.saveSwatchLibrary" => {
             let names = p.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
@@ -838,13 +1059,11 @@ fn run_ui_part8(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "artboard.selectAll" => crate::panels::artboards::select_all_command(app),
         "ui.layersPanelOptions" => crate::dialogs::layers_panel_options::open(app),
         "ui.navigatorPanelOptions" => crate::panels::navigator::set_options(app, p),
+        "ui.attributesPanelOptions" => crate::panels::attributes::set_options(app, p),
         "ui.layersExpand" => crate::panels::layers::expand(app, p),
         "ui.layersFilter" => crate::panels::layers::set_filter(app, p),
         "ui.panelView" => crate::panels::set_view(app, p),
-        "ui.flattenTransparencyDialog" => {
-            crate::dialogs::flatten::open(app);
-            Ok(Value::Null)
-        }
+        "ui.flattenTransparencyDialog" => crate::dialogs::flatten::open(app),
         _ => return None,
     };
     Some(r)
@@ -858,8 +1077,12 @@ fn run_ui_part9(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             crate::dialogs::flattener_presets::open(app, s("selected").as_deref());
             Ok(Value::Null)
         }
-        "ui.imageTracePresetDialog" => crate::dialogs::trace_presets::open(app, p),
+        "ui.tracingPresetsDialog" => {
+            crate::dialogs::tracing_presets::open(app, s("selected").as_deref());
+            Ok(Value::Null)
+        }
         "ui.flattenerPreview" => crate::panels::flattener_preview::command(app, p),
+        "ui.foldPreview" => crate::addons::packaging::preview::command(app, p),
         "ui.copyScriptConsole" => crate::panels::script_console::copy(app, p),
         "window.graphicStyleLibrary" => crate::panels::graphic_styles::open_library(app, p),
         "ui.libraryPanel" => crate::panels::library_panel::command(app, p),
@@ -905,11 +1128,17 @@ fn run_ui_part9(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
 fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let r = match id {
-        "ui.expandDialog" => crate::dialogs::expand::open(app),
+        "ui.expandDialog" => match opt_bool(p, "immediate") {
+            Ok(Some(true)) => crate::dialogs::expand::expand_now(app),
+            Ok(_) => crate::dialogs::expand::open(app),
+            Err(e) => Err(e),
+        },
         "ui.simplifyAuto" => crate::dialogs::simplify_slider::auto(app),
         "ui.simplifyMoreOptions" => crate::dialogs::simplify_slider::more_options(app),
         "ui.smoothAuto" => crate::dialogs::smooth_slider::auto(app),
-        "ui.dialogReset" => crate::dialogs::reset(app),
+        "ui.recolorUndo" => crate::dialogs::recolor::step(app, true),
+        "ui.recolorRedo" => crate::dialogs::recolor::step(app, false),
+        "ui.dialogReset" => crate::dialogs::host::reset_top(app),
         "attributes.openUrl" => crate::panels::attributes::open_url(app, p),
         "ui.javascriptFilesDialog" => crate::panels::svg_interactivity::files_dialog(app, p),
         "ui.svgFilterDialog" => crate::dialogs::svg_filter::open(app, p),
@@ -921,13 +1150,9 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
             crate::canvas::apply_requests(app, r);
             match s("command").as_deref() {
                 Some(c) if crate::dialogs::envelope::opens(c) => crate::dialogs::envelope::open(app, c),
-                c => match c.and_then(|c| menu_dialog(app, c)) {
-                    Some((kind, fields)) => {
-                        app.ui.dialog = Some(crate::state::Dialog::new(kind, fields));
-                        Ok(Value::Null)
-                    }
-                    None => Err("`command` must be a command whose menu item opens a dialog (see ui.menuDialog)".into()),
-                },
+                c => c
+                    .and_then(|c| open_menu_dialog(app, c))
+                    .unwrap_or_else(|| Err("`command` must be a command whose menu item opens a dialog (see ui.menuDialog)".into())),
             }
         }
         "ui.widthPointEdit" => crate::dialogs::width_point::open(app, p),
@@ -939,7 +1164,10 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.colorGuideLimit" => crate::panels::color_guide::set_limit(app, p),
         "ui.colorPanel" => crate::panels::color::command(app, p),
         "ui.colorRgbPercent" => crate::panels::color::rgb_percent_command(app, p),
+        "ui.colorWheel" => crate::panels::color_wheel::command(app, p),
         "ui.savePdfDialog" => crate::dialogs::open_save_pdf(app, p),
+        crate::dialogs::save_pdf::SAVE_SUMMARY => crate::dialogs::save_pdf::save_summary(app, p),
+
         "file.exportAs" if s("path").is_none() => {
             crate::dialogs::open_export_as(app, s("format").as_deref(), p);
             Ok(Value::Null)
@@ -957,6 +1185,7 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.fileInfoDialog" => crate::dialogs::file_info::open(app),
         "ui.rasterEffectsSettingsDialog" => crate::dialogs::raster_effects::open(app),
         "ui.effectGalleryDialog" => crate::dialogs::effect_gallery::open(app, p),
+        "ui.threeDMaterials" => crate::panels::three_d::open_materials(app),
         "ui.pdfPresetsDialog" => {
             crate::dialogs::pdf_presets::open(app, s("selected").as_deref());
             Ok(Value::Null)
@@ -964,7 +1193,7 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.pdfPresetDialog" => crate::dialogs::open_pdf_preset(app, p),
         // Save for Office Documents…: its dialog; with options, pick the file (or write `path`).
         "document.exportForOffice" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::office_export::open(app),
-        "document.exportForOffice" => io::save_command_output(app, id, "png", p.clone()).map(|path| json!({ "path": path })),
+        "document.exportForOffice" => io::save_command_output(app, id, "png", p.clone(), |_, path| Ok(json!({ "path": path }))),
         "ui.dxfOptionsDialog" if app.session.active().is_none() => Err("no document".into()),
         "ui.dxfOptionsDialog" => {
             crate::dialogs::dxf_options::open(app, p);
@@ -979,6 +1208,8 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
             crate::dialogs::find_links::find_in_folder_command(app, s("folder"), p.get("ids").and_then(Value::as_array).cloned())
         }
         "ui.packageDialog" => crate::dialogs::package::open(app),
+        "ui.cutDialog" => crate::dialogs::cut::open(app),
+        "ui.cutDryRun" => crate::dialogs::cut::dry_run(app),
         crate::panels::actions::RENAME_ACTION => crate::panels::actions::rename_action(app, p),
         crate::panels::actions::INCLUDE_STEPS => crate::panels::actions::include_steps(app, p),
         crate::panels::actions::NEW_ACTION => crate::panels::actions::new_action(app, p),
@@ -1002,8 +1233,11 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         }
         crate::panels::actions::SAVE_SET => crate::panels::actions::save_set(app, p),
         crate::panels::actions::LOAD_SET => crate::panels::actions::load_set(app, p),
+        crate::panels::actions::REPLACE_SET => crate::panels::actions::replace_set(app, p),
         crate::panels::actions::DELETE_SETS => crate::panels::actions::delete_sets(app, p),
         crate::panels::actions::DUPLICATE => crate::panels::actions::duplicate(app, p),
+        crate::panels::actions::RESET => crate::panels::actions::reset(app, p),
+        crate::panels::actions::CLEAR => crate::panels::actions::clear(app, p),
         "ui.shortcutImportDialog" => crate::dialogs::shortcut_import::command(app, p),
         _ => return None,
     };
@@ -1022,6 +1256,11 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.epsOptionsDialog" if app.session.active().is_none() => Err("no document".into()),
         "ui.epsOptionsDialog" => {
             crate::dialogs::eps_options::open(app, p);
+            Ok(Value::Null)
+        }
+        "ui.hpglOptionsDialog" if app.session.active().is_none() => Err("no document".into()),
+        "ui.hpglOptionsDialog" => {
+            crate::dialogs::hpgl_options::open(app, p);
             Ok(Value::Null)
         }
         // Save for Web: its dialog; with settings, write the files.
@@ -1069,11 +1308,16 @@ fn run_ui_part13(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         }
         "ui.printPresetDialog" => crate::dialogs::print::open_preset(app, p),
         "plugin.dialog" => crate::dialogs::plugin::open(app, p),
+        crate::dialogs::plugin::EDIT_COMMAND => crate::dialogs::plugin::open_edit(app, p),
+        crate::dialogs::plugin::APPLY_LAST => crate::dialogs::plugin::apply_last(app),
+        crate::dialogs::plugin::LAST => crate::dialogs::plugin::open_last(app),
         "ui.installPlugin" => io::install_plugin(app, p),
+        crate::dialogs::failed_plugins::COMMAND => crate::dialogs::failed_plugins::open(app),
         "plugin.cancelRuns" => Ok(crate::plugin_runs::cancel_all(app)),
         "plugin.hideRuns" => Ok(crate::plugin_runs::hide_all(app)),
         "imageTrace.cancelRuns" => Ok(crate::trace_runs::cancel_all(app)),
         "imageTrace.hideRuns" => Ok(crate::trace_runs::hide_all(app)),
+        "retype.cancelSearch" => Ok(crate::retype_runs::cancel(app)),
         "ui.checkScript" => crate::dialogs::script_check::command(app, p),
         "ui.runScript" => crate::dialogs::script_run::command(app, p),
         crate::scripts_menu::COMMAND => crate::scripts_menu::run(app, p),
@@ -1090,6 +1334,12 @@ fn run_ui_part13(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.blendOptions" => crate::dialogs::blend_options::open(app),
         "ui.livePaintGapOptions" => crate::dialogs::live_paint_gaps::open(app),
         "ui.perspectivePlane" => crate::dialogs::perspective_plane::open(app, p),
+        crate::dialogs::check_spelling::COMMAND => crate::dialogs::check_spelling::open(app),
+        "ui.findAndReplace" => {
+            let empty = serde_json::Map::new();
+            crate::dialogs::find_replace::open(app, &empty)
+        }
+        "ui.retype" => crate::panel_docking::reveal_panel(app, crate::panels::retype::ID),
 
         _ => return None,
     };
@@ -1115,6 +1365,6 @@ fn go_to_artboard(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> 
     }
     .min(last);
     crate::panels::artboards::select(app, to);
-    crate::canvas::fit(app, "view.fitArtboard");
+    app.request_view(ViewRequest::Command(ViewCommands::FitArtboard), None);
     Ok(json!({ "index": to }))
 }

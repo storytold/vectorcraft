@@ -42,6 +42,7 @@
 //!   security handler, the algorithm following the compatibility ([`Encryption`]); either password
 //!   opens an encrypted file.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod editing;
 mod encrypt;
@@ -51,6 +52,7 @@ mod forms;
 mod images;
 mod import;
 mod import_color;
+mod import_fonts;
 mod import_image;
 mod import_lines;
 mod import_mask;
@@ -61,12 +63,12 @@ mod lab_spot;
 mod linearize;
 mod marks;
 mod output;
+mod page_widths;
 mod pages;
 mod patch;
 mod pdfx;
 mod piece_info;
 mod post;
-mod presets;
 mod print;
 mod settings;
 mod streams;
@@ -74,28 +76,36 @@ mod surface;
 mod syntax;
 
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
-pub use encrypt::Encryption;
-pub use export::{check_page_sizes, export, export_with_report, page_areas};
-pub use file_info::{FileInfo, file_info};
-#[cfg(any(test, feature = "read-count"))]
-pub use import::imports_of;
+pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
+pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
 pub use import::{
-    INVISIBLE_TEXT_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
-    holds_outlines, import, import_opened, import_with_report, is_glyph_outlines, is_outlines_note,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, UNMATCHED_GLYPHS_NOTE,
+    UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened, import_with_report, is_glyph_outlines, is_outlines_note,
 };
 #[cfg(any(test, feature = "read-count"))]
-pub use pages::reads_of;
+pub use import::{form_content_of, function_evaluations_of, imports_of};
+#[cfg(any(test, feature = "read-count"))]
+pub use import_scan::form_content_limit;
+#[cfg(any(test, feature = "read-count"))]
+pub use import_shading::function_evaluation_limit;
+pub use marks::{leaves_out_bleed, page_bleed, printer_marks};
+pub use output::ActiveProfiles;
+pub use page_widths::{FontWidths, PageWidths};
 pub use pages::{
     IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,
-    is_postscript, open_pdf,
+    is_postscript, open_pdf, read_illustrator_data_without_pdf_part, read_illustrator_data_without_pdf_part_with,
 };
+#[cfg(any(test, feature = "read-count"))]
+pub use pages::{read_mark, reads_of, reads_of_since};
 pub use piece_info::{PRIVATE_CHUNK, PrivateData};
 pub use post::{THUMBNAIL_SIZE, Thumbnail};
-pub use presets::*;
 pub use print::*;
 pub use settings::*;
 
 use vectorcraft_doc::Document;
+
+/// The application's name, which the built-in presets and their descriptions carry.
+pub const APP: &str = "VectorCraft";
 
 /// Export options: the Save PDF settings plus what one export run decides (pages, title, date).
 #[derive(Clone, Debug, Default)]
@@ -134,7 +144,8 @@ impl PdfOptions {
 pub struct ImportOptions {
     /// Import at most this many pages (of those picked); `None` = all of them.
     pub max_pages: Option<usize>,
-    /// Horizontal gap in points between the artboards created for consecutive pages.
+    /// Horizontal gap in points between the artboards created for consecutive pages (on trim
+    /// boxes, plus the document's bleed on both sides).
     pub artboard_gap: f64,
     /// 0-based pages to import, in this order; `None` = every page.
     pub pages: Option<Vec<usize>>,
@@ -150,6 +161,10 @@ pub struct ImportOptions {
     /// The file is an editor's own document (`.ai`): RGB in its `ICCBased` spaces keeps its numbers
     /// (see `Colors::uncalibrated_rgb`). Off for PDFs, whose profiles stand.
     pub uncalibrated_rgb: bool,
+    /// Type in a font the file embeds and this machine lacks is drawn in glyphs built from the
+    /// file's own, kept with the document (default); off, it is set in the fallback font, with the
+    /// missing-font warning, as before.
+    pub embedded_fonts: bool,
 }
 
 impl Default for ImportOptions {
@@ -163,6 +178,7 @@ impl Default for ImportOptions {
             text_as: TextAs::default(),
             layers: true,
             uncalibrated_rgb: false,
+            embedded_fonts: true,
         }
     }
 }
@@ -203,6 +219,8 @@ pub struct ImportReport {
     /// Every page shows only text, over an editor's private data: that data, where it reads,
     /// is the file's art (a file saved without its PDF part shows a notice there instead).
     pub only_text: bool,
+    /// The original frame of a single page with Illustrator editing data before bounding crop.
+    pub bounding_source: Option<kurbo::Rect>,
     /// The size in points of a unit of the first page read's user space: the `UserUnit` the PDF
     /// reader applies to that page (1 for a page without one). The page came in at its size in
     /// points, its numbers times this.
@@ -254,9 +272,15 @@ pub enum PdfError {
     PlaceholderOnly,
 }
 
-impl From<craft_pdf::write::WriteError> for PdfError {
-    fn from(error: craft_pdf::write::WriteError) -> Self {
+impl From<craft::pdf::write::WriteError> for PdfError {
+    fn from(error: craft::pdf::write::WriteError) -> Self {
         Self::Write(error.to_string())
+    }
+}
+
+impl From<SettingsError> for PdfError {
+    fn from(e: SettingsError) -> Self {
+        Self::BadSetting(e.message)
     }
 }
 

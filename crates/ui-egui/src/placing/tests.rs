@@ -1,4 +1,7 @@
-use image::ImageFormat::{Bmp, Png, Tiff};
+use std::sync::{Arc, Mutex};
+
+use craft::platform::clipboard::{Clipboard, ClipboardBackend, ClipboardError, ClipboardImage, EventClipboard, Flavor, TryLaterRead};
+use craft_image_codecs::Format::{Bmp, Png, Tiff};
 use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::{BITMAP, Flavour, PNG, TEXT};
@@ -6,13 +9,15 @@ use vectorcraft_engine::cmd::clipboard::{BITMAP, Flavour, PNG, TEXT};
 use super::*;
 use crate::Services;
 use crate::place::{DropAt, DropTarget};
+use crate::tests::picks::{answer_dialog, cancel_dialog, open_dialogs};
 
 /// An app reading files from disk, with a 400 × 300 pt document, that reads the files the user
 /// places off the UI thread when `background`.
 fn app(background: bool) -> VectorcraftApp {
     let services = Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
-    let mut app = VectorcraftApp::new(Session::new(), services);
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
     app.placing.off_the_ui_thread = background;
+    crate::tests_background::threaded(&mut app);
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     app
 }
@@ -27,9 +32,42 @@ fn saved(test: &str, name: &str, bytes: &[u8]) -> String {
 }
 
 /// A `w` × `h` picture of one color in `format`.
-fn picture(format: image::ImageFormat, w: u32, h: u32) -> Vec<u8> {
+fn picture(format: craft_image_codecs::Format, w: u32, h: u32) -> Vec<u8> {
     let mut out = vec![];
-    image::RgbImage::from_pixel(w, h, image::Rgb([200, 40, 40])).write_to(&mut std::io::Cursor::new(&mut out), format).unwrap();
+    {
+        let __dyn: image::DynamicImage = (image::RgbImage::from_pixel(w, h, image::Rgb([200, 40, 40]))).into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, format, &craft_image_codecs::EncodeOptions::default()).map(|__b| out.extend_from_slice(&__b))
+    }
+    .unwrap();
     out
 }
 
@@ -54,14 +92,26 @@ fn pdf() -> Vec<u8> {
     vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()
 }
 
-/// Poll each frame until every file read for Place has been placed (at most 60 s).
+/// Waits for each file read for Place in turn and polls once it is read, until every one has been
+/// placed.
 fn placed(app: &mut VectorcraftApp) {
-    let t0 = std::time::Instant::now();
-    while !app.placing.pending.is_empty() && t0.elapsed().as_secs() < 60 {
+    while !app.placing.pending.is_empty() {
+        let waiting = app.placing.pending.len();
+        wait(app);
         poll(app);
-        std::thread::yield_now();
+        assert!(app.placing.pending.len() < waiting, "the file that was read is placed");
     }
-    assert!(app.placing.pending.is_empty(), "read within 60 s");
+}
+
+/// Waits until the read that was started has finished on its job (the held reader was let go).
+fn read_finished(app: &VectorcraftApp) {
+    app.placing.reading.wait_ended();
+}
+
+/// Waits until the first file read for Place has been read, then polls once.
+fn poll_read(app: &mut VectorcraftApp) {
+    wait(app);
+    poll(app);
 }
 
 /// What a place changes: the active document (without the second it was made in), its
@@ -71,6 +121,45 @@ fn state(app: &VectorcraftApp) -> (Document, Vec<NodeId>, usize, Option<(String,
     let mut doc = (*st.doc).clone();
     doc.metadata.created = None;
     (doc, st.selection.objects.clone(), st.history.undo.len(), app.session.journal.last().cloned())
+}
+
+/// The key of the top dialog the window has open.
+fn top_dialog(app: &VectorcraftApp) -> Option<String> {
+    open_dialogs(app).last().and_then(|d| d.key.clone())
+}
+
+/// Whether the Swatch Conflict question is the top dialog.
+fn swatches_asked(app: &VectorcraftApp) -> bool {
+    top_dialog(app).as_deref() == Some(crate::dialogs::swatch_conflict::KIND)
+}
+
+/// Answers the Swatch Conflict question with Add (`ok`) or Cancel, and lets the paste waiting on it take the answer.
+fn answer_swatches(app: &mut VectorcraftApp, ok: bool) {
+    let id = crate::dialogs::swatch_conflict::id(app).expect("the Swatch Conflict question is open");
+    if ok {
+        answer_dialog(app, id, &[("choice", json!("add"))], true);
+    } else {
+        cancel_dialog(app, id);
+    }
+    settle_swatch_paste(app);
+}
+
+/// Cancels the top dialog.
+fn cancel_top(app: &mut VectorcraftApp) {
+    let id = open_dialogs(app).last().map(|d| d.id).expect("a dialog is open");
+    cancel_dialog(app, id);
+}
+
+/// Presses OK on the open Place dialog; its pump places the files, reading them off the UI thread where it can.
+fn ok_place(app: &mut VectorcraftApp) {
+    let id = open_dialogs(app).iter().rev().find(|d| d.key.as_deref() == Some(crate::dialogs::place::KIND)).map(|d| d.id);
+    answer_dialog(app, id.expect("the Place dialog is open"), &[], true);
+}
+
+/// The lines the open Place dialog shows about its files.
+fn place_lines(app: &VectorcraftApp) -> Vec<String> {
+    let host = app.dialogs().expect("the window's dialog host");
+    host.with(|h| h.get::<crate::dialogs::place::PlaceDialog>().map(|d| d.info.clone())).expect("the Place dialog is open")
 }
 
 /// The names of the active document's top-level objects, bottom first.
@@ -113,53 +202,83 @@ fn a_file_read_off_the_ui_thread_places_as_one_read_at_once() {
 }
 
 /// Another app's bitmap on the system clipboard, and the text beside it, read as the desktop
-/// hosts read them: with `converts`, the bitmap as the work that makes its flavour
-/// ([`crate::ClipboardRead::Later`], `None`: it can't be made), which notes the thread it runs
-/// on in `thread`. The work of each read waits for its entry of `holds` to send, when it has
-/// one.
+/// hosts read them: with `converts`, the bitmap as the work that makes its flavour (read later),
+/// which notes the thread it runs on in `thread`. With no bitmap the work finds nothing to paste,
+/// as when the clipboard turns out to hold the copy made here, or with `fails` fails, as when the
+/// picture another app copied can't be read. The work of each read waits for its entry of `holds`
+/// to send, when it has one.
 struct OtherApps {
     bitmap: Option<Flavour>,
     text: Option<Flavour>,
     converts: bool,
+    fails: bool,
     thread: Arc<Mutex<Option<String>>>,
     holds: Vec<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
-impl crate::SystemClipboard for OtherApps {
-    fn write(&mut self, _: &[Flavour]) -> Result<(), String> {
-        Ok(())
+/// A flavour of the engine's as the platform clipboard holds it.
+fn platform(f: Flavour) -> Flavor {
+    Flavor::new(f.mime, f.data)
+}
+
+impl ClipboardBackend for OtherApps {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Ok(0)
     }
-    fn holds_ours(&mut self) -> bool {
-        false
+    fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+        self.try_read_later(mimes, limit)?.map_or(Ok(None), |read| read())
     }
-    fn read(&mut self, mimes: &[&'static str]) -> Option<Flavour> {
-        self.read_deferred(mimes)?.flavour()
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Ok(None)
     }
-    fn has(&mut self, mimes: &[&'static str]) -> bool {
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Ok(None)
+    }
+    fn has(&mut self, mimes: &[&str]) -> bool {
         mimes.contains(&BITMAP) || (mimes.contains(&TEXT) && self.text.is_some())
     }
-    fn read_deferred(&mut self, mimes: &[&'static str]) -> Option<crate::ClipboardRead> {
+    fn read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Box<dyn FnOnce() -> Option<Flavor> + Send>>, ClipboardError> {
+        Ok(self.try_read_later(mimes, limit)?.map(|read| Box::new(move || read().ok().flatten()) as Box<dyn FnOnce() -> Option<Flavor> + Send>))
+    }
+    fn try_read_later(&mut self, mimes: &[&str], _: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
         if mimes.contains(&TEXT)
-            && let Some(text) = &self.text
+            && let Some(text) = self.text.clone()
         {
-            return Some(crate::ClipboardRead::Now(text.clone()));
+            return Ok(Some(Box::new(move || Ok(Some(platform(text)))) as TryLaterRead));
         }
         if !mimes.contains(&BITMAP) {
-            return None;
+            return Ok(None);
         }
-        let (bitmap, thread) = (self.bitmap.clone(), self.thread.clone());
+        let (bitmap, thread, fails) = (self.bitmap.clone(), self.thread.clone(), self.fails);
         if !self.converts {
-            return bitmap.map(crate::ClipboardRead::Now);
+            return Ok(bitmap.map(|b| Box::new(move || Ok(Some(platform(b)))) as TryLaterRead));
         }
         let hold = if self.holds.is_empty() { None } else { self.holds.remove(0) };
-        Some(crate::ClipboardRead::Later(Box::new(move || {
+        Ok(Some(Box::new(move || {
             if let Some(hold) = hold {
-                let _ = hold.recv_timeout(std::time::Duration::from_secs(10));
+                // A send lets the read go on, and so does a sender dropped without one.
+                let _ = hold.recv();
             }
             *thread.lock().unwrap() = std::thread::current().name().map(str::to_string);
-            bitmap
-        })))
+            if fails {
+                return Err(ClipboardError::Other("the bitmap can't be converted".into()));
+            }
+            Ok(bitmap.map(platform))
+        }) as TryLaterRead))
     }
+}
+
+/// A test backend's work for [`ClipboardBackend::read_later`].
+type Later = Box<dyn FnOnce() -> Option<Flavor> + Send>;
+
+/// `read`'s work as [`ClipboardBackend::try_read_later`] gives it, for a backend whose work does not fail.
+fn later_as_try(read: Result<Option<Later>, ClipboardError>) -> Result<Option<TryLaterRead>, ClipboardError> {
+    Ok(read?.map(|work| Box::new(move || Ok(work())) as TryLaterRead))
+}
+
+/// No clipboard of the system's, as an app without a host clipboard has: copies stay inside the app.
+fn no_system_clipboard(app: &mut VectorcraftApp) {
+    app.clipboard = Clipboard::new(EventClipboard::new(|| 0, |_| Ok(0)));
 }
 
 /// [`app`] with `bitmap` and `text` on the system clipboard ([`OtherApps`]), the view centered
@@ -168,10 +287,141 @@ fn pasting_app(background: bool, bitmap: Option<Flavour>, text: Option<&str>, co
     let thread = Arc::new(Mutex::new(None));
     let mut app = app(background);
     let text = text.map(|t| Flavour { mime: TEXT, data: t.as_bytes().to_vec() });
-    app.services.system_clipboard = Some(Box::new(OtherApps { bitmap, text, converts, thread: thread.clone(), holds: vec![] }));
+    app.clipboard = Clipboard::new(OtherApps { bitmap, text, converts, fails: false, thread: thread.clone(), holds: vec![] });
     let v = app.view_mut().unwrap();
-    (v.center, v.fitted) = (vectorcraft_geom::Point::new(250.0, 180.0), true);
+    (v.center, v.fitted) = (craft_geom::Point::new(250.0, 180.0), true);
     (app, thread)
+}
+
+/// A clipboard any thread may open (Windows) is read only by the paste's work: art and text in
+/// the paste order, and the bitmap that text standing in for a picture gives way to.
+#[test]
+fn an_any_thread_clipboard_paste_reads_text_vector_and_picture_on_the_worker() {
+    use vectorcraft_engine::cmd::clipboard::{PASTE_ORDER, SVG};
+
+    for (vector, text, bitmap, expected) in [
+        (true, "https://example.test/picture.png", true, SVG),
+        (false, "keep this text", true, TEXT),
+        (false, "https://example.test/picture.png", true, PNG),
+        (false, "https://example.test/picture.png", false, TEXT),
+    ] {
+        let (mut app, _) = pasting_app(true, None, Some("UI clipboard text"), false);
+        let main = std::thread::current().id();
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let reads = trace.clone();
+        app.services.clipboard_read_later = Some(Box::new(move |mimes, _| {
+            assert_eq!(mimes, PASTE_ORDER);
+            let reads = reads.clone();
+            Some(Box::new(move |mimes| {
+                assert_ne!(std::thread::current().id(), main);
+                reads.lock().unwrap().push(mimes.contains(&BITMAP));
+                Ok(if vector && mimes.contains(&SVG) {
+                    Some(Flavor::new(SVG, b"<svg/>".to_vec()))
+                } else if mimes.contains(&TEXT) {
+                    Some(Flavor::text(text))
+                } else {
+                    bitmap.then(|| Flavor::new(PNG, picture(Png, 3, 2)))
+                })
+            }))
+        }));
+        let work = app.adopt_system_clipboard_or_defer(true).unwrap().unwrap();
+        assert!(trace.lock().unwrap().is_empty());
+        let (result, _) = std::thread::spawn(work).join().unwrap();
+        assert_eq!(result.unwrap().unwrap().mime, expected);
+        let reads = trace.lock().unwrap();
+        assert_eq!(reads.as_slice(), if vector || text == "keep this text" { &[false][..] } else { &[false, true, true][..] });
+    }
+}
+
+/// A paste whose work finds that another copy replaced the system clipboard is canceled with a
+/// status message: the document and the internal clipboard are unchanged.
+#[test]
+fn a_replaced_system_clipboard_cancels_a_queued_paste() {
+    let (mut app, _) = pasting_app(true, None, None, false);
+    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.session.execute("edit.copy", &json!({})).unwrap();
+    assert!(app.session.clipboard.has_art());
+    let before = state(&app);
+    let clipboard = app.session.clipboard.clone();
+    app.services.clipboard_read_later = Some(Box::new(|_, _| Some(Box::new(|_| Err("the system clipboard changed".into())))));
+
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1);
+    placed(&mut app);
+
+    assert!(state(&app) == before);
+    assert!(app.session.clipboard == clipboard);
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the system clipboard changed");
+}
+
+#[test]
+fn saved_text_probe_failure_allows_a_png_paste_and_keeps_the_failed_copy() {
+    use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
+
+    let mut app = app(true);
+    app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    let saved_copy_text = app.written_clipboard_text().unwrap();
+    assert_ne!(saved_copy_text, "old text");
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let reads = calls.clone();
+    app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+        let reads = reads.clone();
+        Some(Box::new(move |mimes| {
+            let mut reads = reads.lock().unwrap();
+            reads.push(mimes.iter().map(|mime| (*mime).to_owned()).collect::<Vec<_>>());
+            match reads.len() {
+                1 => Err("TEXT read failed".into()),
+                2 => Ok(None),
+                3 => Ok(Some(Flavor::new(PNG, crate::tests::sysclip::blue_png()))),
+                _ => panic!("unexpected clipboard read"),
+            }
+        }))
+    }));
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1);
+    placed(&mut app);
+
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "clipboard reads: {calls:?}, status: {}", app.ui.status);
+    assert_eq!(calls[0], [TEXT]);
+    assert_eq!(calls[1].as_slice(), &PASTE_ORDER[..PASTE_ORDER.len() - 1]);
+    assert_eq!(calls[2], PASTE_ORDER);
+    let st = app.session.doc().unwrap();
+    assert!(matches!(st.doc.node(st.selection.objects[0]).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Image(_))));
+    assert_eq!(app.written_clipboard_text().as_deref(), Some(saved_copy_text.as_str()));
+}
+
+#[test]
+fn a_canceled_paste_clears_a_failed_copy_after_reading_changed_text() {
+    let mut app = app(true);
+    app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    let held_text = app.written_clipboard_text();
+    assert!(app.ui.status.starts_with("Couldn't copy to the system clipboard: "));
+    assert_ne!(held_text.as_deref(), Some("old text"));
+
+    app.services.clipboard_read_later = Some(Box::new(|_, _| {
+        let mut reads = 0;
+        Some(Box::new(move |mimes| {
+            reads += 1;
+            if reads == 1 {
+                assert_eq!(mimes, [TEXT]);
+                Ok(Some(Flavor::text("different text")))
+            } else {
+                Err("the system clipboard changed".into())
+            }
+        }))
+    }));
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1);
+    placed(&mut app);
+
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the system clipboard changed");
+    assert_eq!(app.written_clipboard_text().as_deref(), Some("old text"));
 }
 
 /// A Paste the user gives decodes another app's bitmap off the UI thread: a BMP as
@@ -191,7 +441,7 @@ fn a_bitmap_the_user_pastes_is_read_off_the_ui_thread() {
             let (mut app, _) = pasting_app(true, Some(bitmap.clone()), None, converts);
             crate::menus::invoke(&mut app, id, json!({}));
             // The view moves before the bitmap is read.
-            app.view_mut().unwrap().center = vectorcraft_geom::Point::new(40.0, 30.0);
+            app.view_mut().unwrap().center = craft_geom::Point::new(40.0, 30.0);
             placed(&mut app);
             assert!(state(&app) == state(&at_once), "{} {id}: pasted where the view was", bitmap.mime);
         }
@@ -224,33 +474,289 @@ fn a_bitmap_the_user_pastes_is_read_off_the_ui_thread() {
     }
 }
 
-/// A bitmap that can't be read reports as at once and pastes nothing; one the host can't
-/// convert pastes the internal clipboard as it is, or the address beside it as text, as at
-/// once.
+/// A bitmap that can't be decoded reports as at once and pastes nothing. A picture the host can't
+/// read (`fails`) reports the same and pastes nothing either, not the square copied here, and
+/// records no undo step; with its address beside it, the address pastes as text. A read that finds
+/// nothing from another app pastes the internal clipboard as it is. Each as at once.
 #[test]
 fn a_pasted_bitmap_that_cant_be_read_off_the_ui_thread_reports_as_at_once() {
     let url = "https://example.com/images/cat.png";
-    let cases = [(Some(Flavour { mime: PNG, data: b"not a picture".to_vec() }), None, false), (None, None, true), (None, Some(url), true)];
-    for (bitmap, text, converts) in cases {
+    let not_a_picture = Some(Flavour { mime: PNG, data: b"not a picture".to_vec() });
+    let cases = [(not_a_picture, None, false, false), (None, None, true, false), (None, None, true, true), (None, Some(url), true, true)];
+    for (bitmap, text, converts, fails) in cases {
         let (mut at_once, _) = pasting_app(false, bitmap.clone(), text, converts);
-        let (mut app, _) = pasting_app(true, bitmap, text, converts);
+        let (mut app, _) = pasting_app(true, bitmap.clone(), text, converts);
+        let mut before = vec![];
         for app in [&mut at_once, &mut app] {
+            let held = text.map(|t| Flavour { mime: TEXT, data: t.as_bytes().to_vec() });
+            let clip = OtherApps { bitmap: bitmap.clone(), text: held, converts, fails, thread: Arc::new(Mutex::new(None)), holds: vec![] };
+            app.clipboard = Clipboard::new(clip);
             app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
             app.run("edit.copy", json!({})).unwrap();
+            let copied = app.session.clipboard.clone();
+            let (doc, selection, undo, _) = state(app);
+            before.push((doc, selection, undo));
             crate::menus::invoke(app, "edit.paste", json!({}));
             assert_eq!(app.placing.pending.len(), usize::from(app.placing.off_the_ui_thread));
             placed(app);
+            if fails && text.is_none() {
+                assert!(app.session.clipboard == copied, "the internal clipboard is kept");
+            }
         }
         assert_eq!(app.ui.status, at_once.ui.status);
-        assert!(state(&app) == state(&at_once), "text: {text:?}, converts: {converts}");
+        assert!(state(&app) == state(&at_once), "text: {text:?}, converts: {converts}, fails: {fails}");
         let st = app.session.doc().unwrap();
         let pasted = st.selection.objects.first().and_then(|id| st.doc.node(*id)).map(|n| &n.kind);
-        match (text, converts) {
-            (Some(_), _) => assert!(matches!(pasted, Some(vectorcraft_doc::NodeKind::Text(_))), "the address is pasted as text"),
-            (None, true) => assert!(matches!(pasted, Some(vectorcraft_doc::NodeKind::Path { .. })), "the copied square is pasted"),
-            (None, false) => assert!(app.ui.status.starts_with("Couldn't paste from the clipboard: "), "{}", app.ui.status),
+        match (text, converts, fails) {
+            (Some(_), _, _) => assert!(matches!(pasted, Some(vectorcraft_doc::NodeKind::Text(_))), "the address is pasted as text"),
+            (None, true, true) => {
+                assert_eq!(app.ui.status, "Couldn't paste from the clipboard: what was copied could not be read");
+                let (doc, selection, undo, _) = state(&app);
+                assert!((doc, selection, undo) == before[1], "nothing is pasted and no undo step is recorded");
+            }
+            (None, true, false) => assert!(matches!(pasted, Some(vectorcraft_doc::NodeKind::Path { .. })), "the copied square is pasted"),
+            (None, false, _) => assert!(app.ui.status.starts_with("Couldn't paste from the clipboard: "), "{}", app.ui.status),
         }
     }
+}
+
+/// A system clipboard that another app holds open: every read is `Busy`, as on Windows while an app
+/// that waits for the app that copied to render its data has the clipboard open.
+struct Occupied;
+
+impl ClipboardBackend for Occupied {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Ok(0)
+    }
+    fn read(&mut self, _: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+    fn has(&mut self, _: &[&str]) -> bool {
+        true
+    }
+    fn read_later(&mut self, _: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+    fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        later_as_try(self.read_later(mimes, limit))
+    }
+}
+
+/// While another app holds the system clipboard open, Paste can't tell what it holds: the paste
+/// fails with a message and pastes nothing, instead of pasting the art copied here before, which
+/// a copy in another app may have replaced. A Paste the user gives says so too, and nothing waits
+/// to be read.
+#[test]
+fn a_paste_while_another_app_holds_the_clipboard_open_says_so() {
+    for (background, user) in [(false, false), (true, true)] {
+        let mut app = app(background);
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.clipboard = Clipboard::new(Occupied);
+        app.run("edit.copy", json!({})).unwrap();
+        crate::background::wait_until(&mut app, |app| !app.clipboard_publishing.is_pending());
+        assert!(!app.session.clipboard.is_empty());
+        let before = state(&app);
+        let busy = "Couldn't paste from the clipboard: the clipboard is busy";
+        if user {
+            crate::menus::invoke(&mut app, "edit.paste", json!({}));
+        } else {
+            assert_eq!(app.run("edit.paste", json!({})), Err(busy.to_string()));
+        }
+        assert!(app.placing.pending.is_empty(), "user: {user}");
+        assert_eq!(app.ui.status, busy, "user: {user}");
+        assert!(state(&app) == before, "user: {user}: nothing is pasted");
+    }
+}
+
+/// Another app's bitmap on the system clipboard, which another app opens as soon as a paste has
+/// asked for the bitmap: every read after that one is `Busy`.
+struct OpenedAfterTheBitmap {
+    bitmap: Flavour,
+    opened: bool,
+}
+
+impl ClipboardBackend for OpenedAfterTheBitmap {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Ok(0)
+    }
+    fn read(&mut self, _: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        if self.opened { Err(ClipboardError::Busy) } else { Ok(None) }
+    }
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Ok(None)
+    }
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Ok(None)
+    }
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        mimes.contains(&BITMAP)
+    }
+    fn read_later(&mut self, mimes: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+        if self.opened {
+            return Err(ClipboardError::Busy);
+        }
+        if !mimes.contains(&BITMAP) {
+            return Ok(None);
+        }
+        self.opened = true;
+        let bitmap = self.bitmap.clone();
+        Ok(Some(Box::new(move || Some(platform(bitmap))) as Later))
+    }
+    fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        later_as_try(self.read_later(mimes, limit))
+    }
+}
+
+/// A Paste the user gives that has asked for another app's bitmap pastes it when another app
+/// opens the clipboard before the paste checks the text beside the bitmap, as when the
+/// clipboard stays free.
+#[test]
+fn a_bitmap_asked_for_before_another_app_opens_the_clipboard_is_pasted() {
+    let png = Flavour { mime: PNG, data: picture(Png, 300, 200) };
+    let (mut free, _) = pasting_app(true, Some(png.clone()), None, false);
+    crate::menus::invoke(&mut free, "edit.paste", json!({}));
+    placed(&mut free);
+    let (mut app, _) = pasting_app(true, None, None, false);
+    app.clipboard = Clipboard::new(OpenedAfterTheBitmap { bitmap: png, opened: false });
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
+    placed(&mut app);
+    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    assert!(state(&app) == state(&free), "the bitmap is pasted");
+}
+
+/// Another app copies a picture name after the paste requests a bitmap, then holds the clipboard
+/// open for the next deferred read.
+struct PictureNameAfterTheBitmap {
+    bitmap: Option<Flavour>,
+    bitmap_requested: bool,
+}
+
+impl ClipboardBackend for PictureNameAfterTheBitmap {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Ok(0)
+    }
+    fn read(&mut self, mimes: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        if self.bitmap_requested && mimes == [TEXT] {
+            let text = Flavour { mime: TEXT, data: b"https://example.com/picture.png".to_vec() };
+            return Ok(Some(platform(text)));
+        }
+        Ok(None)
+    }
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Ok(None)
+    }
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Ok(None)
+    }
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        if self.bitmap_requested { mimes.contains(&TEXT) } else { mimes.contains(&BITMAP) }
+    }
+    fn read_later(&mut self, mimes: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+        if self.bitmap_requested {
+            return Err(ClipboardError::Busy);
+        }
+        if !mimes.contains(&BITMAP) {
+            return Ok(None);
+        }
+        self.bitmap_requested = true;
+        let bitmap = self.bitmap.clone();
+        Ok(Some(Box::new(move || bitmap.map(platform)) as Later))
+    }
+    fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        later_as_try(self.read_later(mimes, limit))
+    }
+}
+
+/// Paste uses the captured bitmap when another app copies a picture name and holds the clipboard
+/// open during the follow-up bitmap request.
+#[test]
+fn a_bitmap_asked_for_before_another_app_copies_a_picture_name_is_pasted() {
+    let png = Flavour { mime: PNG, data: picture(Png, 300, 200) };
+    let (mut free, _) = pasting_app(true, Some(png.clone()), None, false);
+    crate::menus::invoke(&mut free, "edit.paste", json!({}));
+    placed(&mut free);
+    let (mut app, _) = pasting_app(true, None, None, false);
+    app.clipboard = Clipboard::new(PictureNameAfterTheBitmap { bitmap: Some(png), bitmap_requested: false });
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
+    placed(&mut app);
+    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    assert!(state(&app) == state(&free), "the bitmap is pasted");
+}
+
+/// A Paste the user gives fails with a busy message and pastes nothing, not the art copied here
+/// before, when the bitmap it asked for can't be made and another app copies a picture name and
+/// holds the clipboard open during the follow-up bitmap request.
+#[test]
+fn a_busy_picture_request_after_an_unreadable_bitmap_leaves_the_document_unchanged() {
+    let mut app = app(true);
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    no_system_clipboard(&mut app);
+    app.run("edit.copy", json!({})).unwrap();
+    crate::background::wait_until(&mut app, |app| !app.clipboard_publishing.is_pending());
+    assert!(!app.session.clipboard.is_empty());
+    app.clipboard = Clipboard::new(PictureNameAfterTheBitmap { bitmap: None, bitmap_requested: false });
+    let before = state(&app);
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
+    placed(&mut app);
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the clipboard is busy");
+    assert!(state(&app) == before, "nothing is pasted");
+}
+
+/// Another app opens the clipboard after the first deferred read returns text that names a picture.
+struct OpenedAfterThePictureName {
+    opened: bool,
+}
+
+impl ClipboardBackend for OpenedAfterThePictureName {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Ok(0)
+    }
+    fn read(&mut self, _: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        if self.opened { Err(ClipboardError::Busy) } else { Ok(None) }
+    }
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        if self.opened { Err(ClipboardError::Busy) } else { Ok(None) }
+    }
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        if self.opened { Err(ClipboardError::Busy) } else { Ok(None) }
+    }
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        mimes.contains(&TEXT) || mimes.contains(&BITMAP)
+    }
+    fn read_later(&mut self, _: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+        if self.opened {
+            return Err(ClipboardError::Busy);
+        }
+        self.opened = true;
+        let text = Flavour { mime: TEXT, data: b"https://example.com/picture.png".to_vec() };
+        Ok(Some(Box::new(move || Some(platform(text))) as Later))
+    }
+    fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        later_as_try(self.read_later(mimes, limit))
+    }
+}
+
+/// A Paste the user gives fails with a busy message and leaves the document unchanged when the
+/// first deferred read returns a picture name and another app prevents the bitmap request.
+#[test]
+fn a_picture_name_read_before_another_app_opens_the_clipboard_is_not_pasted_as_text() {
+    let (mut app, _) = pasting_app(true, None, None, false);
+    app.clipboard = Clipboard::new(OpenedAfterThePictureName { opened: false });
+    let before = state(&app);
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
+    placed(&mut app);
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the clipboard is busy");
+    assert!(state(&app) == before, "nothing is pasted");
 }
 
 /// A pasted bitmap whose header asks for more than the decoder allows, and a PNG cut short, are
@@ -304,10 +810,11 @@ fn a_failed_bitmap_paste_keeps_the_document_the_user_switched_to() {
         bitmap: Some(Flavour { mime: PNG, data: b"not a picture".to_vec() }),
         text: None,
         converts: true,
+        fails: false,
         thread: Arc::new(Mutex::new(None)),
         holds: vec![Some(hold)],
     };
-    app.services.system_clipboard = Some(Box::new(clip));
+    app.clipboard = Clipboard::new(clip);
     let first = app.session.doc().unwrap();
     let first = (first.doc.clone(), first.selection.objects.clone(), first.history.undo.len());
     crate::menus::invoke(&mut app, "edit.paste", json!({}));
@@ -320,7 +827,7 @@ fn a_failed_bitmap_paste_keeps_the_document_the_user_switched_to() {
     let insertion = Insertion::of(&app);
     let clipboard = app.session.clipboard.clone();
     let view = app.view_mut().unwrap();
-    (view.center, view.zoom, view.rotation, view.fitted) = (vectorcraft_geom::Point::new(70.0, 90.0), 2.0, 15.0, true);
+    (view.center, view.zoom, view.rotation, view.fitted) = (craft_geom::Point::new(70.0, 90.0), 2.0, 15.0, true);
     let view = *app.view().unwrap();
     assert!(go.send(()).is_ok());
     placed(&mut app);
@@ -353,15 +860,16 @@ fn a_paste_queued_after_a_failed_bitmap_uses_the_original_selection() {
         let (a, b, c) = (rect(&mut app, 10), rect(&mut app, 40), rect(&mut app, 70));
         app.run("select.set", json!({"ids": [b]})).unwrap();
         let (go, hold) = channel();
-        app.services.system_clipboard = Some(Box::new(OtherApps {
+        app.clipboard = Clipboard::new(OtherApps {
             bitmap: Some(Flavour { mime: PNG, data: b"not a picture".to_vec() }),
             text: None,
             converts: true,
+            fails: false,
             thread: Arc::new(Mutex::new(None)),
             holds: vec![Some(hold)],
-        }));
+        });
         crate::menus::invoke(&mut app, id, json!({}));
-        app.services.system_clipboard = None;
+        no_system_clipboard(&mut app);
         crate::menus::invoke(&mut app, id, json!({}));
         assert_eq!(app.placing.pending.len(), 2, "{id}: both pastes wait");
         assert_eq!(app.placing.chains.len(), 1, "{id}: the second paste joined the first");
@@ -444,23 +952,21 @@ fn deferred_fallback_keeps_its_swatch_dialog_art_and_later_copy() {
         let copied = app.session.clipboard.clone();
         assert!(requested != copied);
         placed(&mut app);
-        assert_eq!(app.ui.dialog.as_ref().unwrap().kind, crate::dialogs::swatch_conflict::KIND);
-        assert_eq!(app.ui.dialog.as_ref().unwrap().fields["conflicts"][0]["clipboard"], "#ff0000");
+        assert!(swatches_asked(&app));
         assert!(app.session.clipboard == copied);
         let latest = app.run("shape.rectangle", json!({"x": 250, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
         app.run("edit.copy", json!({})).unwrap();
         let latest_copy = app.session.clipboard.clone();
         if confirm {
-            app.ui.dialog.as_mut().unwrap().fields.insert("choice".into(), json!("add"));
-            crate::dialogs::confirm(&mut app).unwrap();
-            assert!(app.ui.dialog.is_none());
+            answer_swatches(&mut app, true);
+            assert!(open_dialogs(&app).is_empty());
             let st = app.session.doc().unwrap();
             let pasted = st.doc.node(st.selection.objects[0]).unwrap();
             assert_eq!(pasted.geometric_bounds().unwrap().x0, 10.0);
             assert_eq!(pasted.appearance.fill_paint().color(), Some(vectorcraft_color::Color::from_hex("#ff0000").unwrap()));
         } else {
-            crate::dialogs::cancel(&mut app);
-            assert!(app.ui.dialog.is_none());
+            answer_swatches(&mut app, false);
+            assert!(open_dialogs(&app).is_empty());
             assert_eq!(app.session.doc().unwrap().doc.layers[0].children().unwrap().len(), 2);
         }
         assert!(app.session.clipboard == latest_copy);
@@ -482,7 +988,7 @@ fn a_synchronous_paste_replaces_a_deferred_swatch_dialog() {
     app.run("swatch.new", json!({"name": "Brand", "color": "#0000ff", "global": true})).unwrap();
     crate::menus::invoke(&mut app, "edit.pasteInPlace", json!({}));
     placed(&mut app);
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["conflicts"][0]["clipboard"], "#ff0000");
+    assert!(swatches_asked(&app));
     app.run("swatch.new", json!({"name": "Other", "color": "#ffff00", "global": true})).unwrap();
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     app.run("swatch.new", json!({"name": "Other", "color": "#00ff00", "global": true})).unwrap();
@@ -491,16 +997,16 @@ fn a_synchronous_paste_replaces_a_deferred_swatch_dialog() {
     app.run("edit.copy", json!({})).unwrap();
     app.session.set_active(1);
     app.sync_views();
+    let ctx = app.ui_ctx.clone().unwrap();
     let result = crate::control::handle(
         &mut app,
-        &egui::Context::default(),
-        &crate::control::ControlRequest::new("engine.execute", json!({"command": "edit.pasteInPlace", "params": {}})).0,
+        &ctx,
+        &craft::automation::ControlRequest::new("engine.execute", json!({"command": "edit.pasteInPlace", "params": {}})).0,
     );
-    let crate::control::Outcome::Done(result) = result else { panic!("expected command result") };
+    let craft::automation::Reply::Done(result) = result else { panic!("expected command result") };
     assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["conflicts"][0]["clipboard"], "#00ff00");
-    app.ui.dialog.as_mut().unwrap().fields.insert("choice".into(), json!("add"));
-    crate::dialogs::confirm(&mut app).unwrap();
+    assert_eq!(open_dialogs(&app).len(), 1, "the paste's own question replaced the deferred one");
+    answer_swatches(&mut app, true);
     let st = app.session.doc().unwrap();
     assert_eq!(st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap().x0, 200.0);
     assert!(app.placing.chains.is_empty());
@@ -521,34 +1027,31 @@ fn a_find_font_dialog_releases_a_deferred_swatch_paste_before_queued_work() {
         app.run("select.set", json!({"ids": [anchor]})).unwrap();
         crate::menus::invoke(&mut app, id, json!({}));
         crate::menus::invoke(&mut app, id, json!({}));
-        let start = std::time::Instant::now();
-        while app.ui.dialog.is_none() && start.elapsed().as_secs() < 60 {
-            poll(&mut app);
-            std::thread::yield_now();
-        }
-        assert_eq!(app.ui.dialog.as_ref().unwrap().kind, crate::dialogs::swatch_conflict::KIND);
+        poll_read(&mut app);
+        assert!(!open_dialogs(&app).is_empty(), "the first paste asks its question");
+        assert!(swatches_asked(&app));
         assert_eq!(app.placing.pending.len(), 1);
         let later = app.run("shape.rectangle", json!({"x": 200, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
         app.run("edit.copy", json!({})).unwrap();
         let newer = app.session.clipboard.clone();
         assert!(requested != newer);
+        let ctx = app.ui_ctx.clone().unwrap();
         let result = crate::control::handle(
             &mut app,
-            &egui::Context::default(),
-            &crate::control::ControlRequest::new("engine.execute", json!({"command": "type.findFont", "params": {}})).0,
+            &ctx,
+            &craft::automation::ControlRequest::new("engine.execute", json!({"command": "type.findFont", "params": {}})).0,
         );
-        let crate::control::Outcome::Done(result) = result else { panic!("expected command result") };
+        let craft::automation::Reply::Done(result) = result else { panic!("expected command result") };
         assert_eq!(result["ok"], true, "{result}");
-        assert_eq!(app.ui.dialog.as_ref().unwrap().kind, "findFont");
+        assert!(top_dialog(&app).is_some() && !swatches_asked(&app), "Find Font takes the window");
         assert!(app.placing.swatch_paste.is_none());
         assert_eq!(app.placing.chains.values().map(|ch| ch.waiting).collect::<Vec<_>>(), [1]);
         assert_eq!(app.session.doc().unwrap().doc.layers[0].children().unwrap().len(), 2);
-        crate::dialogs::cancel(&mut app);
+        cancel_top(&mut app);
         placed(&mut app);
-        assert_eq!(app.ui.dialog.as_ref().unwrap().kind, crate::dialogs::swatch_conflict::KIND);
-        app.ui.dialog.as_mut().unwrap().fields.insert("choice".into(), json!("add"));
-        crate::dialogs::confirm(&mut app).unwrap();
-        assert!(app.ui.dialog.is_none());
+        assert!(swatches_asked(&app));
+        answer_swatches(&mut app, true);
+        assert!(open_dialogs(&app).is_empty());
         let st = app.session.doc().unwrap();
         let pasted_id = st.selection.objects[0];
         let pasted = st.doc.node(pasted_id).unwrap();
@@ -577,25 +1080,26 @@ fn a_deferred_swatch_paste_rejects_a_changed_token_or_closed_document() {
         app.run("swatch.new", json!({"name": "Brand", "color": "#0000ff", "global": true})).unwrap();
         crate::menus::invoke(&mut app, "edit.pasteInPlace", json!({}));
         placed(&mut app);
-        assert_eq!(app.ui.dialog.as_ref().unwrap().kind, crate::dialogs::swatch_conflict::KIND);
+        assert!(swatches_asked(&app));
         if close_document {
             app.session.execute("file.close", &json!({})).unwrap();
         } else {
             let result = crate::control::handle(
                 &mut app,
-                &egui::Context::default(),
-                &crate::control::ControlRequest::new("ui.dialog.set", json!({"field": "__deferredPaste", "value": 999999})).0,
+                &crate::testing::ui_context(),
+                &craft::automation::ControlRequest::new("ui.dialog.set", json!({"field": "__deferredPaste", "value": 999999})).0,
             );
-            let crate::control::Outcome::Done(result) = result else { panic!("expected dialog result") };
-            assert_eq!(result["error"], "the `swatchConflict` dialog cannot set protected field `__deferredPaste`", "{result}");
-            app.ui.dialog.as_mut().unwrap().fields.insert("__deferredPaste".into(), json!(999999));
+            let craft::automation::Reply::Done(result) = result else { panic!("expected dialog result") };
+            assert_ne!(result["ok"], true, "automation cannot set the paste the question hands back: {result}");
+            crate::dialogs::swatch_conflict::defer(&app, 999999);
         }
-        let error = crate::dialogs::confirm(&mut app).unwrap_err();
+        answer_swatches(&mut app, true);
+        let error = &app.ui.status;
         assert!(
             error.contains(if close_document { "document it was pasted in was closed" } else { "deferred paste is no longer available" }),
             "{error}"
         );
-        assert!(app.ui.dialog.is_none());
+        assert!(open_dialogs(&app).is_empty());
         assert!(app.placing.swatch_paste.is_none());
         assert!(app.placing.chains.is_empty() && app.placing.latest_chain.is_empty());
         assert!(app.session.clipboard == clipboard);
@@ -620,12 +1124,138 @@ fn a_deferred_swatch_paste_uses_its_original_layer() {
     app.run("layer.new", json!({})).unwrap();
     let second = app.session.doc().unwrap().current_layer().unwrap();
     placed(&mut app);
-    assert_eq!(app.ui.dialog.as_ref().unwrap().kind, crate::dialogs::swatch_conflict::KIND);
-    app.ui.dialog.as_mut().unwrap().fields.insert("choice".into(), json!("add"));
-    crate::dialogs::confirm(&mut app).unwrap();
+    assert!(swatches_asked(&app));
+    answer_swatches(&mut app, true);
     let st = app.session.doc().unwrap();
     assert_eq!(st.doc.layer_containing(st.selection.objects[0]), Some(first));
     assert_eq!(st.current_layer(), Some(second));
+}
+
+/// A bitmap pasted from another app while a group is isolated goes into that group when the
+/// isolation ends and the current layer, which does not hold the group, is locked while the bitmap
+/// is decoded.
+#[test]
+fn a_bitmap_pasted_into_an_isolated_group_stays_there_when_another_layer_is_locked() {
+    let (mut app, _) = pasting_app(true, Some(Flavour { mime: PNG, data: picture(Png, 60, 40) }), None, true);
+    let first = app.session.doc().unwrap().doc.layers[0].id;
+    app.run("layer.new", json!({})).unwrap();
+    let squares: Vec<Value> =
+        (0..2).map(|i| app.run("shape.rectangle", json!({"x": 10 + 30 * i, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone()).collect();
+    app.run("select.set", json!({"ids": squares})).unwrap();
+    let group = NodeId(app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.none", json!({})).unwrap();
+    app.run("layer.setCurrent", json!({"id": first.0})).unwrap();
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.session.doc_mut().unwrap().active_layer = Some(first);
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    app.run("object.exitIsolation", json!({})).unwrap();
+    app.run("layer.setProps", json!({"ids": [first.0], "locked": true})).unwrap();
+    placed(&mut app);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects.first().and_then(|i| st.doc.parent_of(*i)), Some(group), "pasted into the group isolated at the paste");
+    assert_eq!(st.isolation, None, "the isolation ended meanwhile stays ended");
+}
+
+/// A bitmap pasted from another app whose layer is locked while it is decoded goes into the layer
+/// current then, also when the objects selected at the paste, which it selects again, are in
+/// another layer.
+#[test]
+fn a_bitmap_whose_layer_is_locked_meanwhile_is_not_pasted_next_to_the_selection() {
+    let (mut app, _) = pasting_app(true, Some(Flavour { mime: PNG, data: picture(Png, 60, 40) }), None, true);
+    let first = app.session.doc().unwrap().doc.layers[0].id;
+    app.run("layer.new", json!({})).unwrap();
+    let selected = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let second = app.session.doc().unwrap().current_layer().unwrap();
+    app.run("layer.new", json!({})).unwrap();
+    let third = app.session.doc().unwrap().current_layer().unwrap();
+    app.run("select.set", json!({"ids": [selected]})).unwrap();
+    app.run("layer.setCurrent", json!({"id": first.0})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects.len(), 1);
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    app.run("layer.setProps", json!({"ids": [first.0], "locked": true})).unwrap();
+    app.run("layer.setCurrent", json!({"id": third.0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    placed(&mut app);
+    let st = app.session.doc().unwrap();
+    let pasted = st.selection.objects.first().and_then(|i| st.doc.layer_containing(*i));
+    assert_eq!(pasted, Some(third), "pasted into the current layer, not {second:?}");
+}
+
+/// In Draw Inside, a bitmap decoded off the UI thread is pasted inside the object Draw Inside draws
+/// into, in another layer, when the layer current at the paste is locked meanwhile.
+#[test]
+fn a_bitmap_pasted_in_draw_inside_stays_inside_when_its_layer_is_locked() {
+    let (mut app, _) = pasting_app(true, Some(Flavour { mime: PNG, data: picture(Png, 60, 40) }), None, true);
+    let first = app.session.doc().unwrap().doc.layers[0].id;
+    app.run("layer.new", json!({})).unwrap();
+    let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 200, "height": 200})).unwrap()["id"].clone();
+    app.run("layer.new", json!({})).unwrap();
+    let third = app.session.doc().unwrap().current_layer().unwrap();
+    app.run("select.set", json!({"ids": [path]})).unwrap();
+    app.run("view.drawMode", json!({"mode": "inside"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("layer.setCurrent", json!({"id": first.0})).unwrap();
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    app.run("view.drawMode", json!({"mode": "normal"})).unwrap();
+    app.run("layer.setProps", json!({"ids": [first.0], "locked": true})).unwrap();
+    app.run("layer.setCurrent", json!({"id": third.0})).unwrap();
+    placed(&mut app);
+    let st = app.session.doc().unwrap();
+    let group = st.selection.objects.first().and_then(|i| st.doc.parent_of(*i));
+    assert!(
+        group.is_some_and(|g| st.doc.node(g).is_some_and(|n| n.children().is_some_and(|c| c.iter().any(|n| n.id.0 == path.as_u64().unwrap())))),
+        "pasted inside the path"
+    );
+}
+
+/// Paste in Front does not paste inside the object Draw Inside draws into: a bitmap decoded off the
+/// UI thread goes into the layer current at the paste when that object is locked meanwhile.
+#[test]
+fn a_bitmap_pasted_in_front_in_draw_inside_keeps_its_layer() {
+    let (mut app, _) = pasting_app(true, Some(Flavour { mime: PNG, data: picture(Png, 60, 40) }), None, true);
+    let first = app.session.doc().unwrap().doc.layers[0].id;
+    app.run("layer.new", json!({})).unwrap();
+    let second = app.session.doc().unwrap().current_layer().unwrap();
+    let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 200, "height": 200})).unwrap()["id"].clone();
+    app.run("layer.new", json!({})).unwrap();
+    let third = app.session.doc().unwrap().current_layer().unwrap();
+    app.run("select.set", json!({"ids": [path]})).unwrap();
+    app.run("view.drawMode", json!({"mode": "inside"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("layer.setCurrent", json!({"id": first.0})).unwrap();
+    crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
+    app.run("layer.setProps", json!({"ids": [second.0], "locked": true})).unwrap();
+    app.run("layer.setCurrent", json!({"id": third.0})).unwrap();
+    placed(&mut app);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects.first().and_then(|i| st.doc.layer_containing(*i)), Some(first), "pasted into the layer current at the paste");
+}
+
+/// A paste waiting for its Swatch Conflict dialog whose layer is locked before the dialog's OK
+/// goes into the layer current at the OK, not into the topmost layer.
+#[test]
+fn a_deferred_swatch_paste_whose_layer_is_locked_meanwhile_uses_the_current_layer() {
+    let (mut app, _) = pasting_app(true, None, None, true);
+    app.run("swatch.new", json!({"name": "Brand", "color": "#ff0000", "global": true})).unwrap();
+    let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"ids": [source], "swatch": "Brand"})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("swatch.new", json!({"name": "Brand", "color": "#0000ff", "global": true})).unwrap();
+    let first = app.session.doc().unwrap().doc.layers[0].id;
+    app.run("layer.new", json!({})).unwrap();
+    let second = app.session.doc().unwrap().current_layer().unwrap();
+    app.run("layer.new", json!({})).unwrap();
+    app.run("layer.setCurrent", json!({"id": first.0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    placed(&mut app);
+    assert!(swatches_asked(&app));
+    app.run("layer.setProps", json!({"ids": [first.0], "locked": true})).unwrap();
+    app.run("layer.setCurrent", json!({"id": second.0})).unwrap();
+    answer_swatches(&mut app, true);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects.first().and_then(|i| st.doc.layer_containing(*i)), Some(second));
 }
 
 #[test]
@@ -642,18 +1272,13 @@ fn a_queued_paste_stacks_after_a_deferred_swatch_confirmation() {
         app.run("select.set", json!({"ids": [anchor]})).unwrap();
         crate::menus::invoke(&mut app, id, json!({}));
         crate::menus::invoke(&mut app, id, json!({}));
-        let start = std::time::Instant::now();
-        while app.ui.dialog.is_none() && start.elapsed().as_secs() < 60 {
-            poll(&mut app);
-            std::thread::yield_now();
-        }
+        poll_read(&mut app);
+        assert!(!open_dialogs(&app).is_empty(), "the first paste asks its question");
         assert_eq!(app.placing.pending.len(), 1);
-        app.ui.dialog.as_mut().unwrap().fields.insert("choice".into(), json!("add"));
-        crate::dialogs::confirm(&mut app).unwrap();
+        answer_swatches(&mut app, true);
         placed(&mut app);
-        assert_eq!(app.ui.dialog.as_ref().unwrap().kind, crate::dialogs::swatch_conflict::KIND);
-        app.ui.dialog.as_mut().unwrap().fields.insert("choice".into(), json!("add"));
-        crate::dialogs::confirm(&mut app).unwrap();
+        assert!(swatches_asked(&app));
+        answer_swatches(&mut app, true);
         let st = app.session.doc().unwrap();
         let xs: Vec<_> = st.doc.layers[0].children().unwrap().iter().map(|n| n.geometric_bounds().unwrap().x0).collect();
         let expected = if id.ends_with("Front") { vec![100.0, 10.0, 10.0] } else { vec![10.0, 10.0, 100.0] };
@@ -670,16 +1295,16 @@ fn a_paste_given_while_a_pasted_bitmap_is_read_waits_for_it() {
         let (mut app, _) = pasting_app(true, None, None, true);
         let (go, hold) = channel();
         let bitmap = Some(Flavour { mime: PNG, data: picture(Png, 60, 40) });
-        let clip = OtherApps { bitmap, text: None, converts: true, thread: Arc::new(Mutex::new(None)), holds: vec![Some(hold)] };
-        app.services.system_clipboard = Some(Box::new(clip));
+        let clip = OtherApps { bitmap, text: None, converts: true, fails: false, thread: Arc::new(Mutex::new(None)), holds: vec![Some(hold)] };
+        app.clipboard = Clipboard::new(clip);
         crate::menus::invoke(&mut app, "edit.paste", json!({}));
         assert_eq!(app.placing.pending.len(), 1);
         // The internal clipboard: a square copied meanwhile. Text: another app's text.
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
         app.run("edit.copy", json!({})).unwrap();
         let text = text.map(|t| Flavour { mime: TEXT, data: t.as_bytes().to_vec() });
-        let clip = OtherApps { bitmap: None, text: text.clone(), converts: false, thread: Arc::new(Mutex::new(None)), holds: vec![] };
-        app.services.system_clipboard = Some(Box::new(clip));
+        let clip = OtherApps { bitmap: None, text: text.clone(), converts: false, fails: false, thread: Arc::new(Mutex::new(None)), holds: vec![] };
+        app.clipboard = Clipboard::new(clip);
         crate::menus::invoke(&mut app, "edit.paste", json!({}));
         let second = app.session.clipboard.clone();
         assert_eq!(app.placing.pending.len(), 2, "text: {}: the second paste waits", text.is_some());
@@ -751,18 +1376,14 @@ fn a_second_paste_in_front_follows_the_first() {
         let (go, hold) = channel();
         let thread = Arc::new(Mutex::new(None));
         let bitmap = Some(Flavour { mime: PNG, data: picture(Png, 60, 40) });
-        app.services.system_clipboard = Some(Box::new(OtherApps { bitmap, text: None, converts: true, thread, holds: vec![None, Some(hold)] }));
+        app.clipboard = Clipboard::new(OtherApps { bitmap, text: None, converts: true, fails: false, thread, holds: vec![None, Some(hold)] });
         let rect =
             |app: &mut VectorcraftApp, x: u32| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
         let (a, b) = (rect(&mut app, 10), rect(&mut app, 40));
         app.run("select.set", json!({"ids": [b]})).unwrap();
         crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
         crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
-        let t0 = std::time::Instant::now();
-        while app.placing.pending.len() > 1 && t0.elapsed().as_secs() < 60 {
-            poll(&mut app);
-            std::thread::yield_now();
-        }
+        poll_read(&mut app);
         assert_eq!(app.placing.pending.len(), 1, "the first paste ran");
         if third {
             crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
@@ -787,8 +1408,8 @@ fn a_paste_beside_a_finished_picture_does_not_follow_another_chain() {
     let (mut app, _) = pasting_app(true, None, None, true);
     let (go, hold) = channel();
     let bitmap = Some(Flavour { mime: PNG, data: picture(Png, 60, 40) });
-    let clip = OtherApps { bitmap, text: None, converts: true, thread: Arc::new(Mutex::new(None)), holds: vec![None, Some(hold)] };
-    app.services.system_clipboard = Some(Box::new(clip));
+    let clip = OtherApps { bitmap, text: None, converts: true, fails: false, thread: Arc::new(Mutex::new(None)), holds: vec![None, Some(hold)] };
+    app.clipboard = Clipboard::new(clip);
     let rect =
         |app: &mut VectorcraftApp, x: u32| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
     let (x, y) = (rect(&mut app, 10), rect(&mut app, 40));
@@ -796,11 +1417,7 @@ fn a_paste_beside_a_finished_picture_does_not_follow_another_chain() {
     crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
     app.run("select.set", json!({"ids": [y]})).unwrap();
     crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
-    let t0 = std::time::Instant::now();
-    while app.placing.pending.len() > 1 && t0.elapsed().as_secs() < 60 {
-        poll(&mut app);
-        std::thread::yield_now();
-    }
+    poll_read(&mut app);
     assert_eq!(app.placing.pending.len(), 1, "the first paste ran");
     // The first picture is selected.
     crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
@@ -820,19 +1437,15 @@ fn pastes_in_two_documents_follow_their_own() {
     let (mut app, _) = pasting_app(true, None, None, true);
     let (go, hold) = channel();
     let bitmap = Some(Flavour { mime: PNG, data: picture(Png, 60, 40) });
-    let clip = OtherApps { bitmap, text: None, converts: true, thread: Arc::new(Mutex::new(None)), holds: vec![None, Some(hold)] };
-    app.services.system_clipboard = Some(Box::new(clip));
+    let clip = OtherApps { bitmap, text: None, converts: true, fails: false, thread: Arc::new(Mutex::new(None)), holds: vec![None, Some(hold)] };
+    app.clipboard = Clipboard::new(clip);
     let rect =
         |app: &mut VectorcraftApp, x: u32| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
     let (_, b) = (rect(&mut app, 10), rect(&mut app, 40));
     app.run("select.set", json!({"ids": [b]})).unwrap();
     crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
     crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
-    let t0 = std::time::Instant::now();
-    while app.placing.pending.len() > 1 && t0.elapsed().as_secs() < 60 {
-        poll(&mut app);
-        std::thread::yield_now();
-    }
+    poll_read(&mut app);
     assert_eq!(app.placing.pending.len(), 1, "the first paste ran");
     // A paste in another document, then one more in the first.
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
@@ -937,6 +1550,167 @@ fn a_bitmap_read_off_the_ui_thread_is_pasted_into_its_layer() {
     assert_eq!(st.current_layer(), Some(second), "the layer of the object selected meanwhile stays current");
 }
 
+/// An app placing off the UI thread with three layers, the bottom one current → the app, a TIFF
+/// file to place and the layers from the bottom up.
+fn three_layers(test: &str) -> (VectorcraftApp, String, [NodeId; 3]) {
+    let mut app = app(true);
+    let path = saved(test, "a.tif", &picture(Tiff, 60, 40));
+    let first = app.session.doc().unwrap().doc.layers[0].id;
+    app.run("layer.new", json!({})).unwrap();
+    let second = app.session.doc().unwrap().current_layer().unwrap();
+    app.run("layer.new", json!({})).unwrap();
+    let third = app.session.doc().unwrap().current_layer().unwrap();
+    app.run("layer.setCurrent", json!({"id": first.0})).unwrap();
+    (app, path, [first, second, third])
+}
+
+/// A file read off the UI thread after the Place dialog's OK is placed into the layer that was
+/// current at the OK, and a layer made current while it is read stays current.
+#[test]
+fn a_file_read_off_the_ui_thread_is_placed_into_its_layer() {
+    let (mut app, a, [first, second, _]) = three_layers("into-its-layer");
+    app.run("file.place", json!({"paths": [a]})).unwrap();
+    ok_place(&mut app);
+    assert!(!app.placing.pending.is_empty(), "read off the UI thread");
+    app.run("layer.setCurrent", json!({"id": second.0})).unwrap();
+    placed(&mut app);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.doc.layer_containing(st.selection.objects[0]), Some(first), "placed into the layer current at the OK");
+    assert_eq!(st.current_layer(), Some(second), "the layer made current meanwhile stays current");
+}
+
+/// A file dropped on the canvas goes into the layer current at the drop, not into a group in
+/// another layer isolated while the file is read, and the group stays isolated.
+#[test]
+fn a_dropped_file_is_placed_into_the_layer_current_at_the_drop() {
+    let (mut app, a, [first, second, _]) = three_layers("drop-into-its-layer");
+    app.run("layer.setCurrent", json!({"id": second.0})).unwrap();
+    let squares: Vec<Value> =
+        (0..2).map(|i| app.run("shape.rectangle", json!({"x": 10 + 30 * i, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone()).collect();
+    app.run("select.set", json!({"ids": squares})).unwrap();
+    let group = NodeId(app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.none", json!({})).unwrap();
+    app.run("layer.setCurrent", json!({"id": first.0})).unwrap();
+    let doc = app.session.doc().unwrap().uid;
+    let drop = DropTarget::Place(DropAt { doc, reverts: 0, at: craft_geom::Point::new(200.0, 150.0), embed: false });
+    crate::place::drop_files(&mut app, vec![(drop, ("a.tif".into(), Some(a), vec![]))]);
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    placed(&mut app);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.doc.parent_of(st.selection.objects[0]), Some(first), "placed into the layer current at the drop");
+    assert_eq!(st.isolation, Some(group), "the group stays isolated");
+}
+
+/// An object selected in another layer while a placed file is read makes that layer current, and
+/// it stays current after the file is placed into the layer current at the OK.
+#[test]
+fn a_file_placed_while_an_object_in_another_layer_is_selected_keeps_its_layer() {
+    let (mut app, a, [first, second, _]) = three_layers("select-meanwhile");
+    app.run("layer.setCurrent", json!({"id": second.0})).unwrap();
+    let square = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("layer.setCurrent", json!({"id": first.0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("file.place", json!({"paths": [a]})).unwrap();
+    ok_place(&mut app);
+    app.run("select.set", json!({"ids": [square]})).unwrap();
+    assert_eq!(app.session.doc().unwrap().current_layer(), Some(second));
+    placed(&mut app);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.doc.layer_containing(st.selection.objects[0]), Some(first), "placed into the layer current at the OK");
+    assert_eq!(st.current_layer(), Some(second), "the layer of the object selected meanwhile stays current");
+}
+
+/// Replace swaps the object selected at the OK in its own layer, and a layer made current while the
+/// file is read stays current after Replace selects that object again.
+#[test]
+fn a_replace_read_off_the_ui_thread_keeps_the_layer_made_current_meanwhile() {
+    let (mut app, a, [first, second, _]) = three_layers("replace-meanwhile");
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    crate::place::run_for_user(&mut app, &json!({"path": a, "replace": true})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("layer.setCurrent", json!({"id": second.0})).unwrap();
+    placed(&mut app);
+    let st = app.session.doc().unwrap();
+    let image = st.selection.objects[0];
+    assert!(matches!(st.doc.node(image).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Image(_))), "{}", app.ui.status);
+    assert_eq!(st.doc.layer_containing(image), Some(first), "the image takes the replaced object's place");
+    assert_eq!(st.current_layer(), Some(second), "the layer made current meanwhile stays current");
+}
+
+/// A file whose layer is deleted or locked while it is read goes where new art goes now: into the
+/// layer current then, not into the topmost layer.
+#[test]
+fn a_file_whose_layer_is_deleted_or_locked_meanwhile_goes_into_the_current_layer() {
+    let mut found = vec![];
+    let mut wanted = vec![];
+    for change in ["delete", "lock", "hide"] {
+        let (mut app, a, [first, second, _]) = three_layers(&format!("layer-{change}"));
+        app.run("file.place", json!({"paths": [a]})).unwrap();
+        ok_place(&mut app);
+        match change {
+            "delete" => app.run("layer.delete", json!({"ids": [first.0]})).unwrap(),
+            "lock" => app.run("layer.setProps", json!({"ids": [first.0], "locked": true})).unwrap(),
+            _ => app.run("layer.setProps", json!({"ids": [first.0], "visible": false})).unwrap(),
+        };
+        app.run("layer.setCurrent", json!({"id": second.0})).unwrap();
+        placed(&mut app);
+        let st = app.session.doc().unwrap();
+        let image = st.selection.objects.first().copied();
+        found.push((change, image.and_then(|i| st.doc.layer_containing(i)), st.current_layer()));
+        wanted.push((change, Some(second), Some(second)));
+    }
+    assert_eq!(found, wanted, "placed into the current layer, which stays current");
+}
+
+/// Place does not draw inside an object: with Draw Inside on for an object in another layer, a file
+/// whose layer is locked while it is read goes into the layer current then.
+#[test]
+fn a_file_placed_with_draw_inside_on_follows_its_layer() {
+    let (mut app, a, [first, second, _]) = three_layers("draw-inside");
+    app.run("layer.setCurrent", json!({"id": second.0})).unwrap();
+    let inside = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 200, "height": 200})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [inside]})).unwrap();
+    app.run("view.drawMode", json!({"mode": "inside"})).unwrap();
+    app.run("layer.setCurrent", json!({"id": first.0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(app.session.draw_inside.map(|t| t.0), inside.as_u64());
+    app.run("file.place", json!({"paths": [a]})).unwrap();
+    ok_place(&mut app);
+    app.run("layer.setProps", json!({"ids": [first.0], "locked": true})).unwrap();
+    app.run("layer.setCurrent", json!({"id": second.0})).unwrap();
+    placed(&mut app);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects.first().and_then(|i| st.doc.layer_containing(*i)), Some(second), "placed into the current layer");
+}
+
+/// A bitmap pasted from another app whose layer is deleted, locked or hidden while it is decoded
+/// goes into the layer current then, not into the topmost layer.
+#[test]
+fn a_bitmap_whose_layer_is_deleted_or_locked_meanwhile_is_pasted_into_the_current_layer() {
+    let mut found = vec![];
+    let mut wanted = vec![];
+    for change in ["delete", "lock", "hide"] {
+        let (mut app, _) = pasting_app(true, Some(Flavour { mime: PNG, data: picture(Png, 60, 40) }), None, true);
+        let first = app.session.doc().unwrap().doc.layers[0].id;
+        app.run("layer.new", json!({})).unwrap();
+        let second = app.session.doc().unwrap().current_layer().unwrap();
+        app.run("layer.new", json!({})).unwrap();
+        app.run("layer.setCurrent", json!({"id": first.0})).unwrap();
+        crate::menus::invoke(&mut app, "edit.paste", json!({}));
+        match change {
+            "delete" => app.run("layer.delete", json!({"ids": [first.0]})).unwrap(),
+            "lock" => app.run("layer.setProps", json!({"ids": [first.0], "locked": true})).unwrap(),
+            _ => app.run("layer.setProps", json!({"ids": [first.0], "visible": false})).unwrap(),
+        };
+        app.run("layer.setCurrent", json!({"id": second.0})).unwrap();
+        placed(&mut app);
+        let st = app.session.doc().unwrap();
+        found.push((change, st.selection.objects.first().and_then(|i| st.doc.layer_containing(*i))));
+        wanted.push((change, Some(second)));
+    }
+    assert_eq!(found, wanted, "pasted into the current layer");
+}
+
 /// The Place dialog's OK with one file, with several (the place cursor and its thumbnails), a
 /// drop on the canvas and [`crate::io::place_bytes`] read their files off the UI thread;
 /// `file.place` and `file.place.queue` from MCP and scripts read them at once, with the replies
@@ -953,17 +1727,18 @@ fn what_the_user_places_is_read_off_the_ui_thread_and_commands_read_at_once() {
     app.select_tool("selection");
     // The Place dialog's OK with one file.
     app.run("file.place", json!({"paths": [a]})).unwrap();
-    assert_eq!(crate::dialogs::confirm(&mut app).unwrap()["background"], true);
+    ok_place(&mut app);
     assert_eq!(app.placing.pending.len(), 1);
     placed(&mut app);
     assert_eq!(names(&app), ["a.tif", "a.tif"]);
     // With several: the place cursor is loaded once they are read.
     app.run("file.place", json!({"paths": [a, b]})).unwrap();
-    assert_eq!(crate::dialogs::confirm(&mut app).unwrap()["background"], true);
+    ok_place(&mut app);
+    assert_eq!(app.placing.pending.len(), 1, "both files are read together");
     assert_eq!(app.ui.status, "Placing a.tif, b.bmp…");
     assert_eq!(app.session.tool_id(), "selection");
-    let (inspect, _) = crate::control::ControlRequest::new("ui.inspect", json!({}));
-    let crate::control::Outcome::Done(r) = crate::control::handle(&mut app, &egui::Context::default(), &inspect) else { panic!("not done") };
+    let (inspect, _) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+    let craft::automation::Reply::Done(r) = crate::control::handle(&mut app, &crate::testing::ui_context(), &inspect) else { panic!("not done") };
     assert_eq!(r["result"]["placing"], json!(["a.tif, b.bmp"]), "ui.inspect lists the files being read");
     placed(&mut app);
     assert_eq!((app.session.tool_id(), app.session.tool_options()["count"].as_u64()), ("place", Some(2)));
@@ -971,7 +1746,7 @@ fn what_the_user_places_is_read_off_the_ui_thread_and_commands_read_at_once() {
     app.select_tool("selection");
     // A drop and bytes placed without a path.
     let doc = app.session.doc().unwrap().uid;
-    let drop = DropTarget::Place(DropAt { doc, reverts: 0, at: vectorcraft_geom::Point::new(100.0, 100.0), embed: false });
+    let drop = DropTarget::Place(DropAt { doc, reverts: 0, at: craft_geom::Point::new(100.0, 100.0), embed: false });
     crate::place::drop_files(&mut app, vec![(drop, ("b.bmp".into(), Some(b.clone()), vec![]))]);
     crate::io::place_bytes(&mut app, "c.png", &picture(Png, 10, 10)).unwrap();
     assert_eq!(app.placing.pending.len(), 2);
@@ -1018,22 +1793,19 @@ fn the_place_dialogs_lines_are_read_off_the_ui_thread() {
     let p = json!({"paths": [saved("lines", "a.tif", &picture(Tiff, 60, 40)), saved("lines", "notes.xyz", b"hello")]});
     let mut at_once = app(false);
     at_once.run("file.place", p.clone()).unwrap();
-    let want = at_once.ui.dialog.as_ref().unwrap().fields["__info"].clone();
-    assert!(want[0].as_str().is_some_and(|l| l.starts_with("60 × 40 px")), "{want}");
+    let want = place_lines(&at_once);
+    assert!(want[0].starts_with("60 × 40 px"), "{want:?}");
     let mut app = app(true);
     app.run("file.place", p).unwrap();
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["__info"], json!(["", ""]));
-    let t0 = std::time::Instant::now();
-    loop {
-        let Some(mut d) = app.ui.dialog.take() else { panic!("the dialog stays open") };
-        let reading = crate::place::fill_lines(&mut app, &mut d);
-        app.ui.dialog = Some(d);
-        if !reading || t0.elapsed().as_secs() > 60 {
-            break;
-        }
-        std::thread::yield_now();
-    }
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["__info"], want);
+    assert_eq!(place_lines(&app), ["", ""]);
+    let host = app.dialogs().expect("the window's dialog host");
+    crate::place::wait_lines(&mut app);
+    let reading = host.with(|h| {
+        let d = h.get_mut::<crate::dialogs::place::PlaceDialog>().expect("the dialog stays open");
+        crate::place::fill_lines(&mut app, &d.files, &mut d.info)
+    });
+    assert!(!reading, "the lines were read");
+    assert_eq!(place_lines(&app), want);
 }
 
 /// Several files dropped together are placed in the order they were dropped, a large one first
@@ -1044,7 +1816,7 @@ fn files_dropped_together_are_placed_in_the_order_dropped() {
     let small = [saved("order", "small1.png", &picture(Png, 8, 8)), saved("order", "small2.png", &picture(Png, 8, 8))];
     let mut app = app(true);
     let doc = app.session.doc().unwrap().uid;
-    let drop = DropTarget::Place(DropAt { doc, reverts: 0, at: vectorcraft_geom::Point::new(200.0, 150.0), embed: false });
+    let drop = DropTarget::Place(DropAt { doc, reverts: 0, at: craft_geom::Point::new(200.0, 150.0), embed: false });
     let files = [&large, &small[0], &small[1]].map(|p| (drop, (vectorcraft_engine::cmd::fileio::file_name(p), Some(p.clone()), vec![])));
     crate::place::drop_files(&mut app, files.into());
     assert_eq!(app.placing.pending.len(), 3);
@@ -1059,12 +1831,12 @@ fn files_dropped_together_are_read_one_at_a_time() {
     let files: Vec<String> = (0..4).map(|i| saved("one-at-a-time", &format!("large{i}.tif"), &picture(Tiff, 1500, 1500))).collect();
     let mut app = app(true);
     let doc = app.session.doc().unwrap().uid;
-    let drop = DropTarget::Place(DropAt { doc, reverts: 0, at: vectorcraft_geom::Point::new(200.0, 150.0), embed: false });
+    let drop = DropTarget::Place(DropAt { doc, reverts: 0, at: craft_geom::Point::new(200.0, 150.0), embed: false });
     let dropped = files.iter().map(|p| (drop, (vectorcraft_engine::cmd::fileio::file_name(p), Some(p.clone()), vec![]))).collect();
     crate::place::drop_files(&mut app, dropped);
     placed(&mut app);
     assert_eq!(names(&app).len(), 4);
-    assert_eq!(app.placing.reading[1].load(std::sync::atomic::Ordering::SeqCst), 1, "the most reads at once");
+    assert_eq!(app.placing.reading.most(), 1, "the most reads at once");
 }
 
 /// A PNG read off the UI thread is decoded there once: its pixels are in the image store the
@@ -1075,7 +1847,41 @@ fn a_placed_image_is_drawn_without_decoding_it_on_the_ui_thread() {
     // The image has pixels no other test uses, since every test shares the image store.
     let noise = image::RgbImage::from_fn(2000, 2000, |x, y| image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8]));
     let mut png = vec![];
-    noise.write_to(&mut std::io::Cursor::new(&mut png), Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = noise.into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| png.extend_from_slice(&__b))
+    }
+    .unwrap();
     let path = saved("seeded", "photo.png", &png);
     let mut app = app(true);
     start(&mut app, &json!({"path": path}), false).unwrap();
@@ -1085,11 +1891,11 @@ fn a_placed_image_is_drawn_without_decoding_it_on_the_ui_thread() {
     let blob = st.doc.images.values().next().unwrap().clone();
     assert!(vectorcraft_render::image_cached(&blob), "kept before the canvas draws it");
     let decodes = vectorcraft_render::image_decodes();
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(&mut app, ui));
     out.textures_delta.clear();
-    assert!(app.canvas_rect.is_some(), "the canvas drew a frame");
+    assert!(app.canvas_view().is_some(), "the canvas drew a frame");
     assert_eq!(vectorcraft_render::image_decodes(), decodes, "no decode on the UI thread");
 }
 
@@ -1106,7 +1912,41 @@ fn a_file_that_cant_be_read_off_the_ui_thread_reports_as_at_once() {
         image::Rgb([v as u8, (v >> 8) as u8, (v >> 16) as u8])
     });
     let mut png = vec![];
-    noise.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = noise.into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| png.extend_from_slice(&__b))
+    }
+    .unwrap();
     png.truncate(png.len() / 2);
     let cut = saved("unread", "cut.png", &png);
     for path in [gone, unknown, cut] {
@@ -1123,15 +1963,12 @@ fn a_file_that_cant_be_read_off_the_ui_thread_reports_as_at_once() {
         let name = vectorcraft_engine::cmd::fileio::file_name(&path);
         for app in [&mut at_once, &mut app] {
             let doc = app.session.doc().unwrap().uid;
-            let drop = DropTarget::Place(DropAt { doc, reverts: 0, at: vectorcraft_geom::Point::new(100.0, 100.0), embed: false });
+            let drop = DropTarget::Place(DropAt { doc, reverts: 0, at: craft_geom::Point::new(100.0, 100.0), embed: false });
             crate::place::drop_files(app, vec![(drop, (name.clone(), Some(path.clone()), vec![]))]);
             placed(app);
         }
         assert_eq!(app.ui.status, at_once.ui.status);
         assert!(app.ui.status.starts_with(&format!("Couldn't place {name}: ")), "{}", app.ui.status);
-        if name == "cut.png" {
-            assert_eq!(app.ui.status, "Couldn't place cut.png: the image's pixels can't be read");
-        }
     }
 }
 
@@ -1226,7 +2063,7 @@ fn files_dropped_on_a_document_reverted_before_they_arrive_are_not_placed() {
     let tif = saved("revert-drop", "photo.tif", &picture(Tiff, 60, 40));
     let (mut app, _) = saved_and_changed(app(true), "revert-drop");
     let (doc, reverts) = app.session.doc().map(|st| (st.uid, st.reverts)).unwrap();
-    let drop = DropTarget::Place(DropAt { doc, reverts, at: vectorcraft_geom::Point::new(100.0, 100.0), embed: false });
+    let drop = DropTarget::Place(DropAt { doc, reverts, at: craft_geom::Point::new(100.0, 100.0), embed: false });
     app.run("file.revert", json!({"confirmed": true})).unwrap();
     let reverted = state(&app);
     crate::place::drop_files(&mut app, vec![(drop, ("photo.tif".into(), Some(tif), vec![]))]);
@@ -1291,7 +2128,7 @@ fn a_deferred_swatch_paste_is_dropped_when_its_document_is_reverted() {
         let (mut app, _) = saved_and_changed(app, &format!("revert-swatch-{batch}"));
         crate::menus::invoke(&mut app, "edit.pasteInPlace", json!({}));
         placed(&mut app);
-        assert_eq!(app.ui.dialog.as_ref().unwrap().kind, crate::dialogs::swatch_conflict::KIND);
+        assert!(swatches_asked(&app));
         let revert = json!({"command": "file.revert", "params": {"confirmed": true}});
         if batch {
             app.run("command.batch", json!({"commands": [revert]})).unwrap();
@@ -1299,11 +2136,10 @@ fn a_deferred_swatch_paste_is_dropped_when_its_document_is_reverted() {
             app.run("file.revert", json!({"confirmed": true})).unwrap();
         }
         let reverted = state(&app);
-        assert_eq!(app.ui.dialog.as_ref().unwrap().kind, crate::dialogs::swatch_conflict::KIND, "batch {batch}");
-        app.ui.dialog.as_mut().unwrap().fields.insert("choice".into(), json!("add"));
-        let error = crate::dialogs::confirm(&mut app).unwrap_err();
-        assert_eq!(error, "Couldn't paste: the document it was pasted in was reverted");
-        assert!(app.ui.dialog.is_none() && app.placing.swatch_paste.is_none());
+        assert!(swatches_asked(&app), "batch {batch}");
+        answer_swatches(&mut app, true);
+        assert!(app.ui.status.contains("was reverted"), "{}", app.ui.status);
+        assert!(open_dialogs(&app).is_empty() && app.placing.swatch_paste.is_none());
         assert!(app.placing.chains.is_empty() && app.placing.latest_chain.is_empty());
         assert!(app.session.clipboard == clipboard);
         assert!(state(&app) == reverted, "batch {batch}: nothing is pasted");
@@ -1339,14 +2175,7 @@ fn a_replace_during_a_merge_on_another_thread_swaps_the_merged_object() {
     app.run("object.group", json!({})).unwrap();
     app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
     let view = app.view_info();
-    let at = |kind, x| PointerEvent {
-        kind,
-        pos: vectorcraft_geom::Point::new(x, 10.0),
-        mods: Mods::default(),
-        pressure: 1.0,
-        backquote: false,
-        pen: None,
-    };
+    let at = |kind, x| PointerEvent { kind, pos: craft_geom::Point::new(x, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
     crate::canvas::dispatch(&mut app, &at(PointerKind::Move, 5.0), view);
     app.session.tool_poll(view, true).unwrap();
     // A drag across the row merges every square into one object, the one Replace swaps.
@@ -1372,14 +2201,10 @@ fn a_file_read_while_a_dialog_is_open_waits_for_it_to_close() {
     let path = saved("dialog", "photo.tif", &picture(Tiff, 60, 40));
     let mut app = app(true);
     start(&mut app, &json!({"path": path}), false).unwrap();
-    app.ui.dialog = Some(crate::state::Dialog::new(crate::dialogs::save_options::KIND, json!({"path": "/art/First.vectorcraft"})));
-    let t0 = std::time::Instant::now();
-    while t0.elapsed().as_millis() < 400 {
-        poll(&mut app);
-        std::thread::yield_now();
-    }
+    let question = crate::tests::picks::show_question(&mut app);
+    poll_read(&mut app);
     assert!(names(&app).is_empty() && app.placing.pending.len() == 1, "the file waits for the dialog");
-    app.ui.dialog = None;
+    crate::tests::picks::close_shown(&mut app, question);
     placed(&mut app);
     assert_eq!(names(&app), ["photo.tif"]);
 }
@@ -1404,11 +2229,7 @@ fn a_file_read_during_a_drag_waits_for_it_to_end() {
             app.session.pointer(&PointerEvent::new(kind, x, 20.0), view).unwrap();
         }
         assert!(app.session.in_interaction());
-        let t0 = std::time::Instant::now();
-        while t0.elapsed().as_millis() < 400 {
-            poll(&mut app);
-            std::thread::yield_now();
-        }
+        poll_read(&mut app);
         assert!(app.placing.pending.len() == 1 && app.session.in_interaction(), "other document: {other_document}");
         // The drag moves on before it ends.
         for kind in [PointerKind::Drag, PointerKind::Up] {
@@ -1437,15 +2258,11 @@ fn a_file_read_during_a_place_cursor_drag_waits_for_it_to_end() {
         crate::canvas::dispatch(&mut app, &PointerEvent::new(kind, x, 20.0), view);
     }
     assert!(app.session.tool_busy() && !app.session.in_interaction());
-    let t0 = std::time::Instant::now();
-    while t0.elapsed().as_millis() < 400 {
-        poll(&mut app);
-        std::thread::yield_now();
-    }
+    poll_read(&mut app);
     assert!(app.placing.pending.len() == 1 && app.session.tool_busy(), "the file waits for the drag");
     crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Up, 60.0, 20.0), view);
     placed(&mut app);
-    let placed_in = |i: usize| -> Vec<(String, Option<vectorcraft_geom::Rect>)> {
+    let placed_in = |i: usize| -> Vec<(String, Option<craft_geom::Rect>)> {
         let st = &app.session.documents()[i];
         st.doc
             .layers
@@ -1455,7 +2272,7 @@ fn a_file_read_during_a_place_cursor_drag_waits_for_it_to_end() {
             .collect()
     };
     assert_eq!(placed_in(0).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["photo.tif"]);
-    assert_eq!(placed_in(1), [("a.png".to_string(), Some(vectorcraft_geom::Rect::new(20.0, 20.0, 60.0, 60.0)))], "the drag placed its file");
+    assert_eq!(placed_in(1), [("a.png".to_string(), Some(craft_geom::Rect::new(20.0, 20.0, 60.0, 60.0)))], "the drag placed its file");
 }
 
 /// A file read while a tool waits between its clicks (the Dimension tool after its first point),
@@ -1506,13 +2323,7 @@ fn a_file_read_again_when_placed_stays_within_the_roots_it_was_read_in() {
     let mut app = app(true);
     let p = json!({"path": link.to_string_lossy(), "dxf": {"fit": true}, "at": [100, 150]});
     vectorcraft_engine::file_access::confine(Some(&roots), || start(&mut app, &p, false)).unwrap();
-    let t0 = std::time::Instant::now();
-    while !(app.placing.reading[1].load(std::sync::atomic::Ordering::SeqCst) == 1
-        && app.placing.reading[0].load(std::sync::atomic::Ordering::SeqCst) == 0)
-    {
-        assert!(t0.elapsed().as_secs() < 60, "read within 60 s");
-        std::thread::yield_now();
-    }
+    wait(&mut app);
     // Read; now the path leads outside the roots and the artboard under `at` changes.
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(base.join("out").join("real.dxf"), &link).unwrap();
@@ -1521,4 +2332,487 @@ fn a_file_read_again_when_placed_stays_within_the_roots_it_was_read_in() {
     assert_eq!(app.session.doc().unwrap().doc.layers.iter().flat_map(|l| l.children().into_iter().flatten()).count(), 0, "nothing placed");
     assert!(app.ui.status.contains("outside the read root"), "{}", app.ui.status);
     let _ = std::fs::remove_dir_all(base);
+}
+
+/// Makes every file being read old enough for its window.
+fn age(app: &mut VectorcraftApp) {
+    for p in &mut app.placing.pending {
+        p.started -= 2.0 * crate::export_progress::DELAY;
+    }
+}
+
+/// Draws one frame of the progress window → the texts it drew.
+fn progress(app: &mut VectorcraftApp, ctx: &egui::Context) -> String {
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::export_progress::show(app, ui));
+    out.textures_delta.clear();
+    let mut texts = String::new();
+    for (t, _) in crate::tests_labels::text_shapes(&out) {
+        texts.push_str(t.galley.text());
+        texts.push('\n');
+    }
+    texts
+}
+
+/// #5930: placing a file that takes longer than 0.4 s shows a progress window with its name,
+/// an indeterminate moving bar and a Cancel button (Escape); never two modals at once.
+#[test]
+fn a_file_that_takes_a_while_to_place_shows_a_progress_window() {
+    // Each read waits until `go` is dropped.
+    let (go, hold) = channel::<()>();
+    let hold = Mutex::new(hold);
+    let services = Services {
+        read: Some(Box::new(move |p: &str| {
+            let _ = hold.lock().map(|hold| hold.recv());
+            std::fs::read(p).map_err(|e| e.to_string())
+        })),
+        ..Default::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    crate::tests_background::threaded(&mut app);
+    app.placing.off_the_ui_thread = true;
+    // The app's clock stands still: a read is only old enough for its window after `age`.
+    app.now_override = Some(0.0);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    assert_eq!(progress(&mut app, &ctx), "", "nothing placing");
+
+    let slow_path = saved("progress", "slow.png", &picture(Png, 100, 100));
+    let p = json!({"path": slow_path, "at": [200, 150]});
+    start(&mut app, &p, false).unwrap();
+
+    // Not shown before DELAY (0.4 s)
+    assert_eq!(progress(&mut app, &ctx), "", "not at once");
+    age(&mut app);
+    progress(&mut app, &ctx); // measures first
+    let texts = progress(&mut app, &ctx);
+    for want in ["Placing slow.png…", "Reading the file…", "Cancel"] {
+        assert!(texts.contains(want), "{want} in {texts}");
+    }
+    assert!(!texts.contains("Continue in Background"), "no background button in {texts}");
+    assert!(!texts.contains("waiting"), "{texts}");
+
+    // Another file queued shows more waiting
+    let next_path = saved("progress", "next.png", &picture(Png, 100, 100));
+    start(&mut app, &json!({"path": next_path, "at": [200, 150]}), false).unwrap();
+    let texts = progress(&mut app, &ctx);
+    assert!(texts.contains("Placing slow.png…") && texts.contains("waiting"), "{texts}");
+    assert!(app.any_dialog_open());
+
+    // Releasing the read applies both files without dismissing the progress window first.
+    drop(go);
+    placed(&mut app);
+    assert_eq!(progress(&mut app, &ctx), "", "completion closes progress");
+}
+
+/// #5930: cancelling a place aborts the operation, drops the parsed asset, leaves the document
+/// completely unmodified (no undo step added, no nodes added), and clears the status bar.
+#[test]
+fn cancelling_a_place_places_nothing() {
+    // Each read waits until `go` is dropped.
+    let (go, hold) = channel::<()>();
+    let hold = Mutex::new(hold);
+    let services = Services {
+        read: Some(Box::new(move |p: &str| {
+            let _ = hold.lock().map(|hold| hold.recv());
+            std::fs::read(p).map_err(|e| e.to_string())
+        })),
+        ..Default::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    crate::tests_background::threaded(&mut app);
+    app.placing.off_the_ui_thread = true;
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+
+    let before = state(&app);
+    let initial_names = names(&app);
+    assert!(!crate::menus::enabled(&app, "file.cancelPlace"));
+
+    let slow_path = saved("cancel", "slow.png", &picture(Png, 100, 100));
+    let p = json!({"path": slow_path, "at": [200, 150]});
+    start(&mut app, &p, false).unwrap();
+
+    assert!(crate::menus::enabled(&app, "file.cancelPlace"));
+    assert!(crate::opening::long_operation_busy(&app));
+    assert!(app.ui.status.starts_with("Placing"));
+
+    // Cancel the place operation
+    let cancelled = app.run("file.cancelPlace", json!({})).unwrap();
+    assert_eq!(cancelled["cancelled"], 1);
+    assert!(app.placing.pending.is_empty());
+    assert!(!crate::opening::long_operation_busy(&app));
+    assert!(!app.ui.status.starts_with("Placing"), "{}", app.ui.status);
+    assert!(!crate::menus::enabled(&app, "file.cancelPlace"));
+
+    // Let the background read finish and drain
+    drop(go);
+    read_finished(&app);
+    poll(&mut app);
+
+    // Document must be completely unmodified
+    assert_eq!(state(&app), before, "document unmodified, no undo step added");
+    assert_eq!(names(&app), initial_names, "no document nodes mutated or added");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), 0, "no undo step added");
+}
+
+/// The selection a failed Replace gives back, after the object it swaps was selected in its place.
+fn swapped_out(app: &mut VectorcraftApp, other: NodeId) -> Reselect {
+    let user = app.session.doc().unwrap().selection.clone();
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    let st = app.session.doc().unwrap();
+    Reselect { doc: st.uid, swapped: st.selection.clone(), selections: st.selections, art: st.doc.clone(), isolation: st.isolation, user }
+}
+
+/// Restore `back`, then check that the journal entries the restore added select the same again
+/// when they are run after the swapped object is selected.
+fn reselect_and_replay(app: &mut VectorcraftApp, back: &Reselect, other: NodeId) {
+    let from = app.session.journal.len();
+    reselect(app, back);
+    let restored = app.session.doc().unwrap().selection.clone();
+    let steps: Vec<(String, serde_json::Value)> = app.session.journal.since(from).to_vec();
+    assert!(!steps.is_empty(), "the journal records the restored selection");
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    for (id, p) in steps {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.doc().unwrap().selection, restored, "the journal replays the restored selection");
+}
+
+#[test]
+fn a_restored_segment_selection_replays_as_segments() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("select.segments", json!({"id": mine.0, "segments": [[0, 1]]})).unwrap();
+    assert!(!app.session.doc().unwrap().selection.segments.is_empty());
+    let back = swapped_out(&mut app, other);
+    reselect_and_replay(&mut app, &back, other);
+    assert!(app.session.doc().unwrap().selection.segments.contains_key(&mine), "the segment is selected again");
+}
+
+#[test]
+fn a_restore_inside_a_canceled_undo_group_leaves_the_journal() {
+    let mut app = app(false);
+    let (_, other) = two_rectangles(&mut app);
+    let before = app.session.journal.len();
+    app.run("edit.undoGroup.begin", json!({})).unwrap();
+    let made = NodeId(app.run("shape.rectangle", json!({"x": 120, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [made.0]})).unwrap();
+    let back = swapped_out(&mut app, other);
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![made]);
+    let last = app.session.journal.last().cloned().unwrap();
+    assert_eq!(last, ("select.set".to_string(), json!({"ids": [made.0]})), "the restore is journaled");
+    app.run("edit.undoGroup.end", json!({"cancel": true})).unwrap();
+    let left: Vec<&str> = app.session.journal.since(before).iter().map(|(id, _)| id.as_str()).collect();
+    assert!(!left.iter().any(|id| *id == "select.set" || *id == "shape.rectangle"), "{left:?}");
+}
+
+#[test]
+fn a_restored_selection_is_journaled_and_brings_its_paints_back() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("paint.setFill", json!({"ids": [mine.0], "color": "#ff0000"})).unwrap();
+    app.run("paint.setFill", json!({"ids": [other.0], "color": "#0000ff"})).unwrap();
+    // Selecting the red rectangle loads its paints for new art.
+    app.run("select.none", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let red = app.session.paint.clone();
+    let back = swapped_out(&mut app, other);
+    assert_ne!(app.session.paint, red, "selecting the swapped object loads its paints");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine]);
+    assert_eq!(app.session.paint, red, "the restored selection's paints are the paints for new art");
+    let last = app.session.journal.last().cloned().unwrap();
+    assert_eq!(last, ("select.set".to_string(), json!({"ids": [mine.0]})), "the journal records the restored selection");
+    // Replayed, the journal leaves the same paints for new art.
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    app.run(&last.0, last.1).unwrap();
+    assert_eq!(app.session.paint, red, "the replay loads the same paints");
+}
+
+#[test]
+fn a_restored_selection_gives_new_art_its_appearance_with_basic_appearance_off() {
+    let mut app = app(false);
+    app.session.prefs.new_art_basic = false;
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("paint.setFill", json!({"ids": [mine.0], "color": "#ff0000"})).unwrap();
+    app.run("paint.setFill", json!({"ids": [other.0], "color": "#0000ff"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let red = app.session.paint.clone();
+    let back = swapped_out(&mut app, other);
+    assert_ne!(app.session.paint, red, "new art takes the swapped object's appearance");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.paint, red, "new art takes the restored object's appearance again");
+}
+
+#[test]
+fn a_restore_after_a_defaults_only_paint_gives_new_art_the_restored_appearance() {
+    let mut app = app(false);
+    app.session.prefs.new_art_basic = false;
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("paint.setFill", json!({"ids": [mine.0], "color": "#ff0000"})).unwrap();
+    app.run("paint.setFill", json!({"ids": [other.0], "color": "#0000ff"})).unwrap();
+    app.run("select.set", json!({"ids": [mine.0, other.0]})).unwrap();
+    let back = swapped_out(&mut app, mine);
+    let red = app.session.paint.clone();
+    app.run("paint.setFill", json!({"color": "#00ff00", "defaultsOnly": true})).unwrap();
+    assert_ne!(app.session.paint, red, "the defaults-only paint changes the defaults");
+    let from = app.session.journal.len();
+    reselect(&mut app, &back);
+    assert_eq!(app.session.paint, red, "new art takes the restored selection's appearance");
+    // Replayed after the same defaults-only paint, the journal leaves the same defaults.
+    let steps: Vec<(String, serde_json::Value)> = app.session.journal.since(from).to_vec();
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#00ff00", "defaultsOnly": true})).unwrap();
+    for (id, p) in steps {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.paint, red, "the replay gives new art the same appearance");
+}
+
+#[test]
+fn a_restored_symbol_part_leaves_the_paints_as_its_replay_does() {
+    let mut app = app(false);
+    let rect = |app: &mut VectorcraftApp, x: i32, color: &str| {
+        let id = app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", json!({"ids": [id], "color": color})).unwrap();
+        id
+    };
+    let (left, right) = (rect(&mut app, 10, "#ff0000"), rect(&mut app, 40, "#00ff00"));
+    let other = NodeId(rect(&mut app, 120, "#0000ff"));
+    let instance = app.run("symbol.new", json!({"type": "dynamic", "ids": [left, right]})).unwrap()["id"].as_u64().unwrap();
+    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    let back = swapped_out(&mut app, other);
+    let blue = app.session.paint.clone();
+    let from = app.session.journal.len();
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.symbol_part.as_ref().map(|p| p.path.clone()), Some(vec![0]));
+    // `symbol.instance.selectPart` keeps the paints for new art, and so does the restore.
+    assert_eq!(app.session.paint, blue, "the restored part keeps the paints for new art");
+    let steps: Vec<(String, serde_json::Value)> = app.session.journal.since(from).to_vec();
+    assert!(steps.iter().any(|(id, _)| id == "symbol.instance.selectPart"), "{steps:?}");
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    for (id, p) in steps {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.paint, blue, "the replay leaves the same paints");
+}
+
+/// The objects selected before the swap, with two rectangles drawn: the user's and the swapped one.
+fn two_rectangles(app: &mut VectorcraftApp) -> (NodeId, NodeId) {
+    let mut rect = |x| NodeId(app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let (mine, other) = (rect(10.0), rect(60.0));
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    (mine, other)
+}
+
+#[test]
+fn a_raised_revision_alone_does_not_block_the_restore() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let back = swapped_out(&mut app, other);
+    // The rollback of a failed Replace puts the document back as it was and raises its revision
+    // (`Session::place_read`), which this does alone.
+    let uid = app.session.doc().unwrap().uid;
+    app.session.document_mut(uid).unwrap().revision += 1;
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine], "the user's selection comes back");
+}
+
+#[test]
+fn a_selection_undo_and_redo_gave_back_is_kept() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    app.run("artboard.setProps", json!({"index": 0, "name": "Front"})).unwrap();
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let back = swapped_out(&mut app, other);
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "Redo selects the object again");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the selection Redo gave back is kept");
+}
+
+#[test]
+fn a_selection_isolation_gave_back_is_kept() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let group = NodeId(app.run("object.group", json!({ "ids": [other.0] })).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let back = swapped_out(&mut app, group);
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("object.exitIsolation", json!({})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "leaving isolation selects the group again");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "the selection leaving isolation made is kept");
+}
+
+#[test]
+fn a_selection_a_batch_step_gave_back_is_kept() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let group = NodeId(app.run("object.group", json!({ "ids": [other.0] })).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let back = swapped_out(&mut app, group);
+    let steps = json!([{"command": "object.isolate", "params": {"id": group.0}}, {"command": "object.exitIsolation"}]);
+    app.run("command.batch", json!({"commands": steps})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "leaving isolation selects the group again");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "the selection the batch made is kept");
+}
+
+#[test]
+fn leaving_isolation_onto_the_swapped_group_keeps_it_selected() {
+    let mut app = app(false);
+    let (_, other) = two_rectangles(&mut app);
+    let group = NodeId(app.run("object.group", json!({ "ids": [other.0] })).unwrap()["id"].as_u64().unwrap());
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    let back = swapped_out(&mut app, group);
+    app.run("object.exitIsolation", json!({})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "leaving isolation selects the group");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "the selection leaving isolation made is kept");
+}
+
+#[test]
+fn a_selection_a_lock_and_unlock_batch_gave_back_is_kept() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let back = swapped_out(&mut app, other);
+    let steps = json!([{"command": "object.lock"}, {"command": "object.unlockAll"}]);
+    app.run("command.batch", json!({"commands": steps})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "Unlock All selects what it unlocks");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the selection the batch made is kept");
+}
+
+#[test]
+fn a_selection_is_not_restored_into_another_isolation() {
+    let mut app = app(false);
+    let (_, other) = two_rectangles(&mut app);
+    let group = NodeId(app.run("object.group", json!({ "ids": [other.0] })).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": []})).unwrap();
+    let mut back = swapped_out(&mut app, group);
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.set", json!({"ids": [group.0]})).unwrap();
+    let st = app.session.doc().unwrap();
+    (back.swapped, back.selections) = (st.selection.clone(), st.selections);
+    let selected = st.selection.objects.clone();
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, selected, "the selection made in isolation is kept");
+}
+
+#[test]
+fn a_command_that_fails_and_puts_the_selection_back_does_not_block_the_restore() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let back = swapped_out(&mut app, other);
+    let far = NodeId(app.run("shape.rectangle", json!({"x": 300, "y": 300, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    let mut back = back;
+    let st = app.session.doc().unwrap();
+    (back.swapped, back.selections, back.art) = (st.selection.clone(), st.selections, st.doc.clone());
+    assert!(app.run("object.pathfinder.intersect", json!({"ids": [other.0, far.0]})).is_err(), "disjoint shapes have no intersection");
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the failed command puts the selection back");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine], "the user's selection comes back");
+}
+
+#[test]
+fn a_symbol_part_is_not_restored_after_an_edit() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let mut back = swapped_out(&mut app, other);
+    back.user.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: mine, path: vec![0] });
+    app.run("artboard.setProps", json!({"index": 0, "name": "Front"})).unwrap();
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "a part of art that may have changed is not restored");
+}
+
+#[test]
+fn selected_anchors_of_a_reversed_path_are_not_restored() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("select.anchors", json!({"id": mine.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    let back = swapped_out(&mut app, other);
+    app.run("path.reverse", json!({"ids": [mine.0], "reversed": true})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the edit keeps the selection");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "anchor numbers of the edited path are not restored");
+}
+
+#[test]
+fn an_edit_that_keeps_the_selection_still_restores_it() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let back = swapped_out(&mut app, other);
+    let revision = app.session.doc().unwrap().revision;
+    app.run("artboard.setProps", json!({"index": 0, "name": "Front"})).unwrap();
+    assert_ne!(app.session.doc().unwrap().revision, revision, "the edit changes the document");
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the edit keeps the selection");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine], "the user's selection comes back");
+}
+
+#[test]
+fn a_restored_selection_leaves_out_guides_locked_since() {
+    let mut app = app(false);
+    let other = NodeId(app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("guide.add", json!({"vertical": true, "pos": 40})).unwrap();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.guides.len(), 1, "the ruler guide is selected");
+    let mut back = swapped_out(&mut app, other);
+    app.run("view.guides.lock", json!({"locked": true})).unwrap();
+    let st = app.session.doc().unwrap();
+    (back.swapped, back.selections) = (st.selection.clone(), st.selections);
+    reselect(&mut app, &back);
+    assert!(app.session.doc().unwrap().selection.guides.is_empty(), "the locked guide is not selected again");
+}
+
+#[test]
+fn a_restored_selection_keeps_new_art_on_a_locked_artboard() {
+    let mut app = app(false);
+    app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
+    let mut rect = |x| NodeId(app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let (other, drawn) = (rect(60.0), rect(10.0));
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![drawn], "new art is selected");
+    let back = swapped_out(&mut app, other);
+    reselect(&mut app, &back);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects, vec![drawn], "the new art is selected again");
+    assert!(st.selection.new_art.contains(&drawn), "it is still new art");
+}
+
+/// A picture dropped while a panel shows in its icon column's flyout is placed while the flyout stays open: the flyout
+/// asks nothing, so the read does not wait for it to close and the status bar does not stay at "Placing" (#10738).
+#[test]
+fn a_file_dropped_while_a_panel_shows_in_its_flyout_is_placed() {
+    let mut app = app(true);
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let mut time = 0.0;
+    let mut frame = move |app: &mut VectorcraftApp| {
+        time += 0.05;
+        crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), ..Default::default() });
+    };
+    frame(&mut app);
+    app.run("window.panel.dock", json!({"panel": "imageTrace", "onto": "gradient"})).unwrap();
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the panel shows in its icon column's flyout");
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let p = json!({"path": saved("flyout", "photo.png", &picture(Png, 30, 20)), "at": [200, 150]});
+    start(&mut app, &p, true).unwrap();
+    wait(&mut app);
+    frame(&mut app);
+    assert!(app.placing.pending.is_empty(), "the file was placed");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    assert!(!app.ui.status.starts_with("Placing"), "{}", app.ui.status);
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
 }

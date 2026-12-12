@@ -62,7 +62,7 @@ fn other_eps_files_are_read_by_the_postscript_interpreter() {
     assert_eq!((&r["restored"], &r["format"]), (&json!(false), &json!("eps")), "{r}");
     let d = &s.doc().unwrap().doc;
     // The page is the bounding box: the art's bounds.
-    assert_eq!(d.artboards[0].rect.size(), vectorcraft_geom::Size::new(101.0, 51.0), "the stroke's half width rounds up to whole points");
+    assert_eq!(d.artboards[0].rect.size(), craft_geom::Size::new(101.0, 51.0), "the stroke's half width rounds up to whole points");
     assert_eq!(objects(&s), 1);
     assert_eq!(s.doc().unwrap().title(), "plain.eps");
 }
@@ -115,7 +115,25 @@ fn tiff_predicted_4_bit_images_open_from_eps_and_postscript_ai_files() {
         let mut grays = vec![];
         d.walk(|n| {
             if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
-                grays = image::load_from_memory(&d.images[&im.key].bytes).unwrap().to_luma8().into_raw();
+                grays = craft_image_codecs::decode(&d.images[&im.key].bytes)
+                    .map(|__cimg| {
+                        let (__w, __h) = __cimg.dimensions();
+                        match (__cimg.layout(), __cimg.sample_type()) {
+                            (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                                image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                            }
+                            (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                                image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                            }
+                            (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                                image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                            }
+                            _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                        }
+                    })
+                    .unwrap()
+                    .to_luma8()
+                    .into_raw();
             }
         });
         assert_eq!(grays, [0, 5, 15, 3, 9, 9, 2, 0].map(|v| v * 17), "{name}");
@@ -252,7 +270,7 @@ fn ps_and_epsf_files_open_and_place() {
         let r = open(&mut s, name, bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!((&r["format"], &r["warnings"]), (&json!(id), &json!([])), "{name}: {r}");
         assert_eq!(objects(&s), 1, "{name}");
-        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), vectorcraft_geom::Size::new(612.0, 792.0), "{name}");
+        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), craft_geom::Size::new(612.0, 792.0), "{name}");
     }
     s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
     for (name, bytes, id) in [("page.ps", &page[..], "ps"), ("bare.ps", bare, "ps"), ("bare.epsf", bare, "eps")] {
@@ -288,6 +306,6 @@ fn a_legacy_ai_program_opens_on_its_artboard_and_an_eps_on_its_page() {
         %%EndProlog\n%%BeginSetup\n%%EndSetup\n0 0 0 1 k\n10 10 m\n30 10 L\n30 30 L\n10 30 L\nf\n%%PageTrailer\nshowpage\n%%Trailer\n%%EOF\n";
     for (name, size) in [("old.ai", (612.0, 792.0)), ("old.ait", (612.0, 792.0)), ("old.eps", (20.0, 20.0))] {
         let r = load(name, program).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(r.doc.artboards[0].rect.size(), vectorcraft_geom::Size::new(size.0, size.1), "{name}: {:?}", r.warnings);
+        assert_eq!(r.doc.artboards[0].rect.size(), craft_geom::Size::new(size.0, size.1), "{name}: {:?}", r.warnings);
     }
 }

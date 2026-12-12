@@ -2,13 +2,14 @@
 //! back, entity styling parses in usvg, SVG Tiny 1.2 has no filters, masks, symbols or style
 //! sheets, and embedded fonts hold only the glyphs used where their licence allows it.
 
+use craft_svg::tree::usvg;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use skrifa::raw::TableProvider;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Node, NodeKind, OpacityMask, Symbol, TextObject, TextRun};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_svg::{Encoding, ExportOptions, Profile, Styling, compress_bytes, editing, export_full, import, text_of};
 use vectorcraft_testkit::format::base64_decode;
 

@@ -5,6 +5,15 @@ use super::node::{held_guides, map_held, strip_held};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, SymbolBoxes, Vec2, artboard_holds};
 use std::collections::{BTreeMap, HashSet};
 
+/// What a transform makes of a ruler guide ([`Document::transformed_guide`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GuideTransform {
+    /// It stays a ruler guide: vertical at x `pos`, or horizontal at y `pos`.
+    Ruler { vertical: bool, pos: f64 },
+    /// It becomes a guide path along the line between the two points.
+    Path(Point, Point),
+}
+
 impl Document {
     /// Union of the geometric bounds of `ids` (their visual bounds when `visual`), with symbol
     /// instances measured by their art ([`Node::geometric_bounds_with`]).
@@ -16,15 +25,15 @@ impl Document {
     /// across calls: measuring many instances one by one otherwise measures their art again for
     /// each.
     pub fn bounds_of_with(&self, ids: &[NodeId], visual: bool, symbols: &crate::SymbolBoxes) -> Option<Rect> {
-        ids.iter().filter_map(|id| self.node(*id)).fold(None, |acc, n| {
-            vectorcraft_geom::union_opt(acc, if visual { n.visual_bounds_with(symbols) } else { n.geometric_bounds_with(symbols) })
-        })
+        ids.iter()
+            .filter_map(|id| self.node(*id))
+            .fold(None, |acc, n| craft_geom::union_opt(acc, if visual { n.visual_bounds_with(symbols) } else { n.geometric_bounds_with(symbols) }))
     }
 
     /// Visual bounds of all art, with symbol instances measured by their art.
     pub fn art_bounds(&self) -> Option<Rect> {
         let symbols = self.symbol_boxes();
-        self.layers.iter().fold(None, |acc, l| vectorcraft_geom::union_opt(acc, l.visual_bounds_with(&symbols)))
+        self.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, l.visual_bounds_with(&symbols)))
     }
 
     /// Artboard index containing point `p` (topmost = last), its edges included
@@ -48,7 +57,38 @@ impl Document {
         pick(&|r| r.contains(p)).or_else(|| pick(&|r| artboard_holds(r, p)))
     }
 
-    /// The art that moves with an artboard at `rect`: top-level objects (children of layers and
+    /// Which artboard in the document owns object bounds `b`: the artboard that holds its center,
+    /// or the one it has the greatest overlap area with if its center lies outside all artboards.
+    /// Bounds with no width or no height (a straight horizontal or vertical line) have no area, so
+    /// for them the overlap is the length of the line on the artboard.
+    pub fn artboard_for_bounds(&self, b: Rect) -> Option<usize> {
+        let c = b.center();
+        if let Some(i) = self.artboard_holding(c, false) {
+            return Some(i);
+        }
+        let (flat_x, flat_y) = (b.x1 - b.x0 <= 1e-9, b.y1 - b.y0 <= 1e-9);
+        let mut best: Option<(usize, f64)> = None;
+        for (i, a) in self.artboards.iter().enumerate() {
+            let r = a.rect;
+            let w = b.x1.min(r.x1) - b.x0.max(r.x0);
+            let h = b.y1.min(r.y1) - b.y0.max(r.y0);
+            if w < 0.0 || h < 0.0 {
+                continue;
+            }
+            let overlap = match (flat_x, flat_y) {
+                (true, true) => 0.0,
+                (true, false) => h,
+                (false, true) => w,
+                (false, false) => w * h,
+            };
+            if overlap > 1e-9 && best.is_none_or(|(_, max)| overlap > max + 1e-9) {
+                best = Some((i, overlap));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// The art wholly on an artboard at `rect`: top-level objects (children of layers and
     /// sublayers) lying entirely inside it, with symbol instances measured by their art. Locked and
     /// hidden objects and layers stay put unless `locked_and_hidden` (Selection & Anchor Display ›
     /// Move Locked and Hidden Artwork with Artboard).
@@ -76,6 +116,77 @@ impl Document {
         let mut art = vec![];
         for l in self.layers.iter().filter(|l| l.rides_with_artboard(locked_and_hidden)) {
             collect(l, &symbols, rect, locked_and_hidden, &mut art);
+        }
+        art
+    }
+
+    /// Does artboard `index` take an object with geometric bounds `b` along when it moves, is
+    /// copied, cut or scaled? It does when the object lies wholly inside it (edges included, with
+    /// a millionth of a point for rounding), when it lies within the artboard's bleed and no other
+    /// artboard owns it, and when it overlaps the artboard and the artboard owns it by its center
+    /// or its largest overlap ([`Document::artboard_for_bounds`], #4479). A clip group is measured
+    /// by its clipping path. False for an index with no artboard.
+    pub fn artboard_takes(&self, index: usize, b: Rect) -> bool {
+        let Some(rect) = self.artboards.get(index).map(|a| a.rect) else { return false };
+        // 1. Wholly inside the artboard.
+        if Self::artboard_contains_bounds(rect, b) {
+            return true;
+        }
+        // 2. Within the artboard's bleed rectangle, when the document has a bleed.
+        if self.artboard_bleed_contains_bounds(rect, b) {
+            return self.artboard_for_bounds(b).is_none_or(|owner| owner == index);
+        }
+        // 3. Overlapping the artboard, which owns it.
+        let r = rect.inflate(1e-6, 1e-6);
+        if b.x1.min(r.x1) < b.x0.max(r.x0) || b.y1.min(r.y1) < b.y0.max(r.y0) {
+            return false;
+        }
+        self.artboard_for_bounds(b) == Some(index)
+    }
+
+    fn artboard_contains_bounds(rect: Rect, b: Rect) -> bool {
+        let r = rect.inflate(1e-6, 1e-6);
+        b.x0 >= r.x0 && b.y0 >= r.y0 && b.x1 <= r.x1 && b.y1 <= r.y1
+    }
+
+    fn artboard_bleed_contains_bounds(&self, rect: Rect, b: Rect) -> bool {
+        self.setup.has_bleed() && Self::artboard_contains_bounds(self.setup.bleed_rect(rect), b)
+    }
+
+    /// The one artboard that takes an object with bounds `b` along when artboards move together
+    /// (Rearrange). First use [`Document::artboard_for_bounds`]. If it finds no owner, use the
+    /// first artboard that contains the bounds within its rectangle or bleed, with the same edge
+    /// tolerance as [`Document::artboard_takes`]. Return `None` when neither search finds a match.
+    pub fn artboard_owning(&self, b: Rect) -> Option<usize> {
+        self.artboard_for_bounds(b).or_else(|| {
+            self.artboards.iter().position(|a| Self::artboard_contains_bounds(a.rect, b) || self.artboard_bleed_contains_bounds(a.rect, b))
+        })
+    }
+
+    /// The art that goes with artboard `index` when it is duplicated or copied: the top-level
+    /// objects (children of layers and sublayers) it takes ([`Document::artboard_takes`]), with
+    /// symbol instances measured by their art. Locked and hidden objects and layers stay unless
+    /// `locked_and_hidden`.
+    pub fn art_with_artboard(&self, index: usize, locked_and_hidden: bool) -> Vec<NodeId> {
+        if index >= self.artboards.len() {
+            return vec![];
+        }
+        let on_copy = |b: Rect| self.artboard_takes(index, b);
+        fn collect(n: &Node, s: &SymbolBoxes, on: &dyn Fn(Rect) -> bool, all: bool, out: &mut Vec<NodeId>) {
+            for c in n.children().into_iter().flatten().filter(|c| c.rides_with_artboard(all)) {
+                if c.is_layer() {
+                    collect(c, s, on, all, out);
+                } else if let Some(b) = c.geometric_bounds_with(s)
+                    && on(b)
+                {
+                    out.push(c.id);
+                }
+            }
+        }
+        let symbols = self.symbol_boxes();
+        let mut art = vec![];
+        for l in self.layers.iter().filter(|l| l.rides_with_artboard(locked_and_hidden)) {
+            collect(l, &symbols, &on_copy, locked_and_hidden, &mut art);
         }
         art
     }
@@ -120,7 +231,7 @@ impl Document {
                 NodeKind::Path { path, .. } => path.control_bounds()?,
                 NodeKind::Compound { children, .. } => children.iter().try_fold(None, |acc, m| {
                     let NodeKind::Path { path, .. } = &m.kind else { return None };
-                    Some(vectorcraft_geom::union_opt(acc, path.control_bounds()))
+                    Some(craft_geom::union_opt(acc, path.control_bounds()))
                 })??,
                 _ => return None,
             };
@@ -161,12 +272,11 @@ impl Document {
         self.layers.iter().any(|l| has(l, symbols, rect, exact))
     }
 
-    /// The art that moves, scales or is cut with artboard `index`: [`Document::art_on_artboard`]
-    /// without the objects on another locked artboard, which stay unless `locked_and_hidden`, as
-    /// locked art does.
+    /// The art that moves, scales or is cut with artboard `index`: [`Document::art_with_artboard`],
+    /// the art partly on it included, without the objects on another locked artboard, which stay
+    /// unless `locked_and_hidden`, as locked art does.
     pub fn art_moving_with(&self, index: usize, locked_and_hidden: bool) -> Vec<NodeId> {
-        let Some(rect) = self.artboards.get(index).map(|a| a.rect) else { return vec![] };
-        let mut art = self.art_on_artboard(rect, locked_and_hidden);
+        let mut art = self.art_with_artboard(index, locked_and_hidden);
         let locks = self.locked_artboards_except(index);
         if !locked_and_hidden && !locks.is_empty() {
             art.retain(|id| !self.node(*id).is_some_and(|n| locks.holds(n)));
@@ -369,6 +479,66 @@ impl Document {
         Some(if g.vertical { (r.y0, r.y1) } else { (r.x0, r.x1) })
     }
 
+    /// The line ruler guide `g` stands for as a path: across its artboard for an artboard guide,
+    /// and across the bounds of all the artboards for a canvas guide. None when there is no
+    /// artboard to measure a canvas guide by.
+    pub fn guide_line(&self, g: &Guide) -> Option<(Point, Point)> {
+        let artboards = || self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b));
+        let (a, b) = self.guide_span(g).or_else(|| artboards().map(|r| if g.vertical { (r.y0, r.y1) } else { (r.x0, r.x1) }))?;
+        Some(if g.vertical { (Point::new(g.pos, a), Point::new(g.pos, b)) } else { (Point::new(a, g.pos), Point::new(b, g.pos)) })
+    }
+
+    /// What `xf` makes of ruler guide `g` ([`Self::transform_ruler_guides`]), or None when the
+    /// document has no line for it ([`Self::guide_line`]).
+    pub fn transformed_guide(&self, g: &Guide, xf: Affine) -> Option<GuideTransform> {
+        let (a, b) = self.guide_line(g)?;
+        let (a, b) = (xf * a, xf * b);
+        let tol = 1e-9 * a.distance(b).max(1.0);
+        Some(if (a.x - b.x).abs() <= tol {
+            GuideTransform::Ruler { vertical: true, pos: (a.x + b.x) / 2.0 }
+        } else if (a.y - b.y).abs() <= tol {
+            GuideTransform::Ruler { vertical: false, pos: (a.y + b.y) / 2.0 }
+        } else {
+            GuideTransform::Path(a, b)
+        })
+    }
+
+    /// Apply `xf` to the ruler guides selected in `sel`, each as the line [`Self::guide_line`]
+    /// gives it. A line that stays vertical or horizontal stays a ruler guide, at its new place. A
+    /// line at any other angle becomes a guide path with that line, on the guide's layer, named
+    /// as the guide was; `sel` then holds the path as a selected object instead of the guide.
+    /// Guides that cannot be edited ([`Self::guide_editable`]) stay as they are. Returns the ids
+    /// of the guide paths it adds, in the order it adds them.
+    pub fn transform_ruler_guides(&mut self, sel: &mut Selection, xf: Affine) -> Vec<NodeId> {
+        let mut paths = vec![];
+        for id in sel.guides.clone() {
+            let Some(g) = self.ruler_guide(id).filter(|g| self.guide_editable(g)) else { continue };
+            let (a, b) = match self.transformed_guide(&g, xf) {
+                Some(GuideTransform::Ruler { vertical, pos }) => {
+                    self.edit_ruler_guide(id, |g| (g.vertical, g.pos) = (vertical, pos));
+                    continue;
+                }
+                Some(GuideTransform::Path(a, b)) => (a, b),
+                None => continue,
+            };
+            let Some(layer) = self.parent_of(id) else { continue };
+            let path = self.alloc_id();
+            let look = crate::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0);
+            let mut n = Node::path(path, craft_geom::shapes::line(a, b), look);
+            if let NodeKind::Path { guide, .. } = &mut n.kind {
+                *guide = true;
+            }
+            n.name = g.name.clone();
+            if self.insert(Some(layer), usize::MAX, n).is_err() {
+                continue;
+            }
+            self.retain_guides(sel, |g| g.id != Some(id));
+            sel.objects.push(path);
+            paths.push(path);
+        }
+        paths
+    }
+
     /// The ruler guide node `g` names, if this document has it.
     fn guide_node(&self, g: &Guide) -> Option<NodeId> {
         g.id.filter(|id| self.node(*id).is_some_and(Node::is_ruler_guide))
@@ -500,11 +670,73 @@ impl Document {
         self.patterns.iter_mut().find(|p| p.name == name)
     }
 
+    /// The [`Self::unknown`] key that holds each symbol set's Symbol Set Density, `{set id: density}`.
+    /// [`Self::reid`] gives a copy of a set in this document the density recorded for its source, and
+    /// [`Self::carry_set_densities`] gives a pasted set the density recorded for it at Copy.
+    pub const SYMBOL_SET_DENSITY_KEY: &'static str = "symbolSetDensity";
+
+    /// The Symbol Set Densities recorded for `nodes` and their descendants, by id.
+    pub fn set_densities_of(&self, nodes: &[Node]) -> std::collections::BTreeMap<NodeId, serde_json::Value> {
+        let Some(serde_json::Value::Object(record)) = self.unknown.get(Self::SYMBOL_SET_DENSITY_KEY) else { return Default::default() };
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack: Vec<&Node> = nodes.iter().collect();
+        while let Some(n) = stack.pop() {
+            if let Some(v) = record.get(&n.id.0.to_string()) {
+                out.insert(n.id, v.clone());
+            }
+            stack.extend(n.children().into_iter().flatten().map(|c| &**c));
+        }
+        out
+    }
+
+    /// Record for `copy`, a [`Self::reid`] copy of `source`, and its descendants the Symbol Set
+    /// Densities that `densities` holds for `source` and its descendants, and none for those it
+    /// holds none for (whatever [`Self::reid`] recorded).
+    pub fn carry_set_densities(&mut self, source: &Node, copy: &Node, densities: &std::collections::BTreeMap<NodeId, serde_json::Value>) {
+        if densities.is_empty() && !self.unknown.contains_key(Self::SYMBOL_SET_DENSITY_KEY) {
+            return;
+        }
+        let mut pairs = vec![(source, copy)];
+        while let Some((s, c)) = pairs.pop() {
+            match densities.get(&s.id) {
+                Some(v) => {
+                    if let serde_json::Value::Object(m) =
+                        self.unknown.entry(Self::SYMBOL_SET_DENSITY_KEY).or_insert_with(|| serde_json::Value::Object(Default::default()))
+                    {
+                        m.insert(c.id.0.to_string(), v.clone());
+                    }
+                }
+                None => {
+                    if let Some(serde_json::Value::Object(m)) = self.unknown.get_mut(Self::SYMBOL_SET_DENSITY_KEY) {
+                        m.remove(&c.id.0.to_string());
+                    }
+                }
+            }
+            if let (Some(sc), Some(cc)) = (s.children(), c.children()) {
+                pairs.extend(sc.iter().zip(cc.iter()).map(|(a, b)| (&**a, &**b)));
+            }
+        }
+    }
+
     /// Deep-clone `node` with fresh ids for it and all descendants, its images' own pixels taken
     /// in ([`Self::adopt_pixels`]).
     pub fn reid(&mut self, node: &Node) -> Node {
         let mut n = node.clone();
         n.id = self.alloc_id();
+        // A copy of a symbol set keeps the Symbol Set Density recorded for its source, when the source
+        // is this document's node with that id; a node from another document may share the id of an
+        // unrelated set here.
+        let density = self
+            .unknown
+            .get(Self::SYMBOL_SET_DENSITY_KEY)
+            .and_then(|m| m.get(node.id.0.to_string()))
+            .filter(|_| self.node(node.id) == Some(node))
+            .cloned();
+        if let Some(v) = density
+            && let Some(serde_json::Value::Object(m)) = self.unknown.get_mut(Self::SYMBOL_SET_DENSITY_KEY)
+        {
+            m.insert(n.id.0.to_string(), v);
+        }
         if let NodeKind::Image(im) = &mut n.kind {
             self.adopt_image_pixels(im);
         }
@@ -546,6 +778,16 @@ impl Document {
             && let Some(on_path) = &mut e.objects_on_path
         {
             on_path.rename(&renamed);
+        }
+        // An Image Trace object names the objects its trace made by id: the copy names the copies of
+        // those objects, and no other object.
+        if let Some(made) = node.trace_made() {
+            let mut old = vec![];
+            node.walk(&mut |d| old.push(d.id));
+            let mut new = vec![];
+            n.walk(&mut |d| new.push(d.id));
+            let copies = old.into_iter().zip(new).skip(1).filter(|(o, _)| made.contains(*o)).map(|(_, c)| c);
+            n.set_trace_made(&crate::TraceMade::of(copies));
         }
         n
     }
@@ -730,8 +972,8 @@ impl std::fmt::Debug for GuideCache {
 mod tests {
     use super::*;
     use crate::{Appearance, OpacityMask, Symbol};
+    use craft_geom::shapes;
     use std::cell::Cell;
-    use vectorcraft_geom::shapes;
 
     /// The sublayers in [`nested`]'s chain: with the top-level layer around them and the objects in
     /// the innermost, the deepest a document goes ([`crate::MAX_DEPTH`]).

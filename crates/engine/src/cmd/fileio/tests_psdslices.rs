@@ -4,9 +4,9 @@
 //! their options, slices outside the canvas, damaged or unknown slice data, placing scaled and
 //! moved in one undo step, linked files, and `document.psdInfo`'s count.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{SliceKind, SliceOptions};
-use vectorcraft_geom::Rect;
 
 use crate::Session;
 
@@ -263,6 +263,32 @@ fn photoshop_7_descriptors_after_version_6_records_are_read_past() {
 }
 
 #[test]
+fn a_version_6_record_whose_id_is_16_is_a_slice_not_a_descriptor() {
+    // The 16th record has ID 16, group ID 0, origin 2, no name and the Image type: its first 18
+    // bytes also read as a descriptor of version 16 with no items.
+    let records: Vec<S> = (1..=17).map(|id| if id == 16 { user("", [1, 1, 4, 4]) } else { user("a", [0, 0, 5, 5]) }).collect();
+    let descriptor_after = [16u32.to_be_bytes().to_vec(), descriptor(&[("topOutset", D::Long(0))])].concat();
+    for trailing in [vec![], descriptor_after] {
+        let (s, r) = open(&with_resource(&psd(false), 1050, &v6(&records, &trailing)), json!({}));
+        assert!(warnings(&r).is_empty(), "{r}");
+        let got = slices(&s);
+        assert_eq!(got.len(), 17, "{got:?}");
+        assert_eq!((got[15].0, got[15].1.name.as_str()), (Rect::new(1.0, 1.0, 4.0, 4.0), ""));
+        assert_eq!(got[16].1.name, "a");
+    }
+    // A descriptor after each record whose class ID is four zero bytes, with no items, followed by
+    // records with no strings: the records don't also read one after another.
+    let empty = [ustr(""), 0u32.to_be_bytes().to_vec(), vec![0; 4], 0u32.to_be_bytes().to_vec()].concat();
+    let trailing = [16u32.to_be_bytes().to_vec(), empty].concat();
+    for rect in [[0, 0, 0, 0], [0, 0, 5, 5]] {
+        let (s, r) = open(&with_resource(&psd(false), 1050, &v6(&[user("", rect), user("", rect), user("", rect)], &trailing)), json!({}));
+        let w = warnings(&r);
+        assert!(!w.iter().any(|w| w.starts_with("the slices can't be read")), "{w:?}");
+        assert_eq!(slices(&s).len(), if rect[2] > 0 { 3 } else { 0 }, "{w:?}");
+    }
+}
+
+#[test]
 fn version_6_descriptors_share_one_budget_of_values() {
     // Each record's descriptor holds 2,501 values, well under the 200,000 one descriptor may hold;
     // 100 of them hold 250,100 together.
@@ -348,6 +374,11 @@ fn slices_that_cant_be_read_warn_and_the_file_still_opens() {
         // The count follows the version, the bounds and the group's name.
         ([&good[..34], &u32::MAX.to_be_bytes()[..], &good[38..]].concat(), "more than the 10000 read"),
         (v7(8, vec![D::Long(3)]), "other than a slice"),
+        // A descriptor's list of more slices than are read, refused before any is looked at.
+        (v7(7, (0..10_001).map(|_| D::Long(0)).collect()), "more than the 10000 read"),
+        // Objects, and lists, nested one level deeper than are read.
+        (deep(17, |d| D::Obj(vec![("in", d)])), "nests too deep"),
+        (deep(17, |d| D::List(vec![d])), "nests too deep"),
         // A whole record whose name is longer than a slice's text may be.
         (v6(&[user("a".repeat(65_537).leak(), [0, 0, 5, 5])], &[]), "more than the 65536 characters read"),
     ];
@@ -369,6 +400,44 @@ fn slices_that_cant_be_read_warn_and_the_file_still_opens() {
     // A file without slices opens without a word about them.
     let (s, r) = open(&psd(true), json!({}));
     assert!(warnings(&r).is_empty() && slices(&s).is_empty(), "{r}");
+    // Objects and lists nested as deep as are read come in.
+    for data in [deep(16, |d| D::Obj(vec![("in", d)])), deep(16, |d| D::List(vec![d]))] {
+        let (_, r) = open(&with_resource(&psd(false), 1050, &data), json!({}));
+        assert!(warnings(&r).is_empty(), "{r}");
+    }
+}
+
+/// Resource 1050 in version 7 with no slices, whose descriptor also holds `levels` values nested
+/// one in another by `wrap`, around a long.
+fn deep(levels: usize, wrap: fn(D) -> D) -> Vec<u8> {
+    let nested = (0..levels).fold(D::Long(0), |d, _| wrap(d));
+    let mut b = 7u32.to_be_bytes().to_vec();
+    b.extend(16u32.to_be_bytes());
+    b.extend(descriptor(&[("deep", nested), ("slices", D::List(vec![]))]));
+    b
+}
+
+#[test]
+fn a_slices_resource_cut_short_warns_and_the_file_still_opens() {
+    let good = v6(&[user("a", [0, 0, 5, 5])], &[]);
+    // Image resource `id`, the last of the image resources, declares 10 bytes more than they hold.
+    let cut = |layers: bool, id: u16, data: &[u8]| {
+        let mut f = with_resource(&psd(layers), id, data);
+        let sig = [&b"8BIM"[..], &id.to_be_bytes()].concat();
+        let at = f.windows(6).rposition(|w| w == sig.as_slice()).unwrap() + 8;
+        f[at..at + 4].copy_from_slice(&(data.len() as u32 + 10).to_be_bytes());
+        f
+    };
+    for layers in [true, false] {
+        let (s, r) = open(&cut(layers, 1050, &good), json!({}));
+        let w = warnings(&r);
+        assert!(w.iter().any(|w| w.starts_with("the slices can't be read (") && w.contains("cut short")), "{w:?}");
+        assert!(slices(&s).is_empty());
+        assert!(s.doc().unwrap().doc.art_bounds().is_some());
+        // Another resource cut short says nothing about slices.
+        let (s, r) = open(&cut(layers, 1051, &[0, 1]), json!({}));
+        assert!(warnings(&r).is_empty() && slices(&s).is_empty(), "{r}");
+    }
 }
 
 #[test]
@@ -405,6 +474,30 @@ fn placed_embedded_files_bring_their_slices_with_the_art_in_one_undo_step() {
         assert!(r.get("slices").is_none());
         assert_eq!(slices(&s).len(), 2);
     }
+}
+
+/// A file placed with Replace over an image changed by Perspective Distort or Free Distort takes
+/// its corners, and its slices cover what the corners put their part of the pixels on.
+#[test]
+fn slices_placed_over_a_distorted_image_follow_its_corners() {
+    let f = with_resource(&psd(false), 1050, &v6(&[user("a", [0, 0, 10, 10])], &[]));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let png = crate::tests_links::png(4, 4, [0, 0, 255]);
+    s.execute("file.place", &json!({"name": "a.png", "dataBase64": b64(&png), "at": [100, 100]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[100, 100], [160, 104], [150, 140], [96, 136]]})).unwrap();
+    let r = s.execute("file.place", &json!({"name": "poster.psd", "dataBase64": b64(&f), "replace": true})).unwrap();
+    assert_eq!(r["slices"].as_array().map(Vec::len), Some(1), "{r}");
+    let d = &s.doc().unwrap().doc;
+    let image = d.node(vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap())).unwrap();
+    assert!(image.is_distorted_image());
+    let vectorcraft_doc::NodeKind::Image(im) = &image.kind else { panic!("an image") };
+    // The top left quarter of the 20 × 20 px canvas.
+    let (w, h) = (f64::from(im.width) / 2.0, f64::from(im.height) / 2.0);
+    let want = image.image_map().unwrap().map_rect_bbox(Rect::new(0.0, 0.0, w, h)).unwrap();
+    let got = slices(&s)[0].0;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(near(got.x0, want.x0) && near(got.y0, want.y0) && near(got.x1, want.x1) && near(got.y1, want.y1), "{got:?} vs {want:?}");
 }
 
 #[test]
@@ -452,8 +545,85 @@ fn damaged_slices_never_panic() {
             let mut f = base.clone();
             f[at] = v;
             let mut s = Session::new();
-            let _ = s.execute("document.open", &json!({"name": "poster.psd", "dataBase64": b64(&f)}));
-            let _ = s.execute("document.psdInfo", &json!({"dataBase64": b64(&f)}));
+            // The engine's guard reports a panic as an internal error.
+            for r in [
+                s.execute("document.open", &json!({"name": "poster.psd", "dataBase64": b64(&f)})),
+                s.execute("document.psdInfo", &json!({"dataBase64": b64(&f)})),
+            ] {
+                assert!(!matches!(r, Err(crate::EngineError::Internal { .. })), "byte {at} set to {v}: {r:?}");
+            }
         }
     }
+}
+
+/// The PSD file `document.export` writes from `s`, with its layers or flat.
+fn export(s: &mut Session, layers: bool) -> Vec<u8> {
+    let r = s.execute("document.export", &json!({"format": "psd", "layers": layers})).unwrap();
+    vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn an_opened_files_slices_survive_a_psd_export() {
+    let link =
+        S { url: "https://example.com/", target: "_blank", message: "Go", alt: "Logo", argb: [255, 0x12, 0x34, 0x56], ..user("logo", [2, 4, 10, 8]) };
+    let plain = S { kind: 0, cell: "a < b & c", ..user("note", [10, 10, 20, 20]) };
+    let html = S { kind: 0, html: true, cell: "<b>Hi</b>", argb: [0, 1, 2, 3], ..user("", [0, 12, 6, 18]) };
+    let auto = S { origin: 0, ..user("auto", [0, 0, 20, 2]) };
+    let f = with_resource(&psd(true), 1050, &v6(&[link, plain, html, auto], &[]));
+    let (mut s, _) = open(&f, json!({}));
+    let opened = slices(&s);
+    assert_eq!(opened.len(), 3);
+    for layers in [true, false] {
+        let out = export(&mut s, layers);
+        let (again, r) = open(&out, json!({}));
+        assert!(warnings(&r).is_empty(), "{r}");
+        // The same rectangles and options; the auto slices are laid out again around them.
+        let mut got = slices(&again);
+        let mut want = opened.clone();
+        let order = |v: &mut Vec<(Rect, SliceOptions)>| v.sort_by(|a, b| a.0.y0.total_cmp(&b.0.y0).then(a.0.x0.total_cmp(&b.0.x0)));
+        order(&mut got);
+        order(&mut want);
+        assert_eq!(got, want);
+        let layout = again.doc().unwrap().doc.slice_layout();
+        assert!(layout.iter().any(|a| a.source == vectorcraft_doc::SliceSource::Auto));
+        assert_eq!(s.execute("document.psdInfo", &json!({"dataBase64": b64(&out)})).unwrap()["slices"], json!(3));
+    }
+}
+
+#[test]
+fn object_slices_are_written_as_user_slices_and_html_text_as_its_type() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+    let rect = r["id"].as_u64().unwrap();
+    s.execute("object.slice.make", &json!({"ids": [rect]})).unwrap();
+    s.execute("select.set", &json!({"ids": [rect]})).unwrap();
+    s.execute("object.slice.options", &json!({"kind": "noImage", "name": "box", "text": "<i>x</i>", "background": "#00ff00"})).unwrap();
+    let t = s.execute("text.create", &json!({"x": 100, "y": 50, "text": "A & B"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.slice.make", &json!({"ids": [t]})).unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    s.execute("object.slice.options", &json!({"kind": "htmlText"})).unwrap();
+    let (again, _) = open(&export(&mut s, false), json!({}));
+    let got = slices(&again);
+    assert_eq!(got.len(), 2, "{got:?}");
+    let doc = &s.doc().unwrap().doc;
+    let rb = doc.slice_bounds(vectorcraft_doc::NodeId(rect)).unwrap();
+    let boxed = got.iter().find(|g| g.1.name == "box").unwrap();
+    // Within a pixel of the object's bounds.
+    for (a, b) in [(boxed.0.x0, rb.x0), (boxed.0.y0, rb.y0), (boxed.0.x1, rb.x1), (boxed.0.y1, rb.y1)] {
+        assert!((a - b).abs() <= 1.0, "{:?} against {rb:?}", boxed.0);
+    }
+    assert_eq!((boxed.1.kind, boxed.1.text.as_str(), boxed.1.background.as_str()), (SliceKind::NoImage, "<i>x</i>", "#00ff00"));
+    let text = got.iter().find(|g| g.1.name.is_empty()).unwrap();
+    assert_eq!((text.1.kind, text.1.text.as_str()), (SliceKind::NoImage, "A &amp; B"));
+}
+
+#[test]
+fn twenty_exported_slices_open_again_with_the_one_whose_id_is_16() {
+    let columns: Vec<S> = (0..20).map(|x| user("", [x, 0, x + 1, 20])).collect();
+    let (mut s, _) = open(&with_resource(&psd(false), 1050, &v6(&columns, &[])), json!({}));
+    assert_eq!(slices(&s).len(), 20);
+    let (again, r) = open(&export(&mut s, true), json!({}));
+    assert!(warnings(&r).is_empty(), "{r}");
+    assert_eq!(slices(&again), slices(&s));
 }

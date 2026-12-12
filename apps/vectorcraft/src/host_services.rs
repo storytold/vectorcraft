@@ -1,182 +1,727 @@
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
-use super::portal_save;
+use std::collections::HashMap;
+use std::path::PathBuf;
+#[cfg(any(windows, test))]
+use std::sync::Arc;
+
+use craft::dialogs::ShowHook;
+use craft::dialogs::service::{ExtensionPolicy, FilePanels, FileService};
+use craft::host::Wake;
+use craft::platform::clipboard::ClipboardBackend;
+use craft::ui::runtime::pen::PenSource;
+use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON, Beacon};
+
+#[cfg(target_os = "macos")]
+use super::mac_tablet;
+#[cfg(target_os = "linux")]
+use super::tablet;
 #[cfg(all(windows, not(target_vendor = "win7")))]
 use super::windows_stylus;
-use super::{ClipboardProbeFactory, FilePick, PickRequest, Services, clipboard, cursor_theme, fileio, printing};
-#[cfg(target_os = "linux")]
-use super::{linux_screen_color, tablet};
-#[cfg(target_os = "macos")]
-use super::{mac_save_format, mac_screen_color, mac_tablet};
+use super::{Services, clipboard, fileio, printing};
 
-/// The window file dialogs belong to.
+/// The main window, which the pen reader looks at to tell an X11 window from a Wayland one.
 pub(crate) type Parent = Option<std::sync::Arc<winit::window::Window>>;
 
-/// What rfd's blocking and asynchronous file dialogs are both set up with.
-trait DialogSettings: Sized {
-    fn parent(self, window: &winit::window::Window) -> Self;
-    fn title(self, title: &str) -> Self;
-    fn filter(self, name: &str, exts: &[impl ToString]) -> Self;
-    fn folder(self, folder: &str) -> Self;
-    fn file_name(self, name: &str) -> Self;
+/// Routes a paste after the events that can change its keyboard focus have run.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct WindowsClipboardKeys {
+    deferred: egui::ViewportIdMap<DeferredClipboardKeys>,
+    editor_copies: egui::ViewportIdMap<Option<Arc<clipboard::ClipboardStamp>>>,
+    native_pending: egui::ViewportIdMap<KeyReceipts>,
+    native_ready: egui::ViewportIdMap<KeyReceipts>,
 }
 
-macro_rules! dialog_settings {
-    ($($dialog:ty),*) => {$(
-        impl DialogSettings for $dialog {
-            fn parent(self, window: &winit::window::Window) -> Self {
-                self.set_parent(window)
+#[cfg(any(windows, test))]
+pub(crate) type KeyReceipts = Vec<Option<clipboard::ClipboardStamp>>;
+
+#[cfg(windows)]
+thread_local! {
+    pub(crate) static CLIPBOARD_KEYS: std::cell::RefCell<WindowsClipboardKeys> = Default::default();
+}
+
+#[cfg(any(windows, test))]
+struct DeferredClipboardKeys {
+    resume: u64,
+    events: Vec<egui::Event>,
+    pastes: Vec<Option<PasteKey>>,
+}
+
+#[cfg(any(windows, test))]
+struct PasteKey {
+    offer: Option<Arc<clipboard::ClipboardStamp>>,
+    follows_copy: bool,
+}
+
+#[cfg(any(windows, test))]
+impl PasteKey {
+    fn shares_offer(&self, other: &Self) -> bool {
+        self.follows_copy == other.follows_copy
+            && match (&self.offer, &other.offer) {
+                (Some(first), Some(second)) => Arc::ptr_eq(first, second) || (first.sequence != 0 && first == second),
+                (None, None) => true,
+                _ => false,
             }
-            fn title(self, title: &str) -> Self {
-                self.set_title(title)
-            }
-            fn filter(self, name: &str, exts: &[impl ToString]) -> Self {
-                self.add_filter(name, exts)
-            }
-            fn folder(self, folder: &str) -> Self {
-                self.set_directory(folder)
-            }
-            fn file_name(self, name: &str) -> Self {
-                self.set_file_name(name)
-            }
+    }
+}
+
+#[cfg(any(windows, test))]
+type TextFocus = egui::ViewportIdMap<bool>;
+
+#[cfg(any(windows, test))]
+struct WindowsClipboardFocus;
+
+#[cfg(any(windows, test))]
+impl egui::plugin::Plugin for WindowsClipboardFocus {
+    fn debug_name(&self) -> &'static str {
+        "VectorCraft clipboard focus"
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        record_clipboard_focus(ui.ctx());
+    }
+}
+
+/// Installs the focus recorder after the runtime's end-pass focus updates.
+#[cfg(any(windows, test))]
+pub(crate) fn install_clipboard_focus(ctx: &egui::Context) {
+    ctx.add_plugin(WindowsClipboardFocus);
+}
+
+/// Records text focus while the viewport's egui memory is current.
+#[cfg(any(windows, test))]
+fn record_clipboard_focus(ctx: &egui::Context) {
+    let viewport = ctx.viewport_id();
+    let typing = ctx.text_edit_focused()
+        || craft::ui::runtime::focus::focused_rec(ctx).is_some_and(|rec| rec.stop.keys.owner == craft::behavior::OwnerClass::Text);
+    let target = if ctx.text_edit_focused() {
+        ctx.memory(|memory| memory.focused()).map(|id| (id, id))
+    } else if typing {
+        craft::ui::runtime::focus::focused_rec(ctx).map(|rec| (rec.stop.id, rec.stop.root))
+    } else {
+        None
+    };
+    ctx.data_mut(|data| {
+        let targets = data.get_temp_mut_or_default::<EditorTargets>(egui::Id::unique("vectorcraft.clipboard.editor_targets"));
+        let entry = targets.entry(viewport).or_default();
+        if entry.0 != target {
+            entry.0 = target;
+            entry.1 = entry.1.wrapping_add(1);
         }
-    )*};
+    });
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<TextFocus>(egui::Id::unique("vectorcraft.clipboard.text_focus")).insert(viewport, typing);
+    });
 }
 
-dialog_settings!(rfd::FileDialog, rfd::AsyncFileDialog);
+#[cfg(any(windows, test))]
+pub(crate) fn clipboard_input_typing(ctx: &egui::Context, raw: &egui::RawInput) -> bool {
+    ctx.data_mut(|data| {
+        let focus = data.get_temp_mut_or_default::<TextFocus>(egui::Id::unique("vectorcraft.clipboard.text_focus"));
+        focus.retain(|viewport, _| raw.viewports.contains_key(viewport));
+        raw.focused && focus.get(&raw.viewport_id).copied().unwrap_or_default()
+    })
+}
 
-/// On Linux and the BSDs the dialog is GTK's or the desktop portal's, which match a file type's
-/// `*.ext` patterns case-sensitively.
-const CASE_SENSITIVE_FILTERS: bool =
-    cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"));
+#[cfg(windows)]
+pub(crate) fn forget_clipboard_focus(ctx: &egui::Context, viewport: egui::ViewportId) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<TextFocus>(egui::Id::unique("vectorcraft.clipboard.text_focus")).remove(&viewport);
+        let entry =
+            data.get_temp_mut_or_default::<EditorTargets>(egui::Id::unique("vectorcraft.clipboard.editor_targets")).entry(viewport).or_default();
+        entry.0 = None;
+        entry.1 = entry.1.wrapping_add(1);
+    });
+}
 
-/// The extensions an open dialog's filter is given for `exts`: with `any_case`, each extension
-/// that has a letter is followed by a pattern with each letter as a `[xX]` pair, so the filter for
-/// `dib` also lists `image.DIB` and `image.Dib`.
-fn open_extensions(exts: &[impl AsRef<str>], any_case: bool) -> Vec<String> {
-    let mut out = Vec::with_capacity(exts.len() * 2);
-    for e in exts {
-        let e = e.as_ref();
-        out.push(e.to_string());
-        if any_case && e.chars().any(|c| c.is_ascii_alphabetic()) {
-            out.push(
-                e.chars()
-                    .map(|c| if c.is_ascii_alphabetic() { format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()) } else { c.to_string() })
-                    .collect(),
-            );
+#[cfg(any(windows, test))]
+type EditorTargets = egui::ViewportIdMap<(Option<(egui::Id, egui::Id)>, u64)>;
+
+#[cfg(any(windows, test))]
+type EditorRead = Result<Option<String>, craft::platform::clipboard::ClipboardError>;
+
+#[cfg(any(windows, test))]
+struct EditorPaste {
+    target: (Option<(egui::Id, egui::Id)>, u64),
+    result: std::sync::mpsc::Receiver<EditorRead>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct EditorPastes {
+    pending: egui::ViewportIdMap<Vec<EditorPaste>>,
+    read_finished: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>>,
+}
+
+#[cfg(any(windows, test))]
+impl EditorPastes {
+    fn target(ctx: &egui::Context, viewport: egui::ViewportId) -> (Option<(egui::Id, egui::Id)>, u64) {
+        ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<EditorTargets>(egui::Id::unique("vectorcraft.clipboard.editor_targets"))
+                .get(&viewport)
+                .copied()
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn start(&mut self, ctx: &egui::Context, viewport: egui::ViewportId, read: impl FnOnce() -> EditorRead + Send + 'static) {
+        let target = Self::target(ctx, viewport);
+        let (sender, result) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        let previous = self.read_finished.clone();
+        let (finished, wait) = std::sync::mpsc::channel();
+        match std::thread::Builder::new().name("clipboard-text".into()).spawn(move || {
+            // Keep reads ordered across viewports, even after a pending delivery is cancelled.
+            // Channel closure releases the next worker on completion or panic.
+            if let Some(previous) = previous {
+                let _ = previous.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+            }
+            let _finished = finished;
+            let _ = sender.send(read());
+            wake.request_repaint_of(viewport);
+        }) {
+            Ok(_) => {
+                self.read_finished = Some(Arc::new(std::sync::Mutex::new(wait)));
+                self.pending.entry(viewport).or_default().push(EditorPaste { target, result });
+            }
+            Err(error) => clipboard_key_error(ctx, &error.to_string()),
         }
     }
-    out
+
+    pub(crate) fn deliver(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.pending.retain(|viewport, _| raw.viewports.contains_key(viewport));
+        let Some(pending) = self.pending.get_mut(&raw.viewport_id) else { return };
+        let target = Self::target(ctx, raw.viewport_id);
+        // An intervening edit or focus gesture invalidates the saved insertion point.
+        let changed = !raw.focused || raw.events.iter().any(editor_insertion_changed);
+        if changed || target.0.is_none() {
+            pending.clear();
+            return;
+        }
+        while let Some(first) = pending.first() {
+            if first.target != target {
+                pending.remove(0);
+                continue;
+            }
+            match first.result.try_recv() {
+                Ok(Ok(text)) => raw
+                    .events
+                    .push(text.map_or_else(|| egui::Event::PasteImage(Arc::new(egui::ColorImage::new([0, 0], Vec::new()))), egui::Event::Paste)),
+                Ok(Err(error)) => clipboard_key_error(ctx, &error.to_string()),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => clipboard_key_error(ctx, "Clipboard text read stopped"),
+            }
+            pending.remove(0);
+        }
+    }
 }
 
-/// `d` set up for `request`: its title, file types, folder and suggested name.
-fn dialog_for<D: DialogSettings>(d: D, request: &PickRequest) -> D {
-    let pick = match request {
-        PickRequest::Open(pick) | PickRequest::Save(pick) => pick,
-        PickRequest::OpenMany => {
-            return fileio::place_filters().fold(d.title(vectorcraft_ui_egui::i18n::t("Place")), |d, (name, exts)| {
-                d.filter(
-                    vectorcraft_ui_egui::i18n::tr_ctx(vectorcraft_ui_egui::i18n::current(), "file-filter", name),
-                    &open_extensions(exts, CASE_SENSITIVE_FILTERS),
-                )
+#[cfg(any(windows, test))]
+pub(crate) fn clipboard_key_error(ctx: &egui::Context, error: &str) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.clipboard.key_error"), error.to_owned()));
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
+/// A failed publication leaves TextEdit's selection intact.
+#[cfg(any(windows, test))]
+pub(crate) fn editor_cut_publication<T>(ctx: &egui::Context, result: &std::io::Result<T>) -> bool {
+    if let Err(error) = result {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.clipboard.cut_error"), error.to_string()));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    if result.is_ok() {
+        vectorcraft_ui_egui::sysclip::editor_copy_published(ctx);
+    }
+    result.is_ok()
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct WindowsClipboardRouting {
+    editors: std::sync::Mutex<EditorPastes>,
+}
+
+#[cfg(windows)]
+impl egui::plugin::Plugin for WindowsClipboardRouting {
+    fn debug_name(&self) -> &'static str {
+        "Windows clipboard keys"
+    }
+
+    fn input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let mut editors = self.editors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let offer = CLIPBOARD_KEYS.with_borrow_mut(|keys| {
+            keys.route_editor_pastes(
+                ctx,
+                raw,
+                &mut editors,
+                || Some(Arc::new(clipboard::capture_offer())),
+                |offer| {
+                    let _mark = BEACON.activity(Activity::ClipboardRead);
+                    clipboard::shortcut_text(offer.as_ref())
+                },
+            )
+        });
+        if let Some(offer) = offer {
+            let time = raw.time.unwrap_or_else(|| ctx.input_for(raw.viewport_id, |input| input.time + f64::from(raw.predicted_dt)));
+            vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_, ours| {
+                clipboard::prepare_shortcut_paste(Arc::clone(&offer), ours, true)
             });
         }
-        PickRequest::Folder => return d,
-    };
-    let any_case = CASE_SENSITIVE_FILTERS && matches!(request, PickRequest::Open(_));
-    let d = pick.filters.iter().fold(d, |d, (name, exts)| {
-        d.filter(
-            vectorcraft_ui_egui::i18n::tr_ctx(vectorcraft_ui_egui::i18n::current(), "file-filter", name.as_str()),
-            &open_extensions(exts, any_case),
-        )
+    }
+}
+
+#[cfg(any(windows, test))]
+impl WindowsClipboardKeys {
+    pub(crate) fn capture_native(&mut self, viewport: egui::ViewportId, offer: clipboard::ClipboardStamp) -> u64 {
+        let pending = self.native_pending.entry(viewport).or_default();
+        let token = pending.len() as u64;
+        pending.push(Some(offer));
+        token
+    }
+
+    pub(crate) fn receive_native(&mut self, raw: &egui::RawInput, tokens: &[eframe::NativeKeyToken]) {
+        self.native_ready.remove(&raw.viewport_id);
+        let Some(mut pending) = self.native_pending.remove(&raw.viewport_id) else { return };
+        if tokens.is_empty() {
+            return;
+        }
+        let mut receipts = Vec::new();
+        receipts.resize_with(raw.events.len(), || None);
+        for token in tokens {
+            if matches!(raw.events.get(token.event_index), Some(egui::Event::Key { pressed: true, .. }))
+                && let Some(offer) = usize::try_from(token.token).ok().and_then(|index| pending.get_mut(index)).and_then(Option::take)
+            {
+                receipts[token.event_index] = Some(offer);
+            }
+        }
+        self.set_native(raw.viewport_id, receipts);
+    }
+
+    pub(crate) fn take_native(&mut self, viewport: egui::ViewportId) -> KeyReceipts {
+        self.native_ready.remove(&viewport).unwrap_or_default()
+    }
+
+    pub(crate) fn set_native(&mut self, viewport: egui::ViewportId, receipts: KeyReceipts) {
+        if !receipts.is_empty() {
+            self.native_ready.insert(viewport, receipts);
+        }
+    }
+
+    pub(crate) fn window_destroyed(&mut self, viewport: egui::ViewportId) {
+        self.native_pending.remove(&viewport);
+        self.native_ready.remove(&viewport);
+        self.deferred.remove(&viewport);
+        self.editor_copies.remove(&viewport);
+    }
+
+    pub(crate) fn publication_finished(&mut self, viewport: egui::ViewportId, offer: Option<clipboard::ClipboardStamp>) {
+        if let (Some(checkpoint), Some(offer)) = (self.editor_copies.get_mut(&viewport), offer) {
+            *checkpoint = Some(Arc::new(offer));
+        }
+    }
+
+    fn route_editor_pastes(
+        &mut self,
+        ctx: &egui::Context,
+        raw: &mut egui::RawInput,
+        editors: &mut EditorPastes,
+        capture: impl FnMut() -> Option<Arc<clipboard::ClipboardStamp>>,
+        read: impl Fn(Option<clipboard::ClipboardStamp>) -> EditorRead + Clone + Send + 'static,
+    ) -> Option<Arc<clipboard::ClipboardStamp>> {
+        let mut requests = Vec::new();
+        let offer = self.route_pending(
+            ctx,
+            raw,
+            |raw| clipboard_input_typing(ctx, raw),
+            capture,
+            |offer| {
+                requests.push(offer.cloned());
+                None
+            },
+        );
+        // Replay focus gestures before deciding whether an old editor request can still be delivered.
+        editors.deliver(ctx, raw);
+        for offer in requests {
+            let read = read.clone();
+            editors.start(ctx, raw.viewport_id, move || read(offer));
+        }
+        offer
+    }
+
+    #[cfg(test)]
+    pub(crate) fn route(
+        &mut self,
+        ctx: &egui::Context,
+        raw: &mut egui::RawInput,
+        typing: impl FnOnce(&egui::RawInput) -> bool,
+        capture_offer: impl FnMut() -> Option<Arc<clipboard::ClipboardStamp>>,
+        mut text: impl FnMut(Option<&clipboard::ClipboardStamp>) -> Result<Option<String>, craft::platform::clipboard::ClipboardError>,
+    ) -> Option<Arc<clipboard::ClipboardStamp>> {
+        self.route_pending(ctx, raw, typing, capture_offer, |offer| Some(text(offer)))
+    }
+
+    fn route_pending(
+        &mut self,
+        ctx: &egui::Context,
+        raw: &mut egui::RawInput,
+        typing: impl FnOnce(&egui::RawInput) -> bool,
+        mut capture_offer: impl FnMut() -> Option<Arc<clipboard::ClipboardStamp>>,
+        mut text: impl FnMut(Option<&clipboard::ClipboardStamp>) -> Option<EditorRead>,
+    ) -> Option<Arc<clipboard::ClipboardStamp>> {
+        let viewport = raw.viewport_id;
+        let mut native = self.take_native(viewport).into_iter();
+        let mut captured = None;
+        let frame = ctx.cumulative_frame_nr_for(viewport);
+        let canvas_pastes = raw.events.iter().any(|event| matches!(event, egui::Event::Key { pressed: true, .. })).then(|| {
+            let keymap = craft::ui::runtime::commands::keymap(ctx);
+            let bindings = vectorcraft_ui_egui::keymap::paste_bindings(keymap.as_deref(), craft::keymap::Platform::Windows);
+            (bindings, craft::ui::runtime::env::Env::of_root(ctx))
+        });
+        let mut follows_copy =
+            self.deferred.get(&viewport).is_some_and(|earlier| earlier.events.iter().any(|event| windows_clipboard_write(event).is_some()));
+        let mut pastes: Vec<_> = raw
+            .events
+            .iter()
+            .map(|event| {
+                let offer = native.next().flatten();
+                if windows_clipboard_write(event).is_some() {
+                    follows_copy = true;
+                    return None;
+                }
+                let text_paste = windows_text_paste_key(event);
+                (text_paste || canvas_pastes.as_ref().is_some_and(|(bindings, env)| canvas_paste_key(bindings, env.view().keyboard_layout(), event)))
+                    .then(|| PasteKey {
+                        offer: offer.map_or_else(|| captured.get_or_insert_with(&mut capture_offer).clone(), |offer| Some(Arc::new(offer))),
+                        follows_copy: text_paste && follows_copy,
+                    })
+            })
+            .collect();
+        self.adopt_editor_copy(viewport);
+        if let Some(mut earlier) = self.deferred.remove(&viewport) {
+            earlier.events.append(&mut raw.events);
+            earlier.pastes.append(&mut pastes);
+            if frame < earlier.resume {
+                self.deferred.insert(viewport, earlier);
+                ctx.request_repaint_of(viewport);
+                return None;
+            }
+            raw.events = earlier.events;
+            pastes = earlier.pastes;
+        }
+        // Shortcuts in one pass share an input time. Give different offers separate passes.
+        let mut indexed = pastes.iter().enumerate().filter_map(|(at, paste)| paste.as_ref().map(|paste| (at, paste)));
+        let offer_boundary = indexed.next().and_then(|(_, first)| indexed.find_map(|(at, paste)| (!first.shares_offer(paste)).then_some(at)));
+        if let Some(at) = clipboard_focus_boundary(&raw.events, &pastes).into_iter().chain(offer_boundary).min() {
+            let later = raw.events.split_off(at);
+            let later_pastes = pastes.split_off(at);
+            if later.iter().any(|event| matches!(event, egui::Event::WindowFocused(_))) {
+                let focused = raw
+                    .events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match event {
+                        egui::Event::WindowFocused(focused) => Some(*focused),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| ctx.input_for(viewport, |input| input.focused));
+                raw.focused = focused;
+                if let Some(info) = raw.viewports.get_mut(&viewport) {
+                    info.focused = Some(focused);
+                }
+            }
+            // egui can apply navigation focus after the end-pass plugins run.
+            let settles_late = matches!(
+                raw.events.last(),
+                Some(egui::Event::Key {
+                    key: egui::Key::Tab | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown,
+                    pressed: true,
+                    ..
+                })
+            );
+            let resume = frame + if settles_late { 2 } else { 1 };
+            self.deferred.insert(viewport, DeferredClipboardKeys { resume, events: later, pastes: later_pastes });
+            ctx.request_repaint_of(viewport);
+        }
+        let typing = typing(raw);
+        if typing && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
+            self.editor_copies.insert(viewport, None);
+        }
+        let canvas_offer =
+            raw.events.iter().zip(&pastes).find_map(|(event, paste)| {
+                paste.as_ref().filter(|_| !(typing && windows_text_paste_key(event))).and_then(|paste| paste.offer.clone())
+            });
+        let text_offer = if typing {
+            let paste = raw.events.iter().zip(&pastes).find_map(|(event, paste)| paste.as_ref().filter(|_| windows_text_paste_key(event)));
+            paste.and_then(|paste| paste.offer.clone())
+        } else {
+            None
+        };
+        route_clipboard_keys(&mut raw.events, typing, || {
+            text(text_offer.as_deref()).map(|result| result.inspect_err(|error| clipboard_key_error(ctx, &error.to_string())))
+        });
+        canvas_offer
+    }
+
+    fn adopt_editor_copy(&mut self, viewport: egui::ViewportId) {
+        let Some(publication) = self.editor_copies.remove(&viewport) else { return };
+        let Some(earlier) = self.deferred.get_mut(&viewport) else { return };
+        for (event, paste) in earlier.events.iter().zip(&mut earlier.pastes) {
+            if windows_clipboard_write(event).is_some() {
+                break;
+            }
+            let Some(paste) = paste else { continue };
+            if paste.follows_copy
+                && let Some(offer) = &publication
+            {
+                paste.offer = Some(Arc::clone(offer));
+            }
+            paste.follows_copy = false;
+        }
+    }
+}
+
+/// Keeps a paste separate from an event that can change its target or publish clipboard text.
+#[cfg(any(windows, test))]
+fn clipboard_focus_boundary(events: &[egui::Event], pastes: &[Option<PasteKey>]) -> Option<usize> {
+    use egui::Event;
+
+    // Keep the runtime's one-pointer-press rule here, before it can hold back an already routed paste.
+    let press =
+        events.iter().position(|event| matches!(event, Event::PointerButton { pressed: true, .. })).map(|at| at + 1).filter(|&at| at < events.len());
+    // Use the delivery guard here too: text and IME input can move the insertion
+    // point just as keys and focus gestures do. Replay them before delivery.
+    let needs_own_frame = |(event, paste): (&Event, &Option<PasteKey>)| paste.is_none() && editor_insertion_changed(event);
+    let paste = pastes.iter().position(Option::is_some).and_then(|at| {
+        events[..at]
+            .iter()
+            .zip(&pastes[..at])
+            .position(needs_own_frame)
+            .map(|before| before + 1)
+            .or_else(|| events[at + 1..].iter().zip(&pastes[at + 1..]).position(needs_own_frame).map(|after| at + 1 + after))
     });
-    let d = match &pick.folder {
-        Some(folder) => d.folder(folder),
-        None => d,
+    press.into_iter().chain(paste).min()
+}
+
+/// Input that makes a saved editor insertion point unsafe to reuse.
+#[cfg(any(windows, test))]
+fn editor_insertion_changed(event: &egui::Event) -> bool {
+    !windows_text_paste_key(event)
+        && !matches!(
+            event,
+            egui::Event::PointerMoved(_)
+                | egui::Event::MouseMoved(_)
+                | egui::Event::PointerGone
+                | egui::Event::MouseWheel { .. }
+                | egui::Event::ModifiersChanged(_)
+                | egui::Event::Key { pressed: false, .. }
+        )
+}
+
+#[cfg(any(windows, test))]
+fn windows_text_paste_key(event: &egui::Event) -> bool {
+    use egui::{Event, Key};
+
+    match event {
+        Event::Key { key: Key::Paste, pressed: true, .. } => true,
+        Event::Key { key: Key::V, pressed: true, modifiers, .. } => modifiers.command_only(),
+        Event::Key { key: Key::Insert, pressed: true, modifiers, .. } => modifiers.shift_only() && !modifiers.ctrl,
+        _ => false,
+    }
+}
+
+/// Finds paste bindings that could run after the preceding events settle focus.
+#[cfg(any(windows, test))]
+fn canvas_paste_key(bindings: &[craft::keymap::Binding], layout: &craft::keymap::Layout, event: &egui::Event) -> bool {
+    use craft::keymap::{KeyInput, Platform};
+
+    let platform = Platform::Windows;
+    matches!(event, egui::Event::Key { pressed: true, .. })
+        && KeyInput::from_egui(event, platform).is_some_and(|input| {
+            bindings.iter().any(|binding| {
+                let chord = &binding.trigger.chord;
+                layout.matches(chord, &input, platform)
+                    || (input.mods.shift && chord.mods.shift && layout.matches(chord, &input.with_shift_needed(false), platform))
+            })
+        })
+}
+
+/// Returns the clipboard event for a native Cut or Copy shortcut.
+#[cfg(any(windows, test))]
+fn windows_clipboard_write(event: &egui::Event) -> Option<egui::Event> {
+    use egui::{Event, Key};
+
+    let Event::Key { key, pressed: true, modifiers, .. } = event else {
+        return matches!(event, Event::Copy | Event::Cut).then(|| event.clone());
     };
-    if pick.name.is_empty() { d } else { d.file_name(&pick.name) }
-}
-
-/// A native file dialog for `request` over `parent` (on Linux the portal then shows it over the
-/// window and keeps it in front).
-#[cfg(not(target_os = "macos"))]
-fn file_dialog(request: &PickRequest, parent: &Parent) -> rfd::FileDialog {
-    match parent {
-        Some(w) => dialog_for(rfd::FileDialog::new().parent(w), request),
-        None => dialog_for(rfd::FileDialog::new(), request),
+    match key {
+        Key::Cut => Some(Event::Cut),
+        Key::X if modifiers.command_only() => Some(Event::Cut),
+        Key::Delete if modifiers.shift => Some(Event::Cut),
+        Key::Copy => Some(Event::Copy),
+        Key::C if modifiers.command_only() => Some(Event::Copy),
+        Key::Insert if modifiers.ctrl => Some(Event::Copy),
+        _ => None,
     }
 }
 
-/// Before `request`'s dialog shows: a save dialog's folder (the Templates folder) may not exist yet.
-fn make_folder(request: &PickRequest) {
-    if let PickRequest::Save(FilePick { folder: Some(folder), .. }) = request {
-        let _ = std::fs::create_dir_all(folder);
+#[cfg(test)]
+pub(crate) fn windows_clipboard_keys(events: &mut Vec<egui::Event>, typing: bool, mut text: impl FnMut() -> Option<String>) {
+    route_clipboard_keys(events, typing, || Some(Ok(text())));
+}
+
+/// Keeps Ctrl+V on the canvas keymap and requests text for a paste into an editor.
+#[cfg(any(windows, test))]
+fn route_clipboard_keys(events: &mut Vec<egui::Event>, typing: bool, mut text: impl FnMut() -> Option<EditorRead>) {
+    use egui::{Event, Key, Modifiers};
+
+    if !events.iter().any(|event| matches!(event, Event::Key { pressed: true, .. })) {
+        return;
+    }
+    let input = std::mem::take(events);
+    events.reserve(input.len());
+    for event in input {
+        let Event::Key { key, pressed: true, .. } = event else {
+            events.push(event);
+            continue;
+        };
+        if let Some(write) = windows_clipboard_write(&event) {
+            events.push(write);
+            continue;
+        }
+        match key {
+            _ if typing && windows_text_paste_key(&event) => {
+                if let Some(Ok(text)) = text() {
+                    events.push(text.map_or_else(
+                        // The runtime treats a picture event as a paste without text.
+                        || Event::PasteImage(std::sync::Arc::new(egui::ColorImage::new([0, 0], Vec::new()))),
+                        Event::Paste,
+                    ));
+                }
+            }
+            Key::Paste | Key::Insert if windows_text_paste_key(&event) => {
+                for pressed in [true, false] {
+                    events.push(Event::Key {
+                        key: Key::V,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers { ctrl: true, command: true, ..Modifiers::NONE },
+                    });
+                }
+            }
+            _ => events.push(event),
+        }
     }
 }
 
-/// Show `dialog` for `request` (on the calling thread, until it closes) → the paths picked. On
-/// Linux and the BSDs a save dialog with two or more file types is the desktop portal's, over
-/// `parent`, and its answer also names the file type picked ([`portal_save`]); `dialog` shows when
-/// the portal can't.
-#[cfg(not(target_os = "macos"))]
-#[cfg_attr(windows, allow(unused_variables))]
-fn show_dialog(dialog: rfd::FileDialog, request: &PickRequest, parent: &Parent) -> Vec<String> {
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
-    if let PickRequest::Save(pick) = request
-        && let Some(answer) = portal_save::pick(pick, parent.as_deref())
+/// The native file service and the panels that show its dialogs. `folders` are the folders the last
+/// session's picks chose, so a pick of this one starts where that ended.
+pub(crate) fn file_service(wake: Wake, folders: HashMap<String, PathBuf>) -> (FileService, FilePanels) {
+    let (service, panels) = FileService::new(wake);
+    let panels = panels.extension_policy(ExtensionPolicy::AS_TYPED).show_hook(marking_dialogs(&BEACON));
+    (service.with_last_folders(folders), panels)
+}
+
+/// A hook that marks `beacon` as in a dialog while the dialog shows: it waits for the user, so the
+/// hang report (`hang_watch`) doesn't take the wait for a stall. Making the dialog stays timed.
+fn marking_dialogs(beacon: &'static Beacon) -> ShowHook {
+    Box::new(move |show: &mut dyn FnMut()| {
+        let _mark = beacon.activity(Activity::Dialog);
+        show();
+    })
+}
+
+/// Starts the host's tablet reader for `window`: the pen source it writes the pen's pressure and end
+/// into. XInput2 under X11 and XWayland, AppKit's events on macOS, the pen's pointer messages on
+/// Windows; other windows read the pen from touch events only (`None`).
+pub(crate) fn start_pen(window: &Parent) -> Option<PenSource> {
+    #[cfg(target_os = "linux")]
     {
-        return answer;
+        use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        let x11 = window
+            .as_ref()
+            .and_then(|w| w.window_handle().ok())
+            .is_some_and(|h| matches!(h.as_raw(), RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)));
+        x11.then(tablet::start).flatten()
     }
-    let paths = match request {
-        PickRequest::Open(_) => dialog.pick_file().into_iter().collect(),
-        PickRequest::OpenMany => dialog.pick_files().unwrap_or_default(),
-        PickRequest::Save(_) => dialog.save_file().into_iter().collect(),
-        PickRequest::Folder => dialog.pick_folder().into_iter().collect(),
-    };
-    paths.into_iter().map(|p| p.to_string_lossy().to_string()).collect()
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        mac_tablet::start()
+    }
+    #[cfg(all(windows, not(target_vendor = "win7")))]
+    {
+        let _ = window;
+        Some(windows_stylus::start())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", all(windows, not(target_vendor = "win7")))))]
+    {
+        let _ = window;
+        None
+    }
 }
 
-/// Show the dialog for `request` over `parent` now → the paths picked.
-#[cfg(not(target_os = "macos"))]
-fn pick_now(request: PickRequest, parent: &Parent) -> Vec<String> {
-    let beacon = &vectorcraft_ui_egui::hang_beacon::BEACON;
-    marked_dialog(beacon, || make_folder(&request), || show_dialog(file_dialog(&request, parent), &request, parent))
-}
-
-/// Run `prepare` (making the dialog's folder), then `show`, marked on `beacon` as a dialog: the
-/// dialog waits for the user and is not a stall for the hang report (`hang_watch`), while `prepare`
-/// is still timed.
-#[cfg(not(target_os = "macos"))]
-fn marked_dialog<T>(beacon: &vectorcraft_ui_egui::hang_beacon::Beacon, prepare: impl FnOnce(), show: impl FnOnce() -> T) -> T {
-    prepare();
-    let _mark = beacon.activity(vectorcraft_ui_egui::hang_beacon::Activity::Dialog);
-    show()
-}
-
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 #[test]
-fn making_a_dialogs_folder_is_timed_and_the_dialog_is_not() {
-    use vectorcraft_ui_egui::hang_beacon::{Activity, Beacon};
-    let beacon = Beacon::new();
-    let mut preparing = None;
-    let showing = marked_dialog(&beacon, || preparing = Some(beacon.sample().activity), || beacon.sample().activity);
-    assert_eq!(preparing, Some(Activity::None), "making the folder is timed");
-    assert_eq!(showing, Activity::Dialog, "the dialog is not");
+fn a_dialog_is_marked_while_it_shows_and_not_after() {
+    let beacon: &'static Beacon = Box::leak(Box::new(Beacon::new()));
+    let mut hook = marking_dialogs(beacon);
+    let mut showing = None;
+    hook(&mut || showing = Some(beacon.sample().activity));
+    assert_eq!(showing, Some(Activity::Dialog), "a dialog waiting for the user is not a stall");
     assert_eq!(beacon.sample().activity, Activity::None, "the mark ends with the dialog");
-}
-
-/// macOS shows no dialog in line: its modal loop would run inside winit's event handler, and an
-/// event winit held back meanwhile aborts the app (#867). Dialogs are sheets there ([`start_pick`]);
-/// one asked for any other way (a bug: outside a command, a dialog's OK or a button) picks nothing.
-#[cfg(target_os = "macos")]
-fn pick_now(request: PickRequest, _parent: &Parent) -> Vec<String> {
-    log::error!("no file dialog shown for {request:?}: macOS shows them as sheets, from commands, dialogs' OK and buttons only");
-    Vec::new()
 }
 
 /// File → Show in Folder: select `path` in Finder / Explorer, or open its folder elsewhere.
 fn reveal(path: &str) -> Result<(), String> {
     explorer_safe(path)?;
-    reveal_command(path).spawn().map(|_| ()).map_err(|e| format!("can't show {path}: {e}"))
+    spawn_detached(&mut reveal_command(path)).map(drop).map_err(|e| format!("can't show {path}: {e}"))
+}
+
+/// The thread that waits for a process [`spawn_detached`] started; it returns the exit status.
+pub(crate) type Reaper = std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>>;
+
+/// Starts `c` without the caller waiting for it. On Windows dropping the `Child` closes its handle,
+/// so there is no reaper. Elsewhere a thread waits for the process, so it is reaped when it ends
+/// instead of staying a zombie until the app exits. The thread starts first, so a process is never
+/// started without a waiter.
+pub(crate) fn spawn_detached(c: &mut std::process::Command) -> std::io::Result<Option<Reaper>> {
+    #[cfg(windows)]
+    let started = c.spawn().map(|_| None);
+    #[cfg(not(windows))]
+    let started = {
+        let (send, receive) = std::sync::mpsc::channel::<std::process::Child>();
+        let reaper = std::thread::Builder::new().name("process reaper".into()).spawn(move || match receive.recv() {
+            Ok(mut child) => child.wait(),
+            Err(_) => Err(std::io::Error::other("the process did not start")),
+        })?;
+        let child = c.spawn()?;
+        // The reaper holds the receiver until it gets the child, so this send always arrives.
+        let _ = send.send(child);
+        Ok(Some(reaper))
+    };
+    started
+}
+
+/// Linux keeps `/proc/<pid>` in state `Z` for a process that ended until its parent waits for it.
+/// A pid the kernel has given to a new process since is not in state `Z`.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_started_process_is_reaped_once_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    let mut c = std::process::Command::new("sh");
+    c.arg("-c").arg("echo $$ > \"$1\"; exit 3").arg("sh").arg(&pid_file);
+    let reaper = spawn_detached(&mut c).unwrap().expect("a reaper on Linux");
+    let status = reaper.join().unwrap().unwrap();
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let pid = pid.trim().to_string();
+    assert!(!pid.is_empty(), "the process wrote its pid");
+    // `/proc/<pid>/stat` is `pid (comm) state ...`; a missing file means the pid is free.
+    let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| s.rsplit_once(") ").and_then(|(_, rest)| rest.split(' ').next().map(str::to_string)));
+    assert_ne!(state.as_deref(), Some("Z"), "process {pid} is still a zombie");
+    assert_eq!(status.code(), Some(3), "the reaper reads the process's own exit");
 }
 
 #[cfg(target_os = "macos")]
@@ -202,6 +747,50 @@ fn reveal_command(path: &str) -> std::process::Command {
     let mut c = std::process::Command::new("xdg-open");
     c.arg(folder);
     c
+}
+
+/// Opens the `file:` URL of a file the app wrote (View PDF after Saving, Show in Browser) in the
+/// default web browser.
+fn open_file_url(url: &str) -> Result<(), String> {
+    webbrowser::open(url).map_err(|e| format!("can't open {url}: {e}"))
+}
+
+/// Opens a link with the system's handler, without the caller waiting for it:
+/// `craft::platform::open::open_external` on macOS and Windows, xdg-open elsewhere ([`link_command`]).
+pub(crate) fn open_link(url: &str) -> Result<(), String> {
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let mut c = link_command(url)?;
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        spawn_detached(&mut c).map(drop).map_err(|e| format!("can't open {url}: {e}"))
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        craft::platform::open::open_external(url)
+    }
+}
+
+/// xdg-open with `url` as its only argument, as `craft::platform::open::open_external` runs it.
+/// xdg-open stops with "unexpected option" at any argument that starts with `-`, so a URL that
+/// starts with `-` is refused. [`open_link`] starts it with [`spawn_detached`], which reaps the
+/// process when it ends; `open_external` does not wait for the process it starts.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn link_command(url: &str) -> Result<std::process::Command, String> {
+    if url.starts_with('-') {
+        return Err(format!("can't open {url}: it starts with '-'"));
+    }
+    let mut c = std::process::Command::new("xdg-open");
+    c.arg(url);
+    Ok(c)
+}
+
+#[cfg(all(test, not(any(target_os = "macos", windows))))]
+#[test]
+fn xdg_open_gets_the_link_alone_and_never_an_option() {
+    let c = link_command("https://discord.gg/artcraft").unwrap();
+    assert_eq!(c.get_program(), "xdg-open");
+    assert_eq!(c.get_args().collect::<Vec<_>>(), ["https://discord.gg/artcraft"], "xdg-open refuses a `--` before the URL");
+    assert!(link_command("--help").is_err(), "xdg-open would read it as an option");
 }
 
 /// Read a whole file. A device or pipe may never end: only a regular file is read.
@@ -249,133 +838,24 @@ fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     fileio::write_atomic(std::path::Path::new(path), bytes).map_err(|e| e.to_string())
 }
 
-/// Linux: show the dialog for `request` over `parent` on a thread of its own, answering on the
-/// receiver. Shown on the UI thread, nothing would answer the compositor meanwhile, which then
-/// offers to kill the window as not responding (#592).
-#[cfg(not(target_os = "macos"))]
-fn start_pick(request: PickRequest, parent: &Parent, ui: &egui::Context) -> Option<std::sync::mpsc::Receiver<Vec<String>>> {
-    let dialog = file_dialog(&request, parent);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let ui = ui.clone();
-    let parent = parent.clone();
-    std::thread::Builder::new()
-        .name("file-dialog".into())
-        .spawn(move || {
-            make_folder(&request);
-            // The app gone meanwhile has no use for the answer.
-            let _ = tx.send(show_dialog(dialog, &request, &parent));
-            ui.request_repaint();
-        })
-        .ok()?;
-    Some(rx)
-}
-
-/// The paths a dialog shown as a sheet picks, once it closes.
-#[cfg(target_os = "macos")]
-type SheetAnswer = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send>>;
-
-/// macOS: show the dialog for `request` as a sheet on `parent`'s window, answering on the receiver
-/// (#867). Shown in line, the panel ran AppKit's modal event loop inside winit's event handler: an
-/// event winit had held back meanwhile (one came as a resize of the panel ended) then re-entered
-/// the handler, and winit's panic there, inside an AppKit callback, aborted the app. The sheet
-/// returns at once and the window keeps running; a thread of its own waits for the answer.
-#[cfg(target_os = "macos")]
-fn start_pick(request: PickRequest, parent: &Parent, ui: &egui::Context) -> Option<std::sync::mpsc::Receiver<Vec<String>>> {
-    use winit::raw_window_handle::HasWindowHandle as _;
-    // rfd runs the panel modally after all unless it has the running app's window to hold the
-    // sheet (and from another thread it can't reach the window): no dialog then (`pick_now`).
-    let mtm = objc2::MainThreadMarker::new();
-    let running = mtm.is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isRunning());
-    let Some(window) = parent.as_ref().filter(|w| running && w.window_handle().is_ok()) else {
-        log::error!("no window to show the file dialog on (main thread: {}, running: {running})", mtm.is_some());
-        return None;
-    };
-    // The thread first, so the answer of a sheet once shown always has somewhere to go.
-    let (sheet_tx, sheet_rx) = std::sync::mpsc::channel::<SheetAnswer>();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let ui = ui.clone();
-    std::thread::Builder::new()
-        .name("file-dialog".into())
-        .spawn(move || {
-            if let Ok(answer) = sheet_rx.recv() {
-                // The app gone meanwhile has no use for the answer.
-                let _ = tx.send(pollster::block_on(answer));
-                ui.request_repaint();
-            }
-        })
-        .ok()?;
-    make_folder(&request);
-    // The panel is built and the sheet is begun below, on the main thread (as it must).
-    let dialog = dialog_for(rfd::AsyncFileDialog::new().parent(window), &request);
-    let path = |f: &rfd::FileHandle| f.path().to_string_lossy().to_string();
-    let answer: SheetAnswer = match request {
-        PickRequest::Open(_) => {
-            let picked = dialog.pick_file();
-            Box::pin(async move { picked.await.iter().map(path).collect() })
-        }
-        PickRequest::OpenMany => {
-            let picked = dialog.pick_files();
-            Box::pin(async move { picked.await.unwrap_or_default().iter().map(path).collect() })
-        }
-        // A save panel with two or more named file types is built by `mac_save_format`, which sets
-        // up its Format menu before the sheet begins (#866); rfd shows the others.
-        PickRequest::Save(pick) => match mac_save_format::begin(window, &pick) {
-            // The dialog thread blocks here until the sheet answers.
-            Ok(mac_save_format::Begin::Shown(picked)) => Box::pin(async move { picked.recv().unwrap_or_default() }),
-            Ok(mac_save_format::Begin::DeferToRfd) => {
-                // Nothing is added to the sheet once rfd has begun it: an accessory view set then
-                // made recent macOS versions dismiss the sheet at once (#1800).
-                let picked = dialog.save_file();
-                Box::pin(async move { picked.await.iter().map(path).collect() })
-            }
-            // AppKit returned nil for the panel. rfd uses the same `+savePanel` and would panic
-            // on that nil; treat the pick as cancelled instead (#5980).
-            Err(()) => Box::pin(async move { Vec::new() }),
-        },
-        PickRequest::Folder => {
-            let picked = dialog.pick_folder();
-            Box::pin(async move { picked.await.iter().map(path).collect() })
-        }
-    };
-    // The thread can't be gone: it waits for this. If it were, its receiver answers as cancelled.
-    let _ = sheet_tx.send(answer);
-    Some(rx)
-}
-
-/// The host's services; `ui` is woken when a file dialog answers.
-pub(crate) fn services(parent: Parent, ui: egui::Context) -> Services {
-    use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    let wayland = parent.as_ref().and_then(|w| w.window_handle().ok()).is_some_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
-    // A window on X11 (XWayland included) reads a tablet pen's pressure itself (#764).
-    #[cfg(target_os = "linux")]
-    let x11 = parent
-        .as_ref()
-        .and_then(|w| w.window_handle().ok())
-        .is_some_and(|h| matches!(h.as_raw(), RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)));
-    let (clip, clip_probe) = (parent.clone(), parent.clone());
-    let (p1, p2, p3, p4, p5) = (parent.clone(), parent.clone(), parent.clone(), parent.clone(), parent);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let sampled_ui = ui.clone();
-    #[cfg(target_os = "linux")]
-    let sampled_parent = p1.clone();
+/// The host's services. File dialogs, the clipboard, URLs, the pen and the screen color picker are
+/// the framework's.
+pub(crate) fn services(window: Parent) -> Services {
+    let probe_window = window.clone();
     Services {
-        pick_open: Some(Box::new(move |pick: &FilePick| pick_now(PickRequest::Open(pick.clone()), &p1).into_iter().next())),
-        pick_open_multi: Some(Box::new(move || pick_now(PickRequest::OpenMany, &p2))),
-        pick_save: Some(Box::new(move |pick: &FilePick| pick_now(PickRequest::Save(pick.clone()), &p3).into_iter().next())),
-        // Linux shows dialogs on a thread of their own (#592), macOS as sheets (#867); Windows
-        // dialogs run the window's events while they are open.
-        start_pick: cfg!(unix).then(|| Box::new(move |request: PickRequest| start_pick(request, &p5, &ui)) as vectorcraft_ui_egui::picks::StartPick),
-        dialogs_are_sheets: cfg!(target_os = "macos"),
-        wayland,
-        no_cursor_theme: wayland && cursor_theme::theme_missing(),
-        #[cfg(target_os = "linux")]
-        stylus: if x11 { tablet::start() } else { None },
-        // macOS reads it from AppKit's events (#852).
-        #[cfg(target_os = "macos")]
-        stylus: mac_tablet::start(),
-        // Windows reads it from the pen's pointer messages (`windows_stylus`).
+        // Every format Copy offers and Paste reads. Its calls are marked for the hang report (`hang_watch`).
+        clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
         #[cfg(windows)]
-        stylus: Some(windows_stylus::start()),
+        clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
+        #[cfg(windows)]
+        clipboard_written_sequence: Some(clipboard::written_sequence),
+        // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
+        // owner that never answers holds a text read for up to 4 s for each format it tries, and
+        // quitting waits up to `craft::platform::clipboard::PROBE_STOP_WAIT` for that thread. Windows
+        // only asks which formats the clipboard holds and macOS asks the pasteboard server, so they
+        // check in line. The probe's handle is made on its own thread, from the window (`Send`).
+        clipboard_probe: cfg!(target_os = "linux")
+            .then(|| Box::new(move || clipboard::system_clipboard(probe_window)) as Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>),
         read: Some(Box::new(read_file)),
         // Load Actions… refuses a file over its size limit without reading all of it.
         read_head: Some(Box::new(read_file_head)),
@@ -389,32 +869,21 @@ pub(crate) fn services(parent: Parent, ui: egui::Context) -> Services {
         stream_shared: Some(std::sync::Arc::new(|p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
             fileio::write_file_with(p, fill).map_err(|e| e.to_string())
         })),
-        // Every format Copy offers and Paste reads (menu-bar Paste never sees egui's Paste event).
-        // Its calls are marked for the hang report (`hang_watch`).
-        system_clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(clip)))),
-        // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
-        // owner that never answers holds a text read for up to 4 s for each format it tries, and
-        // quitting waits up to `CLIPBOARD_PROBE_STOP_WAIT` for that thread. Windows only asks which
-        // formats the clipboard holds and macOS asks the pasteboard server, so they check in line.
-        // The probe's handle is made on its own thread, from the window (`Send`), not its raw display.
-        clipboard_probe: cfg!(target_os = "linux").then(|| Box::new(move || clipboard::system_clipboard(clip_probe)) as ClipboardProbeFactory),
-        // Help → Discord / website / GitHub, the Discord button, About and Home links.
-        open_url: Some(Box::new(|url: &str| {
-            let _ = webbrowser::open(url);
-        })),
         reveal: Some(Box::new(reveal)),
         // Links panel: Edit Original; Package: Show Package. Relink to Folder and Package pick folders.
         open_file: Some(Box::new(open_file)),
+        // View PDF after Saving and Show in Browser open the file they wrote.
+        open_file_url: Some(Box::new(open_file_url)),
         // Edit Original of a raster image with Use System Defaults for Edit Original off (#5236).
         open_in_photocraft: Some(Box::new(open_in_photocraft)),
-        pick_folder: Some(Box::new(move || pick_now(PickRequest::Folder, &p4).into_iter().next())),
-        // Sample Color from Screen: the system's color sampler.
-        #[cfg(target_os = "macos")]
-        screen_color: Some(mac_screen_color::sampler(sampled_ui)),
-        #[cfg(target_os = "linux")]
-        screen_color: Some(linux_screen_color::sampler(sampled_ui, sampled_parent)),
+        check_application: Some(Box::new(|p| check_app(std::path::Path::new(p)))),
+        open_in_application: Some(Box::new(open_in_application)),
         // File → Print: the system's printers and print queue.
-        print: Some(Box::new(printing::SystemPrint)),
+        print: Some(Box::new(printing::SystemPrint::default())),
+        // The tablet driver's Wintab context, which reads an airbrush pen's finger wheel, opens
+        // only while the active tool uses the wheel.
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        stylus_wheel: Some(Box::new(super::windows_wintab::set_wheel_used)),
         ..Default::default()
     }
 }
@@ -441,7 +910,7 @@ fn open_file(path: &str) -> Result<(), String> {
     let mut c = std::process::Command::new("xdg-open");
     #[cfg(not(windows))]
     c.arg(path);
-    c.spawn().map(|_| ()).map_err(|e| format!("can't open {path}: {e}"))
+    spawn_detached(&mut c).map(drop).map_err(|e| format!("can't open {path}: {e}"))
 }
 
 /// Edit Original with Preferences › File Handling › Use System Defaults for Edit Original off
@@ -452,15 +921,32 @@ fn open_in_photocraft(path: &str) -> Result<bool, String> {
     explorer_safe(path)?;
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from);
     let Some(app) = find_photocraft(home.as_deref(), std::env::var_os("PATH").as_deref()) else { return Ok(false) };
+    launch_application(&app, path)
+}
+
+/// A missing chosen editor falls back; invalid applications and failed launches remain errors.
+fn open_in_application(app: &str, path: &str) -> Result<bool, String> {
+    explorer_safe(path)?;
+    let app = std::path::Path::new(app);
+    match std::fs::metadata(app) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot inspect {}: {e}", app.display())),
+        Ok(_) => {}
+    }
+    check_app(app)?;
+    launch_application(app, path)
+}
+
+fn launch_application(app: &std::path::Path, path: &str) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
     let mut c = {
         let mut c = std::process::Command::new("open");
-        c.arg("-a").arg(&app).arg(path);
+        c.arg("-a").arg(app).arg(path);
         c
     };
     #[cfg(not(target_os = "macos"))]
     let mut c = {
-        let mut c = std::process::Command::new(&app);
+        let mut c = std::process::Command::new(app);
         c.arg(path);
         c
     };
@@ -499,7 +985,7 @@ fn open_in_photocraft(path: &str) -> Result<bool, String> {
         }
     }
     #[cfg(not(target_os = "macos"))]
-    c.spawn().map(|_| true).map_err(|e| format!("can't open {path} in {}: {e}", app.display()))
+    spawn_detached(&mut c).map(|_| true).map_err(|e| format!("can't open {path} in {}: {e}", app.display()))
 }
 
 /// PhotoCraft where it is installed: the first of [`photocraft_candidates`] that is an application.
@@ -633,6 +1119,17 @@ mod open_with_tests {
         tempfile::Builder::new().prefix(&format!("vc-open-with-{name}-")).tempdir().unwrap()
     }
 
+    #[test]
+    fn chosen_editor_only_falls_back_when_missing() {
+        let dir = scratch("chosen");
+        let missing = dir.path().join("Missing.exe");
+        assert!(!super::open_in_application(&missing.to_string_lossy(), "image with spaces.png").unwrap());
+        let doc = dir.path().join("notes.txt");
+        std::fs::write(&doc, "not an application").unwrap();
+        assert!(super::open_in_application(&doc.to_string_lossy(), "image.png").is_err());
+        assert!(super::open_in_application(&dir.path().to_string_lossy(), "image.png").is_err());
+    }
+
     /// #5236: only an application counts as PhotoCraft, never a document, a folder or a missing
     /// path.
     #[test]
@@ -753,82 +1250,333 @@ mod open_with_tests {
 }
 
 #[cfg(test)]
-mod dialog_tests {
-    use super::{CASE_SENSITIVE_FILTERS, DialogSettings, FilePick, PickRequest, dialog_for, fileio, open_extensions};
+mod editor_paste_tests {
+    use super::*;
+    use std::sync::mpsc;
 
-    /// The file types a dialog was given, by label.
-    #[derive(Default)]
-    struct Filters(Vec<(String, Vec<String>)>);
+    fn focused() -> (egui::Context, egui::Id) {
+        let ctx = egui::Context::default();
+        let editor = egui::Id::unique("async editor");
+        install_clipboard_focus(&ctx);
+        let mut value = String::new();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().memory_mut(|memory| memory.request_focus(editor));
+            egui::TextEdit::singleline(&mut value).id(editor).show(ui);
+        })
+        .drop_without_applying_deltas();
+        (ctx, editor)
+    }
 
-    impl DialogSettings for Filters {
-        fn parent(self, _window: &winit::window::Window) -> Self {
-            self
-        }
-        fn title(self, _title: &str) -> Self {
-            self
-        }
-        fn filter(mut self, name: &str, exts: &[impl ToString]) -> Self {
-            self.0.push((name.to_string(), exts.iter().map(ToString::to_string).collect()));
-            self
-        }
-        fn folder(self, _folder: &str) -> Self {
-            self
-        }
-        fn file_name(self, _name: &str) -> Self {
-            self
+    #[test]
+    fn editor_paste_reads_on_a_worker_and_delivers_to_the_requesting_editor() {
+        let (ctx, _) = focused();
+        let mut pastes = EditorPastes::default();
+        let caller = std::thread::current().id();
+        let (release, wait) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        pastes.start(&ctx, egui::ViewportId::ROOT, move || {
+            assert_ne!(std::thread::current().id(), caller);
+            wait.recv().unwrap();
+            finished.send(()).unwrap();
+            Ok(Some("delayed text".into()))
+        });
+        let mut raw = egui::RawInput::default();
+        pastes.deliver(&ctx, &mut raw);
+        assert!(raw.events.is_empty(), "input must return while the owner is rendering");
+        release.send(()).unwrap();
+        done.recv().unwrap();
+        // Joining the worker via its result channel avoids relying on scheduling.
+        let pending = &mut pastes.pending.get_mut(&egui::ViewportId::ROOT).unwrap()[0];
+        let result = pending.result.recv().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        sender.send(result).unwrap();
+        pending.result = receiver;
+        pastes.deliver(&ctx, &mut raw);
+        assert!(matches!(raw.events.as_slice(), [egui::Event::Paste(text)] if text == "delayed text"));
+    }
+
+    #[test]
+    fn editor_paste_serializes_reads_even_after_delivery_is_cancelled() {
+        let (ctx, _) = focused();
+        let mut pastes = EditorPastes::default();
+        let (release, wait) = mpsc::channel();
+        let (entered, started) = mpsc::channel();
+        let (trace, order) = mpsc::channel();
+        let first_trace = trace.clone();
+        pastes.start(&ctx, egui::ViewportId::ROOT, move || {
+            entered.send(()).unwrap();
+            wait.recv().unwrap();
+            first_trace.send("first read finished").unwrap();
+            Ok(Some("first".into()))
+        });
+        started.recv().unwrap();
+        // Cancelling delivery must not let another viewport race the still-running read.
+        let mut raw = egui::RawInput { focused: false, ..Default::default() };
+        pastes.deliver(&ctx, &mut raw);
+        let (entered, second_started) = mpsc::channel();
+        let second_window = egui::ViewportId::from_hash_of("second window");
+        pastes.start(&ctx, second_window, move || {
+            trace.send("second read started").unwrap();
+            entered.send(()).unwrap();
+            Ok(Some("second".into()))
+        });
+        // Give an incorrectly unblocked reader a chance to run, then check the actual
+        // read order after both workers finish. A timeout alone proves nothing.
+        let _ = second_started.recv_timeout(std::time::Duration::from_millis(100));
+        release.send(()).unwrap();
+        let result = pastes.pending[&second_window][0].result.recv().unwrap().unwrap();
+        assert_eq!(result.as_deref(), Some("second"));
+        assert_eq!(order.into_iter().collect::<Vec<_>>(), ["first read finished", "second read started"]);
+    }
+
+    #[test]
+    fn editor_paste_survives_scrolling_and_pointer_departure() {
+        for event in [
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 20.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Unknown,
+            },
+            egui::Event::PointerGone,
+        ] {
+            let (ctx, _) = focused();
+            let mut pastes = EditorPastes::default();
+            let (sender, result) = mpsc::channel();
+            pastes
+                .pending
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .push(EditorPaste { target: EditorPastes::target(&ctx, egui::ViewportId::ROOT), result });
+            let mut raw = egui::RawInput { events: vec![event], ..Default::default() };
+            pastes.deliver(&ctx, &mut raw);
+            assert_eq!(pastes.pending[&egui::ViewportId::ROOT].len(), 1);
+            sender.send(Ok(Some("delayed".into()))).unwrap();
+            raw.events.clear();
+            pastes.deliver(&ctx, &mut raw);
+            assert!(matches!(raw.events.as_slice(), [egui::Event::Paste(text)] if text == "delayed"));
         }
     }
 
-    /// Does the case-sensitive pattern `*.{ext}` match `name`? `ext` may hold literal characters,
-    /// `*` and `[..]` sets.
-    fn matches(ext: &str, name: &str) -> bool {
-        fn here(p: &[char], n: &[char]) -> bool {
-            match p.split_first() {
-                None => n.is_empty(),
-                Some(('*', rest)) => (0..=n.len()).any(|i| here(rest, &n[i..])),
-                Some(('[', rest)) => {
-                    let Some(end) = rest.iter().position(|&c| c == ']') else { return false };
-                    n.split_first().is_some_and(|(c, n)| rest[..end].contains(c) && here(&rest[end + 1..], n))
+    #[test]
+    fn editor_paste_survives_shortcut_modifier_release_while_reading() {
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::CTRL, egui::Modifiers::SHIFT] {
+            let (ctx, _) = focused();
+            let mut keys = WindowsClipboardKeys::default();
+            let mut pastes = EditorPastes::default();
+            let (sender, result) = mpsc::channel();
+            pastes
+                .pending
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .push(EditorPaste { target: EditorPastes::target(&ctx, egui::ViewportId::ROOT), result });
+            let mut raw = egui::RawInput { events: vec![egui::Event::ModifiersChanged(modifiers)], ..Default::default() };
+            keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no new paste requested"));
+            assert_eq!(pastes.pending[&egui::ViewportId::ROOT].len(), 1, "modifier changes preserve the insertion point");
+            sender.send(Ok(Some("delayed".into()))).unwrap();
+            raw.events.clear();
+            keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no new paste requested"));
+            assert!(matches!(raw.events.as_slice(), [egui::Event::Paste(text)] if text == "delayed"));
+        }
+    }
+
+    #[test]
+    fn editor_paste_replays_a_deferred_focus_gesture_before_delivering_text() {
+        let (ctx, _) = focused();
+        let mut keys = WindowsClipboardKeys::default();
+        let mut pastes = EditorPastes::default();
+        let click = egui::Event::PointerButton {
+            pos: egui::pos2(20.0, 20.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        keys.deferred.insert(egui::ViewportId::ROOT, DeferredClipboardKeys { resume: 0, events: vec![click.clone()], pastes: vec![None] });
+        let (sender, result) = mpsc::channel();
+        sender.send(Ok(Some("stale".into()))).unwrap();
+        pastes
+            .pending
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .push(EditorPaste { target: EditorPastes::target(&ctx, egui::ViewportId::ROOT), result });
+        let mut raw = egui::RawInput::default();
+        keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no new paste was requested"));
+        assert_eq!(raw.events, [click]);
+        assert!(pastes.pending[&egui::ViewportId::ROOT].is_empty());
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        let mut raw = egui::RawInput::default();
+        keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no new paste was requested"));
+        assert!(raw.events.is_empty(), "a stale result must not be replayed in a later frame");
+    }
+
+    #[test]
+    fn editor_paste_routes_same_batch_edits_before_delivering_new_requests() {
+        for edit in [
+            egui::Event::Text("typed".into()),
+            egui::Event::Ime(egui::ImeEvent::Commit("committed".into())),
+            egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 1, after_bytes: 0 }),
+            egui::Event::Paste("native paste".into()),
+        ] {
+            for paste_first in [true, false] {
+                let (ctx, editor) = focused();
+                let mut keys = WindowsClipboardKeys::default();
+                let mut pastes = EditorPastes::default();
+                let shortcut = egui::Event::Key {
+                    key: egui::Key::V,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE },
+                };
+                let events = if paste_first { vec![shortcut.clone(), edit.clone()] } else { vec![edit.clone(), shortcut] };
+                let mut raw = egui::RawInput { events, ..Default::default() };
+                keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| Ok(Some("clipboard".into())));
+                assert_eq!(raw.events.as_slice(), if paste_first { &[][..] } else { std::slice::from_ref(&edit) });
+                if paste_first {
+                    // Complete the worker before replaying the edit, so readiness cannot
+                    // hide a stale insertion. Keep the result queued for normal delivery.
+                    let pending = &mut pastes.pending.get_mut(&egui::ViewportId::ROOT).unwrap()[0];
+                    let result = pending.result.recv().unwrap();
+                    let (sender, receiver) = mpsc::channel();
+                    sender.send(result).unwrap();
+                    pending.result = receiver;
+                } else {
+                    assert!(pastes.pending.is_empty(), "the earlier edit must run before requesting paste");
                 }
-                Some((c, rest)) => n.split_first().is_some_and(|(d, n)| d == c && here(rest, n)),
+                let mut value = String::new();
+                ctx.run_ui(raw, |ui| {
+                    egui::TextEdit::singleline(&mut value).id(editor).show(ui);
+                })
+                .drop_without_applying_deltas();
+                let mut raw = egui::RawInput::default();
+                keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| Ok(Some("clipboard".into())));
+                if paste_first {
+                    assert_eq!(raw.events.as_slice(), std::slice::from_ref(&edit));
+                    assert!(pastes.pending[&egui::ViewportId::ROOT].is_empty(), "a later edit must cancel the new paste");
+                    raw.events.clear();
+                    keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no further paste requested"));
+                    assert!(raw.events.is_empty(), "cancelled text must not appear in a later frame");
+                } else {
+                    assert!(raw.events.is_empty());
+                    assert_eq!(pastes.pending[&egui::ViewportId::ROOT].len(), 1, "paste after an earlier edit remains valid");
+                }
             }
         }
-        let pattern: Vec<char> = format!("*.{ext}").chars().collect();
-        here(&pattern, &name.chars().collect::<Vec<_>>())
     }
 
-    /// Where filters match case-sensitively, every extension of File › Open and Place lists files
-    /// whose extension is in capitals or mixed case, `image.DIB` and `image.Pns` included.
     #[test]
-    fn open_and_place_filters_list_extensions_in_any_case() {
-        let all = fileio::open_filters().chain(fileio::place_filters());
-        for (label, exts) in all {
-            let patterns = open_extensions(exts, true);
-            for ext in exts {
-                let mut mixed = ext.to_ascii_uppercase();
-                mixed.replace_range(..1, &ext[..1]);
-                for name in [format!("a.{ext}"), format!("a.{}", ext.to_ascii_uppercase()), format!("a.{mixed}")] {
-                    assert!(patterns.iter().any(|p| matches(p, &name)), "{label}: {patterns:?} don't match {name}");
+    fn editor_paste_keeps_request_order_and_preserves_a_textless_result() {
+        let (ctx, _) = focused();
+        let mut pastes = EditorPastes::default();
+        let (first, result) = mpsc::channel();
+        let (second, second_result) = mpsc::channel();
+        let target = EditorPastes::target(&ctx, egui::ViewportId::ROOT);
+        pastes.pending.insert(egui::ViewportId::ROOT, vec![EditorPaste { target, result }, EditorPaste { target, result: second_result }]);
+        second.send(Ok(None)).unwrap();
+        let mut raw = egui::RawInput::default();
+        pastes.deliver(&ctx, &mut raw);
+        assert!(raw.events.is_empty(), "a later read must wait for the earlier request");
+        first.send(Ok(Some("first".into()))).unwrap();
+        pastes.deliver(&ctx, &mut raw);
+        assert!(matches!(raw.events.as_slice(), [egui::Event::Paste(text), egui::Event::PasteImage(_)] if text == "first"));
+    }
+
+    #[test]
+    fn editor_paste_drops_results_after_focus_changes_edits_or_window_closure() {
+        for scenario in 0..5 {
+            let (ctx, editor) = focused();
+            let mut pastes = EditorPastes::default();
+            let target = EditorPastes::target(&ctx, egui::ViewportId::ROOT);
+            let (sender, result) = mpsc::channel();
+            sender.send(Ok(Some("stale".into()))).unwrap();
+            pastes.pending.entry(egui::ViewportId::ROOT).or_default().push(EditorPaste { target, result });
+            let mut raw = egui::RawInput::default();
+            match scenario {
+                0 | 1 => {
+                    let mut text = String::new();
+                    ctx.run_ui(egui::RawInput::default(), |ui| {
+                        egui::TextEdit::singleline(&mut text).id(editor).show(ui);
+                        ui.ctx().memory_mut(|memory| memory.surrender_focus(editor));
+                    })
+                    .drop_without_applying_deltas();
+                    if scenario == 1 {
+                        ctx.run_ui(egui::RawInput::default(), |ui| {
+                            ui.ctx().memory_mut(|memory| memory.request_focus(editor));
+                            egui::TextEdit::singleline(&mut text).id(editor).show(ui);
+                        })
+                        .drop_without_applying_deltas();
+                    }
+                }
+                2 => raw.events.push(egui::Event::Text("new edit".into())),
+                3 => raw.focused = false,
+                _ => {
+                    raw.viewports.clear();
                 }
             }
+            let before = raw.events.clone();
+            pastes.deliver(&ctx, &mut raw);
+            assert_eq!(raw.events, before, "stale result inserted in scenario {scenario}");
         }
-        assert_eq!(open_extensions(&["dib", "jp2", "*"], true), ["dib", "[dD][iI][bB]", "jp2", "[jJ][pP]2", "*"]);
-        assert_eq!(open_extensions(&["dib", "PNS"], false), ["dib", "PNS"]);
     }
 
-    /// Open and Place dialogs get the any-case patterns on Linux and the BSDs; a save dialog's file
-    /// types stay as listed.
     #[test]
-    fn open_dialogs_get_any_case_patterns_where_filters_are_case_sensitive() {
-        let dib = vec![FilePick::filter("BMP", &["bmp", "dib"])];
-        let pick = FilePick { filters: dib.clone(), ..Default::default() };
-        let expected = |any_case: bool| open_extensions(&["bmp", "dib"], any_case);
-        let opened = dialog_for(Filters::default(), &PickRequest::Open(pick.clone())).0;
-        assert_eq!(opened[0].1, expected(CASE_SENSITIVE_FILTERS));
-        let saved = dialog_for(Filters::default(), &PickRequest::Save(pick)).0;
-        assert_eq!(saved, dib);
-        let placed = dialog_for(Filters::default(), &PickRequest::OpenMany).0;
-        let first = fileio::place_filters().next().map(|(_, exts)| open_extensions(exts, CASE_SENSITIVE_FILTERS));
-        assert_eq!(placed.first().map(|(_, exts)| exts.clone()), first);
+    fn editor_paste_reports_read_errors_and_worker_failure_without_inserting() {
+        for error in [
+            Some(craft::platform::clipboard::ClipboardError::Busy),
+            Some(vectorcraft_ui_egui::sysclip::ClipboardReadError::OfferChanged.into_platform()),
+            None,
+        ] {
+            let (ctx, _) = focused();
+            let mut pastes = EditorPastes::default();
+            let (sender, result) = mpsc::channel();
+            let expected = error.as_ref().map_or_else(|| "Clipboard text read stopped".to_owned(), ToString::to_string);
+            if let Some(error) = error {
+                sender.send(Err(error)).unwrap();
+            }
+            drop(sender);
+            pastes
+                .pending
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .push(EditorPaste { target: EditorPastes::target(&ctx, egui::ViewportId::ROOT), result });
+            let mut raw = egui::RawInput::default();
+            pastes.deliver(&ctx, &mut raw);
+            assert!(raw.events.is_empty());
+            assert_eq!(ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))), Some(expected));
+        }
+    }
+
+    #[test]
+    fn editor_cut_keeps_selection_on_failure_and_deletes_after_publication() {
+        use egui::text::{CCursor, CCursorRange};
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("cut editor");
+        let mut text = String::from("before selected after");
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().memory_mut(|memory| memory.request_focus(id));
+            let mut output = egui::TextEdit::singleline(&mut text).id(id).show(ui);
+            output.state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(7), CCursor::new(15))));
+            output.state.store(ui.ctx(), id);
+        })
+        .drop_without_applying_deltas();
+        for success in [false, true] {
+            let context = ctx.clone();
+            ctx.set_text_cut_publisher(Some(Arc::new(move |_, selected| {
+                assert_eq!(selected, "selected");
+                let result = if success { Ok(()) } else { Err(std::io::Error::other("clipboard is busy")) };
+                editor_cut_publication(&context, &result)
+            })));
+            ctx.run_ui(egui::RawInput { events: vec![egui::Event::Cut], ..Default::default() }, |ui| {
+                egui::TextEdit::singleline(&mut text).id(id).show(ui);
+            })
+            .drop_without_applying_deltas();
+            assert_eq!(text, if success { "before  after" } else { "before selected after" });
+            let published = ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique("clipboard.editor-copy-published"))).unwrap_or(false);
+            assert_eq!(published, success, "only a successful Cut replaces earlier clipboard bookkeeping");
+            let error = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.cut_error")));
+            assert_eq!(error.as_deref(), if success { None } else { Some("clipboard is busy") });
+        }
+        ctx.set_text_cut_publisher(None);
     }
 }

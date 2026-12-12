@@ -16,7 +16,24 @@ fn b64(v: &Value) -> Vec<u8> {
 }
 
 fn rgba(bytes: &[u8]) -> image::RgbaImage {
-    image::load_from_memory(bytes).unwrap().to_rgba8()
+    craft_image_codecs::decode(bytes)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8()
 }
 
 fn tmp_dir(tag: &str) -> std::path::PathBuf {
@@ -63,6 +80,63 @@ fn per_artboard_names_keep_the_folder_and_extension() {
     let enc = encode_all(&doc, "jpg", &json!({"useArtboards": true})).unwrap();
     let names: Vec<String> = enc.named(&doc, "C:\\out\\shot.jpeg").into_iter().map(|(n, _)| n).collect();
     assert_eq!(names, ["C:\\out\\shot-Hero---Wide.jpeg", "C:\\out\\shot-hero---wide-2.jpeg", "C:\\out\\shot-Artboard-3.jpeg"]);
+}
+
+/// A Flatpak file chooser's answer is a path in a folder of the document portal, which keeps only
+/// the name answered: an export that also writes files beside it is refused before any is written.
+#[test]
+fn an_export_of_several_files_into_a_document_portal_folder_is_refused() {
+    let mut s = session(20.0, 20.0, 2);
+    // The same folder spelled with a `.` component or a doubled separator is refused the same way.
+    for portal in ["/run/user/1000/doc/a1b2c3d4/poster.png", "/run/user/1000/doc/a1b2c3d4/./poster.png", "/run/user/1000//doc/a1b2c3d4/poster.png"] {
+        let error = s.execute("document.export", &json!({"path": portal, "useArtboards": true})).unwrap_err().to_string();
+        assert!(error.contains("only “poster.png”") && error.contains("2 other files"), "{portal}: {error}");
+    }
+    // Save writes a central EPS file and a file per artboard beside it: refused the same way.
+    let eps = "/run/flatpak/doc/a1b2c3d4/poster.eps";
+    let error = s.execute("file.saveAs", &json!({"path": eps, "format": "eps", "useArtboards": true})).unwrap_err().to_string();
+    assert!(error.contains("only “poster.eps”") && error.contains("2 other files"), "{error}");
+    // The same export into an ordinary folder writes every file.
+    let dir = tmp_dir("portal");
+    let path = dir.join("poster.png").to_string_lossy().to_string();
+    let r = s.execute("document.export", &json!({"path": path, "useArtboards": true})).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2), "{r}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn document_portal_paths_are_one_file_in_a_portal_folder() {
+    for path in ["/run/user/1000/doc/a1b2/poster.png", "/run/flatpak/doc/a1b2/poster.png"] {
+        assert!(in_document_portal(path), "{path}");
+        assert!(export_names::portal_grants_only(path, [path]).is_ok(), "{path}");
+        assert!(export_names::portal_grants_only(path, [path, "/run/user/1000/doc/a1b2/poster.html"]).is_err(), "{path}");
+    }
+    // Empty and `.` components name the same file, in the path and in the files written for it.
+    for path in ["/run/user/1000/doc/a1b2/./poster.png", "/run/user/1000//doc/a1b2/poster.png", "/run/flatpak/doc/./a1b2//poster.png"] {
+        assert!(in_document_portal(path), "{path}");
+        assert!(export_names::portal_grants_only(path, [path]).is_ok(), "{path}");
+        let canonical = if path.starts_with("/run/flatpak") { "/run/flatpak/doc/a1b2/poster.png" } else { "/run/user/1000/doc/a1b2/poster.png" };
+        assert!(export_names::portal_grants_only(path, [canonical]).is_ok(), "{path}");
+        assert!(export_names::portal_grants_only(canonical, [path]).is_ok(), "{path}");
+        assert!(export_names::portal_grants_only(path, [path, "/run/user/1000/doc/a1b2/./poster-2.png"]).is_err(), "{path}");
+    }
+    for path in [
+        "/home/me/run/user/1000/doc/a1b2/poster",
+        "/run/user/me/doc/a1b2/poster",
+        "/run/user/1000/doc/a1b2/sub/poster",
+        "/run/user/1000/doc/a1b2/sub/./poster",
+        "/run/user/1000/doc/a1b2/",
+        "/run/user/1000/doc/a1b2/./",
+        "/run/user/1000/doc/a1b2/poster/.",
+        "/run/user/1000/doc/a1b2/../a1b2/poster",
+        // `..` as the folder or the file: `/run/user/1000/doc/../poster.png` is `/run/user/1000/poster.png`.
+        "/run/user/1000/doc/../poster.png",
+        "/run/flatpak/doc/../poster.png",
+        "/run/user/1000/doc/a1b2/..",
+    ] {
+        assert!(!in_document_portal(path), "{path}");
+        assert!(export_names::portal_grants_only(path, [path, "/tmp/other.png"]).is_ok(), "{path}");
+    }
 }
 
 #[test]
@@ -118,26 +192,25 @@ fn formats_list_use_artboards() {
     assert!(opts("vectorcraft").get("useArtboards").is_none());
 }
 
-/// An export's reply gives what the file loses before its notes on the options, whatever order
-/// the encoder gave them: the WebP encoder notes that lossy WebP isn't applied before the export
-/// notes the type it drew in the fallback font. With only notes on the options, they keep their
-/// order.
+/// An export's reply gives what the file loses before its notes on the options: the type the
+/// export drew in the fallback font comes before the note on an option WebP doesn't read. With
+/// only notes on the options, they keep their order.
 #[test]
 fn what_the_file_loses_comes_before_a_note_on_the_options() {
-    let lossy = "lossy WebP isn't available yet: the file is lossless (exact, but larger)";
+    let unused = "`interlaced` was not used: WebP files don't read it";
     let warnings = |s: &mut Session, p: Value| -> Vec<String> {
         let r = s.execute("document.export", &p).unwrap();
         r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_string).collect()
     };
     let mut s = session(60.0, 40.0, 1);
-    assert_eq!(warnings(&mut s, json!({"format": "webp", "lossless": false})), [lossy]);
+    assert_eq!(warnings(&mut s, json!({"format": "webp", "interlaced": true})), [unused]);
     s.execute("text.create", &json!({"x": 5, "y": 20, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap();
-    let w = warnings(&mut s, json!({"format": "webp", "lossless": false}));
+    let w = warnings(&mut s, json!({"format": "webp", "interlaced": true}));
     assert_eq!(w.len(), 2, "{w:?}");
     assert!(w[0].contains("fallback font") && w[0].contains("Nonexistent Sans Probe"), "{w:?}");
-    assert_eq!(w[1], lossy);
+    assert_eq!(w[1], unused);
     // document.serialize gives them in the same order.
-    let r = s.execute("document.serialize", &json!({"format": "webp", "lossless": false})).unwrap();
+    let r = s.execute("document.serialize", &json!({"format": "webp", "interlaced": true})).unwrap();
     assert_eq!(r["warnings"], json!(w));
 }
 

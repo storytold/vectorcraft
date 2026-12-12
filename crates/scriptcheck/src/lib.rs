@@ -22,6 +22,7 @@
 //! keeps open brackets and the levels of an XML literal on capped stacks. Its work is linear in the
 //! input's size, and no input can overflow the stack.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod analyze;
 mod catalog;
@@ -109,7 +110,8 @@ impl Kind {
 /// A kind of help a script needs from the app that runs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Need {
-    /// The script language's own objects and directives (`$`, `alert`, `UnitValue`, `#target`).
+    /// The script language's own objects, syntax and directives (`$`, `alert`, `UnitValue`, E4X
+    /// with the `XML` object, `#target`).
     Language,
     /// The reference app's document model (`app.activeDocument…`).
     Dom,
@@ -119,8 +121,8 @@ pub enum Need {
     MenuCommands,
     /// Dialogs and windows of its own.
     Dialogs,
-    /// Features only the reference app has (palettes, messages to other apps, network
-    /// connections, native code, E4X, actions).
+    /// Features only the reference app has (messages to other apps, network connections, native
+    /// code, actions).
     HostOnly,
 }
 
@@ -230,7 +232,9 @@ pub fn check(name: &str, bytes: &[u8], loader: Option<&mut dyn Loader>, limits: 
 /// that includes nothing, so a variable a function uses before the global code assigns it holds
 /// what it is assigned. `first` holds the scan made with nothing known, which found `known`, and
 /// `pre` what came before it. A scan made with what the scans before it found, and that finds
-/// nothing more, is the report scan; no other scan is repeated.
+/// nothing more, is the report scan; no other scan is repeated. When `known` holds no name, `first`
+/// is the report: [`analyze::Known::unsure`] alone comes from `declared`, which the first scan
+/// already read.
 fn settle<'l>(
     first: report::Acc<'l>,
     pre: report::Acc<'l>,
@@ -239,7 +243,7 @@ fn settle<'l>(
     braced: &[analyze::Braced],
     mut known: analyze::Known,
 ) -> report::Acc<'l> {
-    if known.len() == 0 {
+    if known.no_names() {
         return first;
     }
     let entries = pre.limits.entries;

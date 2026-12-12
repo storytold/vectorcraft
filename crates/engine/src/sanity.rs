@@ -49,7 +49,8 @@ pub(crate) fn doc_sane(d: &Document, sel: &Selection) -> bool {
         && objects_in_range(d, &sel.objects)
 }
 
-fn rect_in_range(r: vectorcraft_geom::Rect) -> bool {
+/// Is every edge of `r` finite and within [`MAX_COORD`] of the origin?
+pub(crate) fn rect_in_range(r: craft_geom::Rect) -> bool {
     [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
 }
 
@@ -85,7 +86,7 @@ const POINTS_LIMIT: f64 = MAX_COORD * (1.0 - 1e-9);
 /// Whether every anchor and handle of path `n`, or of each path of compound path `n`, is finite and
 /// within [`POINTS_LIMIT`]. `false` for any other object.
 fn points_in_range(n: &vectorcraft_doc::Node) -> bool {
-    let near = |p: vectorcraft_geom::Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= POINTS_LIMIT && p.y.abs() <= POINTS_LIMIT;
+    let near = |p: craft_geom::Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= POINTS_LIMIT && p.y.abs() <= POINTS_LIMIT;
     match &n.kind {
         NodeKind::Path { path, .. } => path.subpaths.iter().flat_map(|s| &s.anchors).all(|a| near(a.p) && near(a.h_in) && near(a.h_out)),
         NodeKind::Compound { .. } => n.editing_children().iter().all(|c| points_in_range(c)),

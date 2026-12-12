@@ -5,6 +5,10 @@ dist = "../../dist/web"
 public_url = "./"
 filehash = true
 
+[tools]
+# Binaryen 123 crashes while optimizing the release bundle; keep the optimizer explicit.
+wasm_opt = "version_133"
+
 [serve]
 addresses = ["127.0.0.1"]
 port = 8766

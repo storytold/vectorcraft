@@ -1,17 +1,18 @@
 //! usvg tree → document conversion.
 
+use craft_svg::tree::usvg;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use usvg::roxmltree;
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2, shapes};
+use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Dash, Document, FillLayer, ForeignAttribute, ImageBlob, ImageObject, LayerColor, LineCap, LineJoin, MAX_SVG_SCRIPTS,
     Node, NodeId, NodeKind, PatternDef, SVG_EVENTS, StrokeLayer, Unit,
 };
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2, shapes};
 
 use crate::export::Reuse;
 use crate::{ImportOptions, SvgError, fnv1a};
@@ -26,6 +27,11 @@ pub(crate) use fx::BLEND;
 /// Most objects an imported SVG may expand to: a guard against `<use>` and nested-image
 /// expansion bombs (#3564).
 pub const MAX_NODES: usize = if cfg!(target_arch = "wasm32") { 500_000 } else { 2_000_000 };
+
+/// Most elements an SVG may expand to on this machine, its memory considered (#10165).
+pub fn max_elements() -> usize {
+    budget::max_elements() as usize
+}
 
 mod convert;
 mod importer;
@@ -61,6 +67,11 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
     }
     roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() })
         .map_err(|e| SvgError::Parse(e.to_string()))
+}
+
+/// Whether the root width establishes point-sized SVG export provenance.
+pub(crate) fn root_size_in_points(root: roxmltree::Node<'_, '_>) -> bool {
+    RootUnits::of(root).unit == Unit::Points
 }
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -111,7 +122,7 @@ pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) 
     }
     let xml = parse(svg)?;
     // Before the style cascade of `depth::height`, as `import` measures it.
-    budget::check(&xml, budget::Cost::LIMITS, depth::MAX_ELEMENT_DEPTH)?;
+    budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
     if depth::height(&xml, depth::MAX_ELEMENT_DEPTH).is_none() {
         return Err(too_deep());
     }
@@ -141,7 +152,7 @@ pub(crate) fn import_finding(
     let xml = parse(svg)?;
     // Before the style cascade of `depth::height` and the prepass, which keeps the declarations of
     // each element it reads; measured again below on the text usvg reads when that differs.
-    let spent = budget::check(&xml, budget::Cost::LIMITS, depth::MAX_ELEMENT_DEPTH)?;
+    let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
@@ -164,8 +175,8 @@ pub(crate) fn import_finding(
     // Before usvg copies what `<use>`s show and the style values of each copy: the text usvg reads.
     let spent = match &src {
         Cow::Borrowed(_) if !rewritten => spent,
-        Cow::Borrowed(_) => budget::check(&xml, budget::Cost::LIMITS, usize::MAX)?,
-        Cow::Owned(prepared) => budget::check(&parse(prepared)?, budget::Cost::LIMITS, usize::MAX)?,
+        Cow::Borrowed(_) => budget::check(&xml, budget::Cost::limits(), usize::MAX)?,
+        Cow::Owned(prepared) => budget::check(&parse(prepared)?, budget::Cost::limits(), usize::MAX)?,
     };
     let files = found.files;
     files.spent_by_svg(spent);
@@ -181,10 +192,11 @@ pub(crate) fn import_finding(
     if let Some(err) = files.refused() {
         return Err(err);
     }
-    let size = tree.size();
+    let (width, height) = units.size(xml.root_element(), tree.size());
     let k = units.k;
-    let mut doc = Document::new(size.width() as f64 * k, size.height() as f64 * k);
+    let mut doc = Document::new(width * k, height * k);
     doc.units = units.unit;
+    doc.svg_size_in_points = units.unit == Unit::Points;
     // The file's own title, when it gives one, is the document's File Info title; the document's
     // name stays what `Document::new` gave it, for the caller to name after the file.
     doc.metadata.title = root_title(xml.root_element());
@@ -201,12 +213,13 @@ pub(crate) fn import_finding(
         hidden: found.hidden,
         uses: found.uses,
         symbols: HashMap::new(),
-        symbol_names: HashSet::new(),
+        symbol_names: HashMap::new(),
         symbol_suffixes: HashMap::new(),
         pattern_suffixes: HashMap::new(),
         blends: fx::blends(&xml, &scan.markers),
         filter_sources: fx::sources(&xml, &scan.markers, |h| files.data_href(h)),
         files,
+        image_keys: HashMap::new(),
         non_scaling: found.non_scaling,
         data: found.data,
         events: found.events,
@@ -359,8 +372,8 @@ struct Importer {
     uses: HashMap<String, String>,
     /// The symbols made so far, by `<symbol>` id.
     symbols: HashMap<String, SymbolMade>,
-    /// The names of the symbols made so far.
-    symbol_names: HashSet<String>,
+    /// The names of the symbols made so far, each with its index in the document's symbols.
+    symbol_names: HashMap<String, usize>,
     /// Where the suffixes of each symbol and pattern name base go on from (`unique_name`).
     symbol_suffixes: HashMap<String, usize>,
     pattern_suffixes: HashMap<String, usize>,
@@ -370,6 +383,9 @@ struct Importer {
     filter_sources: HashMap<String, fx::Source>,
     /// The files `<image>` elements link to.
     files: files::Files,
+    /// The image key of each raster image usvg got, by the address of its bytes, with the bytes
+    /// held so that the address isn't given to other bytes during the import.
+    image_keys: HashMap<usize, (Arc<Vec<u8>>, String)>,
     /// Ids of the shapes whose strokes don't scale ([`vector_effect`]).
     non_scaling: HashSet<String>,
     /// The `data-*` attributes of elements, by id ([`user_data`]).

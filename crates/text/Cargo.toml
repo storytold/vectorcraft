@@ -9,14 +9,21 @@ description = "VectorCraft text: font database, shaping, layout, glyph outlines"
 workspace = true
 
 [dependencies]
-# Pending shared extraction; pin the immutable official PR head until it merges.
-craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "83b240500fb113b484df2812b6b708566a9c72c0", default-features = false }
-vectorcraft-geom = { workspace = true }
+# The shared font catalog (the installed fonts, and the outline, bidi and caret helpers used here),
+# with the platform's font service (CoreText, DirectWrite, fontconfig) listing the system's fonts.
+# PLAN: the workspace's `craft` dependency (root Cargo.toml) is hub-w1's to add.
+craft = { workspace = true, features = ["font-catalog-system"] }
+craft-geom = { workspace = true }
 vectorcraft-doc = { workspace = true }
 kurbo = { workspace = true }
 skrifa = { workspace = true }
 harfrust = { workspace = true }
 log = { workspace = true }
+# Font indexes a host gives (RFC-0034: craft-font-index format) and the check of a face fetched
+# from one; the index and the check build on every target. Natively it brings its store and HTTP
+# client too, already in every app through vectorcraft-engine.
+craft-font-store = { workspace = true }
+thiserror = { workspace = true }
 # Font subsets for embedding (SVG @font-face); MIT OR Apache-2.0, already used by the PDF writer
 # (which turns on `variable-fonts` too: named instances of variable fonts are instanced).
 subsetter = { version = "0.2", default-features = false, features = ["variable-fonts"] }
@@ -30,12 +37,28 @@ icu_segmenter = "2.3"
 # Grapheme clusters (a Thai consonant with its vowel and tone marks, an accented letter, an emoji
 # sequence) for caret movement; MIT OR Apache-2.0, already in the build.
 unicode-segmentation = "1.13"
+# Hyphenation patterns and rules for German, Polish, Portuguese, Italian, Bulgarian, Turkish and
+# Russian; MIT OR Apache-2.0, already in the build through the engine's spell checking.
+craft-proof = { workspace = true }
+# Composes a decomposed Cyrillic word (`и` + U+0306 is `й`) before its script check; MIT OR
+# Apache-2.0, already in the build through craft-proof.
+unicode-normalization = "0.1.26"
 # Draws COLR colour glyphs whose paints documents have no form for (sweep gradients, compositing
 # modes) into images: the canvas's renderer, already in the build.
 vello_cpu = { workspace = true }
-# Builds a small variable font for tests (`test_fonts`; no font file is committed). MIT OR
-# Apache-2.0, already in the build through subsetter.
-write-fonts = { version = "0.48", optional = true }
+# Builds the fonts files carried for their type (`file_font`: a PDF's embedded fonts, from the
+# glyphs it drew) and a small variable font for tests (`test_fonts`; no font file is committed).
+# MIT OR Apache-2.0, already in the build through subsetter.
+write-fonts = "0.48"
+# The craft-fonts face types of the tables `build.rs` writes (`CRAFT_FONTS`, and `SERVED_FONTS` on the web).
+craft-fonts-build = { workspace = true }
+
+[build-dependencies]
+# Embeds the craft-fonts faces (`Embed::write`) and, for the web, writes the served ones (`Embed::serve`).
+craft-fonts-build = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [features]
 default = ["bundled-fonts"]
@@ -46,12 +69,4 @@ default = ["bundled-fonts"]
 # vectorcraft-ui-egui and vectorcraft-mcp by default through the engine.
 bundled-fonts = []
 # `vectorcraft_text::test_fonts` for other crates' tests (dev-dependencies only).
-test-fonts = ["dep:write-fonts"]
-
-[dev-dependencies]
-write-fonts = "0.48"
-
-# Fonts registered with Windows outside its font folders ("install as shortcut", installers);
-# MIT OR Apache-2.0, a safe wrapper of the registry API from the windows-rs project.
-[target.'cfg(windows)'.dependencies]
-windows-registry = "0.6"
+test-fonts = []

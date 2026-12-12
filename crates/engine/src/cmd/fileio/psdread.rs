@@ -14,8 +14,8 @@
 
 use std::io::Read;
 
+use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
 use vectorcraft_color::cms::{Lab, lab::lab_to_srgb};
-use vectorcraft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
 
 /// Photoshop's colour modes (the header's numbers), as far as the merged image is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,23 +174,48 @@ pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
 /// blocks whose signature is `8BIM` are given.
 pub(super) fn resources(resources: &[u8], signed: bool) -> impl Iterator<Item = (u16, &[u8], &[u8])> {
     let mut r = Reader::new(resources);
-    std::iter::from_fn(move || {
-        if r.rest().is_empty() {
-            return None;
+    std::iter::from_fn(move || if r.rest().is_empty() { None } else { block(&mut r).ok() })
+        .filter(move |(ours, ..)| *ours || !signed)
+        .map(|(_, id, name, data)| (id, name, data))
+}
+
+/// The data of the first `8BIM` image resource block `id` of `resources`. `None` when there is
+/// none before the blocks end or before a block that is cut short ahead of it. An error when
+/// that block itself is cut short.
+pub(super) fn resource(resources: &[u8], id: u16) -> Result<Option<&[u8]>, String> {
+    let mut r = Reader::new(resources);
+    while !r.rest().is_empty() {
+        match block(&mut r) {
+            Ok((true, i, _, data)) if i == id => return Ok(Some(data)),
+            Ok(_) => {}
+            Err(Some((true, i))) if i == id => return Err(TRUNCATED.into()),
+            Err(_) => return Ok(None),
         }
-        let ours = r.take(4).ok()? == b"8BIM";
-        let id = r.u16().ok()?;
+    }
+    Ok(None)
+}
+
+/// An image resource block: whether its signature is `8BIM`, its id, its name (the bytes of its
+/// Pascal string) and its data.
+type Block<'a> = (bool, u16, &'a [u8], &'a [u8]);
+
+/// The image resource block that `r` starts with. When it is cut short, the error gives whether
+/// its signature is `8BIM` and its id, when those were read.
+fn block<'a>(r: &mut Reader<'a>) -> Result<Block<'a>, Option<(bool, u16)>> {
+    let ours = r.take(4).map_err(|_| None)? == b"8BIM";
+    let id = r.u16().map_err(|_| None)?;
+    let mut rest = || -> Result<(&'a [u8], &'a [u8]), String> {
         // A Pascal string padded to an even size, length byte included.
-        let len = usize::from(r.u8().ok()?);
-        let name = r.take(len).ok()?;
-        r.take((len + 1) % 2).ok()?;
-        let size = usize::try_from(r.u32().ok()?).ok()?;
-        let data = r.take(size).ok()?;
-        r.take(size % 2).ok()?;
-        Some((ours, id, name, data))
-    })
-    .filter(move |(ours, ..)| *ours || !signed)
-    .map(|(_, id, name, data)| (id, name, data))
+        let len = usize::from(r.u8()?);
+        let name = r.take(len)?;
+        r.take((len + 1) % 2)?;
+        let size = usize::try_from(r.u32()?).map_err(|_| TRUNCATED.to_string())?;
+        let data = r.take(size)?;
+        r.take(size % 2)?;
+        Ok((name, data))
+    };
+    let (name, data) = rest().map_err(|_| Some((ours, id)))?;
+    Ok((ours, id, name, data))
 }
 
 /// The resource naming the document's clipping path.
@@ -199,10 +224,104 @@ const CLIPPING_PATH_NAME: u16 = 2999;
 /// The saved paths' resource ids.
 const SAVED_PATHS: std::ops::RangeInclusive<u16> = 2000..=2997;
 
+/// Whether a TIFF resource tag names a clip. Borrow the tag instead of converting its byte order.
+/// Unreadable blocks leave this unknown, so recovery keeps the stored composite.
+fn tiff_named_clip(blocks: &[u8]) -> Option<bool> {
+    let mut r = Reader::new(blocks);
+    while !r.rest().is_empty() {
+        let little = match r.take(4).ok()? {
+            b"8BIM" => false,
+            b"MIB8" => true,
+            _ => return None,
+        };
+        let id = r.array().ok()?;
+        let id = if little { u16::from_le_bytes(id) } else { u16::from_be_bytes(id) };
+        let name_len = usize::from(r.u8().ok()?);
+        r.take(name_len + (name_len + 1) % 2).ok()?;
+        let size = r.array().ok()?;
+        let size = if little { u32::from_le_bytes(size) } else { u32::from_be_bytes(size) };
+        let size = usize::try_from(size).ok()?;
+        r.take(size).ok()?;
+        r.take(size % 2).ok()?;
+        if id == CLIPPING_PATH_NAME {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Recovers the straight alpha of a plain Photoshop raster layer. Use it only if the stored
+/// RGB composite exactly describes the same layer over white.
+pub(super) fn tiff_layer_transparency(
+    flat: &image::RgbImage,
+    layers: &[u8],
+    image_resources: Option<&[u8]>,
+    allowance: u64,
+) -> Option<image::RgbaImage> {
+    use craft_psd::{BlendMode, ColorMode, Compression, Header, ImageData, MaskData, tiff::ImageSourceData};
+
+    // Named clips have their own meaning. Limit the optional tag parse before allocation,
+    // including layer copies, parsed block records and layer byte-order conversion.
+    // Resource scanning borrows its tag and accepts either byte order.
+    let (width, height) = flat.dimensions();
+    let canvas_bytes = (u64::from(width) * u64::from(height)).saturating_mul(7);
+    let resources_bytes = image_resources.map_or(0, |blocks| blocks.len() as u64);
+    let used = canvas_bytes.saturating_add(resources_bytes).saturating_add((layers.len() as u64).saturating_mul(32));
+    if layers.len() > 16 << 20 || used > allowance || image_resources.is_some_and(|blocks| tiff_named_clip(blocks) != Some(false)) {
+        return None;
+    }
+    let (source, _) = ImageSourceData::from_bytes(layers).ok()?;
+    let [record] = source.layer_info.as_ref()?.layers.as_slice() else { return None };
+    let (layer_width, layer_height) = record.rect.size().ok()?;
+    // Layer::rgba8 keeps decoded color and alpha planes alongside its RGBA output.
+    let layer_bytes = layer_width.checked_mul(layer_height)?.checked_mul(9)? as u64;
+    let (blend, remainder) = record.blending_ranges.data.as_chunks::<8>();
+    if used.saturating_add(layer_bytes) > allowance
+        || !record.is_visible()
+        || record.blend_mode != BlendMode::Normal
+        || record.opacity != 255
+        || record.clipping != 0
+        || record.flags.pixel_data_irrelevant()
+        || !matches!(&record.mask, MaskData::None)
+        || !remainder.is_empty()
+        || blend.iter().any(|range| *range != [0, 0, 255, 255, 0, 0, 255, 255])
+        || record.channels.len() != 4
+        || [-1, 0, 1, 2].iter().any(|&id| record.channel(id).is_none())
+        || record.extra_trailing.iter().any(|&byte| byte != 0)
+        || record
+            .blocks
+            .iter()
+            .any(|block| !matches!(&block.key, b"luni" | b"lnsr" | b"lyid" | b"clbl" | b"infx" | b"knko" | b"lspf" | b"lclr" | b"shmd" | b"fxrp"))
+        || source.layer_info_key != *b"Layr"
+        || source.global_blocks.iter().any(|block| matches!(&block.key, b"Layr" | b"Lr16" | b"Lr32"))
+    {
+        return None;
+    }
+    let header = Header { version: source.version, reserved: [0; 6], channels: 3, height, width, depth: 8, color_mode: ColorMode::Rgb };
+    let file = source.into_psd(header, Vec::new(), ImageData::new(Compression::Raw, Vec::new()));
+    let layer = file.layer(0)?.rgba8().ok()?;
+    let pixels = image::RgbaImage::from_raw(layer.width, layer.height, layer.data)?;
+    let mut rgba = image::RgbaImage::new(width, height);
+    image::imageops::replace(&mut rgba, &pixels, i64::from(layer.left), i64::from(layer.top));
+
+    let mut transparent = false;
+    for (layer_pixel, flat_pixel) in rgba.pixels().zip(flat.pixels()) {
+        let alpha = u16::from(layer_pixel[3]);
+        transparent |= alpha < 255;
+        for channel in 0..3 {
+            let on_white = (u16::from(layer_pixel[channel]) * alpha + 255 * (255 - alpha) + 127) / 255;
+            if on_white != u16::from(flat_pixel[channel]) {
+                return None;
+            }
+        }
+    }
+    transparent.then_some(rgba)
+}
+
 /// The clipping path a PSD or PSB file names, in its pixel space (x across its width, y down
 /// its height): the saved path (resources 2000 to 2997) whose name the clipping path resource
 /// (2999) gives, both `8BIM` resources. `None` when the document names none, names a path it doesn't have, or that path
-/// has no anchors or more records than [`vectorcraft_geom::path::MAX_READ_ANCHORS`]. Saved paths
+/// has no anchors or more records than [`craft_geom::path::MAX_READ_ANCHORS`]. Saved paths
 /// use the even-odd rule. A path whose initial fill record says the fill starts with all pixels
 /// begins with a subpath around the whole image, so its subpaths cut holes in it.
 pub fn clipping_path(bytes: &[u8]) -> Option<PathData> {
@@ -214,7 +333,7 @@ pub fn clipping_path(bytes: &[u8]) -> Option<PathData> {
     let name = named.get(1..1 + len)?;
     let (_, _, data) = resources(h.resources, true).find(|(id, n, _)| SAVED_PATHS.contains(id) && *n == name)?;
     // A path of more records than a document may hold anchors is left out before it is built.
-    if data.len() / PATH_RECORD > vectorcraft_geom::path::MAX_READ_ANCHORS {
+    if data.len() / PATH_RECORD > craft_geom::path::MAX_READ_ANCHORS {
         return None;
     }
     let path = saved_path(data, f64::from(h.width), f64::from(h.height));
@@ -259,7 +378,7 @@ fn saved_path(data: &[u8], width: f64, height: f64) -> PathData {
     }
     subpaths.retain(|s| !s.anchors.is_empty());
     if all_pixels && !subpaths.is_empty() {
-        let all = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, width, height));
+        let all = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, width, height));
         subpaths.splice(0..0, all.subpaths);
     }
     PathData::new(subpaths)
@@ -473,6 +592,48 @@ pub(super) fn to_rgb(h: &Header<'_>, v: impl Fn(usize) -> f32, cmyk: &impl Fn([f
         Mode::Cmyk => cmyk([0, 1, 2, 3].map(|c| 1.0 - v(c))),
         Mode::Lab => lab_to_srgb(Lab { l: v(0) * 100.0, a: v(1) * 255.0 - 128.0, b: v(2) * 255.0 - 128.0 }),
     }
+}
+
+/// An opaque CMYK composite as its original 8- or 16-bit ink samples. Other modes,
+/// composites with transparency, and images beyond the native CMYK pixel or allocation limit return `None`.
+pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_image_codecs::Image>, String> {
+    use craft_image_codecs::{ChannelLayout, Image, SampleType};
+    let mut r = Reader::new(bytes);
+    let h = header(&mut r)?;
+    if h.mode != Mode::Cmyk || (h.channels > 4 && merged_alpha(h.layers, h.psb)) {
+        return Ok(None);
+    }
+    let pixels = u64::from(h.width) * u64::from(h.height);
+    if pixels > vectorcraft_doc::cmyk::MAX_CMYK_PIXELS {
+        return Ok(None);
+    }
+    let sample_bytes = usize::from(h.depth / 8);
+    let samples = pixels * 4 * sample_bytes as u64;
+    let icc = resources(h.resources, false)
+        .find(|(id, _, _)| *id == 1039)
+        .map(|(_, _, data)| data)
+        .filter(|data| data.len() <= 16 << 20 && vectorcraft_doc::cmyk::icc_color_space(data) == Some(*b"CMYK"));
+    if samples.saturating_mul(2).saturating_add(icc.map_or(0, |p| p.len() as u64)) > max_alloc {
+        return Ok(None);
+    }
+    let count = pixels as usize;
+    let data = channel_data(r.rest(), &h, 4, row_bytes(h.width as usize, h.depth))?;
+    let mut out = Vec::with_capacity(samples as usize);
+    for i in 0..count {
+        for channel in 0..4 {
+            let at = (channel * count + i) * sample_bytes;
+            if h.depth == 8 {
+                out.push(255 - data.get(at).copied().ok_or(TRUNCATED)?);
+            } else {
+                let pair = data.get(at..at + 2).ok_or(TRUNCATED)?.try_into().map_err(|_| TRUNCATED)?;
+                out.extend((65535 - u16::from_be_bytes(pair)).to_ne_bytes());
+            }
+        }
+    }
+    let sample = if h.depth == 16 { SampleType::U16 } else { SampleType::U8 };
+    let mut image = Image::from_raw(h.width, h.height, ChannelLayout::Cmyk, sample, out).map_err(|e| e.to_string())?;
+    image.icc = icc.map(<[u8]>::to_vec);
+    Ok(Some(image))
 }
 
 /// A Photoshop document's merged image as straight RGBA. CMYK converts through `cmyk` (ink

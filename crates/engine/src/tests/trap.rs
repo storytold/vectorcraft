@@ -1,9 +1,9 @@
 //! Tests for Pathfinder panel › Trap (`object.pathfinder.trap`).
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -104,8 +104,8 @@ fn no_adjoining_edges_is_a_clear_error_that_changes_nothing() {
     s.edit("apart", |d, _| {
         if let Some(n) = d.node_mut(b) {
             n.kind = NodeKind::Path {
-                path: vectorcraft_geom::shapes::rectangle(Rect::new(200.0, 0.0, 250.0, 40.0)),
-                rule: vectorcraft_geom::FillRule::NonZero,
+                path: craft_geom::shapes::rectangle(Rect::new(200.0, 0.0, 250.0, 40.0)),
+                rule: craft_geom::FillRule::NonZero,
                 live: None,
                 clipping: false,
                 guide: false,
@@ -167,6 +167,38 @@ fn out_of_range_and_unreadable_numbers_are_refused() {
     let r = s.execute("object.pathfinder.trap", &json!({"thickness": "0.1 in", "tintReduction": 100})).unwrap();
     let bb = traps(&s, &r)[0].geometric_bounds().unwrap();
     assert!(near(bb.x1, 57.2), "{bb:?}");
+}
+
+#[test]
+fn hidden_objects_inside_a_selected_group_make_no_traps() {
+    let (mut s, a, b) = abutting();
+    let g = NodeId(s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    s.edit("hide", |d, _| {
+        if let Some(n) = d.node_mut(a) {
+            n.visible = false;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    // The hidden yellow rectangle does not print, so the blue one has nothing to trap with.
+    let e = s.execute("object.pathfinder.trap", &json!({"thickness": 4, "tintReduction": 100})).unwrap_err().to_string();
+    assert!(e.contains("two or more objects"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+    // Shown again, it traps with its neighbor.
+    s.edit("show", |d, _| {
+        if let Some(n) = d.node_mut(a) {
+            n.visible = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let r = s.execute("object.pathfinder.trap", &json!({"thickness": 4, "tintReduction": 100})).unwrap();
+    assert_eq!(traps(&s, &r).len(), 1);
 }
 
 #[test]

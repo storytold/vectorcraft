@@ -1,7 +1,7 @@
 use super::{
-    Affine, Arc, Document, EngineError, Homography, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Result, Session, Value, bad, check_numbers,
-    check_switches, collect_points, duplicate_in, finite_numbers, json, matrix_param, named_id, named_ids, number_or, ok, outermost, persp,
-    point_param, project_node, selected_roots, str_param, switch_or,
+    Affine, Arc, Document, EngineError, Homography, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Rect, Result, Session, Value, bad,
+    check_numbers, check_switches, collect_points, duplicate_in, finite_numbers, json, matrix_param, named_id, named_ids, number_or, ok, outermost,
+    persp, point_param, project_node, selected_roots, str_param, switch_or,
 };
 
 // ---------- perspective grid ----------
@@ -24,6 +24,37 @@ pub(crate) fn grid_kept(d: &Document, g: &PerspectiveGrid) -> bool {
     serde_json::to_value(&g).is_ok_and(|v| d.unknown.get(persp::DOC_KEY) == Some(&v))
 }
 
+/// Whether `now` differs from `before` only in the view state of its perspective grid (whether it
+/// shows, the active plane, the point Automatic Plane Positioning holds and the view options), the
+/// changes [`silent`] makes without an undo step.
+pub(crate) fn only_grid_view_changed(now: &Document, before: &Document) -> bool {
+    let (a, b) = (now.unknown.get(persp::DOC_KEY), before.unknown.get(persp::DOC_KEY));
+    if a == b {
+        return false;
+    }
+    let (mut g, mut was) = (PerspectiveGrid::current(now), PerspectiveGrid::current(before));
+    g.visible = was.visible;
+    g.plane = was.plane;
+    g.inferred = was.inferred;
+    g.locked = was.locked;
+    g.lock_station = was.lock_station;
+    g.snap = was.snap;
+    g.rulers = was.rulers;
+    g.attached.clear();
+    was.attached.clear();
+    if serde_json::to_value(&g).ok() != serde_json::to_value(&was).ok() {
+        return false;
+    }
+    let mut rest = now.clone();
+    let mut normalized_before = before.clone();
+    PerspectiveGrid::current(before).store(&mut normalized_before);
+    match normalized_before.unknown.get(persp::DOC_KEY) {
+        Some(v) => rest.unknown.insert(persp::DOC_KEY.to_string(), v.clone()),
+        None => rest.unknown.remove(persp::DOC_KEY),
+    };
+    rest == normalized_before
+}
+
 /// Change view state of the grid without an undo step.
 pub(crate) fn silent(s: &mut Session, f: impl FnOnce(&mut PerspectiveGrid)) -> Result<PerspectiveGrid> {
     let st = s.doc_mut()?;
@@ -32,6 +63,7 @@ pub(crate) fn silent(s: &mut Session, f: impl FnOnce(&mut PerspectiveGrid)) -> R
     store_grid(Arc::make_mut(&mut st.doc), &g);
     if let Some(it) = &mut st.interaction {
         store_grid(Arc::make_mut(&mut it.doc), &g);
+        it.revision = st.revision + 1;
     }
     st.revision += 1;
     Ok(g)
@@ -128,12 +160,32 @@ fn warp_checked(d: &mut Document, id: NodeId, h: &Homography) -> Result<()> {
     Ok(())
 }
 
-/// Attach `id` to `plane`: projected by `map`, else by the map that keeps its bounds' corners
-/// (on the nearest gridlines with `snap`).
-fn attach_in(d: &mut Document, g: &mut PerspectiveGrid, id: NodeId, plane: Plane, snap: bool, map: Option<Homography>) -> Result<()> {
-    let b = d.node(id).ok_or(EngineError::NoNode(id))?.geometric_bounds().ok_or_else(|| EngineError::Other("the object has no geometry".into()))?;
-    let m =
-        map.or_else(|| g.attach_homography(plane, b, snap)).ok_or_else(|| EngineError::Other("the object is beyond the plane's horizon".into()))?;
+/// The geometric bounds of `id`.
+fn bounds_of(d: &Document, id: NodeId) -> Result<Rect> {
+    d.node(id).ok_or(EngineError::NoNode(id))?.geometric_bounds().ok_or_else(|| EngineError::Other("the object has no geometry".into()))
+}
+
+fn object_beyond_horizon() -> EngineError {
+    EngineError::Other("the object is beyond the plane's horizon".into())
+}
+
+/// Whether `id` is an object in the document that is in perspective on `plane` already.
+fn on_plane(d: &Document, g: &PerspectiveGrid, id: NodeId, plane: Plane) -> bool {
+    d.node(id).is_some() && g.attachment_of(d, id).is_some_and(|(pl, _)| pl == plane)
+}
+
+/// Attach `id` to `plane`: projected by `map`, else by the map that keeps its proportions and its
+/// bounds' top-left corner ([`PerspectiveGrid::keep_shape_homography`]). Without `map`, an object
+/// already on `plane` stays where it is, at its own depth.
+fn attach_in(d: &mut Document, g: &mut PerspectiveGrid, id: NodeId, plane: Plane, map: Option<Homography>) -> Result<()> {
+    if map.is_none() && on_plane(d, g, id, plane) {
+        g.attached.insert(id.0.to_string(), plane);
+        return Ok(());
+    }
+    let m = match map {
+        Some(m) => m,
+        None => g.keep_shape_homography(plane, bounds_of(d, id)?).ok_or_else(object_beyond_horizon)?,
+    };
     warp_checked(d, id, &m)?;
     persp::set_attachment(d.node_mut(id).ok_or(EngineError::NoNode(id))?, plane, g.offset(plane));
     g.attached.insert(id.0.to_string(), plane);
@@ -144,14 +196,18 @@ pub(super) fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = roots(s, p)?;
     let mut g = grid_of(&s.doc()?.doc);
     let plane = plane_param(&g, p, "perspective.attach")?;
-    // With no object to attach, when the document holds the grid already, the document and its undo
-    // history stay as they are.
-    if ids.is_empty() && grid_kept(&s.doc()?.doc, &g) {
-        return Ok(json!({ "ids": [], "plane": plane.id() }));
+    // With no object to attach, or only objects on that plane already, when the document holds the
+    // grid already, the document and its undo history stay as they are.
+    let d = &s.doc()?.doc;
+    if ids.iter().all(|id| on_plane(d, &g, *id, plane)) && grid_kept(d, &g) {
+        if !ids.is_empty() {
+            crate::cmd::perspgrid::plane_positioning_used(s, plane)?;
+        }
+        return Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "plane": plane.id() }));
     }
     s.edit("Attach to Active Plane", |d, _| {
         for id in &ids {
-            attach_in(d, &mut g, *id, plane, false, None)?;
+            attach_in(d, &mut g, *id, plane, None)?;
         }
         store_grid(d, &g);
         Ok(())
@@ -231,7 +287,7 @@ fn persp_edit(
         let d = &s.doc()?.doc;
         fallback.filter(|_| ids.iter().any(|id| g.attachment_of(d, *id).is_none()))
     };
-    let kept = if copy && !stores_attachments(&s.doc()?.doc) { crate::cmd::object::preview_copies(s, ids, false)? } else { None };
+    let kept = if copy && !stores_attachments(&s.doc()?.doc) { crate::cmd::object::preview_copies(s, ids, false, false)? } else { None };
     let edited = s.edit(label, |d, sel| {
         g.adopt_stored_attachments(d);
         let targets = match &kept {
@@ -251,7 +307,7 @@ fn persp_edit(
                 Some(a) => a,
                 None => {
                     let pl = fallback.ok_or_else(|| EngineError::Other("the object isn't on a perspective plane".into()))?;
-                    attach_in(d, &mut g, *id, pl, false, None)?;
+                    attach_in(d, &mut g, *id, pl, None)?;
                     (pl, g.offset(pl))
                 }
             };
@@ -302,7 +358,7 @@ fn with_fallback<'a>(d: &'a Document, ids: &[NodeId], fallback: Option<Plane>) -
     let Some(plane) = fallback.filter(|_| !loose.is_empty()) else { return std::borrow::Cow::Borrowed(d) };
     let mut out = d.clone();
     for id in loose {
-        if attach_in(&mut out, &mut g, id, plane, false, None).is_err() {
+        if attach_in(&mut out, &mut g, id, plane, None).is_err() {
             return std::borrow::Cow::Borrowed(d);
         }
     }
@@ -357,19 +413,19 @@ pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
             .and_then(|(plane, depth, correction)| Some((plane, grid_of(&doc).plane_delta(plane, depth, from, to)?, correction)))
     };
     drop(doc);
-    let snapped = move |pl: Plane, raw: vectorcraft_geom::Vec2| {
+    let snapped = move |pl: Plane, raw: craft_geom::Vec2| {
         let raw = fix.filter(|f| f.0 == pl).map_or(raw, |f| f.1);
         let (direction, dv) =
-            if constrain { vectorcraft_tools::distort::perspective::constrain_move_delta(raw) } else { (vectorcraft_geom::Vec2::ZERO, raw) };
-        dv + fix.filter(|f| f.0 == pl).map_or(vectorcraft_geom::Vec2::ZERO, |f| {
+            if constrain { vectorcraft_tools::distort::perspective::constrain_move_delta(raw) } else { (craft_geom::Vec2::ZERO, raw) };
+        dv + fix.filter(|f| f.0 == pl).map_or(craft_geom::Vec2::ZERO, |f| {
             if !constrain {
                 return f.2;
             }
             if direction.x.abs() < 1e-12 {
-                return vectorcraft_geom::Vec2::new(0.0, f.2.y);
+                return craft_geom::Vec2::new(0.0, f.2.y);
             }
             if direction.y.abs() < 1e-12 {
-                return vectorcraft_geom::Vec2::new(f.2.x, 0.0);
+                return craft_geom::Vec2::new(f.2.x, 0.0);
             }
             let (correction, axis) =
                 if f.2.x == 0.0 || (f.2.y != 0.0 && f.2.y.abs() < f.2.x.abs()) { (f.2.y, direction.y) } else { (f.2.x, direction.x) };
@@ -502,7 +558,7 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
     // lists attachments of its own (`stores_attachments`).
     let kept = if objects == "copy" && s.in_interaction() && !stores_attachments(&s.doc()?.doc) {
         let on = on_plane(&s.doc()?.doc);
-        crate::cmd::object::preview_copies(s, &on, false)?
+        crate::cmd::object::preview_copies(s, &on, false, false)?
     } else {
         None
     };
@@ -563,13 +619,16 @@ pub(super) fn plane_match(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "plane": plane.id(), "offset": depth }))
 }
 
+/// `perspective.nudge`, the arrow keys with the Perspective Selection tool: the selection moves
+/// within its plane by [`nudge_step`](crate::cmd::object::nudge_step), measured on the page at the
+/// centre of its perspective box, without Snap to Grid.
 pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.nudge";
     let (dx, dy) = (number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
     if !(dx.is_finite() && dy.is_finite()) || (dx == 0.0 && dy == 0.0) {
         return Err(bad(C, "dx and dy give the arrow's direction"));
     }
-    let k = s.prefs.keyboard_increment * if switch_or(p, "big", false, C)? { 10.0 } else { 1.0 };
+    let k = crate::cmd::object::nudge_step(s.prefs.keyboard_increment, switch_or(p, "big", false, C)?, switch_or(p, "fine", false, C)?);
     let copy = switch_or(p, "copy", false, C)?;
     let ids = selected_roots(s)?;
     // The step is measured on the page at the centre of the selection's perspective box.
@@ -577,8 +636,13 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     let g = grid_of(&st.doc);
     let (plane, depth, rect) = g.plane_bounds(&st.doc, &ids).ok_or_else(|| EngineError::Other("the selection isn't in perspective".into()))?;
     let from = g.homography_at(plane, depth).and_then(|h| h.apply(rect.center())).ok_or_else(beyond_horizon)?;
-    let to = from + vectorcraft_geom::Vec2::new(dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0)) * k;
-    persp_move(s, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "from": [from.x, from.y], "to": [to.x, to.y], "copy": copy}))
+    let to = from + craft_geom::Vec2::new(dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0)) * k;
+    // The arrow keys move by the step: Snap to Grid would pull an edge on a gridline back onto it,
+    // so a nudge smaller than a quarter cell would move nothing.
+    persp_move(
+        s,
+        &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "from": [from.x, from.y], "to": [to.x, to.y], "copy": copy, "snap": false}),
+    )
 }
 
 pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
@@ -600,7 +664,13 @@ pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
     let r = s.execute(&command, &params)?;
     let id = r.get("id").and_then(Value::as_u64).map(NodeId).ok_or_else(|| EngineError::Other(format!("{command} didn't create an object")))?;
     let res = s.edit("Draw in Perspective", |d, _| {
-        attach_in(d, &mut g, id, plane, snap, map)?;
+        // A dragged shape keeps the two corners it was dragged between; with `snap`, a corner
+        // within a quarter cell of a gridline moves onto it.
+        let map = match map {
+            Some(m) => m,
+            None => g.attach_homography(plane, bounds_of(d, id)?, snap).ok_or_else(object_beyond_horizon)?,
+        };
+        attach_in(d, &mut g, id, plane, Some(map))?;
         store_grid(d, &g);
         Ok(())
     });
@@ -665,7 +735,7 @@ pub(super) fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(flat) = t.bounds() else { return Ok(()) };
         let cross = || EngineError::Other("the object would cross the horizon of the perspective plane".into());
         let drawn = h.map_rect_bbox(flat).ok_or_else(cross)?;
-        let shift = vectorcraft_geom::Affine::translate(drawn.center() - flat.center());
+        let shift = craft_geom::Affine::translate(drawn.center() - flat.center());
         let moved = h.checked_then_after(&Homography::from_affine(shift.inverse())).ok_or_else(cross)?;
         t.transform(shift);
         if let Some(rec) = n.extras_if_any().and_then(|e| e.perspective.as_deref_mut()) {
@@ -706,6 +776,7 @@ pub(crate) fn finish_edit_text(st: &mut crate::DocState, id: NodeId) {
     }
     if let Some(it) = &mut st.interaction {
         clear(&mut it.doc);
+        it.revision = st.revision + 1;
     }
     st.revision += 1;
 }

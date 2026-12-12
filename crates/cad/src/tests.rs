@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, ParamCurve, PathData, Point, Rect, Shape, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Dash, Document, ImageBlob, ImageObject, Node, NodeKind, TextObject, Unit};
-use vectorcraft_geom::{Affine, ParamCurve, PathData, Point, Rect, Shape, shapes};
 
 use crate::*;
+
+mod blocks;
 
 type Pairs = Vec<(i32, String)>;
 
@@ -84,6 +86,12 @@ fn path(d: &mut Document, p: PathData, fill: Paint, stroke: Paint, width: f64) -
 /// The options with the first artboard as the region, in points.
 fn opts(d: &Document) -> DxfOptions {
     DxfOptions { region: d.artboards[0].rect, unit: Unit::Points, ..DxfOptions::default() }
+}
+
+/// The warnings of `out` but the note that points have no unit code, which every export in
+/// [`opts`] carries.
+fn art_warnings(out: &DxfOutput) -> Vec<&str> {
+    out.warnings.iter().map(String::as_str).filter(|w| !w.contains("no unit code for points")).collect()
 }
 
 /// A red-filled rectangle with a black 1 pt stroke, and an unfilled blue 2 pt ellipse.
@@ -257,7 +265,7 @@ fn circles_and_circular_arcs_are_native_dxf_entities() {
         let c = Point::new(120.0, 50.0);
         let r = 30.0;
         let k = r * shapes::KAPPA;
-        let mut arc = vectorcraft_geom::BezPath::new();
+        let mut arc = craft_geom::BezPath::new();
         arc.move_to(Point::new(c.x + r, c.y));
         arc.curve_to(Point::new(c.x + r, c.y - k), Point::new(c.x + k, c.y - r), Point::new(c.x, c.y - r));
         vec![
@@ -277,7 +285,7 @@ fn circles_and_circular_arcs_are_native_dxf_entities() {
 
 /// A cubic arc about `c` of radius `r` from `deg0` to `deg1` (degrees, y down), from the current
 /// point, which is the arc's start.
-fn arc_cubic(b: &mut vectorcraft_geom::BezPath, c: Point, r: f64, deg0: f64, deg1: f64) {
+fn arc_cubic(b: &mut craft_geom::BezPath, c: Point, r: f64, deg0: f64, deg1: f64) {
     let (a0, a1) = (deg0.to_radians(), deg1.to_radians());
     let k = 4.0 / 3.0 * ((a1 - a0) / 4.0).tan() * r;
     let (p0, p3) = (Point::new(c.x + r * a0.cos(), c.y + r * a0.sin()), Point::new(c.x + r * a1.cos(), c.y + r * a1.sin()));
@@ -287,7 +295,7 @@ fn arc_cubic(b: &mut vectorcraft_geom::BezPath, c: Point, r: f64, deg0: f64, deg
 /// A slot (two lines, two half circles) about y = 50, a D shape (a half circle closed by its
 /// diameter) and a rounded rectangle with 10 pt corners.
 fn lines_and_arcs() -> [PathData; 3] {
-    let mut slot = vectorcraft_geom::BezPath::new();
+    let mut slot = craft_geom::BezPath::new();
     slot.move_to((60.0, 30.0));
     slot.line_to((140.0, 30.0));
     arc_cubic(&mut slot, Point::new(140.0, 50.0), 20.0, -90.0, 0.0);
@@ -296,7 +304,7 @@ fn lines_and_arcs() -> [PathData; 3] {
     arc_cubic(&mut slot, Point::new(60.0, 50.0), 20.0, 90.0, 180.0);
     arc_cubic(&mut slot, Point::new(60.0, 50.0), 20.0, 180.0, 270.0);
     slot.close_path();
-    let mut d = vectorcraft_geom::BezPath::new();
+    let mut d = craft_geom::BezPath::new();
     d.move_to((150.0, 20.0));
     arc_cubic(&mut d, Point::new(150.0, 50.0), 30.0, -90.0, 0.0);
     arc_cubic(&mut d, Point::new(150.0, 50.0), 30.0, 0.0, 90.0);
@@ -332,7 +340,7 @@ fn paths_of_lines_and_circular_arcs_are_polylines_with_bulges() {
     let [slot, d_shape, rounded] = lines_and_arcs();
     let d = doc_with(|d| {
         let black = || Paint::solid(Color::BLACK);
-        let mut open = vectorcraft_geom::BezPath::new();
+        let mut open = craft_geom::BezPath::new();
         open.move_to((10.0, 90.0));
         open.line_to((30.0, 90.0));
         arc_cubic(&mut open, Point::new(30.0, 80.0), 10.0, 90.0, 0.0);
@@ -415,7 +423,7 @@ fn polylines_with_bulges_read_back_as_the_same_outline() {
 #[test]
 fn a_path_with_a_curve_that_is_not_a_circular_arc_stays_a_spline() {
     // The slot with one end drawn by a longer-handled curve.
-    let mut slot = vectorcraft_geom::BezPath::new();
+    let mut slot = craft_geom::BezPath::new();
     slot.move_to((60.0, 30.0));
     slot.line_to((140.0, 30.0));
     slot.curve_to((165.0, 30.0), (165.0, 70.0), (140.0, 70.0));
@@ -437,7 +445,7 @@ fn drawing_extents_reach_the_extreme_points_of_arcs() {
     // An arc about (100, 50) of radius 40 from -60° to 30° passes x = 140 at 0°, between the points
     // along it that recognition samples.
     let arc = |closed: bool| {
-        let mut b = vectorcraft_geom::BezPath::new();
+        let mut b = craft_geom::BezPath::new();
         let start = Point::new(100.0 + 40.0 * 60f64.to_radians().cos(), 50.0 - 40.0 * 60f64.to_radians().sin());
         b.move_to(start);
         arc_cubic(&mut b, Point::new(100.0, 50.0), 40.0, -60.0, 30.0);
@@ -459,7 +467,7 @@ fn drawing_extents_reach_the_extreme_points_of_arcs() {
 fn a_shallow_curve_that_is_not_circular_is_not_an_arc() {
     // 100 pt across and 1.5 pt deep: the circle through its ends and middle has a radius of about
     // 834 pt, and the curve is 0.12 pt off it a quarter of the way along.
-    let mut b = vectorcraft_geom::BezPath::new();
+    let mut b = craft_geom::BezPath::new();
     b.move_to((0.0, 50.0));
     b.curve_to((20.0, 48.0), (80.0, 48.0), (100.0, 50.0));
     let d = doc_with(|d| vec![path(d, PathData::from_bezpath(&b), Paint::None, Paint::solid(Color::BLACK), 1.0)]);
@@ -564,7 +572,7 @@ fn exported_ellipses_read_back_as_the_same_ellipse() {
 fn closed_four_cubic_shapes_that_are_not_writable_ellipses_stay_splines() {
     // A rounded square: four cubics through the ellipse's anchors with longer handles.
     let (c, r, k) = (Point::new(50.0, 50.0), 30.0, 30.0 * 0.8);
-    let mut squircle = vectorcraft_geom::BezPath::new();
+    let mut squircle = craft_geom::BezPath::new();
     squircle.move_to(Point::new(c.x + r, c.y));
     squircle.curve_to(Point::new(c.x + r, c.y - k), Point::new(c.x + k, c.y - r), Point::new(c.x, c.y - r));
     squircle.curve_to(Point::new(c.x - k, c.y - r), Point::new(c.x - r, c.y - k), Point::new(c.x - r, c.y));
@@ -593,7 +601,7 @@ fn closed_four_cubic_shapes_that_are_not_writable_ellipses_stay_splines() {
 #[test]
 fn a_lone_straight_segment_is_a_line() {
     let segment = |closed: bool, extra: Option<Point>| {
-        let mut b = vectorcraft_geom::BezPath::new();
+        let mut b = craft_geom::BezPath::new();
         b.move_to(Point::new(20.0, 30.0));
         b.line_to(Point::new(120.0, 70.0));
         if let Some(p) = extra {
@@ -645,7 +653,7 @@ fn closed_circular_arc_with_a_closing_chord_is_not_a_circle() {
         let c = Point::new(50.0, 50.0);
         let r = 30.0;
         let k = r * shapes::KAPPA;
-        let mut arc = vectorcraft_geom::BezPath::new();
+        let mut arc = craft_geom::BezPath::new();
         arc.move_to(Point::new(c.x + r, c.y));
         arc.curve_to(Point::new(c.x + r, c.y - k), Point::new(c.x + k, c.y - r), Point::new(c.x, c.y - r));
         arc.curve_to(Point::new(c.x - k, c.y - r), Point::new(c.x - r, c.y - k), Point::new(c.x - r, c.y));
@@ -673,7 +681,7 @@ fn a_closed_sliver_along_a_circle_is_not_a_circle() {
             let rad = deg.to_radians();
             Point::new(cx + r * rad.cos(), cy + r * rad.sin())
         };
-        let along = |sliver: &mut vectorcraft_geom::BezPath, deg0: f64, deg1: f64| {
+        let along = |sliver: &mut craft_geom::BezPath, deg0: f64, deg1: f64| {
             let p0 = at(deg0);
             let p3 = at(deg1);
             let step = (deg1 - deg0).to_radians();
@@ -684,7 +692,7 @@ fn a_closed_sliver_along_a_circle_is_not_a_circle() {
             let p2 = Point::new(p3.x + r * r1.sin() * k, p3.y - r * r1.cos() * k);
             sliver.curve_to(p1, p2, p3);
         };
-        let mut sliver = vectorcraft_geom::BezPath::new();
+        let mut sliver = craft_geom::BezPath::new();
         sliver.move_to(at(-110.0));
         along(&mut sliver, -110.0, -90.0);
         along(&mut sliver, -90.0, -70.0);
@@ -705,7 +713,7 @@ fn a_closed_sliver_along_a_circle_is_not_a_circle() {
 #[test]
 fn cubic_with_hidden_angular_reversal_is_not_promoted_to_arc() {
     let d = doc_with(|d| {
-        let mut b = vectorcraft_geom::BezPath::new();
+        let mut b = craft_geom::BezPath::new();
         b.move_to(Point::new(-8.404028665134, 62.061475842818));
         b.curve_to(Point::new(-13.285253116737, 62.103123153545), Point::new(52.811163576591, 52.471253544459), Point::new(60.0, 50.0));
         vec![path(d, PathData::from_bezpath(&b), Paint::None, Paint::solid(Color::BLACK), 1.0)]
@@ -823,6 +831,80 @@ fn units_scale_coordinates_and_set_insunits() {
     assert!(export(&d, &DxfOptions { scale: f64::NAN, ..opts(&d) }).is_err());
 }
 
+/// R14 and earlier have no `$INSUNITS`: a drawing in inches says that its unit is lost, and reads
+/// back in millimeters unless the unit is set on import.
+#[test]
+fn versions_before_2000_say_that_the_unit_is_not_recorded() {
+    let d = shapes_doc();
+    let notes = |o: &DxfOutput| o.warnings.iter().filter(|w| w.contains("records no drawing unit")).count();
+    let unit_note = |o: &DxfOutput| notes(o) > 0;
+    let inches = |version, scale| export(&d, &DxfOptions { version, unit: Unit::Inches, scale, ..opts(&d) }).unwrap();
+    for version in [DxfVersion::R12, DxfVersion::R13, DxfVersion::R14] {
+        for unit in [Unit::Inches, Unit::Millimeters] {
+            let out = export(&d, &DxfOptions { version, unit, ..opts(&d) }).unwrap();
+            assert_eq!(notes(&out), 1, "{version:?} {unit:?}: {:?}", out.warnings);
+        }
+    }
+    let r14 = inches(DxfVersion::R14, 1.0);
+    assert_eq!(header(&pairs(&r14.bytes), "$INSUNITS"), None);
+    // 2000 records the unit; a scaled drawing is unitless in every version; points have no code
+    // and get their own note (`units_without_an_insunits_code_say_so_and_name_the_unit_they_open_in`).
+    assert!(!unit_note(&inches(DxfVersion::R2000, 1.0)));
+    assert!(!unit_note(&inches(DxfVersion::R14, 10.0)));
+    let points = export(&d, &DxfOptions { version: DxfVersion::R14, ..opts(&d) }).unwrap();
+    assert!(!unit_note(&points));
+    // Read back without a unit, the 170 pt wide art is 170 / 72 mm wide, not 170 / 72 in.
+    let back = import(&r14.bytes, &ImportOptions::default()).unwrap();
+    let ids: Vec<_> = back.document.layers.iter().flat_map(|l| l.children().unwrap().iter().map(|n| n.id)).collect();
+    let w = back.document.bounds_of(&ids, false).unwrap().width();
+    assert!((w - 170.0 / 25.4).abs() < 1e-3, "{w}");
+}
+
+/// A 1:1 DXF or DWG in a unit `$INSUNITS` names opens again at the art's size. Points, picas,
+/// pixels, Q and Ha have no code: the drawing is unitless, the export says so, and the note names
+/// the unit VectorCraft reads it in, which is the size it opens at.
+#[test]
+fn units_without_an_insunits_code_say_so_and_name_the_unit_they_open_in() {
+    dwg::allow_in_process();
+    let d = shapes_doc();
+    let width = |bytes: &[u8]| {
+        let back = import(bytes, &ImportOptions::default()).unwrap();
+        let ids: Vec<_> = back.document.layers.iter().flat_map(|l| l.children().unwrap().iter().map(|n| n.id)).collect();
+        back.document.bounds_of(&ids, false).unwrap().width()
+    };
+    let notes = |o: &DxfOutput| o.warnings.iter().filter(|w| w.contains("no unit code")).cloned().collect::<Vec<_>>();
+    let original = width(&export(&d, &DxfOptions { unit: Unit::Millimeters, ..opts(&d) }).unwrap().bytes);
+    // R14 has no `$MEASUREMENT`; the units it can't record either have their own note
+    // (`versions_before_2000_say_that_the_unit_is_not_recorded`).
+    for version in [DxfVersion::R14, DxfVersion::R2018] {
+        for unit in Unit::EAST_ASIAN {
+            if insunits_code(unit).is_some() && !version.r2000() {
+                continue;
+            }
+            let out = export(&d, &DxfOptions { version, unit, ..opts(&d) }).unwrap();
+            let notes = notes(&out);
+            let opened = if insunits_code(unit).is_some() {
+                assert!(notes.is_empty(), "{version:?} {unit:?}: {notes:?}");
+                unit
+            } else {
+                assert_eq!(notes.len(), 1, "{version:?} {unit:?}: {:?}", out.warnings);
+                if notes[0].contains("VectorCraft assumes inches") { Unit::Inches } else { Unit::Millimeters }
+            };
+            let want = original * opened.points() / unit.points();
+            let mut files = vec![("DXF", out.bytes.clone())];
+            if version.r2000() {
+                files.push(("DWG", dwg::from_dxf(&out.bytes, version).unwrap().0));
+            }
+            for (format, bytes) in files {
+                let got = width(&bytes);
+                assert!((got - want).abs() < 1e-5 * want, "{format} {version:?} in {unit:?} opens {got} pt wide, the note says {want}");
+            }
+        }
+    }
+    // A scaled drawing is unitless by design and has no such note.
+    assert!(notes(&export(&d, &DxfOptions { scale: 10.0, ..opts(&d) }).unwrap()).is_empty());
+}
+
 #[test]
 fn the_cnc_preset_writes_version_2000_in_millimeters_with_type_as_paths_and_strokes_as_lines() {
     let mut d = text_doc("Cut", 20.0);
@@ -852,8 +934,19 @@ fn the_cnc_preset_writes_version_2000_in_millimeters_with_type_as_paths_and_stro
 /// A 4 × 2 px PNG placed at (10, 20) under key `raster-1`, and before it in paint order
 /// `fill`'s rectangle.
 fn image_and_fill_doc(fill: Paint) -> Document {
-    let mut png = vec![];
-    image::RgbaImage::from_pixel(4, 2, image::Rgba([0, 0, 255, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let png = craft_image_codecs::encode(
+        &craft_image_codecs::Image::from_raw(
+            4,
+            2,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            [0u8, 0, 255, 255].repeat(8),
+        )
+        .unwrap(),
+        craft_image_codecs::Format::Png,
+        &craft_image_codecs::EncodeOptions::default(),
+    )
+    .unwrap();
     let mut d = doc_with(|d| {
         let im = ImageObject {
             key: "raster-1".into(),
@@ -869,7 +962,7 @@ fn image_and_fill_doc(fill: Paint) -> Document {
             Node::new(d.alloc_id(), NodeKind::Image(Box::new(im))),
         ]
     });
-    d.images.insert("raster-1".into(), ImageBlob { mime: "image/png".into(), bytes: Arc::new(png), proxy: None });
+    d.images.insert("raster-1".into(), ImageBlob { mime: "image/png".into(), bytes: Arc::new(png), proxy: None, file_font: Default::default() });
     d
 }
 
@@ -881,7 +974,7 @@ fn fills_without_hatches_keep_their_outlines() {
     let d = shapes_doc();
     let out = export(&d, &DxfOptions { include_hatches: false, ..opts(&d) }).unwrap();
     assert_eq!(kinds(&out), ["LWPOLYLINE", "LWPOLYLINE", "CIRCLE"], "the fill's outline, the stroke, the circle");
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(art_warnings(&out).is_empty(), "{:?}", out.warnings);
     assert_eq!(out.setting_notes, [HATCHES_OFF]);
     let e = entities(&out);
     assert_eq!((get(&e[0], 70), get(&e[0], 370)), (Some("1"), None), "the closed outline, without a lineweight");
@@ -918,7 +1011,7 @@ fn fills_without_hatches_keep_their_outlines() {
     // Nothing filled: no note.
     let lines = doc_with(|d| vec![path(d, shapes::ellipse(Rect::new(120.0, 20.0, 180.0, 80.0)), Paint::None, Paint::solid(Color::BLACK), 1.0)]);
     let none = export(&lines, &DxfOptions { include_hatches: false, ..opts(&lines) }).unwrap();
-    assert!(none.warnings.is_empty() && none.setting_notes.is_empty());
+    assert!(art_warnings(&none).is_empty() && none.setting_notes.is_empty());
     // R12 has no hatches anyway: the same outlines, and its own note alone.
     let r12 = |include_hatches| export(&d, &DxfOptions { version: DxfVersion::R12, include_hatches, ..opts(&d) }).unwrap();
     let (off, on) = (r12(false), r12(true));
@@ -929,7 +1022,7 @@ fn fills_without_hatches_keep_their_outlines() {
 
 #[test]
 fn an_open_path_s_fill_outline_keeps_its_closing_edge() {
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((10.0, 10.0));
     bp.line_to((90.0, 10.0));
     bp.line_to((50.0, 80.0));
@@ -959,18 +1052,67 @@ fn images_can_be_left_out_with_their_files() {
     let p = pairs(&out.bytes);
     assert!(!section(&p, "OBJECTS").iter().any(|o| matches!(kind(o), "IMAGEDEF" | "IMAGEDEF_REACTOR" | "RASTERVARIABLES")));
     assert!(!section(&p, "CLASSES").iter().any(|o| get(o, 1) == Some("IMAGE")));
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(art_warnings(&out).is_empty(), "{:?}", out.warnings);
     assert_eq!(out.setting_notes, [IMAGES_OFF]);
     // An image that can't be decoded is not read when images are left out.
     let mut broken = d.clone();
-    broken.images.insert("raster-1".into(), ImageBlob { mime: "image/png".into(), bytes: Arc::new(b"not a png".to_vec()), proxy: None });
+    broken.images.insert(
+        "raster-1".into(),
+        ImageBlob { mime: "image/png".into(), bytes: Arc::new(b"not a png".to_vec()), proxy: None, file_font: Default::default() },
+    );
     let left_out = export(&broken, &DxfOptions { include_images: false, ..opts(&broken) }).unwrap();
-    assert!(left_out.warnings.is_empty(), "{:?}", left_out.warnings);
+    assert!(art_warnings(&left_out).is_empty(), "{:?}", left_out.warnings);
     assert_eq!(left_out.setting_notes, [IMAGES_OFF]);
     assert!(export(&broken, &opts(&broken)).unwrap().warnings.iter().any(|w| w.contains("couldn't be decoded")));
     // R12 has no images anyway: its own note alone.
     let r12 = export(&d, &DxfOptions { version: DxfVersion::R12, include_images: false, ..opts(&d) }).unwrap();
     assert!(r12.warnings.iter().any(|w| w.contains("no images")) && r12.setting_notes.is_empty());
+}
+
+/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
+/// without one.
+#[test]
+fn a_hidden_fills_raster_effect_gives_no_warning() {
+    for visible in [true, false] {
+        let mut d = shapes_doc();
+        let id = d.layers[0].children().unwrap()[0].id;
+        let fill = d.node_mut(id).unwrap().appearance.fill_mut().unwrap();
+        fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        fill.visible = visible;
+        let out = export(&d, &opts(&d)).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
+    }
+}
+
+/// DXF does not clip, so an image changed by Perspective Distort is written as one image at the
+/// placement nearest its corners, with a warning; an undistorted image gets no warning.
+#[test]
+fn a_distorted_image_is_written_as_its_nearest_parallelogram_with_a_warning() {
+    let mut d = image_and_fill_doc(Paint::None);
+    let warned = |o: &DxfOutput| o.warnings.iter().any(|w| w.contains("Perspective Distort or Free Distort"));
+    assert!(!warned(&export(&d, &opts(&d)).unwrap()));
+    let id = d.layers[0].children().unwrap()[1].id;
+    let q = [(12.0, 20.0), (28.0, 20.0), (30.0, 30.0), (10.0, 30.0)].map(|(x, y)| Point::new(x, y));
+    d.node_mut(id).unwrap().set_image_corners(q).unwrap();
+    let out = export(&d, &opts(&d)).unwrap();
+    assert!(warned(&out), "{:?}", out.warnings);
+    assert_eq!(kinds(&out).iter().filter(|k| *k == "IMAGE").count(), 1, "{:?}", kinds(&out));
+    // Placed as an undistorted image with the nearest affine placement as its transform would be.
+    let near = vectorcraft_doc::image_quad::nearest_affine(d.node(id).unwrap()).unwrap();
+    let mut plain = d.clone();
+    let n = plain.node_mut(id).unwrap();
+    n.extras_mut().image_quad = None;
+    if let NodeKind::Image(im) = &mut n.kind {
+        im.xf = near;
+    }
+    let placement = |o: &DxfOutput| {
+        let e = entities(o).into_iter().find(|e| kind(e) == "IMAGE").expect("an IMAGE");
+        [10, 20, 11, 21, 12, 22].map(|c| all(&e, c))
+    };
+    assert_eq!(placement(&out), placement(&export(&plain, &opts(&plain)).unwrap()));
+    // With images left out, no IMAGE is written and the distortion warning does not appear.
+    let left_out = export(&d, &DxfOptions { include_images: false, ..opts(&d) }).unwrap();
+    assert!(!warned(&left_out), "{:?}", left_out.warnings);
 }
 
 #[test]
@@ -1052,7 +1194,7 @@ fn alter_paths_writes_strokes_as_filled_outlines() {
     let mut d = shapes_doc();
     let c = Point::new(150.0, 95.0);
     let k = 20.0 * shapes::KAPPA;
-    let mut arc = vectorcraft_geom::BezPath::new();
+    let mut arc = craft_geom::BezPath::new();
     arc.move_to(Point::new(c.x + 20.0, c.y));
     arc.curve_to(Point::new(c.x + 20.0, c.y - k), Point::new(c.x + k, c.y - 20.0), Point::new(c.x, c.y - 20.0));
     let arc = path(&mut d, PathData::from_bezpath(&arc), Paint::None, Paint::solid(Color::BLACK), 1.0);
@@ -1060,7 +1202,7 @@ fn alter_paths_writes_strokes_as_filled_outlines() {
     d.insert(Some(layer), usize::MAX, arc).unwrap();
     let out = export(&d, &DxfOptions { alter_paths: true, ..opts(&d) }).unwrap();
     assert_eq!(kinds(&out), [&fill[..], &["LWPOLYLINE", "CIRCLE", "ARC"]].concat());
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(art_warnings(&out).is_empty(), "{:?}", out.warnings);
     // R12 polylines carry any width, so its strokes stay lines too.
     let r12 = export(&d, &DxfOptions { alter_paths: true, version: DxfVersion::R12, ..opts(&d) }).unwrap();
     assert!(!kinds(&r12).iter().any(|k| k == "HATCH"));
@@ -1075,7 +1217,7 @@ fn alter_paths_writes_strokes_as_filled_outlines() {
     let wide = doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 60.0)), Paint::None, Paint::solid(Color::BLACK), 8.0)]);
     let out = export(&wide, &DxfOptions { alter_paths: true, ..opts(&wide) }).unwrap();
     assert_eq!(kinds(&out), rect_stroke);
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(art_warnings(&out).is_empty(), "{:?}", out.warnings);
     let lines = export(&wide, &opts(&wide)).unwrap();
     assert_eq!(kinds(&lines), ["LWPOLYLINE"]);
     assert!(lines.warnings.iter().any(|w| w.contains("2.11 mm")));
@@ -1097,7 +1239,7 @@ fn alter_paths_writes_strokes_as_filled_outlines() {
     // With Maximize Editability, Alter Paths outlines that stroke and keeps the circle a line.
     let altered = export(&d, &DxfOptions { preserve: Preserve::Editability, alter_paths: true, ..opts(&d) }).unwrap();
     assert_eq!(kinds(&altered), [&fill[..], &rect_stroke, &["CIRCLE"]].concat());
-    assert!(altered.warnings.is_empty(), "{:?}", altered.warnings);
+    assert!(art_warnings(&altered).is_empty(), "{:?}", altered.warnings);
 }
 
 #[test]
@@ -1312,8 +1454,19 @@ fn a_font_height_reference_is_written_as_the_size_drawn() {
 
 #[test]
 fn images_link_png_or_jpeg_files() {
-    let mut png = vec![];
-    image::RgbaImage::from_pixel(4, 2, image::Rgba([255, 0, 0, 128])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let png = craft_image_codecs::encode(
+        &craft_image_codecs::Image::from_raw(
+            4,
+            2,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            [255u8, 0, 0, 128].repeat(8),
+        )
+        .unwrap(),
+        craft_image_codecs::Format::Png,
+        &craft_image_codecs::EncodeOptions::default(),
+    )
+    .unwrap();
     let mut d = doc_with(|d| {
         let im = ImageObject {
             key: "raster-1".into(),
@@ -1326,7 +1479,7 @@ fn images_link_png_or_jpeg_files() {
         };
         vec![Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))]
     });
-    d.images.insert("raster-1".into(), ImageBlob { mime: "image/png".into(), bytes: Arc::new(png), proxy: None });
+    d.images.insert("raster-1".into(), ImageBlob { mime: "image/png".into(), bytes: Arc::new(png), proxy: None, file_font: Default::default() });
     let out = export(&d, &opts(&d)).unwrap();
     let e = entities(&out);
     assert_eq!(kind(&e[0]), "IMAGE");
@@ -1369,10 +1522,10 @@ fn images_without_pixels_are_left_out_with_one_note() {
             })
             .collect()
     });
-    d.images.insert("raster-2".into(), ImageBlob { mime: "image/png".into(), bytes: Arc::new(vec![]), proxy: None });
+    d.images.insert("raster-2".into(), ImageBlob { mime: "image/png".into(), bytes: Arc::new(vec![]), proxy: None, file_font: Default::default() });
     let out = export(&d, &opts(&d)).unwrap();
     assert!(entities(&out).is_empty() && out.images.is_empty());
-    assert_eq!(out.warnings, ["an image has no pixels and was left out"]);
+    assert_eq!(art_warnings(&out), ["an image has no pixels and was left out"]);
 }
 
 #[test]
@@ -1392,7 +1545,8 @@ fn crop_keeps_an_instance_whose_art_reaches_the_region() {
     let art = path(&mut d, shapes::rectangle(Rect::new(100.0, 50.0, 140.0, 90.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Far".into(), art: Arc::new(art) });
     let o = DxfOptions { crop: true, ..opts(&d) };
-    assert!(!kinds(&export(&d, &o).unwrap()).is_empty());
+    // The red fill: its outline and its hatch.
+    assert_eq!(kinds(&export(&d, &o).unwrap()), ["LWPOLYLINE", "HATCH"]);
 }
 
 /// An instance stained blue by its fill writes its symbol's red art in blue, as the canvas draws it.
@@ -1447,7 +1601,340 @@ fn symbols_fanning_out_into_empty_symbols_stop_at_the_symbol_budget() {
         let art = Node::group(d.alloc_id(), children);
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: format!("L{level}"), art: Arc::new(art) });
     }
-    let out = export(&d, &opts(&d)).unwrap();
+    let out = crate::expansion_test::with_used(vectorcraft_doc::MAX_SYMBOL_NODES - 1_000_000, || export(&d, &opts(&d)).unwrap());
     assert!(entities(&out).is_empty());
     assert!(out.warnings.iter().any(|w| w.contains("symbols placed inside symbols")), "{:?}", out.warnings);
+}
+
+#[test]
+fn rejected_symbol_keeps_the_budget_for_a_later_fitting_symbol() {
+    let mut d = doc_with(|_| vec![]);
+    let leaf = path(&mut d, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 40.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let big = Node::group(d.alloc_id(), vec![Arc::new(leaf.clone()), Arc::new(leaf.clone())]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "big".into(), art: Arc::new(big) });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "small".into(), art: Arc::new(leaf) });
+    let mut first = None;
+    for name in ["big", "small"] {
+        let id = d.alloc_id();
+        first.get_or_insert(id);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })).unwrap();
+    }
+    let mut expected = d.clone();
+    expected.remove(first.unwrap()).unwrap();
+    crate::expansion_test::with_used(vectorcraft_doc::MAX_SYMBOL_NODES - 1, || {
+        let actual = export(&d, &opts(&d)).unwrap();
+        let control = export(&expected, &opts(&expected)).unwrap();
+        assert!(actual.warnings.iter().any(|w| w.contains("symbols placed inside symbols")), "{:?}", actual.warnings);
+        assert!(!entities(&control).is_empty());
+        assert_eq!(kinds(&actual), kinds(&control), "DXF keeps the later fitting instance");
+    });
+}
+
+#[test]
+fn export_bytes_match_shared_writer_goldens() {
+    use std::path::PathBuf;
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let cases: [(&str, DxfVersion, Document); 2] =
+        [("shapes_r12.dxf", DxfVersion::R12, shapes_doc()), ("shapes_r2018.dxf", DxfVersion::R2018, shapes_doc())];
+    for (name, version, doc) in cases {
+        let out = export(&doc, &DxfOptions { version, ..opts(&doc) }).unwrap();
+        let got = std::str::from_utf8(&out.bytes).expect("UTF-8 DXF");
+        let path = dir.join(name);
+        let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        assert_holds_shapes_doc(&expected, version);
+        if got != expected {
+            // Written for review only; a golden file changes by hand after its drawing checks pass.
+            let actual = std::env::temp_dir().join(format!("{name}.actual"));
+            let saved = std::fs::write(&actual, got).map_or_else(|e| format!("not saved: {e}"), |()| format!("saved to {}", actual.display()));
+            panic!("DXF bytes changed versus {} (output {saved})", path.display());
+        }
+    }
+}
+
+/// Checks that a golden file holds [`shapes_doc`] as the DXF Reference describes it, in a 200 × 100 pt
+/// region with y up: the red fill and the black 1 pt stroke of the rectangle (10, 40)–(110, 90), and
+/// the blue 2 pt circle of radius 30 around (150, 50). ACI colors 1, 5 and 7 are red, blue and
+/// black/white; code 420 holds 0xRRGGBB; code 370 is lineweight in hundredths of a millimeter
+/// (1 pt = 0.3528 mm gives 35, 2 pt gives 70); a POLYLINE vertex's bulge is tan(arc angle / 4).
+fn assert_holds_shapes_doc(golden: &str, version: DxfVersion) {
+    let ents = section(&pairs(golden.as_bytes()), "ENTITIES");
+    let colored = |aci: &str| -> Vec<&Pairs> { ents.iter().filter(|e| get(e, 62) == Some(aci)).collect() };
+    // Every drawn point of the entities in one color; (0, 0) is the elevation point of POLYLINE
+    // and HATCH headers, which no shape of the drawing reaches.
+    let points = |aci: &str| -> Vec<(f64, f64)> {
+        colored(aci).iter().flat_map(|e| all(e, 10).into_iter().zip(all(e, 20))).filter(|p| *p != (0.0, 0.0)).collect()
+    };
+    let bbox = |pts: &[(f64, f64)]| {
+        pts.iter().fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)))
+    };
+    for aci in ["1", "7"] {
+        let pts = points(aci);
+        assert_eq!(pts.len() % 4, 0, "{version:?} ACI {aci}: rectangle corners {pts:?}");
+        assert_eq!(bbox(&pts), (10.0, 40.0, 110.0, 90.0), "{version:?} ACI {aci}");
+        // Each run of four points is one outline of the rectangle: all four corners, each joined to
+        // the next (and the last to the first) by a horizontal or vertical edge.
+        let corners = [(10.0, 40.0), (110.0, 40.0), (110.0, 90.0), (10.0, 90.0)];
+        for quad in pts.chunks(4) {
+            assert!(corners.iter().all(|c| quad.contains(c)), "{version:?} ACI {aci}: corners {quad:?}");
+            for (i, a) in quad.iter().enumerate() {
+                let b = quad[(i + 1) % 4];
+                assert!((a.0 == b.0) != (a.1 == b.1), "{version:?} ACI {aci}: edge {a:?} to {b:?} in {quad:?}");
+            }
+        }
+    }
+    let circle = colored("5");
+    assert!(!circle.is_empty(), "{version:?}: the blue circle");
+    if let Some(c) = circle.iter().find(|e| kind(e) == "CIRCLE") {
+        assert_eq!((all(c, 10), all(c, 20), all(c, 40)), (vec![150.0], vec![50.0], vec![30.0]), "{version:?}");
+    } else {
+        let pts = points("5");
+        assert!(pts.len() >= 2, "{version:?}: circle vertices {pts:?}");
+        for (x, y) in &pts {
+            assert!(((x - 150.0).hypot(y - 50.0) - 30.0).abs() < 1e-4, "{version:?}: vertex ({x}, {y}) off the circle");
+        }
+        let turn: f64 = circle.iter().flat_map(|e| all(e, 42)).map(|b| 4.0 * b.atan()).sum();
+        assert!((turn.abs() - std::f64::consts::TAU).abs() < 1e-4, "{version:?}: bulges sweep {turn} rad");
+        // Each segment, the closing one included, is an arc of the circle: the point halfway along it,
+        // which lies bulge × chord / 2 to the right of the chord's middle, is on the circle too.
+        let mut verts: Vec<((f64, f64), f64)> = Vec::new();
+        for e in &circle {
+            let mut x = None;
+            for (c, v) in e.iter() {
+                let n = || v.trim().parse::<f64>().expect("a number");
+                match c {
+                    10 => x = Some(n()),
+                    20 => {
+                        let p = (x.take().unwrap_or(f64::NAN), n());
+                        if p != (0.0, 0.0) {
+                            verts.push((p, 0.0));
+                        }
+                    }
+                    42 => {
+                        if let Some(last) = verts.last_mut() {
+                            last.1 = n();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (i, &((px, py), b)) in verts.iter().enumerate() {
+            let (qx, qy) = verts[(i + 1) % verts.len()].0;
+            let (mx, my) = (px + (qx - px) / 2.0 + b * (qy - py) / 2.0, py + (qy - py) / 2.0 - b * (qx - px) / 2.0);
+            assert!(
+                ((mx - 150.0).hypot(my - 50.0) - 30.0).abs() < 1e-4,
+                "{version:?}: segment ({px}, {py}) to ({qx}, {qy}) with bulge {b} leaves the circle at ({mx}, {my})"
+            );
+        }
+    }
+    if version >= DxfVersion::R2000 {
+        let code = |aci: &str, c: i32| -> Vec<String> { colored(aci).iter().filter_map(|e| get(e, c)).map(str::to_string).collect() };
+        assert!(code("1", 420).iter().all(|v| v == "16711680") && !code("1", 420).is_empty(), "{version:?}: red true color");
+        assert_eq!(code("7", 420), ["0"], "{version:?}: black true color");
+        assert_eq!(code("5", 420), ["255"], "{version:?}: blue true color");
+        assert_eq!(code("7", 370), ["35"], "{version:?}: 1 pt stroke");
+        assert_eq!(code("5", 370), ["70"], "{version:?}: 2 pt stroke");
+    } else {
+        let stroke = colored("7");
+        assert_eq!((all(stroke[0], 40), all(stroke[0], 41)), (vec![1.0], vec![1.0]), "{version:?}: 1 pt polyline width");
+    }
+}
+
+/// One drawing written by applying the live effects for it alone and walking the result, as each
+/// drawing of a multi-drawing export was written before [`export_drawings`].
+fn export_baking_alone(doc: &Document, opts: &DxfOptions) -> DxfOutput {
+    let baked = crate::bake_for_drawings(doc);
+    crate::scene::Scene::new(baked.as_ref().unwrap_or(doc), opts).run()
+}
+
+/// A written drawing's bytes, linked images (name and bytes), warnings and setting notes.
+type Written = (Vec<u8>, Vec<(String, Vec<u8>)>, Vec<String>, Vec<String>);
+
+/// Every field of a written drawing, for comparing two.
+fn written(out: &DxfOutput) -> Written {
+    let images = out.images.iter().map(|i| (i.name.clone(), i.bytes.clone())).collect();
+    (out.bytes.clone(), images, out.warnings.clone(), out.setting_notes.clone())
+}
+
+/// A Transform effect that moves its object `x` pt right.
+fn moved_by(mut n: Node, x: f64) -> Node {
+    n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": x}), visible: true });
+    n
+}
+
+/// A line moved by a Transform effect, an instance of a symbol whose art carries the same effect
+/// stained by its fill, a semi-transparent line in a blending mode, and a placed PNG image.
+fn drawings_doc() -> Document {
+    let png = craft_image_codecs::encode(
+        &craft_image_codecs::Image::from_raw(
+            2,
+            2,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            [0u8, 128, 255, 255].repeat(4),
+        )
+        .unwrap(),
+        craft_image_codecs::Format::Png,
+        &craft_image_codecs::EncodeOptions::default(),
+    )
+    .unwrap();
+    let mut d = doc_with(|d| {
+        let line = path(d, shapes::line((10.0, 10.0).into(), (20.0, 10.0).into()), Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::IDENTITY });
+        instance.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+        let mut faint = path(d, shapes::line((10.0, 90.0).into(), (190.0, 90.0).into()), Paint::None, Paint::solid(Color::BLACK), 1.0);
+        faint.opacity = 0.5;
+        faint.blend = vectorcraft_color::BlendMode::Multiply;
+        let im = ImageObject {
+            key: "raster-1".into(),
+            width: 2,
+            height: 2,
+            xf: Affine::translate((150.0, 20.0)) * Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        vec![moved_by(line, 100.0), instance, faint, Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))]
+    });
+    let art = path(&mut d, shapes::rectangle(Rect::new(10.0, 40.0, 30.0, 60.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(moved_by(art, 20.0)) });
+    d.images.insert("raster-1".into(), ImageBlob { mime: "image/png".into(), bytes: Arc::new(png), proxy: None, file_font: Default::default() });
+    d
+}
+
+#[test]
+fn drawings_apply_the_live_effects_once_and_match_drawings_written_alone() {
+    let d = drawings_doc();
+    assert!(crate::bake_for_drawings(&d).is_some(), "the document has live effects to apply");
+    // The left and right halves cropped, the whole page uncropped, and a region off the page.
+    let drawings = [
+        (Rect::new(0.0, 0.0, 100.0, 100.0), true),
+        (Rect::new(100.0, 0.0, 200.0, 100.0), true),
+        (Rect::new(0.0, 0.0, 200.0, 100.0), false),
+        (Rect::new(300.0, 0.0, 400.0, 100.0), true),
+    ];
+    // With every option, and with images and hatches left out (which adds setting notes).
+    let all_in = opts(&d);
+    for o in [all_in.clone(), DxfOptions { include_images: false, include_hatches: false, ..all_in }] {
+        let bakes = std::cell::Cell::new(0);
+        let outs = crate::export_drawings_with(&d, &o, &drawings, |doc| {
+            bakes.set(bakes.get() + 1);
+            crate::bake_for_drawings(doc)
+        })
+        .unwrap();
+        assert_eq!(bakes.get(), 1, "the live effects are applied once for every drawing");
+        assert_eq!(outs.len(), drawings.len());
+        for ((region, crop), out) in drawings.iter().zip(&outs) {
+            let alone = export_baking_alone(&d, &DxfOptions { region: *region, crop: *crop, ..o.clone() });
+            assert_eq!(written(out), written(&alone), "the drawing over {region:?}, crop {crop}");
+            let one = export(&d, &DxfOptions { region: *region, crop: *crop, ..o.clone() }).unwrap();
+            assert_eq!(written(&one), written(&alone), "export over {region:?}, crop {crop}");
+        }
+        let public: Vec<_> = export_drawings(&d, &o, &drawings).unwrap().iter().map(written).collect();
+        assert_eq!(public, outs.iter().map(written).collect::<Vec<_>>());
+        // The halves hold different art, the left half a line with losses, and the region off the
+        // page nothing.
+        assert!(!entities(&outs[0]).is_empty() && !entities(&outs[1]).is_empty() && !outs[0].warnings.is_empty());
+        assert_ne!(outs[0].bytes, outs[1].bytes);
+        assert!(entities(&outs[3]).is_empty() && outs[3].images.is_empty());
+        if o.include_images {
+            assert_eq!(outs[2].images.len(), 1);
+        } else {
+            assert!(!outs[2].setting_notes.is_empty() && outs[2].images.is_empty());
+        }
+    }
+}
+
+#[test]
+fn drawings_are_checked_before_the_live_effects_are_applied() {
+    let d = drawings_doc();
+    let o = opts(&d);
+    let bakes = std::cell::Cell::new(0);
+    let count = |doc: &Document| {
+        bakes.set(bakes.get() + 1);
+        crate::bake_for_drawings(doc)
+    };
+    let page = (d.artboards[0].rect, false);
+    let off = (Rect::new(0.0, 0.0, f64::NAN, 100.0), false);
+    assert_eq!(crate::export_drawings_with(&d, &o, &[page, off], count).unwrap_err(), "the export region is not finite");
+    let e = crate::export_drawings_with(&d, &DxfOptions { scale: 0.0, ..o.clone() }, &[page], count).unwrap_err();
+    assert!(e.starts_with("scale must be a number"), "{e}");
+    assert!(crate::export_drawings_with(&d, &o, &[], count).unwrap().is_empty());
+    assert_eq!(bakes.get(), 0, "nothing is applied for drawings that are refused or for none");
+}
+
+/// The thread's time on the CPU in nanoseconds where Linux reports it, otherwise `None`.
+fn thread_cpu_ns() -> Option<u64> {
+    std::fs::read_to_string("/proc/thread-self/schedstat").ok()?.split_whitespace().next()?.parse().ok()
+}
+
+/// Time a Use Artboards export of eight artboards whose art has live effects, written drawing by
+/// drawing with the effects applied for each (as before [`export_drawings`]) and with
+/// [`export_drawings`], alternating, seven times each, and check that both write the same
+/// drawings. Prints the median of each in milliseconds of the thread's CPU time (on Linux) and of
+/// wall-clock time.
+/// Run with `cargo test --release -p vectorcraft-cad --lib dxf_artboards_bake_perf -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual timing probe; wall-clock performance depends on machine load"]
+fn dxf_artboards_bake_perf() {
+    const BOARDS: usize = 8;
+    let mut d = Document::new(200.0 * BOARDS as f64, 200.0);
+    let layer = d.layers[0].id;
+    let effect = |id: &str, params: serde_json::Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let mut art = vec![];
+    for i in 0..50 {
+        let (x, y) = (f64::from(i % 10) * 5.0, f64::from(i / 10) * 5.0);
+        art.push(Arc::new(path(&mut d, shapes::rectangle(Rect::new(x, y, x + 4.0, y + 4.0)), Paint::None, Paint::solid(Color::BLACK), 0.5)));
+    }
+    let mut cell = Node::group(d.alloc_id(), art);
+    cell.appearance.effects.push(effect("distort.zigZag", serde_json::json!({"size": 1.0, "relative": false, "ridges": 4, "points": "smooth"})));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Cell".into(), art: Arc::new(cell) });
+    for b in 0..BOARDS {
+        let x0 = 200.0 * b as f64;
+        for i in 0..250 {
+            let (x, y) = (x0 + f64::from(i % 25) * 8.0, f64::from(i / 25) * 8.0);
+            let mut n = path(&mut d, shapes::ellipse(Rect::new(x, y, x + 6.0, y + 6.0)), Paint::None, Paint::solid(Color::BLACK), 0.5);
+            let params = serde_json::json!({"size": 1.0, "relative": false, "detail": 10.0, "points": "smooth", "seed": i});
+            n.appearance.effects.push(effect("distort.roughen", params));
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        for i in 0..20 {
+            let xf = Affine::translate((x0 + f64::from(i % 5) * 40.0, 100.0 + f64::from(i / 5) * 25.0));
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Cell".into(), xf });
+            d.insert(Some(layer), usize::MAX, instance).unwrap();
+        }
+    }
+    let o = DxfOptions { unit: Unit::Points, ..DxfOptions::default() };
+    let drawings: Vec<(Rect, bool)> = (0..BOARDS).map(|b| (Rect::new(200.0 * b as f64, 0.0, 200.0 * (b + 1) as f64, 200.0), true)).collect();
+    let before = || drawings.iter().map(|&(region, crop)| export_baking_alone(&d, &DxfOptions { region, crop, ..o.clone() })).collect::<Vec<_>>();
+    let after = || export_drawings(&d, &o, &drawings).unwrap();
+    let time = |f: &dyn Fn() -> Vec<DxfOutput>| {
+        let (cpu, wall) = (thread_cpu_ns(), std::time::Instant::now());
+        let outs = f();
+        let wall = wall.elapsed().as_secs_f64() * 1000.0;
+        let cpu = cpu.zip(thread_cpu_ns()).map(|(a, b)| (b - a) as f64 / 1e6);
+        (outs, cpu, wall)
+    };
+    let (mut runs_before, mut runs_after) = (vec![], vec![]);
+    for _ in 0..7 {
+        let (a, cpu_a, wall_a) = time(&before);
+        let (b, cpu_b, wall_b) = time(&after);
+        assert_eq!(a.len(), BOARDS);
+        assert_eq!(a.iter().map(written).collect::<Vec<_>>(), b.iter().map(written).collect::<Vec<_>>(), "both write the same drawings");
+        runs_before.push((cpu_a, wall_a));
+        runs_after.push((cpu_b, wall_b));
+    }
+    let median = |runs: &[(Option<f64>, f64)], cpu: bool| {
+        let mut v: Vec<f64> = runs.iter().filter_map(|r| if cpu { r.0 } else { Some(r.1) }).collect();
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied()
+    };
+    for (name, runs) in [("drawing by drawing", &runs_before), ("export_drawings", &runs_after)] {
+        println!(
+            "{name}: {BOARDS} artboards, median CPU {:?} ms, median wall {:?} ms; runs (CPU ms, wall ms) {runs:?}",
+            median(runs, true),
+            median(runs, false)
+        );
+    }
 }

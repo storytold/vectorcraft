@@ -2,9 +2,9 @@
 //! Center) and turns from the rotate zone just outside a corner of its box, as the Selection
 //! tool's do, through the whole engine (#5477).
 
+use craft_geom::{Point, Rect, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{LiveShape, NodeKind};
-use vectorcraft_geom::{Point, Rect, Vec2};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -46,7 +46,7 @@ fn bounds(s: &Session, id: NodeId) -> Rect {
 
 /// The angle of `id`'s bounding box, in degrees counter-clockwise: 0 for art square to the page.
 fn angle(s: &Session, id: NodeId) -> f64 {
-    s.doc().unwrap().doc.oriented_bounds(&[id], false).map_or(0.0, |b| b.angle)
+    s.doc().unwrap().doc.oriented_bounds(&[id], false).expect("oriented bounds").angle
 }
 
 /// How many undo steps the active document's history holds.
@@ -115,6 +115,26 @@ fn alt_pressed_mid_drag_copies_the_shape() {
     assert_eq!(bounds(&s, copy), before + Vec2::new(50.0, 0.0), "the copy moved by the whole drag");
 }
 
+/// In Draw Behind, an Alt-drag from the shape's centre point puts the copy directly below the
+/// shape, as the Selection tool's Alt-drag does; in Draw Normal it goes above.
+#[test]
+fn a_shape_tool_alt_drag_copy_follows_draw_behind() {
+    for mode in ["behind", "normal"] {
+        let mut s = new_doc();
+        let id = drawn_rect(&mut s);
+        s.execute("view.drawMode", &json!({"mode": mode})).unwrap();
+        gesture(
+            &mut s,
+            Mods { alt: true, ..NONE },
+            &[(PointerKind::Down, 150.0, 140.0), (PointerKind::Drag, 200.0, 140.0), (PointerKind::Up, 200.0, 140.0)],
+        );
+        let copy = *s.doc().unwrap().selection.objects.first().expect("the copy is selected");
+        assert_ne!(copy, id, "{mode}");
+        let want = if mode == "behind" { vec![copy, id] } else { vec![id, copy] };
+        assert_eq!(layer_ids(&s), want, "{mode}: the copy's place in the stack");
+    }
+}
+
 /// A press in the rotate zone just outside a corner of the shape's box turns it about that box's
 /// centre, as the Selection tool's does; a press on the corner itself still rounds it.
 #[test]
@@ -147,6 +167,129 @@ fn a_shape_tool_turns_the_shape_from_just_outside_a_corner() {
     let LiveShape::Rectangle { radii, .. } = &**live else { panic!("a rectangle") };
     assert!(radii[0] > 0.0, "the corner rounded: {radii:?}");
     assert_eq!(angle(&s, id), 0.0, "rounding does not turn it");
+}
+
+/// The ids on the first layer, from the bottom of the stack up.
+fn layer_ids(s: &Session) -> Vec<NodeId> {
+    s.doc().unwrap().doc.layers[0].children().map(|c| c.iter().map(|n| n.id).collect()).unwrap_or_default()
+}
+
+/// Turns the selection with the active shape tool from just outside the top-left corner of its box:
+/// the press with no modifier, a drag with `drag` held, and the release with `release`. Returns how
+/// many objects the first layer held just before the release.
+fn turn_shape(s: &mut Session, drag: Mods, release: Mods) -> usize {
+    gesture(s, NONE, &[(PointerKind::Down, 94.0, 94.0)]);
+    gesture(s, drag, &[(PointerKind::Drag, 150.0, 70.0)]);
+    let during = objects(s);
+    gesture(s, release, &[(PointerKind::Up, 150.0, 70.0)]);
+    during
+}
+
+/// A turn from the rotate zone with Alt down at the release turns a copy and leaves the shape where
+/// it was, in one undo step, as the Selection tool's does: whether Alt went down during the drag
+/// (the preview shows the copy) or only once the pointer had stopped. The copy goes above the
+/// shape, or directly below it in Draw Behind. A turn without Alt, and one with Alt let go before
+/// the release, turn the shape itself.
+#[test]
+fn a_shape_tool_turn_with_alt_turns_a_copy() {
+    let alt = Mods { alt: true, ..NONE };
+    for (alt_during_drag, mode) in [(true, "normal"), (false, "normal"), (true, "behind")] {
+        let mut s = new_doc();
+        let id = drawn_rect(&mut s);
+        s.execute("view.drawMode", &json!({"mode": mode})).unwrap();
+        let before = bounds(&s, id);
+        let n = undo_steps(&s);
+        let during = turn_shape(&mut s, if alt_during_drag { alt } else { NONE }, alt);
+        let what = format!("Alt during the drag: {alt_during_drag}, {mode}");
+        assert_eq!(during, if alt_during_drag { 2 } else { 1 }, "{what}: the preview copies only with Alt");
+        let copy = *s.doc().unwrap().selection.objects.first().expect("the copy is selected");
+        assert_ne!(copy, id, "{what}");
+        let want = if mode == "behind" { vec![copy, id] } else { vec![id, copy] };
+        assert_eq!(layer_ids(&s), want, "{what}: the copy's place in the stack");
+        assert_eq!(bounds(&s, id), before, "{what}: the shape stays");
+        assert_eq!(angle(&s, id), 0.0, "{what}: the shape is not turned");
+        assert!(angle(&s, copy).abs() > 1.0, "{what}: the copy is turned: {}", angle(&s, copy));
+        assert_eq!(undo_steps(&s), n + 1, "{what}: one undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(layer_ids(&s), vec![id], "{what}: undo removes the copy");
+        // The next turn, with no Alt, turns the shape itself.
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        turn_shape(&mut s, NONE, NONE);
+        assert_eq!(layer_ids(&s), vec![id], "{what}: no copy without Alt");
+        assert!(angle(&s, id).abs() > 1.0, "{what}: the shape turned: {}", angle(&s, id));
+    }
+    // Alt let go before the release: the shape itself turns.
+    let mut s = new_doc();
+    let id = drawn_rect(&mut s);
+    assert_eq!(turn_shape(&mut s, alt, NONE), 2, "the preview copies while Alt is down");
+    assert_eq!(layer_ids(&s), vec![id], "no copy");
+    assert!(angle(&s, id).abs() > 1.0, "the shape turned: {}", angle(&s, id));
+}
+
+/// How many objects the first layer holds.
+fn objects(s: &Session) -> usize {
+    s.doc().unwrap().doc.layers[0].children().map(|c| c.len()).unwrap_or_default()
+}
+
+/// Feed the pointer events `(kind, x, y, backtick held)` to the active tool, with no modifier.
+fn quote_gesture(s: &mut Session, events: &[(PointerKind, f64, f64, bool)]) {
+    for (k, x, y, held) in events {
+        s.pointer(&PointerEvent { backquote: *held, ..PointerEvent::new(*k, *x, *y) }, view()).unwrap();
+    }
+}
+
+/// A Rectangle tool drag from (50, 50) with Backtick held from (100, 100) to (140, 100), let go
+/// before (160, 120), all moved by `o` along both axes: two copies, 70 × 50 and 90 × 50 pt, and
+/// the 110 × 70 pt rectangle it ends with. With `release`, the drag is let go; without, it is
+/// still in progress.
+fn trail(s: &mut Session, o: f64, release: bool) {
+    use PointerKind::{Down, Drag, Up};
+    quote_gesture(
+        s,
+        &[
+            (Down, 50.0 + o, 50.0 + o, false),
+            (Drag, 100.0 + o, 100.0 + o, true),
+            (Drag, 120.0 + o, 100.0 + o, true),
+            (Drag, 140.0 + o, 100.0 + o, true),
+        ],
+    );
+    quote_gesture(s, &[(Drag, 160.0 + o, 120.0 + o, false)]);
+    if release {
+        quote_gesture(s, &[(Up, 160.0 + o, 120.0 + o, false)]);
+    }
+}
+
+/// The sizes of the first layer's objects, back to front.
+fn sizes(s: &Session) -> Vec<(f64, f64)> {
+    let ids: Vec<NodeId> = s.doc().unwrap().doc.layers[0].children().map(|c| c.iter().map(|n| n.id).collect()).unwrap_or_default();
+    ids.into_iter().map(|id| bounds(s, id)).map(|r| (r.width(), r.height())).collect()
+}
+
+/// Backtick held while a rectangle is dragged out leaves copies of it along the drag: each its own
+/// object, and the release keeps them with the last rectangle as one undo step, with Real-time
+/// Drawing and Editing on or off. Escape takes the copies back with the shape being drawn.
+#[test]
+fn a_backtick_drag_leaves_copies_of_the_shape_as_one_undo_step() {
+    for real_time in [true, false] {
+        let mut s = new_doc();
+        s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
+        s.select_tool("rectangle", view()).unwrap();
+        let steps = undo_steps(&s);
+        trail(&mut s, 0.0, true);
+        assert_eq!(sizes(&s), vec![(70.0, 50.0), (90.0, 50.0), (110.0, 70.0)], "real time {real_time}");
+        assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(objects(&s), 0, "Undo takes all three back");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(objects(&s), 3, "Redo puts all three back");
+        // Escape takes back the copies and the shape being drawn, away from the selection.
+        let steps = undo_steps(&s);
+        trail(&mut s, 200.0, false);
+        s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+        quote_gesture(&mut s, &[(PointerKind::Up, 360.0, 320.0, false)]);
+        assert_eq!(objects(&s), 3, "real time {real_time}: nothing new");
+        assert_eq!(undo_steps(&s), steps, "no step");
+    }
 }
 
 /// The Selection tool takes the centre point of an unfilled shape too: a drag there moves it

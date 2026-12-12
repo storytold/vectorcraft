@@ -1,9 +1,9 @@
 //! SVG `<text>` import fidelity: placement in the tree, type on a path, per-character positions,
 //! paints and the style cascade.
 
+use craft_geom::{Point, Rect};
 use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeKind, TextKind, TextObject};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_svg::{import, import_with_report};
 use vectorcraft_text::{FontDb, layout, spacing_scale};
 
@@ -226,7 +226,10 @@ fn a_use_of_a_text_passes_its_properties_on_to_the_text() {
 #[test]
 fn a_use_inside_the_text_it_shows_opens() {
     let d = open(r##"<text id="t" y="50" font-size="20">HI<use href="#t" font-size="100"/><tspan><use href="#t"/></tspan></text>"##);
-    assert!(texts(&d).iter().all(|t| close(t.first_style().size, 20.0, 1e-9)), "{:?}", texts(&d));
+    let t = texts(&d);
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert_eq!(t[0].plain_text(), "HI");
+    assert!(close(t[0].first_style().size, 20.0, 1e-9), "{t:?}");
 }
 
 /// Past 1 MiB of text built for `<use>` elements, the rest show their text with its own properties.
@@ -453,8 +456,8 @@ fn text_on_an_open_path_starts_before_the_path() {
 }
 
 /// The unit vector along a glyph's baseline.
-fn baseline_dir(angle: f64) -> vectorcraft_geom::Vec2 {
-    vectorcraft_geom::Vec2::new(angle.cos(), angle.sin())
+fn baseline_dir(angle: f64) -> craft_geom::Vec2 {
+    craft_geom::Vec2::new(angle.cos(), angle.sin())
 }
 
 #[test]
@@ -974,7 +977,7 @@ fn absolutely_placed_right_to_left_characters_sit_on_their_own_x() {
             vec![(0..2, 20.0), (3..4, 100.0), (4..5, 160.0)],
         ),
     ];
-    let unplaced = |w: &[String]| w.iter().any(|w| w.contains("absolutely placed"));
+    let unplaced = |w: &[String]| w.iter().any(|w| w.contains("point type objects"));
     for (body, share, chunks) in cases {
         let (d, w) = import_with_report(&svg(&body)).unwrap();
         assert!(!unplaced(&w), "{body}: {w:?}");
@@ -988,12 +991,97 @@ fn absolutely_placed_right_to_left_characters_sit_on_their_own_x() {
             assert!(close(left, want, 0.05), "{body}: the chunk {bytes:?} spans {left}..{right}, so it does not start at {want}");
         }
     }
-    // A left-to-right character between right-to-left ones is drawn right next to the one after
-    // it, with no kerning between them: that one keeps its place in the line, and a warning says so.
-    let (d, w) = import_with_report(&svg(r#"<text x="100 160 220" y="80" direction="rtl" font-size="20">אbג</text>"#)).unwrap();
-    assert!(unplaced(&w), "{w:?}");
-    let (left, right) = chunk_edges(only_text(&d), 2..3);
-    assert!(close(right, 160.0, 0.05), "b spans {left}..{right}");
+}
+
+/// The document-space edges of character `ch`, in whichever text of `d` holds it (as
+/// [`chunk_edges`] measures them), and the y it is drawn at (its baseline moved by its baseline
+/// shift).
+fn char_edges(d: &Document, ch: char) -> (f64, f64, f64) {
+    let t = texts(d).into_iter().find(|t| t.plain_text().contains(ch)).unwrap_or_else(|| panic!("no text holds {ch}"));
+    let at = t.plain_text().find(ch).unwrap();
+    let (left, right) = chunk_edges(t, at..at + ch.len_utf8());
+    let shift = t.runs.iter().find(|r| r.text.contains(ch)).unwrap().style.baseline_shift;
+    let y = layout(FontDb::global(), t).glyphs.iter().find(|g| g.byte == at).map(|g| (t.xf * g.origin).y).unwrap() - shift;
+    (left, right, y)
+}
+
+/// SVG 2 › Text (https://www.w3.org/TR/SVG2/text.html): each absolute position starts a chunk,
+/// and bidi reordering happens only within a chunk. A left-to-right character drawn right before a
+/// right-to-left one has no kerning between them in one text object, so such a text imports as a
+/// group of point type objects, each character on its own x.
+#[test]
+fn absolutely_placed_characters_one_object_cannot_place_import_as_a_group() {
+    // (markup, the characters of its objects in order, each character with the x its right edge
+    // sits on and its baseline)
+    type Case = (&'static str, &'static str, Vec<(char, f64, f64)>);
+    let cases: Vec<Case> = vec![
+        (
+            r#"<text id="t" x="100 160 220" y="80" direction="rtl" font-size="20">אbג</text>"#,
+            "אbג",
+            vec![('א', 100.0, 80.0), ('b', 160.0, 80.0), ('ג', 220.0, 80.0)],
+        ),
+        (
+            r#"<text id="t" x="100 160 220 280" y="80" direction="rtl" font-size="20">אbגd</text>"#,
+            "אbגd",
+            vec![('א', 100.0, 80.0), ('b', 160.0, 80.0), ('ג', 220.0, 80.0), ('d', 280.0, 80.0)],
+        ),
+        // x values that decrease.
+        (
+            r#"<text id="t" x="220 160 100" y="80" direction="rtl" font-size="20">אbג</text>"#,
+            "אbג",
+            vec![('א', 220.0, 80.0), ('b', 160.0, 80.0), ('ג', 100.0, 80.0)],
+        ),
+        // On a second line, and with a baseline of its own.
+        (
+            r#"<text id="t" direction="rtl" font-size="20"><tspan x="40" y="40">אב</tspan><tspan x="100 160 220" y="80 80 90">גbד</tspan></text>"#,
+            "אבגbד",
+            vec![('א', 40.0, 40.0), ('ג', 100.0, 80.0), ('b', 160.0, 80.0), ('ד', 220.0, 90.0)],
+        ),
+    ];
+    for (body, text, chars) in cases {
+        let (d, w) = import_with_report(&svg(body)).unwrap();
+        assert!(w.iter().any(|w| w.contains("point type objects in a group")), "{body}: {w:?}");
+        let top = d.layers[0].children().unwrap();
+        assert_eq!(top.len(), 1, "{body}: {top:?}");
+        assert_eq!(top[0].name.as_deref(), Some("t"), "{body}: the group takes the element's id");
+        let NodeKind::Group { children, clip: false } = &top[0].kind else { panic!("{body}: {:?}", top[0].kind) };
+        assert!(children.len() > 1 && children.iter().all(|c| matches!(c.kind, NodeKind::Text(_))), "{body}: {children:?}");
+        let all: String = texts(&d).iter().map(|t| t.plain_text().replace('\n', "")).collect();
+        assert_eq!(all, text, "{body}: every character once, in order");
+        for (ch, x, y) in chars {
+            let (left, right, base) = char_edges(&d, ch);
+            assert!(close(right, x, 0.05), "{body}: {ch} spans {left}..{right}, not ending at {x}");
+            assert!(close(base, y, 1e-6), "{body}: {ch} sits on {base}, not {y}");
+        }
+    }
+    // Placed characters one object can place stay one object, also when their x values decrease.
+    for (body, chars) in [
+        (r#"<text x="100 160 220" y="80" direction="rtl" font-size="20">אbc</text>"#, [('א', 100.0), ('b', 160.0), ('c', 220.0)]),
+        (r#"<text x="220 160 100" y="80" direction="rtl" font-size="20">אבג</text>"#, [('א', 220.0), ('ב', 160.0), ('ג', 100.0)]),
+    ] {
+        let (d, w) = import_with_report(&svg(body)).unwrap();
+        assert!(!w.iter().any(|w| w.contains("point type objects")), "{body}: {w:?}");
+        only_text(&d);
+        for (ch, x) in chars {
+            let (left, right, _) = char_edges(&d, ch);
+            assert!(close(right, x, 0.05), "{body}: {ch} spans {left}..{right}, not ending at {x}");
+        }
+    }
+}
+
+/// The kerning that puts an absolutely placed character on its x turns off the pair kerning of the
+/// character before it, which changes the width of that character's own chunk: that chunk still
+/// sits on its x.
+#[test]
+fn absolutely_placed_characters_sit_on_their_x_when_kerning_turns_pair_kerning_off() {
+    let body = r#"<text x="100 160 220 280" y="80" direction="rtl" font-size="20">אbcd</text>"#;
+    let (d, w) = import_with_report(&svg(body)).unwrap();
+    assert!(!w.iter().any(|w| w.contains("point type objects")), "{body}: {w:?}");
+    only_text(&d);
+    for (ch, x) in [('א', 100.0), ('b', 160.0), ('c', 220.0), ('d', 280.0)] {
+        let (left, right, _) = char_edges(&d, ch);
+        assert!(close(right, x, 0.05), "{body}: {ch} spans {left}..{right}, not ending at {x}");
+    }
 }
 
 #[test]
@@ -1051,6 +1139,25 @@ fn weights_spacing_and_decoration() {
     assert!(close(style('a').tracking, 100.0, 1e-9));
     assert!(close(style(' ').kerning.unwrap(), 200.0, 1e-9), "word spacing kerns spaces");
     assert_eq!(style('a').kerning, None);
+}
+
+/// Font-size keywords scale `medium` (12), `larger` and `smaller` scale the parent's size by 1.2,
+/// and `bolder` and `lighter` step from the parent's weight as CSS's relative-weight table says.
+#[test]
+fn font_size_keywords_and_relative_weights_follow_the_parent() {
+    let d = open(
+        r#"<text y="20">a<tspan font-size="x-large">b</tspan><tspan font-size="10">c<tspan font-size="larger">d</tspan><tspan font-size="smaller">e</tspan></tspan><tspan font-weight="500">f<tspan font-weight="bolder">g</tspan></tspan><tspan font-weight="600">h<tspan font-weight="bolder">i</tspan></tspan><tspan font-weight="700">j<tspan font-weight="lighter">k</tspan></tspan><tspan font-weight="900">l<tspan font-weight="lighter">m</tspan></tspan></text>"#,
+    );
+    let t = only_text(&d);
+    let style = |c: char| t.runs.iter().find(|r| r.text.contains(c)).unwrap().style.clone();
+    let size = |c: char| style(c).size;
+    assert!(close(size('b'), 18.0, 1e-9), "x-large is 3/2 of medium: {}", size('b'));
+    assert!(close(size('d'), 12.0, 1e-9), "larger than 10: {}", size('d'));
+    assert!(close(size('e'), 10.0 / 1.2, 1e-9), "smaller than 10: {}", size('e'));
+    assert_eq!(style('g').font_style, "Bold", "bolder than 500 is 700");
+    assert_eq!(style('i').font_style, "Black", "bolder than 600 is 900");
+    assert_eq!(style('k').font_style, "Regular", "lighter than 700 is 400");
+    assert_eq!(style('m').font_style, "Bold", "lighter than 900 is 700");
 }
 
 /// `font-variation-settings` becomes the characters' Variable Font settings, inherited as CSS
@@ -1162,6 +1269,7 @@ fn vertical_writing_mode_runs_down_a_path() {
     let b = path.bounds().unwrap();
     assert!(close(b.x0, b.x1, 1e-9) && close(b.y0, 20.0, 1e-9) && b.height() > 20.0, "{b:?}");
     let o = glyph_origins(t);
+    assert_eq!(o.len(), 4, "{o:?}");
     assert!(o.windows(2).all(|w| w[1].y > w[0].y), "glyphs step down: {o:?}");
     // The em box is centred on the column.
     let lay = layout(FontDb::global(), t);
@@ -1369,7 +1477,7 @@ fn gradients_on_scaled_text_stay_in_place() {
 /// The start of a type-on-a-path object's path and a point a little way along it, in document
 /// space.
 fn path_start(t: &TextObject) -> (Point, Point) {
-    use vectorcraft_geom::kurbo::{ParamCurve, PathEl};
+    use craft_geom::kurbo::{ParamCurve, PathEl};
     let TextKind::OnPath { path, .. } = &t.kind else { panic!("{:?}", t.kind) };
     let mut bp = path.to_bezpath();
     bp.apply_affine(t.xf);

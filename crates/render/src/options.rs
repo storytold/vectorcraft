@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::geometry::region_pixels;
 use super::{Arc, NodeId, Rect, encode, proof};
 
@@ -39,8 +41,8 @@ pub struct RenderOptions {
     pub background: Option<[u8; 4]>,
     /// Draw artboards as white rectangles (screen view). Export sets this to false.
     pub artboards: bool,
-    /// Objects not to draw (e.g. the object being edited by a live drag preview).
-    pub hidden: Vec<NodeId>,
+    /// Objects not to draw (e.g. the layers and fold lines the Fold Preview's print leaves out).
+    pub hidden: HashSet<NodeId>,
     /// Draw the layers as their Layer Options show them on screen: Preview off in outline, Dim
     /// Images fading their images (a template layer's too), a template in Preview in Outline view.
     pub dim_templates: bool,
@@ -131,12 +133,20 @@ pub struct RenderOptions {
     /// above 0 it does the same for drop shadows, outer glows and inner glows. No raster made that
     /// way is kept (see `fx`). Off, they render as in a still frame.
     pub dragging: bool,
+    /// Screen views while a 3D and Materials panel control is dragged: 3D effects in Render
+    /// Settings › Rendered draw their image at Low quality (one sample a pixel and draft shadow
+    /// maps). Off, each draws at the quality it holds, as exports and printing do.
+    pub three_d_draft: bool,
     /// Appearance of Black's Rich Black: pure CMYK black (black ink alone at 100%) shows as RGB
     /// black. Off, it shows through the CMYK profile, a dark grey, as other colours do.
     pub rich_black: bool,
     /// Dashed strokes draw as solid lines, without their dashes (the Navigator's Draw Dashed Lines
     /// as Solid Lines). Off, they draw their dashes.
     pub solid_dashes: bool,
+    /// Raster effect images of one object that [`crate::casts_alone`] accepts: only the drop shadows
+    /// and outer glows it paints below all its art draw (its own, and those of its lowest fill or
+    /// stroke that paints), and the art does not. Off, everything draws.
+    pub shadows_only: bool,
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -194,7 +204,7 @@ impl Default for RenderOptions {
             outline: false,
             background: None,
             artboards: false,
-            hidden: vec![],
+            hidden: HashSet::new(),
             dim_templates: true,
             proof: None,
             overprint_preview: false,
@@ -221,8 +231,10 @@ impl Default for RenderOptions {
             kept_images_only: false,
             interacting: false,
             dragging: false,
+            three_d_draft: false,
             rich_black: false,
             solid_dashes: false,
+            shadows_only: false,
         }
     }
 }
@@ -241,11 +253,11 @@ pub fn supersample_factor(w: u32, h: u32) -> Option<u32> {
     })
 }
 
-/// Average each `k`×`k` block of `src` (`w`×`h` pixels of 4 premultiplied bytes) into one pixel.
-pub(crate) fn downsample(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
-    let (ow, oh) = (w / k.max(1), h / k.max(1));
+/// Average each `k`×`k` block of `src` (pixels of 4 premultiplied bytes in rows `w` wide) into one
+/// pixel of `out`, whose rows are `w` / `k` pixels wide.
+pub(crate) fn downsample(src: &[u8], w: usize, k: usize, out: &mut [u8]) {
+    let ow = w / k.max(1);
     let n = (k * k).max(1) as u32;
-    let mut out = vec![0u8; ow * oh * 4];
     for (o, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (ox, oy) = (o % ow.max(1), o / ow.max(1));
         let mut acc = [0u32; 4];
@@ -261,7 +273,6 @@ pub(crate) fn downsample(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
             *d = ((a + n / 2) / n).min(255) as u8;
         }
     }
-    out
 }
 
 /// For each of `to` pixels spread over `from` (both above 0), the `from` pixels under it and the
@@ -283,11 +294,14 @@ fn area_spans(from: usize, to: usize) -> Vec<Vec<(usize, f64)>> {
         .collect()
 }
 
-/// A rendered image (premultiplied RGBA8, row-major).
-pub struct Rendered {
+/// A rendered image (premultiplied RGBA8, row-major). Its pixels are bytes, or, from
+/// [`crate::Renderer::render_words`], words of four bytes that hold each pixel's bytes in memory
+/// in the same order: a buffer aligned to four bytes, which a 4-byte pixel type can take over
+/// without a copy.
+pub struct Rendered<P = Vec<u8>> {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: P,
 }
 
 impl Rendered {
@@ -350,11 +364,20 @@ impl Rendered {
     /// Encode as PNG without metadata (thumbnails, screenshots, embedded rasters; exports use
     /// [`encode`]).
     pub fn to_png(&self) -> Result<Vec<u8>, String> {
-        let mut buf = Vec::new();
-        let img = image::RgbaImage::from_raw(self.width, self.height, self.to_straight())
-            .ok_or("PNG encoding failed: pixel buffer doesn't match the image size")?;
-        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).map_err(|e| format!("PNG encoding failed: {e}"))?;
-        Ok(buf)
+        self.to_png_with(craft_image_codecs::PngCompression::Default)
+    }
+    /// [`Self::to_png`] with the zlib effort `compression`.
+    pub fn to_png_with(&self, compression: craft_image_codecs::PngCompression) -> Result<Vec<u8>, String> {
+        let img = craft_image_codecs::Image::from_raw(
+            self.width,
+            self.height,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            self.to_straight(),
+        )
+        .map_err(|e| format!("PNG encoding failed: {e}"))?;
+        let options = craft_image_codecs::EncodeOptions { png_compression: compression, ..Default::default() };
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).map_err(|e| format!("PNG encoding failed: {e}"))
     }
     /// Each pixel's grey level and alpha: the Rec. 709 luma of its straight colour, with `bilevel`
     /// black below 128 and white from there up. A clear pixel is white: no ink where a fill
@@ -414,7 +437,7 @@ impl Rendered {
     }
     /// Encode as lossless WebP.
     pub fn to_webp(&self) -> Result<Vec<u8>, String> {
-        encode::webp(self)
+        encode::webp(self, None, false)
     }
     /// Straight-alpha RGBA at (x, y).
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {

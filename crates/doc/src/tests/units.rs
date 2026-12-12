@@ -94,11 +94,59 @@ fn a_very_long_expression_reads_as_nothing() {
     }
 }
 
+/// `x`, `X` and `×` multiply as `*` does (#8435), units and percentages included; a lowercase `x`
+/// right after a `p` stays the `px` unit.
+#[test]
+fn x_is_a_multiplication_sign() {
+    let (mm, cm) = (72.0 / 25.4, 72.0 / 2.54);
+    for (u, s, want) in [
+        (Unit::Points, "10x2", 20.0),
+        (Unit::Points, "10 x 2", 20.0),
+        (Unit::Points, "10X2", 20.0),
+        (Unit::Points, "10×2", 20.0),
+        (Unit::Points, "10x-2", -20.0),
+        (Unit::Points, "10/2x5", 25.0),
+        (Unit::Points, "1+2x3", 7.0),
+        (Unit::Millimeters, "2x3 mm", 6.0 * mm),
+        (Unit::Points, "2x3mm", 6.0 * mm),
+        (Unit::Points, "3mm x 2", 6.0 * mm),
+        (Unit::Centimeters, "3cmx50%", 1.5 * cm),
+        (Unit::Points, "2p x 2", 48.0),
+        (Unit::Points, "10px", 10.0),
+        (Unit::Points, "2px x 3", 6.0),
+        (Unit::Points, "2pxx3", 6.0),
+        (Unit::Millimeters, "4x3 px", 12.0),
+        // Only a lowercase x after a p is the px suffix.
+        (Unit::Points, "2pX3", 72.0),
+        (Unit::Points, "2p×3", 72.0),
+        // Text that used to be refused now reads as a product.
+        (Unit::Points, "8.5x11 in", 93.5 * 72.0),
+        (Unit::Points, "0x10", 0.0),
+    ] {
+        let got = u.parse(s).unwrap_or_else(|| panic!("{u:?} can't read `{s}`"));
+        assert!((got - want).abs() < 1e-9, "{u:?}: `{s}` → {got}, want {want}");
+    }
+    for s in ["x", "x2", "5x", "5 x x 2", "xx", "2px3"] {
+        assert_eq!(Unit::Points.parse(s), None, "{s}");
+    }
+    assert_eq!(crate::parse_number("45x2"), Some(90.0));
+    assert_eq!(crate::parse_number(" 45 X 2 "), Some(90.0));
+    assert_eq!(crate::parse_number("45×2"), Some(90.0));
+    assert_eq!(crate::parse_number("90x-1"), Some(-90.0));
+    assert_eq!(crate::parse_number("x"), None);
+    // Each sign counts toward the 128-sign limit as a `*` would.
+    assert_eq!(Unit::Points.parse(&format!("1{}", "x1".repeat(128))), Some(1.0));
+    assert_eq!(Unit::Points.parse(&format!("1{}", "x1".repeat(129))), None);
+    assert_eq!(crate::parse_number(&format!("1{}", "×1".repeat(129))), None);
+    assert_eq!(crate::arithmetic_signs("1+2x3X4×5*6/7-8"), 7);
+    assert_eq!(crate::arithmetic_signs("2px x 3"), 1);
+}
+
 proptest! {
     /// Field text made of digits, operators, `%`, spaces and unit letters reads as a finite value
     /// or as nothing and does not panic.
     #[test]
-    fn arithmetic_text_reads_as_a_finite_value_or_nothing(s in "[0-9.+*/% ptxinmcfyd-]{0,24}") {
+    fn arithmetic_text_reads_as_a_finite_value_or_nothing(s in "[0-9.+*/% ptxXinmcfyd×-]{0,24}") {
         for u in Unit::ALL {
             if let Some(v) = u.parse(&s) {
                 prop_assert!(v.is_finite(), "{u:?}: `{s}` → {v}");
@@ -242,4 +290,56 @@ fn q_and_ha_suffixes_do_not_take_other_units_suffixes() {
     }
     // A suffix after math covers the whole expression, as for the other units.
     assert!((Unit::Points.parse("26/2 q").unwrap() - Unit::Q.to_pt(13.0)).abs() < 1e-9);
+}
+
+#[test]
+fn format_area_formats_and_trims_cleanly() {
+    assert_eq!(Unit::Points.format_area(100.0), "100 pt²");
+    assert_eq!(Unit::Inches.format_area(4.5 * 72.0 * 72.0), "4.5 in²");
+    let mm_side = Unit::Millimeters.to_pt(1.0);
+    assert_eq!(Unit::Millimeters.format_area(12.5 * mm_side * mm_side), "12.5 mm²");
+    assert_eq!(Unit::Points.format_area(0.0), "0 pt²");
+    assert_eq!(Unit::Points.format_area(-10.0), "0 pt²");
+    assert_eq!(Unit::Points.format_area(f64::NAN), "0 pt²");
+    assert_eq!(Unit::Points.format_area(f64::INFINITY), "0 pt²");
+}
+
+/// Typed in Devanagari or Gujarati digits, a field value reads as its ASCII spelling does:
+/// plain numbers, units, picas, arithmetic, percentages and a decimal comma.
+#[test]
+fn hindi_and_gujarati_digits_read_as_ascii_digits_do() {
+    let ascii = ["12", "12.5 mm", "-3in", "2p6", "45*2", "10x2 mm", "100pt+25%", "1080/2 px", "13q"];
+    let hindi = ["१२", "१२.५ mm", "-३in", "२p६", "४५*२", "१०x२ mm", "१००pt+२५%", "१०८०/२ px", "१३q"];
+    let gujarati = ["૧૨", "૧૨.૫ mm", "-૩in", "૨p૬", "૪૫*૨", "૧૦x૨ mm", "૧૦૦pt+૨૫%", "૧૦૮૦/૨ px", "૧૩q"];
+    for ((a, h), g) in ascii.iter().zip(hindi).zip(gujarati) {
+        let want = Unit::Millimeters.parse(a);
+        assert!(want.is_some(), "`{a}` should read");
+        assert_eq!(Unit::Millimeters.parse(h), want, "`{h}` vs `{a}`");
+        assert_eq!(Unit::Millimeters.parse(g), want, "`{g}` vs `{a}`");
+    }
+    assert_eq!(crate::parse_number("४५*२"), crate::parse_number("45*2"));
+    assert_eq!(crate::parse_number("૪૫x૨"), crate::parse_number("45x2"));
+    assert_eq!(Unit::Millimeters.parse_with_decimal_comma("०,५ mm"), Unit::Millimeters.parse("0.5 mm"));
+    assert_eq!(Unit::Millimeters.parse_with_decimal_comma("૦,૫"), Unit::Millimeters.parse("0.5"));
+}
+
+/// A grouped thousand is refused in any digits, as `1,000` is, rather than read as 1.
+#[test]
+fn a_native_digit_thousand_is_refused_like_an_ascii_one() {
+    assert_eq!(Unit::Millimeters.parse_with_decimal_comma("1,000 mm"), None);
+    assert_eq!(Unit::Millimeters.parse_with_decimal_comma("१,००० mm"), None);
+    assert_eq!(Unit::Millimeters.parse_with_decimal_comma("૧,૦૦૦"), None);
+    assert_eq!(crate::decimal_point("१,०००"), crate::decimal_point("1,000"));
+}
+
+/// One number mixing digit sets is refused, as craft-i18n's `parse_number` refuses it; separate
+/// numbers of a sum may each use their own.
+#[test]
+fn a_number_mixing_digit_sets_reads_as_nothing() {
+    for text in ["1२", "૧२", "१.5", "૧२.૫ mm", "1,२"] {
+        assert_eq!(Unit::Points.parse(text), None, "`{text}`");
+        assert_eq!(Unit::Points.parse_with_decimal_comma(text), None, "`{text}`");
+        assert_eq!(crate::parse_number(text), None, "`{text}`");
+    }
+    assert_eq!(Unit::Points.parse("१२+3"), Unit::Points.parse("12+3"));
 }

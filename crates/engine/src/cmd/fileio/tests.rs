@@ -101,7 +101,7 @@ fn opens_every_readable_format() {
         let mime = &doc.images[&im.key].mime;
         assert_eq!(mime, if name.ends_with("tif") || name.ends_with("bmp") { "image/png" } else { format_for_name(name).unwrap().mime });
     }
-    assert!(s.execute("document.open", &json!({"name": "x.txt", "dataBase64": "aGVsbG8="})).is_err());
+    assert!(s.execute("document.open", &json!({"name": "x.xyz", "dataBase64": "aGVsbG8="})).is_err());
 }
 
 #[test]
@@ -453,16 +453,17 @@ fn open_exts_cover_every_readable_format() {
             assert!(OPEN_EXTS.contains(e), "OPEN_EXTS lacks .{e} ({})", f.label);
         }
     }
-    for e in OPEN_EXTS {
-        assert!(readable_format(e).is_some(), ".{e} in OPEN_EXTS is no readable format");
+    for e in open_exts() {
+        assert!(readable_format(e).is_some(), ".{e} in open_exts() is no readable format");
     }
+    assert!(readable_format("txt").is_none(), "text documents open through their own reader, not a graphic format");
     let filters: Vec<_> = open_filters().collect();
-    assert_eq!(filters[0], ("All readable files", OPEN_EXTS));
+    assert_eq!(filters[0], ("All readable files", &[open_exts(), TEXT_DOCUMENT_EXTS].concat()[..]));
     assert_eq!(
         filters.len(),
-        13 + FORMATS.iter().filter(|f| f.read).count(),
-        "and swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export presets, composite \
-         fonts, shortcut sets, scripts, plug-ins"
+        16 + FORMATS.iter().filter(|f| formats::reads(f)).count(),
+        "and text, RTF and Word, swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export \
+         presets, composite fonts, shortcut sets, scripts, plug-ins"
     );
     let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("File › Open has no {label} filter"));
     let styles: &[&str] = &[vectorcraft_doc::style_libs::STYLES_EXT];
@@ -484,12 +485,25 @@ fn library_open_filters_list_library_formats_first() {
     let filters: Vec<_> = library_open_filters("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS).collect();
     assert_eq!(filters[0], ("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS));
     assert!(filters[0].1.contains(&"ase"));
-    assert_eq!(filters[1], ("All readable files", OPEN_EXTS));
+    assert_eq!(filters[1], ("All readable files", open_exts()));
     let styles: &'static [&'static str] = std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT);
     for (label, exts) in [("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS), ("Graphic Style Libraries", styles)] {
         let filters: Vec<_> = library_open_filters(label, exts).collect();
         assert_eq!(filters.iter().filter(|f| f.0 == label).count(), 1, "{label} is listed once");
     }
+}
+
+/// Other Library…'s Swatch Libraries filter lists the `.ai` and `.eps` documents whose swatches load
+/// as a library, and it is the only filter of that label.
+#[test]
+fn the_swatch_library_filter_lists_ai_and_eps_files() {
+    let filters: Vec<_> = library_open_filters("Swatch libraries", crate::cmd::swatchlib::LIBRARY_PICK_EXTS).collect();
+    for ext in ["ai", "ait", "eps", "epsf", "ase", "gpl", "acb", "vcswatches"] {
+        assert!(filters[0].1.contains(&ext), "{ext}: {:?}", filters[0]);
+    }
+    assert_eq!(filters.iter().filter(|f| f.0 == "Swatch libraries").count(), 1, "{filters:?}");
+    // File › Open still opens a `.ai` as a document, not as a swatch library.
+    assert!(!crate::cmd::swatchlib::LIBRARY_EXTS.contains(&"ai") && !opens_as_other("ai"));
 }
 
 /// The extensions usage texts list for export: one per writable format, each picking that format
@@ -519,7 +533,10 @@ fn export_extensions_name_every_writable_format() {
             "wmf",
             "plt",
             "tga",
-            "psd"
+            "psd",
+            "cmx",
+            "pct",
+            "dwg"
         ]
     );
     for e in exts {
@@ -555,13 +572,16 @@ fn formats_query_lists_readers_writers_and_options() {
             "wmf",
             "hpgl",
             "tga",
-            "psd"
+            "psd",
+            "cmx",
+            "pict",
+            "dwg"
         ]
     );
     assert!(ids("readable").contains(&"tiff".to_string()) && ids("readable").contains(&"ait".to_string()));
     let png = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "png").unwrap();
     assert_eq!(png["options"]["scale"]["default"], Value::Null);
-    assert_eq!(r["openExtensions"].as_array().unwrap().len(), OPEN_EXTS.len());
+    assert_eq!(r["openExtensions"].as_array().unwrap().len(), open_exts().len());
 }
 
 /// The format ids `command`'s params text lists for `format` (`a|b (default)|c (…)`, up to the
@@ -579,6 +599,9 @@ fn listed_formats(command: &str) -> Vec<String> {
 /// command writes (.ai among them).
 #[test]
 fn export_params_list_every_format_the_command_writes() {
+    // DWG export converts in a worker process, or in this one once allowed. Allowing it here gives
+    // the same result whether or not another test in this process allowed it first.
+    vectorcraft_cad::dwg::allow_in_process();
     let mut s = session(100.0, 80.0, 1);
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
     s.execute("select.all", &json!({})).unwrap();
@@ -590,7 +613,13 @@ fn export_params_list_every_format_the_command_writes() {
             .map(|f| f.id.to_string())
             .collect();
         written.sort();
-        assert_eq!(listed_formats(command), written, "{command}; refused: {refused:?}");
+        let mut listed = listed_formats(command);
+        // Builds without a DWG decoder (web, FreeBSD on aarch64) refuse DWG.
+        if !vectorcraft_cad::dwg::DECODES {
+            assert!(refused.iter().any(|r| r.starts_with("dwg: ")), "{command} wrote DWG: {written:?}");
+            listed.retain(|f| f != "dwg");
+        }
+        assert_eq!(listed, written, "{command}; refused: {refused:?}");
     }
 }
 
@@ -642,7 +671,7 @@ fn export_without_path_returns_bytes_and_never_retargets() {
     let r = s.execute("document.export", &json!({"format": "jpg"})).unwrap();
     assert_eq!(&b64(&r)[..2], [0xFF, 0xD8]);
     assert!(r.get("path").is_none());
-    assert!(s.execute("document.export", &json!({"path": dir.join("x.dwg").to_string_lossy()})).is_err(), "DWG can't be written");
+    assert!(s.execute("document.export", &json!({"path": dir.join("x.pmd").to_string_lossy()})).is_err(), "PageMaker can't be written");
     // A never-saved document hands its native bytes back.
     let mut s = session(10.0, 10.0, 1);
     let r = s.execute("document.save", &json!({})).unwrap();
@@ -772,6 +801,36 @@ fn new_files_never_replace_a_file() {
     assert!(e.starts_with(&format!("{path}: ")), "{e}");
     assert_eq!(std::fs::read(&path).unwrap(), b"first");
     let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn native_save_defaults_ignore_remembered_pdf_and_compression() {
+    let dir = tmp_dir("native-save-defaults");
+    let mut s = session(200.0, 100.0, 1);
+    s.prefs.use_compression = true;
+    let original = dir.join("Original.vectorcraft");
+    s.execute("document.save", &json!({"path": original, "pdfCompatible": false})).unwrap();
+    let save_copy = |s: &mut Session, name: &str, mut params: Value| {
+        let path = dir.join(name);
+        params["path"] = json!(path);
+        s.execute("file.saveCopy", &params).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < 1024 * 1024);
+        let bytes = std::fs::read(path).unwrap();
+        (vectorcraft_format::pdf_content(&bytes).is_some(), bytes.starts_with(&[0x1f, 0x8b]))
+    };
+    assert_eq!(save_copy(&mut s, "Remembered.vectorcraft", json!({})), (false, true));
+    assert_eq!(save_copy(&mut s, "Defaults.vectorcraft", json!({"useRememberedOptions": false})), (true, false));
+    assert_eq!(
+        save_copy(&mut s, "Explicit.vectorcraft", json!({"useRememberedOptions": false, "pdfCompatible": false, "compress": true})),
+        (false, true)
+    );
+    let defaults = dir.join("DocumentSave.vectorcraft");
+    s.execute("document.save", &json!({"path": defaults, "useRememberedOptions": false})).unwrap();
+    assert!(std::fs::metadata(&defaults).unwrap().len() < 1024 * 1024);
+    let bytes = std::fs::read(defaults).unwrap();
+    assert!(vectorcraft_format::pdf_content(&bytes).is_some());
+    assert!(!bytes.starts_with(&[0x1f, 0x8b]));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -919,6 +978,134 @@ fn a_save_that_fails_while_streaming_leaves_the_file_as_it_was() {
         assert_eq!(std::fs::read(&path).unwrap(), before, "compress: {compress}");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temporary file is left");
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A save canceled (Background Save's Cancel) before it starts, while a native file streams into
+/// its temporary file, or after the last byte went into it, fails with `Cancelled` and leaves the
+/// file as it was, with no temporary file behind. A file encoded first is never written.
+#[test]
+fn a_canceled_save_leaves_the_file_as_it_was() {
+    /// Passes every write on, and cancels the save after the first one.
+    struct CancelAfterFirst<'a> {
+        inner: &'a mut dyn std::io::Write,
+        token: crate::cancel::CancelToken,
+    }
+    impl std::io::Write for CancelAfterFirst<'_> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(b)?;
+            self.token.cancel();
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    let d = tmp_dir("stream-cancel");
+    // A small document's file goes in one piece; a large one's in several.
+    for count in [1, 1500] {
+        let mut s = session(2000.0, 2000.0, 1);
+        for i in 0..count {
+            s.execute("shape.rectangle", &json!({"x": i % 100 * 20, "y": i / 100 * 20, "width": 10, "height": 10})).unwrap();
+        }
+        let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+        s.execute("file.saveCopy", &json!({"path": path})).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+        let plan = save_plan(&s, SaveMode::Copy, &json!({"path": path})).unwrap();
+        let job = save_job(&mut s, plan).unwrap();
+        assert!(job.streams());
+        let token = crate::cancel::CancelToken::new();
+        let r = crate::cancel::scope(&token, None, || {
+            job.write_streamed(&mut |p, fill| super::write_file_with(p, &mut |w| fill(&mut CancelAfterFirst { inner: w, token: token.clone() })))
+        });
+        assert!(matches!(r, Err(EngineError::Cancelled)), "{count}: {r:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{count} objects");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temporary file is left");
+        // Canceled before it starts: the file isn't opened.
+        let mut opened = false;
+        let r = crate::cancel::scope(&token, None, || {
+            job.write_streamed(&mut |_, _| {
+                opened = true;
+                Ok(())
+            })
+        });
+        assert!(matches!(r, Err(EngineError::Cancelled)) && !opened, "{r:?}");
+    }
+    // A file encoded first (SVG): nothing reaches the writer.
+    let mut s = session(200.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let plan = save_plan(&s, SaveMode::Copy, &json!({"path": d.join("a.svg").to_string_lossy()})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    let token = crate::cancel::CancelToken::new();
+    token.cancel();
+    let mut writes = 0;
+    let r = crate::cancel::scope(&token, None, || {
+        job.write_streamed(&mut |_, _| {
+            writes += 1;
+            Ok(())
+        })
+    });
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    let r = crate::cancel::scope(&token, None, || {
+        job.write(|_, _| {
+            writes += 1;
+            Ok(())
+        })
+    });
+    assert!(matches!(r, Err(EngineError::Cancelled)) && writes == 0, "{r:?}");
+    assert!(!d.join("a.svg").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A save that writes several files (EPS with Use Artboards) and is canceled once its first file is
+/// in place writes the others too and succeeds: the set is never left half written.
+#[test]
+fn a_save_canceled_after_its_first_file_writes_them_all() {
+    let d = tmp_dir("cancel-files");
+    let mut s = session(100.0, 100.0, 2);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let path = d.join("logo.eps").to_string_lossy().to_string();
+    let plan = save_plan(&s, SaveMode::Copy, &json!({"path": path, "options": {"useArtboards": true}})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    let token = crate::cancel::CancelToken::new();
+    let mut written = vec![];
+    let r = crate::cancel::scope(&token, None, || {
+        job.write(|p, b| {
+            super::write_save_file(p, b)?;
+            written.push(p.to_string());
+            token.cancel();
+            Ok(())
+        })
+    });
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(written.len(), 3, "{written:?}");
+    assert!(written.iter().all(|p| std::path::Path::new(p).is_file()), "{written:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A save that writes several files, through a writer that does not check the file access in
+/// force, writes none of them when that access refuses one: the save refuses it itself.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_save_of_several_files_refused_by_the_file_access_writes_none_through_any_writer() {
+    let d = tmp_dir("refused-files");
+    let mut s = session(100.0, 100.0, 2);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let path = d.join("logo.eps").to_string_lossy().to_string();
+    let plan = save_plan(&s, SaveMode::Copy, &json!({"path": path, "options": {"useArtboards": true}})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    let mut written = vec![];
+    let r = crate::file_access::confine(Some(&crate::file_access::AutomationRoots::none()), || {
+        job.write(|p, b| {
+            std::fs::write(p, b).map_err(|e| EngineError::Other(e.to_string()))?;
+            written.push(p.to_string());
+            Ok(())
+        })
+    });
+    assert!(r.as_ref().is_err_and(|e| e.to_string().contains("write authority is absent")), "{r:?}");
+    assert!(written.is_empty(), "{written:?}");
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing written");
     let _ = std::fs::remove_dir_all(&d);
 }
 

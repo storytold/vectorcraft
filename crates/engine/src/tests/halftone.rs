@@ -66,6 +66,94 @@ fn halftone_options() {
     }
 }
 
+/// The dot path Vector Halftone makes from a gray square with `params`.
+fn dots_of(params: serde_json::Value) -> craft_geom::PathData {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+    let r = s.execute("object.vectorHalftone", &params).unwrap();
+    let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    g.children().unwrap()[0].path_data().unwrap().clone()
+}
+
+#[test]
+fn halftone_styles_set_the_shape_and_angle_unless_given() {
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "gridDots"})), dots_of(json!({"frequency": 18, "shape": "circle", "angle": 0})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "gridAngle"})), dots_of(json!({"frequency": 18, "shape": "euclidean", "angle": 45})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "grid"})), dots_of(json!({"frequency": 18, "shape": "euclidean", "angle": 0})));
+    assert_ne!(dots_of(json!({"frequency": 18, "style": "grid"})), dots_of(json!({"frequency": 18})));
+    // A given shape or angle wins over the style's.
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "grid", "shape": "circle"})), dots_of(json!({"frequency": 18, "angle": 0})));
+    assert_ne!(dots_of(json!({"frequency": 18, "style": "grid", "shape": "circle"})), dots_of(json!({"frequency": 18, "style": "grid"})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "gridDots", "angle": 45})), dots_of(json!({"frequency": 18, "style": "gridDotsAngle"})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "mergingDots"})), dots_of(json!({"frequency": 18, "shape": "merging", "angle": 0})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "mergingDotsAngle"})), dots_of(json!({"frequency": 18, "shape": "merging", "angle": 45})));
+    // An unknown style is refused and leaves the document as it was.
+    let mut s = session();
+    red_rect(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("object.vectorHalftone", &json!({"style": "checker"})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// The styles for the other dot shapes draw the dots of the shape and angle they name.
+#[test]
+fn halftone_shape_styles_draw_their_shape_and_angle() {
+    for (style, shape, angle) in
+        [("gridSquares", "square", 0), ("gridDiamondsAngle", "diamond", 45), ("gridLines", "line", 0), ("gridChainsAngle", "elliptical", 45)]
+    {
+        let named = dots_of(json!({"frequency": 18, "style": style}));
+        assert_eq!(named, dots_of(json!({"frequency": 18, "shape": shape, "angle": angle})), "{style}");
+        assert_ne!(named, dots_of(json!({"frequency": 18, "shape": shape, "angle": 45 - angle})), "{style}: the angle matters");
+    }
+    // The error names the new styles.
+    let mut s = session();
+    red_rect(&mut s);
+    let err = s.execute("object.vectorHalftone", &json!({"style": "gridSquare"})).unwrap_err().to_string();
+    assert!(err.contains("gridSquaresAngle") && err.contains("gridChains"), "{err}");
+}
+
+#[test]
+fn halftone_refuses_null_and_non_string_styles() {
+    for style in [json!(null), json!(42), json!(true), json!([]), json!({})] {
+        let mut s = session();
+        red_rect(&mut s);
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let result = s.execute("object.vectorHalftone", &json!({"style": style}));
+        assert!(matches!(result, Err(EngineError::BadParams { .. })), "{style}: {result:?}");
+        assert_eq!(s.doc().unwrap().doc, before, "{style}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{style}");
+    }
+    assert_eq!(dots_of(json!({"style": "custom"})), dots_of(json!({})));
+}
+
+/// The live effect refuses an unknown style when applied or edited, and leaves the document as it
+/// was; a known style in another letter case is taken.
+#[test]
+fn halftone_effect_refuses_an_unknown_style() {
+    const HALFTONE: &str = "addon.color.halftone";
+    let mut s = session();
+    let id = red_rect(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "gridDot"}})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "GRIDDOTS"}})).unwrap();
+    let applied = s.doc().unwrap().doc.clone();
+    let err = s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "gridDot"}})).unwrap_err().to_string();
+    assert!(err.contains("gridDiamondsAngle"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, applied);
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "custom"}})).unwrap();
+    // The styles for the other shapes are taken too, in any letter case.
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "GRIDLINESANGLE"}})).unwrap();
+    assert_eq!(node(&s, id).appearance.effects[0].params["style"], json!("GRIDLINESANGLE"));
+    // The Merging Dots styles are taken too.
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "MergingDots"}})).unwrap();
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "mergingDotsAngle"}})).unwrap();
+}
+
 #[test]
 fn halftone_refuses_a_param_of_the_wrong_type() {
     for bad in [
@@ -90,4 +178,40 @@ fn halftone_refuses_a_param_of_the_wrong_type() {
     red_rect(&mut s);
     let p = json!({"frequency": null, "angle": null, "shape": null, "mode": null, "color": null, "invert": null, "clip": null, "keepOriginal": null});
     assert!(s.execute("object.vectorHalftone", &p).is_ok());
+}
+
+/// A hole smaller than one cell stays clear in both forms of halftone output. Disabling
+/// Clip to Art fills it, which confirms that the source samples alone cannot preserve it.
+#[test]
+fn halftone_keeps_a_compound_hole_inside_one_cell() {
+    use craft_geom::hit::fill_contains;
+    use craft_geom::{FillRule, PathData, Point, Rect, shapes};
+    for live in [false, true] {
+        for clip in [false, true] {
+            for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+                let mut s = session();
+                let id = red_rect(&mut s);
+                s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+                let mut outline = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)).to_bezpath();
+                let hole = shapes::rectangle(Rect::new(41.2, 41.2, 41.4, 41.4)).to_bezpath();
+                outline.extend(if rule == FillRule::NonZero { hole.reverse_subpaths() } else { hole });
+                std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().kind =
+                    NodeKind::Path { path: PathData::from_bezpath(&outline), rule, live: None, clipping: false, guide: false };
+                let params = json!({"shape": "merging", "frequency": 18, "angle": 0, "clip": clip});
+                let g = if live {
+                    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": params})).unwrap();
+                    let d = &s.doc().unwrap().doc;
+                    vectorcraft_render::addons::halftone::art(d, d.node(id).unwrap()).unwrap()
+                } else {
+                    let result = s.execute("object.vectorHalftone", &params).unwrap();
+                    node(&s, NodeId(result["id"].as_u64().unwrap()))
+                };
+                let paths: Vec<_> = g.children().unwrap().iter().filter_map(|n| n.path_data()).collect();
+                assert!(!paths.is_empty());
+                let covered = |p| paths.iter().any(|path| fill_contains(&path.to_bezpath(), FillRule::NonZero, p));
+                assert_eq!(covered(Point::new(41.3, 41.3)), !clip, "live {live}, clip {clip}, {rule:?}");
+                assert!(covered(Point::new(42.0, 42.0)), "the surrounding ink stays");
+            }
+        }
+    }
 }

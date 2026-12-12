@@ -9,6 +9,163 @@ fn sample_endpoints_and_mid() {
     assert!((mid - 0.5).abs() < 1e-5);
 }
 
+/// Stops that already mix as inks stay as they are; others become their curve's stops, separated
+/// into inks, mixed linearly in them, with the opacities kept.
+#[test]
+fn in_inks_separates_stops_that_do_not_mix_as_inks() {
+    let sep = |c: &Color| c.to_cmyk();
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let two = |a: Color, b: Color| Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+    assert!(two(cyan, Color::cmyk(0.0, 1.0, 0.0, 0.0)).in_inks(sep).is_none(), "CMYK stops");
+    assert!(two(Color::gray(0.2), Color::gray(0.8)).in_inks(sep).is_none(), "gray stops");
+    assert!(Gradient::new(GradientKind::Linear, vec![]).in_inks(sep).is_none(), "no stops");
+    let mut perceptual = two(cyan, Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    perceptual.method = GradientMethod::Perceptual;
+    assert!(perceptual.in_inks(sep).is_some() && !perceptual.mixes_as_inks(), "a Perceptual curve is mixed in display colors");
+    assert!(!two(cyan, Color::gray(0.5)).mixes_as_inks(), "CMYK and gray stops mix in display colors");
+    // A hue method's curve: the ends' own inks, and between them the inks of the color the
+    // gradient has there.
+    let magenta = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+    let mut hue = two(cyan, magenta);
+    hue.method = GradientMethod::HueClockwise;
+    let inked = hue.in_inks(sep).unwrap_or_else(|| panic!("a hue curve separates"));
+    let n = inked.stops.len();
+    assert!(n > 2, "the curve has stops between the ends: {n}");
+    assert_eq!((inked.stops[0].color, inked.stops[n - 1].color), (cyan, magenta));
+    for s in &inked.stops[1..n - 1] {
+        let want = hue.sample(s.offset).0.to_cmyk();
+        assert!(s.color.to_cmyk().iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-4), "at {}: {:?} vs {want:?}", s.offset, s.color);
+    }
+
+    let mut g = two(cyan, Color::rgb(1.0, 0.0, 0.0));
+    g.stops[0].midpoint = 0.3;
+    g.stops[1].opacity = 0.4;
+    let inked = g.in_inks(sep).unwrap_or_else(|| panic!("cyan to RGB red separates"));
+    assert_eq!(inked.method, GradientMethod::Classic);
+    assert_eq!(inked.stops.len(), 3, "the off-center midpoint is a stop");
+    assert!(inked.stops.iter().all(|s| s.color.model() == crate::cms::Model::Cmyk), "{:?}", inked.stops);
+    assert_eq!(inked.stops[2].color.to_cmyk(), Color::rgb(1.0, 0.0, 0.0).to_cmyk());
+    // The midpoint stop: at 0.3, with the inks of the color and the opacity halfway between the
+    // two stops (`sample` maps the midpoint to halfway).
+    let mid = &inked.stops[1];
+    let (half, half_opacity) = (Color::lerp(&cyan, &Color::rgb(1.0, 0.0, 0.0), 0.5).to_cmyk(), 0.7);
+    assert!((mid.offset - 0.3).abs() < 1e-6, "at {}", mid.offset);
+    assert!(mid.color.to_cmyk().iter().zip(half).all(|(x, y)| (x - y).abs() < 1e-5), "{:?} vs {half:?}", mid.color);
+    assert!((mid.opacity - half_opacity).abs() < 1e-5, "opacity {}", mid.opacity);
+    // Halfway between the midpoint stop and the end: half of each one's inks.
+    let (a, b) = (&inked.stops[1], &inked.stops[2]);
+    let (mixed, opacity) = inked.sample_keep_model((a.offset + b.offset) / 2.0);
+    let want: [f32; 4] = std::array::from_fn(|i| (a.color.to_cmyk()[i] + b.color.to_cmyk()[i]) / 2.0);
+    assert!(mixed.to_cmyk().iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-5), "{mixed:?} vs {want:?}");
+    assert!((opacity - (a.opacity + b.opacity) / 2.0).abs() < 1e-5 && opacity < 1.0, "opacity {opacity}");
+}
+
+/// Curve conversion preserves opacity on both sides of a midpoint, including short segments.
+#[test]
+fn converted_curve_preserves_short_segment_opacity() {
+    for width in [1.0, 0.000002, 0.0000000002] {
+        let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::gray(0.0)), GradientStop::new(width, Color::gray(1.0))]);
+        g.stops[0].midpoint = 0.13;
+        g.stops[1].opacity = 0.0;
+        let curve = g.in_inks(Color::to_cmyk).unwrap();
+        let positions = [0.0, width * 0.065, width * 0.13, width * 0.565, width];
+        let batch = curve.sample_increasing_with(positions, Color::lerp_keep_model);
+        assert_eq!(batch.len(), positions.len(), "ordered sampling returns every requested position");
+        for ((t, expected), sampled) in positions.into_iter().zip([1.0, 0.75, 0.5, 0.25, 0.0]).zip(batch) {
+            for actual in [g.sample_keep_model(t).1, curve.sample_keep_model(t).1, sampled.1, curve.sampler()(t).1] {
+                assert!((actual - expected).abs() < 1e-5, "width={width}, t={t}: opacity {actual}, expected {expected}");
+            }
+        }
+    }
+}
+
+/// The rendered ramp interpolates every positive segment instead of treating it as a hard stop.
+#[test]
+fn short_ramp_segments_interpolate() {
+    for width in [0.000002, 0.0000000002] {
+        let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::gray(0.0)), GradientStop::new(width, Color::gray(1.0))]);
+        g.stops[1].opacity = 0.0;
+        let ramp = Ramp::new(&g, &Color::to_rgb);
+        for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            assert!((ramp.at(width * fraction)[3] - (1.0 - fraction)).abs() < 1e-5, "width={width}, fraction={fraction}");
+        }
+    }
+}
+
+/// Moving a midpoint within a short segment keeps its relative position; invalid pairs stay safe.
+#[test]
+fn short_midpoint_positions_round_trip() {
+    for width in [1.0, 0.000002, 0.0000000002] {
+        let mut stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(width, Color::WHITE)];
+        for midpoint in [0.13, 0.3, 0.6, 0.87] {
+            stops[0].midpoint = midpoint;
+            let pos = midpoint_pos(&stops, 0).unwrap();
+            let got = midpoint_from_pos(&stops, 0, pos).unwrap();
+            assert!((got - midpoint).abs() < 1e-5, "width={width}, midpoint={midpoint}: got {got}");
+        }
+        assert!(midpoint_from_pos(&stops, 1, 0.0).is_none(), "a missing next stop has no midpoint");
+        stops[1].offset = 0.0;
+        assert_eq!(midpoint_from_pos(&stops, 0, 0.0), Some(0.13), "coincident stops remain bounded");
+        stops[1].offset = -width;
+        assert_eq!(midpoint_from_pos(&stops, 0, 0.0), Some(0.13), "reversed stops remain bounded");
+    }
+}
+
+/// Taking a short part of a gradient keeps its interior colors and coincident starting stops.
+#[test]
+fn short_spans_keep_interior_stops() {
+    for width in [1.0, 0.000002, 0.0000000002] {
+        let g = Gradient::new(
+            GradientKind::Linear,
+            vec![
+                GradientStop::new(0.0, Color::BLACK),
+                GradientStop::new(0.0, Color::WHITE),
+                GradientStop::new(width * 0.3, Color::BLACK),
+                GradientStop::new(width * 0.7, Color::WHITE),
+                GradientStop::new(width, Color::BLACK),
+            ],
+        );
+        let forward = g.span(0.0, width);
+        let backward = g.span(width, 0.0);
+        for fraction in [0.1, 0.3, 0.5, 0.7, 0.9] {
+            let expected = g.sample(width * fraction).0.to_rgb()[0];
+            for actual in [forward.sample(fraction).0.to_rgb()[0], backward.sample(1.0 - fraction).0.to_rgb()[0]] {
+                assert!((actual - expected).abs() < 1e-5, "width={width}, fraction={fraction}: {actual} vs {expected}");
+            }
+        }
+        assert_eq!(forward.sample(0.0).0, Color::WHITE, "a positive span starts after the coincident step");
+        let collapsed = g.span(0.0, 0.0);
+        assert_eq!(collapsed.sample(0.5).0, g.sample(0.0).0, "a zero span keeps its sampled color");
+    }
+}
+
+/// A Classic midpoint can introduce display RGB even between native ink colors.
+#[test]
+fn in_inks_accounts_for_generated_midpoint_colors() {
+    for (a, b) in [(Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0)), (Color::gray(0.0), Color::gray(1.0))] {
+        let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+        g.stops[0].midpoint = 0.3;
+        g.stops[1].opacity = 0.4;
+        let inked = g.in_inks(Color::to_cmyk).unwrap_or_else(|| panic!("a generated RGB midpoint needs separation"));
+        assert!(!g.mixes_as_inks());
+        assert!(inked.stops.len() > g.stops.len(), "the midpoint is represented");
+        let (mid, opacity) = inked.sample_keep_model(g.stops[0].midpoint);
+        assert_eq!(mid.model(), crate::cms::Model::Cmyk);
+        let want = Color::lerp(&a, &b, 0.5).to_cmyk();
+        for (actual, want) in mid.to_cmyk().into_iter().zip(want) {
+            assert!((actual - want).abs() < 1e-5, "the midpoint is separated after its display mix: {mid:?}");
+        }
+        assert!((opacity - (g.stops[0].opacity + g.stops[1].opacity) / 2.0).abs() < 1e-5);
+        // A centered midpoint adds no color; equal endpoint colors stay native even with an
+        // off-center opacity midpoint.
+        g.stops[0].midpoint = 0.5;
+        assert!(g.in_inks(Color::to_cmyk).is_none());
+        g.stops[0].midpoint = 0.3;
+        g.stops[1].color = a;
+        assert!(g.in_inks(Color::to_cmyk).is_none());
+    }
+}
+
 /// Sampling increasing positions in one pass gives what sampling each alone does, out-of-order
 /// and repeated stop offsets included.
 #[test]
@@ -184,6 +341,7 @@ fn reverse_mirrors_midpoints() {
         r.reverse();
         let mids: Vec<f32> = r.stops.iter().map(|s| s.midpoint).collect();
         let want: Vec<f32> = g.stops.iter().rev().skip(1).map(|s| 1.0 - s.midpoint).chain([0.5]).collect();
+        assert_eq!(mids.len(), g.stops.len(), "reversing keeps every stop");
         assert!(mids.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{mids:?} {want:?}");
         for i in 0..=20 {
             let t = i as f32 / 20.0;
@@ -291,6 +449,7 @@ fn remove_keeps_two() {
 fn move_reorders_and_tracks_index() {
     let g = g3();
     let (v, i) = move_stop(&g.stops, 0, 0.8);
+    assert_eq!(v.len(), g.stops.len(), "moving keeps every stop");
     assert_eq!(i, 1);
     assert_eq!(v[1].color.to_hex(), "#ffffff");
     assert!(v.windows(2).all(|w| w[0].offset <= w[1].offset));
@@ -306,16 +465,6 @@ fn duplicate_copies_the_stop_to_a_new_offset() {
     assert_eq!((v.len(), i, v[i].offset, v[i].color.to_hex()), (4, 2, 0.9, "#ff0000".to_string()));
     assert_eq!(v[1], g.stops[1], "the original stays");
     assert_eq!(duplicate_stop(&g.stops, 7, 0.5).0, g.stops);
-}
-
-#[test]
-fn swap_exchanges_only_the_colours() {
-    let mut g = g3();
-    g.stops[0].opacity = 0.25;
-    let v = swap_stop_colors(&g.stops, 0, 1);
-    assert_eq!((v[0].color.to_hex(), v[1].color.to_hex()), ("#ff0000".to_string(), "#ffffff".to_string()));
-    assert_eq!((v[0].offset, v[0].opacity, v[1].offset, v[1].opacity), (0.0, 0.25, 0.5, 1.0));
-    assert_eq!(swap_stop_colors(&g.stops, 0, 9), g.stops);
 }
 
 #[test]
@@ -1186,7 +1335,8 @@ fn a_conic_with_no_extent_or_bad_numbers_still_sweeps() {
         assert!(t(90.0, 50.0).abs() < 1e-12, "{g:?}");
         assert!((t(50.0, 90.0) - 0.25).abs() < 1e-12, "{g:?}");
         let wedges = g.conic_wedges(Rect::new(0.0, 0.0, 100.0, 100.0), 4, false);
-        assert!(wedges.iter().flat_map(|(pts, _)| pts).all(|p| p.is_finite()), "{g:?}");
+        assert_eq!(wedges.len(), 4, "{g:?}");
+        assert!(wedges.iter().all(|(pts, _)| pts.len() >= 3 && pts.iter().all(|p| p.is_finite())), "{g:?}: {wedges:?}");
     }
     // A flat extent keeps the vector's direction and the sign of its aspect.
     let down = GradientGeom { end: Point::new(50.0, 80.0), ..conic_at(c, 30.0, 0.0) };
@@ -1389,7 +1539,7 @@ fn diamond_pixels_follow_the_squares() {
     g.geom = Some(diamond_at(Point::new(2.5, 2.5), 2.5, 1.0));
     let px: Vec<[u8; 4]> = g.pixels(b, b, 5, 5, false, &Color::to_rgb).collect();
     // White at the center, black in the corners, and the same on each side of it.
-    assert!(px[2 * 5 + 2][0] > 200 && px[0][0] < 10 && px[24][0] < 10, "{px:?}");
+    assert_eq!((px[2 * 5 + 2], px[0], px[24]), ([255, 255, 255, 255], [0, 0, 0, 255], [0, 0, 0, 255]), "{px:?}");
     assert_eq!(px[2 * 5 + 1], px[2 * 5 + 3]);
     assert_eq!(px[5 + 2], px[3 * 5 + 2]);
     assert_eq!(px[2 * 5 + 1], px[5 + 2]);

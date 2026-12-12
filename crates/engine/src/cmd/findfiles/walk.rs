@@ -238,12 +238,18 @@ impl Search {
         self.shared.finish(&mut w, End::Stopped);
     }
 
+    /// From now on, the search's clock reads `elapsed` since it started.
+    #[cfg(test)]
+    pub(crate) fn set_elapsed(&self, elapsed: Duration) {
+        self.shared.set_elapsed.store(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX - 1), Ordering::Relaxed);
+    }
+
     /// Where the search stands. Past its deadline it has ended ([`End::Time`]), even while a walker
     /// is still waiting for a slow folder or file.
     pub fn progress(&self) -> Progress {
         let s = &self.shared;
         let mut w = s.lock();
-        if w.end.is_none() && Instant::now() >= s.deadline {
+        if w.end.is_none() && s.time_up() {
             s.finish(&mut w, End::Time);
         }
         Progress {
@@ -255,7 +261,7 @@ impl Search {
             read: s.read.load(Ordering::Relaxed).min(s.limits.files),
             skipped: w.skipped,
             unreadable: w.unreadable,
-            seconds: if w.end.is_some() { w.seconds } else { s.started.elapsed().as_secs_f64() },
+            seconds: if w.end.is_some() { w.seconds } else { s.elapsed().as_secs_f64() },
         }
     }
 }
@@ -310,7 +316,9 @@ pub(crate) fn start_in(
         entries: AtomicU64::new(0),
         read: AtomicU64::new(0),
         started,
-        deadline: started + Duration::from_secs_f64(seconds),
+        #[cfg(test)]
+        set_elapsed: AtomicU64::new(u64::MAX),
+        deadline: AtomicU64::new(u64::try_from(Duration::from_secs_f64(seconds).as_nanos()).unwrap_or(u64::MAX)),
         limits,
         items,
         given: rules,
@@ -355,7 +363,12 @@ struct Shared {
     entries: AtomicU64,
     read: AtomicU64,
     started: Instant,
-    deadline: Instant,
+    /// Nanoseconds [`Shared::elapsed`] reads instead of the time since `started` ([`u64::MAX`]: the
+    /// time since `started`), as [`Search::set_elapsed`] sets them.
+    #[cfg(test)]
+    set_elapsed: AtomicU64,
+    /// Nanoseconds after `started` at which the search's time is up.
+    deadline: AtomicU64,
     limits: Limits,
     items: usize,
     /// The rules given to [`start`], else this computer's, read by the first walker.
@@ -406,10 +419,22 @@ impl Shared {
     fn finish(&self, w: &mut Walk, end: End) {
         if w.end.is_none() {
             w.end = Some(end);
-            w.seconds = self.started.elapsed().as_secs_f64();
+            w.seconds = self.elapsed().as_secs_f64();
         }
         self.stop.store(true, Ordering::Relaxed);
         self.wake.notify_all();
+    }
+
+    /// The time since the search started.
+    fn elapsed(&self) -> Duration {
+        #[cfg(test)]
+        {
+            let set = self.set_elapsed.load(Ordering::Relaxed);
+            if set != u64::MAX {
+                return Duration::from_nanos(set);
+            }
+        }
+        self.started.elapsed()
     }
 
     fn end_with(&self, end: End) {
@@ -419,7 +444,12 @@ impl Shared {
 
     /// Whether to stop listing and reading: the search ended or its time is up.
     fn should_stop(&self) -> bool {
-        self.stop.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+        self.stop.load(Ordering::Relaxed) || self.time_up()
+    }
+
+    /// Whether the search's time is up: [`Shared::deadline`] nanoseconds passed since it started.
+    fn time_up(&self) -> bool {
+        u64::try_from(self.elapsed().as_nanos()).unwrap_or(u64::MAX) >= self.deadline.load(Ordering::Relaxed)
     }
 
     /// Whether the folders waiting to be listed and `more` folders found in the folder being listed
@@ -618,7 +648,7 @@ fn walker(s: &Shared) {
                 if w.end.is_some() {
                     return;
                 }
-                if Instant::now() >= s.deadline {
+                if s.time_up() {
                     s.finish(&mut w, End::Time);
                     return;
                 }

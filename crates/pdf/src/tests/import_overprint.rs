@@ -134,3 +134,118 @@ fn hidden_optional_content_and_pattern_cells_dont_shift_the_count() {
         assert!(about_overprint(&r).is_empty(), "layers {layers}: {:?}", r.warnings);
     }
 }
+
+/// A 2 × 1 image in the spot ink `Spot1` (a Separation space): it opens colorized by the ink.
+const SPOT_IMAGE: &str = "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace [/Separation /Spot1 /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>] /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 5 >>\nstream\nFF00>\nendstream";
+
+/// An 8 × 1 image mask: it opens colorized by the color that paints it.
+const MASK: &str = "<< /Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length 3 >>\nstream\nC3>\nendstream";
+
+/// A page drawing `image` as `/Im1` with `content`, then the `extra` objects after it.
+fn open_image(content: &str, image: &str, extra: &[&str]) -> ImportReport {
+    let mut objects = vec![image];
+    objects.extend_from_slice(extra);
+    open(content, &format!("{SPOT} /XObject << /Im1 {} 0 R /X0 {} 0 R >>", first_extra(1), first_extra(1) + 1), &objects)
+}
+
+/// Each colorized image in paint order: whether its color overprints.
+fn image_overprints(d: &Document) -> Vec<bool> {
+    let mut out = vec![];
+    d.walk(|n: &Node| {
+        if matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some() {
+            out.push(n.colorize_overprints());
+        }
+    });
+    out
+}
+
+/// One placement of `/Im1`, `i` steps down the page.
+fn draw(i: u32) -> String {
+    format!("q 80 0 0 10 10 {} cm /Im1 Do Q", 10 + 20 * i)
+}
+
+#[test]
+fn a_spot_image_overprints_as_its_fill_does() {
+    // `/op` is the fill's; `/OP` alone is both; a stroke's `/OP` beside `/op false` is not the image's.
+    let content = format!("/On gs {} /Off gs {} /Stroke gs {} /Both gs {}", draw(0), draw(1), draw(2), draw(3));
+    let r = open_image(&content, SPOT_IMAGE, &[]);
+    assert_eq!(image_overprints(&r.document), [true, false, false, true], "{:?}", r.warnings);
+    assert!(about_overprint(&r).is_empty(), "{:?}", r.warnings);
+    // Written with its overprint and read again, each keeps it.
+    let back = import_with_report(&export(&r.document, &PdfOptions::uncompressed()).unwrap(), &ImportOptions::default()).unwrap();
+    assert_eq!(image_overprints(&back.document), [true, false, false, true], "{:?}", back.warnings);
+}
+
+#[test]
+fn an_image_mask_overprints_as_its_fill_does() {
+    let r = open_image(&format!("/CS0 cs 1 scn /On gs {} /Off gs {}", draw(0), draw(1)), MASK, &[]);
+    assert_eq!(image_overprints(&r.document), [true, false], "{:?}", r.warnings);
+    assert!(about_overprint(&r).is_empty(), "{:?}", r.warnings);
+    // Overprint mode 0 changes nothing for a spot color; a process color's zero tints would knock out.
+    let r = open_image(&format!("/Zero gs /CS0 cs 1 scn {}", draw(0)), MASK, &[]);
+    assert_eq!(image_overprints(&r.document), [true]);
+    assert!(about_overprint(&r).is_empty(), "{:?}", r.warnings);
+    let r = open_image(&format!("/Zero gs 0 0 0 1 k {}", draw(0)), MASK, &[]);
+    assert_eq!(image_overprints(&r.document), [true]);
+    assert_eq!(about_overprint(&r).len(), 1, "{:?}", r.warnings);
+    assert!(about_overprint(&r)[0].contains("/OPM 0"));
+}
+
+#[test]
+fn an_image_in_a_form_overprints_as_the_form_sets_it() {
+    // The page's state, then the form's own.
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 400 400]", &format!("{} /Off gs {}", draw(0), draw(1)));
+    let r = open_image("/On gs /X0 Do", SPOT_IMAGE, &[&form]);
+    assert_eq!(image_overprints(&r.document), [true, false], "{:?}", r.warnings);
+}
+
+#[test]
+fn an_isolated_form_holding_only_an_overprinting_image_stays_isolated() {
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 400 400] /Group << /S /Transparency /I true >>", &draw(0));
+    let r = open_image("/On gs /X0 Do", SPOT_IMAGE, &[&form]);
+    let mut groups = vec![];
+    r.document.walk(|n: &Node| {
+        if matches!(n.kind, NodeKind::Group { .. }) {
+            groups.push(n.isolate);
+        }
+    });
+    assert_eq!(image_overprints(&r.document), [true]);
+    assert!(groups.contains(&true), "{groups:?}");
+}
+
+#[test]
+fn an_image_in_a_pattern_cell_knocks_out_as_the_cells_paths_do() {
+    let (x, cell) = (first_extra(1), first_extra(1) + 1);
+    let cell_stream = stream(
+        &format!(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << {ON} /XObject << /Im1 {x} 0 R >> >>"
+        ),
+        "/On gs 0 0 1 rg 0 0 5 5 re f q 10 0 0 10 0 0 cm /Im1 Do Q",
+    );
+    let r = open("/On gs /Pattern cs /P0 scn 0 0 100 100 re f", &format!("/Pattern << /P0 {cell} 0 R >>"), &[SPOT_IMAGE, &cell_stream]);
+    let mut art = vec![];
+    for p in r.document.patterns.iter() {
+        for a in &p.art {
+            a.walk(&mut |n: &Node| {
+                if matches!(n.kind, NodeKind::Image(_)) {
+                    art.push(n.colorize_overprints());
+                }
+            });
+        }
+    }
+    assert_eq!(art, [false], "{:?}", r.warnings);
+}
+
+#[test]
+fn an_image_keeps_its_overprint_on_a_page_whose_paths_cant_be_counted() {
+    // The paths' overprint is dropped (see above); the image's comes from the interpreter.
+    let content = format!("0 0 1 rg /Sh0 sh /On gs 10 10 50 50 re f {}", draw(4));
+    let page = PdfPage {
+        resources: format!("{ON} /Shading << /Sh0 << /ShadingType 99 >> >> /XObject << /Im1 {} 0 R >>", first_extra(1)),
+        ..PdfPage::new(400.0, 400.0, &content)
+    };
+    let r = import_with_report(&pdf_with(&[page], &[SPOT_IMAGE], None), &ImportOptions::default()).unwrap();
+    assert_eq!(overprints(&r.document), [(Some(false), None)]);
+    assert_eq!(image_overprints(&r.document), [true]);
+    assert_eq!(about_overprint(&r).len(), 1, "{:?}", r.warnings);
+}

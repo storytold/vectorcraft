@@ -127,8 +127,8 @@ impl Appearance {
     pub fn stroke_mut(&mut self) -> Option<&mut StrokeLayer> {
         self.items.iter_mut().rev().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None })
     }
-    /// This appearance for other art: the pen pressure, tilt, bearing and rotation its strokes
-    /// were drawn with stay with them.
+    /// This appearance for other art: the pen pressure, tilt, bearing, rotation and wheel its
+    /// strokes were drawn with stay with them.
     pub fn without_pressure(mut self) -> Self {
         for it in &mut self.items {
             if let AppearanceItem::Stroke(s) = it {
@@ -136,12 +136,18 @@ impl Appearance {
                 s.tilt = None;
                 s.bearing = None;
                 s.rotation = None;
+                s.wheel = None;
             }
         }
         self
     }
     pub fn fill_paint(&self) -> Paint {
         self.fill().map(|f| f.paint.clone()).unwrap_or(Paint::None)
+    }
+    /// Whether any visible fill has non-None paint. Unlike [`Self::fill`], this
+    /// includes lower fills in the stack; zero opacity still counts for selecting its geometry.
+    pub fn has_visible_fill(&self) -> bool {
+        self.items.iter().any(|item| matches!(item, AppearanceItem::Fill(fill) if fill.visible && !fill.paint.is_none()))
     }
     pub fn stroke_paint(&self) -> Paint {
         self.stroke().map(|s| s.paint.clone()).unwrap_or(Paint::None)
@@ -392,7 +398,7 @@ impl Appearance {
     }
     /// Fix unplaced gradients to their fit on `bounds` (the object's geometric bounds; strokes fit
     /// the stroke-inflated box), so they can follow transforms that refitting wouldn't reproduce.
-    pub fn pin_gradients(&mut self, bounds: vectorcraft_geom::Rect) {
+    pub fn pin_gradients(&mut self, bounds: craft_geom::Rect) {
         for i in &mut self.items {
             match i {
                 AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => g.pin(bounds),
@@ -409,7 +415,7 @@ impl Appearance {
     /// Move placed gradients from an object whose geometric bounds are `from` to one whose bounds
     /// are `to`, keeping them at the same place relative to the box (strokes: relative to their
     /// stroke-inflated boxes, as they fit).
-    pub fn rebase_gradients(&mut self, from: vectorcraft_geom::Rect, to: vectorcraft_geom::Rect) {
+    pub fn rebase_gradients(&mut self, from: craft_geom::Rect, to: craft_geom::Rect) {
         for i in &mut self.items {
             match i {
                 AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => g.rebase(from, to),
@@ -424,7 +430,7 @@ impl Appearance {
         }
     }
     /// Map placed gradients through `a`.
-    pub fn transform_gradients(&mut self, a: vectorcraft_geom::Affine) {
+    pub fn transform_gradients(&mut self, a: craft_geom::Affine) {
         for g in self.gradients_mut() {
             g.transform(a);
         }
@@ -433,7 +439,7 @@ impl Appearance {
     /// geometric bounds are `bounds` with a warp, given its local affine approximation at a point
     /// (taken at the middle of each gradient's vector). Unplaced ones are fixed to their fit first;
     /// other gradients stay as they are.
-    pub fn warp_linear_gradients(&mut self, bounds: vectorcraft_geom::Rect, near: &dyn Fn(vectorcraft_geom::Point) -> vectorcraft_geom::Affine) {
+    pub fn warp_linear_gradients(&mut self, bounds: craft_geom::Rect, near: &dyn Fn(craft_geom::Point) -> craft_geom::Affine) {
         for i in &mut self.items {
             let (g, b) = match i {
                 AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => (g, bounds),
@@ -457,7 +463,7 @@ impl Appearance {
     /// at each gradient's center: the start of a radial, conic or diamond, the middle of a linear
     /// vector).
     /// Freeform points each follow the warp at their own position.
-    pub fn warp_gradients(&mut self, near: &dyn Fn(vectorcraft_geom::Point) -> vectorcraft_geom::Affine) {
+    pub fn warp_gradients(&mut self, near: &dyn Fn(craft_geom::Point) -> craft_geom::Affine) {
         for g in self.gradients_mut() {
             let freeform = g.freeform.take();
             if let Some(geom) = g.geom {

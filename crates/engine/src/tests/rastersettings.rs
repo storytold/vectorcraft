@@ -34,7 +34,24 @@ fn effect_image(doc: &Document) -> image::RgbaImage {
     let kids = flat.layers[0].children().unwrap();
     let NodeKind::Group { children, .. } = &kids[0].kind else { panic!("a shadow becomes a group") };
     let NodeKind::Image(im) = &children[0].kind else { panic!("the image goes under the object") };
-    image::load_from_memory(&flat.images[&im.key].bytes).unwrap().to_rgba8()
+    craft_image_codecs::decode(&flat.images[&im.key].bytes)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8()
 }
 
 #[test]
@@ -75,6 +92,21 @@ fn settings_report_change_in_one_step_and_reject_junk() {
 }
 
 #[test]
+fn a_resolution_given_as_text_reads_digits_of_other_scripts() {
+    let mut s = session();
+    let r = s.execute(C, &json!({"resolution": "३०० ppi"})).unwrap();
+    assert_eq!(r["resolution"].as_f64(), Some(300.0));
+    assert_eq!(s.doc().unwrap().doc.raster_effects_ppi, 300.0);
+    // One digit set per number, exponent included, and the same 1 to 2400 ppi range as ASCII digits.
+    for bad in ["1५0", "५०००", "१e2", "1e२", "१e+2"] {
+        assert!(s.execute(C, &json!({"resolution": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), 1);
+    let r = s.execute(C, &json!({"resolution": "१e२"})).unwrap();
+    assert_eq!(r["resolution"].as_f64(), Some(100.0));
+}
+
+#[test]
 fn a_white_background_makes_effect_images_opaque() {
     let mut s = session();
     shadowed(&mut s);
@@ -82,6 +114,7 @@ fn a_white_background_makes_effect_images_opaque() {
     assert_eq!(clear.get_pixel(0, 0)[3], 0, "transparent by default");
     s.execute(C, &json!({"background": "white"})).unwrap();
     let white = effect_image(&s.doc().unwrap().doc);
+    assert_eq!(white.dimensions(), clear.dimensions(), "the same image, on white");
     assert!(white.pixels().all(|p| p[3] == 255), "every pixel is opaque");
     assert_eq!(white.get_pixel(0, 0).0, [255, 255, 255, 255]);
     // With a clipping mask, the white stays under the art only.
@@ -137,7 +170,7 @@ fn art_too_large_for_f64_gets_no_effect_image() {
     assert_eq!(image_transforms(&d), Vec::<[f64; 6]>::new());
     let mut d = (*s.doc().unwrap().doc).clone();
     let NodeKind::Path { path, live, .. } = &mut d.node_mut(r).unwrap().kind else { panic!("a path") };
-    (*path, *live) = (vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(-1e300, -1e300, 1e300, 1e300)), None);
+    (*path, *live) = (craft_geom::shapes::rectangle(craft_geom::Rect::new(-1e300, -1e300, 1e300, 1e300)), None);
     assert_eq!(image_transforms(&d), Vec::<[f64; 6]>::new());
     // Expand Appearance of it by id, with nothing selected, puts no image into the document (the
     // rectangle at its own size gets one).
@@ -167,7 +200,24 @@ fn the_color_model_and_anti_alias_reach_the_pixels() {
     let out = s.execute("object.rasterize", &json!({"colorModel": "rgb"})).unwrap();
     let d = &s.doc().unwrap().doc;
     let NodeKind::Image(im) = &d.node(id(&out)).unwrap().kind else { panic!("an image") };
-    let img = image::load_from_memory(&d.images[&im.key].bytes).unwrap().to_rgba8();
+    let img = craft_image_codecs::decode(&d.images[&im.key].bytes)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8();
     assert!(img.pixels().all(|p| p[3] == 0 || p[3] == 255), "hard edges");
     assert!(img.pixels().any(|p| p[3] == 0) && img.pixels().any(|p| p[3] == 255));
 }
@@ -184,7 +234,24 @@ fn rasterize_takes_the_document_settings_as_defaults() {
     assert_eq!((out["width"].as_u64(), out["height"].as_u64()), (Some(60), Some(60)), "10 pt around");
     let d = &s.doc().unwrap().doc;
     let NodeKind::Image(im) = &d.node(id(&out)).unwrap().kind else { panic!("an image") };
-    let img = image::load_from_memory(&d.images[&im.key].bytes).unwrap().to_rgba8();
+    let img = craft_image_codecs::decode(&d.images[&im.key].bytes)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8();
     assert_eq!(img.get_pixel(0, 0).0, [255, 255, 255, 255], "white around the art");
     let p = img.get_pixel(30, 30).0;
     assert!(p[0] == p[1] && p[1] == p[2] && p[0] < 128, "red in grayscale: {p:?}");
@@ -202,7 +269,7 @@ fn rasterize_takes_the_document_settings_as_defaults() {
 
 /// An image Object › Rasterize or Expand Appearance made, `n` or the image in its clip group:
 /// (width, height, where its pixels lie, its PNG, the clipping path's geometry).
-fn rasterized(d: &Document, n: &vectorcraft_doc::Node) -> (u32, u32, vectorcraft_geom::Affine, Vec<u8>, Option<vectorcraft_geom::PathData>) {
+fn rasterized(d: &Document, n: &vectorcraft_doc::Node) -> (u32, u32, craft_geom::Affine, Vec<u8>, Option<craft_geom::PathData>) {
     let (image, clip) = match &n.kind {
         NodeKind::Group { children, clip: true } => (&*children[1], children[0].path_data().cloned()),
         _ => (n, None),
@@ -303,14 +370,13 @@ fn expand_rasterize_then_transform_matches_canvas() {
     let od = &o.doc().unwrap().doc;
     let (w, h, xf, png, _) = rasterized(od, od.node(made).unwrap());
     // About the center of the rectangle's path.
-    let about =
-        |m: vectorcraft_geom::Affine| vectorcraft_geom::Affine::translate((70.5, 65.25)) * m * vectorcraft_geom::Affine::translate((-70.5, -65.25));
+    let about = |m: craft_geom::Affine| craft_geom::Affine::translate((70.5, 65.25)) * m * craft_geom::Affine::translate((-70.5, -65.25));
     let cases = [
-        (json!({"scaleH": 200, "scaleV": 200}), about(vectorcraft_geom::Affine::scale(2.0))),
-        (json!({"rotate": 30}), about(vectorcraft_geom::Affine::rotate(-30f64.to_radians()))),
+        (json!({"scaleH": 200, "scaleV": 200}), about(craft_geom::Affine::scale(2.0))),
+        (json!({"rotate": 30}), about(craft_geom::Affine::rotate(-30f64.to_radians()))),
         (
             json!({"rotate": 30, "moveH": 10, "strokes": true}),
-            vectorcraft_geom::Affine::translate((10.0, 0.0)) * about(vectorcraft_geom::Affine::rotate(-30f64.to_radians())),
+            craft_geom::Affine::translate((10.0, 0.0)) * about(craft_geom::Affine::rotate(-30f64.to_radians())),
         ),
     ];
     for (params, map) in cases {
@@ -324,7 +390,9 @@ fn expand_rasterize_then_transform_matches_canvas() {
             assert_eq!((w2, h2), (w, h), "{what} {params}");
             assert!(png2 == png, "{what} {params}: the same pixels");
             let want = map * xf;
-            assert!(xf2.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6), "{what} {params}: {xf2:?} {want:?}");
+            let diffs: Vec<f64> = xf2.as_coeffs().iter().zip(want.as_coeffs()).map(|(a, b)| (a - b).abs()).collect();
+            assert_eq!(diffs.len(), 6, "{what} {params}: {xf2:?} {want:?}");
+            assert!(diffs.iter().all(|&d| d < 1e-6), "{what} {params}: {xf2:?} {want:?}");
         };
         let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
         check(&flat, &flat.layers[0].children().unwrap()[0], "PDF export");
@@ -342,6 +410,57 @@ fn expand_rasterize_then_transform_matches_canvas() {
     let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
     let n = &flat.layers[0].children().unwrap()[0];
     assert!(matches!(&n.kind, vectorcraft_doc::NodeKind::Group { children, .. } if children.is_empty()), "{:?}", n.kind);
+}
+
+/// With copies, the Transform effect after Rasterize places the one image on the original and on
+/// each copy: Expand Appearance and PDF export make a group of the image placed by each copy's
+/// map, the last copy lowest and the original on top, as the canvas draws it, all on the pixels
+/// Object › Rasterize makes of the art.
+#[test]
+fn expand_rasterize_then_copying_transform_places_the_image_on_each_copy() {
+    let mut o = session();
+    red_rectangle(&mut o);
+    let made = id(&o.execute("object.rasterize", &json!({"ppi": 72, "background": "white", "addAround": 2})).unwrap());
+    let od = &o.doc().unwrap().doc;
+    let (w, h, xf, png, _) = rasterized(od, od.node(made).unwrap());
+    let about = |m: craft_geom::Affine| craft_geom::Affine::translate((70.5, 65.25)) * m * craft_geom::Affine::translate((-70.5, -65.25));
+    let turn = |deg: f64| about(craft_geom::Affine::rotate(-deg.to_radians()));
+    let cases = [
+        (json!({"moveH": 50, "copies": 2}), [craft_geom::Affine::translate((100.0, 0.0)), craft_geom::Affine::translate((50.0, 0.0))]),
+        (json!({"rotate": 30, "copies": 2}), [turn(60.0), turn(30.0)]),
+    ];
+    for (params, [lowest, middle]) in cases {
+        let mut s = session();
+        let r = red_rectangle(&mut s);
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [r.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": params.clone(), "ids": [r.0]})).unwrap();
+        let check = |d: &Document, n: &vectorcraft_doc::Node, what: &str| {
+            let NodeKind::Group { children, clip: false } = &n.kind else { panic!("{what} {params}: a group, {:?}", n.kind_label()) };
+            assert_eq!(children.len(), 3, "{what} {params}");
+            let mut keys = std::collections::HashSet::new();
+            for (c, map) in children.iter().zip([lowest, middle, craft_geom::Affine::IDENTITY]) {
+                let (w2, h2, xf2, png2, _) = rasterized(d, c);
+                assert_eq!((w2, h2), (w, h), "{what} {params}");
+                assert!(png2 == png, "{what} {params}: the same pixels");
+                let want = map * xf;
+                let diffs: Vec<f64> = xf2.as_coeffs().iter().zip(want.as_coeffs()).map(|(a, b)| (a - b).abs()).collect();
+                assert_eq!(diffs.len(), 6, "{what} {params}: {xf2:?} {want:?}");
+                assert!(diffs.iter().all(|&d| d < 1e-6), "{what} {params}: {xf2:?} {want:?}");
+                if let NodeKind::Image(im) = &c.kind {
+                    keys.insert(im.key.clone());
+                }
+            }
+            assert_eq!(keys.len(), 1, "{what} {params}: one image for the three placements");
+            let mut ids = std::collections::HashSet::new();
+            n.walk(&mut |c| assert!(ids.insert(c.id), "{what} {params}: id {:?} twice", c.id));
+        };
+        let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+        check(&flat, &flat.layers[0].children().unwrap()[0], "PDF export");
+        s.execute("effect.expandAppearance", &json!({"ids": [r.0]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        check(d, d.node(r).unwrap(), "Expand Appearance");
+    }
 }
 
 #[test]
@@ -395,7 +514,24 @@ fn object_rasterize_takes_in_everything_an_effect_stack_paints() {
     let made = id(&s.execute("object.rasterize", &json!({"ppi": 72, "background": "transparent"})).unwrap());
     let d = &s.doc().unwrap().doc;
     let (width, height, xf, png, _) = rasterized(d, d.node(made).unwrap());
-    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    let img = craft_image_codecs::decode(&png)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8();
     // 41 pt of rectangle and stroke, and 6 pt of blur and 10 pt of white on each side: white from
     // the first column to the last.
     assert_eq!((width, xf.translation().x), (73, 34.0));
@@ -450,7 +586,7 @@ fn a_gradient_exports_at_the_resolution_the_file_opens_with() {
         s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}, "ids": [r.0]})).unwrap();
         reopen_with_ppi(&mut s, saved);
         // EMF writes the gradient as an image at the raster effects resolution: 720 pt at 1 ppi.
-        let region = vectorcraft_geom::Rect::new(0.0, 0.0, 720.0, 720.0);
+        let region = craft_geom::Rect::new(0.0, 0.0, 720.0, 720.0);
         let out = vectorcraft_metafile::export(&s.doc().unwrap().doc, region, vectorcraft_metafile::Kind::Emf).unwrap();
         let mut sizes = vec![];
         vectorcraft_metafile::import(&out.bytes).unwrap().document.walk(|n| {
@@ -503,7 +639,24 @@ fn rasterize_to_cmyk_makes_a_cmyk_image() {
     let mask = masked.extras().mask.as_deref().expect("an opacity mask").clone();
     let d = &s.doc().unwrap().doc;
     let NodeKind::Image(m) = &mask.art.kind else { panic!("the mask is an image") };
-    let alpha = image::load_from_memory(&d.images[&m.key].bytes).unwrap().to_luma8();
+    let alpha = craft_image_codecs::decode(&d.images[&m.key].bytes)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_luma8();
     assert_eq!((alpha.get_pixel(1, 1).0, alpha.get_pixel(25, 25).0), ([0], [255]));
     assert!(mask.clip);
 }
@@ -530,7 +683,24 @@ fn rasterize_to_grayscale_or_bitmap_makes_a_grayscale_image() {
             assert!(n.extras().mask.is_none(), "{mode} {model} {background}: no opacity mask");
             let NodeKind::Image(im) = &n.kind else { panic!("an image") };
             let blob = d.images[&im.key].clone();
-            let pixels = image::load_from_memory(&blob.bytes).unwrap().to_luma_alpha8();
+            let pixels = craft_image_codecs::decode(&blob.bytes)
+                .map(|__cimg| {
+                    let (__w, __h) = __cimg.dimensions();
+                    match (__cimg.layout(), __cimg.sample_type()) {
+                        (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                            image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                        }
+                        (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                            image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                        }
+                        (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                            image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                        }
+                        _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                    }
+                })
+                .unwrap()
+                .to_luma_alpha8();
             assert_eq!(pixels.dimensions(), (50, 50));
             let at = |x, y| pixels.get_pixel(x, y).0;
             s.execute("edit.undo", &json!({})).unwrap();

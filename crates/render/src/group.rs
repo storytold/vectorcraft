@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, Rect};
 use vectorcraft_color::BlendMode as Blend;
 use vectorcraft_doc::Node;
-use vectorcraft_geom::{Affine, BezPath, FillRule, Rect};
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext};
 
@@ -114,6 +114,9 @@ impl Renderer {
     }
 
     fn group_offscreen(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, r: Region, draw: &mut Content) {
+        if f.reject_patch() {
+            return;
+        }
         let Composite { clip, blend, opacity, mask, isolated, .. } = c;
         // A group that blends with its backdrop is drawn twice (over the backdrop, and alone for
         // its coverage), and so is everything in it, so such groups nested in each other cost 2ⁿ.
@@ -206,13 +209,17 @@ impl Renderer {
     pub(crate) fn finish(&mut self, ctx: &mut RenderContext, settings: vello_cpu::RasterizerSettings) -> Pixmap {
         ctx.flush();
         let Some(below) = self.picture.take() else {
-            let mut pm = Pixmap::new(ctx.width(), ctx.height());
+            let mut pm = blank_pixmap(ctx.width(), ctx.height());
             ctx.render_with(&mut pm, &mut self.resources, settings);
+            #[cfg(test)]
+            FINISHED.with(|p| p.set(pm.data().as_ptr() as usize));
             return pm;
         };
         let mut pm = Arc::unwrap_or_clone(below);
         let over = vello_cpu::RasterizerSettings { composite_mode: vello_cpu::CompositeMode::SrcOver, ..settings };
         ctx.render_with(&mut pm, &mut self.resources, over);
+        #[cfg(test)]
+        FINISHED.with(|p| p.set(pm.data().as_ptr() as usize));
         pm
     }
 
@@ -309,11 +316,14 @@ impl Renderer {
     /// `c` over the backdrop and its shape are drawn offscreen over `c`'s bounds, and `c` is drawn
     /// as in the other knockout passes (groups in it can't copy their backdrop).
     pub(crate) fn knockout_over(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: &Arc<Pixmap>) {
-        let bounds = self.bounds_of(f.symbols, c);
+        let bounds = self.frame_bounds_of(f, c);
+        if f.patch_rejected() {
+            return;
+        }
         let Some(r) = region(ctx, f, bounds) else { return };
         let view = Affine::translate((-(r.x as f64), -(r.y as f64))) * f.view;
         let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, r.w as f64, r.h as f64));
-        let sub = Frame { mt: false, view, visible, ..*f };
+        let sub = Frame { mt: false, exact_pans: true, view, visible, ..*f };
         let whole = (r.x, r.y, r.w, r.h) == (0, 0, backdrop.width(), backdrop.height());
         let below = if whole { backdrop.clone() } else { Arc::new(cropped(backdrop, r)) };
         let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, fr| s.inside_layer(|s| s.draw_arc(cx, fr, c)));
@@ -339,10 +349,31 @@ pub(crate) fn draw_pixmap(ctx: &mut RenderContext, pm: Arc<Pixmap>, at: (f64, f6
     ctx.set_transform(Affine::IDENTITY);
 }
 
+/// A transparent `w`×`h` pixmap in zeroed memory, which the allocator can hand out without
+/// writing every byte as [`Pixmap::new`] does.
+pub(crate) fn blank_pixmap(w: u16, h: u16) -> Pixmap {
+    Pixmap::from_parts(bytemuck::zeroed_vec(usize::from(w) * usize::from(h)), w, h)
+}
+
+/// `pm`'s premultiplied RGBA pixels as bytes, in the buffer `pm` held.
+pub(crate) fn into_bytes(pm: Pixmap) -> Vec<u8> {
+    bytes_of(pm.take())
+}
+
+/// `pixels` as bytes: the same allocation when `T` is aligned like a byte, else a copy.
+pub(crate) fn bytes_of<T: bytemuck::Pod>(pixels: Vec<T>) -> Vec<u8> {
+    bytemuck::allocation::try_cast_vec(pixels).unwrap_or_else(|(_, v)| bytemuck::cast_slice(&v).to_vec())
+}
+
 #[cfg(test)]
 thread_local! {
     /// The pixels [`draw_pixmap`] has drawn on this thread.
     pub(crate) static PIXELS_DRAWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The address of the pixel buffer [`Renderer::finish`] last returned on this thread.
+    pub(crate) static FINISHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The addresses of the pixmap the last Effect › Rasterize image on this thread was rendered
+    /// into and of the bytes it was returned in.
+    pub(crate) static RASTERIZE_BUFFERS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The offscreen pixels that groups drawn offscreen may keep alive at once, in frames: deeper
@@ -378,7 +409,7 @@ pub(crate) fn area<'a>(ctx: &RenderContext, f: &Frame<'a>, bounds: Option<Rect>)
 fn frame_over<'a>(f: &Frame<'a>, r: Region) -> Frame<'a> {
     let view = Affine::translate((-(r.x as f64), -(r.y as f64))) * f.view;
     let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, r.w as f64, r.h as f64));
-    Frame { mt: false, view, visible, ..*f }
+    Frame { mt: false, exact_pans: true, view, visible, ..*f }
 }
 
 /// `pm` (premultiplied) with each pixel scaled by its coverage in `mask` (row-major, `pm`'s size).

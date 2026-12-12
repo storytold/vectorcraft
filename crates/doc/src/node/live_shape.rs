@@ -46,11 +46,32 @@ pub enum LiveShape {
         #[serde(default, skip_serializing_if = "is_false")]
         radii_relative: bool,
     },
+    /// A star drawn with the Star tool or `shape.star`: its point count and radii stay editable.
+    Star {
+        /// Outer radius: centre to each tip.
+        r1: f64,
+        /// Inner radius: centre to each point between two tips.
+        r2: f64,
+        /// 2–1000, as [`LiveShape::set_points`] gives it; a file's count is clamped when read.
+        #[serde(deserialize_with = "de_points")]
+        points: u32,
+        /// Maps the star (centred on the origin, first tip straight up) into the document.
+        xf: Affine,
+        /// Corner radii in document units, by vertex from the first tip clockwise, tips and inner
+        /// points alternating (none: sharp).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        radii: Vec<f64>,
+        /// Corner kinds, in the same order (none: round).
+        #[serde(default, skip_serializing_if = "all_round")]
+        kinds: Vec<CornerKind>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        radii_relative: bool,
+    },
     Line {
         a: Point,
         b: Point,
     },
-    /// Any other path whose corners Live Corners cut (a star, a pen path): it keeps its uncut
+    /// Any other path whose corners Live Corners cut (a pen path, a star saved as a path): it keeps its uncut
     /// outline so the corners stay editable. Without a cut corner it is a plain path again.
     Path {
         /// The path with its corners uncut, in the document.
@@ -74,9 +95,10 @@ fn is_false(b: &bool) -> bool {
 impl LiveShape {
     pub fn radii_relative(&self) -> bool {
         match self {
-            LiveShape::Rectangle { radii_relative, .. } | LiveShape::Polygon { radii_relative, .. } | LiveShape::Path { radii_relative, .. } => {
-                *radii_relative
-            }
+            LiveShape::Rectangle { radii_relative, .. }
+            | LiveShape::Polygon { radii_relative, .. }
+            | LiveShape::Star { radii_relative, .. }
+            | LiveShape::Path { radii_relative, .. } => *radii_relative,
             LiveShape::Ellipse { .. } | LiveShape::Line { .. } => false,
         }
     }
@@ -86,6 +108,7 @@ impl LiveShape {
             LiveShape::Rectangle { .. } => "Rectangle",
             LiveShape::Ellipse { .. } => "Ellipse",
             LiveShape::Polygon { .. } => "Polygon",
+            LiveShape::Star { .. } => "Star",
             LiveShape::Line { .. } => "Line",
             LiveShape::Path { .. } => "Path",
         }
@@ -100,7 +123,7 @@ impl LiveShape {
                 shapes::rectangle_with_corners(Rect::new(0.0, 0.0, *w, *h), radii, *kinds).transformed(*xf)
             }
             LiveShape::Ellipse { w, h, pie, xf } => shapes::ellipse_pie(Rect::new(0.0, 0.0, *w, *h), pie.0, pie.1).transformed(*xf),
-            LiveShape::Polygon { radii, kinds, radii_relative, .. } => {
+            LiveShape::Polygon { radii, kinds, radii_relative, .. } | LiveShape::Star { radii, kinds, radii_relative, .. } => {
                 let outline = self.polygon_outline();
                 let radii = crate::corners::resolve_stored_radii(&outline, radii, *radii_relative);
                 cut_corners(&outline, &radii, kinds).0
@@ -112,10 +135,12 @@ impl LiveShape {
             }
         }
     }
-    /// A polygon's outline with its corners uncut, in the document (empty for other shapes).
+    /// A polygon's or star's outline with its corners uncut, in the document (empty for other
+    /// shapes).
     pub fn polygon_outline(&self) -> PathData {
         match self {
             LiveShape::Polygon { radius, sides, xf, .. } => shapes::polygon(Point::ZERO, *radius, *sides, 0.0).transformed(*xf),
+            LiveShape::Star { r1, r2, points, xf, .. } => shapes::star(Point::ZERO, *r1, *r2, *points, 0.0).transformed(*xf),
             _ => PathData::default(),
         }
     }
@@ -123,16 +148,38 @@ impl LiveShape {
     /// the corners past the old last one are sharp.
     pub fn set_sides(&mut self, n: u64) {
         let LiveShape::Polygon { sides, radii, kinds, .. } = self else { return };
+        let old = *sides as usize;
         *sides = n.clamp(3, 1000) as u32;
-        fn spread<T: Copy + PartialEq + Default>(v: &mut Vec<T>, n: usize) {
-            match v.first().copied() {
-                Some(x) if v.iter().all(|y| *y == x) => *v = vec![x; n],
-                Some(_) => v.resize(n, T::default()),
-                None => {}
-            }
+        spread(radii, old, *sides as usize);
+        spread(kinds, old, *sides as usize);
+    }
+    /// A star's point count. None for other shapes.
+    pub fn star_points(&self) -> Option<u32> {
+        let LiveShape::Star { points, .. } = self else { return None };
+        Some(*points)
+    }
+    /// Give a star `n` points (2–1000). Its corners keep the radius and kind they shared; else the
+    /// corners past the old last one are sharp.
+    pub fn set_points(&mut self, n: u64) {
+        let LiveShape::Star { points, radii, kinds, .. } = self else { return };
+        let old = 2 * *points as usize;
+        *points = n.clamp(2, 1000) as u32;
+        spread(radii, old, 2 * *points as usize);
+        spread(kinds, old, 2 * *points as usize);
+    }
+    /// A star's ratio: its inner radius over its outer radius (0 when the outer radius is 0). None
+    /// for other shapes.
+    pub fn star_ratio(&self) -> Option<f64> {
+        let LiveShape::Star { r1, r2, .. } = self else { return None };
+        Some(if *r1 > 0.0 { *r2 / *r1 } else { 0.0 })
+    }
+    /// Give a star the ratio `ratio` (0 to 1, see [`LiveShape::star_ratio`]), keeping its outer
+    /// radius. Nothing changes for other shapes or a ratio outside 0 to 1.
+    pub fn set_star_ratio(&mut self, ratio: f64) {
+        let LiveShape::Star { r1, r2, .. } = self else { return };
+        if ratio.is_finite() && (0.0..=1.0).contains(&ratio) {
+            *r2 = *r1 * ratio;
         }
-        spread(radii, *sides as usize);
-        spread(kinds, *sides as usize);
     }
     /// A polygon's radius in the document, centre to vertex: its own radius by the mean scale of
     /// `xf` (exact while its sides are equal). None for other shapes.
@@ -144,9 +191,46 @@ impl LiveShape {
     /// from straight up (the Rotate field's sense). None for other shapes.
     pub fn polygon_angle(&self) -> Option<f64> {
         let LiveShape::Polygon { .. } = self else { return None };
-        // No −0° or 360° from rounding: a polygon drawn upright reads 0°.
+        self.shape_angle()
+    }
+    /// A rectangle's, ellipse's or polygon's angle (Rectangle, Ellipse and Polygon Angle): the
+    /// counterclockwise degrees in [0, 360) it is turned by (the Rotate field's sense). A rectangle or
+    /// ellipse drawn level reads 0°, as does a polygon drawn with its first vertex straight up. None for
+    /// other shapes.
+    pub fn shape_angle(&self) -> Option<f64> {
+        let (LiveShape::Rectangle { .. } | LiveShape::Ellipse { .. } | LiveShape::Polygon { .. } | LiveShape::Star { .. }) = self else {
+            return None;
+        };
+        // No −0° or 360° from rounding: a shape drawn level reads 0°.
         let a = (-self.angle_deg()).rem_euclid(360.0);
         Some(if a > 360.0 - 1e-9 { 0.0 } else { a + 0.0 })
+    }
+    /// Turn a rectangle, ellipse or polygon about its center to `angle` (degrees, as
+    /// [`LiveShape::shape_angle`]), keeping its size, corners and pie. Nothing changes for other
+    /// shapes or an angle that isn't finite.
+    pub fn set_shape_angle(&mut self, angle: f64) {
+        let Some(now) = self.shape_angle() else { return };
+        if !angle.is_finite() {
+            return;
+        }
+        // Brought into [0, 360) first: `now - angle` loses `now` for a very large angle.
+        let angle = angle.rem_euclid(360.0);
+        let Some(center) = self.center() else { return };
+        if let LiveShape::Rectangle { xf, .. } | LiveShape::Ellipse { xf, .. } | LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. } = self {
+            *xf = Affine::rotate_about((now - angle).to_radians(), center) * *xf;
+        }
+    }
+    /// The center a rectangle, ellipse, polygon or star was drawn about, in the document: the
+    /// middle of a rectangle or ellipse (a pie's whole ellipse), and the point a polygon or star
+    /// was drawn about, which its vertices or tips are all as far from unless it was scaled
+    /// unevenly or sheared. Turning the shape about it leaves it in place. None for lines and
+    /// paths.
+    pub fn center(&self) -> Option<Point> {
+        match self {
+            LiveShape::Rectangle { w, h, xf, .. } | LiveShape::Ellipse { w, h, xf, .. } => Some(*xf * Point::new(*w / 2.0, *h / 2.0)),
+            LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. } => Some(*xf * Point::ZERO),
+            LiveShape::Line { .. } | LiveShape::Path { .. } => None,
+        }
     }
     /// Whether a polygon's sides are all as long: `xf` scales it evenly and doesn't shear it. True
     /// for other shapes.
@@ -171,13 +255,51 @@ impl LiveShape {
     }
     /// Turn a polygon about its centre to `angle` (degrees, as [`LiveShape::polygon_angle`]).
     pub fn set_polygon_angle(&mut self, angle: f64) {
-        let Some(now) = self.polygon_angle() else { return };
-        if let LiveShape::Polygon { xf, .. } = self
-            && angle.is_finite()
-        {
-            let centre = *xf * Point::ZERO;
-            *xf = Affine::rotate_about((now - angle).to_radians(), centre) * *xf;
+        if let LiveShape::Polygon { .. } = self {
+            self.set_shape_angle(angle);
         }
+    }
+    /// A line's length in the document, from its first end to its second. None for other shapes.
+    pub fn line_length(&self) -> Option<f64> {
+        let LiveShape::Line { a, b } = self else { return None };
+        Some((*b - *a).hypot())
+    }
+    /// A line's angle: the counterclockwise degrees in [0, 360) from the page's horizontal to the
+    /// direction from its first end to its second (the Rotate field's sense). 0 for a line whose
+    /// ends meet. None for other shapes.
+    pub fn line_angle(&self) -> Option<f64> {
+        let LiveShape::Line { a, b } = self else { return None };
+        if a == b {
+            return Some(0.0);
+        }
+        // No −0° or 360° from rounding: a line drawn left to right reads 0°.
+        let a = (-self.angle_deg()).rem_euclid(360.0);
+        Some(if a > 360.0 - 1e-9 { 0.0 } else { a + 0.0 })
+    }
+    /// Make a line `len` long (0 or more), keeping its first end in place and its direction, or
+    /// pointing it to the right when its ends meet.
+    pub fn set_line_length(&mut self, len: f64) {
+        let LiveShape::Line { a, b } = self else { return };
+        if !len.is_finite() || len < 0.0 {
+            return;
+        }
+        let now = (*b - *a).hypot();
+        *b = if now > 0.0 { *a + (*b - *a) * (len / now) } else { Point::new(a.x + len, a.y) };
+    }
+    /// Turn a line about its midpoint to `angle` (degrees, as [`LiveShape::line_angle`]). A line
+    /// whose ends meet stays as it is.
+    pub fn set_line_angle(&mut self, angle: f64) {
+        let LiveShape::Line { a, b } = self else { return };
+        let half = (*b - *a).hypot() / 2.0;
+        if !angle.is_finite() || half <= 0.0 {
+            return;
+        }
+        let mid = a.midpoint(*b);
+        let t = angle.to_radians();
+        // The page's y axis points down, so a counterclockwise angle goes up the page.
+        let (dx, dy) = (half * t.cos(), -half * t.sin());
+        *a = Point::new(mid.x - dx, mid.y - dy);
+        *b = Point::new(mid.x + dx, mid.y + dy);
     }
     /// Make a polygon's sides equal (Make Sides Equal): drop the uneven scale and the shear from
     /// `xf`, keeping its centre, angle, reflection and [`LiveShape::polygon_radius`].
@@ -210,7 +332,7 @@ impl LiveShape {
                 *xf = a * *xf;
                 false
             }
-            LiveShape::Polygon { xf, radii, radii_relative, .. } => {
+            LiveShape::Polygon { xf, radii, radii_relative, .. } | LiveShape::Star { xf, radii, radii_relative, .. } => {
                 *xf = a * *xf;
                 scale_radii(radii, a, *radii_relative)
             }
@@ -262,7 +384,7 @@ impl LiveShape {
         let relative = self.radii_relative();
         let radii: &mut [f64] = match self {
             LiveShape::Rectangle { radii, .. } => radii,
-            LiveShape::Polygon { radii, .. } | LiveShape::Path { radii, .. } => radii,
+            LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Path { radii, .. } => radii,
             LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return false,
         };
         if relative || !radii.iter().any(|r| *r > 0.0) || k <= 1e-12 {
@@ -274,7 +396,7 @@ impl LiveShape {
     /// Rotation angle of the live shape in degrees, clockwise on the page (y points down).
     pub fn angle_deg(&self) -> f64 {
         match self {
-            LiveShape::Rectangle { xf, .. } | LiveShape::Ellipse { xf, .. } | LiveShape::Polygon { xf, .. } => {
+            LiveShape::Rectangle { xf, .. } | LiveShape::Ellipse { xf, .. } | LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. } => {
                 let c = xf.as_coeffs();
                 c[1].atan2(c[0]).to_degrees()
             }
@@ -292,6 +414,28 @@ fn all_round(kinds: &[CornerKind]) -> bool {
 /// corner lists hold one entry per side, so a huge count would allocate gigabytes.
 fn de_sides<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     u32::deserialize(d).map(|n| n.clamp(3, 1000))
+}
+
+/// A star's point count read from a file, clamped as the commands clamp it (see [`de_sides`]).
+fn de_points<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    u32::deserialize(d).map(|n| n.clamp(2, 1000))
+}
+
+/// Give a corner list for `old` corners `n` entries: one value all `old` corners shared fills it;
+/// otherwise entries past its end are the default (sharp, round) and entries past `n` go. A list
+/// shorter than `old` holds the default for its missing corners, so it is shared only when that
+/// default is; entries of a longer list past `old` name no corner and go first. An empty list
+/// stays empty.
+fn spread<T: Copy + PartialEq + Default>(v: &mut Vec<T>, old: usize, n: usize) {
+    v.truncate(old);
+    if !v.is_empty() && v.len() < old {
+        v.resize(old, T::default());
+    }
+    match v.first().copied() {
+        Some(x) if v.iter().all(|y| *y == x) => *v = vec![x; n],
+        Some(_) => v.resize(n, T::default()),
+        None => {}
+    }
 }
 
 /// Whether `a` only moves (no rotation, scale, shear or reflection).

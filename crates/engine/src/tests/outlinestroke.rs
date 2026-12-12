@@ -4,10 +4,10 @@
 //! Expand's Stroke option and Flatten Transparency's Convert All Strokes to Outlines apply the
 //! object's geometry effects and each stroke's own to the path before outlining that stroke.
 
+use craft_geom::{FillRule, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
-use vectorcraft_geom::{FillRule, PathData, Rect};
 
 use crate::*;
 
@@ -40,7 +40,7 @@ pub(super) fn path_of(n: &Node) -> PathData {
 }
 
 fn area(n: &Node) -> f64 {
-    vectorcraft_pathops::area(&path_of(n), FillRule::NonZero)
+    craft_pathops::area(&path_of(n), FillRule::NonZero)
 }
 
 fn near(a: f64, b: f64, tol: f64) -> bool {
@@ -73,13 +73,14 @@ fn arrowheads_are_part_of_the_outline() {
     assert_eq!(path_of(&n).subpaths.len(), 1, "line and head are one shape");
 }
 
-/// Outline Stroke of a Lens-profile line covers 2/3 of the full-width rectangle.
+/// Outline Stroke of a Lens-profile line covers 7/12 of the full-width rectangle.
 #[test]
-fn a_lens_profile_outlines_to_two_thirds_of_the_rectangle() {
+fn a_lens_profile_outlines_to_seven_twelfths_of_the_rectangle() {
     let mut s = session();
     line(&mut s, json!({"weight": 10, "profile": "lens"}));
     let n = outline(&mut s);
-    assert!(near(area(&n), 2.0 / 3.0 * 10.0 * 100.0, 2.0), "{}", area(&n));
+    // Each half of the lens swells on a cubic, flat at the middle (#5714).
+    assert!(near(area(&n), 7.0 / 12.0 * 10.0 * 100.0, 2.0), "{}", area(&n));
 }
 
 #[test]
@@ -184,7 +185,7 @@ fn the_live_effect_outlines_the_stroke_it_sits_on() {
 fn render(s: &Session) -> vectorcraft_render::Rendered {
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&doc, 400, 300, vectorcraft_geom::Affine::IDENTITY, &opts)
+    vectorcraft_render::Renderer::new().render(&doc, 400, 300, craft_geom::Affine::IDENTITY, &opts)
 }
 
 /// Pixels whose color differs by more than `tol` in any channel.

@@ -99,6 +99,7 @@ mod tests {
     }
 
     /// A layer without a color space is tagged sRGB once; the second call leaves it as it is.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn an_untagged_layer_becomes_srgb() {
         let layer = CAMetalLayer::new();
@@ -110,6 +111,7 @@ mod tests {
     }
 
     /// A layer with a color space of its own keeps it.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn a_layer_with_a_color_space_keeps_it() {
         let layer = CAMetalLayer::new();
@@ -121,6 +123,7 @@ mod tests {
 
     /// The Metal layer is found as the view's layer or as one of its sublayers, and only Metal
     /// layers are returned.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn metal_layers_are_found_under_the_view_layer() {
         let metal = CAMetalLayer::new();

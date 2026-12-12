@@ -17,6 +17,7 @@ use crate::GlyphImage;
 use crate::colr::ColourContent;
 use vectorcraft_doc::color::Color;
 
+mod added;
 mod alternates;
 mod build;
 mod cache;
@@ -26,6 +27,8 @@ mod dirs;
 mod face;
 mod glyph_pen;
 mod gsub;
+mod host;
+mod installed;
 mod lookup;
 mod names;
 mod scan;
@@ -33,28 +36,34 @@ mod stylistic_sets;
 mod traits;
 mod wanted;
 
+#[cfg(test)]
+pub(crate) use added::recently_added_of;
+pub use added::{RECENTLY_ADDED_WITHIN, RecentlyAdded};
 pub use alternates::GlyphAlternate;
 pub(crate) use alternates::listed;
 pub use build::style_weight;
 #[cfg(test)]
 use cache::GlyphCache;
-use cache::{CanonicalNames, Catalog, GlyphColours, GlyphImages, PostScriptNames};
+use cache::{CanonicalNames, GlyphColours, GlyphImages};
 pub use composite::{CompositeCoverage, LentCompositeFonts};
-#[cfg(all(not(target_arch = "wasm32"), test))]
-pub(crate) use dirs::fonts_outside;
-#[cfg(test)]
-pub(crate) use dirs::sfnt_of;
+use craft::font_catalog::Catalog;
 pub use dirs::{
-    PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_user_font_dirs, set_user_font_dirs_confined, system_font_dirs,
-    user_font_dirs,
+    PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
+    set_user_font_dirs_confined, system_font_dirs, user_font_dirs,
 };
-use face::Instances;
 #[cfg(test)]
-pub(crate) use face::MAX_LIVE_INSTANCES;
+pub(crate) use dirs::{sfnt_of, uses_font_service};
+#[cfg(feature = "bundled-fonts")]
+pub(crate) use face::INTER_REGULAR;
+use face::Instances;
 pub(crate) use face::PathAlignHeights;
-pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins};
+pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins, OutlineFormat};
+#[cfg(test)]
+pub(crate) use face::{MAX_LIVE_INSTANCES, MAX_OUTLINE_VISITS, outline_glyphs_read};
 pub(crate) use glyph_pen::FlipPen;
-pub use gsub::{GlyphOrigin, JoiningPosition, Substitution, SubstitutionKind};
+pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, Substitution, SubstitutionKind};
+pub use host::{FaceRequest, HostIndexError, Refusal, Settled};
+pub use installed::{InstalledFace, UnloadedFile};
 #[cfg(not(target_arch = "wasm32"))]
 use names::SysFallback;
 #[cfg(test)]
@@ -67,13 +76,24 @@ pub(crate) use scan::file_face_names_within;
 use scan::{MAX_FACES, enumerate_faces};
 pub use scan::{is_font_file, is_suitcase};
 pub use stylistic_sets::StylisticSet;
-use traits::Alias;
 #[cfg(test)]
-use traits::{FaceKeys, face_names};
-pub use traits::{FontClass, FontMatch, FontTraits};
+use traits::{Alias, FaceKeys, face_names};
+pub use traits::{FontClass, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES, is_generic_family};
 #[cfg(test)]
 pub(crate) use traits::{alias_lists, face_styles, on_faces_published};
 pub use wanted::{WantedFont, WantedFonts};
+
+/// Weak indexes of live file-font resources, by content hash (collisions checked by bytes) and id.
+#[derive(Default)]
+pub(super) struct FileFaces {
+    pub(super) by_key: HashMap<String, Vec<std::sync::Weak<FontFace>>>,
+    pub(super) by_id: HashMap<u32, std::sync::Weak<FontFace>>,
+    /// Only each admitted face's own byte allocation, never an unbounded list of alias owners.
+    pub(super) by_blob: HashMap<usize, std::sync::Weak<FontFace>>,
+}
+
+/// How many live fonts files carried the database admits at most (each shares its document's bytes).
+pub const MAX_FILE_FACES: usize = 4096;
 
 /// Process-wide font database.
 pub struct FontDb {
@@ -82,27 +102,24 @@ pub struct FontDb {
     /// [`FontDb::glyph_image`]'s answers per (face, glyph), misses too.
     images: Mutex<GlyphImages>,
     colours: Mutex<GlyphColours>,
-    catalog: RwLock<Catalog>,
-    /// The installed faces by PostScript name (documents name fonts so: PDF, EPS, .ai).
-    postscript: RwLock<PostScriptNames>,
-    /// Where the system font scan looks.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    font_paths: FontPaths,
-    /// The installed fonts' other names (localized, legacy, full, PostScript) by normalized name.
-    aliases: RwLock<HashMap<String, Vec<Alias>>>,
+    /// The installed fonts: the system font scan's faces, found by any of their names
+    /// ([`FontDb::catalog`]). Lookups by family name wait for its first scan, so what they find
+    /// never depends on what ran before them. It also holds the bundled faces, added when the
+    /// database is made and read from the binary in place.
+    catalog: Arc<Catalog>,
+    /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
+    /// so no family name, font menu, fallback or PostScript name lookup finds them.
+    pub(super) file_faces: RwLock<FileFaces>,
     /// Keeps [`FontDb::canonical`]'s answers for names other than the loaded and installed
     /// families until fonts are added or rescanned.
     canonical_cache: Mutex<CanonicalNames>,
-    /// Set once the font folders have been scanned. Lookups by family name wait for the first
-    /// scan, so what they find never depends on what ran before them.
-    #[cfg(not(target_arch = "wasm32"))]
-    cataloged: std::sync::OnceLock<()>,
     /// Families (lowercased) whose installed files were all loaded to find other versions of their
     /// faces (see [`FontDb::versions`]); a rescan forgets them.
     #[cfg(not(target_arch = "wasm32"))]
     version_scanned: RwLock<std::collections::HashSet<String>>,
-    /// [`FontDb::family_list`], built on demand and dropped when fonts are added or rescanned.
-    family_cache: Mutex<Option<Arc<[String]>>>,
+    /// [`FontDb::family_list`] with the catalog's family list it was built from, built on demand
+    /// and dropped when fonts are added or rescanned.
+    family_cache: Mutex<Option<MenuFamilies>>,
     menu_cache: Mutex<Option<MenuFamilies>>,
     generation: AtomicU64,
     /// This database's [`FontDb::id`].
@@ -110,9 +127,6 @@ pub struct FontDb {
     /// System fallback state: characters no system font covers.
     #[cfg(not(target_arch = "wasm32"))]
     sys: Mutex<SysFallback>,
-    /// What the last scan read, to tell when fonts were installed or removed since.
-    #[cfg(not(target_arch = "wasm32"))]
-    stamp: Mutex<Option<ScanStamp>>,
     /// Faces instanced at the axis settings of type's Variable Font sliders ([`FontDb::instance`]).
     instances: Mutex<Instances>,
     /// Composite fonts (Type › Composite Fonts…) by lowercased name ([`FontDb::set_composite_font`]):
@@ -122,38 +136,11 @@ pub struct FontDb {
     /// The lookups of the custom character sets of the composite fonts held or lent, each built
     /// when first used.
     custom_classes: Mutex<composite::CustomClasses>,
-}
-
-/// Where a database's system font scan looks: folders (read with their subfolders) and font files.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-enum FontPaths {
-    Fixed(Vec<PathBuf>),
-    /// The platform's ([`system_font_dirs`]), looked up again by each scan: fonts registered and
-    /// font folders added since count too.
-    System,
-}
-
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-impl FontPaths {
-    fn get(&self) -> Vec<PathBuf> {
-        match self {
-            FontPaths::Fixed(paths) => paths.clone(),
-            FontPaths::System => system_font_dirs(),
-        }
-    }
-}
-
-/// What a system font scan read: the paths it started from, and when each folder it listed (and
-/// font file named by itself) last changed. Installing or removing a font changes its folder's.
-#[cfg(not(target_arch = "wasm32"))]
-struct ScanStamp {
-    paths: Vec<PathBuf>,
-    modified: Vec<(PathBuf, Option<std::time::SystemTime>)>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn modified(path: &Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    /// The font indexes a host gave and the faces of them type asked for (RFC-0034, [`host`]).
+    host: Mutex<host::HostFonts>,
+    /// Whether a host's indexes list any family: layout asks nothing of the host, and takes no
+    /// lock for it, until one does.
+    host_families_given: std::sync::atomic::AtomicBool,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -166,7 +153,8 @@ const IMAGE_CACHE_BYTES: usize = 64 << 20;
 /// them before it keeps the next one.
 const CANONICAL_CACHE_MAX: usize = 4_096;
 
-/// [`FontDb::menu_family_list`], with the [`FontDb::family_list`] it was built from.
+/// A family list with the list it was built from: [`FontDb::family_list`] with the catalog's
+/// families, [`FontDb::menu_family_list`] with [`FontDb::family_list`].
 type MenuFamilies = (Arc<[String]>, Arc<[String]>);
 
 #[cfg(test)]
@@ -210,6 +198,40 @@ mod alias_tests {
         let sys = db.sys.lock().unwrap();
         assert_eq!(sys.file_searches, names::MAX_FILE_SEARCHES);
         assert!(!sys.misses.contains(&'\u{E000}'), "an unsearched character is not a remembered miss");
+    }
+
+    /// The file search for a character no loaded font covers skips font files over 40 MiB
+    /// without reading them, and loads the same font at its own length.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_file_search_skips_font_files_over_40_mib() {
+        use crate::{FileFontInfo, FileGlyph, build_file_font};
+        use kurbo::Shape;
+        let pua = '\u{E123}';
+        let info = FileFontInfo { family: "Fallback Size Limit Regression".into(), style: "Regular".into(), ..Default::default() };
+        let glyph = FileGlyph { ch: pua, outline: kurbo::Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+        let font = build_file_font(&info, &[glyph]).unwrap();
+        // Removes the folder when dropped, so a panic part way through does not leave the 41 MiB file behind.
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let search = |name: &str, bytes: &[u8]| {
+            let dir = TempDir(std::env::temp_dir().join(format!("vc-fallback-size-{}-{name}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            std::fs::create_dir(&dir.0).unwrap();
+            std::fs::write(dir.0.join("Pua.ttf"), bytes).unwrap();
+            let db = FontDb::with_font_dirs(vec![dir.0.clone()]);
+            let found = db.system_fallback(pua);
+            std::fs::remove_dir_all(&dir.0).unwrap();
+            found
+        };
+        assert!(search("small", &font), "a font at its own length is loaded");
+        let mut padded = font.clone();
+        padded.resize(41 << 20, 0);
+        assert!(!search("padded", &padded), "the same font padded to 41 MiB is skipped");
     }
 
     #[test]
@@ -312,18 +334,34 @@ mod alias_tests {
     /// A PDF names a font by PostScript name; when it isn't installed the importer splits the name
     /// (`Honoka-Mincho` → Honoka, Mincho). Once a font of that PostScript name is installed, under
     /// a family name of its own (ほのか明朝), the split pair finds it.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_family_and_style_split_from_a_postscript_name_find_its_face() {
-        let db = FontDb::with_font_dirs(vec![]);
-        db.ensure_catalog();
-        // An installed face whose family name shares nothing with its PostScript name.
-        let alias = Alias { family: "Source Sans 3".into(), style: Some("Semibold".into()), paired: None };
-        db.aliases.write().unwrap().insert(norm("Honoka-Mincho"), vec![alias]);
-        db.changed();
-        let m = db.resolve("Honoka", "Mincho").map(|(face, m)| (face.family.clone(), face.style.clone(), m)).unwrap();
-        assert_eq!(m, ("Source Sans 3".into(), "Semibold".into(), FontMatch::Exact));
+        // An installed face whose family name shares nothing with its PostScript name: Source
+        // Sans 3 Semibold as the family Honoka Gothic, its PostScript name HonokaMinch-Semibold
+        // (each name as long as the one it replaces, in the name table's UTF-16 and ASCII records).
+        let mut data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Semibold.ttf")).unwrap();
+        for (from, to) in [("Source Sans 3", "Honoka Gothic"), ("SourceSans3", "HonokaMinch")] {
+            let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+            for (from, to) in [(utf16(from), utf16(to)), (from.as_bytes().to_vec(), to.as_bytes().to_vec())] {
+                let mut i = 0;
+                while let Some(at) = data[i..].windows(from.len()).position(|w| w == from) {
+                    data[i + at..i + at + to.len()].copy_from_slice(&to);
+                    i += at + to.len();
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("vc-fontdb-{}-split-postscript", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("HonokaGothic-Semibold.ttf"), data).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        // A PDF names it HonokaMinch-Semibold; an importer without the font split the name.
+        let m = db.resolve("HonokaMinch", "Semibold").map(|(face, m)| (face.family.clone(), face.style.clone(), m)).unwrap();
+        assert_eq!(m, ("Honoka Gothic".into(), "Semibold".into(), FontMatch::Exact));
         // Unknown names still fall back.
-        assert_eq!(db.resolve("Honoka", "Gothic").unwrap().1, FontMatch::Missing);
+        assert_eq!(db.resolve("HonokaMinch", "Gothic").unwrap().1, FontMatch::Missing);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The database keeps at most [`CANONICAL_CACHE_MAX`] answers, and names asked for past that
@@ -356,6 +394,39 @@ mod race_tests {
         for t in threads {
             assert_eq!(t.join().unwrap().as_deref(), Some("Inter"));
         }
+    }
+}
+
+#[cfg(all(test, feature = "bundled-fonts"))]
+mod bundled_catalog_tests {
+    use super::*;
+
+    fn bundled_in_catalog(catalog: &Catalog) -> usize {
+        catalog.faces().iter().filter(|f| f.source == craft::font_catalog::Source::Bundled).count()
+    }
+
+    #[test]
+    fn the_bundled_fonts_are_in_the_catalog_from_the_start() {
+        let db = FontDb::with_font_dirs(Vec::new());
+        assert!(!db.read_faces().is_empty(), "the database draws with its bundled faces from the start");
+        let added = bundled_in_catalog(&db.catalog);
+        assert!(added > 0, "making the database adds the bundled fonts to the catalog");
+        // The catalog reads each bundled face from the bytes in the binary, not from a copy.
+        let embedded: Vec<*const u8> = super::face::BUNDLED.iter().map(|b| b.as_ptr()).collect();
+        for face in db.catalog.faces().iter().filter(|f| f.source == craft::font_catalog::Source::Bundled) {
+            let data = db.catalog.face_data(face).expect("a bundled face's bytes");
+            let ptr = data.bytes().as_ptr();
+            assert!(
+                embedded.contains(&ptr) || crate::craft_fonts::document_fonts().iter().any(|f| f.bytes.as_ptr() == ptr),
+                "{} {} is read from a copy of its font file",
+                face.family,
+                face.style
+            );
+        }
+        // A lookup that only the catalog answers finds a bundled face.
+        assert_eq!(db.by_postscript_name("SourceSans3-Bold"), Some(("Source Sans 3".to_string(), "Bold".to_string())));
+        assert!(db.catalog().families().iter().any(|f| f == "Inter"), "font pickers list a bundled family");
+        assert_eq!(bundled_in_catalog(db.catalog()), added, "later reads add them no second time");
     }
 }
 

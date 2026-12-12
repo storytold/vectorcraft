@@ -10,10 +10,10 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::live::{GradientMesh, envelope_grid, warp_grid};
 use vectorcraft_doc::{EnvelopeKind, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Point, Vec2};
 
 use crate::{Action, Mods, Overlay, ToolContext, ToolKey};
 
@@ -32,6 +32,13 @@ pub fn grid_of(n: &Node) -> Option<Cow<'_, GradientMesh>> {
         },
         _ => None,
     }
+}
+
+/// The `{id, index}` entries of a `meshPoints` option ([`MeshEdit::options`]); malformed entries
+/// are left out.
+pub fn points_of(value: &Value) -> Vec<(NodeId, usize)> {
+    let Some(v) = value.as_array() else { return vec![] };
+    v.iter().filter_map(|p| Some((NodeId(p.get("id")?.as_u64()?), usize::try_from(p.get("index")?.as_u64()?).ok()?))).collect()
 }
 
 /// Can `n` have an editable grid ([`grid_of`])? Its kind alone answers, without building the grid.
@@ -61,6 +68,16 @@ pub fn part_points(m: &GradientMesh, p: Point, point_tol: f64, line_tol: f64) ->
             let (c, r) = ((si - across) / rows, (si - across) % rows);
             vec![m.idx(r, c), m.idx(r + 1, c)]
         });
+    }
+    let (r, c, ..) = m.locate(p)?;
+    Some(vec![m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)])
+}
+
+/// The points of gradient mesh `m` that a color dropped at `p`, or an Eyedropper click there,
+/// recolors: the point within `point_tol`, else the four points around the patch under `p`.
+pub fn color_points(m: &GradientMesh, p: Point, point_tol: f64) -> Option<Vec<usize>> {
+    if let Some(i) = m.point_near(p, point_tol) {
+        return Some(vec![i]);
     }
     let (r, c, ..) = m.locate(p)?;
     Some(vec![m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)])
@@ -286,7 +303,12 @@ impl MeshEdit {
         self.focus = self.focus.filter(|f| self.picked.contains(f));
         let mut meshes: Vec<NodeId> = inside.iter().map(|(id, _)| *id).collect();
         meshes.dedup();
-        meshes.into_iter().map(|id| (id, self.picked.range((id, 0)..=(id, usize::MAX)).next().is_some())).collect()
+        meshes.into_iter().map(|id| (id, self.picks(id))).collect()
+    }
+
+    /// Are any points of mesh `id` picked?
+    pub fn picks(&self, id: NodeId) -> bool {
+        self.picked.range((id, 0)..=(id, usize::MAX)).next().is_some()
     }
 
     /// An arrow key's nudge of the picked points of the meshes `shown` accepts
@@ -305,6 +327,16 @@ impl MeshEdit {
     /// gradient mesh.
     pub fn options(&self) -> Value {
         json!({"meshPoints": self.picked.iter().map(|(id, index)| json!({"id": id.0, "index": index})).collect::<Vec<_>>()})
+    }
+
+    /// Pick the points a `meshPoints` option lists (see [`points_of`]), with none focused: the
+    /// points the tool chosen before (another mesh-point tool or the Eyedropper) held.
+    pub fn set_options(&mut self, value: &Value) {
+        if self.drag.is_some() {
+            return;
+        }
+        self.picked = points_of(value).into_iter().collect();
+        (self.focus, self.click) = (None, None);
     }
 
     /// The picked points of the meshes `shown` accepts, filled, and the focused point's handles
@@ -347,9 +379,9 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use crate::{PointerEvent, PointerKind, Tool};
+    use craft_geom::{Affine, Rect};
     use vectorcraft_doc::live::{EnvelopeOptions, grid_points};
     use vectorcraft_doc::{Document, Selection};
-    use vectorcraft_geom::{Affine, Rect};
 
     /// The rectangle of [`doc_with_rect`] (100..200 square) in a 1×1 mesh envelope.
     fn doc_with_envelope() -> (Document, NodeId) {
@@ -636,5 +668,66 @@ mod tests {
         let out = t.pointer(&c, &PointerEvent::new(PointerKind::Down, 125.0, 125.0));
         assert_eq!(out, vec![Action::Exec("select.set".into(), json!({"ids": [m.0]})), Action::Begin("Move Mesh Points".into())]);
         assert_eq!(picked(&t), set(&[(100.0, 100.0), (150.0, 100.0), (100.0, 150.0), (150.0, 150.0)]));
+    }
+
+    /// Direct Selection's Shift-marquee that picks the first points of a mesh inside a selected
+    /// group adds the mesh to the selection instead of toggling it out of the group's, and one that
+    /// takes its last picked point away toggles it.
+    #[test]
+    fn a_shift_marquee_round_mesh_points_inside_a_selected_group_keeps_the_mesh_selected() {
+        let (mut d, m) = doc_with_mesh();
+        let mesh = d.node(m).cloned().unwrap();
+        d.remove(m).unwrap();
+        let (g, l) = (d.alloc_id(), d.layers[0].id);
+        d.insert(Some(l), 0, Node::group(g, vec![Arc::new(mesh)])).unwrap();
+        let p = paint();
+        let mut s = Selection::default();
+        s.set([g]);
+        let marquee = |t: &mut crate::direct::DirectSelectionTool, s: &Selection| {
+            let c = cx(&d, s, &p);
+            t.pointer(&c, &shift(PointerKind::Down, 90.0, 90.0));
+            t.pointer(&c, &shift(PointerKind::Drag, 110.0, 110.0));
+            t.pointer(&c, &shift(PointerKind::Up, 110.0, 110.0))
+        };
+        let many = |items: Value, mode: &str| Action::Exec("select.anchorsMany".into(), json!({"items": items, "mode": mode}));
+        let mut t = crate::direct::DirectSelectionTool::new(false);
+        let item = json!([{"id": m.0, "anchors": []}]);
+        assert_eq!(marquee(&mut t, &s), [many(json!([]), "toggle"), many(item.clone(), "add")]);
+        assert_eq!(picked(&t).len(), 1);
+        // The Lasso's Alt-drag round points that are not picked leaves the mesh selected, and one
+        // round its last picked point deselects it.
+        let mut lasso = crate::xform::LassoTool::default();
+        let subtract = |t: &mut crate::xform::LassoTool| {
+            let c = cx(&d, &s, &p);
+            let alt = |kind, x, y| PointerEvent::new(kind, x, y).with_mods(Mods { alt: true, ..Mods::default() });
+            t.pointer(&c, &alt(PointerKind::Down, 90.0, 90.0));
+            t.pointer(&c, &alt(PointerKind::Drag, 130.0, 90.0));
+            t.pointer(&c, &alt(PointerKind::Drag, 90.0, 130.0));
+            t.pointer(&c, &alt(PointerKind::Up, 90.0, 130.0))
+        };
+        assert_eq!(subtract(&mut lasso), [many(json!([]), "subtract")]);
+        lasso.set_option("meshPoints", &t.options()["meshPoints"]);
+        assert_eq!(subtract(&mut lasso), [many(item.clone(), "subtract")]);
+        let mut both = s.clone();
+        both.add(m);
+        assert_eq!(marquee(&mut t, &both), [many(item, "toggle")]);
+        assert!(picked(&t).is_empty());
+    }
+
+    /// The tools that pick mesh points pick again the points a `meshPoints` option lists (those the
+    /// Eyedropper held), leaving malformed entries out; Group Selection picks none.
+    #[test]
+    fn mesh_point_tools_take_back_the_eyedroppers_picks() {
+        let points = json!([{"id": 7, "index": 2}, {"id": 7}, {"id": 7, "index": 0}]);
+        for id in ["mesh", "directSelection", "lasso", crate::addons::polygonal_lasso::ID] {
+            let mut t = crate::create(id);
+            t.set_option("meshPoints", &points);
+            assert_eq!(picked(&*t), [0, 2], "{id}");
+            t.set_option("meshPoints", &json!([]));
+            assert!(picked(&*t).is_empty(), "{id}");
+        }
+        let mut t = crate::create("groupSelection");
+        t.set_option("meshPoints", &points);
+        assert!(picked(&*t).is_empty(), "Group Selection");
     }
 }
