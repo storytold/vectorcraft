@@ -1381,15 +1381,16 @@ fn texture_params_take_defaults_and_stay_in_range() {
         fx("texture.stainedGlass", json!({"cellSize": 1, "borderThickness": 21, "lightIntensity": "1e999"})),
         PixelFx::StainedGlass { cell: 2.0, border: 20.0, light: 3.0 }
     );
-    let canvas = PixelFx::Texturizer { texture: Texture::Canvas, scaling: 1.0, relief: 4.0, light: Light::Top, invert: false };
+    let canvas =
+        PixelFx::Texturizer { texture: Texture::Canvas, scaling: 1.0, relief: 4.0, light: Light::Top, invert: false, basis: Affine::IDENTITY };
     assert_eq!(fx("texture.texturizer", json!({})), canvas);
     assert_eq!(
         fx("texture.texturizer", json!({"texture": "Brick", "scaling": 10, "relief": 60, "lightDirection": "bottomRight", "invert": true})),
-        PixelFx::Texturizer { texture: Texture::Brick, scaling: 0.5, relief: 50.0, light: Light::BottomRight, invert: true }
+        PixelFx::Texturizer { texture: Texture::Brick, scaling: 0.5, relief: 50.0, light: Light::BottomRight, invert: true, basis: Affine::IDENTITY }
     );
     assert_eq!(
         fx("texture.texturizer", json!({"texture": 3, "lightDirection": "up", "scaling": 1e9})),
-        PixelFx::Texturizer { texture: Texture::Canvas, scaling: 2.0, relief: 4.0, light: Light::Top, invert: false }
+        PixelFx::Texturizer { texture: Texture::Canvas, scaling: 2.0, relief: 4.0, light: Light::Top, invert: false, basis: Affine::IDENTITY }
     );
     assert_eq!(fx("texture.grain", json!({"grainType": ["x"]})), fx("texture.grain", json!({})));
     // Every menu value is documented in the catalogue and parses to a choice of its own.
@@ -1626,6 +1627,57 @@ fn texturizer_draws_a_loaded_texture_as_relief() {
     }
     assert_eq!(run(json!({"texture": "loaded", "textureImage": rings, "relief": 0})), flat(w, mid));
     assert_eq!(fx("texture.texturizer", json!({"texture": "LOADED", "textureImage": "not a texture"})), fx("texture.texturizer", json!({})));
+}
+
+/// Paint flat art through the actual appearance stack to measure the direction of the texture,
+/// independently of the edges of the rotated silhouette.
+fn directional_texture(effects: &[Effect], w: usize) -> Vec<u8> {
+    let Some(RasterFx::Pixel(effect)) = raster_effects(effects).into_iter().next() else { panic!("expected a pixel effect") };
+    let mut d = flat(w, grey(150));
+    effect.apply(&mut d, w, w, &space(w, w));
+    d
+}
+
+fn axis_variation(d: &[u8], w: usize) -> (u32, u32) {
+    let mut across = 0;
+    let mut down = 0;
+    for y in 8..w - 8 {
+        for x in 8..w - 8 {
+            let tone = at(d, w, x, y)[0];
+            across += u32::from(tone.abs_diff(at(d, w, x + 2, y)[0]));
+            down += u32::from(tone.abs_diff(at(d, w, x, y + 2)[0]));
+        }
+    }
+    (across, down)
+}
+
+#[test]
+fn a_transform_after_angled_strokes_turns_both_stroke_axes() {
+    let w = 64;
+    let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 45}), visible: true };
+    for (balance, horizontal) in [(0, true), (100, false)] {
+        let paint = Effect { id: "brushStrokes.angledStrokes".into(), params: json!({"directionBalance": balance}), visible: true };
+        let (across, down) = axis_variation(&directional_texture(&[paint.clone(), turn.clone()], w), w);
+        let (along, against) = if horizontal { (across, down) } else { (down, across) };
+        assert!(against > along * 2, "balance {balance}: {along} along the grain, {against} across it");
+        assert_eq!(directional_texture(&[turn.clone(), paint.clone()], w), directional_texture(&[paint], w));
+    }
+}
+
+#[test]
+fn a_transform_after_texturizer_turns_its_loaded_relief() {
+    let w = 64;
+    let stripes = stored(12, 12, |x, _| grey((x * 43 % 256) as u8));
+    let paint = Effect {
+        id: "texture.texturizer".into(),
+        params: json!({"texture": "loaded", "textureImage": stripes, "relief": 20, "lightDirection": "left"}),
+        visible: true,
+    };
+    let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
+    let (across, down) = axis_variation(&directional_texture(&[turn.clone(), paint.clone()], w), w);
+    assert!(across > down * 2, "the filter after the rotation keeps vertical stripes: {across} vs {down}");
+    let (across, down) = axis_variation(&directional_texture(&[paint, turn], w), w);
+    assert!(down > across * 2, "the rotation after the filter makes horizontal stripes: {across} vs {down}");
 }
 
 /// Rough Pastels draws a loaded texture as its surface, and Scaling, Relief, Light Direction and
@@ -1937,10 +1989,13 @@ fn brush_strokes_params_take_defaults_and_stay_in_range() {
         fx("brushStrokes.accentedEdges", json!({"edgeWidth": 99, "edgeBrightness": -1, "smoothness": "x"})),
         PixelFx::AccentedEdges { width: 14.0, brightness: 0.0, smoothness: 5.0 }
     );
-    assert_eq!(fx("brushStrokes.angledStrokes", json!({})), PixelFx::AngledStrokes { balance: 50.0, length: 15.0, sharpness: 3.0 });
+    assert_eq!(
+        fx("brushStrokes.angledStrokes", json!({})),
+        PixelFx::AngledStrokes { balance: 50.0, length: 15.0, sharpness: 3.0, basis: Affine::IDENTITY }
+    );
     assert_eq!(
         fx("brushStrokes.angledStrokes", json!({"directionBalance": 1e308, "strokeLength": 0, "sharpness": 11})),
-        PixelFx::AngledStrokes { balance: 100.0, length: 3.0, sharpness: 10.0 }
+        PixelFx::AngledStrokes { balance: 100.0, length: 3.0, sharpness: 10.0, basis: Affine::IDENTITY }
     );
     assert_eq!(fx("brushStrokes.crosshatch", json!({})), PixelFx::Crosshatch { length: 9.0, sharpness: 6.0, strength: 1 });
     assert_eq!(

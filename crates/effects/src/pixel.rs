@@ -177,7 +177,7 @@ pub enum PixelFx {
     /// Brush Strokes › Angled Strokes: diagonal strokes `length` long, the light areas' and the
     /// dark areas' going opposite ways, split as `balance` (0..100) says, as crisp as `sharpness`
     /// (0..10).
-    AngledStrokes { balance: f64, length: f64, sharpness: f64 },
+    AngledStrokes { balance: f64, length: f64, sharpness: f64, basis: Affine },
     /// Brush Strokes › Crosshatch: pencil hatching `length` long along both diagonals, as crisp
     /// as `sharpness` (0..20), in `strength` (1..3) passes.
     Crosshatch { length: f64, sharpness: f64, strength: u32 },
@@ -285,7 +285,7 @@ pub enum PixelFx {
     StainedGlass { cell: f64, border: f64, light: f64 },
     /// Texture › Texturizer: a `texture` surface scaled by `scaling` (0.5..2), in relief as strong
     /// as `relief` (0..50), lit from `light`, its heights turned over when `invert`.
-    Texturizer { texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool },
+    Texturizer { texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool, basis: Affine },
     /// Video › De-Interlace: the odd (or `even`) field lines made again from the others, by
     /// duplication or, with `interpolate`, by averaging.
     DeInterlace { even: bool, interpolate: bool },
@@ -448,6 +448,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             balance: num(p, "directionBalance", 50.0).clamp(0.0, 100.0),
             length: num(p, "strokeLength", 15.0).clamp(3.0, 50.0),
             sharpness: num(p, "sharpness", 3.0).clamp(0.0, 10.0),
+            basis: texture_basis(p),
         },
         "brushStrokes.crosshatch" => PixelFx::Crosshatch {
             length: num(p, "strokeLength", 9.0).clamp(3.0, 50.0),
@@ -604,6 +605,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             relief: num(p, "relief", 4.0).clamp(0.0, 50.0),
             light: Light::parse(text(p, "lightDirection", "top")),
             invert: flag(p, "invert", false),
+            basis: texture_basis(p),
         },
         "video.deinterlace" => PixelFx::DeInterlace {
             even: text(p, "eliminate", "odd").eq_ignore_ascii_case("even"),
@@ -804,7 +806,11 @@ impl PixelFx {
                 blur::smart_edges(px, w, h, to_px(radius), threshold, samples, mode == SmartBlurMode::OverlayEdge)
             }
             PixelFx::AccentedEdges { width, brightness, smoothness } => brushstrokes::accented_edges(px, w, h, space, width, brightness, smoothness),
-            PixelFx::AngledStrokes { balance, length, sharpness } => brushstrokes::angled_strokes(px, w, h, space, balance, length, sharpness),
+            PixelFx::AngledStrokes { balance, length, sharpness, basis } => {
+                let axes = [brushstrokes::RIGHT, brushstrokes::LEFT];
+                let axes = if basis == Affine::IDENTITY { axes } else { axes.map(|v| mapped(basis, v).map_or(v, |u| u / u.hypot())) };
+                brushstrokes::angled_strokes(px, w, h, space, (balance, length, sharpness), axes);
+            }
             PixelFx::Crosshatch { length, sharpness, strength } => brushstrokes::crosshatch(px, w, h, space, length, sharpness, strength),
             PixelFx::DarkStrokes { balance, black, white } => brushstrokes::dark_strokes(px, w, h, space, balance, black, white),
             PixelFx::InkOutlines { length, dark, light } => brushstrokes::ink_outlines(px, w, h, space, length, dark, light),
@@ -843,8 +849,8 @@ impl PixelFx {
             PixelFx::MosaicTiles { tile, grout, lighten } => texture::mosaic_tiles(px, w, h, space, tile, grout, lighten),
             PixelFx::Patchwork { square, relief } => texture::patchwork(px, w, h, space, square, relief),
             PixelFx::StainedGlass { cell, border, light } => texture::stained_glass(px, w, h, space, cell, border, light),
-            PixelFx::Texturizer { ref texture, scaling, relief, light, invert } => {
-                texture::texturizer(px, w, h, space, texture, scaling, relief, light, invert)
+            PixelFx::Texturizer { ref texture, scaling, relief, light, invert, basis } => {
+                texture::texturizer_with_basis(px, w, h, space, texture, (scaling, relief, light, invert), basis)
             }
             PixelFx::DeInterlace { even, interpolate } => video::deinterlace(px, w, h, space, even, interpolate),
             PixelFx::NtscColors => video::ntsc(px),
@@ -867,29 +873,55 @@ const MIN_TURNED: f64 = 1e-9;
 /// near ([`nearest`]).
 const TIE: f64 = 1e-9;
 
+/// The intrinsic texture frame kept when geometry effects are expanded.
+const TEXTURE_BASIS: &str = "_textureBasis";
+
+fn texture_basis(p: &Value) -> Affine {
+    let Some([a, b, c, d]) = p.get(TEXTURE_BASIS).and_then(Value::as_array).map(Vec::as_slice) else { return Affine::IDENTITY };
+    let (Some(a), Some(b), Some(c), Some(d)) = (a.as_f64(), b.as_f64(), c.as_f64(), d.as_f64()) else { return Affine::IDENTITY };
+    let basis = Affine::new([a, b, c, d, 0.0, 0.0]);
+    if basis.is_finite() && basis.inverse().is_finite() { basis } else { Affine::IDENTITY }
+}
+
+/// Carry texture axes through the Transform. A uniform scale keeps the existing length and
+/// scaling options in charge of size. Baked effects retain the frame when the Transform is removed.
+fn turned_texture_basis(id: &str, p: &Value, a: Affine) -> Option<(&'static str, Value)> {
+    if !matches!(id, "brushStrokes.angledStrokes" | "texture.texturizer") || a == Affine::IDENTITY {
+        return None;
+    }
+    let scale = a.determinant().abs().sqrt();
+    if !(scale.is_finite() && scale > MIN_TURNED) {
+        return None;
+    }
+    let basis = Affine::scale(1.0 / scale) * a * texture_basis(p);
+    let [a, b, c, d, _, _] = basis.as_coeffs();
+    (basis.is_finite() && basis.inverse().is_finite()).then(|| (TEXTURE_BASIS, serde_json::json!([a, b, c, d])))
+}
+
 /// The parameters of pixel filter `id` (params `p`, defaults not merged in) that set a direction
 /// on the page, as `a` turns them: `a` is the linear part of a Transform effect listed after the
 /// filter, which turns, reflects and scales what the filter paints. A light direction or stroke
 /// direction becomes the one nearest to where `a` takes it, the one clockwise of it when two are
 /// equally near ([`snapped`]); `later` is the map the filter still goes through when it is drawn,
 /// after `a`. Color Halftone's screen angles (degrees counterclockwise from the page's horizontal)
-/// turn with `a`, from 0 up to 360. A direction that `a` takes to no direction (a zero scale) stays
-/// as it is. Empty for filters with no such parameter.
+/// turn with `a`, from 0 up to 360. Angled Strokes and Texturizer also carry their intrinsic
+/// texture axes. A direction that `a` takes to no direction (a zero scale) stays as it is.
 pub(crate) fn turned_directions(id: &str, p: &Value, a: Affine, later: Affine) -> Vec<(&'static str, Value)> {
     enum Kind {
         Light(&'static str),
         Stroke,
         Screens,
     }
+    let basis = turned_texture_basis(id, p, a);
     let kind = match id {
         "sketch.basRelief" => Kind::Light("bottom"),
         "artistic.underpainting" | "artistic.roughPastels" | "sketch.conteCrayon" | "sketch.plaster" | "texture.texturizer" => Kind::Light("top"),
         "brushStrokes.sprayedStrokes" | "sketch.graphicPen" => Kind::Stroke,
         "pixelate.colorHalftone" => Kind::Screens,
-        _ => return Vec::new(),
+        _ => return basis.into_iter().collect(),
     };
     let p = crate::merged_params(id, p);
-    match kind {
+    let mut turned = match kind {
         Kind::Light(default) => {
             let light = Light::parse(text(&p, "lightDirection", default));
             snapped(&Light::ALL, Light::toward, light, a, later, false)
@@ -914,7 +946,9 @@ pub(crate) fn turned_directions(id: &str, p: &Value, a: Affine, later: Affine) -
                 Some((key, Value::from(degrees.rem_euclid(360.0) + 0.0)))
             })
             .collect(),
-    }
+    };
+    turned.extend(basis);
+    turned
 }
 
 /// Where the linear part of `a` takes direction `v`; `None` when it takes it to no direction.

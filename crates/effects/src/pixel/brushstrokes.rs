@@ -310,7 +310,14 @@ pub(super) fn accented_edges(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
 /// diagonal strokes and dark areas in left diagonal ones; `balance` (0..100) moves the split
 /// (0 all left diagonal, 100 all right diagonal) and `sharpness` (0..10) brings the detail and
 /// the bristles out.
-pub(super) fn angled_strokes(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, balance: f64, len: f64, sharpness: f64) {
+pub(super) fn angled_strokes(
+    px: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    space: &PixelSpace,
+    (balance, len, sharpness): (f64, f64, f64),
+    [right, left]: [Vec2; 2],
+) {
     let Some(place) = Place::new(space, w, h) else { return };
     let smear = Smear::new(px, w, h, &place, len);
     let tones = Tones::new(px, w, h, TONE_SOFTNESS / place.px);
@@ -322,8 +329,8 @@ pub(super) fn angled_strokes(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
     place.each(px, |x, y, p| {
         let q = place.at(x, y);
         // The split between the directions wanders along the strokes, so they interlock.
-        let right = tones.get(x, y) > split + 0.06 * streak(SALT_ANGLED + 3, q, RIGHT, row, row);
-        let (dir, salt) = if right { (RIGHT, SALT_ANGLED) } else { (LEFT, SALT_ANGLED + 1) };
+        let bright = tones.get(x, y) > split + 0.06 * streak(SALT_ANGLED + 3, q, right, row, row);
+        let (dir, salt) = if bright { (right, SALT_ANGLED) } else { (left, SALT_ANGLED + 1) };
         let pm = smear.stroke(salt, q, dir, row);
         let pm = mix(pm, unit(src.get(y * w + x).copied().unwrap_or([0; 4])), detail);
         let (c, a) = unpremultiply(pm);
