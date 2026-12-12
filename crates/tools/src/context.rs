@@ -206,6 +206,9 @@ pub struct ToolContext<'a> {
     /// every change of the document or the selection: what a tool keeps between pointer events
     /// for the document as it is (the snap targets of hovering) is keyed on it.
     pub revision: (u64, u64),
+    /// The document is still the snapshot of an unapplied typing preview. The Type tool's
+    /// pending runs are current text, rather than an edit from outside the tool.
+    pub deferred_text_preview: bool,
     pub selection: &'a Selection,
     /// Screen pixels per document point.
     pub zoom: f64,

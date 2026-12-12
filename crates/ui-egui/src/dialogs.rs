@@ -21,6 +21,7 @@ pub mod char_style_options;
 pub mod check_spelling;
 pub mod circle_options;
 pub mod color_balance;
+mod color_context;
 pub mod color_group_options;
 pub mod color_guide_options;
 pub(crate) mod color_picker;
@@ -179,6 +180,7 @@ pub(crate) mod variation;
 pub mod warichu;
 mod warp_effect;
 pub mod width_point;
+pub mod workspace_options;
 
 pub use document_setup::open as open_document_setup;
 pub use effect::open as open_effect_dialog;

@@ -736,3 +736,22 @@ fn layers_repeating_a_run_of_layers_pass_the_cap() {
     assert!(matches!(content(&font(2), COLOUR_CHAR), Some(ColourContent::Art(_))), "510 layers fit");
     assert!(content(&font(100), COLOUR_CHAR).is_none(), "25,500 layers do not");
 }
+
+#[test]
+fn foreground_ink_links_are_confined_to_proof_layouts() {
+    let db = colr_db(false);
+    let linked = Paint::Solid { color: FOREGROUND, swatch: Some("Gold".into()), tint: 0.6 };
+    let st = CharStyle { fill: linked.clone(), ..colr_style(false) };
+    let text = TextObject::point(KPoint::ZERO, &COLOUR_CHAR.to_string(), st);
+    let foreground = |layout: crate::TextLayout| children(layout.glyphs[0].colour.as_ref().unwrap())[1].appearance.fill_paint();
+    // Exercise both directions of the shared glyph cache.
+    for _ in 0..2 {
+        assert_eq!(foreground(crate::layout_for_proof(&db, &text)), linked, "proof glyphs retain ink identity");
+        assert_eq!(foreground(layout(&db, &text)), Paint::solid(FOREGROUND), "ordinary output retains process paint");
+    }
+    let mut plain = text.clone();
+    plain.runs[0].style.fill = Paint::solid(FOREGROUND);
+    assert_eq!(foreground(crate::layout_for_proof(&db, &plain)), Paint::solid(FOREGROUND), "an unlinked fill stays unlinked");
+    plain.runs[0].style.fill = Paint::None;
+    assert_eq!(foreground(crate::layout_for_proof(&db, &plain)), Paint::solid(Color::BLACK), "an absent foreground uses the existing fallback");
+}
