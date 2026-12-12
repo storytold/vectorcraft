@@ -74,6 +74,7 @@ use serde_json::{Value, json};
 
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
+pub(crate) use batch::save_without_file;
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_with_notes, encode_with_warnings, export_art_bounds,
@@ -89,6 +90,7 @@ pub(crate) use load::import_svg;
 pub(crate) use load::is_placeholder;
 pub(crate) use load::is_raster_image;
 pub(crate) use load::page_or_editing_data;
+pub(crate) use load::samples_png;
 pub(crate) use load::source;
 pub use load::{
     Loaded, RasterImage, ReadFile, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read, open_template, raster_image,
