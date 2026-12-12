@@ -1050,6 +1050,61 @@ fn squares_and_dots_in(app: &VectorcraftApp, look: &MarkLook, rect: Rect) -> (Ve
     (squares, dots)
 }
 
+/// Halos extend by the requested width beyond the tessellated mark, for joined and separate fill/stroke shapes.
+#[test]
+fn anchor_and_handle_halos_have_the_requested_width_outside_the_stroke() {
+    let (mut app, _) = scene();
+    app.select_tool("directSelection");
+    let anchors = marks(&app);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 1000.0));
+    let view = CanvasView::new(screen, Point::new(500.0, 500.0), 1.0);
+    for thin in [0.0, 2.0] {
+        for width in [0.0, 1.5] {
+            let look = MarkLook { thin, halo_width: width, halo: Color32::RED, ..mark_look(20.0) };
+            for joins in [None, Joins::of(1.0, &egui::epaint::TessellationOptions::default(), 1.0)] {
+                let mut shapes = Vec::new();
+                for set in mark_sets(&anchors) {
+                    mark_shapes(&mut shapes, &set, &view, screen, &look, joins);
+                }
+                let (mut squares, mut circles) = (0, 0);
+                // Disable feathering and pixel snapping to measure the geometric painted boundary.
+                let options = egui::epaint::TessellationOptions { feathering: false, round_rects_to_pixels: false, ..Default::default() };
+                let bounds = |shapes: &[Shape]| {
+                    let mut tessellator = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new());
+                    let mut mesh = egui::Mesh::default();
+                    for shape in shapes {
+                        tessellator.tessellate_shape(shape.clone(), &mut mesh);
+                    }
+                    assert!(!mesh.is_empty(), "the measured shape paints geometry");
+                    mesh.calc_bounds()
+                };
+                for (i, pair) in shapes.windows(2).enumerate() {
+                    let (kind, stroke) = match (&pair[0], &pair[1]) {
+                        (Shape::Rect(halo), Shape::Rect(mark)) if halo.fill == look.halo => {
+                            squares += 1;
+                            ("square", mark.stroke)
+                        }
+                        (Shape::Circle(halo), Shape::Circle(mark)) if halo.fill == look.halo => {
+                            circles += 1;
+                            ("circle", mark.stroke)
+                        }
+                        _ => continue,
+                    };
+                    // Without joined painting the next shape supplies the mark's separate stroke.
+                    let end = i + if stroke == Stroke::NONE && thin > 0.0 { 3 } else { 2 };
+                    let expected = bounds(&shapes[i + 1..end]).expand(width);
+                    let halo = bounds(&shapes[i..i + 1]);
+                    assert!(
+                        (halo.min - expected.min).length() < 1e-4 && (halo.max - expected.max).length() < 1e-4,
+                        "the {kind} halo extends beyond the tessellated stroke: {thin}, {width}: {halo:?} vs {expected:?}"
+                    );
+                }
+                assert!(squares > 0 && circles > 0, "both anchors and handle ends were checked");
+            }
+        }
+    }
+}
+
 /// [`squares_and_dots_in`] on a canvas of the whole view.
 fn squares_and_dots(app: &VectorcraftApp, look: &MarkLook) -> (Vec<egui::epaint::RectShape>, Vec<egui::epaint::CircleShape>) {
     squares_and_dots_in(app, look, Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 1000.0)))
@@ -1990,8 +2045,10 @@ fn a_whole_pixel_move_keeps_the_mesh_only_when_the_screen_positions_move_by_whol
     assert_eq!(off.moved, [0.0; 2], "the refused move leaves the mesh where it was");
 }
 
-// A halo square extends one point beyond the mark on each side. At a floating-point boundary its edge can
-// round differently from the mark, so mesh reuse must check both.
+// The halo square under a mark is 8 points wide here (a 5-point anchor and a 1.5-point halo on each
+// side), so its edges sit a whole number of points from the center while the 5-point marks' edges sit half a point
+// off. At x = 255.49999 the screen position goes from 255.49998 to 256.5: the marks' squares still round one pixel
+// on, but the halo's left edge goes from 251.49998 to 252.5 and rounds two pixels on, so the mesh is tessellated again.
 #[test]
 fn a_whole_pixel_move_keeps_the_mesh_only_when_the_halo_squares_move_by_whole_pixels() {
     let by = Vec2::new(1.0, 0.0);
@@ -2001,6 +2058,9 @@ fn a_whole_pixel_move_keeps_the_mesh_only_when_the_halo_squares_move_by_whole_pi
         !halo.translate(by, [Point::new(252.0 - f64::from(2.0_f32.powi(-16)), 10.0)], &options),
         "a point whose halo square rounds two pixels on"
     );
+    halo = kept_at_one_pixel_per_point();
+    halo.key.look.halo_width = 1.5;
+    assert!(!halo.translate(by, [Point::new(255.499_99, 10.0)], &options), "a point whose halo square rounds two pixels on");
     assert_eq!(halo.moved, [0.0; 2], "the refused move leaves the mesh where it was");
 }
 
@@ -2064,6 +2124,15 @@ fn a_whole_pixel_move_keeps_the_mesh_only_when_every_square_edge_rounds_by_those
     let mut six = kept_at_one_pixel_per_point();
     six.key.look.anchor = 6.0;
     let over = 251.5 - f64::from(2.0_f32.powi(-16));
+    assert!(!six.translate(by, [Point::new(over, 10.0)], &options), "a halo square whose edge does not round one pixel on");
+    assert_eq!(six.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+    // With a 1.5 pt ring on each side, their halo squares are 9 pt across: the 6 pt square plus the ring. An anchor at
+    // x = 3.0000002 (the `f32` just over 3) moves to 4 in `f32`; the 6 pt squares' edges round one pixel on, but the halo
+    // square's left edge goes from -1.4999998 to -0.5, which round to -1 and -1.
+    let over = f64::from(3.0_f32 + 2.0_f32.powi(-22));
+    let mut six = kept_at_one_pixel_per_point();
+    six.key.look.anchor = 6.0;
+    six.key.look.halo_width = 1.5;
     assert!(!six.translate(by, [Point::new(over, 10.0)], &options), "a halo square whose edge does not round one pixel on");
     assert_eq!(six.moved, [0.0; 2], "the refused move leaves the mesh where it was");
     // A 7 pt square at x = 253.6493 is 6.9999847 wide in `f32`, and 7 wide two pixels to the left. An edge 3.249995 pt

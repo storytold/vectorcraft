@@ -7,7 +7,7 @@ use std::ops::RangeInclusive;
 
 use craft::theme::variant::Tone;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Sampler as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Row;
@@ -21,6 +21,7 @@ use craft::ui::text::NumberField;
 use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
 
+use super::host::preview_canvas;
 use super::tile_edge_color::checked;
 pub(super) use super::tool_options::title as tool_title;
 use super::{layer_color, live_paint_bucket, live_paint_gaps, live_paint_selection, shape_builder_options, tile_edge_color};
@@ -177,6 +178,9 @@ pub(crate) struct OptionForm {
     pub(super) preview: bool,
     /// The current document does not own this dialog's preview.
     pub(super) preview_paused: bool,
+    /// The canvas a dialog with the Preview check box previews on (from [`preview_canvas`]): the modal layer leaves it
+    /// undimmed, and the wheel over it still moves the view. `None` for a dialog without the check box.
+    canvas: Option<egui::Id>,
     /// Whether the dialog's container is open.
     open: bool,
     /// The OK the dialog filed for [`pump`] to answer.
@@ -197,6 +201,7 @@ impl OptionForm {
 pub(super) fn open(app: &mut VectorcraftApp, spec: &'static OptionSpec, values: Map<String, Value>, extra: Value) -> Option<DialogId> {
     let dialogs = app.dialogs()?;
     let lengths = crate::canvas::rulers::general_lengths(app);
+    let canvas = if spec.preview { preview_canvas(app) } else { None };
     let form = OptionForm {
         spec,
         id: dialog_id(spec.key),
@@ -205,6 +210,7 @@ pub(super) fn open(app: &mut VectorcraftApp, spec: &'static OptionSpec, values: 
         lengths,
         preview: false,
         preview_paused: false,
+        canvas,
         open: true,
         held: HeldAnswer::new(),
         requests: HostRequests::new(),
@@ -252,7 +258,8 @@ impl StackDialog for OptionForm {
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = self.held.is_accepted() && !measuring;
         let answers = if measuring { Vec::new() } else { self.requests.take_answers() };
-        let OptionForm { spec, values, lengths, preview, preview_paused, open, held, requests, .. } = self;
+        let OptionForm { spec, values, lengths, preview, preview_paused, canvas, open, held, requests, .. } = self;
+        let canvas = *canvas;
         let (spec, lengths) = (*spec, *lengths);
         let show_pause = *preview && *preview_paused;
         let title = (spec.title)();
@@ -266,6 +273,9 @@ impl StackDialog for OptionForm {
             form = form.preview(Some(Bind::bound(preview)));
         }
         let shown = form.show(ui, |ui, form, values| {
+            if let Some(canvas) = canvas {
+                form.keep_view_open(canvas);
+            }
             let answers = form.take_answers();
             for key in spec.colors {
                 layer_color::apply_answers(values, key, &answers);
