@@ -26,10 +26,26 @@ impl Session {
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, f))
+        self.edit_with_unselected_geometry(label, f, |_| None)
     }
 
-    fn edit_unwatched<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
+    /// Like an ordinary edit, also validating an edited but unselected object, identified by
+    /// the returned value. Check it after all geometry refreshes and before keeping the edit.
+    pub(crate) fn edit_with_unselected_geometry<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+        unselected: impl FnOnce(&T) -> Option<crate::NodeId>,
+    ) -> Result<T> {
+        self.revealing(|s| s.edit_unwatched(label, f, unselected))
+    }
+
+    fn edit_unwatched<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+        unselected: impl FnOnce(&T) -> Option<crate::NodeId>,
+    ) -> Result<T> {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
@@ -137,7 +153,10 @@ impl Session {
                     } else if st.doc.too_deep(Some(&before)) {
                         // Deeper trees overflow the stack of what walks them.
                         Err(EngineError::Other(TOO_DEEP.into()))
-                    } else if doc_sane(&st.doc, &st.selection) && objects_in_range(&st.doc, &spread) {
+                    } else if doc_sane(&st.doc, &st.selection)
+                        && objects_in_range(&st.doc, &spread)
+                        && unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id]))
+                    {
                         Ok(v)
                     } else {
                         Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()))

@@ -115,6 +115,33 @@ fn shape_creation_checks_canvas_bounds_even_when_the_new_shape_stays_unselected(
 }
 
 #[test]
+fn shape_creation_checks_canvas_bounds_after_pixel_snapping() {
+    let mut s = new_doc();
+    let prior = drawn_rect(&mut s);
+    let boundary = vectorcraft_doc::MAX_COORD;
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    let count = objects(&s);
+    let steps = undo_steps(&s);
+
+    // The original bounds fit, but at the edge the thin rectangle snaps to a full pixel.
+    for select in [true, false] {
+        let params = json!({"x": boundary - 0.2, "y": 0, "width": 0.1, "height": 20, "select": select});
+        let error = s.execute("shape.rectangle", &params).unwrap_err();
+        assert!(error.to_string().contains("coordinates out of range"), "{error}");
+        assert_eq!(objects(&s), count);
+        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(s.doc().unwrap().selection.objects, [prior]);
+    }
+
+    let valid = json!({"x": boundary - 1.2, "y": 0, "width": 0.1, "height": 20, "select": false});
+    let id = NodeId(s.execute("shape.rectangle", &valid).unwrap()["id"].as_u64().unwrap());
+    let snapped = bounds(&s, id);
+    assert!(snapped.width() > 0.1 && snapped.x1 <= boundary, "{snapped:?}");
+    assert_eq!(s.doc().unwrap().selection.objects, [prior]);
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
+#[test]
 fn a_backtick_shape_drag_keeps_draw_behind_order_and_the_old_selection() {
     for real_time in [true, false] {
         for with_selection in [true, false] {

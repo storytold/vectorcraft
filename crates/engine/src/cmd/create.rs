@@ -263,7 +263,7 @@ fn insert_look_turned(
     let mode = s.draw_mode;
     let inside = s.draw_inside;
     let behind_of = s.doc()?.selection.in_paint_order(&s.doc()?.doc).first().copied();
-    let (id, into) = s.edit(label, |d, sel| {
+    let insert = |d: &mut vectorcraft_doc::Document, sel: &mut vectorcraft_doc::Selection| {
         let id = d.alloc_id();
         let mut n = Node::new(id, kind);
         look.apply(d, &mut n);
@@ -295,12 +295,10 @@ fn insert_look_turned(
         place_after_wrap(d, pre, id, &look);
         if select {
             sel.set([id]);
-        } else if !crate::objects_in_range(d, &[id]) {
-            // Session::edit checks the selected geometry. Explicitly check new art that stayed unselected.
-            return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
         }
         Ok((id, into))
-    })?;
+    };
+    let (id, into) = s.edit_with_unselected_geometry(label, insert, |result| (!select).then_some(result.0))?;
     if let Some((target, group)) = into {
         isolate_draw_inside_group(s, target, group)?;
     }
