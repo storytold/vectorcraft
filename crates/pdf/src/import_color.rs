@@ -89,7 +89,7 @@ struct InkSpace {
 struct Ink {
     /// The colorant name in the file.
     source: String,
-    /// The swatch name (the source name, made unique against the document's swatches).
+    /// The swatch name (made unique against the document's swatches and other imported inks).
     name: String,
     /// The colour at 100 %.
     color: Color,
@@ -329,13 +329,13 @@ impl<'p> Colors<'p> {
         let spot_cmyk = projection.map(|input| if input == Some(spot_input) { 1.0 } else { 0.0 });
         let [c, m, y, k] = spot_cmyk;
         let color = Color::cmyk(c, m, y, k);
-        let name = self.swatch_name(source);
-        // Another source mapping to this swatch name would make the stored plate ambiguous.
-        if sources.keys().any(|other| other != source && self.swatch_name(other) == name)
-            || self.inks.iter().any(|ink| (ink.source == *source && ink.color != color) || (ink.source != *source && ink.name == name))
-        {
+        if self.inks.iter().any(|ink| ink.source == *source && ink.color != color) {
             return None;
         }
+        // Reserve the mapping now so later solid paints and rasters reuse this exact name.
+        // The ink becomes a swatch only after a raster or solid paint actually uses it.
+        let ink = self.ink(source, color);
+        let name = self.inks[ink].name.clone();
         let mut process_cmyk = [0.0; 4];
         process_cmyk[channel] = 1.0;
         let plates = std::array::from_fn(|i| {
@@ -569,7 +569,7 @@ impl<'p> Colors<'p> {
     fn swatch_name(&self, source: &str) -> String {
         let mut name = source.to_string();
         let mut n = 2;
-        while self.taken.contains(&name) {
+        while name == REGISTRATION || self.taken.contains(&name) || self.inks.iter().any(|ink| ink.name == name) {
             name = format!("{source} {n}");
             n += 1;
         }
@@ -595,14 +595,14 @@ fn raster_ink_sources(pdf: &Pdf) -> Option<RasterInkSources<'_>> {
         collecting: true,
     };
     for object in objects.values() {
-        scan.object(object, 0)?;
+        scan.object(object, 0, false)?;
     }
     // The first pass identifies indirect lists independently of object iteration order.
     scan.collecting = false;
     scan.sources.clear();
     for (id, object) in &objects {
         if !scan.colorant_lists.contains(id) {
-            scan.object(object, 0)?;
+            scan.object(object, 0, false)?;
         }
     }
     Some(scan.sources)
@@ -621,7 +621,7 @@ struct RasterSourceScan<'a, 'p> {
 }
 
 impl<'p> RasterSourceScan<'_, 'p> {
-    fn object(&mut self, object: &Object<'p>, depth: u32) -> Option<()> {
+    fn object(&mut self, object: &Object<'p>, depth: u32, space_use: bool) -> Option<()> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -648,7 +648,7 @@ impl<'p> RasterSourceScan<'_, 'p> {
                     if self.collecting && self.only_names(array)? {
                         return Some(());
                     }
-                    let second = self.read_value(&mut reader, depth, false)?;
+                    let second = self.read_value(&mut reader, depth, false, false)?;
                     match (device_n, self.resolve(&second)?.clone()) {
                         (true, Object::Array(names)) => {
                             if let MaybeRef::Ref(id) = second {
@@ -676,7 +676,7 @@ impl<'p> RasterSourceScan<'_, 'p> {
                         (false, Object::Name(name)) => self.record(&name, array)?,
                         _ => return None,
                     }
-                    self.value(&mut reader, depth)?; // Alternate space.
+                    self.read_value(&mut reader, depth, true, true)?; // Alternate space.
                     self.value(&mut reader, depth)?; // Tint transform.
                     reader.skip_white_spaces_and_comments();
                     if device_n && !reader.at_end() {
@@ -688,16 +688,20 @@ impl<'p> RasterSourceScan<'_, 'p> {
                     }
                     return reader.at_end().then_some(());
                 }
+                // Pattern and Indexed put their base space immediately after the family name.
+                let mut base_space =
+                    space_use && matches!(self.resolve(&first)?, Object::Name(n) if matches!(n.as_ref(), b"Pattern" | b"Indexed" | b"I"));
                 loop {
                     reader.skip_white_spaces_and_comments();
                     if reader.at_end() {
                         break;
                     }
-                    self.value(&mut reader, depth)?;
+                    self.read_value(&mut reader, depth, true, base_space)?;
+                    base_space = false;
                 }
             }
-            Object::Dict(dict) => self.dictionary(dict, depth)?,
-            Object::Stream(stream) if depth == 0 => self.dictionary(stream.dict(), depth)?,
+            Object::Dict(dict) => self.dictionary(dict, depth, false)?,
+            Object::Stream(stream) if depth == 0 => self.dictionary(stream.dict(), depth, false)?,
             Object::Stream(_) => return None,
             _ => {}
         }
@@ -722,7 +726,10 @@ impl<'p> RasterSourceScan<'_, 'p> {
         Some(reader.at_end())
     }
 
-    fn dictionary(&mut self, dict: &Dict<'p>, depth: u32) -> Option<()> {
+    fn dictionary(&mut self, dict: &Dict<'p>, depth: u32, color_spaces: bool) -> Option<()> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         let data = dict.data().strip_prefix(b"<<")?.strip_suffix(b">>")?;
         self.bytes_left = self.bytes_left.checked_sub(data.len())?;
         let mut reader = Reader::new(data);
@@ -733,19 +740,21 @@ impl<'p> RasterSourceScan<'_, 'p> {
                 return Some(());
             }
             let key = reader.read_without_context::<Name<'_>>()?;
-            if matches!(key.as_ref(), b"OutputIntents" | b"DefaultCMYK" | b"DefaultGray" | b"TR" | b"TR2") || !keys.insert(key) {
+            if matches!(key.as_ref(), b"OutputIntents" | b"DefaultCMYK" | b"DefaultGray" | b"TR" | b"TR2") || !keys.insert(key.clone()) {
                 return None;
             }
-            self.value(&mut reader, depth)?;
+            // Only color-space positions interpret referenced name lists as spaces.
+            self.read_value(&mut reader, depth, true, color_spaces || key.as_ref() == b"ColorSpace")?;
         }
     }
 
     fn value(&mut self, reader: &mut Reader<'p>, depth: u32) -> Option<MaybeRef<Object<'p>>> {
-        self.read_value(reader, depth, true)
+        self.read_value(reader, depth, true, false)
     }
 
-    /// Colorant lists contain names, not nested color-space declarations.
-    fn read_value(&mut self, reader: &mut Reader<'p>, depth: u32, scan: bool) -> Option<MaybeRef<Object<'p>>> {
+    /// The caller checks colorant lists as names. Other direct objects are scanned recursively,
+    /// and references are followed only in color-space positions.
+    fn read_value(&mut self, reader: &mut Reader<'p>, depth: u32, scan: bool, space_use: bool) -> Option<MaybeRef<Object<'p>>> {
         self.items_left = self.items_left.checked_sub(1)?;
         reader.skip_white_spaces_and_comments();
         let is_null = reader.peek_tag(b"null").is_some();
@@ -757,13 +766,17 @@ impl<'p> RasterSourceScan<'_, 'p> {
         }
         match &value {
             MaybeRef::NotRef(Object::Null(_)) if !is_null => return None,
-            MaybeRef::NotRef(object) if scan => self.object(object, depth + 1)?,
+            MaybeRef::NotRef(Object::Dict(dict)) if scan && space_use => self.dictionary(dict, depth + 1, true)?,
+            MaybeRef::NotRef(object) if scan => self.object(object, depth + 1, space_use)?,
             MaybeRef::NotRef(_) => {}
             MaybeRef::Ref(id) if !self.objects.contains_key(&(*id).into()) => return None,
-            MaybeRef::Ref(id) if scan && !self.collecting && self.colorant_lists.contains(&(*id).into()) => {
-                // A list reused as a color space must still be checked in that position.
+            MaybeRef::Ref(id) if scan && space_use => {
+                // Resource maps may be indirect too. Private references elsewhere remain data.
                 let object = self.objects.get(&(*id).into())?.clone();
-                self.object(&object, depth + 1)?;
+                match object {
+                    Object::Dict(dict) => self.dictionary(&dict, depth + 1, true)?,
+                    _ => self.object(&object, depth + 1, true)?,
+                }
             }
             MaybeRef::Ref(_) => {}
         }

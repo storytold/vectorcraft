@@ -311,7 +311,7 @@ impl<'a> Separator<'a> {
             self.clear_inkless_overprints(plate, n, &discard_white);
             darken_overprints(n, &discard_white, &d.images);
             self.node(plate, Arc::make_mut(n));
-            keep_colorized_pixels(n, &d.images, &mut colorized);
+            keep_colorized_pixels(n, &d.images, &mut colorized, &masks.taken);
         }
         // A colorized image's pixels say where its color prints, on every plate: they are kept
         // under their own key, and only the color is separated.
@@ -363,7 +363,7 @@ impl<'a> Separator<'a> {
 /// ([`Document::shown_image`]). An image whose pixels it shows in `images` don't take its colorize
 /// paint ([`ImageBlob::takes_colorize`]) loses the paint instead, and is separated as the image it
 /// shows.
-fn keep_colorized_pixels(n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>, keys: &mut BTreeMap<String, String>) {
+fn keep_colorized_pixels(n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>, keys: &mut BTreeMap<String, String>, taken: &BTreeSet<String>) {
     if !is_colorized_image(n) && n.children().is_none_or(|ch| ch.is_empty()) {
         return;
     }
@@ -378,7 +378,7 @@ fn keep_colorized_pixels(n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>
         }
         if let NodeKind::Image(im) = &mut node.kind {
             if !keys.contains_key(&key) {
-                let private = private_key(&key, "colorized", |n| images.contains_key(n) || keys.values().any(|v| v == n));
+                let private = private_key(&key, "colorized", |n| taken.contains(n) || keys.values().any(|v| v == n));
                 keys.insert(key.clone(), private);
             }
             im.key = keys[&key].clone();
@@ -386,7 +386,7 @@ fn keep_colorized_pixels(n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>
     }
     if let Some(ch) = node.children_mut() {
         for c in ch.iter_mut() {
-            keep_colorized_pixels(c, images, keys);
+            keep_colorized_pixels(c, images, keys, taken);
         }
     }
 }
@@ -405,6 +405,7 @@ fn keep_mask_pixels(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
 /// Copies referenced definitions once, preserving sharing and cycles without expanding art.
 struct MaskArt<'a> {
     doc: &'a Document,
+    taken: BTreeSet<String>,
     images: BTreeMap<String, ImageBlob>,
     image_keys: BTreeMap<String, String>,
     symbols: BTreeMap<String, String>,
@@ -415,8 +416,38 @@ struct MaskArt<'a> {
 
 impl<'a> MaskArt<'a> {
     fn new(doc: &'a Document) -> Self {
+        // Reserve references as well as definitions: allocating a missing resource's name
+        // would silently make it resolve to unrelated art in the returned document.
+        let mut taken: BTreeSet<String> =
+            doc.images.keys().cloned().chain(doc.symbols.iter().map(|s| s.name.clone())).chain(doc.patterns.iter().map(|p| p.name.clone())).collect();
+        let roots = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
+        for root in roots {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+                match &node.kind {
+                    NodeKind::Image(image) => {
+                        taken.insert(image.key.clone());
+                    }
+                    NodeKind::SymbolInstance { symbol, .. } => {
+                        taken.insert(symbol.clone());
+                    }
+                    NodeKind::Text(text) => {
+                        taken.extend(text.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.clone()));
+                    }
+                    _ => {}
+                }
+                if let Some(mask) = &node.extras().color_mask {
+                    taken.insert(mask.key.clone());
+                }
+                for paint in vectorcraft_doc::swatches::node_paints(node).chain(vectorcraft_doc::swatches::override_paints(node)) {
+                    if let Paint::Pattern { pattern, .. } = paint {
+                        taken.insert(pattern.clone());
+                    }
+                }
+            });
+        }
         Self {
             doc,
+            taken,
             images: BTreeMap::new(),
             image_keys: BTreeMap::new(),
             symbols: BTreeMap::new(),
@@ -431,7 +462,7 @@ impl<'a> MaskArt<'a> {
             return;
         }
         if !self.symbols.contains_key(name) {
-            let key = private_key(name, "opacity-mask", |n| self.doc.symbols.iter().any(|s| s.name == n) || self.symbols.values().any(|s| s == n));
+            let key = private_key(name, "opacity-mask", |n| self.taken.contains(n) || self.symbols.values().any(|s| s == n));
             self.symbols.insert(name.clone(), key);
             self.pending.push(name.clone());
         }
@@ -444,7 +475,7 @@ impl<'a> MaskArt<'a> {
             return;
         }
         if !self.patterns.contains_key(pattern) {
-            let key = private_key(pattern, "opacity-mask", |n| self.doc.pattern(n).is_some() || self.patterns.values().any(|p| p == n));
+            let key = private_key(pattern, "opacity-mask", |n| self.taken.contains(n) || self.patterns.values().any(|p| p == n));
             self.patterns.insert(pattern.clone(), key);
             self.pending_patterns.push(pattern.clone());
         }
@@ -504,7 +535,7 @@ fn keep_mask_art(n: &mut Arc<Node>, masks: &mut MaskArt<'_>) {
         let key = masks
             .image_keys
             .entry(shown.clone())
-            .or_insert_with(|| private_key(&shown, "opacity-mask", |n| images.contains_key(n) || masks.images.contains_key(n)))
+            .or_insert_with(|| private_key(&shown, "opacity-mask", |n| masks.taken.contains(n) || masks.images.contains_key(n)))
             .clone();
         masks.images.insert(key.clone(), blob.clone());
         if let NodeKind::Image(im) = &mut node.kind {
@@ -726,6 +757,78 @@ mod mask_tests {
                         let NodeKind::Image(image) = &private.art.kind else { panic!("inline image") };
                         assert_eq!(image.key, tile_image, "mask resources share preserved image bytes");
                         assert_eq!(plate.images[&image.key], original);
+                    }
+                    checked = true;
+                }
+            });
+            assert!(checked);
+        }
+    }
+
+    /// Private copies never fill a dangling image, symbol or pattern reference.
+    #[test]
+    fn opacity_mask_private_keys_reserve_dangling_references() {
+        use vectorcraft_doc::{Appearance, NodeId, OpacityMask, PatternDef, Symbol};
+        for dangling in [false, true] {
+            let mut d = separation_report("/DeviceRGB", 2, 8, "", "FF00000000FF", &[], "q 80 0 0 10 10 20 cm /Im1 Do Q").document;
+            let mut image = None;
+            d.walk(|n| {
+                if matches!(n.kind, NodeKind::Image(_)) {
+                    image = Some(n.clone());
+                }
+            });
+            let image = image.unwrap();
+            let NodeKind::Image(im) = &image.kind else { panic!("image") };
+            let source_key = im.key.clone();
+            let original = d.images[&source_key].clone();
+            d.symbols.push(Symbol { name: "Pixels".into(), art: Arc::new(image.clone()), dynamic: false });
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(image.clone())]));
+            let symbol = |name: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY });
+            let tile = |name: &str| {
+                Node::path(
+                    NodeId(0),
+                    craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
+                    Appearance::basic(Paint::Pattern { pattern: name.into(), xf: craft_geom::Affine::IDENTITY }, Paint::None, 0.0),
+                )
+            };
+            let missing_image = format!("{source_key}\0opacity-mask");
+            let missing_symbol = "Pixels\0opacity-mask";
+            let missing_pattern = "Tile\0opacity-mask";
+            let mut children = vec![Arc::new(image.clone()), Arc::new(symbol("Pixels")), Arc::new(tile("Tile"))];
+            if dangling {
+                let mut missing = image;
+                let NodeKind::Image(im) = &mut missing.kind else { panic!("image") };
+                im.key = missing_image.clone();
+                children.extend([Arc::new(missing), Arc::new(symbol(missing_symbol)), Arc::new(tile(missing_pattern))]);
+            }
+            let mut owner = Node::group(d.alloc_id(), vec![]);
+            owner.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(0), children), true)));
+            d.insert(d.default_layer(), 0, owner).unwrap();
+            let settings = PrintSettings::default();
+            let plate = Separator::new(&d, &settings, false).plate("SpotRed");
+            let mut checked = false;
+            plate.walk(|n| {
+                if let Some(mask) = &n.extras().mask {
+                    let children = mask.art.children().unwrap();
+                    let NodeKind::Image(im) = &children[0].kind else { panic!("image") };
+                    assert_ne!(im.key, source_key);
+                    assert_eq!(plate.images[&im.key], original);
+                    let NodeKind::SymbolInstance { symbol, .. } = &children[1].kind else { panic!("symbol") };
+                    assert_ne!(symbol, "Pixels");
+                    assert!(plate.symbols.iter().any(|s| s.name == *symbol));
+                    let Paint::Pattern { pattern, .. } = children[2].appearance.fill_paint() else { panic!("pattern") };
+                    assert_ne!(pattern, "Tile");
+                    assert!(plate.pattern(&pattern).is_some());
+                    if dangling {
+                        assert!(!plate.images.contains_key(&missing_image));
+                        assert!(!plate.symbols.iter().any(|s| s.name == missing_symbol));
+                        assert!(plate.pattern(missing_pattern).is_none());
+                        let NodeKind::Image(im) = &children[3].kind else { panic!("missing image") };
+                        assert_eq!(im.key, missing_image);
+                        let NodeKind::SymbolInstance { symbol, .. } = &children[4].kind else { panic!("missing symbol") };
+                        assert_eq!(symbol, missing_symbol);
+                        let Paint::Pattern { pattern, .. } = children[5].appearance.fill_paint() else { panic!("missing pattern") };
+                        assert_eq!(pattern, missing_pattern);
                     }
                     checked = true;
                 }
