@@ -376,7 +376,7 @@ fn two_paths_that_lead_to_one_new_file_do_not_both_open_it() {
 
 #[test]
 fn a_hard_link_to_a_file_in_use_is_refused() {
-    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-hard-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-in-use-hard-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (path, hard) = (dir.join("job.plt"), dir.join("hard.plt"));
     std::fs::write(&path, b"").unwrap();
