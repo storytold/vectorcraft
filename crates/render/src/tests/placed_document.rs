@@ -34,7 +34,8 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     }
     let mut d = Document::new(40.0, 20.0);
     d.layers.clear();
-    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let ink = if bytes.starts_with(b"black-plate") { Color::cmyk(0.0, 0.0, 0.0, 1.0) } else { Color::rgb(0.0, 0.0, 1.0) };
+    let blue = Appearance::basic(Paint::solid(ink), Paint::None, 0.0);
     let mut page = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), blue);
     for quality in ["low", "high"] {
         if bytes.starts_with(format!("extrude-{quality}").as_bytes()) {
@@ -335,6 +336,18 @@ fn a_placed_document_draws_exactly_with_its_own_art() {
     let r = render(&d, false);
     assert_eq!(&r.pixel(50, 30)[..3], &[0, 0, 255], "blue inside the box");
     assert_eq!(&r.pixel(95, 95)[..3], &[255, 255, 255], "nothing outside");
+}
+
+#[test]
+fn separations_preview_uses_the_placed_documents_separated_art() {
+    let d = doc_with("separations-black-plate", b"black-plate");
+    let mut renderer = Renderer::new();
+    let cyan = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let mut opts = RenderOptions { background: Some([255; 4]), proof: Some(cyan), color_single_plate: true, ..Default::default() };
+    assert_eq!(renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30), [255; 4]);
+    opts.proof.as_mut().unwrap().separations = Some(vec!["Black".into()]);
+    let [r, g, b, _] = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30);
+    assert!(r < 100 && g < 100 && b < 100, "the art marks the Black plate: {r}, {g}, {b}");
 }
 
 /// Two vector placements of one document filter its effect at their own device pixel phases.

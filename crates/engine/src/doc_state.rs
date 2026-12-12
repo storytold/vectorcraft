@@ -159,6 +159,13 @@ pub struct DocState {
     /// The format Save writes ([`cmd::fileio::SAVE_FORMATS`]): the one the document was opened
     /// from or last saved as.
     pub format: &'static str,
+    /// Sizing chosen when opening an SVG, reused by Save and File → Revert.
+    /// Documents not opened from SVG keep Legacy sizing.
+    pub svg_open_sizing: vectorcraft_svg::ImportSizing,
+    /// The SVG opened from its native editing data.
+    pub svg_open_restored: bool,
+    /// Restored SVG output used physical dimensions, independently of the native ruler units.
+    pub svg_open_physical: bool,
     /// That format's options as last saved (SVG options for SVG, the Save PDF settings for PDF;
     /// empty for native files): Save reuses them and `file.formatOptions` reads them back.
     pub save_options: serde_json::Map<String, Value>,
@@ -609,6 +616,9 @@ impl DocState {
             show_missing_links: false,
             missing_link_markers: None,
             format: "vectorcraft",
+            svg_open_sizing: vectorcraft_svg::ImportSizing::Legacy,
+            svg_open_restored: false,
+            svg_open_physical: false,
             save_options: Default::default(),
             save_artboards: vec![],
             converted: false,
@@ -813,6 +823,29 @@ impl DocState {
         if saved {
             self.mark_saved();
         }
+    }
+    /// Change the dates a save stamps with `f`, which is not an edit: an interaction that has not
+    /// changed the document goes on from the stamped one, so it records no undo step for the dates,
+    /// and the document before counts as having the content of the one now
+    /// ([`DocState::same_content`]).
+    pub(crate) fn stamp_dates(&mut self, f: impl FnOnce(&mut Arc<Document>)) {
+        // A weak pointer, so a document nothing else holds gets its dates without a copy.
+        let before = Arc::downgrade(&self.doc);
+        f(&mut self.doc);
+        if std::ptr::eq(before.as_ptr(), Arc::as_ptr(&self.doc)) {
+            return;
+        }
+        if let Some(it) = &mut self.interaction
+            && std::ptr::eq(Arc::as_ptr(&it.doc), before.as_ptr())
+        {
+            it.doc = self.doc.clone();
+        }
+        self.unsaved_changes.replaced(before, &self.doc);
+    }
+    /// The document an undo step brings back for `start`, a document from before: the saved one
+    /// when a save stamped its dates on `start` without an edit between, else `start`.
+    pub(crate) fn saved_from(&self, start: &Arc<Document>) -> Arc<Document> {
+        if self.unsaved_changes.holds(&self.saved_doc, start) { self.saved_doc.clone() } else { start.clone() }
     }
     /// Keep what interaction `it` (taken from this document) changed, as one undo step.
     pub(crate) fn keep_interaction(&mut self, it: Interaction) {
