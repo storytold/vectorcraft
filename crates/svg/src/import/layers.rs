@@ -159,6 +159,8 @@ impl RootUnits {
 /// Root user units → viewport coordinates, including the root element's own transform.
 /// A transform on a child art group belongs to the artwork, not to root metadata.
 pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree) -> Result<Affine, crate::SvgError> {
+    #[cfg(test)]
+    ROOT_MAPPINGS.set(ROOT_MAPPINGS.get() + 1);
     let root = xml.root_element();
     let viewport = root_viewport(root, tree.size());
     let style = super::prepass::root_geometry_style(xml)?;
@@ -175,7 +177,8 @@ pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree) -> Resu
             probe.push_str(&format!(" {name}=\"{}\"", crate::xml_escape(value)));
         }
     }
-    probe.push_str(&format!(r#" style="{style}"><rect width="1" height="1"/></svg>"#));
+    let prefix = probe;
+    let probe = format!(r#"{prefix} style="{style}"><rect width="1" height="1"/></svg>"#);
     let opt = usvg::Options { dpi: RootUnits::of(root).dpi as f32, font_size: DEFAULT_FONT_SIZE as f32, ..usvg::Options::default() };
     let resolved = usvg::Tree::from_str(&probe, &opt).map_err(|e| crate::SvgError::Parse(e.to_string()))?;
     fn path_mapping(group: &usvg::Group) -> Option<Affine> {
@@ -185,7 +188,42 @@ pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree) -> Resu
             _ => None,
         })
     }
-    Ok(path_mapping(resolved.root()).unwrap_or(viewport))
+    // usvg drops paths under a singular transform. Resolve the effective declaration,
+    // then let two invertible probes recover its origin with the same length conversion.
+    let style_xml = format!(r#"<svg style="{style}"/>"#);
+    let style_xml = roxmltree::Document::parse(&style_xml).map_err(|e| crate::SvgError::Parse(e.to_string()))?;
+    let mut transform = root.attribute("transform");
+    let mut important = false;
+    let mut origin_style = String::new();
+    for declaration in simplecss::DeclarationTokenizer::from(style_xml.root_element().attribute("style").unwrap_or_default()) {
+        if declaration.name == "transform" {
+            // usvg keeps the first important declaration, or the last ordinary one.
+            if !important {
+                transform = Some(declaration.value);
+                important = declaration.important;
+            }
+        } else {
+            // Preserve origin/font declarations, but remove every transform so the probes
+            // can replace even an important one. The decoded values need XML escaping again.
+            let flag = if declaration.important { "!important" } else { "" };
+            origin_style.push_str(&crate::xml_escape(&format!("{}:{}{flag};", declaration.name, declaration.value)));
+        }
+    }
+    let Some(t) = transform.and_then(|v| svgtypes::Transform::from_str(v).ok()) else { return Ok(path_mapping(resolved.root()).unwrap_or(viewport)) };
+    let t = usvg::Transform::from_row(t.a as f32, t.b as f32, t.c as f32, t.d as f32, t.e as f32, t.f as f32);
+    if ![t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].iter().all(|v| v.is_finite()) || f64::from(t.sx) * f64::from(t.sy) != f64::from(t.kx) * f64::from(t.ky) {
+        return Ok(path_mapping(resolved.root()).unwrap_or(viewport));
+    }
+    let mapping = |scale| -> Result<Option<Affine>, crate::SvgError> {
+        let probe = format!(r#"{prefix} style="{origin_style}transform:scale({scale})!important;"><rect width="1" height="1"/></svg>"#);
+        let tree = usvg::Tree::from_str(&probe, &opt).map_err(|e| crate::SvgError::Parse(e.to_string()))?;
+        Ok(path_mapping(tree.root()))
+    };
+    let (Some(identity), Some(doubled)) = (mapping(1)?, mapping(2)?) else { return Ok(viewport) };
+    let [_, _, _, _, x, y] = identity.as_coeffs();
+    let [_, _, _, _, dx, dy] = doubled.as_coeffs();
+    let origin = identity.inverse() * craft_geom::Point::new(2.0 * x - dx, 2.0 * y - dy);
+    Ok(identity * Affine::translate(origin.to_vec2()) * super::convert::aff(t) * Affine::translate(-origin.to_vec2()))
 }
 
 /// Root user units → viewport coordinates. Use the same f32 rectangle validation and
@@ -306,6 +344,15 @@ pub(super) struct SavedGuide {
     locked: bool,
 }
 
+/// Settings must be in SVG or namespace-less metadata, matching usvg's accepted namespaces.
+pub(super) fn settings_element<'a, 'input>(xml: &'a roxmltree::Document<'input>) -> Option<XNode<'a, 'input>> {
+    xml.descendants().find(|n| {
+        n.tag_name().namespace() == Some(crate::EDITING_NS)
+            && n.tag_name().name() == "settings"
+            && n.parent_element().is_some_and(|p| p.tag_name().name() == "metadata" && matches!(p.tag_name().namespace(), None | Some(super::SVG_NS)))
+    })
+}
+
 /// The document units and ruler guides that Preserve Editing (`ExportOptions::preserve_editing`)
 /// kept in a `<vectorcraft:settings>` element of `<metadata>`, the guides' positions taken through
 /// `user` (user units → document points). `None` when the file has no such element. Unknown units
@@ -314,14 +361,9 @@ pub(super) struct SavedGuide {
 /// with a warning. Only the first [`MAX_GUIDES`] valid guides are kept, and a warning in `warnings`
 /// says so when more were left out.
 pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: &mut Vec<String>) -> Option<(Option<Unit>, Vec<SavedGuide>)> {
-    let el = xml.descendants().find(|n| {
-        n.tag_name().namespace() == Some(crate::EDITING_NS)
-            && n.tag_name().name() == "settings"
-            && n.parent_element().is_some_and(|p| p.tag_name().name() == "metadata")
-    })?;
+    let el = settings_element(xml)?;
     let units = el.attribute("units").and_then(Unit::named);
-    let mut skipped_direction = false;
-    let mut valid = el.children().filter(|n| n.tag_name().namespace() == Some(crate::EDITING_NS) && n.tag_name().name() == "guide").filter_map(|g| {
+    let valid = el.children().filter(|n| n.tag_name().namespace() == Some(crate::EDITING_NS) && n.tag_name().name() == "guide").filter_map(|g| {
         let vertical = match g.attribute("orientation")? {
             "vertical" => true,
             "horizontal" => false,
@@ -339,24 +381,39 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
         } else if dy.abs() <= tolerance_y && dx.abs() > tolerance_x {
             false
         } else {
-            skipped_direction = true;
-            return None;
+            return Some(Err(()));
         };
         let p = user * if vertical { craft_geom::Point::new(at, 0.0) } else { craft_geom::Point::new(0.0, at) };
         let vertical = mapped_vertical;
         let pos = if vertical { p.x } else { p.y };
-        pos.is_finite().then(|| SavedGuide {
-            vertical,
-            pos,
-            artboard: g.attribute("artboard") == Some("true"),
-            layer: g.attribute("layer").map(str::to_string),
-            name: g.attribute("name").map(str::to_string),
-            hidden: g.attribute("hidden") == Some("true"),
-            locked: g.attribute("locked") == Some("true"),
-        })
+        pos.is_finite().then_some(Ok((g, vertical, pos)))
     });
-    let guides = valid.by_ref().take(MAX_GUIDES).collect();
-    if valid.next().is_some() {
+    let mut guides = Vec::new();
+    let (mut truncated, mut skipped_direction) = (false, false);
+    for entry in valid {
+        match entry {
+            Err(()) => skipped_direction = true,
+            Ok((g, vertical, pos)) => {
+                if guides.len() == MAX_GUIDES {
+                    truncated = true;
+                } else {
+                    guides.push(SavedGuide {
+                        vertical,
+                        pos,
+                        artboard: g.attribute("artboard") == Some("true"),
+                        layer: g.attribute("layer").map(str::to_string),
+                        name: g.attribute("name").map(str::to_string),
+                        hidden: g.attribute("hidden") == Some("true"),
+                        locked: g.attribute("locked") == Some("true"),
+                    });
+                }
+            }
+        }
+        if truncated && skipped_direction {
+            break;
+        }
+    }
+    if truncated {
         warnings.push(format!("Only the first {MAX_GUIDES} valid ruler guides in the SVG settings were imported; additional guides were left out."));
     }
     if skipped_direction {
@@ -394,6 +451,7 @@ pub(super) fn apply_settings(doc: &mut vectorcraft_doc::Document, (units, guides
 
 #[cfg(test)]
 thread_local! {
+    static ROOT_MAPPINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The layers [`index_layer_names`] and [`attach_guides`] visited on this thread.
     static LAYER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -435,6 +493,25 @@ fn index_layer_names(layers: &[Arc<Node>], ids: &mut HashMap<String, NodeId>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Root geometry is only resolved for metadata that has coordinates to place.
+    #[test]
+    fn root_mapping_is_only_resolved_for_coordinates() {
+        for (metadata, expected) in [
+            ("", 0),
+            (r#"<metadata><vc:settings units="inches"/></metadata>"#, 0),
+            (r#"<app:metadata xmlns:app="urn:example"><vc:settings><vc:guide orientation="vertical" position="1"/></vc:settings></app:metadata>"#, 0),
+            (r#"<metadata><vc:settings><vc:guide orientation="vertical" position="1"/></vc:settings></metadata>"#, 1),
+            (r#"<i:page xmlns:i="http://www.inkscape.org/namespaces/inkscape" width="10" height="10"/>"#, 1),
+        ] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:vc="urn:vectorcraft:editing" width="100" height="100" transform="invalid">{metadata}<rect width="10" height="10"/></svg>"#
+            );
+            ROOT_MAPPINGS.set(0);
+            crate::import::import(&svg, &crate::ImportOptions::default(), super::super::MAX_NODES).unwrap();
+            assert_eq!(ROOT_MAPPINGS.get(), expected, "{metadata}");
+        }
+    }
 
     fn guide(layer: Option<String>, pos: f64) -> SavedGuide {
         SavedGuide { vertical: true, pos, artboard: false, layer, name: None, hidden: false, locked: false }

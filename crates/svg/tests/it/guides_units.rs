@@ -63,12 +63,13 @@ fn units_and_guides_of_the_art_bounds_keep_every_guide() {
     assert!(guides.iter().all(|g| g.artboard.is_none()), "two artboards: no artboard of the file is theirs: {guides:?}");
 
     let mut one = doc();
+    one.remove(one.ruler_guides().into_iter().find(|g| g.artboard == Some(2)).unwrap().id.unwrap()).unwrap();
     one.artboards.truncate(1);
     let back = import(&export(&one, &opts)).unwrap();
     let guides = back.ruler_guides();
-    assert_eq!(guides.len(), 4, "{guides:?}");
+    assert_eq!(guides.len(), 3, "{guides:?}");
     let board = Some(back.artboards[0].id);
-    assert_eq!(guides.iter().filter(|g| g.artboard == board).count(), 2, "{guides:?}");
+    assert_eq!(guides.iter().filter(|g| g.artboard == board).count(), 1, "{guides:?}");
 }
 
 /// The settings are in the root's user space: a transform on a group that holds the art moves
@@ -158,7 +159,6 @@ fn settings_without_art_follow_the_root_transform() {
         (r#"transform="translate(20 10)" display="none""#, 32.0, 25.0),
         (r#"transform="invalid""#, 12.0, 15.0),
         (r#"transform="translate(1e300 0)""#, 12.0, 15.0),
-        (r#"transform="scale(0)""#, 12.0, 15.0),
     ] {
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" {root}>
@@ -227,6 +227,7 @@ fn hidden_root_keeps_the_transform_origin() {
             };
             let shown = import(&svg("inline")).unwrap();
             let hidden = import(&svg("none")).unwrap();
+            assert_eq!(shown.ruler_guides().iter().map(|g| g.vertical).collect::<Vec<_>>(), [true, false]);
             assert_eq!(hidden.ruler_guides(), shown.ruler_guides(), "{origin}, {view_box}");
             assert_eq!(hidden.artboards[0].rect, shown.artboards[0].rect, "{origin}, {view_box}");
         }
@@ -252,7 +253,9 @@ fn root_percentage_origin_precedes_inferred_document_size() {
             }
         });
         let bounds = bounds.unwrap();
-        for (guide, edge) in d.ruler_guides().iter().zip([bounds.x0, bounds.y0]) {
+        let guides = d.ruler_guides();
+        assert_eq!(guides.iter().map(|g| g.vertical).collect::<Vec<_>>(), [true, false]);
+        for (guide, edge) in guides.iter().zip([bounds.x0, bounds.y0]) {
             assert!((guide.pos - edge).abs() < 1e-4, "{size}: {guide:?}, {bounds:?}");
         }
     }
@@ -477,5 +480,226 @@ fn settings_guide_cap_reports_only_actual_truncation_and_keeps_the_node_budget()
         } else {
             assert!(warnings.is_empty(), "no valid guides were discarded: {warnings:?}");
         }
+    }
+}
+
+/// Singular roots retain lines on the surviving axis and report collapsed lines, including CSS origins.
+#[test]
+fn collapsed_root_guides_are_reported() {
+    for transform in ["scale(0 1)", "scale(1 0)", "scale(0)", "matrix(1 1 1 1 0 0)"] {
+        for style in ["", "transform-origin:10px 20px", "transform-origin:10% 20%", "font-size:10px;transform-origin:1em 2em"] {
+            for (viewport, scale) in [("", 1.0), (r#"viewBox="0 0 50 50""#, 2.0)] {
+                for css in [false, true] {
+                    let root = if css {
+                        format!(r#"transform="translate(99 99)" style="transform:{transform};{style}""#)
+                    } else {
+                        format!(r#"transform="{transform}" style="{style}""#)
+                    };
+                    let svg = format!(
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" {viewport} {root}>
+<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12"/><vc:guide orientation="horizontal" position="15"/></vc:settings></metadata></svg>"#
+                    );
+                    let (doc, warnings) = vectorcraft_svg::import_with_report(&svg).unwrap();
+                    let guides = doc.ruler_guides();
+                    let retained = usize::from(transform == "scale(0 1)" || transform == "scale(1 0)");
+                    assert_eq!(guides.len(), retained, "{root}: {guides:?}");
+                    if retained > 0 {
+                        let vertical = transform == "scale(0 1)";
+                        let pos = if style.is_empty() {
+                            0.0
+                        } else if vertical {
+                            10.0
+                        } else {
+                            20.0
+                        };
+                        assert_eq!(guides[0].vertical, vertical);
+                        let mapped_pos = pos * if style.contains('%') { 1.0 } else { scale };
+                        assert!((guides[0].pos - mapped_pos).abs() < 1e-4, "{root}: {guides:?}");
+                    }
+                    assert!(warnings.iter().any(|w| w.contains("root transform")), "{root}: {warnings:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Metadata follows the same first-important / last-normal transform as artwork.
+#[test]
+fn root_guide_transform_important_precedence() {
+    for declarations in [
+        "transform:translate(20 10)!important;transform:scale(0 1)!important",
+        "transform:translate(20 10)!important;transform:scale(0 1)",
+        "transform:scale(0 1);transform:translate(20 10)!important",
+        "transform:scale(0 1);transform:translate(20 10)",
+    ] {
+        for stylesheet in [false, true] {
+            let svg = |declarations| {
+                let (style, sheet) = if stylesheet {
+                    (String::new(), format!("<style>svg {{ {declarations} }}</style>"))
+                } else {
+                    (format!(r#"style="{declarations}""#), String::new())
+                };
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" {style}>{sheet}
+<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12"/><vc:guide orientation="horizontal" position="15"/></vc:settings></metadata>
+<rect x="12" y="15" width="5" height="5"/></svg>"#
+                )
+            };
+            let expected = import(&svg("transform:translate(20 10)")).unwrap();
+            let (actual, warnings) = vectorcraft_svg::import_with_report(&svg(declarations)).unwrap();
+            assert_eq!(expected.ruler_guides().len(), 2);
+            assert_eq!(actual.ruler_guides(), expected.ruler_guides(), "{declarations}, stylesheet={stylesheet}");
+            assert!(!warnings.iter().any(|w| w.contains("root transform")), "{warnings:?}");
+        }
+    }
+}
+
+/// Origin probes replace every existing transform, including important declarations.
+#[test]
+fn collapsed_root_important_transform_keeps_origin() {
+    for transform in ["scale(0 1)", "scale(1 0)"] {
+        for origin in ["10px 20px", "10% 20%", "1em 2em"] {
+            for viewport in ["", r#"viewBox="0 0 50 50""#] {
+                for stylesheet in [false, true] {
+                    let svg = |important| {
+                        let declarations =
+                            format!("transform:{transform}{important};transform:translate(99 99);font-size:10px;transform-origin:{origin}");
+                        let (style, sheet) = if stylesheet {
+                            (String::new(), format!("<style>svg {{ {declarations} }}</style>"))
+                        } else {
+                            (format!(r#"style="{declarations}""#), String::new())
+                        };
+                        format!(
+                            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" {viewport} {style}>{sheet}
+<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12"/><vc:guide orientation="horizontal" position="15"/></vc:settings></metadata></svg>"#
+                        )
+                    };
+                    let expected_svg = svg("").replace("transform:translate(99 99);", "");
+                    let (expected, expected_warnings) = vectorcraft_svg::import_with_report(&expected_svg).unwrap();
+                    let (actual, warnings) = vectorcraft_svg::import_with_report(&svg("!important")).unwrap();
+                    assert_eq!(expected.ruler_guides().len(), 1);
+                    assert_eq!(actual.ruler_guides(), expected.ruler_guides(), "{transform}, {origin}, {viewport}, stylesheet={stylesheet}");
+                    assert_eq!(warnings, expected_warnings);
+                }
+            }
+        }
+    }
+}
+
+/// Foreign metadata cannot shadow SVG metadata, even when it appears first.
+#[test]
+fn foreign_metadata_does_not_shadow_settings() {
+    for (namespace, real) in ["", r#"xmlns="http://www.w3.org/2000/svg""#].into_iter().flat_map(|namespace| {
+        ["", r#"<metadata><vc:settings units="millimeters"><vc:guide orientation="horizontal" position="15"/></vc:settings></metadata>"#]
+            .map(|real| (namespace, real))
+    }) {
+        let svg = format!(
+            r#"<svg {namespace} xmlns:vc="urn:vectorcraft:editing" xmlns:app="urn:example" width="100" height="100">
+<app:metadata><vc:settings units="inches"><vc:guide orientation="vertical" position="12"/></vc:settings></app:metadata>{real}</svg>"#
+        );
+        let doc = import(&svg).unwrap();
+        assert_eq!(doc.units, if real.is_empty() { Unit::Pixels } else { Unit::Millimeters });
+        let guides = doc.ruler_guides();
+        assert_eq!(guides.len(), usize::from(!real.is_empty()));
+        if !real.is_empty() {
+            assert!(!guides[0].vertical && (guides[0].pos - 15.0).abs() < 1e-4);
+        }
+    }
+}
+
+/// Namespace-less SVGs restore settings in the same coordinate space as their artwork.
+#[test]
+fn settings_without_svg_namespace_follow_artwork() {
+    for namespace in ["", r#"xmlns="http://www.w3.org/2000/svg""#] {
+        for metadata in ["metadata", "s:metadata"] {
+            let svg = format!(
+                r#"<svg {namespace} xmlns:s="http://www.w3.org/2000/svg" xmlns:vc="urn:vectorcraft:editing" width="200" height="200" viewBox="0 0 100 100">
+<{metadata}><vc:settings units="millimeters"><vc:guide orientation="vertical" position="12"/><vc:guide orientation="horizontal" position="15"/></vc:settings></{metadata}>
+<rect x="12" y="15" width="10" height="10"/></svg>"#
+            );
+            let doc = import(&svg).unwrap();
+            assert_eq!(doc.units, Unit::Millimeters, "{namespace}, {metadata}");
+            let guides = doc.ruler_guides();
+            assert_eq!(guides.iter().map(|g| g.vertical).collect::<Vec<_>>(), [true, false]);
+            let mut bounds = None;
+            doc.walk(|node| {
+                if node.path_data().is_some() {
+                    bounds = node.geometric_bounds();
+                }
+            });
+            let bounds = bounds.unwrap();
+            for (guide, edge) in guides.iter().zip([bounds.x0, bounds.y0]) {
+                assert!((guide.pos - edge).abs() < 1e-4, "{namespace}, {metadata}: {guides:?}, {bounds:?}");
+            }
+        }
+    }
+}
+
+/// Direction diagnostics must not depend on whether an omitted line comes before or after truncation.
+#[test]
+fn guide_direction_warning_survives_truncation() {
+    for count in [9_999, 10_000, 10_001] {
+        for diagonal in [false, true] {
+            let guides = r#"<vc:guide orientation="vertical" position="12"/>"#.repeat(count);
+            let tail = if diagonal { r#"<vc:guide orientation="horizontal" position="15"/>"# } else { "" };
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" transform="matrix(1 1 0 1 0 0)"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">{guides}{tail}</vc:settings></metadata></svg>"#
+            );
+            let (doc, warnings) = vectorcraft_svg::import_with_report(&svg).unwrap();
+            assert_eq!(doc.ruler_guides().len(), count.min(10_000));
+            assert_eq!(warnings.iter().any(|w| w.contains("root transform")), diagonal, "{warnings:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("additional guides")), count > 10_000, "{warnings:?}");
+        }
+    }
+}
+
+/// The probe must use the same decoded, rewritten CSS as artwork, including XML-sensitive font names.
+#[test]
+fn root_probe_shares_artwork_css_and_escapes_attributes() {
+    for style in [
+        "transform:translate(20px,10px)",
+        "trans&#102;orm:translate(20px,10px)",
+        "transform:translate(50%,10px)",
+        "transform:invalid",
+        "font:12px &quot;A&amp;B&lt;C&quot;;transform:translate(20px,10px)",
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" style="{style}">
+<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12"/><vc:guide orientation="horizontal" position="15"/></vc:settings></metadata><rect x="12" y="15" width="10" height="10"/></svg>"#
+        );
+        let doc = import(&svg).unwrap();
+        let mut bounds = None;
+        doc.walk(|n| {
+            if n.path_data().is_some() {
+                bounds = n.geometric_bounds();
+            }
+        });
+        let bounds = bounds.unwrap();
+        let guides = doc.ruler_guides();
+        assert_eq!(guides.iter().map(|g| g.vertical).collect::<Vec<_>>(), [true, false]);
+        for (guide, edge) in guides.iter().zip([bounds.x0, bounds.y0]) {
+            assert!((guide.pos - edge).abs() < 1e-4, "{style}: {guides:?}, {bounds:?}");
+        }
+    }
+}
+
+/// Quoted font names remain XML data in both inline and stylesheet geometry declarations.
+#[test]
+fn root_probe_escapes_font_names() {
+    for sheet in [false, true] {
+        let style = "font:12px &quot;A&amp;B&lt;C&quot;;transform:translate(20px,10px)";
+        let (attrs, rules) = if sheet {
+            (String::new(), format!("<style>svg:first-child {{{style}}}</style>"))
+        } else {
+            (format!(r#"style="{style}""#), String::new())
+        };
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" {attrs}>{rules}
+<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12"/><vc:guide orientation="horizontal" position="15"/></vc:settings></metadata><rect x="12" y="15" width="10" height="10"/></svg>"#
+        );
+        let doc = import(&svg).unwrap();
+        let guides = doc.ruler_guides();
+        assert_eq!(guides.iter().map(|g| g.vertical).collect::<Vec<_>>(), [true, false]);
+        assert!((guides[0].pos - 32.0).abs() < 1e-4 && (guides[1].pos - 25.0).abs() < 1e-4, "{guides:?}");
     }
 }

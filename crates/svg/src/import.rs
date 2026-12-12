@@ -247,7 +247,9 @@ pub(crate) fn import_finding(
     let mut top = tree.root();
     let mut base = Affine::scale(k) * aff(top.transform());
     // Root metadata uses the root element's mapping, independently of any child art group.
-    let user = Affine::scale(k) * layers::root_mapping(&xml, &tree)?;
+    let needs_mapping = layers::settings_element(&xml).is_some_and(|s| s.children().any(|n| n.has_tag_name((crate::EDITING_NS, "guide"))))
+        || xml.descendants().any(|n| n.has_tag_name((layers::INKSCAPE, "page")));
+    let user = if needs_mapping { Affine::scale(k) * layers::root_mapping(&xml, &tree)? } else { Affine::IDENTITY };
     if let Some(g) = im.wrapper(top) {
         base *= aff(g.transform());
         top = g;

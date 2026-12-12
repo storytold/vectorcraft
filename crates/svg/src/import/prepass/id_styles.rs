@@ -27,9 +27,14 @@ impl simplecss::Element for Element<'_, '_> {
 
 fn append(out: &mut String, declaration: &simplecss::Declaration<'_>, remaining: &mut usize) -> Result<(), SvgError> {
     let transform = if declaration.name == "transform" { css_transform::to_svg(declaration.value) } else { None };
-    let value = transform.as_deref().unwrap_or(declaration.value);
+    let resolved = simplecss::Declaration { value: transform.as_deref().unwrap_or(declaration.value), ..*declaration };
+    append_resolved(out, &resolved, remaining)
+}
+
+/// Copy a declaration already passed through the artwork rewrite, escaping it for XML once.
+fn append_resolved(out: &mut String, declaration: &simplecss::Declaration<'_>, remaining: &mut usize) -> Result<(), SvgError> {
     let important = if declaration.important { "!important" } else { "" };
-    let text = crate::xml_escape(&format!("{}:{value}{important};", declaration.name));
+    let text = crate::xml_escape(&format!("{}:{}{important};", declaration.name, declaration.value));
     *remaining = remaining.checked_sub(text.len()).ok_or_else(|| SvgError::TooBig("expanded SVG styles exceed the import size limit".into()))?;
     out.push_str(&text);
     Ok(())
@@ -52,11 +57,11 @@ pub(in crate::import) fn root_geometry_style(xml: &roxmltree::Document) -> Resul
     let relevant = |name: &str| matches!(name, "transform" | "transform-origin" | "font" | "font-size");
     for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(root))) {
         for declaration in rule.declarations.iter().filter(|d| relevant(d.name)) {
-            append(&mut out, declaration, &mut remaining)?;
+            append_resolved(&mut out, declaration, &mut remaining)?;
         }
     }
     for declaration in simplecss::DeclarationTokenizer::from(root.attribute("style").unwrap_or_default()).filter(|d| relevant(d.name)) {
-        append(&mut out, &declaration, &mut remaining)?;
+        append_resolved(&mut out, &declaration, &mut remaining)?;
     }
     Ok(out)
 }
