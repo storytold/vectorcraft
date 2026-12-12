@@ -668,6 +668,7 @@ impl Component for SelectionDots<'_> {
 // `BezierOverlay::display(...).revision(marks.key)`. `AnchorMarks` sizes the direction handles' ends with the anchors
 // and fills Solid and Large ends with the path's color ([`handle_end_side`], [`handle_end_fill`]), which the overlay at
 // the pinned craft-libs does not; check that the overlay does the same (craft-libs#3870) before going back to it.
+// Halos measure from the painted outer edge: inside square strokes and outside circle strokes.
 
 /// The marks' look, resolved from the theme: the colors and widths `BezierOverlay` paints anchors, handles and
 /// outlines with.

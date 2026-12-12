@@ -1625,8 +1625,8 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Re
         let mut drawn = vec![];
         let mut adjusted = vec![];
         let spots = effects::addons::duotone::swatch_kinds(&st.doc);
-        for n in st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)) {
-            for (n, item) in shown_sources(n, item, stroke).into_iter().filter(|(c, _)| shown(c.id)) {
+        for n in st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id)) {
+            for (n, item) in shown_sources(&st.doc, n, item, stroke).into_iter().filter(|(c, _)| shown(c.id)) {
                 let d = drawn_settings(s, n, item, stroke)?;
                 let paint = super::paint::proxy_paint(n, stroke, item);
                 // Picked mesh points have their own colors instead of an appearance row's paint.
@@ -1719,14 +1719,14 @@ fn picked_opacities(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<f32> {
 }
 
 /// The objects whose fill or stroke the proxy shows for selected object `n`, with the appearance
-/// item each shows: `n` itself when it holds such an item, else every painted object inside it
-/// ([`Session::proxy_source`] shows the first).
-fn shown_sources(n: &Node, item: Option<usize>, stroke: bool) -> Vec<(&Node, Option<usize>)> {
+/// item each shows: `n` itself when it holds such an item, else every painted object inside it, or
+/// the compound a selected member is in ([`Session::proxy_source`] shows the first).
+fn shown_sources<'a>(d: &'a Document, n: &'a Node, item: Option<usize>, stroke: bool) -> Vec<(&'a Node, Option<usize>)> {
     if n.appearance.item_of_kind(item, !stroke).is_some() {
         return vec![(n, item)];
     }
     let mut nodes = vec![];
-    super::paint::painted(n, true, stroke, &mut nodes);
+    super::paint::painted(super::appearance_owner(d, n), true, stroke, &mut nodes);
     nodes.into_iter().map(|c| (c, None)).collect()
 }
 
@@ -1888,8 +1888,13 @@ fn color_below(
     let painted = match picked {
         Some(_) => vec![],
         None => {
-            let nodes = st.selection.subjects().iter().filter_map(|id| st.doc.node(*id));
-            nodes.flat_map(|n| shown_sources(n, item, stroke)).filter(|(c, _)| shown(c.id)).map(|(c, item)| (c.id, item)).collect::<Vec<_>>()
+            let nodes = st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id));
+            let mut painted: Vec<_> =
+                nodes.flat_map(|n| shown_sources(&st.doc, n, item, stroke)).filter(|(c, _)| shown(c.id)).map(|(c, item)| (c.id, item)).collect();
+            // Two selected paths of one compound show the compound's one row: listed once, its rows are hidden once.
+            let mut seen = HashSet::new();
+            painted.retain(|p| seen.insert(*p));
+            painted
         }
     };
     let own = |p: Option<&Part>| matches!(p, Some(Part::Art(_) | Part::Object | Part::Rows));
@@ -1905,7 +1910,8 @@ fn color_below(
     let lost = || "the picked object is not found".to_string();
     match (hide, picked) {
         (None, Some((sp, _))) => art_mut(copy.as_mut(), symbol, &sp.path).ok_or_else(lost)?.visible = false,
-        (None, None) => hidden.extend(ids),
+        // A selected path of a compound is drawn by the compound, which is hidden whole.
+        (None, None) => hidden.extend(ids.iter().map(|id| st.doc.node(*id).map_or(*id, |n| super::appearance_owner(&st.doc, n).id))),
         (Some(Part::Doc(id)), _) => hidden.extend([*id]),
         // The art's root is all the instance draws.
         (Some(Part::Art(path)), Some((sp, _))) if path.is_empty() => hidden.extend([sp.instance]),

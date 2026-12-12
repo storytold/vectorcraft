@@ -72,8 +72,8 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
         "cmyk" => false,
         other => return Err(bad(C, format!("unknown mode `{other}` (mono|cmyk)"))),
     };
-    let color = match p.get("color") {
-        None | Some(Value::Null) => Color::BLACK,
+    let color = match super::given(p, "color") {
+        None => Color::BLACK,
         Some(v) => color_value(v).ok_or_else(|| bad(C, "invalid color"))?,
     };
     let (invert, clip, keep) = (switch_or(p, "invert", false, C)?, switch_or(p, "clip", true, C)?, switch_or(p, "keepOriginal", false, C)?);
