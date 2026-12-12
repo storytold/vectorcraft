@@ -1,5 +1,8 @@
 # Attribution
 
+The [downloaded PDF corpus entries](ASSETS.md#downloaded-pdf-corpus) record the authors, pinned sources
+and licences of the headless PDF import fixtures.
+
 The complete historical asset manifest is [ASSETS.md](ASSETS.md). These hyphenation assets use the MIT option, with the complete copyright and permission notices preserved in each file.
 
 | Asset | Author | Source | SPDX license | Notes |

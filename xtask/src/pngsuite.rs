@@ -1,144 +1,41 @@
-//! Pinned PngSuite files: verify bounded HTTPS downloads before publishing, without extracting archives.
-use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+//! Fetch the original pinned PngSuite inputs and redistribution notices.
+use std::path::Path;
 
-use crate::{root, run, sha256};
+use crate::{corpus_fetch, root};
 
 const SOURCE: &str = "https://raw.githubusercontent.com/lunapaint/pngsuite/8cd768dd0d0063195174d0d01cacbd5a7d1e5605";
 const MANIFEST: &str = include_str!("../pngsuite.sha256");
-const MAX_FILE: u64 = 1024 * 1024;
-const MAX_TOTAL: u64 = 16 * MAX_FILE;
-const MAX_FILES: usize = 256;
 
-#[derive(Debug)]
-struct Entry<'a> {
-    sha: &'a str,
-    bytes: u64,
-    name: &'a str,
-}
-
-fn entries(manifest: &str) -> Result<Vec<Entry<'_>>, String> {
-    let mut result = Vec::new();
-    let mut names = HashSet::new();
-    let mut total = 0u64;
-    for line in manifest.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        let [sha, size, name] = fields.as_slice() else { return Err("invalid PngSuite manifest row".into()) };
-        let png = name.strip_suffix(".png").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
-        if !png && !matches!(*name, "LICENSE" | "PngSuite.README") {
-            return Err(format!("unexpected PngSuite filename: {name}"));
-        }
-        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-            return Err(format!("invalid PngSuite sha256: {name}"));
-        }
-        let bytes = size.parse::<u64>().map_err(|_| format!("invalid PngSuite size: {name}"))?;
-        if bytes == 0 || bytes > MAX_FILE || bytes > MAX_TOTAL.saturating_sub(total) || result.len() >= MAX_FILES || !names.insert(*name) {
-            return Err(format!("PngSuite manifest budget or duplicate filename: {name}"));
-        }
-        total += bytes;
-        result.push(Entry { sha, bytes, name });
-    }
-    if !result.iter().any(|e| e.name.ends_with(".png")) {
+fn entries(manifest: &str) -> Result<Vec<corpus_fetch::Entry<'_>>, String> {
+    let entries = corpus_fetch::entries(manifest, "PngSuite", |name| {
+        name.strip_suffix(".png").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+            || matches!(name, "LICENSE" | "PngSuite.README")
+    })?;
+    if !entries.iter().any(|e| e.name.ends_with(".png")) {
         return Err("PngSuite manifest has no PNG files".into());
     }
-    Ok(result)
+    Ok(entries)
 }
 
-fn verified(path: &Path, entry: &Entry<'_>) -> Result<bool, String> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    if !metadata.file_type().is_file() {
-        return Err(format!("{}: expected a regular corpus file", path.display()));
-    }
-    if metadata.len() != entry.bytes {
-        return Ok(false);
-    }
-    let mut data = Vec::new();
-    File::open(path).and_then(|f| f.take(entry.bytes + 1).read_to_end(&mut data)).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(data.len() as u64 == entry.bytes && sha256::hex(&data) == entry.sha)
-}
-
-struct Download(PathBuf);
-impl Drop for Download {
-    fn drop(&mut self) {
-        // Best-effort removal of our disposable download on success, rejection or network failure.
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn fetch_into(dest: &Path, manifest: &str, mut download: impl FnMut(&str, &Path, u64) -> Result<(), String>) -> Result<usize, String> {
+fn fetch_into(dest: &Path, manifest: &str, download: impl FnMut(&str, &Path, u64) -> Result<(), String>) -> Result<usize, String> {
     let entries = entries(manifest)?;
-    fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    if !fs::symlink_metadata(dest).map_err(|e| e.to_string())?.file_type().is_dir() {
-        return Err("PngSuite destination must be a regular directory".into());
-    }
-    let mut count = 0;
-    for entry in entries {
-        let out = dest.join(entry.name);
-        if !verified(&out, &entry)? {
-            let temporary = dest.join(format!(".{}-{}.download", entry.name, std::process::id()));
-            // Reserve a new regular file, never reuse somebody else's stale download or link.
-            OpenOptions::new().write(true).create_new(true).open(&temporary).map_err(|e| format!("{}: {e}", temporary.display()))?;
-            let temporary = Download(temporary);
-            let folder = if entry.name.ends_with(".png") { "/png" } else { "" };
-            download(&format!("{SOURCE}{folder}/{}", entry.name), &temporary.0, entry.bytes)?;
-            if !verified(&temporary.0, &entry)? {
-                return Err(format!("{}: size or sha256 does not match xtask/pngsuite.sha256", entry.name));
-            }
-            fs::rename(&temporary.0, &out).map_err(|e| format!("publish {}: {e}", out.display()))?;
-        }
-        count += usize::from(entry.name.ends_with(".png"));
-    }
+    let count = entries.iter().filter(|entry| entry.name.ends_with(".png")).count();
+    corpus_fetch::fetch_into(
+        dest,
+        entries,
+        "xtask/pngsuite.sha256",
+        |name| {
+            let folder = if name.ends_with(".png") { "/png" } else { "" };
+            Ok(format!("{SOURCE}{folder}/{name}"))
+        },
+        download,
+    )?;
     Ok(count)
-}
-
-fn supported_curl(version: &str) -> bool {
-    let Some(version) = version.strip_prefix("curl ").and_then(|s| s.split_whitespace().next()) else { return false };
-    let mut parts = version.split('.');
-    let major = parts.next().and_then(|s| s.parse::<u64>().ok());
-    let minor = parts.next().and_then(|s| s.parse::<u64>().ok());
-    matches!((major, minor), (Some(major), Some(minor)) if (major, minor) >= (8, 4))
 }
 
 pub fn fetch() -> Result<(), String> {
     let dest = root().join("corpus/pngsuite");
-    let mut checked_curl = false;
-    let count = fetch_into(&dest, MANIFEST, |url, path, bytes| {
-        if !checked_curl {
-            // Older curl only bounds responses whose length is known before downloading.
-            let version = Command::new("curl").arg("--version").output().map_err(|e| format!("curl --version: {e}"))?;
-            if !version.status.success() || !supported_curl(&String::from_utf8_lossy(&version.stdout)) {
-                return Err("PngSuite downloading requires curl 8.4 or newer to bound unknown-length responses".into());
-            }
-            checked_curl = true;
-        }
-        let mut curl = Command::new("curl");
-        curl.args([
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "60",
-            "--retry",
-            "2",
-            "--max-filesize",
-        ])
-        .arg(bytes.to_string())
-        .arg("-o")
-        .arg(path)
-        .arg(url);
-        run(curl, &format!("curl {url}"))
-    })?;
+    let count = fetch_into(&dest, MANIFEST, corpus_fetch::https_downloader())?;
     println!("PngSuite: {count} PNG files verified in {}", dest.display());
     Ok(())
 }
@@ -146,7 +43,9 @@ pub fn fetch() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{corpus_fetch::supported_curl, sha256};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{fs, path::PathBuf};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     struct Temp(PathBuf);
     impl Temp {
@@ -245,10 +144,11 @@ mod tests {
         for name in ["../test.png", "a/b.png", "a\\b.png", "a:stream.png", "script.exe", "a..png"] {
             assert!(entries(&format!("{sha} 3 {name}\n")).is_err());
         }
-        for m in [format!("{sha} 0 a.png"), format!("{sha} {} a.png", MAX_FILE + 1), format!("{sha} 3 a.png\n{sha} 3 a.png"), "bad 3 a.png".into()] {
+        for m in [format!("{sha} 0 a.png"), format!("{sha} {} a.png", 1024 * 1024 + 1), format!("{sha} 3 a.png\n{sha} 3 a.png"), "bad 3 a.png".into()]
+        {
             assert!(entries(&m).is_err());
         }
-        let m: String = (0..17).map(|i| format!("{sha} {MAX_FILE} a{i}.png\n")).collect();
+        let m: String = (0..17).map(|i| format!("{sha} 1048576 a{i}.png\n")).collect();
         assert!(entries(&m).is_err());
         let m: String = (0..257).map(|i| format!("{sha} 1 a{i}.png\n")).collect();
         assert!(entries(&m).is_err());

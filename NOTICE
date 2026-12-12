@@ -20,6 +20,11 @@ list (author, source, license) is in ASSETS.md.
   (Ubuntu Font Licence 1.0), Hack (MIT), Noto Emoji (SIL Open Font License 1.1) and emoji-icon-font
   (MIT). Their license texts ship with that crate.
 
+The opt-in PDF import corpus fetches the CC0-1.0 documents and MIT invoice example listed under
+`Downloaded PDF corpus` in ASSETS.md. The invoice embeds DejaVu Sans under the Bitstream Vera and
+Arev terms, with DejaVu changes in the public domain. The original invoice and font licence notices
+are in `licenses/pdf-corpus/`.
+
 Rust dependencies (vello_cpu, kurbo, peniko, skrifa, harfrust, usvg, egui, eframe, …) are
 fetched through crates.io under their own permissive licenses (mostly MIT and/or Apache-2.0; also
 BSD, ISC, Zlib, BSL-1.0 and Unicode-3.0).

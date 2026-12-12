@@ -8,11 +8,13 @@ mod assets;
 mod brands;
 mod bundle;
 mod cache_units;
+mod corpus_fetch;
 mod cursors;
 mod doc_tests;
 mod grant_sites;
 mod ico;
 mod layers;
+mod pdf_corpus;
 mod pdf_deps;
 mod pngsuite;
 mod rustc_lock;
@@ -65,10 +67,11 @@ commands:
                   no-bundled-fonts-tests
   shards          list the crates each shard tests; fails when a member is in no shard or in two,
                   or builds with other features in its shard than in the whole workspace
-  corpus [--download | --affinity | --scripts]
+  corpus [--download | --affinity | --scripts | --pdf]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite,
                   --affinity the pinned public Affinity documents into corpus/affinity, --scripts
-                  the pinned public scripts of xtask/script-corpus.txt into corpus/scripts
+                  the pinned public scripts of xtask/script-corpus.txt into corpus/scripts,
+                  --pdf the pinned public PDF documents into corpus/pdf
   bundle          build dist/VectorCraft.app (macOS) with assets/app-icon/vectorcraft.icns
   ico <out.ico> <png>...
                   pack PNGs into a Windows .ico (used by packaging/icons.sh)
@@ -881,7 +884,8 @@ fn cmd_corpus_args(rest: &[&str]) -> Result<(), String> {
         ["--download"] => cmd_corpus(true),
         ["--affinity"] => affinity_corpus::fetch(),
         ["--scripts"] => script_corpus::fetch(),
-        _ => Err(format!("`corpus` takes at most one of --download, --affinity and --scripts, got `{}`\n\n{USAGE}", rest.join(" "))),
+        ["--pdf"] => pdf_corpus::fetch(),
+        _ => Err(format!("`corpus` takes at most one of --download, --affinity, --scripts and --pdf, got `{}`\n\n{USAGE}", rest.join(" "))),
     }
 }
 
@@ -900,6 +904,8 @@ Tests that use a corpus skip cleanly when it is absent.
   corpus/raw/        raw.pixls.us samples, CC0 (optional)
   corpus/affinity/   public Affinity documents (CC0/MIT/Apache-2.0) at pinned commits, sha256
                      verified: oracles for the Affinity reader. Fetch: cargo xtask corpus --affinity
+  corpus/pdf/        public PDFs at pinned revisions, size and SHA-256 verified.
+                     Fetch: cargo xtask corpus --pdf
   corpus/test262/    the ECMAScript conformance suite (BSD-3-Clause) at a pinned commit, sha256
                      verified: the JavaScript parser's and interpreter's ES5 subsets. Fetch and run:
                      cargo xtask test262

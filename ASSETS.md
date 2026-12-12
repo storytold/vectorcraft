@@ -1,5 +1,18 @@
 # Asset attribution
 
+## Downloaded PDF corpus
+
+The files are fetched unchanged from their authors' repositories. The exact lengths and SHA-256
+digests are in [xtask/pdf-corpus.sha256](xtask/pdf-corpus.sha256).
+
+| Asset | Author | Source | License | Notes |
+|---|---|---|---|---|
+| `corpus/pdf/03-clipping.pdf` | Patrick Gundlach | [Inside PDF drawing example](https://github.com/speedata/insidepdf-examples/blob/03b199f8c69a7f1b74b5f27a3f8f8fe63c2c44e5/03-clipping.pdf) | [CC0-1.0](https://github.com/speedata/insidepdf-examples/blob/03b199f8c69a7f1b74b5f27a3f8f8fe63c2c44e5/README.md#license-and-contact) | Published star clipping example with no embedded fonts or images. |
+| `corpus/pdf/invoice.pdf` | Hugo Tanure and invoicegenerator contributors | [invoicegenerator example](https://github.com/hugopl/invoicegenerator/blob/38dd0b664076d6102f135961e4c74e0a578dd833/examples/invoice.pdf) | [MIT](https://github.com/hugopl/invoicegenerator/blob/38dd0b664076d6102f135961e4c74e0a578dd833/LICENSE) | LibHaru output with placeholder billing details and two DejaVu Sans faces embedded from the source project's `fonts/` directory. |
+| DejaVu Sans Book and Bold in `corpus/pdf/invoice.pdf` | Bitstream, DejaVu contributors and Tavmjong Bah | [Files used by invoicegenerator](https://github.com/hugopl/invoicegenerator/tree/38dd0b664076d6102f135961e4c74e0a578dd833/fonts), [DejaVu upstream](https://github.com/dejavu-fonts/dejavu-fonts/blob/version_2_37/LICENSE) | Bitstream-Vera with DejaVu public-domain changes and the Arev notice | PDF-embedded TrueType resources. See [the preserved licence notices](licenses/pdf-corpus/DejaVu.txt). |
+| `corpus/pdf/sample-10-pages.pdf` | TinyToolkit | [Ten-page sample](https://github.com/tinytoolkit-org/pdf-sample-files/blob/4fd733c47ead5446b06372ab910cb78d1c7da55e/out/sample-10-pages.pdf) | [CC0-1.0](https://github.com/tinytoolkit-org/pdf-sample-files/blob/4fd733c47ead5446b06372ab910cb78d1c7da55e/README.md) | Published pdf-lib sample with numbered pages and standard PDF fonts. |
+| `corpus/pdf/world_models.pdf` | Arnaud Fanthomme | [OpenSourceDiagrams export](https://github.com/AFanthomme/OpenSourceDiagrams/blob/4be511243c7d147563a3a8e996cdb5b1026fef19/world_models.pdf) | [CC0-1.0](https://github.com/AFanthomme/OpenSourceDiagrams/blob/4be511243c7d147563a3a8e996cdb5b1026fef19/LICENSE) | Published Inkscape/Cairo vector diagram with outlined labels and no embedded fonts or images. |
+
 ## Generated PDF image tests
 
 | Asset | Author | Source | License | Notes |

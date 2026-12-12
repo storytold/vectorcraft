@@ -350,6 +350,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G8 Hardening at scale
 
+- A small pinned public PDF set exercises clipping, embedded-font outlines, numbered pages, and a
+  vector diagram through the app's headless import path. Fetch and run it using the
+  [PDF import corpus instructions](development.md#pdf-import-corpus).
+
 - **Done (#4569):** bind file-font references to owned document blobs, compare candidate face bytes, and reclaim dead live-face slots. Unused blobs do not consume admission; native/PDF/paste report refused resources. Synthetic text, renderer and native/clipboard regressions added and passing in #4569's CI gate; no gap closed.
 
 - **Done:** PngSuite fetching verifies 175 original PNGs and redistribution notices against a pinned SHA-256/size manifest before publishing; file and total-size budgets, cache verification and no archive extraction (#1729). The real-world corpus and manual QA gaps below remain.
@@ -399,7 +403,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   adds steps. That file now exports in 0.5 s and 520 MB (debug build), and nested blends within the budget draw
   every step as before (#3579). The budget is per blend, not per document: blends whose keys each fill it still add
   up with the file's size, and blends inside a symbol's art don't count toward a blend whose keys show it.
-- **Missing:** a corpus of real-world SVG/PDF/EPS files; more Affinity versions and platforms (51 pinned files
+- **Missing:** broader real-world PDF coverage and a corpus of real-world SVG/EPS files; more Affinity versions and platforms (51 pinned files
   now, including 28 original Affinity 3.2.3 feature probes; large interacting documents and complex typography
   missing); Windows, Linux and browser QA by hand; packaging polish (Homebrew cask #588, Flathub #554).
 - **Impact:** unknown failures on users' files.

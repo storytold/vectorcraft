@@ -501,6 +501,20 @@ lines (with a warning) until it is written with `direction`/`unicode-bidi`; PDF 
 use the laid-out glyphs. No font is bundled for these scripts: the installed fonts' fallback
 covers them (the web build needs a font with that coverage).
 
+## PDF import corpus
+
+Run `cargo xtask corpus --pdf` to fetch the documents into gitignored `corpus/pdf/`. The
+fetcher checks cached files against the pinned lengths and SHA-256 digests in
+[`xtask/pdf-corpus.sha256`](../xtask/pdf-corpus.sha256). It needs curl 8.4 or newer to download
+missing or changed files. See [PDF corpus attribution](../ASSETS.md#downloaded-pdf-corpus) for
+the source revisions and licences.
+
+Set `PDF_CORPUS_REQUIRED=1`, then run
+`cargo test -p vectorcraft-engine --test it pdf_corpus:: -- --nocapture`. The checks open the
+PDFs through the engine and verify clipping, the shape of an outlined embedded glyph, the numbered
+pages on their own artboards, and the visible fill in a published vector diagram. An ordinary test
+run can omit the corpus. Once the corpus directory exists, missing or modified files fail the checks.
+
 ## Verified PngSuite corpus
 
 `cargo xtask corpus --download` fetches the 175 original PngSuite PNGs and their redistribution

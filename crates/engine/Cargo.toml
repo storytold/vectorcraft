@@ -162,5 +162,6 @@ reads = [
     "crates/apischema/src/conformance.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
     "xtask/affinity-corpus.sha256",
+    "xtask/pdf-corpus.sha256",
     "xtask/src/sha256.rs",
 ]

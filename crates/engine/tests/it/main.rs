@@ -35,6 +35,7 @@ mod param_keys;
 mod paste_many;
 mod pasted_clipping_path;
 mod path_fill_hits;
+mod pdf_corpus;
 mod pen_click_after_smooth;
 mod pen_endpoint_picking;
 mod pen_rubber_band;
