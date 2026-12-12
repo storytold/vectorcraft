@@ -530,6 +530,18 @@ pub(in super::super) fn replace_with_pieces(d: &mut Document, cut: &mut Beside, 
     Ok(ids)
 }
 
+/// [`replace_with_pieces`] for the tools that also cut a clip group's clipping path (its first
+/// child): the clipping path keeps the contours of every piece in its own slot, and an empty mask
+/// stays there too, so the clipped art never becomes the mask. Other targets become the pieces.
+pub(in super::super) fn replace_cut_pieces(d: &mut Document, cut: &mut Beside, id: NodeId, pieces: Vec<PathData>) -> Result<Vec<NodeId>> {
+    let clipping_path = d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(|p| p.clips()));
+    if !clipping_path {
+        return replace_with_pieces(d, cut, id, pieces);
+    }
+    set_geometry(d, id, PathData::new(pieces.into_iter().flat_map(|p| p.subpaths).collect()))?;
+    Ok(vec![id])
+}
+
 pub(in super::super) fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }

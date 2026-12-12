@@ -366,7 +366,7 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
                 match &r {
                     Err(e) => app.status(e.clone()),
                     // As a place read off the UI thread shows them ([`crate::placing`]).
-                    Ok(v) => crate::placing::report_warnings(app, crate::placing::warnings(v)),
+                    Ok(v) => crate::placing::Placed::of(app, v).report(app),
                 }
                 r
             }
@@ -374,7 +374,7 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
                 let r = engine(app, "file.place", &p);
                 // A file the user places shows its warnings, as one read off the UI thread does.
                 if let (Read::ForUser { .. }, Ok(v)) = (read, &r) {
-                    crate::placing::report_warnings(app, crate::placing::warnings(v));
+                    crate::placing::Placed::of(app, v).report(app);
                 }
                 r
             }
@@ -440,7 +440,7 @@ fn open_dialog(app: &mut VectorcraftApp, files: Vec<Value>, show: Option<bool>) 
     let units = app.session.active().map(|d| d.doc.units).unwrap_or_default();
     let info = lines(app, &files, units);
     let one_object = app.session.active().is_some_and(|d| d.selection.objects.len() == 1);
-    let linked: Vec<bool> = files.iter().map(|f| is_vectorcraft_file(app, f)).collect();
+    let linked: Vec<bool> = files.iter().map(|f| is_document_file(app, f)).collect();
     let options =
         PlaceOptions { link: app.ui.place_link, template: false, replace: false, show_import_options: show.unwrap_or(app.ui.place_import_options) };
     let replace_enabled = files.len() == 1 && one_object;
@@ -482,13 +482,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Is dialog file entry `file` a VectorCraft document on disk (what Link places as one locked
-/// object), or a PDF, `.ai`, EPS or PostScript file on disk? A DCS file (an EPS file naming its
+/// Is dialog file entry `file` a document Link places as one locked object: a VectorCraft document,
+/// or a PDF, `.ai`, EPS or PostScript file on disk? A DCS file (an EPS file naming its
 /// plates) is placed as a linked image instead. Where the platform reads part of a file, only the
 /// file's start is read; a file longer than that is taken to be at least as long as its binary EPS
 /// header says, and one whose header can't be told from it counts as a document. A file that names
 /// an importer plug-in is none of these, and none of it is read here.
-fn is_vectorcraft_file(app: &VectorcraftApp, file: &Value) -> bool {
+fn is_document_file(app: &VectorcraftApp, file: &Value) -> bool {
     use vectorcraft_engine::cmd::place::{DCS_HEAD_BYTES, head_is_dcs};
     if file.get("importer").is_some() {
         return false;
@@ -754,7 +754,7 @@ pub(crate) fn place_from_cursor(app: &mut VectorcraftApp, p: &Value) {
                     app.status(e);
                 }
             } else if let Ok(r) = engine(app, "file.place", &p) {
-                crate::placing::report_warnings(app, crate::placing::warnings(&r));
+                crate::placing::Placed::of(app, &r).report(app);
             }
         }
     });

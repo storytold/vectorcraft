@@ -1741,6 +1741,42 @@ fn knife_partial_cut_does_nothing() {
     assert_eq!(path(&s, id).anchor_count(), 4);
 }
 
+/// A Knife cut across a clip group's clipping path keeps both pieces in the clipping path, so the
+/// art clipped by either piece stays visible and the clipped art never becomes the mask.
+#[test]
+fn knife_keeps_both_pieces_of_a_clipping_path_in_the_mask() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 300.0, 300.0);
+    s.execute("paint.setFill", &json!({"ids": [art.0], "color": "#0000ff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [art.0], "none": true})).unwrap();
+    let mask = rect(&mut s, 50.0, 50.0, 200.0, 200.0);
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+    let children = |s: &Session| s.doc().unwrap().doc.node(group).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
+    let check = |s: &Session, contours: usize| {
+        assert_eq!(children(s), [mask, art], "the mask stays first and the art stays the art");
+        assert_eq!(path(s, mask).subpaths.len(), contours);
+        let image = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default());
+        for (x, y) in [(100, 150), (200, 150), (60, 60), (240, 240)] {
+            assert_eq!(image.pixel(x, y), [0, 0, 255, 255], "clipped art shows at ({x}, {y})");
+        }
+        for (x, y) in [(20, 150), (280, 150), (150, 20)] {
+            assert_eq!(image.pixel(x, y)[3], 0, "nothing shows outside the mask at ({x}, {y})");
+        }
+    };
+    check(&s, 1);
+    let undo = s.doc().unwrap().history.undo.len();
+    let out = s.execute("path.knife", &json!({"points": [[150, 0], [150, 300]]})).unwrap();
+    assert_eq!(out["ids"], json!([mask.0]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    check(&s, 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    check(&s, 1);
+    s.execute("edit.redo", &json!({})).unwrap();
+    check(&s, 2);
+}
+
 #[test]
 fn eraser_splits_shapes_and_lines() {
     let mut s = session();
