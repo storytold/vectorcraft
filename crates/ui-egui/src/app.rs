@@ -178,6 +178,7 @@ impl VectorcraftApp {
                 pressed_at: None,
                 keys_at: None,
                 host_caps_lock: None,
+                theme_handle_side: None,
                 committed_preview: false,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),
@@ -498,12 +499,17 @@ impl VectorcraftApp {
 
     /// A window's raw input, before egui and the keys read it (the host's `raw_input_hook`).
     pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.raw_input_with_removed_keys(ctx, raw, |_| {});
+    }
+
+    /// Reports the original indices of key events removed from this input.
+    pub fn raw_input_with_removed_keys(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, removed: impl FnMut(usize)) {
         // AppKit consumes the key-down and winit can already have queued its key-up.
         // Poll before the runtime orders the press and release in this frame's input.
         if let Some(menu) = self.services.native_menu.as_mut() {
             menu.poll(ctx);
         }
-        crate::type_editing::keep_layout_text(self, ctx, raw);
+        crate::type_editing::keep_layout_text(self, ctx, raw, removed);
     }
 
     /// What the runtime gets before each frame, from `embed::before_input`: the commands the last
@@ -587,6 +593,7 @@ impl VectorcraftApp {
 
     /// [`Self::tick`]'s work.
     fn tick_frame(&mut self, ctx: &egui::Context) {
+        self.drop_formats_after_direct_editor_copy(ctx);
         self.ticked_pass = Some(ctx.cumulative_pass_nr());
         if ctx.current_pass_index() == 0 {
             self.perf.early_events_ms = 0.0;
@@ -747,6 +754,8 @@ impl VectorcraftApp {
         // A `prefs.reset` run in this frame outside `Self::run` (a script's, say): the pass that follows draws the
         // reset rows.
         prefs_dialog::apply_prefs_resets(self);
+        // Interface state loaded or merged from another window this frame brings its workspace's units.
+        crate::workspaces::sync_units(self);
     }
 
     /// The canvas panel's body: the document tabs, then the canvas (a pane for each document while
@@ -883,7 +892,7 @@ impl VectorcraftApp {
             .screen_mode(Bind::given(given))
             .allow_reveal(!self.ui.presenting())
             .body(|ui, cx, app: &mut VectorcraftApp| {
-                panel_docking::show(app, ui, cx.shell().is_some_and(|shell| shell.panels_hidden()));
+                panel_docking::show(app, ui, cx.shell().as_ref());
                 crate::place::window_files(app, ui);
             });
         // The shell shows the window's dialogs under these words. Temporary: removed once the craft-libs pin includes

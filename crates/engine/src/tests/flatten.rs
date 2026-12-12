@@ -692,6 +692,25 @@ fn flattening_objects_that_share_an_id_removes_both() {
     assert!(matches!(art[0].kind, NodeKind::Group { .. }) && art[0].id != NodeId(a));
 }
 
+/// A blurred fill draws nothing while it is hidden: the see-through art over its object still
+/// flattens to vector regions, and an object its blur would reach when shown is left alone.
+#[test]
+fn a_hidden_blurred_fill_is_not_rasterized_and_reaches_nothing() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 60.0, 60.0, "#ff0000");
+    let b = rect(&mut s, 40.0, 40.0, 60.0, 60.0, "#0000ff");
+    run(&mut s, "transparency.set", json!({"ids": [b], "opacity": 50}));
+    let near = rect(&mut s, 105.0, 10.0, 20.0, 20.0, "#00ff00");
+    run(&mut s, "appearance.addFill", json!({"ids": [b]}));
+    let row = node(&s, b).appearance.items.len() - 1;
+    run(&mut s, "effect.apply", json!({"ids": [b], "item": row, "effect": "blur.gaussian", "params": {"radius": 10}}));
+    run(&mut s, "appearance.setItem", json!({"ids": [b], "index": row, "visible": false}));
+    let (_, vector, rasterized) = flatten(&mut s, json!({"ids": [a, b, near]}));
+    assert_eq!((vector, rasterized), (3, 0));
+    assert!(exists(&s, near), "the opaque object beside it stays");
+}
+
 #[test]
 fn objects_without_transparency_stay_unless_outlined() {
     let _settings = settings_lock();

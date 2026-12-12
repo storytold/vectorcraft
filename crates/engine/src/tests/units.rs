@@ -274,3 +274,48 @@ fn revert_reopens_a_file_without_units_in_the_general_unit() {
     assert_eq!(units(&s), Unit::Millimeters, "as the file opens");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A workspace's units are used in place of the Stroke and Type preferences while set, leave the
+/// preferences and the document's units as they are, and an unset one follows the preference again.
+#[test]
+fn workspace_units_take_the_place_of_the_preferences_while_set() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "unitsType", "value": "Points"})).unwrap();
+    s.unit_overrides.set(Measure::Type, Some("Millimeters")).unwrap();
+    assert_eq!(s.type_unit(), Unit::Millimeters);
+    assert_eq!(s.unit(Measure::Stroke), Unit::Points, "Stroke still follows its preference");
+    assert_eq!(s.prefs.units_type, "points", "the preference is unchanged");
+    s.execute("prefs.set", &json!({"key": "unitsType", "value": "Inches"})).unwrap();
+    assert_eq!(s.type_unit(), Unit::Millimeters, "a preference set meanwhile does not replace the workspace's unit");
+    s.unit_overrides.set(Measure::Type, None).unwrap();
+    assert_eq!(s.type_unit(), Unit::Inches);
+    assert_eq!(units(&s), Unit::Points, "the document's units are untouched");
+}
+
+/// Only the Stroke and Type units can be set, each to a unit their preferences offer: Q is East
+/// Asian Type's alone, General is the document's, and an unknown name is refused, each leaving the
+/// units as they were.
+#[test]
+fn workspace_units_refuse_a_unit_the_preference_does_not_offer() {
+    let mut o = units::UnitOverrides::default();
+    assert!(o.set(Measure::Type, Some("Q")).is_err());
+    assert!(o.set(Measure::Stroke, Some("furlongs")).is_err());
+    assert!(o.set(Measure::General, Some("Millimeters")).is_err());
+    assert!(o.set(Measure::AsianType, Some("Q")).is_err());
+    assert!(o.is_empty());
+    o.set(Measure::Stroke, Some("mm")).unwrap();
+    assert_eq!(o.stroke, Some(Unit::Millimeters));
+}
+
+/// Saved as the preference keys; a saved name that is no unit the preference offers reads as unset.
+#[test]
+fn workspace_units_save_as_preference_keys_and_read_bad_values_as_unset() {
+    let o = units::UnitOverrides { stroke: Some(Unit::FeetInches), type_size: Some(Unit::Millimeters) };
+    let saved = serde_json::to_value(o).unwrap();
+    assert_eq!(saved, json!({"stroke": "feetInches", "type": "millimeters"}));
+    assert_eq!(serde_json::from_value::<units::UnitOverrides>(saved).unwrap(), o);
+    let bad: units::UnitOverrides = serde_json::from_value(json!({"stroke": "furlongs", "type": 3})).unwrap();
+    assert!(bad.is_empty(), "{bad:?}");
+    let q: units::UnitOverrides = serde_json::from_value(json!({"type": "q"})).unwrap();
+    assert!(q.is_empty(), "Q is not a Type unit: {q:?}");
+}

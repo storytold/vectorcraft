@@ -81,6 +81,7 @@ impl<'p> Builder<'p> {
             image_keys: HashMap::new(),
             raster_scales: HashMap::new(),
             cmyk_keys: HashSet::new(),
+            jpeg_keys: HashSet::new(),
             intent_cmyk: None,
             separation_paints: HashMap::new(),
             fill_overprint: (false, 0),
@@ -1090,9 +1091,9 @@ impl<'p> Builder<'p> {
         self.add_image_masked(key, make, xf, None, None);
     }
 
-    /// An image's alpha (its soft mask, stencil mask or colour key, at its own resolution) as a
-    /// greyscale image over the image's `w` × `h` pixels (`transform`): its opacity mask. `None`
-    /// when it masks nothing.
+    /// This returns the image's alpha (its soft mask, stencil mask or color key, at its own resolution)
+    /// as a grayscale image over the image's `w` × `h` pixels (`transform`). `Ok(None)` means the
+    /// decoded alpha is opaque. `Err(())` means the image or mask could not be decoded or stored.
     pub(super) fn alpha_mask(
         &mut self,
         key: u128,
@@ -1100,29 +1101,31 @@ impl<'p> Builder<'p> {
         w: u32,
         h: u32,
         transform: Affine,
-    ) -> Option<OpacityMask> {
+    ) -> Result<Option<OpacityMask>, ()> {
         let mkey = key ^ 0x5_3a5c;
         if self.opaque.contains(&mkey) {
-            return None;
+            return Ok(None);
         }
         let (k, mw, mh) = if let Some(v) = self.image_keys.get(&mkey).cloned() {
             v
         } else {
             let mut alpha = None;
-            r.with_rgba(|_, a| alpha = a, None);
+            r.with_rgba(|_, a| alpha = Some(a), None);
+            let alpha = alpha.ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
             let Some(a) = alpha.filter(|a| a.data.iter().any(|v| *v < 255)) else {
                 self.opaque.insert(mkey);
-                return None;
+                return Ok(None);
             };
-            let raw = craft_image_codecs::Image::from_raw(
+            let png = craft_image_codecs::Image::from_raw(
                 a.width,
                 a.height,
                 craft_image_codecs::ChannelLayout::Gray,
                 craft_image_codecs::SampleType::U8,
                 a.data,
             )
-            .ok()?;
-            let png = super::state::png(&raw)?;
+            .ok()
+            .and_then(|raw| super::state::png(&raw))
+            .ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
             let blob = ImageBlob::new("image/png", png);
             let k = blob.content_key();
             self.images.insert(k.clone(), blob);
@@ -1134,7 +1137,7 @@ impl<'p> Builder<'p> {
             self.id(),
             NodeKind::Image(Box::new(ImageObject { key: k, width: mw, height: mh, xf, link: None, placement: Default::default(), pixels: None })),
         );
-        Some(OpacityMask::new(art, true))
+        Ok(Some(OpacityMask::new(art, true)))
     }
 
     /// An image of key `key` (its blob made by `make` the first time), placed by `xf`, with opacity

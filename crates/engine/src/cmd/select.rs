@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AnchorRef, Document, LockedArtboards, Node, NodeId, NodeKind, Selection};
 use vectorcraft_tools::builder::is_live_paint;
+use vectorcraft_tools::select::opens_for_deselection;
 
 use super::object::can_align;
 use super::panelcmds::artboard_at;
@@ -83,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove from Selection",
             [],
             None,
-            "{id} or {ids: [id…]}: each one leaves the selection; one inside a selected group or compound path (Direct Selection's Shift-click on it) leaves it too, and the rest of that group stays selected: the outermost selected object around it gives way to the objects inside it on the way down, leaving out hidden and locked objects; an id that is neither selected nor inside a selected object is left alone; all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
+            "{id} or {ids: [id…]}: each one leaves the selection; one inside a selected group or compound path (Direct Selection's Shift-click on it) leaves it too, and the rest of that group stays selected: the outermost selected object around it gives way to the objects inside it on the way down, leaving out hidden and locked objects. When one target contains another, the targets are applied in the order given. An id that is neither selected nor inside a selected object is left alone; all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
             has_doc,
             remove
         ),
@@ -111,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Anchors",
             [],
             None,
-            "{items: [{id, anchors}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; a path left with none leaves the selection",
+            "{items: [{id, anchors}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add), openGroups?: bool (true by default; for toggle and subtract)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; a path left with none leaves the selection; a path (or other object) that toggle or subtract changes inside a selected group or compound path starts from all its anchors, unless some of its own are selected: the outermost selected object around it gives way to the objects inside it on the way down, so the rest of the group stays selected. Live objects such as Objects on Path and Live Paint groups stay selected. Set openGroups: false to leave any enclosing group selected",
             has_doc,
             anchors_many
         ),
@@ -584,12 +585,19 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         vec![checked_id(s, value, C)?]
     };
     s.select(|d, sel| {
-        for id in ids {
-            sel.expand_to(d, id);
-            if sel.contains(id) {
-                sel.remove(id);
+        let targets: HashSet<NodeId> = ids.iter().copied().collect();
+        if ids.iter().any(|id| d.ancestry(*id).is_some_and(|chain| chain.iter().any(|a| a != id && targets.contains(a)))) {
+            for id in ids {
+                sel.expand_to(d, id);
+                if sel.contains(id) {
+                    sel.remove(id);
+                }
             }
+            return;
         }
+        sel.expand_to_each(d, ids);
+        let gone: Vec<NodeId> = sel.objects.iter().copied().filter(|o| targets.contains(o)).collect();
+        sel.remove_all(gone);
     })?;
     selection_result(s)
 }
@@ -969,14 +977,15 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
         // A path selected as a whole has every anchor selected: toggle and add start from them all,
         // but only when no partial anchor selection is active and only on a single isolated object.
         // A toggle on a path inside a selected group selects the path itself in the group's place,
-        // beside the group's other objects, and starts from all its anchors. A toggle on a group
+        // beside the group's other objects, and starts from all its anchors, unless some of its own
+        // anchors are already selected: then only the clicked anchors change. A toggle on a group
         // member that is itself selected whole (as an earlier toggle in the group leaves the other
         // members) starts from all its anchors whatever else is selected.
         let toggle = mode == "toggle";
         let inside = toggle && sel.expand_to(d, id);
         let own = sel.contains(id) && sel.partial(id).is_none();
         let in_group = || d.ancestry(id).is_some_and(|c| c.len() >= 2 && d.node(c[c.len() - 2]).is_some_and(|n| !n.is_layer()));
-        let whole = inside || (own && ((sel.anchors.is_empty() && sel.objects.len() <= 1) || (toggle && in_group())));
+        let whole = (inside && sel.partial(id).is_none()) || (own && ((sel.anchors.is_empty() && sel.objects.len() <= 1) || (toggle && in_group())));
         sel.add(id);
         // A segment pick's endpoints aren't selected anchors: start from none of them.
         if sel.segments.remove(&id).is_some() {
@@ -1018,8 +1027,44 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
         None if bool_or(p, "add", false) => "add",
         None => "set",
     };
-    s.select(|d, sel| select_anchor_items(d, sel, items, mode))?;
+    let open = switch_or(p, "openGroups", true, C)? && matches!(mode, "toggle" | "subtract");
+    let guides_locked = s.menu.guides_locked;
+    s.select(|d, sel| {
+        if open {
+            let parts: Vec<NodeId> =
+                items.iter().filter(|(id, refs)| !locked_guide_path(d, *id, guides_locked) && names_part(d, *id, refs)).map(|(id, _)| *id).collect();
+            open_groups(d, sel, &parts);
+        }
+        select_anchor_items(d, sel, items, mode);
+    })?;
     ok()
+}
+
+/// Is `id` a path made into a guide, which cannot be selected or deselected while guides are locked?
+pub(crate) fn locked_guide_path(d: &Document, id: NodeId, guides_locked: bool) -> bool {
+    guides_locked && d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: true, .. }))
+}
+
+/// Before `ids` are deselected: each selected group or compound path around one of them gives way
+/// to the objects inside it ([`Selection::expand_to_each`]). One around it that `ids` lists too
+/// does not, since it is deselected whole. Neither does a live object such as an envelope or a
+/// blend, which would come apart.
+pub(crate) fn open_groups(d: &Document, sel: &mut Selection, ids: &[NodeId]) {
+    let (listed, selected): (HashSet<NodeId>, HashSet<NodeId>) = (ids.iter().copied().collect(), sel.objects.iter().copied().collect());
+    let opens = |id: &NodeId| {
+        let Some(mut around) = d.ancestry(*id) else { return false };
+        around.pop();
+        let Some(top) = around.iter().position(|a| selected.contains(a)) else { return false };
+        around[top..].iter().all(|a| !listed.contains(a) && d.node(*a).is_some_and(opens_for_deselection))
+    };
+    sel.expand_to_each(d, ids.iter().copied().filter(opens));
+}
+
+/// Does an item of `select.anchorsMany` change its object: has it no anchors, or does `refs` name
+/// one of them?
+fn names_part(d: &Document, id: NodeId, refs: &BTreeSet<AnchorRef>) -> bool {
+    let path = d.node(id).and_then(|n| n.path_data());
+    path.is_none_or(|p| p.anchors().next().is_none() || refs.iter().any(|(si, ai)| p.subpaths.get(*si).is_some_and(|sp| *ai < sp.anchors.len())))
 }
 
 /// `select.anchorsMany`'s change to `sel`: each item in order, with the selected objects kept in a
@@ -1037,7 +1082,7 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
         let endpoints = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, "select.anchorsMany").ok());
         let all: BTreeSet<AnchorRef> =
             d.node(id).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, i, _)| (s, i)).collect()).unwrap_or_default();
-        // Anything but a path is selected, toggled or deselected as a whole.
+        // An object without anchors changes selection as a whole.
         if all.is_empty() {
             match mode {
                 "toggle" => members.toggle(sel, id),

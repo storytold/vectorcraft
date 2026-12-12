@@ -1824,13 +1824,14 @@ fn an_expanded_pattern_fill_keeps_its_transparency_and_the_stroke_on_top() {
 #[test]
 fn a_gradient_that_cannot_be_expanded_leaves_the_object_as_it_was() {
     // A freeform gradient on a path of one anchor has no outline to shape a mesh to.
-    let mut s = session();
-    let id = NodeId(run(&mut s, "path.create", json!({"anchors": [{"x": 50, "y": 50}]}))["id"].as_u64().unwrap());
-    run(&mut s, "select.set", json!({"ids": [id.0]}));
-    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "freeform"}}));
-    let before = node(&s, id);
-    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "nothing to expand");
-    assert_eq!(node(&s, id), before);
+    for mut s in [session(), cmyk_session()] {
+        let id = NodeId(run(&mut s, "path.create", json!({"anchors": [{"x": 50, "y": 50}]}))["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "paint.setFill", json!({"gradient": {"kind": "freeform"}, "keepModel": true}));
+        let before = node(&s, id);
+        assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "nothing to expand");
+        assert_eq!(node(&s, id), before);
+    }
 }
 
 #[test]
@@ -1864,6 +1865,25 @@ fn create_gradient_mesh_keeps_the_inks_of_freeform_points() {
     let NodeKind::Mesh(m) = &node(&s, id).kind else { panic!() };
     for p in &m.points {
         assert!(close_inks(inks(p.color), [0.5, 0.2, 0.0, 0.1]), "{:?}", p.color);
+    }
+}
+
+/// In a CMYK document, Create Gradient Mesh mixes freeform points in different models as inks, as
+/// the canvas draws them: cyan and a Gray (black ink) give mesh points of cyan and black ink only,
+/// with both inks in the middle.
+#[test]
+fn create_gradient_mesh_mixes_points_in_different_models_as_inks() {
+    let mut s = cmyk_session();
+    let (cyan, gray) = (json!({"c": 1.0, "m": 0.0, "y": 0.0, "k": 0.0}), json!({"gray": 0.5}));
+    let id = freeform_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), [cyan.clone(), cyan, gray.clone(), gray]);
+    run(&mut s, "object.mesh.create", json!({"rows": 2, "cols": 2}));
+    let NodeKind::Mesh(m) = &node(&s, id).kind else { panic!() };
+    assert!(!m.points.is_empty());
+    let mixed = m.points.iter().map(|p| inks(p.color)).filter(|[c, _, _, k]| *c > 0.05 && *k > 0.05).count();
+    assert!(mixed > 0, "a point between cyan and the Gray carries both inks");
+    for p in &m.points {
+        let [_, m, y, _] = inks(p.color);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "{:?}", p.color);
     }
 }
 
@@ -1928,13 +1948,209 @@ fn a_freeform_gradient_expands_with_the_inks_of_its_points() {
     for c in expanded(&mut s, 1.0) {
         assert!(close_inks(inks(c), [0.5, 0.2, 0.0, 0.1]), "{c:?}");
     }
-    // Points in different models mix in display RGB, stored in a CMYK document as CMYK.
+    // Points in different models in a CMYK document mix as inks, as the canvas draws them: cyan and
+    // a Gray (black ink) give cyan and black ink only.
     let (cyan, gray) = (ink(1.0, 0.0, 0.0, 0.0), json!({"gray": 0.5}));
     let mut s = cmyk_session();
     freeform_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), [cyan.clone(), cyan, gray.clone(), gray]);
     for c in expanded(&mut s, 2.5) {
-        inks(c);
+        let [_, m, y, _] = inks(c);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "{c:?}");
     }
+}
+
+/// Shared RGB and Lab points keep their authoring model, including in a CMYK document.
+#[test]
+fn freeform_points_in_a_shared_model_expand_as_the_canvas_draws_them() {
+    let parts = |c: Color| match c {
+        Color::Rgb { r, g, b } => [r, g, b],
+        Color::Lab { l, a, b } => [l, a, b],
+        c => panic!("an RGB or Lab color expected: {c:?}"),
+    };
+    for cmyk in [false, true] {
+        for (a, b) in [(Color::rgb(0.1, 0.8, 0.9), Color::rgb(0.9, 0.2, 0.1)), (Color::lab(60.0, -30.0, -20.0), Color::lab(45.0, 50.0, 30.0))] {
+            for create in [false, true] {
+                let mut s = if cmyk { cmyk_session() } else { session() };
+                let id = gradient_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), json!({"kind": "freeform"}), false);
+                for (i, color) in [a, a, b, b].into_iter().enumerate() {
+                    run(&mut s, "paint.freeform.setPoint", json!({"index": i, "color": color, "keepModel": true, "stroke": false}));
+                }
+                let before = render(&s);
+                if create {
+                    run(&mut s, "object.mesh.create", json!({"rows": 16, "cols": 16}));
+                } else {
+                    run(&mut s, "object.expand", json!({}));
+                }
+                let result = if create { node(&s, id) } else { selected(&s) };
+                let NodeKind::Mesh(m) = &result.kind else { panic!("a mesh: {:?}", result.kind) };
+                assert!(!m.points.is_empty());
+                for p in &m.points {
+                    assert_eq!(p.color.model(), a.model(), "shared authoring model");
+                    for ((v, a), b) in parts(p.color).into_iter().zip(parts(a)).zip(parts(b)) {
+                        assert!(v >= a.min(b) - 1e-5 && v <= a.max(b) + 1e-5, "a mix between the sources: {:?}", p.color);
+                    }
+                }
+                let diff = mean_diff(&before, &render(&s));
+                assert!(diff < 2.5, "{a:?}, cmyk={cmyk}, create={create}: mean channel difference {diff}");
+            }
+        }
+    }
+}
+
+/// Native models and automatic-point generation are preserved in either document mode.
+#[test]
+fn freeform_sampling_keeps_native_models_and_handles_automatic_points() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint};
+    for mode in [vectorcraft_doc::ColorMode::Rgb, vectorcraft_doc::ColorMode::Cmyk] {
+        let d = vectorcraft_doc::Document::new_with_mode(20.0, 10.0, mode);
+        let bounds = Rect::new(0.0, 0.0, 20.0, 10.0);
+        for c in [Color::rgb(0.2, 0.6, 0.3), Color::lab(60.0, -30.0, 20.0), Color::gray(0.5), Color::cmyk(0.2, 0.4, 0.0, 0.1)] {
+            let mut g = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![]));
+            g.set_freeform(Freeform { points: vec![FreeformPoint::new(Point::ORIGIN, c)], ..Default::default() });
+            let (got, opacity) = cmd::expand::gradient_sampler(&g, bounds, &d)(Point::new(10.0, 5.0));
+            assert_eq!(got, c, "{mode:?}, {c:?}");
+            assert_eq!(opacity, 1.0);
+        }
+        let mut unplaced = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![]));
+        unplaced.set_freeform(Freeform::default());
+        let (color, opacity) = cmd::expand::gradient_sampler(&unplaced, bounds, &d)(Point::ORIGIN);
+        assert_eq!(color.model(), vectorcraft_color::cms::Model::Rgb, "automatic points keep their stops' model");
+        let [r, g, b] = color.to_rgb();
+        assert!(r.is_finite() && g.is_finite() && b.is_finite());
+        assert_eq!(opacity, 1.0, "an unplaced gradient seeds automatic points");
+    }
+}
+
+/// A CMYK document with a selected rectangle filled with a linear gradient through `stops`, RGB
+/// stops kept as RGB.
+fn cmyk_gradient(stops: Value) -> (Session, NodeId) {
+    let mut s = cmyk_session();
+    let id = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 140, "height": 120}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}, "keepModel": true}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    (s, NodeId(id))
+}
+
+fn cyan_to_rgb_red() -> Value {
+    json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": "#ff0000"}])
+}
+
+/// Native stops with an off-center midpoint have an RGB midpoint color on the canvas.
+#[test]
+fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
+    for (a, b) in [(json!({"c": 1, "m": 0, "y": 0, "k": 0}), json!({"c": 0, "m": 0, "y": 0, "k": 1})), (json!({"gray": 0}), json!({"gray": 1}))] {
+        for command in ["objects", "mesh", "create"] {
+            let (mut s, id) = cmyk_gradient(json!([{"offset": 0, "midpoint": 0.3, "color": a}, {"offset": 1, "color": b}]));
+            let before = render(&s);
+            match command {
+                "objects" => {
+                    run(&mut s, "object.expand", json!({"steps": 255}));
+                }
+                "mesh" => {
+                    run(&mut s, "object.expand", json!({"gradient": "mesh"}));
+                }
+                _ => {
+                    run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 16}));
+                }
+            }
+            let diff = mean_diff(&before, &render(&s));
+            let limit = if command == "objects" { 0.5 } else { 1.5 };
+            assert!(diff < limit, "{a}, {command}: mean channel difference {diff}");
+            let result = if command == "create" { node(&s, id) } else { selected(&s) };
+            if command == "objects" {
+                let (_, strips) = clip_parts(&result);
+                assert!(!strips.is_empty());
+                for strip in strips {
+                    inks(fill_color(strip));
+                }
+            } else {
+                let mesh = if command == "create" { &result } else { clip_parts(&result).1[0] };
+                let NodeKind::Mesh(m) = &mesh.kind else { panic!("a mesh: {:?}", mesh.kind) };
+                assert!(!m.points.is_empty());
+                for p in &m.points {
+                    inks(p.color);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gradient_with_rgb_stops_expands_as_its_inks_draw_in_a_cmyk_document() {
+    let (mut s, _) = cmyk_gradient(cyan_to_rgb_red());
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"steps": 255}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 0.5, "the strips draw as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, strips) = clip_parts(&g);
+    for strip in strips {
+        inks(fill_color(strip));
+    }
+}
+
+#[test]
+fn a_cyan_to_gray_gradient_expands_to_a_mesh_as_its_inks_draw_in_a_cmyk_document() {
+    let stops = json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"gray": 0.6}}]);
+    let (mut s, _) = cmyk_gradient(stops);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"gradient": "mesh"}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 1.5, "the mesh draws as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, content) = clip_parts(&g);
+    let NodeKind::Mesh(m) = &content[0].kind else { panic!("a mesh: {:?}", content[0].kind) };
+    for p in &m.points {
+        let [_, m, y, _] = inks(p.color);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "cyan and black ink only: {:?}", p.color);
+    }
+}
+
+#[test]
+fn create_gradient_mesh_takes_a_mixed_gradient_as_its_inks_draw_in_a_cmyk_document() {
+    let (mut s, id) = cmyk_gradient(cyan_to_rgb_red());
+    let before = render(&s);
+    run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 16}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 1.5, "the mesh draws as the gradient did: {diff}");
+    let NodeKind::Mesh(m) = &node(&s, id).kind else { panic!("a mesh: {:?}", node(&s, id).kind) };
+    for p in &m.points {
+        inks(p.color);
+    }
+}
+
+#[test]
+fn a_hue_gradient_of_cmyk_stops_expands_to_inks_in_a_cmyk_document() {
+    let mut s = cmyk_session();
+    let stops = json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"c": 0, "m": 1, "y": 0, "k": 0}}]);
+    gradient_rect(&mut s, Rect::new(20.0, 20.0, 160.0, 140.0), json!({"kind": "linear", "method": "hue-clockwise", "stops": stops}), false);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"steps": 255}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 0.5, "the strips draw as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, strips) = clip_parts(&g);
+    assert_eq!(strips.len(), 255);
+    for strip in strips {
+        inks(fill_color(strip));
+    }
+}
+
+/// In an RGB document the canvas mixes the stops' display colors, and the strips are those mixes,
+/// in display RGB.
+#[test]
+fn a_gradient_with_rgb_stops_expands_to_display_mixes_in_an_rgb_document() {
+    let mut s = session();
+    gradient_rect(&mut s, Rect::new(20.0, 20.0, 160.0, 140.0), json!({"kind": "linear", "stops": cyan_to_rgb_red()}), false);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"steps": 255}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 0.5, "the strips draw as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, strips) = clip_parts(&g);
+    assert_eq!(strips.len(), 255);
+    assert!(strips.iter().all(|n| matches!(fill_color(n), Color::Rgb { .. })), "mixed in display RGB");
 }
 
 #[test]

@@ -135,11 +135,75 @@ fn a_color_panel_recent_chip_reapplies_its_cmyk_inks() {
     assert_ne!(target_now(&app).color(), Some(ink));
 
     let mut panel = Panel::new(app, show);
-    panel.click(&srgba(&ink).to_hex());
+    panel.click("C 25% M 75% Y 50% K 13%");
     assert_eq!(target_now(&panel.app()).color(), Some(ink));
     assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::CmykSliders));
     panel.click(&srgba(&rgb).to_hex());
     assert_eq!(target_now(&panel.app()).color(), Some(rgb));
+}
+
+/// A Lab recent chip sets its own L*a*b* values, also for a color outside sRGB, on selected art's fill and stroke and on
+/// the next object's paint.
+#[test]
+fn a_color_panel_recent_chip_reapplies_its_lab_values() {
+    use crate::tests::panel_harness::Panel;
+
+    let inside = Color::lab(51.0, 20.0, -25.0);
+    let outside = Color::lab(65.0, 90.0, -75.0);
+    for (selected, fill) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("selected: {selected}, fill: {fill}");
+        let mut app = app();
+        if !selected {
+            app.run("select.none", json!({})).unwrap();
+        }
+        app.run("paint.toggleActive", json!({"fill": fill})).unwrap();
+        let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
+        for lab in [inside, outside] {
+            app.run(cmd, json!({"color": color_json(&lab)})).unwrap();
+            assert_eq!(target_now(&app).color(), Some(lab), "{case}");
+        }
+        app.run(cmd, json!({"color": "#22aa55", "keepModel": true})).unwrap();
+        assert_eq!(shown_mode(&app), Some(ColorPanelMode::RgbSliders), "{case}");
+
+        let mut panel = Panel::new(app, show);
+        for lab in [inside, outside] {
+            panel.click(&crate::panels::libraries::own_value(&lab));
+            assert_eq!(target_now(&panel.app()).color(), Some(lab), "{case}");
+            assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::LabSliders), "{case}");
+        }
+    }
+}
+
+/// Each Recent Colors chip of the Color and Swatches panels is named by its color's values in the color's own model, and
+/// hovering it shows them: hex only for an RGB color (#11408).
+#[test]
+fn a_recent_chip_shows_its_color_in_its_own_model() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for (name, show) in [("Color", show as fn(&mut VectorcraftApp, &mut Ui)), ("Swatches", crate::panels::swatches::show)] {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        app.session.recent_colors.clear();
+        let colors = [Color::rgb8(35, 91, 176), Color::Gray { k: 0.4 }, Color::lab(52.0, 70.0, -30.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)];
+        for color in colors {
+            app.run("paint.setFill", json!({"color": color_json(&color), "keepModel": true})).unwrap();
+        }
+        assert_eq!(app.session.recent_colors.iter().copied().rev().collect::<Vec<_>>(), colors, "{name}: the stored colors");
+
+        let mut panel = Panel::new(app, show);
+        for value in ["C 0% M 100% Y 0% K 0%", "K 40%", "L 52 a 70 b -30", "#235bb0"] {
+            panel.frame();
+            assert!(panel.shows_role(value, Role::LIST_BOX_OPTION), "{name}: a chip named {value}");
+            assert!(panel.painted(value).is_empty(), "{name}: {value} is not painted before the chip is hovered");
+            panel.hover(value);
+            panel.advance(2.0);
+            panel.frame();
+            panel.frame();
+            assert!(!panel.painted(value).is_empty(), "{name}: the tooltip shows {value}");
+        }
+    }
 }
 
 /// A gray recent chip clicked in the RGB sliders sets its sRGB and keeps the RGB sliders (#11407).
@@ -159,7 +223,7 @@ fn a_gray_recent_chip_keeps_the_rgb_sliders() {
     assert_eq!(shown_mode(&app), Some(ColorPanelMode::RgbSliders));
 
     let mut panel = Panel::new(app, show);
-    panel.click(&srgba(&gray).to_hex());
+    panel.click("K 40%");
     assert!(matches!(target_now(&panel.app()).color(), Some(Color::Rgb { .. })), "{:?}", target_now(&panel.app()).color());
     assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::RgbSliders));
 }
@@ -658,6 +722,33 @@ fn the_wells_show_a_gradient_and_none_as_the_tools_proxy_does() {
     for well in &wells {
         assert!(color.shows_value(well), "the Color panel shows a well that reads as {well:?}");
     }
+}
+
+/// The panel's Stroke well shows a solid stroke as a ring, as the Tools panel's proxy does: a band
+/// of the stroke's color round an open middle, not a square filled with it.
+#[test]
+fn the_stroke_well_is_a_ring_as_in_the_tools_proxy() {
+    use crate::tests::panel_harness::Panel;
+    let stroke = egui::Color32::from_rgb(0xcc, 0x33, 0x11);
+    let painted = || {
+        let mut app = app();
+        app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+        app.run("paint.setStroke", json!({"color": "#cc3311"})).unwrap();
+        // A recent colour chip would paint the stroke's colour as a filled square too.
+        app.session.recent_colors.clear();
+        app
+    };
+    // How `draw` paints the stroke's color: as a band (a wide outline) and as a filled rectangle.
+    let looks = |draw: fn(&mut VectorcraftApp, &mut Ui)| {
+        let mut panel = Panel::new(painted(), draw);
+        let (shapes, _) = panel.paint_at(1.0);
+        let rects: Vec<_> = shapes.iter().filter_map(|s| if let egui::Shape::Rect(r) = s { Some(r.clone()) } else { None }).collect();
+        let band = rects.iter().any(|r| r.stroke.color == stroke && r.stroke.width > 1.0);
+        let filled = rects.iter().any(|r| r.fill == stroke);
+        (band, filled)
+    };
+    assert_eq!(looks(crate::panels::proxy), (true, false), "the Tools proxy paints the stroke as a ring");
+    assert_eq!(looks(show), (true, false), "the Color panel paints the stroke as a ring, not a filled square");
 }
 
 /// With the Color or the Gradient panel open as a pop-out, each frame at rest runs one pass of the window: no frame

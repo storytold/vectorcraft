@@ -14,7 +14,7 @@ use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
 use vectorcraft_render::Rendered;
 
 use super::super::flatten::{FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting};
-use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param};
+use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
 
 const C: &str = "document.export";
@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export EPS",
         [],
         None,
-        "{path?, level?: 2|3 (default; PostScript language level: 3 writes smooth gradients and masks transparent image pixels out, 2 steps gradients and writes those pixels white), previewFormat?: none|tiffBw|tiffColor (default: a TIFF preview other apps show), transparentPreview?: true (else on white), overprints?: preserve (default; paper white fills and strokes knock out with document.setup discardWhiteOverprint; white linked to a spot swatch that has a color, at a tint above 0%, still overprints)|discard, flattenerPreset?: \"medium\" (default; high, low or a saved preset: flattener.presets.list), flattener?: {the options of object.flattenTransparency over the preset}, embedFonts?: true (type is always written as outlines, so no fonts are needed), includeLinkedFiles?: false (the embedded document keeps linked images whole, not just their previews), thumbnails?: true (a PNG thumbnail in the file), cmykPostScript?: true (RGB documents written in CMYK), compatibleGradients?: false (stepped gradients at level 3 too), selectedOnly?: false, useArtboards?: true (one file per chosen artboard, artboards?/range?, {stem}_{artboard}.eps, the bounding box the artboard; with two or more, also the central file {stem}.eps first: the whole document, the bounding box the visible art; none when no art shows) | false (one file, the bounding box the visible art, y up from the first artboard's bottom-left corner, even when artboards are named; the default when none are named), format?: \"eps\", artboard?: i | artboards?: [i…] | range?: \"1-3, 5\" (the artboards written; naming them without useArtboards works as useArtboards: true)} → {path, bytes, warnings, files?}; no path → {dataBase64, …}. Transparency is flattened with the preset (EPS has none); the native document rides along in comments, for reopening the file as it was. Same as document.export {format: eps}. A key EPS doesn't take, and an unknown key inside flattener, are refused",
+        "{path?, level?: 2|3 (default; PostScript language level: 3 writes smooth gradients and masks transparent image pixels out, 2 steps gradients and writes those pixels white), previewFormat?: none|tiffBw|tiffColor (default: a TIFF preview other apps show), transparentPreview?: true (else on white), overprints?: preserve (default; paper white fills and strokes knock out with document.setup discardWhiteOverprint; white linked to a spot swatch that has a color, at a tint above 0%, still overprints)|discard, flattenerPreset?: \"medium\" (default; high, low or a saved preset: flattener.presets.list), flattener?: {the options of object.flattenTransparency over the preset}, editableEps?: false (include an editing copy for other applications; requires the whole document with one artboard), embedFonts?: true (type is always written as outlines, so no fonts are needed), includeLinkedFiles?: false (the embedded document keeps linked images whole, not just their previews), thumbnails?: true (a PNG thumbnail in the file), cmykPostScript?: true (RGB documents written in CMYK), compatibleGradients?: false (stepped gradients at level 3 too), selectedOnly?: false, useArtboards?: true (one file per chosen artboard, artboards?/range?, {stem}_{artboard}.eps, the bounding box the artboard; with two or more, also the central file {stem}.eps first: the whole document, the bounding box the visible art; none when no art shows) | false (one file, the bounding box the visible art, y up from the first artboard's bottom-left corner, even when artboards are named; the default when none are named), format?: \"eps\", artboard?: i | artboards?: [i…] | range?: \"1-3, 5\" (the artboards written; naming them without useArtboards works as useArtboards: true)} → {path, bytes, warnings, files?}; no path → {dataBase64, …}. Transparency is flattened with the preset (EPS has none); the native document rides along in comments, for reopening the file as it was. Same as document.export {format: eps}. A key EPS doesn't take, and an unknown key inside flattener, are refused",
         has_doc,
         export_eps
     )]
@@ -97,6 +97,12 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
     },
     FormatOption { name: "compatibleGradients", ty: "boolean", default: "false", description: "gradients as stepped fills at level 3 too" },
     FormatOption { name: "selectedOnly", ty: "boolean", default: "false", description: "only the selected objects, in their layers" },
+    FormatOption {
+        name: "editableEps",
+        ty: "boolean",
+        default: "false",
+        description: "include an editing copy for other applications in a whole-document EPS with one artboard",
+    },
 ];
 
 /// The EPS params, as they come (each checked when read).
@@ -127,6 +133,7 @@ struct Settings {
     thumbnails: bool,
     boards: ArtboardPick,
     use_artboards: Option<bool>,
+    editable: bool,
 }
 
 /// An option read by `read`, or an error listing what it may be.
@@ -172,7 +179,36 @@ fn parse(p: &Value) -> Result<Settings> {
         thumbnails: q.thumbnails.unwrap_or(true),
         boards: q.boards,
         use_artboards: q.use_artboards,
+        editable: editable_requested(p, C)?,
     })
+}
+
+fn editable_requested(p: &Value, command: &str) -> Result<bool> {
+    switch_or(p, "editableEps", false, command)
+}
+
+const EDITABLE_SCOPE: &str = "Editable EPS requires the whole document with one artboard";
+
+/// An export that crops the document cannot carry a whole-document editing copy.
+pub fn check_scoped_export(p: &Value, command: &str) -> Result<()> {
+    if editable_requested(p, command)? {
+        return Err(bad(command, EDITABLE_SCOPE));
+    }
+    Ok(())
+}
+
+/// Refuse editing copies of cropped exports before scheduling any file work.
+pub fn check_editable_scope(doc: &Document, p: &Value) -> Result<()> {
+    let set = params(p)?;
+    if editable_requested(p, C)?
+        && (doc.artboards.len() != 1
+            || set.use_artboards == Some(true)
+            || (set.use_artboards != Some(false) && set.boards.resolve(doc.artboards.len()).map_err(|e| bad(C, e))?.is_some())
+            || switch_or(p, "selectedOnly", false, C)?)
+    {
+        return Err(bad(C, EDITABLE_SCOPE));
+    }
+    Ok(())
 }
 
 /// `p` checked (dialogs keep themselves open on an error) and with a saved flattener preset of
@@ -319,6 +355,7 @@ fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     let mut set = parse(p)?;
     // EPS flattens over white and keeps no alpha.
     set.flatten.preserve_alpha = false;
+    check_editable_scope(doc, p)?;
     if saving && bool_or(p, "selectedOnly", false) {
         return Err(bad(C, "EPS Save writes all artwork: use document.export for selected-only EPS"));
     }
@@ -361,6 +398,14 @@ fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();
     for (board, region, origin) in pages {
+        let editable = if set.editable {
+            let options = vectorcraft_eps::AiEditingOptions { title: doc.info_title().to_owned(), created: doc.metadata.created.or(created) };
+            let (editing, warnings) = vectorcraft_eps::eps_editing_data(&doc.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
+            enc.warnings.extend(warnings);
+            Some(editing)
+        } else {
+            None
+        };
         let rect = vectorcraft_eps::preview_rect(region, origin);
         let shown = match set.eps.preview {
             Preview::None => None,
@@ -380,6 +425,7 @@ fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
             title: doc.info_title().to_owned(),
             created,
             native: Some(native(&editing, if whole { None } else { board }, set.include_linked)),
+            editing: editable,
             ..set.eps.clone()
         };
         let out = vectorcraft_eps::export(drawn, &o, preview.as_ref(), thumbnail.as_ref()).map_err(|e| bad(C, e))?;
@@ -407,4 +453,71 @@ pub(super) fn with_flattener<'a>(s: &Session, cmd: &str, p: Cow<'a, Value>) -> R
         Some(q) => Cow::Owned(q),
         None => p,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopening_an_editable_eps_keeps_the_editing_copy_on_save() {
+        let scratch = vectorcraft_testkit::TempDir::new("editable-eps");
+        let path = scratch.join("area.eps").to_string_lossy().into_owned();
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 180, "height": 120})).unwrap();
+        session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 60})).unwrap();
+        session.execute("file.saveAs", &json!({"path": path, "options": {"editableEps": true, "previewFormat": "none"}})).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(vectorcraft_eps::has_editable_eps_data(&bytes));
+        let crlf = String::from_utf8(bytes).unwrap().replace('\n', "\r\n");
+        std::fs::write(&path, crlf).unwrap();
+
+        let mut session = Session::new();
+        let opened = session.execute("document.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened["restored"], true);
+        session.execute("shape.rectangle", &json!({"x": 110, "y": 10, "width": 40, "height": 60})).unwrap();
+        session.execute("document.save", &json!({})).unwrap();
+        assert!(vectorcraft_eps::has_editable_eps_data(&std::fs::read(&path).unwrap()));
+    }
+
+    #[test]
+    fn editable_eps_refuses_scoped_exports_before_writing() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 180, "height": 120})).unwrap();
+        session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 60})).unwrap();
+        let whole = json!({"format": "eps", "editableEps": true, "previewFormat": "none", "thumbnails": false});
+        let mut explicit_whole = whole.clone();
+        explicit_whole["useArtboards"] = json!(false);
+        explicit_whole["artboard"] = json!(0);
+        let output = session.execute("document.export", &explicit_whole).unwrap();
+        let bytes = vectorcraft_format::base64_decode(output["dataBase64"].as_str().unwrap()).unwrap();
+        let (drawing, _) = vectorcraft_eps::sections(&bytes).unwrap();
+        assert!(drawing.windows(b"%AI9_PrivateDataBegin".len()).any(|part| part == b"%AI9_PrivateDataBegin"));
+
+        for (command, option, value) in [
+            ("document.export", "selectedOnly", json!(true)),
+            ("document.export", "useArtboards", json!(true)),
+            ("document.export", "artboard", json!(0)),
+            ("document.serialize", "range", json!("all")),
+            ("document.exportSelection", "editableEps", json!(true)),
+        ] {
+            let mut params = whole.clone();
+            params[option] = value;
+            let error = session.execute(command, &params).unwrap_err();
+            assert!(error.to_string().contains(EDITABLE_SCOPE), "{command} with {option}: {error}");
+        }
+        let mut malformed = whole.clone();
+        malformed["editableEps"] = json!("yes");
+        assert!(session.execute("document.export", &malformed).is_err());
+        let mut ordinary = whole.clone();
+        ordinary["editableEps"] = json!(false);
+        ordinary["useArtboards"] = json!(true);
+        assert!(session.execute("document.export", &ordinary).is_ok());
+        let screens = json!({"formats": [{"format": "eps", "editableEps": true}]});
+        let error = session.execute("document.exportForScreens", &screens).unwrap_err();
+        assert!(error.to_string().contains(EDITABLE_SCOPE), "{error}");
+        session.execute("artboard.new", &json!({"name": "Second"})).unwrap();
+        let error = session.execute("document.export", &whole).unwrap_err();
+        assert!(error.to_string().contains(EDITABLE_SCOPE), "{error}");
+    }
 }
