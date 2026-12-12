@@ -424,6 +424,57 @@ fn a_canceled_paste_clears_a_failed_copy_after_reading_changed_text() {
     assert_eq!(app.written_clipboard_text().as_deref(), Some("old text"));
 }
 
+/// Canceling a completed read discards its art but keeps its clipboard observation, even before
+/// poll caches it. Unchanged or unreadable text and a newer Copy keep their failed-write record.
+#[test]
+fn canceling_a_completed_paste_keeps_clipboard_invalidation() {
+    for cached in [false, true] {
+        for newer_copy in [false, true] {
+            // Changed text with art, changed text followed by a failed read, unchanged text, and
+            // a read that fails before it can observe text.
+            for outcome in 0..4 {
+                let mut app = app(true);
+                app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
+                app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+                app.run("edit.copy", json!({})).unwrap();
+                let saved = app.field_paste_text();
+                assert_ne!(saved.as_deref(), Some("old text"));
+                app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+                    let mut reads = 0;
+                    Some(Box::new(move |_| {
+                        reads += 1;
+                        match (outcome, reads) {
+                            (3, _) | (1, 2..) => Err("clipboard read failed".into()),
+                            (2, _) => Ok(Some(Flavor::text("old text"))),
+                            _ => Ok(Some(Flavor::text("different text"))),
+                        }
+                    }))
+                }));
+                crate::menus::invoke(&mut app, "edit.paste", json!({}));
+                assert_eq!(app.placing.pending.len(), 1);
+                wait(&mut app);
+                if cached {
+                    let question = crate::tests::picks::show_question(&mut app);
+                    poll(&mut app);
+                    assert!(app.placing.pending[0].ready.is_some());
+                    crate::tests::picks::close_shown(&mut app, question);
+                }
+                if newer_copy {
+                    app.run("edit.copy", json!({})).unwrap();
+                    assert_eq!(app.field_paste_text(), saved);
+                }
+                let before = state(&app);
+                assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+                assert!(app.placing.pending.is_empty());
+                poll(&mut app);
+                assert!(state(&app) == before, "canceling pastes nothing and records no undo step");
+                let expected = if outcome < 2 && !newer_copy { Some("old text".to_owned()) } else { saved };
+                assert_eq!(app.field_paste_text(), expected, "cached={cached}, newer_copy={newer_copy}, outcome={outcome}");
+            }
+        }
+    }
+}
+
 /// A Paste the user gives decodes another app's bitmap off the UI thread: a BMP as
 /// `clipboard.importImage` reads it, and a bitmap the host converts to PNG (Windows'
 /// device-independent bitmap, Linux's image) converted there too. Until then the document is
@@ -2693,6 +2744,31 @@ fn canceling_drops_a_waiting_paste() {
     let after = state(&app);
     assert!(after.0 == before.0, "nothing is pasted");
     assert_eq!(after.2, before.2, "no undo step");
+}
+
+/// Canceling an unfinished or disconnected read never waits for it and does not apply its paste.
+#[test]
+fn canceling_a_paste_without_a_result_leaves_the_document_unchanged() {
+    for disconnected in [false, true] {
+        let mut app = paste_during_a_press();
+        wait(&mut app);
+        let (tx, done) = channel();
+        app.placing.pending[0].done = done;
+        let tx = if disconnected {
+            drop(tx);
+            None
+        } else {
+            Some(tx)
+        };
+        let before = state(&app);
+        assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+        assert!(app.placing.pending.is_empty() && app.placing.chains.is_empty());
+        if let Some(tx) = tx {
+            assert!(tx.send(Err("read failed after cancellation".into())).is_err());
+        }
+        poll(&mut app);
+        assert!(state(&app) == before, "disconnected={disconnected}: no paste or undo step");
+    }
 }
 
 /// A paste canceled behind one that waits on its Swatch Conflict question leaves their chain, and the question's

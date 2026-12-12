@@ -581,15 +581,20 @@ fn clear_status(app: &mut VectorcraftApp, p: &Pending) {
     }
 }
 
-/// Place files read off the UI thread in their document, which becomes the active one again, as
-/// [`crate::place::run`] and [`crate::place::queue`] place files read at once; an error shows in
-/// the status bar as it does then.
-fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
-    if let Ok(Read::Paste(paste)) = &r
+/// A completed clipboard read can invalidate a failed Copy even when its paste is canceled.
+fn forget_unwritten(app: &mut VectorcraftApp, r: &Result<Read, String>) {
+    if let Ok(Read::Paste(paste)) = r
         && paste.forget_unwritten
     {
         app.clipboard_publishing.forget_unwritten(paste.copied);
     }
+}
+
+/// Place files read off the UI thread in their document, which becomes the active one again, as
+/// [`crate::place::run`] and [`crate::place::queue`] place files read at once; an error shows in
+/// the status bar as it does then.
+fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
+    forget_unwritten(app, &r);
     let Some(i) = app.session.documents().iter().position(|st| st.uid == p.doc) else {
         let name = &p.name;
         if p.paste {
@@ -1049,8 +1054,12 @@ pub(crate) fn confirm_swatch_paste(
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     let pending = std::mem::take(&mut app.placing.pending);
     let cancelled = pending.len();
-    for p in pending {
+    for mut p in pending {
         p.token.cancel();
+        // Later entries may have finished without poll caching their result yet.
+        if let Some(r) = p.ready.take().or_else(|| p.done.try_recv().ok()) {
+            forget_unwritten(app, &r);
+        }
         if let Some(back) = &p.select_on_failure
             && app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts)
         {
