@@ -107,7 +107,7 @@ fn a_heavy_documents_overlays_come_with_the_workers_frame() {
     app.run("shape.rectangle", json!({"x": 140, "y": 40, "width": 60, "height": 60})).unwrap();
     app.run("effect.apply", fx).unwrap();
     assert_eq!(drawn(&mut app, &ctx).len(), 1, "the frame shown is from before the second rectangle");
-    let job = jobs.try_iter().last().expect("the new frame went to the worker");
+    let job = jobs.try_recv().expect("the new frame went to the worker");
     let frame = crate::render_worker::render(&mut vectorcraft_render::Renderer::new(), &mut None, job);
     done.send(crate::render_worker::Done { ms: 50.0, ..frame }).unwrap();
     assert_eq!(drawn(&mut app, &ctx).len(), 2, "the worker's frame, with both");

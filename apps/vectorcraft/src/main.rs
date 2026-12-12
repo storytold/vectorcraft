@@ -70,6 +70,8 @@ mod tablet;
 mod window_frame;
 mod windows_alt_codes;
 #[cfg(windows)]
+mod windows_clipboard;
+#[cfg(windows)]
 mod windows_cores;
 #[cfg(windows)]
 mod windows_display_size;
@@ -89,7 +91,7 @@ use craft::settings::SharedSettings;
 use craft::ui::InstallSpec;
 use craft::ui::shell::embed;
 use craft::window::Prefix;
-use craft::window::policy::{TitleBarPref, decide_for};
+use craft::window::policy::decide_for;
 use craft::window::restore::Store;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
@@ -122,26 +124,69 @@ fn restore_main_window(
     legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>,
     wayland: bool,
 ) {
-    use craft::behavior::placement::{Defaults, Placement, place};
-    use winit::dpi::{LogicalSize, PhysicalPosition};
+    use winit::dpi::LogicalSize;
 
     let home = home_monitor(window, monitors);
+    let plan = restore_plan(window.scale_factor() as f32, monitors, home, store, legacy, wayland, craft::host::target::Os::current());
+    if let Some(position) = plan.position {
+        window.set_outer_position(position);
+    }
+    let [width, height] = plan.size;
+    let _ = window.request_inner_size(LogicalSize::new(width, height));
+    if plan.maximized {
+        window.set_maximized(true);
+    }
+}
+
+/// What [`restore_main_window`] does to the opened window, in this order: move it to `position` when one is known,
+/// give it `size` in points, then maximize it when `maximized` is set.
+#[derive(Debug)]
+struct RestorePlan {
+    position: Option<winit::dpi::Position>,
+    size: [f32; 2],
+    maximized: bool,
+}
+
+/// The main window's saved placement, else the one an earlier version saved (`legacy`, read at the window's `scale`),
+/// else the defaults, fitted to `monitors` with `home` as the display the window opened on. The position is in the
+/// space the window system on `os` moves windows in.
+fn restore_plan(
+    scale: f32,
+    monitors: &[craft::behavior::Monitor],
+    home: Option<usize>,
+    store: &Store,
+    legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>,
+    wayland: bool,
+    os: craft::host::target::Os,
+) -> RestorePlan {
+    use craft::behavior::placement::{Defaults, Placement, place};
+
     let defaults = Defaults::new(DEFAULT_SIZE, MIN_SIZE).with_no_position(wayland);
     let saved = store.get(craft::window::restore::MAIN).or_else(|| {
         let old = legacy?;
-        let mut placement = Placement::new(old.size, window.scale_factor() as f32);
+        let mut placement = Placement::new(old.size, scale);
         placement.position_px = old.pos;
         placement.maximized = old.maximized;
         placement.repaired()
     });
     let placement = place(saved.as_ref(), monitors, home, &defaults);
-    if let Some([x, y]) = placement.position_px {
-        window.set_outer_position(PhysicalPosition::new(x, y));
-    }
-    let [width, height] = placement.normal.size;
-    let _ = window.request_inner_size(LogicalSize::new(width, height));
-    if placement.maximized {
-        window.set_maximized(true);
+    RestorePlan { position: outer_position(&placement, os), size: placement.normal.size, maximized: placement.maximized }
+}
+
+/// The saved outer top-left corner of `placement` in the space the window system on `os` moves windows in: desktop
+/// points on macOS, desktop pixels elsewhere. `None` when no position is saved, or when the framework gives the
+/// position in a space this version does not know, which is logged.
+fn outer_position(placement: &craft::behavior::placement::Placement, os: craft::host::target::Os) -> Option<winit::dpi::Position> {
+    use craft::behavior::placement::OuterPosition;
+    use winit::dpi::{LogicalPosition, PhysicalPosition};
+
+    match placement.outer_position(os)? {
+        OuterPosition::Points([x, y]) => Some(LogicalPosition::new(x, y).into()),
+        OuterPosition::Pixels([x, y]) => Some(PhysicalPosition::new(x, y).into()),
+        other => {
+            log::warn!("the saved window position {other:?} is in a space this version cannot move windows in");
+            None
+        }
     }
 }
 
@@ -185,7 +230,7 @@ fn adapter_summary(info: &eframe::wgpu::AdapterInfo) -> String {
 }
 
 /// The window's options: the app draws the title bar when `custom_titlebar`, else the desktop does.
-fn native_options(custom_titlebar: bool) -> eframe::NativeOptions {
+fn native_options(custom_titlebar: bool, windows: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(vectorcraft_ui_egui::os_window::name())
@@ -201,6 +246,7 @@ fn native_options(custom_titlebar: bool) -> eframe::NativeOptions {
         // A nightly keeps its own window state in its private profile; a stable build lets eframe
         // keep it where it always did.
         persistence_path: nightly_window_state(),
+        clipboard_shortcuts: !windows,
         ..Default::default()
     }
 }
@@ -231,6 +277,8 @@ struct App {
     app: VectorcraftApp,
     /// The preferences, written through [`prefs::save_tick`] and on exit.
     settings: SharedSettings<AppSettings>,
+    /// Reports preferences that can't be saved.
+    unsaved: prefs::Unsaved,
     /// The file service the host's `Files` is, kept for the folders its picks chose.
     files: Arc<FileService>,
     /// Shows the native dialogs the file service was asked for.
@@ -623,6 +671,22 @@ fn finish_pending_update(nightly: bool) {
     }
 }
 
+/// macOS: queues the files an earlier start was asked to open before it started this one on
+/// another renderer. Returns the error when they could not be read, for the window to report.
+#[cfg(all(target_os = "macos", feature = "wgpu"))]
+fn queue_open_handoff() -> Option<String> {
+    match gpu::take_open_handoff() {
+        Ok(paths) => {
+            open_documents::queue(paths);
+            None
+        }
+        Err(e) => {
+            log::warn!("the files the earlier start was asked to open could not be read ({e}): they won't open");
+            Some(e)
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
     // A copy of this program started with `--dwg-worker` alone converts one DWG drawing and exits,
     // before the launch profile, the logger or any window.
@@ -730,6 +794,7 @@ fn main() -> std::process::ExitCode {
     if settings_report.has_problems() {
         log::warn!("the preferences were not read as saved: {settings_report:?}");
     }
+    let unsaved = prefs::Unsaved::new(&settings_report);
     // An engine preference the window's start reads before the app exists.
     let engine_pref = |key: &str| settings.lock().get().ui.engine_prefs.get(key).cloned();
     #[cfg(feature = "wgpu")]
@@ -779,20 +844,24 @@ fn main() -> std::process::ExitCode {
     let forced_to_x11 = opens_through_xwayland(engine_pref("linuxDisplayServer").as_ref().and_then(serde_json::Value::as_str));
     #[cfg(not(target_os = "linux"))]
     let forced_to_x11 = false;
-    // A window forced onto XWayland runs on X11, whose window manager draws the frame: the
-    // framework decides the frame for that backend, from the platform, `VECTORCRAFT_TITLEBAR` and
-    // Preferences › User Interface › System Title Bar.
+    // A window forced onto XWayland runs on X11. Resolve the frame for that backend, the saved
+    // title bar options and `VECTORCRAFT_TITLEBAR` before creating the window.
     let shell_info = desktop_shell_info(Backend::from_env(), forced_to_x11);
     // On Wayland with no cursor theme and no cursor-shape protocol, the system pointer stays and no
     // tool cursor is painted beside it (#2450, #5311, #11557).
     let wayland = shell_info.backend == Backend::Wayland;
     let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing, cursor_theme::compositor_draws_shapes);
     let shell_info = shell_info.caps(caps);
-    let titlebar_pref =
-        if engine_pref("systemTitleBar").and_then(|v| v.as_bool()).unwrap_or(false) { TitleBarPref::System } else { TitleBarPref::Integrated };
-    let decision = decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, titlebar_pref);
+    let (decision, desktop_keeps_frame) = window_frame::startup_titlebar(
+        shell_info.backend,
+        cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")),
+        engine_pref,
+        |key| std::env::var(key).ok(),
+        |pref| decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, pref),
+    );
+    let titlebar_from_env = decision.overridden.is_some();
     let custom_titlebar = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
-    let options = native_options(custom_titlebar);
+    let options = native_options(custom_titlebar, cfg!(windows));
     #[cfg(target_os = "linux")]
     let options = {
         let mut options = options;
@@ -825,10 +894,8 @@ fn main() -> std::process::ExitCode {
     // window, so eframe's windows are recorded as it makes and drops them (`quit_windows`).
     #[cfg(target_os = "linux")]
     let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(quit_windows::Hooks)), ..options };
-    // Floating panels and dialogs that draw their own title bar stay borderless on Windows, as the
-    // main window does (`window_frame`, #10797).
-    #[cfg(all(windows, feature = "wgpu"))]
-    let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(window_frame::Hooks)), ..options };
+    #[cfg(windows)]
+    let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(windows_clipboard::Hooks::default())), ..options };
     #[cfg(feature = "wgpu")]
     let options = {
         let mut options = options;
@@ -893,16 +960,7 @@ fn main() -> std::process::ExitCode {
     open_documents::install();
     // Those an earlier start was asked to open before it started this one on another renderer.
     #[cfg(all(target_os = "macos", feature = "wgpu"))]
-    let handoff_error = match gpu::take_open_handoff() {
-        Ok(paths) => {
-            open_documents::queue(paths);
-            None
-        }
-        Err(e) => {
-            log::warn!("the files the earlier start was asked to open could not be read ({e}): they won't open");
-            Some(e)
-        }
-    };
+    let handoff_error = queue_open_handoff();
     #[cfg(feature = "wgpu")]
     let created = startup.clone();
     // For the hang report (`hang_watch`).
@@ -982,8 +1040,15 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_script_data(&mut session);
                 let mut app = VectorcraftApp::new(session, services);
                 load_prefs(&mut app, &settings);
+                app.titlebar_from_env = titlebar_from_env;
+                app.desktop_keeps_frame = desktop_keeps_frame;
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
+                #[cfg(windows)]
+                ctx.add_plugin(host_services::WindowsClipboardRouting::default());
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
+                #[cfg(windows)]
+                host_services::install_clipboard_focus(ctx);
+                window_frame::install_caption_layout(ctx, |key| std::env::var(key).ok());
                 egui_extras::install_image_loaders(ctx);
                 host.clone().install(ctx);
                 app.host = Arc::new(host);
@@ -1186,6 +1251,7 @@ fn main() -> std::process::ExitCode {
                 Ok(Box::new(App {
                     app,
                     settings,
+                    unsaved,
                     files,
                     file_panels,
                     replace_lang: None,

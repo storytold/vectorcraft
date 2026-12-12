@@ -2,7 +2,7 @@
 //! or CMYK screens, Invert, Clip to Art and Keep Original, previewed live on the canvas; OK keeps
 //! the preview as one undo step (`object.vectorHalftone`).
 //!
-//! Fields: `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`, `keepOriginal` (the
+//! Fields: `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`, `screening`, `minDot`, `keepOriginal` (the
 //! command's parameters). The live effect's dialog shows the same rows but Keep Original
 //! ([`screen_params`]).
 
@@ -12,6 +12,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, 
 use craft::ui::runtime::env::{Label, UnitKind};
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Value, json};
+use vectorcraft_effects::addons::halftone::{MIN_DOT_DEFAULT, MIN_DOT_RANGE};
 
 use super::form::{fields_of, json_of};
 use super::host::{HeldOptions, open_held_with};
@@ -33,19 +34,27 @@ pub(crate) struct Open {
 
 /// The dialog's fields as it opens: the command's defaults.
 pub fn fields() -> Value {
-    json!({"style": "custom", "shape": "circle", "frequency": 20, "angle": 45, "mode": "mono", "color": "#000000", "invert": false, "clip": true, "keepOriginal": false})
+    json!({"style": "custom", "shape": "circle", "frequency": 20, "angle": 45, "mode": "mono", "color": "#000000", "invert": false, "clip": true, "screening": "am", "minDot": MIN_DOT_DEFAULT, "keepOriginal": false})
 }
 
-/// The Style picker's choices: their ids and labels.
-const STYLES: [(&str, &str); 5] =
-    [("custom", "Custom"), ("grid", "Grid"), ("gridAngle", "Grid Angle"), ("gridDots", "Grid Dots"), ("gridDotsAngle", "Grid Dots Angle")];
+/// The Style picker's choices, their ids and labels: Custom, then the effect's named styles
+/// ([`vectorcraft_effects::addons::halftone::STYLES`]) in their order.
+fn styles() -> Vec<(&'static str, &'static str)> {
+    std::iter::once(("custom", "Custom")).chain(vectorcraft_effects::addons::halftone::STYLES.iter().map(|&(id, label, ..)| (id, label))).collect()
+}
 
-/// Spells a stored `style` as the picker's id, matched in any letter case as the effect reads it,
-/// so the picker shows it selected and the choice ids stay the ones the dialog accepts.
-pub(crate) fn canonical_style(values: &mut serde_json::Map<String, Value>) {
-    let Some(stored) = values.get("style").and_then(Value::as_str) else { return };
-    if let Some((id, _)) = STYLES.iter().find(|(id, _)| id.eq_ignore_ascii_case(stored)) {
-        values.insert("style".into(), json!(id));
+/// The Screening picker's choices, their ids and labels.
+const SCREENINGS: [(&str, &str); 2] = [("am", "AM"), ("hybrid", "Hybrid")];
+
+/// Spells a stored `style` and `screening` as their pickers' ids, matched in any letter case as
+/// the effect reads them, so the pickers show them selected, the rows that depend on them show,
+/// and the choice ids stay the ones the dialog accepts.
+pub(crate) fn canonical_choices(values: &mut serde_json::Map<String, Value>) {
+    for (key, ids) in [("style", styles().into_iter().map(|(id, _)| id).collect::<Vec<_>>()), ("screening", SCREENINGS.map(|(id, _)| id).to_vec())] {
+        let Some(stored) = values.get(key).and_then(Value::as_str) else { continue };
+        if let Some(id) = ids.into_iter().find(|id| id.eq_ignore_ascii_case(stored)) {
+            values.insert(key.into(), json!(id));
+        }
     }
 }
 
@@ -68,8 +77,9 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
         ("line", "Line"),
         ("euclidean", "Euclidean"),
         ("elliptical", "Elliptical"),
+        ("merging", "Merging"),
     ];
-    let styles = STYLES;
+    let styles = styles();
     let custom = !named_style(fields);
     let mut rows = vec![Param::new("style", tl!("Style"), ParamKind::choice(options(&styles), Some("custom".into())))];
     if custom {
@@ -89,6 +99,17 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
     }
     rows.push(Param::new("invert", tl!("Invert"), ParamKind::bool(false)));
     rows.push(Param::new("clip", tl!("Clip to Art"), ParamKind::bool(true)));
+    rows.push(Param::new("screening", tl!("Screening"), ParamKind::choice(options(&SCREENINGS), Some("am".into()))));
+    rows.push(
+        Param::new(
+            "minDot",
+            tl!("Minimum Dot"),
+            ParamKind::range(*MIN_DOT_RANGE.start(), *MIN_DOT_RANGE.end(), MIN_DOT_DEFAULT, SliderScale::Linear),
+        )
+        .decimals(0)
+        .unit(UnitKind::Percent)
+        .visible_when("screening", "hybrid"),
+    );
     if !live {
         rows.push(Param::new("keepOriginal", tl!("Keep Original"), ParamKind::bool(false)));
     }
@@ -322,7 +343,7 @@ mod tests {
     /// A named style sends no Shape or Angle, so the style's own apply; Custom sends both.
     #[test]
     fn a_named_style_hides_shape_and_angle() {
-        for (style, shown) in [("custom", true), ("gridDots", false)] {
+        for (style, shown) in [("custom", true), ("gridDots", false), ("gridSquaresAngle", false)] {
             let mut values = fields();
             values["style"] = json!(style);
             let rows = screen_params(false, &DialogFields::new());
@@ -335,17 +356,17 @@ mod tests {
 
     #[test]
     fn style_picker_selects_stored_styles_in_any_case() {
-        for (style, label) in [("GRIDDOTS", "Grid Dots"), ("CUSTOM", "Custom")] {
+        for (style, label) in [("GRIDDOTS", "Grid Dots"), ("CUSTOM", "Custom"), ("gridchainsangle", "Grid Chains Angle")] {
             let mut values = fields();
             values["style"] = json!(style);
             let mut values = values.as_object().unwrap().clone();
-            canonical_style(&mut values);
+            canonical_choices(&mut values);
             let f = fields_of(&screen_params(false, &DialogFields::new()), &values);
             let rows = screen_params(false, &f);
             let row = rows.iter().find(|p| p.key == "style").unwrap();
             let ParamKind::Choice { options, .. } = &row.kind else { panic!("Style is not a choice") };
             let ids: Vec<&str> = options.iter().map(|(id, _)| id.as_str()).collect();
-            assert_eq!(ids, STYLES.map(|(id, _)| id), "{style}: the choice ids stay as the dialog accepts them");
+            assert_eq!(ids, styles().iter().map(|(id, _)| *id).collect::<Vec<_>>(), "{style}: the choice ids stay as the dialog accepts them");
             let selected = options.iter().find(|(id, _)| Some(id.as_str()) == f.text("style"));
             assert_eq!(selected.map(|(_, label)| label.as_str()), Some(label), "{style}");
         }
@@ -414,6 +435,37 @@ mod tests {
         panel.app().run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
         assert!(!panel.app().session.in_interaction(), "the later edit does not run inside an interaction");
         assert_eq!(undo_steps(&panel), undo + 1, "the later edit is one undo step of its own");
+    }
+
+    /// Screening shows in both dialogs, Minimum Dot only with Hybrid, and OK sends both to the
+    /// command.
+    #[test]
+    fn minimum_dot_shows_with_hybrid_screening() {
+        for (screening, min_dot_shown) in [("am", false), ("hybrid", true)] {
+            let mut values = fields();
+            values["screening"] = json!(screening);
+            values["minDot"] = json!(15);
+            let f = fields_of(&screen_params(false, &DialogFields::new()), values.as_object().unwrap());
+            for live in [false, true] {
+                let rows = screen_params(live, &f);
+                assert!(rows.iter().any(|p| p.key == "screening"), "{screening}, live={live}");
+                let min_dot = rows.iter().find(|p| p.key == "minDot").expect("a Minimum Dot row");
+                assert_eq!(min_dot.visible(&f), min_dot_shown, "{screening}, live={live}");
+            }
+            let sent = command_params(&f);
+            assert_eq!(sent.get("screening"), Some(&json!(screening)));
+            if min_dot_shown {
+                assert_eq!(sent.get("minDot").and_then(Value::as_f64), Some(15.0));
+            }
+        }
+        // A stored screening in another letter case, which the effect takes, selects its choice
+        // and shows Minimum Dot.
+        let mut values = fields().as_object().unwrap().clone();
+        values.insert("screening".into(), json!("HYBRID"));
+        canonical_choices(&mut values);
+        let f = fields_of(&screen_params(true, &DialogFields::new()), &values);
+        assert_eq!(f.text("screening"), Some("hybrid"));
+        assert!(screen_params(true, &f).iter().any(|p| p.key == "minDot" && p.visible(&f)));
     }
 
     /// With Preview off, OK after File > Revert is refused and leaves the restored drawing as it is.

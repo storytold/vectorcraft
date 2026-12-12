@@ -20,6 +20,8 @@ struct Harness {
     /// The node with key focus in the last frame's accessibility update.
     focus: Option<egui::accesskit::NodeId>,
     shapes: Vec<egui::epaint::ClippedShape>,
+    /// The window each frame is drawn in.
+    screen: Rect,
 }
 
 impl Harness {
@@ -29,14 +31,14 @@ impl Harness {
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         let ctx = crate::testing::ui_context();
         ctx.enable_accesskit();
-        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new() };
+        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new(), screen: SCREEN };
         h.frames(3);
         h
     }
 
     fn frame(&mut self, events: Vec<Event>) {
         self.time += 0.05;
-        let input = egui::RawInput { time: Some(self.time), events, screen_rect: Some(SCREEN), ..Default::default() };
+        let input = egui::RawInput { time: Some(self.time), events, screen_rect: Some(self.screen), ..Default::default() };
         self.run(input);
     }
 
@@ -255,6 +257,38 @@ fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column()
     let before = count(&h);
     h.drag(canvas.center(), canvas.center() + vec2(60.0, 40.0));
     assert_eq!(count(&h), before + 1);
+}
+
+/// In a window too short for every icon, the icon column scrolls: the Variables icon at its foot comes into the
+/// window and opens its panel.
+#[test]
+fn the_icon_column_scrolls_its_last_icon_into_a_short_window() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(960.0, 600.0));
+    h.frames(3);
+    // An icon clipped away keeps an accessibility node with an empty rectangle.
+    let hidden = h.icon("variables");
+    assert!(hidden.is_none_or(|icon| icon.height() <= 0.0), "the Variables icon starts out of sight: {hidden:?}");
+    let first = h.icon("color").expect("the icon column is drawn");
+    let wheel = Event::MouseWheel {
+        unit: craft::egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -200.0),
+        phase: craft::egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: craft::egui::MouseWheelSource::Unknown,
+    };
+    h.frame(vec![Event::PointerMoved(first.center())]);
+    for _ in 0..12 {
+        h.frame(vec![wheel.clone()]);
+    }
+    h.frames(3);
+    let variables = h.icon("variables").expect("the Variables icon is drawn after scrolling");
+    assert!(
+        variables.height() >= first.height() - 1.0 && h.screen.contains_rect(variables),
+        "scrolling brings the whole Variables icon into the window: {variables:?}"
+    );
+    h.click(variables.center());
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("variables"), "the scrolled icon opens its panel");
 }
 
 /// The floating window holding `panel`, by its panels.
@@ -762,6 +796,49 @@ fn window_menu_panels_without_a_place_open_in_their_icon_group_or_float() {
     assert!(h.tab("openType").is_some());
 }
 
+/// The rect and the clip rect of the first text painted in the last frame that `matches`.
+fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Rect)> {
+    crate::tests_labels::painted_shapes(&h.shapes).into_iter().find_map(|(shape, transform, clip)| match shape {
+        egui::Shape::Text(t) if matches(t.galley.text()) => Some((transform * t.galley.rect.translate(t.pos.to_vec2()), clip)),
+        _ => None,
+    })
+}
+
+/// The Tabs, Character, Paragraph and Links flyouts are tall enough for their empty states. In German, whose messages
+/// wrap onto more lines than the English ones, at the default flyout width and at a narrow one, every line of the
+/// message shows inside the flyout, and the Links message ends above the Link Information section.
+#[test]
+fn an_empty_state_flyout_shows_its_whole_message() {
+    for width in [None, Some(259.0)] {
+        for (panel, needle) in [("tabs", "Tabstopps"), ("character", "Zeichenattribute"), ("paragraph", "Absatzattribute"), ("links", "Platzieren")] {
+            let mut h = Harness::new();
+            h.app.session.prefs.interface_language = "de".into();
+            let mut layout = h.layout();
+            for p in ["tabs", "links"] {
+                let _ = layout.apply(Action::close(p.into()));
+            }
+            let columns = end_dock_mut(&mut layout).expect("the end dock");
+            let column = columns.iter_mut().find(|c| c.iconic).expect("the icon column");
+            for p in ["tabs", "links"] {
+                column.groups.push(Group::new(vec![p.to_string()], 0));
+            }
+            for group in &mut column.groups {
+                group.flyout_width = width;
+            }
+            h.set_layout(layout);
+            h.frames(3);
+            h.app.ui.open_panel = Some(panel.to_string());
+            h.frames(8);
+            let (message, clip) = painted_text(&h, |text| text.contains(needle)).unwrap_or_else(|| panic!("{panel}: the message is painted"));
+            assert!(message.bottom() <= clip.bottom() + 0.5, "{panel} at {width:?}: the message {message:?} is cut off at {clip:?}");
+            if panel == "links" {
+                let (info, _) = painted_text(&h, |text| text == "Verknüpfungsinformationen").expect("the Link Information heading is painted");
+                assert!(message.bottom() <= info.top(), "links at {width:?}: the message {message:?} runs into the heading {info:?}");
+            }
+        }
+    }
+}
+
 /// The tab in front of the docked group that holds `panel`.
 fn front_of_group(layout: &Layout<String>, panel: &str) -> Option<String> {
     dock_columns(layout).into_iter().flat_map(|c| &c.groups).find(|g| g.panels.iter().any(|p| p == panel)).and_then(|g| g.active_panel()).cloned()
@@ -822,6 +899,25 @@ fn independently_reopened_tab_is_not_restored_by_the_group_key() {
 }
 
 #[test]
+fn new_window_panel_cascade_keeps_the_baseline_size_constraints() {
+    let mut h = Harness::new();
+    let mut space = command_space(&h.app);
+    space.area = Rect::from_min_size(pos2(100.0, 80.0), vec2(240.0, 300.0));
+    h.app.dock_rt.space = Some(space);
+    h.app.run("window.panel", json!({"panel": "separations", "toggle": true})).unwrap();
+    assert!(floating_window(&h.layout(), "separations").is_some());
+
+    let space = command_space(&h.app);
+    let preferred = space.size_of(&DragUnit::Panel("imageTrace".to_owned()), None);
+    assert!(preferred.x > space.area.width() && preferred.y > space.area.height());
+    let baseline = space.place(preferred);
+    h.app.run("window.panel", json!({"panel": "imageTrace", "toggle": true})).unwrap();
+    let trace = floating_window(&h.layout(), "imageTrace").unwrap().rect;
+    assert_eq!(trace.size(), baseline.size(), "cascading keeps the size constrained by the original placement");
+    assert!(space.area.contains_rect(trace), "the new window stays inside the float area: {trace:?} in {:?}", space.area);
+}
+
+#[test]
 fn new_window_panels_cascade_and_reopened_panels_keep_their_positions() {
     let mut h = Harness::new();
     let show = |h: &mut Harness, panel: &str| {
@@ -830,7 +926,7 @@ fn new_window_panels_cascade_and_reopened_panels_keep_their_positions() {
     };
     let trace = show(&mut h, "imageTrace");
     let preview = show(&mut h, "separations");
-    assert_ne!(trace.min, preview.min, "the second panel must leave the first title bar visible");
+    assert!(!preview.contains(trace.min), "the second panel must leave the first title bar visible: {trace:?} under {preview:?}");
 
     h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 180, "y": 100})).unwrap();
     let moved = floating_window(&h.layout(), "imageTrace").unwrap().rect;
@@ -979,6 +1075,40 @@ fn tab_strip_buttons_are_named_by_their_labels() {
     assert!(buttons.contains(&"Cycle Display Sizes"), "{buttons:?}");
     let ids: Vec<&&str> = buttons.iter().filter(|l| !l.contains(' ') && l.contains('.') && l.starts_with(|c: char| c.is_ascii_lowercase())).collect();
     assert!(ids.is_empty(), "buttons named by a command id: {ids:?}");
+}
+
+/// F7 opens the Layers flyout with the key focus on a control of the panel, not in its search field, so a second F7
+/// still closes it.
+#[test]
+fn a_key_opened_flyout_leaves_its_search_field_unfocused() {
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    assert!(in_iconic_column(&h.layout(), "layers"));
+    h.f7();
+    h.frames(2);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "F7 opens the Layers flyout");
+    let focused = h.focused_node().map(|node| (node.role(), node.label()));
+    assert_eq!(focused, Some((egui::accesskit::Role::Button, Some("Filter"))), "the control after the search field takes the focus");
+    h.f7();
+    assert_eq!(h.app.ui.open_panel, None, "a second F7 closes the flyout");
+}
+
+/// A click on the icon of a panel with display sizes opens its flyout with the key focus in the panel's body, not on
+/// the Cycle Display Sizes button at the start of the group's tab strip.
+#[test]
+fn an_icon_flyout_opens_with_the_focus_off_cycle_display_sizes() {
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    assert!(in_iconic_column(&h.layout(), "transform"));
+    let icon = h.icon("transform").expect("the Transform icon");
+    h.click(icon.center());
+    h.frames(2);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "the icon opens its flyout");
+    assert!(h.node_named("Cycle Display Sizes").is_some(), "the flyout's tab strip shows Cycle Display Sizes");
+    let focused = h.focused_node().map(|node| (node.role(), node.label()));
+    assert_eq!(focused, Some((egui::accesskit::Role::CheckBox, Some("Scale Corners"))), "the first enabled control of the body takes the focus");
 }
 
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
@@ -1160,6 +1290,40 @@ fn a_docked_column_is_never_narrower_than_the_panel_minimum() {
     h.set_layout(layout);
     h.frames(3);
     assert!(body_width(&h, "Properties") >= PANEL_MIN_WIDTH - 0.5, "saved 100 pt wide: {}", body_width(&h, "Properties"));
+}
+
+/// The flyout of a panel taller than the room above the help bar paints nothing over the bar: the window at 150% of a
+/// 1440 by 900 screen, where the Gradient panel reaches the foot of the dock.
+#[test]
+fn a_flyout_at_the_foot_of_the_dock_paints_nothing_over_the_help_bar() {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+    let frames = |h: &mut Harness| {
+        for _ in 0..4 {
+            h.time += 0.5;
+            h.run(egui::RawInput { time: Some(h.time), screen_rect: Some(screen), ..Default::default() });
+        }
+    };
+    for panel in ["gradient", "swatches"] {
+        let mut h = Harness::new();
+        h.app.ui.help_bar = true;
+        frames(&mut h);
+        let bar = h.nodes.iter().find(|(_, n)| n.label() == Some("Help Bar")).and_then(|(_, n)| n.bounds()).expect("the help bar shows");
+        let bar = Rect::from_min_max(pos2(bar.x0 as f32, bar.y0 as f32), pos2(bar.x1 as f32, bar.y1 as f32));
+        // What the frame paints inside the bar, clear of its edges.
+        let over_bar = |h: &Harness| -> Vec<Rect> {
+            crate::tests_labels::painted_shapes(&h.shapes)
+                .into_iter()
+                .map(|(shape, transform, clip)| (transform * shape.visual_bounding_rect()).intersect(clip).intersect(bar.shrink(1.0)))
+                .filter(|shown| shown.is_positive())
+                .collect()
+        };
+        let closed = over_bar(&h);
+        assert!(!closed.is_empty(), "{panel}: the help bar paints its text");
+        h.app.ui.open_panel = Some(panel.to_owned());
+        frames(&mut h);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some(panel), "the flyout is open");
+        assert_eq!(over_bar(&h), closed, "{panel}: the flyout paints nothing over the help bar {bar:?}");
+    }
 }
 
 /// The opaque rects the last frame painted inside `cell`.
@@ -1523,6 +1687,45 @@ fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
     h.frames(2);
     assert!(!popover_open(&h), "a press away closes the popover");
     assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
+}
+
+/// In an icon-column flyout short of room, a tab whose name does not fit ends its name in an ellipsis inside the tab,
+/// and hovering it shows the whole name.
+#[test]
+fn a_cut_flyout_tab_name_ends_in_an_ellipsis_and_shows_whole_on_hover() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    const NAME: &str = "Transform";
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    // A fourth tab leaves the Transform, Align and Pathfinder flyout short of room.
+    app.run("window.panel.dock", json!({"panel": "navigator", "onto": "align"})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    window.room(SCREEN.size());
+    window.app().ui.open_panel = Some("align".to_owned());
+    for _ in 0..3 {
+        window.frame();
+    }
+    let tab = window.rect_role(NAME, Role::TAB);
+    let (shapes, _) = window.paint_at(1.0);
+    let shown: Vec<String> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Text(text) if tab.expand(0.5).contains_rect(text.visual_bounding_rect()) => Some(text.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        shown.iter().any(|text| text.strip_suffix('\u{2026}').is_some_and(|kept| !kept.is_empty() && NAME.starts_with(kept))),
+        "the {NAME} tab {tab:?} shows the start of its name and an ellipsis: {shown:?}"
+    );
+    let before = window.painted(NAME).len();
+    window.frame_with(vec![Event::PointerMoved(tab.center())]);
+    window.advance(craft::ui::contract::tooltip::DELAY);
+    window.frame();
+    window.frame();
+    let after = window.painted(NAME);
+    assert_eq!(after.len(), before + 1, "hovering the tab shows its whole name once more: {after:?}");
 }
 
 /// A Stroke link click in a pass egui discards still opens Stroke Options. The click is not
