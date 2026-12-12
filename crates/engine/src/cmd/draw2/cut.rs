@@ -49,8 +49,8 @@ pub(in super::super) fn components(pd: &PathData) -> Vec<PathData> {
     groups.into_iter().map(PathData::new).collect()
 }
 
-/// How many even steps in t [`cut_subpath`] samples `c` at, so that neighboring samples are at most
-/// `step` pt apart (at least 24, at most 4096), and whether the most fell short of that.
+/// The even steps in t needed for neighboring samples to be at most `step` pt apart, clamped
+/// to 24 through 4096, and whether that upper limit prevents meeting the requested spacing.
 fn sample_count(c: CubicBez, step: f64) -> (usize, bool) {
     const K: usize = 24;
     const MAX_SAMPLES: usize = 4096;
@@ -108,8 +108,8 @@ fn outline_edges(area: &BezPath, tolerance: f64) -> Vec<Line> {
 }
 
 /// The pieces of `sp` where `remove(point)` is false. `None` when nothing is removed. Each segment
-/// is sampled at least every `step` pt (and at least 24 times), so a removed stretch at least
-/// `step` long is found, and also at the parameters `extra` gives for it.
+/// uses 24 through 4096 even samples, aiming for spacing no greater than `step` pt, plus the
+/// parameters supplied by `extra`.
 fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &dyn Fn(CubicBez) -> Vec<f64>) -> Option<Vec<SubPath>> {
     let nseg = sp.segment_count();
     if nseg == 0 {
@@ -211,16 +211,16 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
     Some(out)
 }
 
-/// Erase from an outline path (open or closed) where `remove` holds, sampling each segment at least
-/// every `step` pt (`f64::INFINITY` for the fixed sampling). Returns the new geometry per output
+/// Erase from an outline path (open or closed) where `remove` holds, aiming to sample every `step`
+/// pt with 24 through 4096 steps (`f64::INFINITY` for 24). Returns the new geometry per output
 /// object (one object per piece when the path had a single subpath), or None if unchanged.
 pub(in super::super) fn erase_outline(pd: &PathData, step: f64, remove: &dyn Fn(Point) -> bool) -> Option<Vec<PathData>> {
     erase_outline_at(pd, step, remove, &|_| vec![])
 }
 
-/// [`erase_outline`] for a `remove` that holds inside the area `edges` outline: a segment too long
-/// to be sampled every `step` pt is also sampled where it crosses the outline and halfway between
-/// those crossings, so a stretch inside the area is found however long the segment is.
+/// [`erase_outline`] for a predicate that changes at the boundary described by `edges`, whether
+/// removing inside or outside it. Segments exceeding the sampling limit also use crossings and
+/// their midpoints. Curved boundaries are approximated by the caller's flattened edges.
 pub(in super::super) fn erase_outline_within(pd: &PathData, step: f64, remove: &dyn Fn(Point) -> bool, edges: &[Line]) -> Option<Vec<PathData>> {
     erase_outline_at(pd, step, remove, &|c| if sample_count(c, step).1 { crossings(c, edges) } else { vec![] })
 }
@@ -393,7 +393,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     let pressure = if vary[2].0 == Variation::Pressure { size_profile(p, &samples, C)? } else { None };
     let pts: Vec<Point> = samples.into_iter().map(|s| s.pt).collect();
     let r = size / 2.0;
-    // The tip's short axis (its narrowest with Pressure): an open path is sampled at least every half of it.
+    // The tip's short axis (its narrowest with Pressure) sets the desired open-path sample spacing.
     let narrowest = pressure.as_ref().map_or(size, |(_, v)| vectorcraft_tools::draw2::pressure_size(size, *v, 0.0));
     let short = narrowest * roundness / 100.0;
     let st = s.doc()?;
@@ -421,7 +421,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(bounds) = fitted.as_ref().and_then(PathData::control_bounds) {
         target_area = target_area.union(bounds);
     }
-    let region = fitted.or_else(|| pressed.clone()).unwrap_or_else(|| eraser_area(&pts, size, angle, roundness));
+    let sampled_region = pressed.clone().unwrap_or_else(|| eraser_area(&pts, size, angle, roundness));
     let outline = pressed.map(|pd| pd.to_bezpath());
     let under = |q: Point| match &outline {
         Some(bp) => fill_contains(bp, FillRule::NonZero, q),
@@ -430,8 +430,10 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     let tolerance = edge_tolerance(short / 2.0);
     let edges = match &outline {
         Some(bp) => outline_edges(bp, tolerance),
-        None => outline_edges(&region.to_bezpath(), tolerance),
+        // Open paths use the sampled gesture's predicate, so their crossings must use it too.
+        None => outline_edges(&sampled_region.to_bezpath(), tolerance),
     };
+    let region = fitted.unwrap_or(sampled_region);
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, pd, rule) in fill_targets(&st.doc, &st.selection, target_area, true)? {
         if erase_as_area(&st.doc, id, &pd) {
@@ -534,7 +536,7 @@ fn erase_rect(s: &mut Session, r: Rect) -> Result<Value> {
     let region =
         PathData::single(SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true));
     let inside = |q: Point| q.x >= r.x0 && q.x <= r.x1 && q.y >= r.y0 && q.y <= r.y1;
-    // An open path is sampled at least every half of the rectangle's shorter side, and also where
+    // An open path aims for samples every half of the rectangle's shorter side, and also where
     // each segment crosses the rectangle's edges and halfway between those crossings, so a stretch
     // inside the rectangle is found however long the segment is.
     let step = r.width().min(r.height()) / 2.0;
@@ -635,7 +637,7 @@ fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: [(Vari
     let region =
         po::try_unite_all(&areas.iter().map(|a| (a, FillRule::NonZero)).collect::<Vec<_>>()).map_err(|e| EngineError::Other(e.to_string()))?;
     let bp = region.to_bezpath();
-    // The narrowest the tip gets across: an open path is sampled at least every half of it.
+    // The narrowest tip width sets the desired open-path sample spacing.
     let low = |i: usize| match vary[i] {
         (Variation::Fixed, _) => tip[i],
         (_, v) => tip[i] - v,

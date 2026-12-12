@@ -264,8 +264,8 @@ fn crop(pd: &PathData, rule: FillRule, rect: Rect) -> Cut {
         return Ok(Some(if r.is_empty() { vec![] } else { vec![r] }));
     }
     let inside = rect.inflate(1e-9, 1e-9);
-    // Sampled at least every half of the rectangle's shorter side, and where a segment too long for
-    // that crosses the rectangle's edges, so a line through it is found.
+    // Aim for samples every half of the rectangle's shorter side. Segments exceeding the sampling
+    // limit also use edge crossings and their midpoints to find narrow retained pieces.
     let step = rect.width().min(rect.height()) / 2.0;
     let corners = [rect.origin(), Point::new(rect.x1, rect.y0), Point::new(rect.x1, rect.y1), Point::new(rect.x0, rect.y1)];
     let edges: Vec<kurbo::Line> = (0..4).map(|k| kurbo::Line::new(corners[k], corners[(k + 1) % 4])).collect();
