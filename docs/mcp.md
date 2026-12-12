@@ -13481,6 +13481,11 @@ Starting or queuing a canvas worker paste sets
 the status bar to "Pasting…". Finishing an earlier paste can clear that message while a later paste remains queued
 or running. If an offer queued for a system read changes outside VectorCraft's reads, the status bar asks you to paste again. This
 includes changes caused by another app requesting a delayed format.
+A decoded bitmap waits while a dialog is open or a
+drag is held, and the status bar shows "Pasting when the dialog closes or the drag ends…". A press the canvas
+gave a tool whose release never arrived (no gesture on the canvas and no pointer button down) is dropped after the
+canvas's next pass, so the paste goes in. `file.cancelPlace` drops every queued paste with no undo step; a paste that
+asks its own Swatch Conflict or Paste Profile Mismatch question waits for that answer.
 `edit.paste*` over MCP and scripts reads the bitmap at once.
 When another app's copy is on the clipboard but can't be read (a bitmap over the size limit or one that can't be
 decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste inserts
