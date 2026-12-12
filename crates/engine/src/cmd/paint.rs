@@ -204,11 +204,11 @@ impl Session {
     /// edge's stroke, or the next selected object's when it has no face or edge; type: its first
     /// run's), else the defaults for new art. When the object whose fill the proxy shows is a
     /// gradient mesh with points picked ([`Session::fill_mesh_points`]), the fill is its first
-    /// picked point's color, which a solid fill color changes.
+    /// picked point's paint, including its swatch link and tint.
     pub fn proxy_paints(&self) -> (Paint, Paint) {
         let points = self.fill_mesh_points();
         let show = |stroke: bool| match self.proxy_source(stroke) {
-            Some((n, None)) if !stroke && let Some(c) = picked_colors(&n, &points).first() => Paint::solid(*c),
+            Some((n, None)) if !stroke && let Some(p) = picked_paints(&n, &points).first() => p.clone(),
             Some((n, item)) => proxy_paint(&n, stroke, item),
             None if stroke => self.paint.stroke.clone(),
             None => self.paint.fill.clone(),
@@ -703,9 +703,9 @@ impl DocState {
             } else {
                 &fills
             };
-            let mut paints = set.iter().flat_map(|n| match picked_colors(n, if stroke || item.is_some() { &[] } else { points }) {
+            let mut paints = set.iter().flat_map(|n| match picked_paints(n, if stroke || item.is_some() { &[] } else { points }) {
                 c if c.is_empty() => vec![proxy_paint(n, stroke, item)],
-                c => c.into_iter().map(Paint::solid).collect(),
+                c => c,
             });
             let Some(p0) = paints.next() else { return false };
             paints.any(|p| !same_in_proxy(&p0, &p))
@@ -1757,11 +1757,11 @@ pub(crate) fn picked_mesh_points_of(s: &Session, ids: &[NodeId]) -> Option<Vec<(
     (!ids.is_empty() && ids.iter().all(|id| v.iter().any(|(m, _)| m == id))).then_some(v)
 }
 
-/// The colors of the picked points of `n` (see [`picked_mesh_points`]) when it is a gradient mesh
+/// The paints of the picked points of `n` (see [`picked_mesh_points`]) when it is a gradient mesh
 /// among `points`, in the order they were picked; empty otherwise.
-fn picked_colors(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<Color> {
+fn picked_paints(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<Paint> {
     match (&n.kind, points.iter().find(|(id, _)| *id == n.id)) {
-        (NodeKind::Mesh(m), Some((_, v))) => v.iter().filter_map(|i| m.points.get(*i)).map(|q| q.color).collect(),
+        (NodeKind::Mesh(m), Some((_, v))) => v.iter().filter_map(|i| m.points.get(*i)).map(|q| q.paint()).collect(),
         _ => vec![],
     }
 }

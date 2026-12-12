@@ -1899,4 +1899,7 @@ fn mesh_points_take_and_drop_swatch_links() {
     }
     s.execute("paint.setFill", &json!({"swatch": "Gold", "tint": 60})).unwrap();
     assert_eq!(links(&s)[0], gold(0.6));
+    assert_eq!(s.proxy_paints().0, s.active().unwrap().doc.tint_paint("Gold", 0.6).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#123456", "keepModel": true})).unwrap();
+    assert_eq!(s.proxy_paints().0, Paint::solid(Color::from_hex("#123456").unwrap()));
 }

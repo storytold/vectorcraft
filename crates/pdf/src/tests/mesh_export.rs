@@ -229,3 +229,89 @@ fn a_mesh_of_mixed_colour_models_still_exports() {
     assert!(kinds(&back).0 >= 1);
     assert_similar(&render_artboard(&d), &render_artboard(&back), 8.0, 0.02);
 }
+
+/// An opaque mesh can also need flat pieces when a handle exceeds PDF's coordinate range.
+#[test]
+fn an_opaque_mesh_fallback_warns_only_when_it_loses_ink() {
+    let mut d = doc(|_, _| Color::cmyk(1.0, 0.0, 0.0, 0.0), 1.0);
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+    let id = d.node(d.layers[0].id).unwrap().children().unwrap()[0].id;
+    let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+    m.points[0].handles[vectorcraft_doc::live::H_RIGHT].x = 2e9;
+    for p in &mut m.points[1..] {
+        p.set_paint(&Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 });
+    }
+    let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("exported without the spot ink there")), "{:?}", report.warnings);
+    assert!(!String::from_utf8_lossy(&report.bytes).contains("/ShadingType 6"));
+    for paint in [Paint::solid(Color::WHITE), Paint::Solid { color: gold.tinted(0.25), swatch: Some("Gold".into()), tint: 0.25 }] {
+        let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+        m.points[0].set_paint(&paint);
+        let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        assert!(!report.warnings.iter().any(|w| w.contains("spot ink")), "{:?}", report.warnings);
+    }
+}
+
+/// Nonuniform point tints stay aligned with their mesh vertices, in both ink spaces.
+#[test]
+fn mesh_ink_shadings_keep_their_corner_tints() {
+    for mixed in [false, true] {
+        let mut d = doc(|_, _| Color::WHITE, 1.0);
+        d.color_mode = ColorMode::Cmyk;
+        let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+        d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+        let id = d.node(d.layers[0].id).unwrap().children().unwrap()[0].id;
+        let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+        for (i, p) in m.points.iter_mut().enumerate() {
+            let tint = i as f32 / 8.0;
+            p.set_paint(&Paint::Solid { color: gold.tinted(tint), swatch: Some("Gold".into()), tint });
+        }
+        if mixed {
+            m.points[0].set_paint(&Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+        }
+        let report = export_with_report(&d, &PdfOptions::default()).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let back = import(&report.bytes).unwrap();
+        let NodeKind::Mesh(original) = &d.node(id).unwrap().kind else { panic!("a mesh") };
+        let mut checked = 0;
+        back.walk(|n| {
+            if let NodeKind::Mesh(mesh) = &n.kind {
+                for p in &mesh.points {
+                    let want = original.points.iter().min_by(|a, b| a.p.distance(p.p).total_cmp(&b.p.distance(p.p))).unwrap();
+                    assert!(want.p.distance(p.p) < 0.01);
+                    assert!(p.color.to_rgb().iter().zip(want.color.to_rgb()).all(|(a, b)| (a - b).abs() < 0.03), "{:?} vs {:?}", p.color, want.color);
+                    checked += 1;
+                }
+            }
+        });
+        assert!(checked >= original.points.len(), "all corners survived");
+    }
+}
+
+/// A colorant set that PDF cannot encode falls back with a warning, while a small set shades.
+#[test]
+fn mesh_ink_shadings_reject_too_many_colorants() {
+    for count in [2, 40] {
+        let mut m =
+            GradientMesh::for_path(&shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), 8, 8, Color::BLACK, MeshAppearance::Flat, 0.0).unwrap();
+        let mut d = Document::new(200.0, 200.0);
+        d.color_mode = ColorMode::Cmyk;
+        for i in 0..count {
+            d.swatches.push(Swatch { name: format!("Ink {i}"), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+        }
+        for (i, p) in m.points.iter_mut().enumerate() {
+            p.set_paint(&d.tint_paint(&format!("Ink {}", i % count), 0.75).unwrap());
+        }
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Mesh(m))).unwrap();
+        crate::export::INK_COVERAGE.with(|n| n.set(0));
+        let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        assert_eq!(report.warnings.iter().any(|w| w.contains("can't share a DeviceN")), count > 32, "{:?}", report.warnings);
+        let allocated = crate::export::INK_COVERAGE.with(|n| n.get());
+        assert_eq!(allocated > 0, count <= 32, "rejected colorant sets allocate no point coverage: {allocated}");
+        let text = String::from_utf8_lossy(&report.bytes);
+        assert_eq!(text.contains("/DeviceN"), count <= 32);
+        assert!(text.contains("/ShadingType 6"), "fallback still shades in process colors");
+    }
+}

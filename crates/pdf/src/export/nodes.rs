@@ -532,6 +532,7 @@ impl Exporter<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
+                self.warn_mesh_ink_loss(n);
                 let g = expanded.unwrap_or_else(|| vectorcraft_effects::expand_live_deep(Some(self.doc), n));
                 // The pieces draw the image as it is shown, under its color mask's key.
                 let piece = match (&n.kind, &alpha) {
@@ -552,6 +553,30 @@ impl Exporter<'_> {
         self.knockout = enclosing;
         for _ in 0..pushes {
             s.pop();
+        }
+    }
+
+    /// Warn when a mesh's expanded pieces cannot retain a printed spot ink.
+    fn warn_mesh_ink_loss(&mut self, n: &Node) {
+        if let NodeKind::Mesh(m) = &n.kind
+            && m.is_valid()
+        {
+            let prints_spot = |i: usize| {
+                let p = &m.points[i];
+                p.tint > 0.0
+                    && p.swatch
+                        .as_deref()
+                        .is_some_and(|name| name == vectorcraft_color::swatch::REGISTRATION || self.doc.swatch(name).is_some_and(|w| w.spot))
+            };
+            let loses_spot = (0..m.rows as usize).any(|r| {
+                (0..m.cols as usize).any(|c| {
+                    [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)].into_iter().any(prints_spot)
+                        && matches!(m.paint_at(r, c, 0.5, 0.5).0, Paint::Solid { swatch: None, .. })
+                })
+            });
+            if loses_spot {
+                self.warn("expanded gradient meshes that mix a spot color with other colors are exported without the spot ink there");
+            }
         }
     }
 
@@ -591,23 +616,6 @@ impl Exporter<'_> {
             return false;
         }
         if !m.points.iter().all(|p| p.opacity >= 1.0) {
-            let prints_spot = |i: usize| {
-                let p = &m.points[i];
-                p.tint > 0.0
-                    && p.swatch
-                        .as_deref()
-                        .is_some_and(|name| name == vectorcraft_color::swatch::REGISTRATION || self.doc.swatch(name).is_some_and(|w| w.spot))
-            };
-            let loses_spot = m.points.iter().any(|p| p.opacity < 1.0)
-                && (0..m.rows as usize).any(|r| {
-                    (0..m.cols as usize).any(|c| {
-                        [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)].into_iter().any(prints_spot)
-                            && matches!(m.paint_at(r, c, 0.5, 0.5).0, Paint::Solid { swatch: None, .. })
-                    })
-                });
-            if loses_spot {
-                self.warn("gradient meshes with see-through points that mix a spot color with other colors are exported without the spot ink there");
-            }
             return false;
         }
         let Some(bounds) = m.bounds() else { return false };

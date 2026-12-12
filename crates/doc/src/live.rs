@@ -1347,6 +1347,29 @@ mod tests {
         assert_eq!(halfway(&m), (None, 1.0));
     }
 
+    /// White ink still has a printable tint ramp, even though its preview is uniform.
+    #[test]
+    fn mesh_pieces_keep_a_white_inks_tint_ramp() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let linked = |tint| Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 0.0), swatch: Some("White ink".into()), tint };
+        let mut m = GradientMesh::for_path_painted(&square, 1, 1, &linked(0.5), MeshAppearance::Flat, 0.0).unwrap();
+        assert_eq!(m.pieces(8).len(), 1, "uniform ink can join");
+        for (p, tint) in m.points.iter_mut().zip([0.0, 1.0, 0.0, 1.0]) {
+            p.set_paint(&linked(tint));
+        }
+        let pieces = m.pieces(8);
+        let tints: Vec<_> = pieces
+            .iter()
+            .map(|p| match &p.paint {
+                Paint::Solid { swatch: Some(name), tint, .. } if name == "White ink" => *tint,
+                p => panic!("lost ink: {p:?}"),
+            })
+            .collect();
+        assert!(tints.iter().any(|t| *t < 0.2) && tints.iter().any(|t| *t > 0.8), "{tints:?}");
+        m.points.pop();
+        assert!(m.pieces(8).is_empty(), "invalid meshes produce no pieces");
+    }
+
     /// Alt-clicking a point of a mesh from a file with fewer points than its rows and columns need
     /// deletes nothing (it indexed past the points, a panic).
     #[test]

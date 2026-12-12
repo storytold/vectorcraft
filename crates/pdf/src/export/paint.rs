@@ -9,6 +9,12 @@ use super::{
 /// deep), so such a gradient is drawn as an image instead ([`Exporter::area_paint`]).
 pub(super) const MAX_SWEEP_STOPS: usize = 97;
 
+#[cfg(test)]
+thread_local! {
+    /// Components allocated for DeviceN point/stop coverage on this thread.
+    pub(crate) static INK_COVERAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Exporter<'_> {
     /// A colour for the page, as the Output settings write it ([`ColorOut::color`]): without
     /// conversion, RGB and Lab colours of CMYK documents are separated into CMYK through the
@@ -184,17 +190,14 @@ impl Exporter<'_> {
                 spots.push((n, self.spot_ink(n)?));
             }
         }
-        // Each stop's ink coverage: the four process inks, then one tint per spot ink.
-        let mut inks: Vec<Vec<f32>> = Vec::with_capacity(g.stops.len());
+        // Determine process inks with fixed-size storage. Validate the colorant set before
+        // allocating coverage that grows with its size, especially for large meshes.
+        let mut inks: Vec<[f32; 4]> = Vec::with_capacity(g.stops.len());
         for (s, &d) in g.stops.iter().zip(&drawn) {
-            let mut v = vec![0.0; 4 + spots.len()];
+            let mut v = [0.0; 4];
             match spot_of(doc, s) {
                 _ if !d => {}
-                Some(n) => {
-                    // A spot ink that no drawn stop prints ([`Self::printed_spot`]) has no colorant.
-                    if let Some(i) = spots.iter().position(|(m, _)| *m == n) {
-                        v[4 + i] = s.tint;
-                    }
+                Some(_) => {
                     if let Some(p) = s.plates {
                         v[..4].copy_from_slice(&p.map(|t| t.clamp(0.0, 1.0)));
                     }
@@ -220,30 +223,40 @@ impl Exporter<'_> {
             self.warn("gradients whose spot inks can't share a DeviceN color space are exported without the spot inks");
             return None;
         };
-        let color = |v: &[f32]| -> Option<krilla::color::Color> {
-            let tints = process.iter().map(|&i| v[i]).chain(v[4..].iter().copied()).collect();
-            Some(DnColor::new_f32(tints, space.clone())?.into())
+        // Make coverage only as its shading color is produced. Undrawn stops and
+        // zero tints contribute nothing, even when another stop names their ink.
+        let coverage = |i: usize| -> Vec<f32> {
+            let s = &g.stops[i];
+            #[cfg(test)]
+            INK_COVERAGE.with(|n| n.set(n.get() + process.len() + spots.len()));
+            process
+                .iter()
+                .map(|&k| inks[i][k])
+                .chain(spots.iter().map(|(name, _)| if drawn[i] && spot_of(doc, s) == Some(*name) { s.tint } else { 0.0 }))
+                .collect()
         };
+        let color = |v: Vec<f32>| -> Option<krilla::color::Color> { Some(DnColor::new_f32(v, space.clone())?.into()) };
         // A Perceptual gradient: the stops on its curve, each a mix of two stops' inks.
         if let Some(curve) = g.ink_mixes() {
             return curve
                 .into_iter()
                 .map(|(o, i, w, opacity)| {
-                    let next = inks.get(i + 1).unwrap_or(&inks[i]);
-                    let mixed: Vec<f32> = inks[i].iter().zip(next).map(|(a, b)| a + (b - a) * w).collect();
-                    Some((o, color(&mixed)?, opacity))
+                    let a = coverage(i);
+                    let b = coverage((i + 1).min(g.stops.len() - 1));
+                    let mixed = a.into_iter().zip(b).map(|(a, b)| a + (b - a) * w).collect();
+                    Some((o, color(mixed)?, opacity))
                 })
                 .collect();
         }
         let mut out = vec![];
         for (i, s) in g.stops.iter().enumerate() {
-            out.push((s.offset, color(&inks[i])?, s.opacity));
+            out.push((s.offset, color(coverage(i))?, s.opacity));
             if let Some(n) = g.stops.get(i + 1)
                 && (s.midpoint - 0.5).abs() > 1e-3
             {
                 let at = s.offset + (n.offset - s.offset) * s.midpoint;
-                let half: Vec<f32> = inks[i].iter().zip(&inks[i + 1]).map(|(a, b)| (a + b) / 2.0).collect();
-                out.push((at, color(&half)?, (s.opacity + n.opacity) / 2.0));
+                let half = coverage(i).into_iter().zip(coverage(i + 1)).map(|(a, b)| (a + b) / 2.0).collect();
+                out.push((at, color(half)?, (s.opacity + n.opacity) / 2.0));
             }
         }
         Some(out)

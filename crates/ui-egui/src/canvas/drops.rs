@@ -367,16 +367,6 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
             run(app, "pattern.placeArt", json!({"name": pattern, "x": at.x, "y": at.y}))
         }
         Payload::Panel(drag @ PanelDrag::Paint { params, paint, rows, .. }) if !params.is_null() => {
-            if paint.color().is_some()
-                && crate::panels::proxy_cmd(app, false) == "paint.setFill"
-                && let Some((id, points)) = selected_mesh_drop(app, at, zoom)
-                && let Some(st) = app.session.active()
-            {
-                let mut params = json!({"id": id.0, "points": points});
-                vectorcraft_tools::params::add_point_paint(&mut params, &st.doc, paint);
-                return run(app, "object.mesh.setPointColor", params);
-            }
-            let Some(hit) = hit() else { return Ok(()) };
             let destination = app.session.active().map(|st| st.uid);
             if rows.as_ref().is_some_and(|rows| !rows.unlinked_process_color && destination.is_some_and(|uid| uid != rows.document))
                 && paint.color().is_some()
@@ -384,6 +374,29 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
             {
                 return Err(tl!("A linked color swatch can only be applied in its own document.").into());
             }
+            if paint.color().is_some()
+                && crate::panels::proxy_cmd(app, false) == "paint.setFill"
+                && let Some((id, points)) = selected_mesh_drop(app, at, zoom)
+                && let Some(st) = app.session.active()
+                && let Some(paint) = drag.paint_in(st.uid)
+            {
+                let paint = if rows.as_ref().is_some_and(|r| r.document == st.uid) {
+                    match params.get("swatch").and_then(Value::as_str) {
+                        Some(name) => match st.doc.swatch_link(name) {
+                            Some((base, tint)) => st.doc.tint_paint(&base, tint),
+                            None => st.doc.swatch(name).map(|w| w.paint.clone()),
+                        }
+                        .ok_or_else(|| tl!("The swatch no longer exists.").to_string())?,
+                        None => paint,
+                    }
+                } else {
+                    paint
+                };
+                let mut params = json!({"id": id.0, "points": points});
+                vectorcraft_tools::params::add_point_paint(&mut params, &st.doc, &paint);
+                return run(app, "object.mesh.setPointColor", params);
+            }
+            let Some(hit) = hit() else { return Ok(()) };
             let Some(mut params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) else { return Ok(()) };
             params["ids"] = json!([owner(app, &hit)?]);
             params["focus"] = json!(false);

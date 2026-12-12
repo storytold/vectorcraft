@@ -1463,10 +1463,11 @@ impl GradientMesh {
 
     /// Flat-coloured pieces covering the mesh, for outputs that can't shade a mesh smoothly (SVG,
     /// Expand): each patch cut into `n`×`n` quads as by [`Self::quads`], then neighbouring quads
-    /// joined into square blocks as large as keeps the colour across each block within about one
-    /// 8-bit step. A patch of one colour is one piece; a patch whose colour changes a lot keeps
-    /// all its quads. A piece's outline runs through its quads' outer corners, so it covers what
-    /// they covered, and it takes the colour and swatch link at its centre ([`Self::paint_at`]).
+    /// joined into square blocks as large as keeps the color, opacity and linked tint across each
+    /// block within about one 8-bit step. A patch uniform in all three is one piece; a patch whose
+    /// color, opacity or tint changes a lot keeps all its quads. A piece's outline runs through its
+    /// quads' outer corners, so it covers what they covered, and it takes the color and swatch link
+    /// at its center ([`Self::paint_at`]).
     pub fn pieces(&self, n: usize) -> Vec<MeshPiece> {
         let n = self.subdivision(n);
         let quads = self.quads(n);
@@ -1517,9 +1518,9 @@ impl GradientMesh {
     }
 
     /// The side, in quads, of the blocks [`Self::pieces`] joins patch (r, c) into, cut into
-    /// `n`×`n` `quads`: the largest divisor of `n` that keeps the colour changing by at most one
-    /// 8-bit step across a block. 1 (no joining) where the patch folds over itself, as the outline
-    /// of a block across the fold wouldn't fill it as its quads do.
+    /// `n`×`n` `quads`: the largest divisor of `n` that keeps the color, opacity and linked tint
+    /// changing by at most one 8-bit step across a block. 1 (no joining) where the patch folds over
+    /// itself, as the outline of a block across the fold wouldn't fill it as its quads do.
     fn block_side(&self, r: usize, c: usize, n: usize, quads: &[MeshQuad]) -> usize {
         let corner = |dr: usize, dc: usize| self.points.get(self.idx(r + dr, c + dc));
         let (Some(p00), Some(p01), Some(p10), Some(p11)) = (corner(0, 0), corner(0, 1), corner(1, 0), corner(1, 1)) else {
@@ -1533,6 +1534,8 @@ impl GradientMesh {
                 v.extend([c, m, y, k]);
             }
             v.push(p.opacity);
+            // Linked tints can vary even when the displayed color is paper white.
+            v.push(if p.swatch.is_some() { p.tint } else { 0.0 });
             v
         };
         let [a, b, cc, d] = [p00, p01, p10, p11].map(channels);
