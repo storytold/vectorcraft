@@ -391,6 +391,68 @@ fn scissors_without_snapping_preserves_an_endpoint_above_a_nearby_path() {
     assert_eq!(session.doc().unwrap().history.redo.len(), redo);
 }
 
+/// An exact endpoint stays ahead of a nearby interior anchor in another subpath.
+#[test]
+fn scissors_without_snapping_preserves_an_exact_endpoint_across_subpaths() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = NodeId(session.execute("path.create", &json!({"d": "M100 300 L150 300 M90 302 L100 302 L110 302"})).unwrap()["id"].as_u64().unwrap());
+    session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_grid: false, snap_to_pixel: false, ..ViewInfo::default() };
+    session.select_tool("scissors", view).unwrap();
+    let document = json!(session.doc().unwrap().doc.as_ref());
+    let selection = session.doc().unwrap().selection.clone();
+    let undo = session.doc().unwrap().history.undo.len();
+    let redo = session.doc().unwrap().history.redo.len();
+
+    session.pointer(&PointerEvent::new(PointerKind::Move, 100.0, 300.0), view).unwrap();
+    assert!(review_8655_session_markers(&session.overlays(view)).is_empty());
+    let error = session.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 300.0), view).unwrap_err();
+    assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
+    session.pointer(&PointerEvent::new(PointerKind::Up, 100.0, 300.0), view).unwrap();
+
+    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document);
+    assert_eq!(session.doc().unwrap().selection, selection);
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(session.doc().unwrap().history.redo.len(), redo);
+}
+
+/// A nearby selected endpoint cannot mask the exact junction under the pointer.
+#[test]
+fn scissors_without_snapping_cuts_an_exact_junction_before_a_nearby_endpoint() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let line = NodeId(session.execute("shape.line", &json!({"x1": 100, "y1": 300, "x2": 200, "y2": 300})).unwrap()["id"].as_u64().unwrap());
+    let stub = NodeId(session.execute("path.create", &json!({"d": "M150 200 L150 298"})).unwrap()["id"].as_u64().unwrap());
+    let junction_stub = NodeId(session.execute("path.create", &json!({"d": "M150 350 L150 300"})).unwrap()["id"].as_u64().unwrap());
+    session.execute("select.set", &json!({"ids": [stub.0]})).unwrap();
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_grid: false, snap_to_pixel: false, ..ViewInfo::default() };
+    session.select_tool("scissors", view).unwrap();
+    let (stub_before, junction_stub_before) = (path(&session, stub), path(&session, junction_stub));
+    let undo = session.doc().unwrap().history.undo.len();
+    let junction = Point::new(150.0, 300.0);
+
+    session.pointer(&PointerEvent::new(PointerKind::Move, junction.x, junction.y), view).unwrap();
+    let markers = review_8655_session_markers(&session.overlays(view));
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        session.pointer(&PointerEvent::new(kind, junction.x, junction.y), view).unwrap();
+    }
+
+    assert_eq!(path(&session, stub), stub_before);
+    assert_eq!(path(&session, junction_stub), junction_stub_before);
+    let left = path(&session, line);
+    assert_eq!(left.subpaths[0].anchors.len(), 2);
+    assert!(left.subpaths[0].anchors.last().unwrap().p.distance(junction) < 1e-6);
+    let right_id = session.doc().unwrap().selection.objects[0];
+    assert!(right_id != line && right_id != stub && right_id != junction_stub);
+    let right = path(&session, right_id);
+    assert_eq!(right.subpaths[0].anchors.len(), 2);
+    assert!(right.subpaths[0].anchors[0].p.distance(junction) < 1e-6);
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo + 1);
+    assert_eq!(markers.len(), 1);
+    assert!(markers[0].distance(junction) < 1e-6);
+}
+
 /// A snap to the end of a lone open line, which cannot be cut, gives way to the pointer's own
 /// position when a path there can be cut: the hover marks that cut and the click makes it.
 #[test]
