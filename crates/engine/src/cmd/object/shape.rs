@@ -133,11 +133,27 @@ fn line_edit(l: &LiveShape, len: Option<f64>, angle: Option<f64>) -> Option<Live
 /// Whether a star's anchors are laid out differently after an edit: a new point count, or a ratio
 /// that changes which corners a rounded star cuts (each drawn anchor's source corner).
 fn star_relaid(old: &LiveShape, new: &LiveShape) -> bool {
-    fn layout(l: &LiveShape) -> Option<Vec<Vec<usize>>> {
-        let path = l.to_path();
-        LiveCorners::new(&path, Some(l)).map(|c| c.sources().to_vec())
+    old.star_points().is_some() && (old.star_points() != new.star_points() || corner_layout(old) != corner_layout(new))
+}
+
+/// Each drawn anchor's source corner, including cuts skipped on very small outlines.
+fn corner_layout(l: &LiveShape) -> Option<Vec<Vec<usize>>> {
+    let path = l.to_path();
+    LiveCorners::new(&path, Some(l)).map(|c| c.sources().to_vec())
+}
+
+/// Whether a live shape's anchors are laid out differently after an edit: a star's
+/// ([`star_relaid`]), a polygon's side count or drawn corners, or an ellipse's effective pie angles.
+fn relaid(old: &LiveShape, new: &LiveShape) -> bool {
+    let pie = |(start, end): (f64, f64)| {
+        let span = (end - start).rem_euclid(360.0);
+        (start.is_finite() && end.is_finite() && span.min(360.0 - span) >= 1e-9).then_some((start.rem_euclid(360.0), span))
+    };
+    match (old, new) {
+        (LiveShape::Polygon { sides: was, .. }, LiveShape::Polygon { sides: now, .. }) => was != now || corner_layout(old) != corner_layout(new),
+        (LiveShape::Ellipse { pie: was, .. }, LiveShape::Ellipse { pie: now, .. }) => pie(*was) != pie(*now),
+        _ => star_relaid(old, new),
     }
-    old.star_points().is_some() && (old.star_points() != new.star_points() || layout(old) != layout(new))
 }
 
 /// The transform that takes live shape `old` to `new` where they differ only in place, angle and
@@ -489,13 +505,6 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 *live = Some(Box::new(new.clone()));
                 *path = new.to_path();
             }
-            // A new point count, or a ratio that changes which corners the rounded star cuts, lays its
-            // anchors out again: anchors and segments selected on the old layout would name others,
-            // or none.
-            if star_relaid(old, new) {
-                sel.anchors.remove(id);
-                sel.segments.remove(id);
-            }
         }
         for id in &ids {
             let Some(NodeKind::Path { path, live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
@@ -521,7 +530,15 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(k) => k.clone(),
                 None => c.picked(partial.as_deref()),
             };
-            recut(path, live, partial, &picked, radius, kind);
+            let mut key = sel.key_anchor.filter(|(k, _)| k == id).map(|(_, r)| r);
+            recut(path, live, partial, &mut key, &picked, radius, kind);
+            sel.renumber_key_anchor(*id, |_| key);
+        }
+        for (id, (old, new)) in &reshaped {
+            // Anchors and segments selected on the old layout would name others on a new one, or none.
+            if relaid(old, new) {
+                sel.select_path_whole(*id);
+            }
         }
         // The snap to the pixel grid moves the patterns of a carried shape when the carry did.
         for id in &ids {
@@ -538,22 +555,53 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// The anchor as drawn after an edit that stands for anchor `r` as drawn before it. `before` and
+/// `after` list, for each anchor as drawn (per subpath), the anchor of the uncut outline it comes
+/// from ([`LiveCorners::sources`]), and `k` is the outline anchor `r` comes from, numbered as after
+/// the edit. When that outline anchor is drawn with as many anchors as before, `r` keeps its place
+/// among them (the same end of a cut corner); otherwise it goes to the first of them. `None` when
+/// the outline anchor is not drawn after the edit.
+pub(in crate::cmd) fn same_corner_anchor(before: &[Vec<usize>], r: AnchorRef, after: &[Vec<usize>], k: usize) -> Option<AnchorRef> {
+    // The anchors drawn for `k` in the order the path runs through them: a corner cut at a closed
+    // subpath's start is drawn with its last anchor and its first, in that order.
+    fn drawn(sources: &[Vec<usize>], k: usize) -> Vec<AnchorRef> {
+        let mut out = vec![];
+        for (si, v) in sources.iter().enumerate() {
+            let n = v.len();
+            let at: Vec<usize> = (0..n).filter(|&ai| v[ai] == k).collect();
+            let from = at.iter().position(|&ai| v[(ai + n - 1) % n] != k).unwrap_or(0);
+            out.extend(at[from..].iter().chain(&at[..from]).map(|&ai| (si, ai)));
+        }
+        out
+    }
+    let was = drawn(before, *before.get(r.0)?.get(r.1)?);
+    let now = drawn(after, k);
+    let nth = was.iter().position(|a| *a == r)?;
+    if was.len() == now.len() { now.get(nth).copied() } else { now.first().copied() }
+}
+
 /// [`set_corners`] with the Direct-Selected corners (`partial`, the path's selected anchors)
-/// staying selected as they gain or lose anchors.
+/// staying selected as they gain or lose anchors, and the path's key anchor `key` moving to the
+/// anchor its corner is drawn with ([`same_corner_anchor`]).
 pub(in crate::cmd) fn recut(
     path: &mut PathData,
     live: &mut Option<Box<LiveShape>>,
     partial: Option<&mut BTreeSet<AnchorRef>>,
+    key: &mut Option<AnchorRef>,
     picked: &BTreeSet<usize>,
     radius: Option<f64>,
     kind: Option<CornerKind>,
 ) {
     let before = LiveCorners::new(path, live.as_deref()).map(|c| (partial.as_deref().map(|a| c.corners_of(a)), c.sources().to_vec()));
     set_corners(path, live, picked, radius, kind);
-    if let (Some(anchors), Some((Some(selected), layout))) = (partial, before)
+    if let Some((selected, layout)) = before
         && let Some(c) = LiveCorners::new(path, live.as_deref())
         && c.sources() != layout
     {
-        *anchors = c.anchors_of(&selected);
+        if let (Some(anchors), Some(selected)) = (partial, selected) {
+            *anchors = c.anchors_of(&selected);
+        }
+        // Cutting corners leaves the outline's anchors as they are numbered.
+        *key = key.and_then(|r| same_corner_anchor(&layout, r, c.sources(), *layout.get(r.0)?.get(r.1)?));
     }
 }

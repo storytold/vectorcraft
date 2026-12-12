@@ -1489,15 +1489,16 @@ fn path_ids(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
 type PartSelection = Option<(BTreeSet<AnchorRef>, Option<BTreeSet<SegmentRef>>)>;
 
 /// Replace each path under `roots` ([`path_ids`]) by what `f` makes of it, given its
-/// direct-selected anchors and picked segments (none when it is selected whole): → (their ids, how
-/// many anchors they have before and after). A path that `f` would empty or returns unchanged is
-/// left as it is, with its live shape and its direct selection; a replaced path loses its live
-/// shape and has the direct selection `f` gives it.
+/// direct-selected anchors and picked segments (none when it is selected whole) and its key anchor:
+/// → (their ids, how many anchors they have before and after). A path that `f` would empty or
+/// returns unchanged is left as it is, with its live shape and its direct selection; a replaced
+/// path loses its live shape and has the direct selection `f` gives it, and the key anchor `f`
+/// gives it: where the key anchor's point is in the new path, or `None` when that point is gone.
 fn edit_paths(
     s: &mut Session,
     roots: &[NodeId],
     label: &str,
-    f: impl Fn(&PathData, Option<&BTreeSet<AnchorRef>>, Option<&BTreeSet<SegmentRef>>) -> (PathData, PartSelection),
+    f: impl Fn(&PathData, Option<&BTreeSet<AnchorRef>>, Option<&BTreeSet<SegmentRef>>, Option<AnchorRef>) -> (PathData, PartSelection, Option<AnchorRef>),
 ) -> Result<(Vec<NodeId>, usize, usize)> {
     let st = s.doc()?;
     let (d, sel) = (&st.doc, &st.selection);
@@ -1509,23 +1510,25 @@ fn edit_paths(
     for id in &ids {
         let Some(NodeKind::Path { path, .. }) = d.node(*id).map(|n| &n.kind) else { continue };
         before += path.anchor_count();
-        let (np, part) = f(path, sel.anchors.get(id), sel.segments.get(id));
+        let key = sel.key_anchor.filter(|(k, _)| k == id).map(|(_, r)| r);
+        let (np, part, key) = f(path, sel.anchors.get(id), sel.segments.get(id), key);
         if (np.is_empty() && !path.is_empty()) || np == *path {
             after += path.anchor_count();
             continue;
         }
         after += np.anchor_count();
-        changed.push((*id, np, part));
+        changed.push((*id, np, part, key));
     }
     // When no path changes, the document and its undo history stay as they are.
     if !changed.is_empty() {
         s.edit(label, |d, sel| {
-            for (id, np, part) in changed {
+            for (id, np, part, key) in changed {
                 if let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
                     // Refit and subdivision change what the old component indexes refer to: the
                     // path is selected whole, or with the part `f` says.
                     sel.anchors.remove(&id);
                     sel.segments.remove(&id);
+                    sel.renumber_key_anchor(id, |_| key);
                     if let Some((anchors, segments)) = part.filter(|(a, _)| a.len() < np.anchor_count()) {
                         sel.anchors.insert(id, anchors);
                         if let Some(segments) = segments {
@@ -1601,12 +1604,15 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     // A path with segments direct-selected simplifies only their runs, and keeps those runs (and the
     // other anchors it had selected) direct-selected.
     let roots = selected_roots(s)?;
-    let (ids, before, after) = edit_paths(s, &roots, "Simplify", |path, anchors, segments| {
+    let (ids, before, after) = edit_paths(s, &roots, "Simplify", |path, anchors, segments, key| {
         let Some(picked) = selected_segments(path, anchors, segments).filter(|_| !whole) else {
-            return (po::simplify_with(path, &opts), None);
+            let Some(key) = key else { return (po::simplify_with(path, &opts), None, None) };
+            let fit = po::simplify_with_origin(path, &opts);
+            let key = po::refitted_key_anchor(path, &fit, key);
+            return (fit.path, None, key);
         };
         let part = po::simplify_part(path, &picked, &opts);
-        refitted_part(part, anchors, segments)
+        refitted_part(path, part, anchors, segments, key)
     })?;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "before": before, "after": after });
     if let Some(l) = level {
@@ -1617,19 +1623,22 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A path with only the runs of `part` refitted, and what stays direct-selected: the anchors it had
 /// selected that are still there, and the refitted runs (their anchors, and their segments when
-/// segments were selected).
+/// segments were selected), and where the key anchor `key` went (`None` when it is gone).
 fn refitted_part(
+    original: &PathData,
     part: po::SimplifiedPart,
     anchors: Option<&BTreeSet<AnchorRef>>,
     segments: Option<&BTreeSet<SegmentRef>>,
-) -> (PathData, PartSelection) {
+    key: Option<AnchorRef>,
+) -> (PathData, PartSelection, Option<AnchorRef>) {
     let mut kept: BTreeSet<AnchorRef> = anchors.into_iter().flatten().filter_map(|a| part.anchors.get(a).copied()).collect();
     for &(si, i) in &part.segments {
         let m = part.path.subpaths.get(si).map_or(1, |sp| sp.anchors.len().max(1));
         kept.extend([(si, i), (si, (i + 1) % m)]);
     }
     let segs = segments.map(|_| part.segments.clone());
-    (part.path, Some((kept, segs)))
+    let key = key.and_then(|r| po::refitted_key_anchor_where(original, &part, r, |mapped| kept.contains(&mapped)));
+    (part.path, Some((kept, segs)), key)
 }
 
 /// Object › Path › Smooth (`object.path.smooth`): [`po::smooth_level`] on each path under the
@@ -1642,18 +1651,28 @@ fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let level = if switch_or(p, "auto", false, C)? { po::SMOOTH_AUTO_LEVEL } else { level };
     let given = p.get("ids").is_some_and(|v| !v.is_null());
     let roots = checked_ids_or_selection(s, p, C)?;
-    let (ids, before, after) = edit_paths(s, &roots, "Smooth", |path, anchors, segments| {
+    let (ids, before, after) = edit_paths(s, &roots, "Smooth", |path, anchors, segments, key| {
         let Some(picked) = selected_segments(path, anchors, segments).filter(|_| !given) else {
-            return (po::smooth_level(path, level), None);
+            let Some(key) = key else { return (po::smooth_level(path, level), None, None) };
+            let fit = po::smooth_level_with_origin(path, level);
+            let key = po::refitted_key_anchor(path, &fit, key);
+            return (fit.path, None, key);
         };
-        refitted_part(po::simplify_part(path, &picked, &po::smooth_options(path, level)), anchors, segments)
+        refitted_part(path, po::simplify_part(path, &picked, &po::smooth_options(path, level)), anchors, segments, key)
     })?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "before": before, "after": after, "level": level }))
 }
 
 fn add_anchor_points(s: &mut Session, _: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let (ids, before, after) = edit_paths(s, &roots, "Add Anchor Points", |path, _, _| (po::add_anchor_points(path), None))?;
+    let (ids, before, after) = edit_paths(s, &roots, "Add Anchor Points", |path, _, _, key| {
+        // Each anchor k of a subpath with segments goes to 2k, with the new one of segment k after it.
+        let key = key.and_then(|(si, k)| {
+            let sp = path.subpaths.get(si).filter(|sp| k < sp.anchors.len())?;
+            Some((si, if sp.segment_count() == 0 { k } else { 2 * k }))
+        });
+        (po::add_anchor_points(path), None, key)
+    })?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "before": before, "after": after }))
 }
 

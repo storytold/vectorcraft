@@ -73,14 +73,37 @@ fn merge_edge(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => pt::Follow::parse(f).ok_or_else(|| bad(C, "`follow` must be \"average\", \"a\" or \"b\""))?,
     };
     let ends = switch_or(p, "ends", false, C)?;
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let d = &st.doc;
     let (pa, pb) = (merge_path(d, a, C)?, merge_path(d, b, C)?);
     let radius = diameter / 2.0;
     let edge = if ends { None } else { pt::stretches_at(pa, pb, at, radius, tolerance) };
     let plan = edge.or_else(|| pt::ends_at(pa, pb, at, radius)).ok_or_else(|| bad(C, "the paths have nothing to merge there"))?;
     let (na, nb) = pt::apply_merge(pa, pb, &plan, follow).ok_or_else(|| bad(C, "the paths have nothing to merge there"))?;
-    let changed: Vec<(NodeId, PathData)> =
-        [(a, pa, na), (b, pb, nb)].into_iter().filter(|(_, old, new)| *old != new).map(|(id, _, new)| (id, new)).collect();
+    let changed: Vec<(NodeId, PathData, Option<AnchorRef>)> = [(a, pa, na), (b, pb, nb)]
+        .into_iter()
+        .filter(|(_, old, new)| *old != new)
+        .map(|(id, old, new)| {
+            let key = st.selection.key_anchor.filter(|(k, _)| *k == id).and_then(|(_, (si, ai))| match plan {
+                pt::MergePlan::Edge { a: sa, b: sb } => {
+                    let stretch = if id == a { sa } else { sb };
+                    if si != stretch.subpath {
+                        Some((si, ai))
+                    } else {
+                        pt::merged_anchor(old.subpaths.get(si)?, new.subpaths.get(si)?, stretch, ai).map(|i| (si, i))
+                    }
+                }
+                pt::MergePlan::Ends { a: ea, b: eb } => match if id == a { ea } else { eb } {
+                    pt::EndSide::Anchor { .. } => Some((si, ai)),
+                    pt::EndSide::Insert { subpath, segment, .. } => {
+                        let added = new.subpaths.get(subpath)?.anchors.len().saturating_sub(old.subpaths.get(subpath)?.anchors.len());
+                        Some((si, ai + if si == subpath && ai > segment { added } else { 0 }))
+                    }
+                },
+            });
+            (id, new, key)
+        })
+        .collect();
     let made = match plan {
         _ if changed.is_empty() => "nothing",
         pt::MergePlan::Edge { .. } => "edge",

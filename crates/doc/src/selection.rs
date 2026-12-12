@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use serde::{Deserialize, Serialize};
 
 use crate::{Document, NodeId, NodeKind};
@@ -163,6 +164,70 @@ impl Selection {
         }
         if self.key_anchor.is_some_and(|(k, _)| k == id) {
             self.key_anchor = None;
+        }
+    }
+    /// Clear path `id`'s direct-selected anchors and segments and any key anchor on it after an
+    /// edit renumbered its anchors. If the path was selected, it stays selected whole.
+    pub fn select_path_whole(&mut self, id: NodeId) {
+        self.anchors.remove(&id);
+        self.segments.remove(&id);
+        self.renumber_key_anchor(id, |_| None);
+    }
+    /// Point a key anchor on path `id` at `to` of its (subpath, anchor): where the same point is
+    /// after an edit numbered the path's anchors again, or `None` to clear it when the point is
+    /// gone.
+    pub fn renumber_key_anchor(&mut self, id: NodeId, to: impl FnOnce(AnchorRef) -> Option<AnchorRef>) {
+        if let Some((key, r)) = self.key_anchor
+            && key == id
+        {
+            self.key_anchor = to(r).map(|r| (id, r));
+        }
+    }
+    /// Follow the points of path `id` through an edit that made it `path`: `to` lists, for each
+    /// anchor of each subpath it had, where the same point is in that subpath now, or `None` for
+    /// one that is gone. The direct-selected anchors and the key anchor move with their points, and
+    /// a selected segment goes, with its ends, unless it still joins two of them. With none of its
+    /// anchors left selected, the path is selected whole.
+    pub fn renumber_anchors(&mut self, id: NodeId, to: &[Vec<Option<usize>>], path: &PathData) {
+        let at = |(si, ai): AnchorRef| to.get(si)?.get(ai).copied().flatten().map(|ai| (si, ai));
+        self.renumber_key_anchor(id, at);
+        // Segment `k` runs from anchor `k` to the one after it, or from the last to the first.
+        let ends = |(si, k): SegmentRef| [(si, k), (si, if to.get(si).is_some_and(|t| k + 1 < t.len()) { k + 1 } else { 0 })];
+        let reversed: Vec<bool> = to
+            .iter()
+            .map(|t| {
+                let mapped: Vec<_> = t.iter().flatten().copied().collect();
+                // Descending cyclic order has one rise at the wrap; two points leave direction ambiguous.
+                mapped.len() > 2 && mapped.iter().zip(mapped.iter().cycle().skip(1)).filter(|(a, b)| a <= b).count() == 1
+            })
+            .collect();
+        let joined = |(si, k): SegmentRef| {
+            let ([Some(a), Some(b)], Some(sp)) = (ends((si, k)).map(at), path.subpaths.get(si)) else { return None };
+            let adjacent = |a: AnchorRef, b: AnchorRef| b.1 == a.1 + 1 || (sp.closed && b.1 == 0 && a.1 > 0 && a.1 + 1 == sp.anchors.len());
+            if adjacent(a, b) {
+                Some(a)
+            } else if reversed[si] && adjacent(b, a) {
+                Some(b)
+            } else {
+                None
+            }
+        };
+        let segments = self.segments.remove(&id).unwrap_or_default();
+        let kept: BTreeSet<SegmentRef> = segments.iter().filter_map(|s| joined(*s)).collect();
+        if let Some(mut anchors) = self.anchors.remove(&id) {
+            for s in &segments {
+                for end in ends(*s) {
+                    anchors.remove(&end);
+                }
+            }
+            let mut now: BTreeSet<AnchorRef> = anchors.into_iter().filter_map(at).collect();
+            now.extend(segments.iter().filter(|s| joined(**s).is_some()).flat_map(|s| ends(*s)).filter_map(at));
+            if !now.is_empty() {
+                self.anchors.insert(id, now);
+            }
+        }
+        if !kept.is_empty() {
+            self.segments.insert(id, kept);
         }
     }
     /// [`Self::remove`] for each of `ids`, going through the selected objects once.

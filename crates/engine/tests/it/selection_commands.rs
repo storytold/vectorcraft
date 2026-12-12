@@ -337,3 +337,165 @@ fn select_segments_mode_toggle_and_add() {
     assert!(sel.segments.is_empty());
     assert!(sel.anchors.is_empty());
 }
+
+#[test]
+fn one_point_brush_freehand_keeps_the_key_when_the_path_stays_selected() {
+    for keep in [true, false] {
+        let (mut s, _, _) = session();
+        let id = NodeId(
+            s.execute("brush.freehand", &json!({"points": [[0, 0], [100, 0]], "fit": false, "brush": "Charcoal"})).unwrap()["id"].as_u64().unwrap(),
+        );
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+        s.execute("select.key", &json!({"id": id.0, "anchor": [0, 1]})).unwrap();
+        let before = s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+        let selection = s.active().unwrap().selection.clone();
+        assert_eq!(selection.key_anchor, Some((id, (0, 1))));
+        let mut p = json!({"points": [[100, 0]], "extend": {"id": id.0}, "brush": "Dots", "keepSelected": keep});
+        p["connect"] = json!({"id": id.0, "end": "start"});
+        assert!(s.execute("brush.freehand", &p).is_err());
+        assert_eq!(s.active().unwrap().selection, selection);
+        p.as_object_mut().unwrap().remove("connect");
+        s.execute("brush.freehand", &p).unwrap();
+        let state = s.active().unwrap();
+        let node = state.doc.node(id).unwrap();
+        assert_eq!(node.path_data(), Some(&before), "a single point changes only the brush");
+        assert_eq!(node.appearance.stroke().unwrap().brush.as_deref(), Some("Dots"));
+        assert_eq!(state.selection.key_anchor, if keep { selection.key_anchor } else { None });
+        assert_eq!(state.selection.objects.contains(&id), keep);
+    }
+}
+
+mod key_anchor_layout {
+    use super::*;
+
+    fn session() -> Session {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s
+    }
+
+    fn pts(s: &Session, id: NodeId) -> Vec<(f64, f64)> {
+        s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| (a.p.x, a.p.y)).collect()
+    }
+
+    fn key_anchor(s: &Session) -> Option<(NodeId, (usize, usize))> {
+        s.active().unwrap().selection.key_anchor
+    }
+
+    fn selected(s: &Session, id: NodeId) -> Vec<(usize, usize)> {
+        s.active().unwrap().selection.anchors.get(&id).into_iter().flatten().copied().collect()
+    }
+
+    fn select_parts(s: &mut Session, id: NodeId, anchor: usize, segments: bool) {
+        if segments {
+            s.execute("select.segments", &json!({"id": id.0, "segments": [[0, 0]], "mode": "set"})).unwrap();
+        } else {
+            s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, anchor]], "mode": "set"})).unwrap();
+            s.execute("select.key", &json!({"id": id.0, "anchor": [0, anchor]})).unwrap();
+        }
+    }
+
+    #[test]
+    fn polygon_rounding_modes_clear_direct_selection_only_when_the_layout_changes() {
+        for segments in [false, true] {
+            for (initial, rounded, keep) in [(0.0, 0.0, true), (0.0, 1.0, false), (1.0, 0.0, false), (1.0, 2.0, true)] {
+                let mut s = session();
+                let id = NodeId(s.execute("shape.polygon", &json!({"cx": 0, "cy": 0, "radius": 60, "sides": 6})).unwrap()["id"].as_u64().unwrap());
+                s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 10, "corners": [1]})).unwrap();
+                s.execute("addon.shapes.configure", &json!({"ids": [id.0], "startAngle": 0, "endAngle": 150, "arcMode": "pie"})).unwrap();
+                s.execute("addon.shapes.configure", &json!({"ids": [id.0], "rounded": initial})).unwrap();
+                select_parts(&mut s, id, 3, segments);
+                let before = s.active().unwrap().selection.clone();
+                let outline = pts(&s, id);
+                assert!(s.execute("addon.shapes.configure", &json!({"ids": [id.0], "rounded": 11})).is_err());
+                assert_eq!(s.active().unwrap().selection, before);
+                assert_eq!(pts(&s, id), outline);
+                s.execute("addon.shapes.configure", &json!({"ids": [id.0], "rounded": rounded})).unwrap();
+                assert_eq!(pts(&s, id).len(), outline.len(), "equal counts can hide a different layout");
+                if keep {
+                    assert_eq!(s.active().unwrap().selection, before);
+                } else {
+                    assert_eq!(key_anchor(&s), None);
+                    assert!(selected(&s, id).is_empty());
+                    assert!(!s.active().unwrap().selection.segments.contains_key(&id));
+                    assert!(s.active().unwrap().selection.objects.contains(&id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn polygon_resizing_checks_the_drawn_corner_sources() {
+        for segments in [false, true] {
+            for radius in [80.0, 1e-10] {
+                let mut s = session();
+                let id = NodeId(s.execute("shape.polygon", &json!({"cx": 0, "cy": 0, "radius": 60, "sides": 6})).unwrap()["id"].as_u64().unwrap());
+                s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 10, "corners": [1]})).unwrap();
+                select_parts(&mut s, id, 3, segments);
+                let before = s.active().unwrap().selection.clone();
+                let outline = pts(&s, id);
+                assert!(s.execute("object.setLiveShape", &json!({"id": id.0, "polygonRadius": -1})).is_err());
+                assert_eq!(s.active().unwrap().selection, before);
+                assert_eq!(pts(&s, id), outline);
+                s.execute("object.setLiveShape", &json!({"id": id.0, "polygonRadius": radius})).unwrap();
+                if radius > 1.0 {
+                    assert_eq!(s.active().unwrap().selection, before);
+                } else {
+                    assert_eq!(key_anchor(&s), None);
+                    assert!(selected(&s, id).is_empty());
+                    assert!(!s.active().unwrap().selection.segments.contains_key(&id));
+                    assert!(s.active().unwrap().selection.objects.contains(&id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equivalent_partial_ellipse_angles_keep_direct_selection() {
+        for segments in [false, true] {
+            for (command, mode, start, sweep) in [
+                ("object.setLiveShape", "pie", 0, 540),
+                ("object.setLiveShape", "pie", 360, 540),
+                ("addon.shapes.configure", "pie", 360, 540),
+                ("addon.shapes.configure", "chord", 360, 540),
+                ("addon.shapes.configure", "arc", 360, 540),
+                ("addon.shapes.configure", "arc", 360, 720),
+            ] {
+                let mut s = session();
+                let id = NodeId(
+                    s.execute(
+                        "addon.shapes.ellipse",
+                        &json!({"x": 0, "y": 0, "width": 100, "height": 60,
+                            "startAngle": start, "endAngle": start + sweep, "arcMode": mode}),
+                    )
+                    .unwrap()["id"]
+                        .as_u64()
+                        .unwrap(),
+                );
+                select_parts(&mut s, id, 2, segments);
+                let before = s.active().unwrap().selection.clone();
+                let p = if command == "object.setLiveShape" {
+                    json!({"ids": [id.0], "pieStart": 0, "pieEnd": sweep % 360})
+                } else {
+                    json!({"ids": [id.0], "startAngle": 0, "endAngle": sweep % 360})
+                };
+                s.execute(command, &p).unwrap();
+                assert_eq!(s.active().unwrap().selection, before, "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn polygon_rounding_edits_within_one_mode_keep_direct_selection() {
+        let mut s = session();
+        let id = NodeId(
+            s.execute("addon.shapes.polygon", &json!({"cx": 0, "cy": 0, "radius": 60, "sides": 6, "rounded": 1})).unwrap()["id"].as_u64().unwrap(),
+        );
+        select_parts(&mut s, id, 2, false);
+        let before = s.active().unwrap().selection.clone();
+        let outline = s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "rounded": 2})).unwrap();
+        assert_ne!(s.active().unwrap().doc.node(id).unwrap().path_data(), Some(&outline));
+        assert_eq!(s.active().unwrap().selection, before);
+    }
+}

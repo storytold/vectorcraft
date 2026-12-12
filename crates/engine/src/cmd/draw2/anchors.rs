@@ -250,18 +250,22 @@ pub(in crate::cmd) fn remove_anchors_following(
 ) -> Result<Option<BTreeSet<(usize, usize)>>> {
     anchors.sort_unstable();
     anchors.dedup();
-    if let Some(next) = remove_live_corner_anchors(d, id, &anchors, curvature) {
+    let key = sel.key_anchor.filter(|(k, _)| *k == id).map(|(_, r)| r);
+    if let Some((next, key)) = remove_live_corner_anchors(d, id, &anchors, curvature, key) {
         if d.node(id).and_then(Node::path_data).is_none_or(PathData::is_empty) {
             emptied.put(d, id, vec![])?;
             return Ok(None);
         }
         sel.anchors.remove(&id);
         sel.segments.remove(&id);
+        sel.renumber_key_anchor(id, |_| key);
         return Ok(Some(next));
     }
     let shape: Vec<(usize, bool)> =
         d.node(id).and_then(Node::path_data).map(|p| p.subpaths.iter().map(|sp| (sp.anchors.len(), sp.closed)).collect()).unwrap_or_default();
     let next = following_anchors(&shape, &anchors);
+    let counts: Vec<usize> = shape.iter().map(|&(n, _)| n).collect();
+    sel.renumber_key_anchor(id, |r| after_removal(&counts, &anchors, r));
     // The last first, so the indexes still to come stay valid.
     anchors.reverse();
     let path = path_mut(d, id)?;
@@ -288,10 +292,46 @@ pub(in crate::cmd) fn remove_anchors_following(
     Ok(Some(next))
 }
 
+/// Where anchor `(si, ai)` of a path whose subpaths have `counts` anchors is numbered once
+/// `removed` (ascending, no repeats) go and the subpaths left with fewer than two anchors are
+/// dropped: `None` when it is one of `removed`, its subpath is dropped, or the path has no such
+/// anchor. Pairs past the end of their subpath remove nothing, as [`po::remove_anchors`] reads them.
+fn after_removal(counts: &[usize], removed: &[(usize, usize)], (si, ai): (usize, usize)) -> Option<(usize, usize)> {
+    let &n = counts.get(si)?;
+    if ai >= n || removed.binary_search(&(si, ai)).is_ok() {
+        return None;
+    }
+    let mut rest = removed;
+    let mut kept = 0;
+    for (s, &m) in counts.iter().take(si + 1).enumerate() {
+        let (mine, after) = rest.split_at(rest.iter().take_while(|&&(x, _)| x == s).count());
+        rest = after;
+        let gone = mine.iter().filter(|&&(_, a)| a < m).count();
+        if s == si {
+            return (m - gone >= 2).then(|| (kept, ai - mine.iter().filter(|&&(_, a)| a < ai).count()));
+        }
+        if m - gone >= 2 {
+            kept += 1;
+        }
+    }
+    None
+}
+
+/// The anchors as drawn that follow the removed ones, and where the key anchor is afterwards
+/// (`None` when its corner went).
+type AfterRemoval = (BTreeSet<(usize, usize)>, Option<(usize, usize)>);
+
 /// Remove `anchors` (ascending, no repeats) of path `id` when it has cut Live Corners, keeping
 /// them live ([`vectorcraft_doc::remove_corner_anchors`]), and return the anchors as drawn that
-/// follow the removed ones; `None`, changing nothing, when the corners can't stay live.
-fn remove_live_corner_anchors(d: &mut Document, id: NodeId, anchors: &[(usize, usize)], curvature: bool) -> Option<BTreeSet<(usize, usize)>> {
+/// follow the removed ones, with where the anchor as drawn `key` is afterwards; `None`, changing
+/// nothing, when the corners can't stay live.
+fn remove_live_corner_anchors(
+    d: &mut Document,
+    id: NodeId,
+    anchors: &[(usize, usize)],
+    curvature: bool,
+    key: Option<(usize, usize)>,
+) -> Option<AfterRemoval> {
     let NodeKind::Path { path, live, .. } = &mut d.node_mut(id)?.kind else { return None };
     // A plain path has no corners to keep.
     live.as_ref()?;
@@ -299,6 +339,9 @@ fn remove_live_corner_anchors(d: &mut Document, id: NodeId, anchors: &[(usize, u
     let lc = vectorcraft_doc::LiveCorners::new(path, live.as_deref())?;
     let shape: Vec<(usize, bool)> = lc.base.subpaths.iter().map(|sp| (sp.anchors.len(), sp.closed)).collect();
     let outline: Vec<(usize, usize)> = lc.outline_anchors(&set).into_iter().collect();
+    // The anchor of the uncut outline that the key anchor is drawn for.
+    let outline_key = key.and_then(|r| lc.outline_anchors(&BTreeSet::from([r])).pop_first());
+    let before = lc.sources().to_vec();
     drop(lc);
     vectorcraft_doc::remove_corner_anchors(path, live, &set, |sp, gone| {
         if curvature {
@@ -310,9 +353,17 @@ fn remove_live_corner_anchors(d: &mut Document, id: NodeId, anchors: &[(usize, u
         }
     })?;
     let next = following_anchors(&shape, &outline);
+    let counts: Vec<usize> = shape.iter().map(|&(n, _)| n).collect();
+    let outline_key = outline_key.and_then(|r| after_removal(&counts, &outline, r));
     Some(match vectorcraft_doc::LiveCorners::new(path, live.as_deref()) {
-        Some(lc) => lc.drawn_anchors(&next),
-        None => next,
+        Some(lc) => {
+            let key = key.zip(outline_key).and_then(|(r, (si, ai))| {
+                let k = lc.base.subpaths.get(..si)?.iter().map(|sp| sp.anchors.len()).sum::<usize>() + ai;
+                crate::cmd::object::same_corner_anchor(&before, r, lc.sources(), k)
+            });
+            (lc.drawn_anchors(&next), key)
+        }
+        None => (next, outline_key),
     })
 }
 

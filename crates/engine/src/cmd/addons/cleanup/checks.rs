@@ -1,9 +1,10 @@
 //! Document Health Check: the kinds of issue Artwork Cleanup looks for, and how each is fixed. A
 //! check runs a kind's fix on a copy of the document, so what a check finds is what Fix changes.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use craft_geom::{PathData, Point, Rect};
+use craft_geom::{PathData, Point, Rect, SubPath};
 use craft_pathops::addons as po;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::AppearanceItem;
@@ -103,10 +104,10 @@ impl Kind {
     /// Fix this kind of issue in `scope` of `d` → what changed.
     pub(super) fn fix(self, d: &mut Document, sel: &mut Selection, scope: &mut Scope) -> Result<Outcome> {
         match self {
-            Kind::DuplicateAnchors => reshape(d, scope, |_, p| p.subpaths.iter_mut().map(|sp| po::merge_duplicate_anchors(sp, NEAR)).sum()),
+            Kind::DuplicateAnchors => renumber(d, sel, scope, |sp| po::merge_duplicate_anchors_mapped(sp, NEAR).into_iter().map(Some).collect()),
             Kind::TinyHandles => reshape(d, scope, |_, p| p.subpaths.iter_mut().map(|sp| po::retract_tiny_handles(sp, NEAR)).sum()),
-            Kind::CollinearAnchors => reshape(d, scope, |_, p| p.subpaths.iter_mut().map(|sp| po::remove_collinear_anchors(sp, COLLINEAR)).sum()),
-            Kind::NearlyClosed => reshape(d, scope, |_, p| p.subpaths.iter_mut().map(|sp| usize::from(po::close_nearly_closed(sp, NEAR))).sum()),
+            Kind::CollinearAnchors => renumber(d, sel, scope, |sp| po::remove_collinear_anchors_mapped(sp, COLLINEAR)),
+            Kind::NearlyClosed => renumber(d, sel, scope, close_ends),
             Kind::FilledOpenPaths => reshape(d, scope, close_filled),
             Kind::NearPoints => near_points(d, scope),
             Kind::EmptyArtboards => artboards(d, sel, scope),
@@ -427,6 +428,39 @@ fn reshape(d: &mut Document, scope: &Scope, f: impl Fn(&Node, &mut PathData) -> 
         out.ids.push(id);
     }
     Ok(out)
+}
+
+/// [`reshape`] with `f` on each subpath. `f` returns where each anchor the subpath had is now
+/// (`None` for one that is gone); each anchor fewer is one issue fixed, and the selected anchors
+/// and the key anchor of the paths follow their points.
+fn renumber(d: &mut Document, sel: &mut Selection, scope: &Scope, f: impl Fn(&mut SubPath) -> Vec<Option<usize>>) -> Result<Outcome> {
+    let numbers = RefCell::new(vec![]);
+    let out = reshape(d, scope, |n, p| {
+        let before = p.anchor_count();
+        let to: Vec<Vec<Option<usize>>> = p.subpaths.iter_mut().map(&f).collect();
+        let fixed = before - p.anchor_count();
+        if fixed > 0 {
+            numbers.borrow_mut().push((n.id, to));
+        }
+        fixed
+    })?;
+    for (id, to) in numbers.into_inner() {
+        if let Some(path) = d.node(id).and_then(Node::path_data) {
+            sel.renumber_anchors(id, &to, path);
+        }
+    }
+    Ok(out)
+}
+
+/// Nearly Closed Paths: close `sp` when its ends meet, its last anchor going to its first.
+fn close_ends(sp: &mut SubPath) -> Vec<Option<usize>> {
+    let mut to: Vec<Option<usize>> = (0..sp.anchors.len()).map(Some).collect();
+    if po::close_nearly_closed(sp, NEAR)
+        && let Some(last) = to.last_mut()
+    {
+        *last = Some(0);
+    }
+    to
 }
 
 /// Give path `id` the geometry `p` (it stops being a live shape).
