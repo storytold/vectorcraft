@@ -131,7 +131,12 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
     ok()
 }
 
-/// What `object.align` aligns to: `to`, else the key object (or key guide) when there is one,
+/// A surviving key keeps whole selected paths in point editing, whatever the reference target.
+fn has_selected_points(st: &crate::DocState) -> bool {
+    !st.selection.anchors.is_empty() || st.selection.key_anchor_point(&st.doc).is_some()
+}
+
+/// What `object.align` aligns to: `to`, else the key object, anchor or guide when there is one,
 /// else the selection.
 fn align_to<'a>(s: &Session, p: &'a Value) -> Option<&'a str> {
     str_param(p, "to").or_else(|| s.doc().ok()?.selection.has_key().then_some("key"))
@@ -244,8 +249,8 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let p = automatic_params.as_ref().unwrap_or(p);
-    // Anchor points selected with Direct Selection align themselves, as in Illustrator (#1180).
-    if !s.doc()?.selection.anchors.is_empty() {
+    // Direct-selected points, or whole paths with a preserved key anchor, align as points.
+    if has_selected_points(s.doc()?) {
         return align_anchors(s, p, &ids, m, (h, v));
     }
     let (r, along_x, along_y) = align_reference(s, p, &ids, m, None)?;
@@ -329,6 +334,9 @@ fn key_anchor_point(s: &Session, p: &Value) -> Option<Point> {
 /// Distribute act on the selected anchor points and keep it in place: when they align to the key
 /// ([`align_to`]), or with the spacing of a Distribute command (`spaced`).
 fn key_object(s: &Session, p: &Value, spaced: bool) -> Option<NodeId> {
+    if key_anchor_point(s, p).is_some() {
+        return None;
+    }
     let st = s.doc().ok()?;
     let ancestry = st.doc.ancestry(st.selection.key?)?;
     let kept = ancestry.into_iter().find(|id| st.selection.contains(*id) && st.doc.node(*id).is_some_and(|n| !n.is_layer()))?;
@@ -411,11 +419,7 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], m: Measure, (h, v):
 /// Distribute needs two or more objects and ruler guides, or anchor points selected with Direct
 /// Selection (they may all be on one path).
 pub(super) fn can_distribute(s: &Session) -> std::result::Result<(), String> {
-    if s.active().is_some_and(|st| !st.selection.anchors.is_empty() || st.selection.len() + st.selection.guides.len() >= 2) {
-        Ok(())
-    } else {
-        has_multi(s)
-    }
+    if s.active().is_some_and(|st| has_selected_points(st) || st.selection.len() + st.selection.guides.len() >= 2) { Ok(()) } else { has_multi(s) }
 }
 
 /// What Distribute and Distribute Spacing space: a selected object, or a selected ruler guide
@@ -611,7 +615,7 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Anchor points selected with Direct Selection are distributed themselves, as Align aligns them;
     // with a key object or a key anchor, a spacing places them from it.
-    if !s.doc()?.selection.anchors.is_empty() {
+    if has_selected_points(s.doc()?) {
         let fixed = anchors_key(s, p, spacing, m, |r| (key(r, horiz), 0.0))?;
         return distribute_anchors(s, "Distribute", horiz, spacing.filter(|_| fixed.is_some()), fixed);
     }
@@ -665,7 +669,7 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     let m = measure(s, p, "object.distributeSpacing")?;
     let board = distribute_to(s, p, &ids, m, "object.distributeSpacing")?;
     let spacing = spacing(p, "object.distributeSpacing")?;
-    if !s.doc()?.selection.anchors.is_empty() {
+    if has_selected_points(s.doc()?) {
         let key = anchors_key(s, p, spacing, m, |r| if horiz { (r.x0, r.width()) } else { (r.y0, r.height()) })?;
         return distribute_anchors(s, "Distribute Spacing", horiz, spacing, key);
     }

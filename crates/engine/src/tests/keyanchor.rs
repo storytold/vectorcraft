@@ -1915,6 +1915,7 @@ fn convert_to_shape_keeps_segments_on_an_ellipse_in_either_direction() {
             s.execute("select.segments", &json!({"id": id.0, "segments": [[0, k]], "mode": "set"})).unwrap();
             s.execute("object.shape.convertToShape", &json!({})).unwrap();
             let st = s.doc().unwrap();
+            assert!(matches!(st.doc.node(id).unwrap().live_shape(), Some(vectorcraft_doc::LiveShape::Ellipse { .. })));
             let path = st.doc.node(id).unwrap().path_data().unwrap();
             let segments: Vec<_> = st.selection.segments.get(&id).into_iter().flatten().copied().collect();
             assert_eq!(segments.len(), 1, "{circle}, segment {k}");
@@ -2375,4 +2376,32 @@ fn whole_live_ellipse_angle_edits_keep_direct_selection() {
     s.execute("object.setLiveShape", &json!({"ids": [id.0], "pieStart": 45, "pieEnd": 45})).unwrap();
     assert_eq!(s.doc().unwrap().selection, before);
     assert_eq!(pts(&s, id), outline);
+}
+
+#[test]
+fn whole_path_alignment_uses_the_preserved_key_anchor_point() {
+    for target in [None, Some("auto"), Some("key"), Some("selection")] {
+        for object_key in [false, true] {
+            let mut s = session();
+            let id = path(&mut s, "M100 100 L150 100 L200 100");
+            let other = path(&mut s, "M300 200 L400 200");
+            s.doc_mut().unwrap().selection.objects = vec![id, other];
+            s.doc_mut().unwrap().selection.key_anchor = Some((id, (0, 0)));
+            s.doc_mut().unwrap().selection.key = object_key.then_some(other);
+            let before = pts(&s, id);
+            let mut params = json!({"horizontal": "center", "bounds": "geometric"});
+            if let Some(target) = target {
+                params["to"] = json!(target);
+            }
+            let mut invalid = params.clone();
+            invalid["horizontal"] = json!("invalid");
+            assert!(s.execute("object.align", &invalid).is_err());
+            assert_eq!(pts(&s, other), vec![(300.0, 200.0), (400.0, 200.0)]);
+            s.execute("object.align", &params).unwrap();
+            let x = if target == Some("selection") { 250.0 } else { 100.0 };
+            assert_eq!(key_at(&s), Some((x, before[0].1)), "only a key target keeps the key point fixed");
+            assert_eq!(pts(&s, id), before.iter().map(|&(_, y)| (x, y)).collect::<Vec<_>>());
+            assert_eq!(pts(&s, other), vec![(x, 200.0), (x, 200.0)]);
+        }
+    }
 }

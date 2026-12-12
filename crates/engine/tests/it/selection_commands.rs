@@ -354,6 +354,7 @@ fn one_point_brush_freehand_keeps_the_key_when_the_path_stays_selected() {
         p["connect"] = json!({"id": id.0, "end": "start"});
         assert!(s.execute("brush.freehand", &p).is_err());
         assert_eq!(s.active().unwrap().selection, selection);
+        assert_eq!(s.active().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().brush.as_deref(), Some("Charcoal"));
         p.as_object_mut().unwrap().remove("connect");
         s.execute("brush.freehand", &p).unwrap();
         let state = s.active().unwrap();
@@ -454,12 +455,16 @@ mod key_anchor_layout {
     fn equivalent_partial_ellipse_angles_keep_direct_selection() {
         for segments in [false, true] {
             for (command, mode, start, sweep) in [
-                ("object.setLiveShape", "pie", 0, 540),
-                ("object.setLiveShape", "pie", 360, 540),
-                ("addon.shapes.configure", "pie", 360, 540),
-                ("addon.shapes.configure", "chord", 360, 540),
-                ("addon.shapes.configure", "arc", 360, 540),
-                ("addon.shapes.configure", "arc", 360, 720),
+                ("object.setLiveShape", "pie", 0.0, 540.0),
+                ("object.setLiveShape", "pie", 360.0, 540.0),
+                ("addon.shapes.configure", "pie", 360.0, 540.0),
+                ("addon.shapes.configure", "chord", 360.0, 540.0),
+                ("addon.shapes.configure", "arc", 360.0, 540.0),
+                ("addon.shapes.configure", "arc", 360.0, 720.0),
+                ("object.setLiveShape", "pie", 360.1, 179.9),
+                ("addon.shapes.configure", "pie", 360.1, 179.9),
+                ("addon.shapes.configure", "chord", 360.1, 179.9),
+                ("addon.shapes.configure", "arc", 360.1, 179.9),
             ] {
                 let mut s = session();
                 let id = NodeId(
@@ -474,13 +479,28 @@ mod key_anchor_layout {
                 );
                 select_parts(&mut s, id, 2, segments);
                 let before = s.active().unwrap().selection.clone();
+                let (new_start, new_end) = if start == 360.1 { (0.1, 180.0) } else { (0.0, sweep % 360.0) };
                 let p = if command == "object.setLiveShape" {
-                    json!({"ids": [id.0], "pieStart": 0, "pieEnd": sweep % 360})
+                    json!({"ids": [id.0], "pieStart": new_start, "pieEnd": new_end})
                 } else {
-                    json!({"ids": [id.0], "startAngle": 0, "endAngle": sweep % 360})
+                    json!({"ids": [id.0], "startAngle": new_start, "endAngle": new_end})
                 };
-                s.execute(command, &p).unwrap();
-                assert_eq!(s.active().unwrap().selection, before, "{command}");
+                let result = s.execute(command, &p).unwrap();
+                let node = s.active().unwrap().doc.node(id).unwrap();
+                let pie = if command == "object.setLiveShape" {
+                    let Some(vectorcraft_doc::LiveShape::Ellipse { pie, .. }) = node.live_shape() else { panic!("expected live ellipse") };
+                    *pie
+                } else {
+                    assert_eq!(result["updated"], json!(1));
+                    let Some(vectorcraft_tools::addons::box3d::CustomShape::Ellipse { pie, .. }) =
+                        vectorcraft_tools::addons::box3d::CustomShape::read(node)
+                    else {
+                        panic!("expected custom ellipse")
+                    };
+                    pie
+                };
+                assert_eq!(pie, (new_start, if new_end == 0.0 && command == "object.setLiveShape" { 360.0 } else { new_end }));
+                assert_eq!(s.active().unwrap().selection, before, "{command}, {start}, {sweep}");
             }
         }
     }
@@ -497,5 +517,327 @@ mod key_anchor_layout {
         s.execute("addon.shapes.configure", &json!({"ids": [id.0], "rounded": 2})).unwrap();
         assert_ne!(s.active().unwrap().doc.node(id).unwrap().path_data(), Some(&outline));
         assert_eq!(s.active().unwrap().selection, before);
+    }
+}
+
+#[test]
+fn implicit_corner_picks_follow_the_original_outline_through_a_resize() {
+    use craft_geom::shapes::CornerKind;
+    use vectorcraft_doc::LiveCorners;
+    for (sides, explicit, expected) in [(6, false, Some(2)), (3, false, None), (6, true, Some(2))] {
+        let (mut s, _, _) = session();
+        let id = NodeId(s.execute("shape.polygon", &json!({"cx": 0, "cy": 0, "radius": 60, "sides": 6})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 10, "corners": [1]})).unwrap();
+        // Anchor 6 belongs to corner 5, which disappears when the side count drops.
+        let anchor = if sides == 3 { 6 } else { 3 };
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, anchor]], "mode": "set"})).unwrap();
+        let before = s.active().unwrap().doc.node(id).unwrap().clone();
+        let selection = s.active().unwrap().selection.clone();
+        assert!(s.execute("object.setLiveShape", &json!({"id": id.0, "polygonRadius": -1, "kind": "chamfer"})).is_err());
+        assert_eq!(s.active().unwrap().doc.node(id).unwrap(), &before);
+        assert_eq!(s.active().unwrap().selection, selection);
+        assert!(s.execute("object.setLiveShape", &json!({"id": id.0, "polygonRadius": 80, "corners": [99], "kind": "chamfer"})).is_err());
+        assert_eq!(s.active().unwrap().doc.node(id).unwrap(), &before);
+        assert_eq!(s.active().unwrap().selection, selection);
+        let mut p = json!({"id": id.0, "polygonRadius": 1e-10, "sides": sides, "kind": "chamfer"});
+        if explicit {
+            p["corners"] = json!([2]);
+        }
+        s.execute("object.setLiveShape", &p).unwrap();
+        let corners = LiveCorners::of(s.active().unwrap().doc.node(id).unwrap()).unwrap();
+        for k in 0..sides {
+            assert_eq!(corners.kind(k), if Some(k) == expected { CornerKind::Chamfer } else { CornerKind::Round }, "sides {sides}, corner {k}");
+        }
+    }
+}
+
+#[test]
+fn corner_recuts_expand_independent_anchors_alongside_selected_segments() {
+    use vectorcraft_doc::LiveCorners;
+    for command in ["object.setLiveShape", "addon.pathtools.cornerSet"] {
+        for corner in [0, 1] {
+            for drop_segment in [false, true] {
+                let (mut s, id, _) = session();
+                let segment = (corner + 1) % 4;
+                s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, corner]], "mode": "set"})).unwrap();
+                s.execute("select.segments", &json!({"id": id.0, "segments": [[0, segment]], "mode": "add"})).unwrap();
+                let cuts = if drop_segment { vec![corner, segment] } else { vec![corner] };
+                let p = if command == "object.setLiveShape" {
+                    json!({"id": id.0, "corners": cuts, "radius": 2})
+                } else {
+                    json!({"ids": [id.0], "anchors": cuts, "radius": 2})
+                };
+                s.execute(command, &p).unwrap();
+                let st = s.active().unwrap();
+                let node = st.doc.node(id).unwrap();
+                let c = LiveCorners::of(node).unwrap();
+                let independent = c.anchors_of(&[corner].into());
+                assert!(independent.len() > 1, "the selected corner was cut");
+                let mut expected = independent.clone();
+                let segments = st.selection.segments.get(&id).cloned().unwrap_or_default();
+                assert_eq!(segments.is_empty(), drop_segment, "{command}, corner {corner}");
+                for (si, k) in segments {
+                    let n = node.path_data().unwrap().subpaths[si].anchors.len();
+                    expected.extend([(si, k), (si, (k + 1) % n)]);
+                }
+                assert_eq!(st.selection.anchors.get(&id), Some(&expected), "{command}, corner {corner}, drop {drop_segment}");
+                let after = st.selection.clone();
+                s.execute(command, &p).unwrap();
+                assert_eq!(s.active().unwrap().selection, after, "an unchanged cut keeps the mixed selection");
+            }
+        }
+    }
+}
+
+#[test]
+fn corner_recuts_remap_segments_only_when_their_endpoints_still_join() {
+    for command in ["object.setLiveShape", "addon.pathtools.cornerSet"] {
+        for corner in [0, 1] {
+            for segment in [0, 1, 2, 3] {
+                let (mut s, id, _) = session();
+                s.execute("select.segments", &json!({"id": id.0, "segments": [[0, segment]], "mode": "set"})).unwrap();
+                let before = s.active().unwrap().selection.clone();
+                let p = if command == "object.setLiveShape" {
+                    json!({"id": id.0, "corners": [corner], "radius": 2})
+                } else {
+                    json!({"ids": [id.0], "anchors": [corner], "radius": 2})
+                };
+                let mut invalid = p.clone();
+                invalid["radius"] = json!("invalid");
+                assert!(s.execute(command, &invalid).is_err());
+                assert_eq!(s.active().unwrap().selection, before);
+                s.execute(command, &p).unwrap();
+                let sel = &s.active().unwrap().selection;
+                let expected = if corner == 0 {
+                    (segment != 0).then_some(segment)
+                } else {
+                    match segment {
+                        0 => Some(0),
+                        1 => None,
+                        2 => Some(3),
+                        _ => Some(4),
+                    }
+                };
+                assert_eq!(
+                    sel.segments.get(&id).cloned().unwrap_or_default(),
+                    expected.map(|k| [(0, k)].into()).unwrap_or_default(),
+                    "{command}, corner {corner}, segment {segment}"
+                );
+                let endpoints = expected.map(|k| [(0, k), (0, (k + 1) % 5)].into()).unwrap_or_default();
+                assert_eq!(sel.anchors.get(&id).cloned().unwrap_or_default(), endpoints);
+                let after = sel.clone();
+                s.execute(command, &p).unwrap();
+                assert_eq!(s.active().unwrap().selection, after, "an unchanged cut keeps selection");
+            }
+        }
+    }
+}
+
+#[test]
+fn equivalent_outline_cut_angles_preserve_selection_for_rectangles_and_polygons() {
+    use vectorcraft_tools::addons::box3d::CustomShape;
+    for create in ["addon.shapes.rectangle", "addon.shapes.polygon"] {
+        for mode in ["pie", "chord", "arc"] {
+            let (mut s, _, _) = session();
+            let mut p = if create == "addon.shapes.rectangle" {
+                json!({"x": 0, "y": 0, "width": 100, "height": 60})
+            } else {
+                json!({"cx": 50, "cy": 30, "radius": 60, "sides": 6})
+            };
+            p["startAngle"] = json!(360.1);
+            p["endAngle"] = json!(540);
+            p["arcMode"] = json!(mode);
+            let id = NodeId(s.execute(create, &p).unwrap()["id"].as_u64().unwrap());
+            s.execute("select.segments", &json!({"id": id.0, "segments": [[0, 0]], "mode": "set"})).unwrap();
+            let before = s.active().unwrap().selection.clone();
+            let outline = s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+            assert!(s.execute("addon.shapes.configure", &json!({"ids": [id.0], "startAngle": "invalid"})).is_err());
+            assert_eq!(s.active().unwrap().selection, before);
+            assert_eq!(s.active().unwrap().doc.node(id).unwrap().path_data(), Some(&outline));
+            let result = s.execute("addon.shapes.configure", &json!({"ids": [id.0], "startAngle": 0.1, "endAngle": 180})).unwrap();
+            assert_eq!(result["updated"], json!(1));
+            let stored = CustomShape::read(s.active().unwrap().doc.node(id).unwrap()).unwrap();
+            let (CustomShape::Rectangle { pie, .. } | CustomShape::Polygon { pie, .. }) = stored else { panic!("expected outline shape") };
+            assert_eq!(pie, (0.1, 180.0));
+            assert_eq!(s.active().unwrap().selection, before, "{create}, {mode}");
+            s.execute("addon.shapes.configure", &json!({"ids": [id.0], "startAngle": 90, "endAngle": 270})).unwrap();
+            assert!(!s.active().unwrap().selection.segments.contains_key(&id), "{create}, {mode}: a shifted cut clears selection");
+        }
+    }
+}
+
+fn near_equal_pie_piece_count(command: &str) {
+    let (mut s, _, _) = session();
+    let id = NodeId(
+        s.execute(
+            "addon.shapes.ellipse",
+            &json!({"x": 0, "y": 0, "width": 100, "height": 60,
+            "startAngle": 0, "endAngle": 180.0 - 1e-10, "arcMode": "pie"}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 2]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 2]})).unwrap();
+    let before = s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().anchor_count();
+    let p = if command == "object.setLiveShape" {
+        json!({"id": id.0, "pieEnd": 180.0 + 1e-10})
+    } else {
+        json!({"ids": [id.0], "endAngle": 180.0 + 1e-10})
+    };
+    s.execute(command, &p).unwrap();
+    let st = s.active().unwrap();
+    assert!(st.doc.node(id).unwrap().path_data().unwrap().anchor_count() > before);
+    assert_eq!(st.selection.key_anchor, None);
+    assert!(!st.selection.anchors.contains_key(&id));
+    assert!(st.selection.contains(id));
+}
+
+#[test]
+fn near_equal_live_pie_angles_clear_selection_when_the_curve_piece_count_changes() {
+    near_equal_pie_piece_count("object.setLiveShape");
+}
+
+#[test]
+fn near_equal_custom_pie_angles_clear_selection_when_the_curve_piece_count_changes() {
+    near_equal_pie_piece_count("addon.shapes.configure");
+}
+
+#[test]
+fn alignment_after_a_whole_path_refit_uses_its_surviving_key_anchor() {
+    let pts = |s: &Session, id: NodeId| -> Vec<(f64, f64)> {
+        s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| (a.p.x, a.p.y)).collect()
+    };
+    for command in ["object.path.simplify", "path.smoothRegion"] {
+        let (mut s, _, _) = session();
+        let other = NodeId(s.execute("path.create", &json!({"d": "M400 300 L500 300"})).unwrap()["id"].as_u64().unwrap());
+        let anchors: Vec<_> =
+            (0..=40).map(|i| json!({"x": 100 + i * 5, "y": if command == "object.path.simplify" || i % 2 == 0 { 200 } else { 205 }})).collect();
+        let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+        s.execute("select.key", &json!({"id": id.0, "anchor": [0, 0]})).unwrap();
+        let p =
+            if command == "object.path.simplify" { json!({"tolerance": 10, "wholePaths": true}) } else { json!({"points": [[90, 200], [310, 200]]}) };
+        s.execute(command, &p).unwrap();
+        assert!(pts(&s, id).len() < 41, "{command} refits the path");
+        assert!(s.active().unwrap().selection.anchors.is_empty());
+        let st = s.active().unwrap();
+        assert_eq!(st.selection.key_anchor_point(&st.doc).map(|p| (p.x, p.y)), Some((100.0, 200.0)));
+        // Add another whole path without resetting the preserved key.
+        s.doc_mut().unwrap().selection.objects.push(other);
+        let before = pts(&s, id);
+        s.execute("object.align", &json!({"horizontal": "center", "to": "auto", "bounds": "geometric"})).unwrap();
+        assert_eq!(pts(&s, id), before.iter().map(|&(_, y)| (100.0, y)).collect::<Vec<_>>());
+        let st = s.active().unwrap();
+        assert_eq!(st.selection.key_anchor_point(&st.doc).map(|p| (p.x, p.y)), Some((100.0, 200.0)));
+        assert_eq!(pts(&s, other), vec![(100.0, 300.0), (100.0, 300.0)]);
+    }
+}
+
+#[test]
+fn a_smooth_implicit_pick_keeps_the_original_all_corners_fallback() {
+    use craft_geom::shapes::CornerKind;
+    use vectorcraft_doc::LiveCorners;
+    let (mut s, _, _) = session();
+    let id = NodeId(s.execute("path.create", &json!({"d": "M0 0 L50 0 L100 0 L100 100 L0 100 Z"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let selection = s.active().unwrap().selection.clone();
+    assert!(s.execute("object.setLiveShape", &json!({"id": id.0, "kind": "unknown"})).is_err());
+    assert_eq!(s.active().unwrap().selection, selection);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "kind": "chamfer"})).unwrap();
+    let c = LiveCorners::of(s.active().unwrap().doc.node(id).unwrap()).unwrap();
+    for k in 0..5 {
+        assert_eq!(c.kind(k), if k == 1 { CornerKind::Round } else { CornerKind::Chamfer });
+    }
+    assert_eq!(s.active().unwrap().selection, selection);
+}
+
+#[test]
+fn whole_path_distribution_uses_the_preserved_key_anchor_as_a_point() {
+    let pts = |s: &Session, id: NodeId| -> Vec<(f64, f64)> {
+        s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| (a.p.x, a.p.y)).collect()
+    };
+    for command in ["object.distribute", "object.distributeSpacing"] {
+        for target in ["key", "selection"] {
+            let (mut s, _, _) = session();
+            let id = NodeId(s.execute("path.create", &json!({"d": "M100 0 L200 0"})).unwrap()["id"].as_u64().unwrap());
+            let other = NodeId(s.execute("path.create", &json!({"d": "M300 0 L400 0"})).unwrap()["id"].as_u64().unwrap());
+            s.doc_mut().unwrap().selection.objects = vec![id, other];
+            s.doc_mut().unwrap().selection.key_anchor = Some((id, (0, 0)));
+            let selection = s.active().unwrap().selection.clone();
+            let mut p = json!({"spacing": 10, "to": target, "bounds": "geometric"});
+            if command == "object.distribute" {
+                p["horizontal"] = json!("center");
+            }
+            let mut invalid = p.clone();
+            invalid["spacing"] = json!("invalid");
+            assert!(s.execute(command, &invalid).is_err());
+            assert_eq!(s.active().unwrap().selection, selection);
+            assert_eq!(pts(&s, id), vec![(100.0, 0.0), (200.0, 0.0)]);
+            assert_eq!(pts(&s, other), vec![(300.0, 0.0), (400.0, 0.0)]);
+            s.execute(command, &p).unwrap();
+            let st = s.active().unwrap();
+            assert_eq!(st.selection.key_anchor_point(&st.doc).map(|p| (p.x, p.y)), Some((100.0, 0.0)));
+            if target == "key" {
+                assert_eq!(pts(&s, id), vec![(100.0, 0.0), (110.0, 0.0)], "{command}");
+                assert_eq!(pts(&s, other), vec![(120.0, 0.0), (130.0, 0.0)], "{command}");
+            } else if command == "object.distribute" {
+                assert_eq!(pts(&s, id), vec![(100.0, 0.0), (200.0, 0.0)]);
+                assert_eq!(pts(&s, other), vec![(300.0, 0.0), (400.0, 0.0)]);
+            } else {
+                assert_eq!(pts(&s, id), vec![(100.0, 0.0), (110.0, 0.0)]);
+                assert_eq!(pts(&s, other), vec![(120.0, 0.0), (130.0, 0.0)]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_preserved_key_enables_distribution_on_one_whole_path() {
+    for command in ["object.distribute", "object.distributeSpacing"] {
+        for key in [false, true] {
+            let (mut s, _, _) = session();
+            let id = NodeId(s.execute("path.create", &json!({"d": "M100 0 L200 0 L300 0"})).unwrap()["id"].as_u64().unwrap());
+            s.doc_mut().unwrap().selection.set([id]);
+            s.doc_mut().unwrap().selection.key_anchor = key.then_some((id, (0, 0)));
+            let before = s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+            let selection = s.active().unwrap().selection.clone();
+            let mut p = json!({"spacing": 10, "to": "key"});
+            if command == "object.distribute" {
+                p["horizontal"] = json!("center");
+            }
+            if !key {
+                assert!(matches!(s.execute(command, &p), Err(EngineError::Disabled(..))));
+                assert_eq!(s.active().unwrap().selection, selection);
+                assert_eq!(s.active().unwrap().doc.node(id).unwrap().path_data(), Some(&before));
+                continue;
+            }
+            let mut invalid = p.clone();
+            invalid["spacing"] = json!("invalid");
+            assert!(s.execute(command, &invalid).is_err());
+            assert_eq!(s.active().unwrap().selection, selection);
+            assert_eq!(s.active().unwrap().doc.node(id).unwrap().path_data(), Some(&before));
+            s.execute(command, &p).unwrap();
+            let points: Vec<_> = s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| (a.p.x, a.p.y)).collect();
+            assert_eq!(points, vec![(100.0, 0.0), (110.0, 0.0), (120.0, 0.0)], "{command}");
+            let st = s.active().unwrap();
+            assert_eq!(st.selection.key_anchor_point(&st.doc).map(|p| (p.x, p.y)), Some((100.0, 0.0)));
+        }
+    }
+}
+
+#[test]
+fn implicit_all_corners_includes_vertices_added_by_the_same_shape_edit() {
+    use craft_geom::shapes::CornerKind;
+    use vectorcraft_doc::LiveCorners;
+    let (mut s, _, _) = session();
+    let id = NodeId(s.execute("shape.polygon", &json!({"cx": 0, "cy": 0, "radius": 60, "sides": 6})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.setLiveShape", &json!({"id": id.0, "sides": 7, "kind": "chamfer"})).unwrap();
+    let c = LiveCorners::of(s.active().unwrap().doc.node(id).unwrap()).unwrap();
+    assert!(c.base.anchor_count() > 6);
+    for k in 0..c.base.anchor_count() {
+        assert_eq!(c.kind(k), CornerKind::Chamfer, "corner {k}, including newly added corners");
     }
 }

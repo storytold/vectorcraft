@@ -443,7 +443,6 @@ fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bo
         let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, relative);
         craft_geom::corners::cut_corners(&base, &resolved, &[]).1
     };
-    let effective_cut = |pie: &(f64, f64), mode: &shapes::EllipseMode| ((*mode != shapes::EllipseMode::Whole).then_some(*pie), *mode);
     let whole = |pie: &(f64, f64), mode: &shapes::EllipseMode| {
         let span = (pie.1 - pie.0).rem_euclid(360.0);
         *mode == shapes::EllipseMode::Whole
@@ -454,15 +453,19 @@ fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bo
         let span = (pie.1 - pie.0).rem_euclid(360.0);
         (!whole(pie, mode)).then_some((pie.0.rem_euclid(360.0), if span.min(360.0 - span) < 1e-9 { 360.0 } else { span }))
     };
+    // Whole outline cuts, including open full turns, ignore the start angle.
+    let outline_pie = |pie: &(f64, f64), mode: &shapes::EllipseMode| {
+        let span = (pie.1 - pie.0).rem_euclid(360.0);
+        if span.min(360.0 - span) < 1e-9 { None } else { ellipse_pie(pie, mode) }
+    };
+    let same_cut = |pie, mode, pie2, mode2| mode == mode2 && super::super::object::same_pie_angles(outline_pie(pie, mode), outline_pie(pie2, mode2));
     let same = match (old, new) {
         (
             CustomShape::Rectangle { w, h, radii, radii_relative, pie, arc_mode, .. },
             CustomShape::Rectangle { w: w2, h: h2, radii: radii2, radii_relative: relative2, pie: pie2, arc_mode: arc_mode2, .. },
-        ) => {
-            cut(*w, *h, radii, *radii_relative) == cut(*w2, *h2, radii2, *relative2) && effective_cut(pie, arc_mode) == effective_cut(pie2, arc_mode2)
-        }
+        ) => cut(*w, *h, radii, *radii_relative) == cut(*w2, *h2, radii2, *relative2) && same_cut(pie, arc_mode, pie2, arc_mode2),
         (CustomShape::Ellipse { pie, arc_mode, .. }, CustomShape::Ellipse { pie: pie2, arc_mode: arc_mode2, .. }) => {
-            arc_mode == arc_mode2 && ellipse_pie(pie, arc_mode) == ellipse_pie(pie2, arc_mode2)
+            arc_mode == arc_mode2 && super::super::object::same_pie_angles(ellipse_pie(pie, arc_mode), ellipse_pie(pie2, arc_mode2))
         }
         (
             CustomShape::Polygon { sides, spoke_ratio, rounded, pie, arc_mode, .. },
@@ -470,8 +473,8 @@ fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bo
         ) => {
             // Configured rounding suppresses stored Live Corner cuts, even when an arc leaves
             // the same number of anchors. Compare that mode before trusting the old indices.
-            (sides, spoke_ratio.is_some(), rounded.abs() < 1e-9, effective_cut(pie, arc_mode))
-                == (sides2, spoke_ratio2.is_some(), rounded2.abs() < 1e-9, effective_cut(pie2, arc_mode2))
+            (sides, spoke_ratio.is_some(), rounded.abs() < 1e-9) == (sides2, spoke_ratio2.is_some(), rounded2.abs() < 1e-9)
+                && same_cut(pie, arc_mode, pie2, arc_mode2)
         }
         (CustomShape::Spiral { turns, clockwise, .. }, CustomShape::Spiral { turns: turns2, clockwise: clockwise2, .. }) => {
             (turns, clockwise) == (turns2, clockwise2)
