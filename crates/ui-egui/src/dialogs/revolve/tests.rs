@@ -786,3 +786,53 @@ fn the_light_color_and_the_custom_shading_color_are_color_wells() {
     assert_eq!(color_well(&h).as_deref(), Some("#336699"), "the custom shading color is a well that shows the color");
     h.cancel();
 }
+
+/// In Revolve and Revolve (Classic), the Axis side reset mark sits at least `space.gap.inline` to the right of the
+/// label's colon when Axis side is set to its default or to Right.
+#[test]
+fn a_3d_rows_reset_mark_stands_off_its_labels_colon() {
+    const LABEL: &str = "Axis side";
+    let mut h = ThreeD::new(app_with(SQUARE));
+    h.settle();
+    let gap = craft::ui::style::StyleCx::with_root(h.fixture.ctx(), |cx| cx.tokens.space.gap.inline);
+    for (effect, edge) in [REVOLVE, CLASSIC_REVOLVE].into_iter().flat_map(|e| [(e, None), (e, Some("right"))]) {
+        let case = format!("{effect}, edge {edge:?}");
+        assert!(h.app().three_d_dialog.is_none(), "{case}: the previous dialog is closed");
+        reopen(&mut h, json!({"effect": effect, "item": null}));
+        h.set("__page", json!("object"));
+        if let Some(edge) = edge {
+            h.set("edge", json!(edge));
+        }
+        let shapes = h.fixture.frame_shapes();
+        let texts = h.fixture.texts();
+        let label = texts
+            .iter()
+            .find(|run| run.text.trim().trim_end_matches(':').trim_end() == LABEL)
+            .unwrap_or_else(|| panic!("{case}: missing {LABEL} label"));
+        let row = label.rect.y_range();
+        let colon = if label.text.trim_end().ends_with(':') {
+            label
+        } else {
+            texts
+                .iter()
+                .filter(|run| run.text.trim() == ":" && row.contains(run.rect.center().y) && run.rect.center().x > label.rect.center().x)
+                .min_by(|a, b| a.rect.left().total_cmp(&b.rect.left()))
+                .unwrap_or_else(|| panic!("{case}: missing {LABEL} colon"))
+        };
+        let mut marks = shapes.iter().filter_map(|shape| match shape {
+            egui::Shape::Circle(mark) if row.contains(mark.center.y) => Some(mark),
+            _ => None,
+        });
+        let mark = marks.next().unwrap_or_else(|| panic!("{case}: missing {LABEL} reset mark"));
+        assert!(marks.next().is_none(), "{case}: multiple circles line up with the {LABEL} label");
+        if edge.is_none() {
+            assert_eq!(mark.fill.a(), 0, "{case}: the {LABEL} reset ring has a visible fill");
+            assert!(mark.stroke.width > 0.0 && mark.stroke.color.a() > 0, "{case}: the {LABEL} reset ring needs a visible stroke");
+        } else {
+            assert!(mark.fill.a() > 0, "{case}: the {LABEL} reset dot needs a visible fill");
+        }
+        let apart = mark.visual_bounding_rect().left() - colon.rect.right();
+        assert!(apart >= gap, "{case}: the {LABEL} reset mark is {apart} past the colon, less than {gap}");
+        h.cancel();
+    }
+}
