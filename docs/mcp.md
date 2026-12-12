@@ -14015,8 +14015,19 @@ documents every field:
   unplaced, because placing its art would take the printed art past 16,000,000 objects or draw it deeper than 128
   levels, is judged by its symbol's own art instead. Only the printed copy is marked: the document and its own overprint settings do not change. Composite
   output ignores the option, and the Print dialog's Overprint Black checkbox is disabled unless Mode is Separations.
-- `graphics: {autoFlatness, flatness, fonts}` and `color: {intent, preserveNumbers}` (the intent colours separate
-  with; without preserveNumbers CMYK colours are separated again).
+- `graphics: {autoFlatness, flatness, fonts, postscript: "3"|"2", dataFormat: ascii|binary}` (the last two are the
+  language level and image data of a PostScript file) and `color: {intent, preserveNumbers}` (the intent colors
+  separate with; without preserveNumbers CMYK colors are separated again).
+- `ppd: {path, pageSize}` prints with a PostScript Printer Description (`.ppd`, at most 4 MB): the page size
+  `pageSize` names (a `*PageSize` keyword; empty: the PPD's `*DefaultPageSize`) is the paper instead of `media`, and
+  that size's `*ImageableArea` gives the edges the device can't print on each side instead of `margin`; `margin`
+  applies to a size without one. A PPD whose `*LanguageLevel` is below 3 prints PostScript at level 2, and
+  `file.print` refuses an explicit `level: 3` with it. `print.ppd {path}` → `{nickname, languageLevel,
+  resolution, defaultPageSize, pageSizes: [{name, label, width, height, edges}]}` lists what a PPD offers, and
+  `print.preview` answers `ppd` with the size it used and each sheet's `imageable` area on the page. The PPD syntax is
+  described at https://www.cups.org/doc/spec-ppd.html. The web build reads no files by path, so its Print dialog has
+  no PPD row. With a PPD, the Print dialog asks a print queue for the driver's paper of the PPD page size, either way
+  up and to within half a point, and asks for no paper when the driver lists none.
 
 Halftone screens and a fixed flatness are not written to the PDF (the output device's apply): the warnings say so,
 as they do for art larger than the imageable area. Type in a font family that isn't available prints in the fallback
@@ -14038,10 +14049,15 @@ fit. Each kind keeps the order it is given in.
 ```
 
 Print to a PostScript file: `file.print {format: "postscript"}` (the default for a `.ps` path) writes the same job as
-PostScript, `level: 3` (default) or `2`, answering `format: "postscript"` (`"pdf"` otherwise; in the app the job is
-saved, not sent to a printer). The file follows the
-DSC: `%%Pages` is the page count (copies included), each `%%Page` sets its paper size, separations name their ink
-(`%%PlateColor`) and set its halftone screen (`frequency`, `angle`, a round dot), a fixed flatness is written
+PostScript, `level: 3` or `2` (default: the settings' `graphics.postscript`, or `2` with a PPD below level 3),
+answering `format: "postscript"` (`"pdf"` otherwise; in the app, PostScript File in the Printer list saves the job).
+`dataFormat: ascii|binary` (default: the settings' `graphics.dataFormat`, `ascii`) sends image data as ASCII85 text
+or as binary blocks.
+Binary output uses a `SubFileDecode` filter of the exact length inside `%%BeginData: <n> Binary Bytes` …
+`%%EndData` and reports when reused Level 2 images stay in ASCII85. The header says `%%DocumentData: Binary`
+when the file contains binary blocks. The file follows the DSC: `%%Pages` is the page count (copies included),
+each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) and set its halftone screen
+(`frequency`, `angle`, a round dot), a fixed flatness is written
 (`setflat`), negatives invert the transfer, and the marks print in Registration. PostScript has no transparency: it
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning.
 
@@ -14061,6 +14077,8 @@ others as outlines, and `none` or `complete` adds a note saying so.
 
 ```json
 {"name":"run_command","arguments":{"command":"file.print","params":{"path":"/tmp/job.ps","level":2,"settings":{"output":{"mode":"separations"}}}}}
+{"name":"run_command","arguments":{"command":"print.ppd","params":{"path":"/tmp/imagesetter.ppd"}}}
+{"name":"run_command","arguments":{"command":"file.print","params":{"path":"/tmp/job.ps","settings":{"ppd":{"path":"/tmp/imagesetter.ppd","pageSize":"A4"},"graphics":{"dataFormat":"binary"}}}}}
 ```
 
 ## Data Recovery

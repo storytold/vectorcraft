@@ -261,6 +261,9 @@ mod tests_psd;
 mod tests_print;
 
 #[cfg(test)]
+mod tests_print_ppd;
+
+#[cfg(test)]
 mod tests_print_presets;
 
 #[cfg(test)]

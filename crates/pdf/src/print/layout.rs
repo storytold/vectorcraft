@@ -31,6 +31,8 @@ pub(crate) struct Layout {
     pub tile: Option<(usize, usize)>,
     /// The page size in points (turned when transverse).
     pub size: (f64, f64),
+    /// The imageable area in page space.
+    pub imageable: Rect,
     /// How the paper is turned.
     pub orientation: Orientation,
     /// Horizontal and vertical scale (1 = 100%).
@@ -67,6 +69,9 @@ pub struct TileGrid {
     pub printed: Vec<usize>,
     /// Every tile as `[x0, y0, x1, y1]` in document space, across then down.
     pub tiles: Vec<[f64; 4]>,
+    /// The paper's unprintable edges before its turns, `[left, top, right, bottom]` (pt).
+    #[serde(skip)]
+    pub edges: [f64; 4],
 }
 
 /// Calls `f` with the bounds of each object of `n` that prints: visible, not on a template
@@ -224,11 +229,15 @@ pub(crate) fn region_scale(doc: &Document, set: &PrintSettings, r: Rect) -> Opti
         false => set.orientation.landscape(),
     };
     let paper = if landscape { (ph, pw) } else { (pw, ph) };
-    let m = set.margin;
-    let imageable = Rect::new(m, m, paper.0 - m, paper.1 - m);
-    if imageable.width() < 1.0 || imageable.height() < 1.0 {
+    // The imageable area as `layout` finds it: the device's edges on the page as it prints, turned
+    // back onto the paper.
+    let (turn, page_size) = turns(set, paper, !set.auto_rotate && set.orientation.flipped());
+    let e = set.insets((page_size.0 > page_size.1) != (pw > ph));
+    let page_imageable = Rect::new(e[0], e[1], page_size.0 - e[2], page_size.1 - e[3]);
+    if page_imageable.width() < 1.0 || page_imageable.height() < 1.0 {
         return None;
     }
+    let imageable = turn.inverse().transform_rect_bbox(page_imageable);
     let marks = crate::printer_marks(&set.marks);
     print_scale(set, &marks, crate::page_bleed(&set.bleed, doc), imageable, r)
 }
@@ -267,10 +276,22 @@ pub(crate) fn layout(
             false => set.orientation,
         };
         let paper = if orientation.landscape() { (ph, pw) } else { (pw, ph) };
-        let m = set.margin;
-        let imageable = Rect::new(m, m, paper.0 - m, paper.1 - m);
-        if imageable.width() < 1.0 || imageable.height() < 1.0 {
-            return Err(PdfError::BadSetting(format!("margin: a {m} pt margin leaves no imageable area on the paper")));
+        let flipped = !set.auto_rotate && orientation.flipped();
+        let (turn, page_size) = turns(set, paper, flipped);
+        let page = Rect::new(0.0, 0.0, page_size.0, page_size.1);
+        // The device's unprintable edges are on the page as it prints; the art is laid out on the
+        // paper before its turns, so the imageable area is turned back onto it.
+        let page_edges = set.insets((page_size.0 > page_size.1) != (pw > ph));
+        let page_imageable = Rect::new(page_edges[0], page_edges[1], page_size.0 - page_edges[2], page_size.1 - page_edges[3]);
+        let imageable = turn.inverse().transform_rect_bbox(page_imageable);
+        // The edges on the paper before its turns, `[left, top, right, bottom]`.
+        let edges = [imageable.x0, imageable.y0, paper.0 - imageable.x1, paper.1 - imageable.y1];
+        if page_imageable.width() < 1.0 || page_imageable.height() < 1.0 {
+            let m = set.margin;
+            return Err(PdfError::BadSetting(match set.imageable {
+                None => format!("margin: a {m} pt margin leaves no imageable area on the paper"),
+                Some(_) => "the PPD's imageable area leaves no room on the paper".to_string(),
+            }));
         }
         let Some(scale) = print_scale(set, &marks, bleed, imageable, r) else {
             return Err(PdfError::BadSetting(format!("{what} doesn't fit the paper with its bleed and marks")));
@@ -278,9 +299,6 @@ pub(crate) fn layout(
         let (bleed_s, most) = reach_around(&marks, bleed, scale);
         let size = (r.width() * scale.0, r.height() * scale.1);
         let extent = (most[2] + size.0 + most[3], most[0] + size.1 + most[1]);
-        let flipped = !set.auto_rotate && orientation.flipped();
-        let (turn, page_size) = turns(set, paper, flipped);
-        let page = Rect::new(0.0, 0.0, page_size.0, page_size.1);
         let bleed_box = outset(r, bleed);
         let place_at = |trim: Rect| {
             Affine::translate(trim.origin().to_vec2()) * Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate(-r.origin().to_vec2())
@@ -297,6 +315,7 @@ pub(crate) fn layout(
             artboard,
             tile,
             size: page_size,
+            imageable: page_imageable,
             orientation,
             scale,
             view,
@@ -364,8 +383,8 @@ pub(crate) fn layout(
         let step = (tile.0 - o, tile.1 - o);
         // The tile origin's page starts the grid: its imageable area's corner is the origin's point
         // (a full page's imageable area is inside the margin).
-        let inside = if set.scaling == PrintScaling::TileFull { m } else { 0.0 };
-        let start = origin.map(|(ox, oy)| (most[2] + ox * scale.0 - inside, most[0] + oy * scale.1 - inside));
+        let inside = if set.scaling == PrintScaling::TileFull { (edges[0], edges[1]) } else { (0.0, 0.0) };
+        let start = origin.map(|(ox, oy)| (most[2] + ox * scale.0 - inside.0, most[0] + oy * scale.1 - inside.1));
         let (first_x, cols) = span(start.map(|s| s.0), extent.0, tile.0, step.0, o);
         let (first_y, rows) = span(start.map(|s| s.1), extent.1, tile.1, step.1, o);
         let grid = (start.map_or(0.0, |s| s.0) + first_x * step.0, start.map_or(0.0, |s| s.1) + first_y * step.1);
@@ -398,7 +417,7 @@ pub(crate) fn layout(
             pages.push(base(view, Some(w), place, area, trim, boxes(view, trim), Some((t, count)), vec![]));
         }
         let tiles = (0..count).map(|t| from_doc.transform_rect_bbox(window(t))).map(|b| [b.x0, b.y0, b.x1, b.y1]).collect();
-        grids.push(TileGrid { artboard, columns: cols, rows, printed: pick.iter().map(|t| t + 1).collect(), tiles });
+        grids.push(TileGrid { artboard, columns: cols, rows, printed: pick.iter().map(|t| t + 1).collect(), tiles, edges });
     }
     if pages.is_empty() {
         return Err(PdfError::BadSetting("nothing to print".into()));

@@ -549,7 +549,7 @@ pub fn is_paper_keyword(k: &str) -> bool {
 /// over those of the print preset `preset` names) on `printer` (default: the system's default), or
 /// save the job as a PDF at `path` (else a picked file, the web downloads it) with `toFile`, a
 /// `path` or no print service. A PostScript file
-/// (`format: "postscript"` or a `.ps` path, at `level`, flattened with `flattenerPreset`) is saved
+/// (`format: "postscript"` or a `.ps` path, at `level` with `dataFormat`, flattened with `flattenerPreset`) is saved
 /// the same way.
 pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
@@ -561,7 +561,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         return Err("The print service cannot apply a paper keyword for this job.".into());
     }
     let mut q = json!({});
-    for k in ["preset", "settings", "format", "level", "flattenerPreset", "maxPages"] {
+    for k in ["preset", "settings", "format", "level", "dataFormat", "flattenerPreset", "maxPages"] {
         // An explicit null `maxPages` goes on, so the engine rejects it instead of printing every page.
         if let Some(v) = p.get(k).filter(|v| !v.is_null() || k == "maxPages") {
             q[k] = v.clone();
