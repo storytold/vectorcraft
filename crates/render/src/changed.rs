@@ -178,8 +178,8 @@ impl Diff<'_, '_> {
     /// Members in the same order compare one by one. Members added, removed or restacked count
     /// before and after, except those that kept their place unchanged.
     fn children(&mut self, mut old: &[Arc<Node>], mut new: &[Arc<Node>]) {
-        if old.len() == new.len() {
-            // The unchanged ends already agree in order and draw identically.
+        if old.len() >= 1024 && old.len() == new.len() {
+            // On wide layers the unchanged ends already agree in order and draw identically.
             let same_node = |(a, b)| Arc::ptr_eq(a, b);
             let Some(first) = old.iter().zip(new).position(|pair| !same_node(pair)) else { return };
             let suffix = old[first..].iter().zip(&new[first..]).rev().take_while(|&pair| same_node(pair)).count();
