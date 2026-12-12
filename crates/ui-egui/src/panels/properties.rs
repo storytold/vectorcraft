@@ -34,7 +34,29 @@ pub struct PropertiesUi {
     /// An edit made during a drag whose sections are not measured yet.
     measure_pending: bool,
     /// The selection whose Transform field should take the focus when the panel shows it.
-    focus_selection: Option<u64>,
+    focus_selection: Option<SelectionFocus>,
+}
+
+#[derive(Clone, Debug)]
+struct SelectionFocus {
+    content: u64,
+    flyout_frame: Option<u64>,
+}
+
+impl SelectionFocus {
+    fn ready(&mut self, ui: &Ui, in_flyout: bool) -> bool {
+        if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+            return false;
+        }
+        // A newly opened flyout gives one of its group controls focus after drawing the panel.
+        // Move focus to Rotate on the next frame, after that request has been handled.
+        let frame = ui.ctx().cumulative_frame_nr();
+        if in_flyout && *self.flyout_frame.get_or_insert(frame) == frame {
+            ui.ctx().request_repaint();
+            return false;
+        }
+        true
+    }
 }
 
 /// Reveal Properties and focus the Rotate field of the selected artwork once it is drawn.
@@ -48,7 +70,7 @@ pub(crate) fn focus_selection(app: &mut VectorcraftApp) -> Result<Value, String>
     } else {
         crate::panel_docking::reveal_panel(app, "properties")?;
     }
-    app.ui.properties_panel.focus_selection = Some(content_key(app));
+    app.ui.properties_panel.focus_selection = Some(SelectionFocus { content: content_key(app), flyout_frame: None });
     Ok(json!({"field": "rotate"}))
 }
 
@@ -87,7 +109,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let guides = super::transform::selected_guides(app);
     let header = heading(first.as_deref(), n_sel, editing_artboards, guides.is_some());
     let content = content_key(app);
-    if app.ui.properties_panel.focus_selection.is_some_and(|target| target != content) {
+    if app.ui.properties_panel.focus_selection.as_ref().is_some_and(|target| target.content != content) {
         app.ui.properties_panel.focus_selection = None;
     }
     let revision = app.session.active().map(|st| (st.uid, st.revision));
