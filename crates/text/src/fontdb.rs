@@ -53,6 +53,8 @@ pub use dirs::{
 };
 #[cfg(test)]
 pub(crate) use dirs::{sfnt_of, uses_font_service};
+#[cfg(feature = "bundled-fonts")]
+pub(crate) use face::INTER_REGULAR;
 use face::Instances;
 pub(crate) use face::PathAlignHeights;
 pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins, OutlineFormat};

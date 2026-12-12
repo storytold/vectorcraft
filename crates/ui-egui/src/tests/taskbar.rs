@@ -382,14 +382,13 @@ fn locked(app: &VectorcraftApp, id: u64) -> bool {
     app.session.active().unwrap().doc.node(NodeId(id)).unwrap().locked
 }
 
-/// The basic shape tools: the tool ids, and the Shape Properties heading each tool's shape shows
-/// (none for the star, a plain path).
-const SHAPE_TOOLS: [(&str, Option<&str>); 5] = [
-    ("rectangle", Some("Rectangle Properties:")),
-    ("roundedRectangle", Some("Rectangle Properties:")),
-    ("ellipse", Some("Ellipse Properties:")),
-    ("polygon", Some("Polygon Properties:")),
-    ("star", None),
+/// The basic shape tools: the tool ids, and the Shape Properties heading each tool's shape shows.
+const SHAPE_TOOLS: [(&str, &str); 5] = [
+    ("rectangle", "Rectangle Properties:"),
+    ("roundedRectangle", "Rectangle Properties:"),
+    ("ellipse", "Ellipse Properties:"),
+    ("polygon", "Polygon Properties:"),
+    ("star", "Star Properties:"),
 ];
 
 /// The Type tools whose bar shows the font and Fill controls.
@@ -539,17 +538,17 @@ fn selection_kinds_offer_their_actions() {
             &["lock"],
             &["shapeProperties"],
         ),
-        row("a star keeps Lock", basic("shape.star", json!({"cx": 200, "cy": 150, "radius1": 40})), &["lock"], &["shapeProperties"]),
+        row("a star", basic("shape.star", json!({"cx": 200, "cy": 150, "radius1": 40})), &["shapeProperties"], &["lock"]),
         row(
-            "a star with live corners keeps Lock",
+            "a star with live corners",
             |app| {
                 let s = id(app.run("shape.star", json!({"cx": 300, "cy": 150, "radius1": 40})).unwrap());
                 select(app, &[s]);
                 app.run("object.setLiveShape", json!({"radius": 4})).unwrap();
                 assert!(matches!(live(app, s), vectorcraft_doc::LiveShape::Star { radii, .. } if !radii.is_empty()));
             },
-            &["lock"],
             &["shapeProperties"],
+            &["lock"],
         ),
         row(
             "a group keeps Lock",
@@ -1284,6 +1283,7 @@ fn a_basic_shape_shows_its_properties_in_place_of_lock() {
         (id(app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Rectangle Properties:"),
         (id(app.run("shape.ellipse", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Ellipse Properties:"),
         (id(app.run("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 40, "sides": 6})).unwrap()), "Polygon Properties:"),
+        (id(app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 40})).unwrap()), "Star Properties:"),
     ];
     app.run("tool.select", json!({"tool": "selection"})).unwrap();
     for (shape, heading) in shapes {
@@ -1340,6 +1340,26 @@ fn the_shape_properties_popup_edits_the_shape() {
     assert_eq!(sides(&app), 5);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(sides(&app), 6);
+
+    let star = id(app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 40, "radius2": 20, "points": 7})).unwrap());
+    select(&mut app, &[star]);
+    let star_shape = |app: &VectorcraftApp| match live(app, star) {
+        vectorcraft_doc::LiveShape::Star { r1, r2, points, .. } => (points, r1, r2),
+        l => panic!("{l:?}"),
+    };
+    let undo = app.session.active().unwrap().history.undo.len();
+    edit(&mut app, "7", "9");
+    assert_eq!(star_shape(&app), (9, 40.0, 20.0), "Points");
+    on_canvas(&mut app, |rig| {
+        rig.click("Shape Properties");
+        let ratio = rig.field_after("Ratio");
+        rig.enter_value(ratio, "0.25");
+    });
+    assert_eq!(star_shape(&app), (9, 40.0, 10.0), "Ratio");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 2, "one undo step each");
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(star_shape(&app), (7, 40.0, 20.0));
 }
 
 /// The popup stays open while a polygon's Corner dropdown is open, so a corner type can be picked from it.
@@ -1477,10 +1497,9 @@ fn the_unlinked_corner_menus_fit_a_narrow_panel() {
     assert!(menus.iter().all(|(_, r)| r.right() <= width), "{menus:?}");
 }
 
-/// Each basic shape tool, just after it draws a shape, shows Edit Path, Fill and Stroke for it, and
-/// Shape Properties for a live rectangle, rounded rectangle, ellipse or polygon. The bar leaves out the
-/// selection tools' Duplicate, Offset Path, Simplify, Recolor Artwork and Lock, and shows nothing
-/// during the drag that draws the shape.
+/// Each basic shape tool, just after it draws a shape, shows Edit Path, Fill, Stroke and Shape Properties
+/// for it. The bar leaves out the selection tools' Duplicate, Offset Path, Simplify, Recolor Artwork and
+/// Lock, and shows nothing during the drag that draws the shape.
 #[test]
 fn shape_tools_show_edit_path_paint_and_properties_after_drawing() {
     let mut app = app();
@@ -1493,19 +1512,16 @@ fn shape_tools_show_edit_path_paint_and_properties_after_drawing() {
         assert_eq!(st.selection.objects.len(), 1, "{tool} drew and selected a shape");
         let shape = st.selection.objects[0].0;
         let o = offer(&mut app).unwrap_or_else(|| panic!("{tool}: the bar shows"));
-        for what in ["editPath", "fill", "stroke"] {
+        for what in ["editPath", "fill", "stroke", "shapeProperties"] {
             assert!(offers(&o, what), "{tool}: {what} in {:?}", names_of(&o));
         }
-        assert_eq!(offers(&o, "shapeProperties"), heading.is_some(), "{tool}: {:?}", names_of(&o));
         for what in ["duplicate", "offsetPath", "simplify", "recolor", "lock"] {
             assert!(!offers(&o, what), "{tool}: {what} is left out of {:?}", names_of(&o));
         }
         on_canvas(&mut app, |rig| {
             assert!(rig.target("More Options").is_some(), "{tool}: More Options");
-            if let Some(heading) = heading {
-                rig.click("Shape Properties");
-                assert!(rig.has_text(heading), "{tool}: {heading}");
-            }
+            rig.click("Shape Properties");
+            assert!(rig.has_text(heading), "{tool}: {heading}");
         });
         assert!(!locked(&app, shape), "{tool}: the button doesn't lock the shape");
     }
@@ -2274,4 +2290,53 @@ fn the_task_bar_shape_properties_popover_anchors_to_its_button() {
             button.rect
         );
     });
+}
+
+/// On a canvas too narrow for its row, the bar for selected point type wraps inside the canvas: it stays clear of
+/// both scroll bars and keeps a gap from the canvas's left edge. The bar for a selection larger than the view, at
+/// the bottom of the canvas, stays above the horizontal scroll bar.
+#[test]
+fn the_task_bar_stays_clear_of_the_scroll_bars_and_the_canvas_edge() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let t = id(app.run("text.create", json!({"x": 60, "y": 120, "text": "Hello", "size": 20})).unwrap());
+    let large = id(app.run("shape.rectangle", json!({"x": -3000, "y": -3000, "width": 6000, "height": 6000})).unwrap());
+    for (case, selected) in [("point type", t), ("a rectangle larger than the view", large)] {
+        select(&mut app, &[selected]);
+        let (bar, vertical, horizontal) = driven(
+            &mut app,
+            vec2(520.0, 600.0),
+            |app, ui| {
+                canvas::show(app, ui);
+            },
+            |rig| {
+                let bar = rig.target(BAR).expect("the bar shows").rect;
+                let vertical = rig.target("Vertical scroll bar").expect("the vertical scroll bar shows").rect;
+                let horizontal = rig.target("Horizontal scroll bar").expect("the horizontal scroll bar shows").rect;
+                (bar, vertical, horizontal)
+            },
+        );
+        assert!(bar.right() <= vertical.left(), "{case}: the bar {bar:?} reaches over the vertical scroll bar {vertical:?}");
+        assert!(bar.bottom() <= horizontal.top(), "{case}: the bar {bar:?} reaches over the horizontal scroll bar {horizontal:?}");
+        assert!(bar.left() > horizontal.left(), "{case}: the bar {bar:?} touches the canvas's left edge at {}", horizontal.left());
+    }
+}
+
+/// Floating controls disappear when the scroll bars leave no canvas area and return after the canvas grows.
+#[test]
+fn floating_controls_return_after_the_canvas_has_no_usable_area() {
+    for (tool, control) in
+        [("selection", BAR), ("quickPen", "Quick Pen"), ("contour", "Bake"), ("freeTransform", "Perspective Distort"), ("dimension", "Tool Options…")]
+    {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+        app.select_tool(tool);
+        on_canvas(&mut app, |rig| {
+            assert!(rig.target(control).is_some(), "{tool}: the control initially shows");
+            rig.fx.room(vec2(8.0, 8.0));
+            assert!(rig.target(control).is_none(), "{tool}: no control reaches into the scroll bar strips");
+            rig.fx.room(CANVAS_ROOM);
+            assert!(rig.target(control).is_some(), "{tool}: the control returns when there is room again");
+        });
+    }
 }
