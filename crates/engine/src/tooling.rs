@@ -302,8 +302,8 @@ impl Session {
     /// selection tool from other tools (Alt on the lent Direct Selection gesture stays copy/subtract).
     /// Cmd alone lends Direct Selection the Selection tool, whose bounding box transforms the
     /// object (#3901; <https://community.adobe.com/t5/illustrator-discussions/handles-disappar-on-shape-with-direct-selection-tool/m-p/14848662>).
-    /// Group Selection lends the Selection tool, and the Selection tool lends Direct Selection or
-    /// Group Selection, whichever was chosen last (Direct Selection until one is).
+    /// Group Selection lends the Selection tool. The Selection tool lends Group Selection with
+    /// Cmd+Alt, or the last-used Direct or Group Selection with Cmd alone.
     /// Perspective Selection keeps Cmd+Alt drags to copy objects on their perspective plane.
     /// None for the view tools.
     fn lent_tool(&self, id: &str, mods: &Mods) -> Option<&'static str> {
@@ -318,7 +318,7 @@ impl Session {
             return Some("selection");
         }
         if id == "selection" && mods.cmd {
-            return Some(self.last_part_selection_tool.unwrap_or("directSelection"));
+            return Some(if mods.alt { "groupSelection" } else { self.last_part_selection_tool.unwrap_or("directSelection") });
         }
         if id == "perspectiveSelection" && mods.cmd && mods.alt {
             return None;
@@ -435,7 +435,8 @@ impl Session {
     /// direction handle to mirror the opposite handle.
     fn lent_tool_at(&mut self, p: Point, mods: &Mods, view: ViewInfo) -> Option<&'static str> {
         let id = self.lent_tool(self.tool.id(), mods)?;
-        let behind = self.tool.id() == "selection" && self.with_tool_cx(view, |_, cx| vectorcraft_tools::select::selects_behind_at(cx, p));
+        let behind =
+            self.tool.id() == "selection" && !mods.alt && self.with_tool_cx(view, |_, cx| vectorcraft_tools::select::selects_behind_at(cx, p));
         let kept = !behind && self.with_tool_cx(view, |t, cx| t.keeps_cmd_press(cx, p, *mods));
         (!behind && !kept).then_some(id)
     }
@@ -1093,8 +1094,8 @@ impl Session {
         self.leave_draw_inside(ev, view)?;
         self.tell_tool_history_moved();
         self.note_cmd_held(&ev.mods);
-        // A Cmd press with the Selection tool, lent or not, arms Select Behind for the next one.
-        let arms = ev.kind == PointerKind::Down && ev.mods.cmd && self.lender.is_none() && self.tool.id() == "selection";
+        // A Cmd press with the Selection tool arms Select Behind. Cmd+Alt is for Group Selection.
+        let arms = ev.kind == PointerKind::Down && ev.mods.cmd && !ev.mods.alt && self.lender.is_none() && self.tool.id() == "selection";
         let (ev, settled) = self.lend_selection_tool(ev, view)?;
         if arms {
             self.behind_armed = Some(self.active().map(|d| d.uid));

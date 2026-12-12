@@ -5563,6 +5563,31 @@ fn cmd_lends_the_selection_tool_direct_selection_or_group_selection_chosen_last(
 }
 
 #[test]
+fn cmd_alt_borrows_group_selection_from_the_selection_tool() {
+    let mut s = session();
+    let v = view();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    let b = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    let group = NodeId(s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    s.select_tool("selection", v).unwrap();
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let group_keys = Mods { alt: true, ..cmd };
+
+    assert_eq!(s.lent_tool_id(&cmd), Some("directSelection"));
+    assert_eq!(s.shown_tool_id(&group_keys), "groupSelection");
+    for expected in [a, group] {
+        s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 150.0).with_mods(group_keys), v).unwrap();
+        assert_eq!(s.tool_id(), "groupSelection");
+        s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 150.0).with_mods(group_keys), v).unwrap();
+        assert_eq!(s.tool_id(), "selection");
+        assert!(s.active().unwrap().selection.contains(expected));
+        assert!(!s.behind_armed());
+    }
+    assert_eq!(s.lent_tool_id(&cmd), Some("directSelection"));
+}
+
+#[test]
 fn a_cmd_double_click_goes_to_the_tool_the_clicks_went_to() {
     // With the Selection tool, Cmd-clicks go to Direct Selection, and so does the double-click
     // after them: it does not isolate the group as the Selection tool's double-click would.
