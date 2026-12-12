@@ -1,5 +1,5 @@
 //! Separations Preview panel: process plates C/M/Y/K plus spot plates with eye toggles (one visible
-//! plate renders as grayscale ink coverage; Alt-click an eye to show only that plate, and Alt-click
+//! plate renders in grayscale or in its ink color; Alt-click an eye to show only that plate, and Alt-click
 //! the eye of the plate shown alone to show every plate), and the
 //! colour-management controls behind Edit → Color Settings… / Assign Profile… and View → Proof
 //! Setup (working spaces, color management policies, intent, black-point compensation, proof
@@ -139,6 +139,9 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         Notice::new(Tone::Neutral, tl!("No document open.")).show(ui);
         return;
     };
+    if let Some(gray) = check(ui, tl!("Show Single Plates in Black"), !v.color_single_plate, on) {
+        act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray}));
+    }
     let plates = proof::plates(&doc);
     let visible = |n: &str| v.separations.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
     let mut rows = vec![PlateRow { shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
