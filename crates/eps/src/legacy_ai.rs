@@ -127,6 +127,7 @@ const PERCEPTUAL_STOPS: &str = "Perceptual gradients are written in process colo
 const CONIC_WEDGES: usize = 360;
 const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, gradients, brushes, arrowheads) are written as filled outlines";
 const IMAGE_ALPHA: &str = "transparent image pixels are written over white";
+const IMAGE_INK: &str = "colorized images other than black-and-white masks are written in RGB, without their spot color or overprint";
 const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed documents, intertwines and distorted images are written as their art";
 const DEEP_DISTORTED: &str =
     "images changed by Perspective Distort or Free Distort nested 8 deep in symbols and live objects are written as the nearest parallelogram";
@@ -173,7 +174,8 @@ pub struct LegacyAiOutput {
 }
 
 /// Whether image node `n` of `doc` is written as a 1-bit image mask in its colorize color
-/// (ImageMask 1, §8.1) that draws as the document does: it is colorized with a solid color, its
+/// (ImageMask 1, §8.1) that draws as the document does: it is colorized with a solid color and is
+/// not opaque ([`Node::colorize_opaque`]), its
 /// pixels take the color and are all black or white (or clear), it has no opacity mask turned on,
 /// and it has no more pixels than the writer writes. Such an image keeps its clear pixels in the file.
 pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
@@ -182,6 +184,7 @@ pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
     let fits =
         |bytes: &[u8]| vectorcraft_doc::header_size(bytes).is_some_and(|(w, h)| w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS);
     matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. }))
+        && !n.colorize_opaque()
         && !n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
         && doc
             .image_blob(&doc.shown_image(n, im))

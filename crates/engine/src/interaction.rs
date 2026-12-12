@@ -10,7 +10,12 @@ pub struct Interaction {
     pub doc: Arc<Document>,
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
+    /// This preview's row snapshots, discarded on an explicit panel choice.
     pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
+    /// Row at the document baseline, independent of panel actions during a preview.
+    pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
+    /// A command remapped the baseline rows, even if the user subsequently reselected a row.
+    pub(crate) appearance_rows_changed: bool,
     /// The baseline document's [`crate::DocState::revision`]. Previews keep this value; replacing or changing the
     /// baseline advances it to the document's next revision.
     pub revision: u64,
@@ -106,6 +111,8 @@ pub(crate) struct HeldInteraction {
     /// The document's current layer, highlighted Layers panel rows, highlighted variable and
     /// isolation when the command began; a cancel puts back the ones it changed as it left them.
     pub(crate) state: ViewState,
+    /// The row on show with `shown`, restored when an outside command preserves the baseline row.
+    pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
     /// The new-art paints when the command began: a change the command makes to them stays when
     /// the interaction's next preview or a cancel puts back the paints it began with.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
@@ -216,6 +223,11 @@ pub(crate) type BatchSteps = (usize, Vec<(usize, Option<usize>)>);
 pub struct UndoScope {
     /// The document ([`DocState::uid`]).
     pub(crate) uid: u64,
+    /// The active Appearance row when the scope began.
+    pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
+    /// Enclosing step metadata, restored when a joined scope is canceled.
+    pub(crate) row_metadata: Option<(Option<Option<crate::cmd::appearance::ActiveItem>>, bool)>,
+    pub(crate) row_remaps: u64,
     /// The journal's length when the scope began.
     pub(crate) journal: usize,
     /// When the document's undo group was open already: the document, its selection and the document

@@ -2206,6 +2206,103 @@ fn datasets_csv_graph_data_file_keeps_the_given_series_labels() {
     assert_eq!(graph_data(&mut s, g), json!({"series": ["A"], "categories": ["X"], "rows": [[1.0, 2.0]]}));
 }
 
+/// A comma-separated graph data file whose labels are in quotes keeps each label whole, with the
+/// commas, tabs, quotes and line breaks in it, both in the sheet Graph Data's Import Data fills and in
+/// the data a data set gives a bound graph. A number in quotes stays a label, a label that is
+/// itself in quotes keeps them, and quotes inside an unquoted label are kept.
+#[test]
+fn graph_data_files_keep_quoted_labels_whole() {
+    let file: &[u8] = b",\"Sales,\tnet\",\"Say \"\"hi\"\"\"\r\n\"North, West\",12,3\r\n \"2013\",8,\"5\"\r\n\"East\nCoast\",1,2\r\n5\" disks,4,\r\n\"\"\"West\"\"\",6,7\r\n";
+    let grid = crate::cmd::graph_grid_from_text(&crate::cmd::graph_data_text(file));
+    let cells: Vec<Vec<&str>> = grid.iter().map(|r| r.iter().map(String::as_str).collect()).collect();
+    let want_cells = vec![
+        vec!["", "Sales, net", "Say \"hi\""],
+        vec!["North, West", "12", "3"],
+        vec!["\"2013\"", "8", "\"5\""],
+        vec!["East Coast", "1", "2"],
+        vec!["5\" disks", "4", ""],
+        vec!["\"\"West\"\"", "6", "7"],
+    ];
+    assert_eq!(cells, want_cells);
+    let want = json!({
+        "series": ["Sales, net", "Say \"hi\""],
+        "categories": ["North, West", "2013", "East Coast", "5\" disks", "\"West\""],
+        "rows": [[12.0, 3.0], [8.0, null], [1.0, 2.0], [4.0, null], [6.0, 7.0]],
+    });
+    assert_eq!(crate::cmd::graph_data_from_grid(&grid), want, "Import Data");
+
+    let dir = Folder::new("vars-csv-graph-quoted");
+    write(&dir.file("quoted.csv"), file);
+    let path = dir.file("data.csv");
+    write(&path, b"Name,%Chart\na,quoted.csv\n");
+    let mut s = session();
+    let p = json!({"type": "column", "x": 10, "y": 10, "width": 100, "height": 80, "csv": ",B\nY,1"});
+    let g = NodeId(s.execute("graph.create", &p).unwrap()["id"].as_u64().unwrap());
+    s.execute("dataset.import", &json!({"path": path})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Chart", "ids": [g.0]})).unwrap();
+    s.execute("dataset.select", &json!({"name": "Data Set 1"})).unwrap();
+    assert_eq!(graph_data(&mut s, g), want, "Data Sets");
+}
+
+/// Normalization and the cell limit cannot turn a quoted label into a graph value or
+/// strip a label's own quotes. Quote wrappers must fit inside the cell limit too.
+#[test]
+fn graph_quoted_cells_keep_their_type_after_truncation() {
+    let numeric_prefix = format!("{}5x", "0".repeat(255));
+    let own_quotes = format!("\"{}\"tail", "a".repeat(254));
+    let cases = [numeric_prefix, "5\n".to_string(), "5".repeat(300), own_quotes, "a".repeat(300)];
+    for label in cases {
+        let escaped = label.replace('"', "\"\"");
+        let grid = crate::cmd::graph_grid_from_text(&format!(",Value,Control\nRow,\"{escaped}\",7"));
+        assert!(grid[1][1].chars().count() <= 256);
+        let data = crate::cmd::graph_data_from_grid(&grid);
+        assert_eq!(data["rows"], json!([[null, 7.0]]), "{label:?}");
+    }
+    let grid = crate::cmd::graph_grid_from_text(&format!(",Value\nRow,\"{}\"", "5".repeat(300)));
+    assert!(grid[1][1].starts_with('"') && grid[1][1].ends_with('"'));
+    let label = format!("\"{}\"tail", "a".repeat(254));
+    let grid = crate::cmd::graph_grid_from_text(&format!(",Value\n\"{}\",3", label.replace('"', "\"\"")));
+    assert!(crate::cmd::graph_data_from_grid(&grid)["categories"][0].as_str().unwrap().starts_with('"'));
+}
+
+/// Quote detection stays bounded for a cell with a long space prefix and many literal quotes.
+/// Cell and record separators reset quote detection; an unfinished quoted cell keeps its text.
+#[test]
+fn graph_quoted_cells_track_leading_spaces_once() {
+    let prefix = format!("{}x{}", " ".repeat(400_000), "\"".repeat(400_000));
+    let grid = crate::cmd::graph_grid_from_text(&format!("{prefix},  \"a,b\"\r\n  \"c,d\",5\" disks\n  \"unfinished"));
+    assert!(grid[0][0].starts_with("x\""));
+    assert_eq!(grid[0][1], "a,b");
+    assert_eq!(grid[1], vec!["c,d", "5\" disks"]);
+    assert_eq!(grid[2], vec!["unfinished"]);
+}
+
+/// Interior carriage returns become spaces instead of joining digits, while CRLF ends a
+/// record. A carriage return before a quote is cell content, not an opening-quote prefix.
+#[test]
+fn graph_data_carriage_returns_preserve_cell_contents() {
+    for sep in [',', '\t'] {
+        let text = format!("{sep}Value{sep}Control\r\nRow{sep}1\r2{sep}7\r\nNext{sep}12{sep}8\r\nQuoted{sep}\"1\r2\"{sep}9\r\nLast{sep}3\r4{sep}10");
+        let grid = crate::cmd::graph_grid_from_text(&text);
+        let data = crate::cmd::graph_data_from_grid(&grid);
+        assert_eq!(data["rows"], json!([[null, 7.0], [12.0, 8.0], [null, 9.0], [null, 10.0]]), "{sep:?}");
+        assert_eq!(grid[1][1], "1 2");
+        assert_eq!(grid[3][1], "1 2");
+        let grid = crate::cmd::graph_grid_from_text(&format!("{sep}Value\nRow{sep}\r\"two,parts\""));
+        assert!(grid[1][1].starts_with('"'));
+    }
+    let grid = crate::cmd::graph_grid_from_text("Row,\r\"one\ttwo\"");
+    assert_eq!(grid[0], vec!["Row, \"one", "two\""]);
+}
+
+/// An unclosed quote after a comma stays literal in a headerless tab-separated graph data file.
+#[test]
+fn a_tab_separated_graph_data_file_with_an_unclosed_quote_after_a_comma_stays_tab_separated() {
+    let grid = crate::cmd::graph_grid_from_text("Size,\"large\t12\nOther\t3");
+    let cells: Vec<Vec<&str>> = grid.iter().map(|r| r.iter().map(String::as_str).collect()).collect();
+    assert_eq!(cells, vec![vec!["Size,\"large", "12"], vec!["Other", "3"]]);
+}
+
 /// A `%` column's file that is missing, a folder, larger than 1 MB, or gives a graph value longer
 /// than 256 KB, a relative path with no
 /// folder to take it from, a `base` that isn't a folder path, and a `%` header whose name is a
