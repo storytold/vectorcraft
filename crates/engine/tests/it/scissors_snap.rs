@@ -270,6 +270,36 @@ fn scissors_cuts_the_path_under_another_paths_anchor() {
     }
 }
 
+/// An open endpoint cannot mask a cuttable segment in another subpath of the same object.
+#[test]
+fn scissors_cuts_a_subpath_under_another_subpaths_endpoint() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = NodeId(session.execute("path.create", &json!({"d": "M150 200 L150 300 M100 300 L200 300"})).unwrap()["id"].as_u64().unwrap());
+    session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let view = ViewInfo::default();
+    session.select_tool("scissors", view).unwrap();
+    let original = path(&session, id);
+    let undo_before = session.doc().unwrap().history.undo.len();
+    let junction = Point::new(150.0, 300.0);
+
+    for kind in [PointerKind::Move, PointerKind::Down, PointerKind::Up] {
+        session.pointer(&PointerEvent::new(kind, junction.x, junction.y), view).unwrap();
+    }
+
+    let result = path(&session, id);
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo_before + 1);
+    assert_eq!(result.subpaths.len(), 3, "both cut pieces remain in the original object");
+    assert_eq!(result.subpaths[0].anchors, original.subpaths[0].anchors);
+    for (piece, start, end) in [(&result.subpaths[1], Point::new(100.0, 300.0), junction), (&result.subpaths[2], junction, Point::new(200.0, 300.0))]
+    {
+        assert!(!piece.closed);
+        assert_eq!(piece.anchors.len(), 2);
+        assert!(piece.anchors[0].p.distance(start) < 1e-6);
+        assert!(piece.anchors[1].p.distance(end) < 1e-6);
+    }
+}
+
 /// With nothing selected, a cuttable anchor wins over a segment of a higher path at the same point.
 #[test]
 fn scissors_cuts_an_unselected_anchor_under_another_paths_segment() {

@@ -223,16 +223,44 @@ impl AnchorTool {
         snapped
     }
 
-    /// The cut path `id` offers at `p`: its nearest anchor within `anchor_tol`, then its nearest
-    /// segment within `segment_tol` (no segment when `None`), the first of the two that can be
-    /// cut. When neither can be cut, the anchor, otherwise the segment, so `path.split` reports why.
+    /// The cut path `id` offers at `p`: its nearest cuttable anchor within `anchor_tol`, then its
+    /// nearest cuttable segment hit within `segment_tol` (no segment when `None`), across all
+    /// subpaths. Otherwise, its nearest uncuttable anchor, else segment hit, so `path.split` reports why.
     fn scissors_path_cut(cx: &ToolContext, id: NodeId, p: Point, anchor_tol: f64, segment_tol: Option<f64>) -> Option<ScissorsCut> {
+        use craft_geom::kurbo::{ParamCurveNearest, Rect};
+
+        let path = cx.doc.node(id)?.path_data()?;
         let cuttable = |cut: &ScissorsCut| cut.point(cx).is_some();
-        let anchor = super::anchor_in(cx, [id], p, anchor_tol).map(|(id, si, ai)| ScissorsCut::Anchor { id, si, ai });
+        let nearest = |a: &(ScissorsCut, f64), b: &(ScissorsCut, f64)| cuttable(&b.0).cmp(&cuttable(&a.0)).then_with(|| a.1.total_cmp(&b.1));
+        let anchor = path
+            .anchors()
+            .map(|(si, ai, a)| (ScissorsCut::Anchor { id, si, ai }, a.p.distance(p)))
+            .filter(|(_, d)| *d <= anchor_tol)
+            .min_by(nearest)
+            .map(|(cut, _)| cut);
         if anchor.as_ref().is_some_and(cuttable) {
             return anchor;
         }
-        let segment = segment_tol.and_then(|tol| super::segment_in(cx, [id], p, tol)).map(|(id, si, seg, t)| ScissorsCut::Segment { id, si, seg, t });
+        let segment = segment_tol.and_then(|tol| {
+            path.subpaths
+                .iter()
+                .enumerate()
+                .flat_map(|(si, sp)| {
+                    (0..sp.segment_count()).filter_map(move |seg| {
+                        let c = sp.segment(seg);
+                        // A segment lies inside its control points' box: skip one too far away.
+                        let reach = Rect::from_points(c.p0, c.p3).union_pt(c.p1).union_pt(c.p2).inflate(tol, tol);
+                        if p.x < reach.x0 || p.x > reach.x1 || p.y < reach.y0 || p.y > reach.y1 {
+                            return None;
+                        }
+                        let near = c.nearest(p, 1e-6);
+                        Some((ScissorsCut::Segment { id, si, seg, t: near.t }, near.distance_sq.sqrt()))
+                    })
+                })
+                .filter(|(_, d)| *d <= tol)
+                .min_by(nearest)
+                .map(|(cut, _)| cut)
+        });
         segment.filter(cuttable).or(anchor).or(segment)
     }
 
