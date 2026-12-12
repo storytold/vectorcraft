@@ -1301,9 +1301,12 @@ mod editor_paste_tests {
         let mut pastes = EditorPastes::default();
         let (release, wait) = mpsc::channel();
         let (entered, started) = mpsc::channel();
+        let (trace, order) = mpsc::channel();
+        let first_trace = trace.clone();
         pastes.start(&ctx, egui::ViewportId::ROOT, move || {
             entered.send(()).unwrap();
             wait.recv().unwrap();
+            first_trace.send("first read finished").unwrap();
             Ok(Some("first".into()))
         });
         started.recv().unwrap();
@@ -1311,14 +1314,19 @@ mod editor_paste_tests {
         let mut raw = egui::RawInput { focused: false, ..Default::default() };
         pastes.deliver(&ctx, &mut raw);
         let (entered, second_started) = mpsc::channel();
-        pastes.start(&ctx, egui::ViewportId::from_hash_of("second window"), move || {
+        let second_window = egui::ViewportId::from_hash_of("second window");
+        pastes.start(&ctx, second_window, move || {
+            trace.send("second read started").unwrap();
             entered.send(()).unwrap();
             Ok(Some("second".into()))
         });
-        let premature = second_started.recv_timeout(std::time::Duration::from_millis(100));
+        // Give an incorrectly unblocked reader a chance to run, then check the actual
+        // read order after both workers finish. A timeout alone proves nothing.
+        let _ = second_started.recv_timeout(std::time::Duration::from_millis(100));
         release.send(()).unwrap();
-        assert!(matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)), "the next read ran while the first was blocked");
-        second_started.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let result = pastes.pending[&second_window][0].result.recv().unwrap().unwrap();
+        assert_eq!(result.as_deref(), Some("second"));
+        assert_eq!(order.into_iter().collect::<Vec<_>>(), ["first read finished", "second read started"]);
     }
 
     #[test]
@@ -1396,6 +1404,10 @@ mod editor_paste_tests {
         keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no new paste was requested"));
         assert_eq!(raw.events, [click]);
         assert!(pastes.pending[&egui::ViewportId::ROOT].is_empty());
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        let mut raw = egui::RawInput::default();
+        keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no new paste was requested"));
+        assert!(raw.events.is_empty(), "a stale result must not be replayed in a later frame");
     }
 
     #[test]
@@ -1420,7 +1432,7 @@ mod editor_paste_tests {
                 let events = if paste_first { vec![shortcut.clone(), edit.clone()] } else { vec![edit.clone(), shortcut] };
                 let mut raw = egui::RawInput { events, ..Default::default() };
                 keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| Ok(Some("clipboard".into())));
-                assert_eq!(raw.events, if paste_first { vec![] } else { vec![edit.clone()] });
+                assert_eq!(raw.events.as_slice(), if paste_first { &[][..] } else { std::slice::from_ref(&edit) });
                 if paste_first {
                     // Complete the worker before replaying the edit, so readiness cannot
                     // hide a stale insertion. Keep the result queued for normal delivery.
@@ -1440,7 +1452,7 @@ mod editor_paste_tests {
                 let mut raw = egui::RawInput::default();
                 keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| Ok(Some("clipboard".into())));
                 if paste_first {
-                    assert_eq!(raw.events, [edit.clone()]);
+                    assert_eq!(raw.events.as_slice(), std::slice::from_ref(&edit));
                     assert!(pastes.pending[&egui::ViewportId::ROOT].is_empty(), "a later edit must cancel the new paste");
                     raw.events.clear();
                     keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no further paste requested"));
@@ -1510,10 +1522,15 @@ mod editor_paste_tests {
 
     #[test]
     fn editor_paste_reports_read_errors_and_worker_failure_without_inserting() {
-        for error in [Some(craft::platform::clipboard::ClipboardError::Busy), None] {
+        for error in [
+            Some(craft::platform::clipboard::ClipboardError::Busy),
+            Some(vectorcraft_ui_egui::sysclip::ClipboardReadError::OfferChanged.into_platform()),
+            None,
+        ] {
             let (ctx, _) = focused();
             let mut pastes = EditorPastes::default();
             let (sender, result) = mpsc::channel();
+            let expected = error.as_ref().map_or_else(|| "Clipboard text read stopped".to_owned(), ToString::to_string);
             if let Some(error) = error {
                 sender.send(Err(error)).unwrap();
             }
@@ -1526,7 +1543,7 @@ mod editor_paste_tests {
             let mut raw = egui::RawInput::default();
             pastes.deliver(&ctx, &mut raw);
             assert!(raw.events.is_empty());
-            assert!(ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))).is_some());
+            assert_eq!(ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))), Some(expected));
         }
     }
 

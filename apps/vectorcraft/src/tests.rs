@@ -555,7 +555,7 @@ fn windows_identical_paste_presses_keep_separate_native_offers() {
     let later = Arc::new(stamp(12));
     let first_offer = route.route(&ctx, &mut raw, |_| false, || Some(Arc::clone(&later)), |_| panic!("canvas must not read text"));
     assert_eq!(first_offer.as_ref().map(|offer| offer.sequence), Some(10));
-    assert_eq!(raw.events, [press.clone()]);
+    assert_eq!(raw.events.as_slice(), std::slice::from_ref(&press));
     ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
 
     // The intervening edit gets its own pass without losing the next native receipt.
