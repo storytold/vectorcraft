@@ -91,7 +91,7 @@ fn into_rgba8(img: craft_image_codecs::Image) -> Vec<u8> {
 }
 
 /// The largest size with `w : h`'s aspect of at most `max` pixels (each side at least 1).
-pub(crate) fn fit_size(w: u32, h: u32, max: u64) -> (u32, u32) {
+pub fn fit_size(w: u32, h: u32, max: u64) -> (u32, u32) {
     let pixels = u64::from(w) * u64::from(h);
     if pixels <= max || pixels == 0 {
         return (w, h);

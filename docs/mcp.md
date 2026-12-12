@@ -7257,9 +7257,9 @@ already walks Image Trace. Short agent entry points:
   returned only if an output paint needs that separation. A library palette whose output paints all come from swatches
   does not return this ink-count warning, even with gradients on when no gradients are found.
   If the CMYK inks cannot be read, the trace uses the decoded RGB and returns a warning that its colors may differ
-  from the canvas. For a CMYK image, a library palette matches each swatch by the color it shows as through the
-  profile the image is shown with, and the paths keep the swatch's own paint. Ignore Color samples the same colors
-  the CMYK trace uses.
+  from the canvas; a library palette then matches the swatches' RGB. Otherwise, for a CMYK image, a library palette
+  matches each swatch by the color it shows as through the profile the image is shown with. The paths keep the
+  swatch's own paint. Ignore Color samples the same colors the CMYK trace uses.
   `imageTrace.setView {view: "split", split?}` is VectorCraft's own view: the window shows the source image on the part of
   the image left of a divider across it and the tracing result everywhere else. `split` (0 to 1, default 0.5) is the fraction of the source
   image's width, measured from its left edge in its own pixels, that shows the image, so the divider turns with the
