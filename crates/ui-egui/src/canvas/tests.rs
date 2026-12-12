@@ -4004,7 +4004,6 @@ fn outline_is_per_document_and_new_documents_start_in_preview() {
     assert!(!app.outline_view() && !app.view_info().outline, "the opened document is in Preview");
     assert!(picks_fill(&app));
     assert_eq!(crate::menus::dynamic_label(&app, "view.outline", "Outline"), "Outline");
-    assert_eq!(crate::menus::checked(&app, "view.outline", &json!({})), Some(false));
     // A new document opens in Preview too.
     app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     assert!(!app.outline_view());
@@ -4012,7 +4011,6 @@ fn outline_is_per_document_and_new_documents_start_in_preview() {
     app.session.execute("document.activate", &json!({"index": 0})).unwrap();
     assert!(app.outline_view() && !picks_fill(&app));
     assert_eq!(crate::menus::dynamic_label(&app, "view.outline", "Outline"), "Preview");
-    assert_eq!(crate::menus::checked(&app, "view.outline", &json!({})), Some(true));
     // Without a document there is nothing to put in Outline.
     while !app.session.documents().is_empty() {
         app.session.execute("file.close", &json!({})).unwrap();

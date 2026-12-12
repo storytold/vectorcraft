@@ -20,7 +20,7 @@ use craft::ui::choice::{Radio, RadioGroup, Rating};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Trigger, clicked};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
 use craft::ui::display::Divider;
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Stack;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -279,52 +279,59 @@ impl FileInfoDialog {
         std::mem::take(&mut self.templates.requests)
     }
 
-    /// The rows of the form.
+    /// The rows of the form. The rows above the boxes, and the rows in each box, share one label column, so their
+    /// controls start at one x.
     fn rows(ui: &mut egui::Ui, fields: &mut Info) {
-        for (key, label) in [("title", tl!("Document Title:")), ("author", tl!("Author:")), ("authorTitle", tl!("Author Title:"))] {
-            text_row(ui, fields, key, label, 1);
-        }
-        text_row(ui, fields, "description", tl!("Description:"), 3);
-        let mut stars = fields.get("rating").and_then(Value::as_u64).and_then(|r| u8::try_from(r).ok()).unwrap_or(0);
-        let shown = stars;
-        Field::new(tl!("Rating:")).show(ui, |ui, _| {
-            Rating::new(Bind::bound(&mut stars), MAX_RATING).show(ui);
-        });
-        if stars != shown {
-            fields.insert("rating".into(), json!(stars));
-        }
-        let mut list = keywords(fields);
-        Field::new(tl!("Keywords:")).show(ui, |ui, _| {
-            ChipField::new(tl!("Keywords:"), Bind::bound(&mut list)).show(ui);
-        });
-        let list = merge_keywords(Vec::new(), list.iter().map(String::as_str));
-        if list != keywords(fields) {
-            fields.insert("keywords".into(), json!(list));
-        }
-        GroupBox::new(tl!("Copyright"), None).show(ui, |ui, _| {
-            let entries: Vec<Entry<String>> = CopyrightStatus::ALL.iter().map(|c| Entry::new(c.id().to_string(), c.label())).collect();
-            let mut status = text_of(fields, "copyrightStatus");
-            let shown = status.clone();
-            Field::new(tl!("Copyright Status:")).show(ui, |ui, _| {
-                Select::new(tl!("Copyright Status:"), Bind::bound(&mut status), &entries).show(ui);
-            });
-            if status != shown {
-                fields.insert("copyrightStatus".into(), json!(status));
+        FieldGroup::new(tl!("File Info")).show(ui, |ui, _| {
+            for (key, label) in [("title", tl!("Document Title:")), ("author", tl!("Author:")), ("authorTitle", tl!("Author Title:"))] {
+                text_row(ui, fields, key, label, 1);
             }
-            text_row(ui, fields, "copyrightNotice", tl!("Copyright Notice:"), 2);
-            text_row(ui, fields, "copyrightUrl", tl!("Copyright Info URL:"), 1);
+            text_row(ui, fields, "description", tl!("Description:"), 3);
+            let mut stars = fields.get("rating").and_then(Value::as_u64).and_then(|r| u8::try_from(r).ok()).unwrap_or(0);
+            let shown = stars;
+            Field::new(tl!("Rating:")).show(ui, |ui, _| {
+                Rating::new(Bind::bound(&mut stars), MAX_RATING).show(ui);
+            });
+            if stars != shown {
+                fields.insert("rating".into(), json!(stars));
+            }
+            let mut list = keywords(fields);
+            Field::new(tl!("Keywords:")).show(ui, |ui, _| {
+                ChipField::new(tl!("Keywords:"), Bind::bound(&mut list)).show(ui);
+            });
+            let list = merge_keywords(Vec::new(), list.iter().map(String::as_str));
+            if list != keywords(fields) {
+                fields.insert("keywords".into(), json!(list));
+            }
+        });
+        GroupBox::new(tl!("Copyright"), None).show(ui, |ui, _| {
+            FieldGroup::new(tl!("Copyright")).show(ui, |ui, _| {
+                let entries: Vec<Entry<String>> = CopyrightStatus::ALL.iter().map(|c| Entry::new(c.id().to_string(), c.label())).collect();
+                let mut status = text_of(fields, "copyrightStatus");
+                let shown = status.clone();
+                Field::new(tl!("Copyright Status:")).show(ui, |ui, _| {
+                    Select::new(tl!("Copyright Status:"), Bind::bound(&mut status), &entries).show(ui);
+                });
+                if status != shown {
+                    fields.insert("copyrightStatus".into(), json!(status));
+                }
+                text_row(ui, fields, "copyrightNotice", tl!("Copyright Notice:"), 2);
+                text_row(ui, fields, "copyrightUrl", tl!("Copyright Info URL:"), 1);
+            });
         });
         GroupBox::new(tl!("Dates"), None).show(ui, |ui, _| {
-            for (key, label) in [("created", tl!("Created:")), ("modified", tl!("Modified:"))] {
-                // ISO 8601 UTC from the engine, shown as "2026-10-05 14:03:00 UTC".
-                let shown = fields
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .map_or_else(|| "—".to_string(), |s| format!("{} UTC", s.replace('T', " ").trim_end_matches('Z')));
-                Field::new(label).show(ui, |ui, _| {
-                    SelectableText::new(label, &shown).show(ui);
-                });
-            }
+            FieldGroup::new(tl!("Dates")).show(ui, |ui, _| {
+                for (key, label) in [("created", tl!("Created:")), ("modified", tl!("Modified:"))] {
+                    // ISO 8601 UTC from the engine, shown as "2026-10-05 14:03:00 UTC".
+                    let shown = fields
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map_or_else(|| "—".to_string(), |s| format!("{} UTC", s.replace('T', " ").trim_end_matches('Z')));
+                    Field::new(label).show(ui, |ui, _| {
+                        SelectableText::new(label, &shown).show(ui);
+                    });
+                }
+            });
         });
     }
 }
@@ -1019,5 +1026,37 @@ mod tests {
         assert_eq!(held_state(&app), None, "OK and Enter wait while the merge choice is shown");
         with_dialog(&app, |d| d.import = None).unwrap();
         assert!(press_ok(&mut app), "OK files once the choice is answered");
+    }
+
+    /// The rows above the boxes, and the rows in the Copyright box, each share one label column, so their fields
+    /// start at one x whatever the length of their own labels.
+    #[test]
+    fn file_info_fields_start_at_one_left_edge_in_each_block() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        panel.app().run("ui.fileInfoDialog", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        let top = [
+            ("Document Title:", Role::TEXT_INPUT),
+            ("Author:", Role::TEXT_INPUT),
+            ("Author Title:", Role::TEXT_INPUT),
+            ("Description:", Role::MULTILINE_TEXT_INPUT),
+        ];
+        let copyright =
+            [("Copyright Status:", Role::COMBO_BOX), ("Copyright Notice:", Role::MULTILINE_TEXT_INPUT), ("Copyright Info URL:", Role::TEXT_INPUT)];
+        for block in [&top[..], &copyright[..]] {
+            let lefts: Vec<(&str, f32)> = block.iter().map(|(name, role)| (*name, panel.rect_role(name, *role).left())).collect();
+            let (first, x) = lefts[0];
+            for (name, left) in &lefts {
+                assert!((left - x).abs() < 0.5, "{name} starts at x {left}, {first} at x {x}");
+            }
+        }
     }
 }
