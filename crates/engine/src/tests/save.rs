@@ -956,6 +956,46 @@ fn a_save_in_a_batch_or_a_script_records_no_undo_step() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Saving in a batch or a script leaves the saved document's history alone while a refresh
+/// of another open document that places it gets that document's own undo step.
+#[test]
+fn a_save_only_run_records_a_step_only_for_a_document_that_places_it() {
+    let d = dir("no-step-linked");
+    let p = path(&d, "source.vectorcraft");
+    for (id, params, label) in [
+        ("command.batch", json!({"commands": [{"command": "document.save", "params": {}}]}), "Update Links"),
+        ("script.run", json!({"source": "vc.run('document.save', {});"}), "Run Script"),
+    ] {
+        let mut s = session();
+        rect(&mut s);
+        s.execute("document.save", &json!({"path": p})).unwrap();
+        let child = s.active_index().unwrap();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("file.place", &json!({"path": p, "link": true})).unwrap();
+        let parent = s.active_index().unwrap();
+        let before = s.doc().unwrap().doc.layers.clone();
+        let parent_steps = s.doc().unwrap().history.undo.len();
+        assert!(s.set_active(child));
+        rect(&mut s);
+        let child_steps = history(&s);
+        s.execute(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!(history(&s), (child_steps.0, child_steps.1, false), "{id}");
+        assert_eq!(s.active_index(), Some(child), "{id}");
+        let st = &s.documents()[parent];
+        assert_eq!(st.history.undo.len(), parent_steps + 1, "{id}");
+        assert_eq!(st.history.undo.last().unwrap().label, label, "{id}");
+        let after = st.doc.layers.clone();
+        assert_ne!(after, before, "the placed document refreshes: {id}");
+        assert!(s.set_active(parent));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.layers, before, "{id}");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.layers, after, "{id}");
+        assert!(!s.documents()[child].is_dirty(), "{id}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// A batch or a script that saves and then edits is one undo step, and Undo brings back the
 /// document as it was saved. One that edits and then saves brings back the document before it.
 #[test]
