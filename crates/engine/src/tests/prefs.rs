@@ -3029,23 +3029,23 @@ fn scroll_sideways_with_cmd_wheel_is_on_by_default() {
     assert!(s.prefs.ctrl_wheel_scrolls_sideways);
 }
 
-/// General › Alt Key Selects the Menu Bar starts on: in a new session, in a preferences file saved
-/// before the option existed and after a reset. `prefs.set` turns it off, a saved file keeps it
-/// off, and a value that is not a boolean is refused without changing it.
+/// General › Alt Key Selects the Menu Bar starts off: in a new session, in a preferences file saved
+/// before the option existed and after a reset. `prefs.set` turns it on, a saved file keeps it
+/// on, and a value that is not a boolean is refused without changing it.
 #[test]
-fn alt_selects_the_menu_bar_is_on_by_default_and_kept_when_saved() {
-    assert!(Prefs::default().alt_selects_menu_bar);
-    let old: Prefs = serde_json::from_value(json!({"zoomWithMouseWheel": false})).unwrap();
-    assert!(old.alt_selects_menu_bar, "a file saved before the option existed reads as on");
+fn alt_selects_the_menu_bar_is_off_by_default_and_kept_when_saved() {
     let mut s = Session::new();
-    s.execute("prefs.set", &json!({"key": "altSelectsMenuBar", "value": false})).unwrap();
     assert!(!s.prefs.alt_selects_menu_bar);
-    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
-    assert!(!saved.alt_selects_menu_bar, "a saved file keeps it off");
-    assert!(s.execute("prefs.set", &json!({"key": "altSelectsMenuBar", "value": "no"})).is_err());
-    assert!(!s.prefs.alt_selects_menu_bar, "a refused value leaves it as it was");
-    s.execute("prefs.reset", &json!({})).unwrap();
+    let old: Prefs = serde_json::from_value(json!({"zoomWithMouseWheel": false})).unwrap();
+    assert!(!old.alt_selects_menu_bar, "a file saved before the option existed reads as off");
+    s.execute("prefs.set", &json!({"key": "altSelectsMenuBar", "value": true})).unwrap();
     assert!(s.prefs.alt_selects_menu_bar);
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(saved.alt_selects_menu_bar, "a saved file keeps it on");
+    assert!(s.execute("prefs.set", &json!({"key": "altSelectsMenuBar", "value": "no"})).is_err());
+    assert!(s.prefs.alt_selects_menu_bar, "a refused value leaves it as it was");
+    s.execute("prefs.reset", &json!({})).unwrap();
+    assert!(!s.prefs.alt_selects_menu_bar);
 }
 
 /// The Transform panel menu's choice starts as `default` (the panels follow General › Transform
