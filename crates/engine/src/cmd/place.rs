@@ -688,48 +688,20 @@ fn placeable(l: &Node) -> bool {
     l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })
 }
 
-/// The placeable art among `nodes`: hidden objects and guides left out, visible sublayers as groups
-/// (clip groups for clipping layers).
+/// The placeable art among `nodes`: guides left out, visible sublayers as groups (clip groups
+/// for clipping layers).
 fn art_of<'a>(nodes: impl Iterator<Item = &'a Arc<Node>>) -> Vec<Node> {
     nodes
-        .filter_map(|c| {
-            if !c.visible || c.is_guide() {
-                return None;
-            }
-            match &c.kind {
-                NodeKind::Layer { children, clip, .. } => placeable(c).then(|| {
-                    let mut g = (**c).clone();
-                    g.kind = NodeKind::Group { children: art_of_children(children, *clip), clip: *clip };
-                    g
-                }),
-                NodeKind::Group { children, clip } if c.extras().shaper.is_none() => {
-                    let kept = art_of_children(children, *clip);
-                    if kept.is_empty() {
-                        return None;
-                    }
-                    let mut g = (**c).clone();
-                    g.kind = NodeKind::Group { children: kept, clip: *clip };
-                    Some(g)
-                }
-                _ => Some((**c).clone()),
-            }
+        .filter(|c| !c.is_guide())
+        .filter_map(|c| match &c.kind {
+            NodeKind::Layer { children, clip, .. } => placeable(c).then(|| {
+                let mut g = (**c).clone();
+                g.kind = NodeKind::Group { children: art_of(children.iter()).into_iter().map(Arc::new).collect(), clip: *clip };
+                g
+            }),
+            _ => Some((**c).clone()),
         })
         .collect()
-}
-
-/// Placeable children of a group or layer, keeping a clipping group's leading clipping path.
-fn art_of_children(children: &[Arc<Node>], clip: bool) -> Vec<Arc<Node>> {
-    if clip {
-        let Some((mask, rest)) = children.split_first() else {
-            return vec![];
-        };
-        let mut kept = Vec::with_capacity(children.len());
-        kept.push(mask.clone());
-        kept.extend(art_of(rest.iter()).into_iter().map(Arc::new));
-        kept
-    } else {
-        art_of(children.iter()).into_iter().map(Arc::new).collect()
-    }
 }
 
 /// The art as one object of `d` (its resources added), at its natural size and position.
@@ -1262,7 +1234,8 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         if let Some((old_image, (_, q, _))) = distorted {
             node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
         }
-        let size = node.geometric_bounds_with(&d.symbol_boxes()).unwrap_or_default();
+        let symbols = d.symbol_boxes();
+        let size = shown_bounds(&symbols, std::slice::from_ref(&node)).or_else(|| node.geometric_bounds_with(&symbols)).unwrap_or_default();
         let (into, index) = match old {
             Some(old) => {
                 let (par, idx, _) = d.position(old).ok_or(EngineError::NoNode(old))?;
