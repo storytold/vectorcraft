@@ -155,6 +155,27 @@ impl Frame {
     }
 }
 
+/// Fresh design patterns follow their artwork. Other graph patterns keep their page placement.
+fn place_design_patterns(n: &mut Node, a: Affine, in_design: bool) {
+    let in_design = in_design || n.extras().graph_design_art;
+    if in_design {
+        vectorcraft_doc::pattern::transform_pattern_paints(n, a);
+        if let Some(generated) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
+            generated.pattern_transform = a * generated.pattern_transform;
+        }
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && mask.linked
+    {
+        place_design_patterns(Arc::make_mut(&mut mask.art), a, in_design);
+    }
+    if let Some(children) = n.children_mut() {
+        for child in children {
+            place_design_patterns(Arc::make_mut(child), a, in_design);
+        }
+    }
+}
+
 /// The art of a graph drawn again from `spec` (whose plot rect has taken any move or scale since the last generation,
 /// [`carry_moves`]) in the frame of the graph's own axes, and turned with the graph onto the page, so a rotated graph
 /// stays rotated; the boxes of the new art stand at the graph's own box angle. `spec` takes the frame's angle, and its
@@ -169,6 +190,7 @@ fn redrawn(d: &mut Document, spec: &mut GraphSpec, frame: &Frame) -> Vec<Arc<Nod
         for c in &mut children {
             let c = Arc::make_mut(c);
             c.transform(to_page, false);
+            place_design_patterns(c, to_page, false);
             c.turn_boxes(frame.box_turn);
         }
     }

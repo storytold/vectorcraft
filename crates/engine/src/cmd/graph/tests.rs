@@ -8295,6 +8295,123 @@ fn a_rotated_graph_keeps_its_rotation_when_drawn_again() {
     }
 }
 
+/// Fresh design tiles follow the graph's axes on either redraw path, including after a box-only turn.
+#[test]
+fn graph_design_patterns_follow_redrawn_art() {
+    use craft_geom::{Affine, Point};
+    use vectorcraft_doc::Appearance;
+
+    let placements = |n: &vectorcraft_doc::Node| {
+        let mut out = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            for (paint, width) in [(n.appearance.fill_paint(), 0.0), (n.appearance.stroke_paint(), n.appearance.stroke_width())] {
+                if let Paint::Pattern { xf, .. } = paint {
+                    out.push(([xf * Point::ZERO, xf * Point::new(1.0, 0.0), xf * Point::new(0.0, 1.0)], width));
+                }
+            }
+        });
+        out
+    };
+    for kind in ["column", "line"] {
+        for angle in [0, 30] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+            let mark = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+            s.edit("Pattern design", |d, _| {
+                let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 7.0)) };
+                let appearance = Appearance::basic(pattern.clone(), pattern, 2.0);
+                let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(600.0, 600.0, 610.0, 610.0));
+                let held = vectorcraft_doc::Node::path(d.alloc_id(), shape.clone(), appearance.clone());
+                let mut held = vectorcraft_doc::OpacityMask::new(held, true);
+                held.linked = false;
+                let mut moving = vectorcraft_doc::Node::path(d.alloc_id(), shape, appearance.clone());
+                moving.extras_mut().mask = Some(Box::new(held));
+                let n = d.node_mut(mark).unwrap();
+                n.appearance = appearance.into();
+                n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(moving, true)));
+                Ok(())
+            })
+            .unwrap();
+            s.execute("select.set", &json!({"ids": [mark.0]})).unwrap();
+            s.execute("graph.design", &json!({"new": "Tiles"})).unwrap();
+            let id = graph(&mut s, kind);
+            let command = if kind == "column" { "graph.column" } else { "graph.marker" };
+            s.execute(command, &json!({"id": id.0, "design": "Tiles"})).unwrap();
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            // Rotate about the page origin to isolate the axes transform from design fitting.
+            s.execute("object.rotate", &json!({"angle": angle, "origin": [0, 0], "patterns": true})).unwrap();
+            s.execute("object.rotateBoundingBox", &json!({"angle": 20})).unwrap();
+            let before = s.doc().unwrap().doc.node(id).unwrap().clone();
+            let mut links = vec![];
+            vectorcraft_doc::swatches::walk_with_masks(&before, &mut |n| {
+                if let Some(mask) = &n.extras().mask {
+                    links.push(mask.linked);
+                }
+            });
+            assert!(links.contains(&true) && links.contains(&false), "linked and unlinked design masks survive generation");
+            let expected = placements(&before);
+            assert!(!expected.is_empty(), "{kind}: the design has pattern fills and strokes");
+            // An invalid design is rejected without disturbing the existing placements.
+            assert!(s.execute(command, &json!({"id": id.0, "design": "Missing"})).is_err());
+            assert_eq!(placements(s.doc().unwrap().doc.node(id).unwrap()), expected);
+            for detached in [false, true] {
+                let mut d = (*s.doc().unwrap().doc).clone();
+                let mut n = before.clone();
+                if detached {
+                    super::edit::regenerate_detached(&mut d, &mut n);
+                } else {
+                    super::edit::regenerate(&mut d, id, spec(&s, id)).unwrap();
+                    n = d.node(id).unwrap().clone();
+                }
+                let actual = placements(&n);
+                assert_eq!(actual.len(), expected.len());
+                for ((was, weight), (now, drawn_weight)) in expected.iter().zip(&actual) {
+                    assert!((weight - drawn_weight).abs() < 1e-6, "stroke weights stay fixed");
+                    for (a, b) in was.iter().zip(now) {
+                        assert!(a.distance(*b) < 1e-6, "{kind}, {angle} degrees, detached={detached}: {a:?} became {b:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Ordinary series and label patterns keep their page placement when a rotated graph redraws.
+#[test]
+fn a_pattern_placed_on_a_rotated_graphs_series_mark_stays_in_place() {
+    let (mut s, id, _, _) = column_marks();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let mark = series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap()[0].id;
+    let label = text_id(&s, id, "Axes", "Q2");
+    let expected = craft_geom::Affine::translate((150.0, 120.0));
+    let pattern = Paint::Pattern { pattern: "Dots".into(), xf: expected };
+    s.edit("Pattern series", |d, _| {
+        d.node_mut(mark).unwrap().appearance = vectorcraft_doc::Appearance::basic(pattern.clone(), pattern.clone(), 2.0).into();
+        super::series::capture_series_top_paints(d, &[(mark, true), (mark, false)]);
+        d.node_mut(label).unwrap().appearance = vectorcraft_doc::Appearance::basic(pattern.clone(), pattern.clone(), 2.0).into();
+        super::series::capture_label_rows(d, &[label]);
+        Ok(())
+    })
+    .unwrap();
+    // Ordinary series patterns are stored in page coordinates, independently of the graph's axes.
+    let slot = &spec(&s, id).series_paints[0];
+    assert_eq!(slot.fill.as_ref(), Some(&pattern));
+    assert_eq!(slot.stroke.as_ref(), Some(&pattern));
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 20, "patterns": false})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    let n = &series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap()[0];
+    let label = text_id(&s, id, "Axes", "Q2");
+    let label = s.doc().unwrap().doc.node(label).unwrap();
+    for drawn in [n.appearance.fill_paint(), n.appearance.stroke_paint(), label.appearance.fill_paint(), label.appearance.stroke_paint()] {
+        let Paint::Pattern { xf, .. } = drawn else { panic!("pattern paint was lost") };
+        for p in [craft_geom::Point::ZERO, craft_geom::Point::new(1.0, 1.0)] {
+            assert!((xf * p).distance(expected * p) < 1e-6, "the edited pattern stays in place");
+        }
+    }
+}
+
 /// Moving one label of a graph on its own leaves the plot where it is when the graph is drawn again.
 #[test]
 fn moving_one_label_leaves_the_plot_in_place() {
