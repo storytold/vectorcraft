@@ -8203,6 +8203,87 @@ fn a_tall_arch_over_a_thin_shapes_side_keeps_the_shape() {
     }
 }
 
+/// A stroke across a closed shape keeps the side the outline flows on from: the outline runs on
+/// into the stroke the way the stroke leaves it, and the stroke joins it again where it lands if it
+/// meets it flowing the same way. So the same cut keeps the small piece or the big one, by how the
+/// stroke leaves and meets the outline, not by size, whichever way it is drawn. Meeting it against
+/// its flow, the stroke can't join: nothing is cut, the shape opens where the stroke starts and ends
+/// where it is lifted.
+#[test]
+fn a_stroke_across_a_shape_keeps_the_side_the_outline_flows_on_from() {
+    // Down through a wide rectangle from its top edge at x = 60 to its bottom edge at x = 80; `lean`
+    // is how the stroke leaves the top (x per 8 down) and `land` how it meets the bottom.
+    let cut = |lean: f64, land: f64| {
+        vec![json!([60, 0]), json!([60.0 + lean, 8]), json!([64, 30]), json!([75, 50]), json!([66, 70]), json!([80.0 - land, 92]), json!([80, 100])]
+    };
+    for reversed in [false, true] {
+        for (lean, land, small) in [(4.0, -4.0, true), (-4.0, 4.0, false)] {
+            let mut s = session();
+            let id = rect(&mut s, 0.0, 0.0, 300.0, 100.0);
+            let mut pts = cut(lean, land);
+            if reversed {
+                pts.reverse();
+            }
+            s.execute("path.freehand", &json!({"points": pts, "redraw": {"id": id.0, "within": 4}})).unwrap();
+            assert_eq!(paths(&s).len(), 1, "no new path");
+            let sp = &path(&s, id).subpaths[0];
+            assert!(sp.closed, "lean {lean}, reversed {reversed}: cut cleanly");
+            let b = kurbo::Shape::bounding_box(&path(&s, id).to_bezpath());
+            if small {
+                assert!(b.x0 < 1.0 && b.x1 < 100.0, "lean {lean}, reversed {reversed}: the small left piece stays: {b:?}");
+            } else {
+                assert!(b.x0 > 50.0 && b.x1 > 299.0, "lean {lean}, reversed {reversed}: the big right piece stays: {b:?}");
+            }
+        }
+    }
+    // Leaving the top towards the right and meeting the bottom heading right too: against the flow.
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 300.0, 100.0);
+    s.execute("path.freehand", &json!({"points": cut(4.0, 4.0), "redraw": {"id": id.0, "within": 4}})).unwrap();
+    assert_eq!(paths(&s).len(), 1, "no new path");
+    let sp = &path(&s, id).subpaths[0];
+    assert!(!sp.closed, "the shape opened");
+    for corner in [(0.0, 0.0), (300.0, 0.0), (300.0, 100.0), (0.0, 100.0)] {
+        assert!(sp.anchors.iter().any(|a| near(a.p, Point::new(corner.0, corner.1))), "nothing cut: {corner:?} kept: {sp:?}");
+    }
+    assert!(ends_at(sp, Point::new(60.0, 0.0), Point::new(80.0, 100.0), 0.5), "from where the stroke starts to where it is lifted: {sp:?}");
+}
+
+#[test]
+fn closed_path_redraw_keeps_the_same_outline_with_collinear_extra_samples() {
+    let sparse = vec![[60.0, 0.0], [62.0, 2.0], [56.0, 10.0], [70.0, 90.0], [80.0, 100.0]];
+    let mut dense = sparse.clone();
+    dense.insert(2, [60.5, 4.0]);
+    for points in [sparse, dense] {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 300.0, 100.0);
+        s.execute("path.freehand", &json!({"points": points, "fit": false, "redraw": {"id": id.0, "within": 4}})).unwrap();
+        let pd = path(&s, id);
+        let sp = &pd.subpaths[0];
+        assert!(!sp.closed, "the opposing headings open the outline: {sp:?}");
+        assert!(ends_at(sp, Point::new(60.0, 0.0), Point::new(80.0, 100.0), 0.5), "{sp:?}");
+        let bounds = kurbo::Shape::bounding_box(&pd.to_bezpath());
+        assert!(bounds.x0 < 1.0 && bounds.x1 > 299.0, "the whole outline remains: {bounds:?}");
+    }
+}
+
+#[test]
+fn closed_path_redraw_reads_both_directions_of_a_cubic_with_coincident_controls() {
+    let contours = ["M60 0 C60 0 60 0 300 0 L300 100 L0 100 L0 0 Z", "M60 0 L0 0 L0 100 L300 100 L300 0 C60 0 60 0 60 0 Z"];
+    for d in contours {
+        let mut s = session();
+        let id = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+        let points = [[60.0, 0.0], [62.0, 8.0], [78.0, 92.0], [80.0, 100.0]];
+        s.execute("path.freehand", &json!({"points": points, "fit": false, "redraw": {"id": id.0, "within": 4}})).unwrap();
+        let pd = path(&s, id);
+        let sp = &pd.subpaths[0];
+        assert!(!sp.closed, "the cubic leaves its collapsed controls heading right: {sp:?}");
+        assert!(ends_at(sp, Point::new(60.0, 0.0), Point::new(80.0, 100.0), 0.5), "{sp:?}");
+        let bounds = kurbo::Shape::bounding_box(&pd.to_bezpath());
+        assert!(bounds.x0 < 1.0 && bounds.x1 > 299.0, "winding changes no geometry: {bounds:?}");
+    }
+}
+
 /// A stroke that comes back near the path, within Edit selected paths within but not on it, joins
 /// it again: the shape stays one closed path, and the stroke's end bends onto it, so no anchor
 /// lies off the stroke's way back.
