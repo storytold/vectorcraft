@@ -80,11 +80,14 @@ fn dots_of(params: serde_json::Value) -> craft_geom::PathData {
 fn halftone_styles_set_the_shape_and_angle_unless_given() {
     assert_eq!(dots_of(json!({"frequency": 18, "style": "gridDots"})), dots_of(json!({"frequency": 18, "shape": "circle", "angle": 0})));
     assert_eq!(dots_of(json!({"frequency": 18, "style": "gridAngle"})), dots_of(json!({"frequency": 18, "shape": "euclidean", "angle": 45})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "grid"})), dots_of(json!({"frequency": 18, "shape": "euclidean", "angle": 0})));
     assert_ne!(dots_of(json!({"frequency": 18, "style": "grid"})), dots_of(json!({"frequency": 18})));
     // A given shape or angle wins over the style's.
     assert_eq!(dots_of(json!({"frequency": 18, "style": "grid", "shape": "circle"})), dots_of(json!({"frequency": 18, "angle": 0})));
     assert_ne!(dots_of(json!({"frequency": 18, "style": "grid", "shape": "circle"})), dots_of(json!({"frequency": 18, "style": "grid"})));
     assert_eq!(dots_of(json!({"frequency": 18, "style": "gridDots", "angle": 45})), dots_of(json!({"frequency": 18, "style": "gridDotsAngle"})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "mergingDots"})), dots_of(json!({"frequency": 18, "shape": "merging", "angle": 0})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "mergingDotsAngle"})), dots_of(json!({"frequency": 18, "shape": "merging", "angle": 45})));
     // An unknown style is refused and leaves the document as it was.
     let mut s = session();
     red_rect(&mut s);
@@ -123,6 +126,11 @@ fn halftone_effect_refuses_an_unknown_style() {
     assert!(s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "gridDot"}})).is_err());
     assert_eq!(s.doc().unwrap().doc, applied);
     s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "custom"}})).unwrap();
+    // The Merging Dots styles are taken too.
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "MergingDots"}})).unwrap();
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "mergingDotsAngle"}})).unwrap();
 }
 
 #[test]
