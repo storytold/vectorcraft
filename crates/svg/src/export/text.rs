@@ -111,7 +111,14 @@ impl Writer<'_> {
         // Live type with an inside or outside character stroke writes that stroke apart from the
         // text, in the group.
         let apart = !outlined && t.runs.iter().any(|r| aligned(&r.style));
-        if !painted && !inline && !apart {
+        // Area type's frame paint, drawn under everything else, as on the canvas.
+        let frame = n
+            .extras()
+            .area_frame_appearance
+            .as_ref()
+            .and_then(|_| n.area_frame_art())
+            .filter(|f| f.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()));
+        if !painted && !inline && !apart && frame.is_none() {
             #[cfg(test)]
             DRAW_HANDED.with(|d| d.set(true));
             return chars(self, n);
@@ -127,6 +134,14 @@ impl Writer<'_> {
         let pd = PathData::from_bezpath(&all).transformed(t.xf);
         let d = self.path_d(&pd, self.xf);
         let tb = Some(t.xf.transform_rect_bbox(lay.bounds));
+        if let Some(mut f) = frame
+            && let Some(pd) = f.path_data().cloned()
+        {
+            // The group carries the id.
+            f.id = NodeId(u64::MAX);
+            let d = self.path_d(&pd, self.xf);
+            self.shape(&f, &d, None, &[&pd], FillRule::NonZero, pd.bounds());
+        }
         let (below, above) = n.appearance.split_contents();
         let glyphs = |w: &mut Self, items: &[AppearanceItem]| {
             if !items.is_empty() {

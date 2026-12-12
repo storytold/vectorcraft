@@ -975,6 +975,13 @@ impl<'a> Scene<'a> {
         }
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let tb = t.xf.transform_rect_bbox(layout.bounds);
+        // Area type's frame paint goes under everything else, as on the canvas.
+        if n.extras().area_frame_appearance.is_some()
+            && let Some(frame) = n.area_frame_art()
+            && let Some(path) = frame.path_data()
+        {
+            self.shape(&frame, &path.to_bezpath(), FillRule::NonZero);
+        }
         let (below, above) = n.appearance.split_contents();
         let all = (!n.appearance.items.is_empty()).then(|| {
             let mut all = layout.to_bezpath();

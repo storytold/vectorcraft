@@ -335,11 +335,14 @@ fn shape(t: &TextObject) -> Option<PathData> {
     }
 }
 
-/// Has text object `n` no fills, strokes or effects of its own that paint or show, and no opacity
-/// mask (the reader doesn't keep a text object's mask)?
+/// Has text object `n` no fills, strokes or effects of its own that paint or show, no area frame
+/// paint that shows (the stub has no frame art), and no opacity mask (the reader doesn't keep a
+/// text object's mask)?
 fn plain(n: &Node) -> bool {
-    n.appearance.items.iter().all(|i| !i.visible() || (i.paint().is_none() && !i.effects().iter().any(|e| e.visible)))
+    let shows = |i: &vectorcraft_doc::AppearanceItem| i.visible() && (!i.paint().is_none() || i.effects().iter().any(|e| e.visible));
+    !n.appearance.items.iter().any(shows)
         && !n.appearance.effects.iter().any(|e| e.visible)
+        && !n.extras().area_frame_appearance.as_deref().is_some_and(|a| a.items.iter().any(shows))
         && n.extras().mask.is_none()
 }
 
