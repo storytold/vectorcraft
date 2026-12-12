@@ -7451,7 +7451,8 @@ already walks Image Trace. Short agent entry points:
   an error for a `color` with an alpha part (`#rrggbbaa` or `#rgba`) and changes nothing. With Preview on, a
   `#rrggbbaa` color is not previewed: the groups keep their own color, and the previewed gaps draw in black. When a
   preview fails, the status bar shows the error, the groups go back to how they were, and the dialog stops drawing its preview of the gaps. View › Show Live Paint Gaps still draws the restored
-  groups' own gaps.
+  groups' own gaps. While the dialog is open, the canvas of the window it opened in is not dimmed, and the wheel scrolls
+  and zooms the view.
   `view.livePaintGaps` (View › Show Live Paint Gaps, or Hide Live Paint Gaps while it is on) turns the drawing of
   those gaps on or off. While it is on and edges show, the canvas draws the gaps of each selected Live Paint group in
   that group's Gap Preview Color. The reply is the new state (`true` when on).
