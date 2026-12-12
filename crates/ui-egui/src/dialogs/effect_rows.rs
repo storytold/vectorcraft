@@ -246,7 +246,7 @@ pub(super) fn textured(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     })
     .companions([TEXTURE_IMAGE]);
     let own = ["texture", "texturePath", TEXTURE_IMAGE];
-    [picker, Param::new("texturePath", lbl!("Load Texture…"), ParamKind::text("")).browse(PathKind::open_file(&exts))]
+    [picker, Param::new("texturePath", lbl!("Texture File"), ParamKind::text("")).browse(PathKind::open_file(&exts))]
         .into_iter()
         .chain(generic(cx, fields).into_iter().filter(|p| !own.contains(&p.key.as_str())))
         .collect()

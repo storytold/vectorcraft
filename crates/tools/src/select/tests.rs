@@ -206,6 +206,40 @@ fn an_enclosing_marquee_measures_a_group_without_its_locked_guides() {
     assert!(crate::select::inside(&ToolContext { guides: true, ..cx(&d, &none, &p) }, r, vec![gid]).is_empty(), "shown and unlocked");
 }
 
+thread_local! {
+    pub(super) static HOVER_POINTS_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn selection_reuses_a_hover_anchor_for_the_cursor_and_measures_after_changes() {
+    let (d, id) = doc_with_rect();
+    let selection = Selection::default();
+    let paint = paint();
+    let memo = PreviewMemo::default();
+    let context = ToolContext { revision: (1, 1), preview_memo: Some(&memo), smart_guides: true, snap_to_point: true, ..cx(&d, &selection, &paint) };
+    let mut tool = SelectionTool::default();
+    let at = Point::new(100.0, 100.0);
+    let count = || HOVER_POINTS_MEASURED.with(std::cell::Cell::get);
+    let start = count();
+    tool.pointer(&context, &ev(PointerKind::Move, at.x, at.y));
+    assert_eq!(tool.cursor(&context, at, Mods::default()), Cursor::ArrowHollow);
+    assert_eq!(count() - start, 1, "the pointer move and cursor share the anchor query");
+
+    let center = Point::new(150.0, 150.0);
+    assert_eq!(SelectionTool::hover_point(&context, center), Some((center, "center")));
+    let no_guides = ToolContext { smart_guides: false, ..context };
+    assert_eq!(SelectionTool::hover_point(&no_guides, center), None);
+
+    assert_eq!(SelectionTool::hover_point(&context, at), Some((at, "anchor")));
+    let mut moved = d.clone();
+    moved.node_mut(id).unwrap().transform(Affine::translate((150.0, 0.0)), false);
+    let after_edit = ToolContext { revision: (1, 2), doc: &moved, ..context };
+    assert_eq!(SelectionTool::hover_point(&after_edit, at), None);
+    let after_miss = count();
+    assert_eq!(SelectionTool::hover_point(&after_edit, at), None);
+    assert_eq!(count(), after_miss, "the cursor also reuses a miss");
+}
+
 /// #955: grabbed by an anchor and dropped near another object's anchor, the anchor lands
 /// exactly on it with Smart Guides, even where lining the bounds up would leave it beside it.
 #[test]
