@@ -55,7 +55,7 @@ pub fn casts_alone(n: &Node, rows: usize) -> bool {
         return false;
     }
     let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n);
-    on_path || n.appearance.items.iter().take(rows).all(|i| effects::raster_effects(i.effects()).is_empty())
+    on_path || n.appearance.items.iter().take(rows).all(|i| !effects::draws_effects(n, i) || effects::raster_effects(i.effects()).is_empty())
 }
 
 /// Is `n` a group or layer (whose evaluated art keeps its knockout setting)?
