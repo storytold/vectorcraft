@@ -1713,6 +1713,28 @@ fn bitshift_by_the_most_negative_integer_does_not_panic() {
     assert_eq!(objects(&r.document).len(), 1, "{:?}", r.warnings);
 }
 
+/// PostScript `bitshift` performs a logical (zero-filling) shift and yields 0 when the magnitude
+/// meets or exceeds the integer width (PLRM 3rd ed., p. 534).
+#[test]
+fn bitshift_is_logical_and_zeroes_out_of_range_shifts() {
+    let cases = [
+        ("7 3 bitshift 56 eq", "left shift"),
+        ("142 -3 bitshift 17 eq", "positive right shift"),
+        ("1 0 bitshift 1 eq", "zero shift"),
+        ("-1 -1 bitshift 9223372036854775807 eq", "logical zero-fill right shift on negative value"),
+        ("1 64 bitshift 0 eq", "left shift by width zeroes"),
+        ("-1 64 bitshift 0 eq", "left shift of negative by width zeroes"),
+        ("1 -64 bitshift 0 eq", "right shift by width zeroes"),
+        ("-1 -64 bitshift 0 eq", "right shift of negative by width zeroes"),
+        ("-1 -9223372036854775808 bitshift 0 eq", "right shift by i64::MIN zeroes"),
+        ("1 9223372036854775807 bitshift 0 eq", "left shift by i64::MAX zeroes"),
+    ];
+    for (expr, label) in cases {
+        let r = read(&format!("{expr} {{ 0 0 10 10 rectfill }} if"));
+        assert_eq!(objects(&r.document).len(), 1, "{label}: {expr} ({:?})", r.warnings);
+    }
+}
+
 /// The stops (offset, grey's black ink or red) and the start and end of the linear gradient `n` is
 /// filled with.
 fn linear_stops(n: &Node) -> (Vec<(f32, f32)>, Point, Point) {
