@@ -48,6 +48,16 @@ pub(crate) fn ink_retries() -> u64 {
     INK_RETRIES.get()
 }
 
+/// What [`Renderer::render_as`] returns: screen colors, ink amounts in the working CMYK space
+/// ([`Renderer::render_region_inks`]) or the black coverage of a CMYK document
+/// ([`Renderer::render_region_black_coverage`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameOutput {
+    Display,
+    Inks,
+    BlackCoverage,
+}
+
 impl Renderer {
     pub fn new() -> Self {
         // Envelopes map type from its glyphs here too, without an engine session.
@@ -197,14 +207,13 @@ impl Renderer {
     ) -> Rendered<P> {
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as(doc, width, height, view, opts, false, false, 1, patch)
+        self.render_as(doc, width, height, view, opts, FrameOutput::Display, false, 1, patch)
     }
 
-    /// [`Self::render`], or with `inks` the ink amounts in the working CMYK space instead of
-    /// screen colours (4 bytes a pixel, see [`Self::render_region_inks`]). `cell` is the side of a
+    /// Render display colors, CMYK ink amounts, or black coverage. `cell` is the side of a
     /// pixel of the output in pixels of this render: the supersampling factor while an export
     /// draws its art at several times its size, else 1 ([`Frame::output`]). With `exact_pans` or
-    /// `inks`, no raster kept for pans draws resampled after a pan by part of a pixel
+    /// a non-display output, no raster kept for pans draws resampled after a pan by part of a pixel
     /// ([`Frame::exact_pans`]).
     #[allow(clippy::too_many_arguments)]
     fn render_as<P: FramePixels>(
@@ -214,7 +223,7 @@ impl Renderer {
         height: u32,
         view: Affine,
         opts: &RenderOptions,
-        inks: bool,
+        output: FrameOutput,
         exact_pans: bool,
         cell: u32,
         patch: Option<&std::cell::Cell<bool>>,
@@ -228,7 +237,7 @@ impl Renderer {
             if let Some(k) = supersample_factor(w, h) {
                 let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..opts.clone() };
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
-                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, inks, true, k, patch);
+                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, output, true, k, patch);
                 self.hairline = hairline;
                 let mut pixels = P::blank(w as usize * h as usize);
                 downsample(&big.pixels, big.width as usize, k as usize, pixels.bytes_mut());
@@ -265,7 +274,7 @@ impl Renderer {
             None => (Ink::Display, None),
         };
         let symbols = doc.symbol_boxes().quick();
-        let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
+        let display = output == FrameOutput::Display;
         let plates = proof::plate_lut_kept(opts, doc, self.proof_plates.as_ref());
         self.proof_plates.clone_from(&plates);
         let hidden_inputs = Frame::hidden_inputs(opts);
@@ -276,12 +285,12 @@ impl Renderer {
             neutral_editor_marks: false,
             editor_reference: 255,
             unseparated_art: None,
-            editor_marks: (!inks && proof::colored_plate(opts).is_some()).then_some(&editor_marks),
-            blended_editor_marks: (!inks && proof::colored_plate(opts).is_some()).then_some(&blended_editor_marks),
+            editor_marks: (display && proof::colored_plate(opts).is_some()).then_some(&editor_marks),
+            blended_editor_marks: (display && proof::colored_plate(opts).is_some()).then_some(&blended_editor_marks),
             editor_probe: None,
             blending_editor_marks: false,
             unseparated,
-            exact_pans: inks || exact_pans,
+            exact_pans: !display || exact_pans,
             patch,
             doc,
             symbols: &symbols,
@@ -291,7 +300,7 @@ impl Renderer {
             opts,
             hidden_inputs,
             ink: screen,
-            output,
+            output: Affine::scale(1.0 / f64::from(cell.max(1))) * view,
             plates: plates.as_deref(),
         };
         self.draft_three_d(opts.three_d_draft);
@@ -299,20 +308,24 @@ impl Renderer {
         self.begin_frame();
         // View Opacity Mask: the mask's coverage in greyscale instead of the artwork.
         if let Some(m) = opts.mask_view.and_then(|id| doc.node(id)).and_then(|n| n.extras().mask.as_deref()) {
-            let pixels = P::from_bytes(
-                self.mask_values(&frame, m, w, h)
-                    .unwrap_or_else(|| vec![0; w as usize * h as usize])
-                    .into_iter()
-                    .flat_map(|v| [v, v, v, 255])
-                    .collect(),
-            );
+            let pixels = if output == FrameOutput::BlackCoverage {
+                P::blank(usize::from(w) * usize::from(h))
+            } else {
+                P::from_bytes(
+                    self.mask_values(&frame, m, w, h)
+                        .unwrap_or_else(|| vec![0; w as usize * h as usize])
+                        .into_iter()
+                        .flat_map(|v| [v, v, v, 255])
+                        .collect(),
+                )
+            };
             self.end_frame();
             self.stats.symbol_art = symbols.art_measured();
             self.stats.micros = now().saturating_sub(start);
             return Rendered { width: w as u32, height: h as u32, pixels };
         }
         let initial_budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-        let mut pixels = if inks || Self::blends_in_cmyk(doc, opts) {
+        let mut pixels = if output == FrameOutput::Inks || Self::blends_in_cmyk(doc, opts) {
             // Blending in CMYK: one frame per ink plane, then their inks shown on screen (through a
             // proof that preserves the numbers, when one is on: the planes hold the inks as they
             // are, images included).
@@ -344,7 +357,7 @@ impl Renderer {
             let deferred = self.stats.stacks_deferred;
             self.stats = stats;
             self.stats.stacks_deferred = deferred;
-            let pixels = if inks {
+            let pixels = if output == FrameOutput::Inks {
                 ink::amounts(&cmy, &k)
             } else {
                 let rich = if ink::needs_black_coverage(opts) {
@@ -352,17 +365,27 @@ impl Renderer {
                 } else {
                     Vec::new()
                 };
-                let (pixels, composed) = ink::compose(&cmy, &k, &rich, opts, threads);
-                self.stats.ink_threads = composed;
-                pixels
+                if output == FrameOutput::BlackCoverage {
+                    // Store coverage in four bytes per pixel for the same downsampling as the frame.
+                    for (i, pixel) in cmy.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        *pixel = [rich.get(i).copied().unwrap_or(0); 4];
+                    }
+                    std::mem::take(&mut cmy)
+                } else {
+                    let (pixels, composed) = ink::compose(&cmy, &k, &rich, opts, threads);
+                    self.stats.ink_threads = composed;
+                    pixels
+                }
             };
             drop((cmy, k));
             P::from_bytes(pixels)
+        } else if output == FrameOutput::BlackCoverage {
+            P::blank(usize::from(w) * usize::from(h))
         } else {
             self.draw_frame(&frame, w, h)
         };
         let bytes = pixels.bytes_mut();
-        if !inks && !bytes.is_empty() {
+        if display && !bytes.is_empty() {
             let reference = editor_marks.get().then(|| {
                 // Blend-neutral editor marks measure ink coverage. The display pixels
                 // retain the original paint, alpha, and stacking order.
@@ -611,32 +634,32 @@ impl Renderer {
     /// Render one artboard (or any document rect) at `scale` pixels per point, transparent or on white,
     /// as exported: template layers and guides are left out.
     pub fn render_region(&mut self, doc: &Document, region: Rect, scale: f64, white: bool) -> Rendered {
-        self.region(doc, region, scale, &region_options(white))
+        self.region(doc, region, scale, &region_options(white), FrameOutput::Display)
     }
 
     /// [`Self::render_region`] with the pixels in words of four bytes, as [`Self::render_words`]
     /// returns them.
     pub fn render_region_words(&mut self, doc: &Document, region: Rect, scale: f64, white: bool) -> Rendered<Vec<u32>> {
-        self.region(doc, region, scale, &region_options(white))
+        self.region(doc, region, scale, &region_options(white), FrameOutput::Display)
     }
 
     /// Render a document rect at `scale` pixels per point with `opts`.
     pub fn render_region_with(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Rendered {
-        self.region(doc, region, scale, opts)
+        self.region(doc, region, scale, opts, FrameOutput::Display)
     }
 
     /// [`Self::render_region_with`] with the pixels in words of four bytes, as
     /// [`Self::render_words`] returns them.
     pub fn render_region_with_words(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Rendered<Vec<u32>> {
-        self.region(doc, region, scale, opts)
+        self.region(doc, region, scale, opts, FrameOutput::Display)
     }
 
-    fn region<P: FramePixels>(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Rendered<P> {
+    fn region<P: FramePixels>(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions, output: FrameOutput) -> Rendered<P> {
         let (w, h) = region_pixels(region, scale);
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as(doc, w, h, view, opts, false, true, 1, None)
+        self.render_as(doc, w, h, view, opts, output, true, 1, None)
     }
 
     /// `region` of `doc` as ink amounts in the working CMYK space, 4 bytes a pixel (0 = no ink):
@@ -644,11 +667,14 @@ impl Renderer {
     /// stays black ink alone) and RGB ones are separated with the colour settings. Where nothing
     /// is drawn (no background) there is no ink. CMYK exports draw this.
     pub fn render_region_inks(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Vec<u8> {
-        let (w, h) = region_pixels(region, scale);
-        let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
-        let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-        let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as::<Vec<u8>>(doc, w, h, view, opts, true, false, 1, None).pixels
+        self.region(doc, region, scale, opts, FrameOutput::Inks).pixels
+    }
+
+    /// Render the premultiplied black coverage used to show rich black in a CMYK region.
+    /// The buffer has one byte per pixel in row order. Each byte is zero if the frame skips the pass.
+    pub fn render_region_black_coverage(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Vec<u8> {
+        let rendered: Rendered = self.region(doc, region, scale, opts, FrameOutput::BlackCoverage);
+        rendered.pixels.into_iter().step_by(4).collect()
     }
 
     /// Render a single node (thumbnails, previews) fitted into `size`×`size` pixels.
