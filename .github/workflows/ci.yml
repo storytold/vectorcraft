@@ -149,12 +149,12 @@ jobs:
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the
   # 10 GB cache limit and get the corpus, SonarCloud and Windows ARM64 entries evicted. This deletes
-  # the old entries when the `build` job starts saving (scripts/ci-clear-rolling-cache.py). When
-  # the job fails or is canceled, before its save or during it, this job fails too, so "Re-run
-  # failed jobs" runs it again beside the re-run build. The build starts after `gate / select legs`
-  # and a free runner. The script allows 180 minutes from its start for the build to start, then
-  # waits up to 160 minutes from the build's start. GitHub's 360-minute job limit can end this job
-  # before the script's deadlines expire when runner waits take too long.
+  # the old entries when the `build` job starts saving (craft-common-actions actions/cache-prune,
+  # `clear-rolling-on-save`). When the job fails or is canceled, before its save or during it, this
+  # job fails too, so "Re-run failed jobs" runs it again beside the re-run build. The build starts
+  # after `gate / select legs` and a free runner. The action waits up to `watch-minutes` from its
+  # own start for the build to start, then up to `watch-minutes` from the build's start for the save
+  # to finish, so `timeout-minutes` stays above twice `watch-minutes`.
   cold-cache-clear:
     name: cold cache clear
     if: github.event_name == 'schedule'
@@ -167,10 +167,17 @@ jobs:
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Delete the old rolling entries before the save
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-clear-rolling-cache.py
+        uses: storytold/craft-common-actions/actions/cache-prune@main
+        with:
+          clear-rolling-on-save: '^gate / build \(ubuntu-'
+          # The rolling family of the gate's `build` job: its keys without the profile hash and the
+          # run and attempt numbers.
+          rolling-family: v2-rust-gate-crates-Linux-x64
+          # The same condition as the gate's `cache-save` for the build job.
+          cache-save: ${{ github.ref_name == github.event.repository.default_branch }}
+          # The build job's step with `continue-on-error: true` (craft-common-actions gate.yml).
+          tolerated-steps: Trim the cache entry to this build
+          # Longer than the gate's `timeout-minutes` above, so a build that runs to its limit still
+          # reaches its save.
+          watch-minutes: 160
