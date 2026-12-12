@@ -1863,8 +1863,8 @@ fn words(b: &[u8], word: &[u8], from: usize, to: usize) -> Vec<usize> {
     let mut out = vec![];
     let mut i = from;
     while let Some(at) = find(&b[..to.min(b.len())], word, i) {
-        let before = at.checked_sub(1).and_then(|j| b.get(j)).copied().is_some_and(is_ident);
-        let after = b.get(at + word.len()).copied().is_some_and(is_ident);
+        let before = at.checked_sub(1).and_then(|j| b.get(j)).is_some_and(|&c| is_ident(c) || c >= 0x80);
+        let after = b.get(at + word.len()).is_some_and(|&c| is_ident(c) || c >= 0x80);
         if !before && !after {
             out.push(at);
         }
@@ -7257,9 +7257,23 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
                         && cfg_expr_value(&cfg.pred, &|atom| (atom == "test").then_some(true)) != Some(true)
                 })
             };
+            // Possible assignments may add clock provenance, but only definite writes may
+            // clear it. Keep declaration visibility definite so optional shadows cannot hide
+            // an enclosing reading.
+            let possible_write = |at| {
+                binding_active(at)
+                    || (!operands[at..].strip_prefix(b"let").is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_whitespace))
+                        && !statement_cfgs.iter().any(|cfg| {
+                            body.is_some_and(|&(open, _)| open < cfg.at)
+                                && cfg.span.0 <= at
+                                && at <= cfg.span.1
+                                && cfg_expr_value(&cfg.pred, &|atom| (atom == "test").then_some(true)) == Some(false)
+                        }))
+            };
             let bindings = body.map_or_else(Vec::new, |&(open, close)| {
-                value_bindings_for(operands, open, close, last_to, &BindingFlow { active: &binding_active, known: &[] })
+                value_bindings_for(operands, open, close, last_to, &BindingFlow { active: &possible_write, known: &[] })
             });
+            let definite_bindings: Vec<_> = bindings.iter().filter(|((at, ..), _)| binding_active(*at)).cloned().collect();
             let visible = |name: &str, decl, at| {
                 body.is_some_and(|&(open, close)| {
                     let body = &m[open..=close];
@@ -7277,7 +7291,9 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
                 .iter()
                 .flat_map(|&(f, t)| {
                     let available = bindings.partition_point(|((_, _, _, end), _)| *end < f);
-                    let locals = bound_locals(operands, &bindings[..available], &reads, &|name, decl, f, t| reads_local(operands, name, decl, f, t));
+                    let locals = bound_locals(operands, &bindings[..available], &binding_active, &reads, &|name, decl, f, t| {
+                        reads_local(operands, name, decl, f, t)
+                    });
                     locals
                         .into_iter()
                         .filter(move |(name, decl, _)| reads_local(operands, name, *decl, f, t))
@@ -7299,11 +7315,11 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
                 modules: &modules,
                 import_spans: &import_spans,
             };
-            let waits = timeout_sources(operands, a, &checked, &bindings, &visible, clock);
+            let waits = timeout_sources(operands, a, &checked, &definite_bindings, &visible, clock);
             let attr = attr.filter(|_| {
                 waits.is_some()
                     && !paused
-                    && timeout_sources(operands, a, &checked, &bindings, &visible, WaitClock { paused: true, ..clock }).is_none()
+                    && timeout_sources(operands, a, &checked, &definite_bindings, &visible, WaitClock { paused: true, ..clock }).is_none()
             });
             if let Some(waits) = waits {
                 lets.extend(waits);
@@ -7668,6 +7684,7 @@ type ValueBinding = (ValueStatement, usize);
 fn bound_locals(
     m: &[u8],
     bindings: &[ValueBinding],
+    definite: &dyn Fn(usize) -> bool,
     reads: &dyn Fn(usize, usize) -> Vec<(usize, usize)>,
     reads_local: &dyn Fn(&str, usize, usize, usize) -> bool,
 ) -> Vec<Bound> {
@@ -7694,7 +7711,9 @@ fn bound_locals(
                 Some((name.clone(), *decl, spans))
             })
             .collect();
-        out.retain(|(local, source, _)| source != decl || !names.iter().any(|(name, _)| name == local));
+        if definite(*at) {
+            out.retain(|(local, source, _)| source != decl || !names.iter().any(|(name, _)| name == local));
+        }
         out.extend(next);
     }
     out
@@ -7787,7 +7806,7 @@ fn value_bindings_for(m: &[u8], open: usize, close: usize, to: usize, flow: &Bin
     let mut out = vec![];
     for eq in (open..to).filter(|&i| m[i] == b'=' && m.get(i + 1) != Some(&b'=') && !b"=!<>+-*/%&|^".contains(&m[i - 1])) {
         let lhs = m[..eq].trim_ascii_end();
-        let n = lhs.iter().rev().take_while(|&&c| is_ident(c)).count();
+        let n = lhs.iter().rev().take_while(|&&c| is_ident(c) || c >= 0x80).count();
         let at = lhs.len() - n;
         if n == 0 || lhs[at].is_ascii_digit() || !at_statement_start(m, at) || !(flow.active)(at) {
             continue;
@@ -7853,7 +7872,7 @@ fn value_declarations(m: &[u8], open: usize, to: usize) -> Vec<(ValueStatement, 
                 p.strip_prefix(b"mut").filter(|r| r.first().is_some_and(u8::is_ascii_whitespace)).map_or(p, <[u8]>::trim_ascii)
             })
             .enumerate()
-            .filter(|(_, p)| !p.is_empty() && *p != b"_" && p.iter().all(|&c| is_ident(c)))
+            .filter(|(_, p)| !p.is_empty() && *p != b"_" && p.iter().all(|&c| is_ident(c) || c >= 0x80))
             .map(|(index, p)| (String::from_utf8_lossy(p).into_owned(), tuple.map(|_| TupleBinding { index, arity, rest })))
             .collect();
         if !names.is_empty() {
@@ -10135,9 +10154,9 @@ fn conditional_body(m: &[u8], mut at: usize) -> Option<usize> {
                 operand = true;
                 at += 1;
             }
-            c if is_ident(c) => {
+            c if is_ident(c) || c >= 0x80 => {
                 let start = at;
-                while m.get(at).copied().is_some_and(is_ident) {
+                while m.get(at).is_some_and(|&c| is_ident(c) || c >= 0x80) {
                     at += 1;
                 }
                 let word = &m[start..at];
@@ -12295,6 +12314,25 @@ mod tests {
         assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &src("#[cfg(any())] took = Duration::ZERO;")), [1]);
         assert!(wall_clock_lines("crates/x/src/tests.rs", &src("took = Duration::ZERO;")).is_empty());
         assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &src("took = start.elapsed();")), [1]);
+    }
+
+    #[test]
+    fn review_unknown_cfg_clock_writes_remain_possible() {
+        for attr in ["#[cfg(unix)]", "#[cfg(feature = \"optional\")]", "#[cfg_attr(feature = \"optional\", cfg(unix))]"] {
+            let src = format!("#[test] fn t() {{ let mut took = Duration::ZERO; {attr} took = start.elapsed(); assert!(took < LIMIT); }}");
+            assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &src), [1], "{src}");
+            let src = format!("#[test] fn t() {{ let mut took = start.elapsed(); {attr} took = Duration::ZERO; assert!(took < LIMIT); }}");
+            assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &src), [1], "{src}");
+        }
+        for assignment in ["#[cfg(any())] took = start.elapsed();", "#[cfg(not(test))] took = start.elapsed();", "took = Duration::ZERO;"] {
+            let src = format!("#[test] fn t() {{ let mut took = Duration::ZERO; {assignment} assert!(took < LIMIT); }}");
+            assert!(wall_clock_lines("crates/x/src/tests.rs", &src).is_empty(), "{src}");
+        }
+        let src = "#[test] fn t() { let mut took = Duration::ZERO; #[cfg(unix)] took = start.elapsed(); let saved = took; took = Duration::ZERO; assert!(saved < LIMIT); }";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [1]);
+        let src =
+            "#[test] fn t() { let mut took = Duration::ZERO; #[cfg(unix)] took = start.elapsed(); took = Duration::ZERO; assert!(took < LIMIT); }";
+        assert!(wall_clock_lines("crates/x/src/tests.rs", src).is_empty());
     }
 
     #[test]

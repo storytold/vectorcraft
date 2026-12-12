@@ -122,7 +122,13 @@ struct Source<'a> {
     test_build: bool,
     target: Target,
     excluded: Vec<(usize, usize)>,
-    known: Vec<usize>,
+    known: Vec<KnownBranch>,
+}
+
+/// A branch known to run and the conditions selecting it, including preceding else-if tests.
+struct KnownBranch {
+    body: usize,
+    gates: Vec<(usize, usize)>,
 }
 
 /// The hits of the rules on paths in `file`, whose module the `module_cfgs` predicates gate.
@@ -177,7 +183,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 
 /// Excluded branch bodies and bodies known to run, for one target and build mode.
 /// Unknown runtime conditions keep every following branch conditional.
-fn windows_branches(file: &File, test: bool, target: &Target) -> (Vec<(usize, usize)>, Vec<usize>) {
+fn windows_branches(file: &File, test: bool, target: &Target) -> (Vec<(usize, usize)>, Vec<KnownBranch>) {
     let m = &file.m;
     let (mut excluded, mut known) = (vec![], vec![]);
     for at in words(m, b"if", 0, m.len()) {
@@ -186,9 +192,11 @@ fn windows_branches(file: &File, test: bool, target: &Target) -> (Vec<(usize, us
         }
         let mut branch = at;
         let mut reachable = Some(true);
+        let mut gates = vec![];
         loop {
             let (body, holds) = if m[branch..].starts_with(b"if") {
                 let Some(body) = conditional_body(m, branch + 2) else { break };
+                gates.push((branch, body));
                 let condition = m[branch + 2..body].trim_ascii();
                 let (negated, condition) = condition.strip_prefix(b"!").map_or((false, condition), |rest| (true, rest.trim_ascii_start()));
                 let holds = condition.strip_prefix(b"cfg!(").and_then(|rest| rest.strip_suffix(b")")).and_then(|_| {
@@ -207,7 +215,7 @@ fn windows_branches(file: &File, test: bool, target: &Target) -> (Vec<(usize, us
             if reachable == Some(false) || holds == Some(false) {
                 excluded.push((body, end));
             } else if reachable == Some(true) && holds == Some(true) {
-                known.push(body);
+                known.push(KnownBranch { body, gates: gates.clone() });
             }
             reachable = match (reachable, holds) {
                 (Some(false), _) | (_, Some(true)) => Some(false),
@@ -246,10 +254,18 @@ type Found = (usize, Hit);
 impl Source<'_> {
     fn found(&self, at: usize, rule: Rule, note: &str, bound: &[(usize, usize)]) -> Found {
         let mut hit = self.file.hit(at, rule, self.file.test_at(at), note.to_owned());
-        for &(from, to) in bound {
+        for (from, to) in bound.iter().copied().chain(self.branch_gates(at)) {
             hit.gates.extend(self.file.lines.of(from)..=self.file.lines.of(to));
         }
         (at, hit)
+    }
+
+    /// Conditions controlling a value or hit inside a branch known to run in this build.
+    fn branch_gates(&self, at: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.known
+            .iter()
+            .filter(move |branch| branch.body < at && matching(&self.m, branch.body).is_some_and(|end| at < end))
+            .flat_map(|branch| branch.gates.iter().copied())
     }
 
     /// `hit` with its span through the last line of the argument `last`.
@@ -458,7 +474,7 @@ impl Source<'_> {
         let bar = skip_ws(m, open + 1);
         let end = bar + 1 + m[bar..close].strip_prefix(b"|")?.iter().position(|&c| c == b'|')?;
         let name = m[bar + 1..end].trim_ascii();
-        if name.is_empty() || !name.iter().all(|&c| is_ident(c)) {
+        if name.is_empty() || !name.iter().all(|&c| is_ident(c) || c >= 0x80) {
             return None;
         }
         let local = Local { name: String::from_utf8_lossy(name).into_owned(), body: (open, close), from: end, to: close, value };
@@ -515,9 +531,10 @@ impl Source<'_> {
             !in_regions(&self.excluded, at)
                 && !cfgs_at(self.cfgs, at).iter().any(|(p, _, _)| cfg_value_in_build(p, &self.target, self.test_build) == Some(false))
         };
-        let flow = BindingFlow { active: &active, known: &self.known };
+        let known: Vec<_> = self.known.iter().map(|branch| branch.body).collect();
+        let flow = BindingFlow { active: &active, known: &known };
         let mut bindings: Vec<_> = value_bindings_for(m, open, close, close, &flow).into_iter().map(|binding| (binding, close)).collect();
-        for &branch in self.known.iter().filter(|&&branch| open < branch && branch < close) {
+        for &branch in known.iter().filter(|&&branch| open < branch && branch < close) {
             let Some(branch_close) = matching(m, branch) else { continue };
             // A capture write that cannot leave a closure still affects reads in its branch.
             for binding in value_bindings_for(m, open, close, branch_close, &flow) {
@@ -535,6 +552,7 @@ impl Source<'_> {
                 let (from, to) = pos.and_then(|pos| pos.element(tuple.len())).and_then(|i| tuple.get(i).copied()).unwrap_or((from, end));
                 let mut value = self.value(from, to, &out);
                 value.bound.push((at, end));
+                value.bound.extend(self.branch_gates(at));
                 value.bound.extend(cfgs_at(self.cfgs, at).into_iter().map(|(_, from, to)| (from, to)));
                 out.push(Local { name, body: (open, close), from: end, to: scope_end, value });
             }
@@ -553,7 +571,8 @@ impl Source<'_> {
         let mut locals: HashMap<usize, Vec<Local>> = HashMap::new();
         let mut out = vec![];
         for i in 0..m.len() {
-            let starts = (m[i].is_ascii_alphabetic() || m[i] == b'_') && !i.checked_sub(1).is_some_and(|j| is_ident(m[j]) || m[j] >= 0x80);
+            let starts =
+                (m[i].is_ascii_alphabetic() || m[i] == b'_' || m[i] >= 0x80) && !i.checked_sub(1).is_some_and(|j| is_ident(m[j]) || m[j] >= 0x80);
             if !starts || !checked(i) {
                 continue;
             }
@@ -587,7 +606,7 @@ impl Source<'_> {
             let before = self.m[from..i].trim_ascii_end();
             let bang = before.ends_with(b"!") && before.len() > 1;
             let name = &before[..before.len() - usize::from(bang)];
-            let start = name.len() - name.iter().rev().take_while(|&&c| is_ident(c)).count();
+            let start = name.len() - name.iter().rev().take_while(|&&c| is_ident(c) || c >= 0x80).count();
             let callee = &before[start..];
             match self.m[i] {
                 b'{' => matches!(before.last(), Some(b'(' | b'[' | b',' | b':')),
@@ -700,7 +719,7 @@ impl Source<'_> {
             return false;
         };
         let before = &self.m[..open];
-        let start = before.len() - before.iter().rev().take_while(|&&c| is_ident(c)).count();
+        let start = before.len() - before.iter().rev().take_while(|&&c| is_ident(c) || c >= 0x80).count();
         PLAIN.contains(&&before[start..])
     }
 
@@ -1466,6 +1485,108 @@ format!("{{}}/b", dir.display());"#
                 assert_eq!(in_test(&src), [(4, "path-format")], "{src}");
             }
         }
+    }
+
+    #[test]
+    fn review_unicode_conditions_end_before_independent_blocks() {
+        for condition in ["选", "!选", "选 && 就绪", "let Some(选) = probe()", "选 == { other() }"] {
+            for tail in ["", " else if 就绪 {}", " else {}"] {
+                let src = format!(
+                    r#"#[cfg(unix)] if {condition} {{ format!("{{}}/hidden", dir.display()); }}{tail}
+{{ format!("{{}}/a", dir.display()); }}"#
+                );
+                assert_eq!(in_test(&src), [(4, "path-format")], "{src}");
+            }
+        }
+        assert_eq!(in_test(r#"if 选 { format!("{}/a", dir.display()); }"#), [(3, "path-format")]);
+        assert_eq!(in_test(r#"#[cfg(unix)] if 选("#), []);
+    }
+
+    #[test]
+    fn review_unicode_path_bindings_keep_their_values() {
+        for body in [
+            "let 路径 = dir.canonicalize().unwrap(); 路径.to_string_lossy();",
+            "let mut 路径 = PathBuf::from(\"relative\"); 路径 = dir.canonicalize().unwrap(); 路径.to_string_lossy();",
+            "dir.canonicalize().map(|路径| 路径.to_string_lossy());",
+        ] {
+            assert_eq!(in_test(body), [(3, "verbatim-path")], "{body}");
+        }
+        for (outer, inner) in [("p", "p名"), ("路", "路径")] {
+            let body =
+                format!("let {outer} = dir.canonicalize().unwrap(); {{ let {inner} = PathBuf::from(\"relative\"); {outer}.to_string_lossy(); }}");
+            assert_eq!(in_test(&body), [(3, "verbatim-path")], "{body}");
+        }
+        assert_eq!(in_test(r#"let 路径 = dir.canonicalize().unwrap(); { let 路径 = PathBuf::from("relative"); 路径.to_string_lossy(); }"#), []);
+        assert_eq!(in_test(r#"let 名 = dir.file_name().unwrap(); assert_eq!(名.to_string_lossy(), "a.png");"#), []);
+        assert_eq!(hits_in("crates/engine/src/file_access.rs", "fn same(路径: &Path) -> bool { 路径.to_str() == other }"), [(1, "path-text")]);
+        assert_eq!(hits_in("crates/engine/src/file_access.rs", "fn same(路径: &Other) -> bool { 路径.to_str() == other }"), []);
+        assert_eq!(in_test("let 路径 ="), []);
+    }
+
+    #[test]
+    fn review_unicode_argument_calls_do_not_expose_their_inputs() {
+        for name in ["名", "consume名", "consume"] {
+            let body = format!(r#"assert_eq!({name}(dir.to_string_lossy()), "sub/a.png");"#);
+            assert_eq!(in_test(&body), [], "{body}");
+        }
+        assert_eq!(in_test(r#"assert_eq!(dir.to_string_lossy(), "sub/a.png");"#), [(3, "path-text")]);
+        assert_eq!(in_test("assert_eq!(consume名("), []);
+    }
+
+    #[test]
+    fn review_unicode_normalization_calls_need_a_complete_name() {
+        for name in ["名plain", "plain名", "other"] {
+            let body = format!(r#"{name}(dir.canonicalize().unwrap().to_string_lossy());"#);
+            assert_eq!(in_test(&body), [(3, "verbatim-path")], "{body}");
+        }
+        assert_eq!(in_test("plain(dir.canonicalize().unwrap().to_string_lossy());"), []);
+        assert_eq!(in_test("名plain("), []);
+    }
+
+    #[test]
+    fn review_cfg_branch_conditions_are_changed_line_dependencies() {
+        for branch in ["if cfg!(windows) {", "if !cfg!(windows) {} else {", "if cfg!(unix) {} else if cfg!(windows) {", "if cfg!(unix) {} else {"] {
+            let src = format!(
+                "#[test] fn t() {{\nlet mut p = PathBuf::from(\"relative\");\n{branch}\np = dir.canonicalize().unwrap();\n}}\np.to_string_lossy();\nunrelated();\n}}"
+            );
+            let found = lint_file("crates/x/src/tests.rs", &src, &Ctx::default());
+            let hits: Vec<_> = found.iter().filter(|h| h.rule == Rule::VerbatimPath).collect();
+            assert_eq!(hits.len(), 1, "{src}");
+            assert!(touches(hits[0], Some(&[3].into_iter().collect())), "{src}");
+            assert!(!touches(hits[0], Some(&[7].into_iter().collect())), "{src}");
+        }
+        assert_eq!(in_test(r#"let mut p = PathBuf::from("relative"); if cfg!(unix) { p = dir.canonicalize().unwrap(); } p.to_string_lossy();"#), []);
+        assert_eq!(in_test(r#"if cfg!(windows) {"#), []);
+    }
+
+    #[test]
+    fn review_cfg_branch_dependencies_follow_nested_aliases_and_direct_hits() {
+        let src = concat!(
+            "#[test] fn t() {\n",
+            "let mut p = PathBuf::from(\"relative\");\n",
+            "if cfg!(unix) {\n",
+            "    unrelated();\n",
+            "} else if cfg!(windows) {\n",
+            "    if cfg!(test) {\n",
+            "        p = dir.canonicalize().unwrap();\n",
+            "    }\n",
+            "}\n",
+            "let q = p;\n",
+            "q.to_string_lossy();\n",
+            "}\n",
+        );
+        let found = lint_file("crates/x/src/tests.rs", src, &Ctx::default());
+        let hits: Vec<_> = found.iter().filter(|h| h.rule == Rule::VerbatimPath).collect();
+        assert_eq!(hits.len(), 1);
+        for line in [3, 5, 6] {
+            assert!(touches(hits[0], Some(&[line].into_iter().collect())));
+        }
+        assert!(!touches(hits[0], Some(&[4].into_iter().collect())));
+        let src = "#[test] fn t() {\nif cfg!(windows) {\nformat!(\"{}/a\", dir.display());\n}\n}";
+        let found = lint_file("crates/x/src/tests.rs", src, &Ctx::default());
+        let hits: Vec<_> = found.iter().filter(|h| h.rule == Rule::PathFormat).collect();
+        assert_eq!(hits.len(), 1);
+        assert!(touches(hits[0], Some(&[2].into_iter().collect())));
     }
 
     #[test]
