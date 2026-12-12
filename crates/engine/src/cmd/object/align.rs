@@ -509,8 +509,8 @@ struct Spot {
 /// give all theirs): the points between the first and the last along the axis are spaced evenly,
 /// or `gap` apart from the first. With a gap and a `key`, the key stays where it is and the points
 /// are placed `gap` apart outward from it, in their order along the axis. A key object's own points
-/// always stay where they are, and the other points are spaced without them. A point has no size,
-/// so every Distribute option of an axis gives the same result.
+/// stay where they are when it is the `key`, and the other points are spaced without them. A point
+/// has no size; the chosen edge or center matters only with a key object and a gap.
 fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64>, key: Option<AnchorsKey>) -> Result<Value> {
     let targets = anchors_beside_key(s, key.and_then(|k| if let AnchorsKey::Object(id, ..) = k { Some(id) } else { None }))?;
     let d = &s.doc()?.doc;

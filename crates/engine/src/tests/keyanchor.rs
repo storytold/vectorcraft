@@ -186,6 +186,38 @@ fn distribute_with_a_spacing_places_the_points_from_the_key_anchor() {
     assert_eq!(pts(&s, id)[1].0, 80.0);
 }
 
+#[test]
+fn distribute_uses_a_key_anchor_only_when_aligning_to_key() {
+    for cmd in ["object.distribute", "object.distributeSpacing"] {
+        for to in [None, Some("key"), Some("selection"), Some("artboard"), Some("invalid")] {
+            let mut s = session();
+            let id = path(&mut s, "M0 0 L10 10 L40 40");
+            s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1], [0, 2]], "mode": "set"})).unwrap();
+            s.execute("select.key", &json!({"id": id.0, "anchor": [0, 1]})).unwrap();
+            let before = pts(&s, id);
+            let history = super::history(&s);
+            let mut params = json!({"horizontal": "left", "axis": "horizontal", "spacing": 5});
+            if let Some(to) = to {
+                params["to"] = json!(to);
+            }
+            let result = s.execute(cmd, &params);
+            if to == Some("invalid") {
+                assert!(result.is_err(), "{cmd}: invalid target");
+                assert_eq!(pts(&s, id), before, "{cmd}: failure leaves geometry unchanged");
+                assert_eq!(super::history(&s), history, "{cmd}: failure leaves history unchanged");
+                continue;
+            }
+            result.unwrap();
+            let expected = match to {
+                None | Some("key") => [5.0, 10.0, 15.0],
+                _ if cmd == "object.distribute" => [0.0, 20.0, 40.0],
+                _ => [0.0, 5.0, 10.0],
+            };
+            assert_eq!(pts(&s, id), expected.into_iter().zip([0.0, 10.0, 40.0]).collect::<Vec<_>>(), "{cmd} {to:?}");
+        }
+    }
+}
+
 /// A session with a rectangle from (250, 100) to (350, 160) selected whole as the key object, and
 /// points of the path M50 20 L80 40 L120 200 L400 220 selected beside it: (session, key, path).
 fn key_object_and_points(points: &serde_json::Value) -> (Session, NodeId, NodeId) {
