@@ -304,8 +304,10 @@ impl<'a> Separator<'a> {
         let mut d = self.doc.clone();
         let discard_white = DiscardWhite::printing(&d, |n| !self.converts(n));
         let mut colorized = BTreeSet::new();
+        let mut mask_pixels = BTreeMap::new();
         let nodes = d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()));
         for n in nodes {
+            keep_mask_pixels(n, &d.images, &mut mask_pixels);
             self.clear_inkless_overprints(plate, n, &discard_white);
             darken_overprints(n, &discard_white, &d.images);
             self.node(plate, Arc::make_mut(n));
@@ -349,6 +351,7 @@ impl<'a> Separator<'a> {
             }
         }
         d.images.extend(kept);
+        d.images.extend(mask_pixels);
         // Every colour is a grey now: nothing to separate on the way out.
         d.color_mode = ColorMode::Rgb;
         d
@@ -386,6 +389,199 @@ fn keep_colorized_pixels(n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>
     if let Some(ch) = node.children_mut() {
         for c in ch.iter_mut() {
             keep_colorized_pixels(c, images, keys);
+        }
+    }
+}
+
+/// Masks retain their source pixels under separate keys, even when artwork shares a blob.
+fn keep_mask_pixels(n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>, kept: &mut BTreeMap<String, ImageBlob>) {
+    let node = Arc::make_mut(n);
+    if let Some(mask) = node.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+        keep_mask_art(&mut mask.art, images, kept);
+    }
+    for child in node.children_mut().into_iter().flatten() {
+        keep_mask_pixels(child, images, kept);
+    }
+}
+
+fn keep_mask_art(n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>, kept: &mut BTreeMap<String, ImageBlob>) {
+    let node = Arc::make_mut(n);
+    let shown = match &node.kind {
+        NodeKind::Image(im) => {
+            let color_mask = Document::color_mask_of(node).filter(|m| m.made_for(im) && images.contains_key(&m.key));
+            Some(color_mask.map_or(&im.key, |m| &m.key).clone())
+        }
+        _ => None,
+    };
+    if let Some(shown) = shown
+        && let Some(blob) = images.get(&shown)
+    {
+        let key = format!("{shown}\u{0}opacity-mask");
+        kept.insert(key.clone(), blob.clone());
+        if let NodeKind::Image(im) = &mut node.kind {
+            im.key = key;
+        }
+        if let Some(extras) = node.extras_if_any() {
+            extras.color_mask = None;
+        }
+    }
+    if let Some(mask) = node.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+        keep_mask_art(&mut mask.art, images, kept);
+    }
+    for child in node.children_mut().into_iter().flatten() {
+        keep_mask_art(child, images, kept);
+    }
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::super::PrintSettings;
+    use super::*;
+    use crate::{ImportOptions, ImportReport, import_with_report};
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    /// A Type 4 tint transform as an object, `code` its program.
+    fn type4(code: &str, inputs: usize) -> String {
+        let domain = "0 1 ".repeat(inputs);
+        format!("<< /FunctionType 4 /Domain [{}] /Range [0 1 0 1 0 1 0 1] /Length {} >>\nstream\n{code}\nendstream", domain.trim_end(), code.len())
+    }
+
+    /// The imported images' blobs, in paint order.
+    fn image_blobs(d: &Document) -> Vec<(ImageBlob, bool)> {
+        let mut out = vec![];
+        for l in &d.layers {
+            l.walk(&mut |n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    out.push((d.images[&im.key].clone(), n.extras().colorize.is_some()));
+                }
+            });
+        }
+        out
+    }
+
+    /// A synthetic image page with optional extra objects and its import diagnostics.
+    fn separation_report(space: &str, w: u32, bpc: u8, more: &str, hex: &str, extra: &[&str], content: &str) -> ImportReport {
+        let filter = if more.contains("/Filter") { "" } else { "/Filter /ASCIIHexDecode" };
+        let image = format!(
+            "<< /Type /XObject /Subtype /Image /Width {w} /Height 1 /ColorSpace {space} /BitsPerComponent {bpc} {more} {filter} /Length {} >>\nstream\n{hex}>\nendstream",
+            hex.len() + 1
+        );
+        let resources = format!("/XObject << /Im1 {} 0 R >>", first_extra(1));
+        let mut objects = vec![image.as_str()];
+        objects.extend_from_slice(extra);
+        let pdf = pdf_with(&[PdfPage { resources, ..PdfPage::new(100.0, 100.0, content) }], &objects, None);
+        import_with_report(&pdf, &ImportOptions::default()).unwrap()
+    }
+
+    /// Native mixed-ink and ordinary CMYK imports retain mask samples on spot and process print plates.
+    #[test]
+    fn duotone_and_cmyk_opacity_masks_keep_their_pixels_on_print_plates() {
+        let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+        let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+        let mask = "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 5 >>\nstream\n0080>\nendstream";
+        for (space, samples) in [(space.as_str(), "4080C020"), ("/DeviceCMYK", "FF0000000000FF00")] {
+            let more = format!("/SMask {} 0 R", first_extra(1) + 2);
+            let mut d = separation_report(space, 2, 8, &more, samples, &[&tint, mask], "q 80 0 0 10 10 20 cm /Im1 Do Q").document;
+            // The mask blob is also artwork: it must still separate in that role.
+            let mut art = None;
+            d.walk(|n| {
+                if let Some(mask) = &n.extras().mask {
+                    art = Some((*mask.art).clone());
+                }
+            });
+            let mut art = art.unwrap();
+            art.id = d.alloc_id();
+            let layer = d.default_layer().unwrap();
+            d.insert(Some(layer), 0, art).unwrap();
+            for plate in ["SpotRed", "Black"] {
+                let set = PrintSettings::default();
+                let separated = Separator::new(&d, &set, false).plate(plate);
+                let mut masks = 0;
+                separated.walk(|n| {
+                    if let Some(mask) = &n.extras().mask {
+                        let NodeKind::Image(im) = &mask.art.kind else { panic!("image mask") };
+                        assert_eq!(
+                            image::load_from_memory(&separated.images[&im.key].bytes).unwrap().into_luma8().into_raw(),
+                            [0, 128],
+                            "{space} {plate}"
+                        );
+                        masks += 1;
+                    }
+                });
+                assert!(masks > 0);
+                if plate == "SpotRed" {
+                    let images = image_blobs(&separated);
+                    assert!(
+                        images.iter().any(|(b, _)| image::load_from_memory(&b.bytes).unwrap().into_luma8().into_raw() == [255, 255]),
+                        "shared mask used as artwork still separates"
+                    );
+                }
+            }
+            // Mask images can also sit inside groups and nested opacity masks.
+            let mut grouped = d.clone();
+            let group_id = grouped.alloc_id();
+            let mut owner = None;
+            grouped.walk(|n| {
+                if n.extras().mask.is_some() {
+                    owner = Some(n.id);
+                }
+            });
+            let owner = grouped.node_mut(owner.unwrap()).unwrap();
+            let mask = owner.extras_if_any().unwrap().mask.as_deref_mut().unwrap();
+            let mut group = Node::group(group_id, vec![mask.art.clone()]);
+            group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*mask.art).clone(), true)));
+            mask.art = Arc::new(group);
+            let set = PrintSettings::default();
+            let plate = Separator::new(&grouped, &set, false).plate("SpotRed");
+            let mut mask_images = 0;
+            plate.walk(|n| {
+                if let Some(mask) = &n.extras().mask {
+                    vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |n| {
+                        if let NodeKind::Image(im) = &n.kind {
+                            assert_eq!(image::load_from_memory(&plate.images[&im.key].bytes).unwrap().into_luma8().into_raw(), [0, 128]);
+                            mask_images += 1;
+                        }
+                    });
+                }
+            });
+            assert_eq!(mask_images, 2, "both mask references retain their samples");
+            let mut missing = None;
+            d.walk(|n| {
+                if let Some(mask) = &n.extras().mask
+                    && let NodeKind::Image(im) = &mask.art.kind
+                {
+                    missing = Some(im.key.clone());
+                }
+            });
+            let missing = missing.unwrap();
+            let pixels = d.images.remove(&missing).unwrap();
+            let set = PrintSettings::default();
+            let plate = Separator::new(&d, &set, false).plate("SpotRed");
+            plate.walk(|n| {
+                if let Some(mask) = &n.extras().mask {
+                    let NodeKind::Image(im) = &mask.art.kind else { panic!("image mask") };
+                    assert_eq!(im.key, missing);
+                    assert!(!plate.images.contains_key(&im.key), "missing mask pixels are not fabricated");
+                }
+            });
+            // A color mask can supply the shown pixels even when the original blob is missing.
+            d.images.insert("masked-pixels".into(), pixels);
+            let mut owner = None;
+            d.walk(|n| {
+                if n.extras().mask.is_some() {
+                    owner = Some(n.id);
+                }
+            });
+            let owner = d.node_mut(owner.unwrap()).unwrap();
+            let mask = owner.extras_if_any().unwrap().mask.as_deref_mut().unwrap();
+            Arc::make_mut(&mut mask.art).extras_mut().color_mask =
+                Some(Box::new(serde_json::from_value(serde_json::json!({"key": "masked-pixels", "from": missing})).unwrap()));
+            let plate = Separator::new(&d, &set, false).plate("SpotRed");
+            plate.walk(|n| {
+                if let Some(mask) = &n.extras().mask {
+                    let NodeKind::Image(im) = &mask.art.kind else { panic!("image mask") };
+                    assert_eq!(image::load_from_memory(&plate.images[&im.key].bytes).unwrap().into_luma8().into_raw(), [0, 128]);
+                }
+            });
         }
     }
 }

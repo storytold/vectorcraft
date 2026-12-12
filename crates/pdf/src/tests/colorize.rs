@@ -1181,6 +1181,7 @@ fn a_duotone_without_a_complete_bounded_scan_uses_its_alternate() {
         ("unreadable xref entry", &["garbage"][..]),
         ("unreadable nested value", &["<< /Unrelated garbage >>"][..]),
         ("missing reference", &["<< /Unrelated 99999 0 R >>"][..]),
+        ("malformed space-shaped array", &["<< /Unrelated [/DeviceN /Black 17] >>"][..]),
     ] {
         let mut extra = vec![tint.as_str()];
         extra.extend_from_slice(unrelated);
@@ -1210,4 +1211,93 @@ fn a_raster_drawn_twice_is_one_image_placed_twice() {
     assert_eq!(placed[0].0, placed[1].0);
     assert!(placed[0].1 > placed[1].1 * 1.9 && placed[0].1 < placed[1].1 * 2.1, "{placed:?}");
     assert_eq!(r.document.images.len(), 1);
+}
+
+/// Unrelated DeviceN attributes are scanned, but do not change the selected image's eligibility.
+#[test]
+fn unrelated_devicen_attributes_are_scanned_without_rejecting_valid_spaces() {
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    for (attributes, native) in [
+        ("<< /Subtype /DeviceN >>", true),
+        (
+            "<< /Colorants << /SpotBlue [/Separation /SpotBlue /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 0 0 0] /N 1 >>] >> >>",
+            true,
+        ),
+        ("<< /DefaultCMYK /DeviceCMYK >>", false),
+        ("<< /A 1 /A 2 >>", false),
+        ("42", false),
+        ("<< >> null", false),
+        (
+            "<< /Colorants << /SpotRed [/Separation /SpotRed /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 0 0 0] /N 1 >>] >> >>",
+            false,
+        ),
+    ] {
+        let unrelated =
+            format!("[/DeviceN [/SpotBlue] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 0 0 0] /N 1 >> {attributes}]");
+        let r = separation_report(&space, 2, 8, "", "FF0000FF", &[&tint, &unrelated], "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        assert_eq!(image_blobs(&r.document)[0].0.is_separated(), native, "{attributes}: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), !native, "{attributes}");
+    }
+}
+
+/// Reserved color-space tags are valid ink names in a colorant list.
+#[test]
+fn duotone_colorant_names_are_not_parsed_as_color_spaces() {
+    for name in ["DeviceN", "Separation", "DeviceRGB", "SpotRed"] {
+        let space = format!("[/DeviceN [/{name} /Black] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+        let tint = type4("{ exch dup 3 -1 roll 0 4 1 roll }", 2);
+        let r = separation_report(&space, 2, 8, "", "4080C020", &[&tint], "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        let blobs = image_blobs(&r.document);
+        let separated = blobs[0].0.separated().unwrap_or_else(|| panic!("{name}: {:?}", r.warnings));
+        assert_eq!(separated.plates[0].name, name);
+        assert_eq!(separated.plates[0].data, [64, 192]);
+        assert!(r.document.swatch(name).is_some_and(|s| s.spot), "{name}");
+    }
+}
+
+/// Resource overrides are diagnosed as color conditions, while transparency remains a graphics condition.
+#[test]
+fn a_duotone_cmyk_resource_override_reports_the_color_override() {
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let image = format!(
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\nFF0000FF>\nendstream"
+    );
+    for (override_space, opacity, warning) in [(true, false, "color overrides"), (false, true, "graphics state"), (false, false, "")] {
+        let defaults = if override_space { "/ColorSpace << /DefaultCMYK /DeviceCMYK >>" } else { "" };
+        let content = if opacity { "/GS gs q 80 0 0 10 10 20 cm /Im1 Do Q" } else { "q 80 0 0 10 10 20 cm /Im1 Do Q" };
+        let page = PdfPage {
+            resources: format!("{defaults} /ExtGState << /GS << /ca 0.5 >> >> /XObject << /Im1 {} 0 R >>", first_extra(1)),
+            ..PdfPage::new(100.0, 100.0, content)
+        };
+        let r = import_with_report(&pdf_with(&[page], &[&image, &tint], None), &ImportOptions::default()).unwrap();
+        let warnings: Vec<_> = r.warnings.iter().filter(|w| w.contains("mixed DeviceN")).collect();
+        if warning.is_empty() {
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert!(image_blobs(&r.document)[0].0.is_separated());
+        } else {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains(warning), "{warnings:?}");
+            assert!(!image_blobs(&r.document)[0].0.is_separated());
+        }
+    }
+}
+
+/// An indirect colorant-name array is data even when its first ink names a color-space family.
+#[test]
+fn indirect_duotone_colorant_names_are_not_parsed_as_color_spaces() {
+    let tint = type4("{ exch dup 3 -1 roll 0 4 1 roll }", 2);
+    for name in ["DeviceN", "Separation", "SpotRed"] {
+        let names = format!("[/{name} /Black]");
+        let space = format!("[/DeviceN {} 0 R /DeviceCMYK {} 0 R]", first_extra(1) + 2, first_extra(1) + 1);
+        let r = separation_report(&space, 2, 8, "", "4080C020", &[&tint, &names], "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{name}: {:?}", r.warnings);
+        let separated = blobs[0].0.separated().unwrap_or_else(|| panic!("{name}: {:?}", r.warnings));
+        assert_eq!(separated.plates[0].name, name);
+        assert_eq!(separated.plates[0].data, [64, 192]);
+        assert_eq!(separated.plates[1].data, [128, 32]);
+        assert!(r.document.swatch(name).is_some_and(|s| s.spot), "{name}");
+    }
 }

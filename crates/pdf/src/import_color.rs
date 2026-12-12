@@ -627,7 +627,12 @@ impl<'p> RasterSourceScan<'_, 'p> {
                     _ => None,
                 };
                 if let Some(device_n) = kind {
-                    let second = self.value(&mut reader, depth)?;
+                    // An indirect colorant list is also visited as a standalone object. A flat
+                    // list of names cannot be a complete DeviceN or Separation declaration.
+                    if self.only_names(array)? {
+                        return Some(());
+                    }
+                    let second = self.read_value(&mut reader, depth, false)?;
                     match (device_n, self.resolve(&second)?.clone()) {
                         (true, Object::Array(names)) => {
                             self.bytes_left = self.bytes_left.checked_sub(names.data().len())?;
@@ -642,6 +647,7 @@ impl<'p> RasterSourceScan<'_, 'p> {
                                 if count > MAX_COLORANTS {
                                     return None;
                                 }
+                                self.items_left = self.items_left.checked_sub(1)?;
                                 self.record(&names.read_without_context::<Name<'_>>()?, array)?;
                             }
                             if count == 0 {
@@ -654,6 +660,13 @@ impl<'p> RasterSourceScan<'_, 'p> {
                     self.value(&mut reader, depth)?; // Alternate space.
                     self.value(&mut reader, depth)?; // Tint transform.
                     reader.skip_white_spaces_and_comments();
+                    if device_n && !reader.at_end() {
+                        let attributes = self.value(&mut reader, depth)?;
+                        if !matches!(self.resolve(&attributes)?, Object::Dict(_)) {
+                            return None;
+                        }
+                        reader.skip_white_spaces_and_comments();
+                    }
                     return reader.at_end().then_some(());
                 }
                 loop {
@@ -670,6 +683,24 @@ impl<'p> RasterSourceScan<'_, 'p> {
             _ => {}
         }
         Some(())
+    }
+
+    /// Recognize name-list data without hiding nested spaces, references, or malformed values.
+    fn only_names(&mut self, array: &Array<'p>) -> Option<bool> {
+        self.bytes_left = self.bytes_left.checked_sub(array.data().len())?;
+        let mut reader = Reader::new(array.data());
+        for _ in 0..MAX_COLORANTS {
+            reader.skip_white_spaces_and_comments();
+            if reader.at_end() {
+                return Some(true);
+            }
+            self.items_left = self.items_left.checked_sub(1)?;
+            if reader.read_without_context::<Name<'_>>().is_none() {
+                return Some(false);
+            }
+        }
+        reader.skip_white_spaces_and_comments();
+        Some(reader.at_end())
     }
 
     fn dictionary(&mut self, dict: &Dict<'p>, depth: u32) -> Option<()> {
@@ -691,6 +722,11 @@ impl<'p> RasterSourceScan<'_, 'p> {
     }
 
     fn value(&mut self, reader: &mut Reader<'p>, depth: u32) -> Option<MaybeRef<Object<'p>>> {
+        self.read_value(reader, depth, true)
+    }
+
+    /// Colorant lists contain names, not nested color-space declarations.
+    fn read_value(&mut self, reader: &mut Reader<'p>, depth: u32, scan: bool) -> Option<MaybeRef<Object<'p>>> {
         self.items_left = self.items_left.checked_sub(1)?;
         reader.skip_white_spaces_and_comments();
         let is_null = reader.peek_tag(b"null").is_some();
@@ -702,7 +738,8 @@ impl<'p> RasterSourceScan<'_, 'p> {
         }
         match &value {
             MaybeRef::NotRef(Object::Null(_)) if !is_null => return None,
-            MaybeRef::NotRef(object) => self.object(object, depth + 1)?,
+            MaybeRef::NotRef(object) if scan => self.object(object, depth + 1)?,
+            MaybeRef::NotRef(_) => {}
             MaybeRef::Ref(id) if !self.objects.contains_key(&(*id).into()) => return None,
             MaybeRef::Ref(_) => {}
         }

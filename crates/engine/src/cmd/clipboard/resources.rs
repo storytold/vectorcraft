@@ -222,6 +222,7 @@ fn is_base(w: &Swatch) -> bool {
 
 /// The definitions references lead to: a document's, or the clipboard's own.
 struct Defs<'a> {
+    images: &'a BTreeMap<String, vectorcraft_doc::ImageBlob>,
     swatches: Vec<&'a Swatch>,
     symbols: &'a [Symbol],
     patterns: &'a [PatternDef],
@@ -286,6 +287,7 @@ impl<'a> Defs<'a> {
     /// `d`'s definitions; `brushes` holds its brush library once a brush is used.
     fn of(d: &'a Document, brushes: &'a OnceCell<Vec<Brush>>) -> Self {
         Self {
+            images: &d.images,
             swatches: d.swatches_iter().collect(),
             symbols: &d.symbols,
             patterns: &d.patterns,
@@ -383,6 +385,13 @@ impl Used {
         set.insert(name.to_string());
         let ix = &defs.index;
         match res {
+            Res::Image => {
+                if let Some(blob) = defs.images.get(name) {
+                    for (ink, _) in blob.spot_plates() {
+                        self.note(defs, Ref::Name(Res::Swatch, &ink), todo);
+                    }
+                }
+            }
             // A tint swatch's base, a gradient swatch's linked stops.
             Res::Swatch => todo.extend(named(&ix.swatches, &defs.swatches, |w| &w.name, name).map(|w| Source::Paint(&w.paint))),
             Res::Symbol => todo.extend(named(&ix.symbols, defs.symbols, |s| &s.name, name).map(|s| Source::Node(&s.art))),
@@ -424,7 +433,7 @@ pub struct ArtResources {
 /// colours, tints, gradient swatches; colour groups' included), character and paragraph styles,
 /// brushes, graph designs and graphic styles, and the document's Spot Colors option. Art and image bytes count
 /// by identity, the other definitions by their saved form: working the key out walks `art` and
-/// the definitions it leads to, and never reads an image's bytes.
+/// the definitions it leads to, and reads separated image directories for their spot swatch dependencies.
 pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a Node>) -> ArtResources {
     use std::hash::{Hash, Hasher};
     let library = OnceCell::new();
@@ -1251,6 +1260,7 @@ impl Clipboard {
     /// The clipboard's definitions, with graph designs `designs`.
     fn defs<'a>(&'a self, designs: &'a [GraphDesign]) -> Defs<'a> {
         Defs {
+            images: &self.images,
             swatches: self.swatches.iter().collect(),
             symbols: &self.symbols,
             patterns: &self.patterns,
@@ -1335,8 +1345,8 @@ impl Clipboard {
         if new_designs > 0 && d.graph_designs.len().saturating_add(new_designs) > GraphDesign::MAX {
             return Err(EngineError::Other(format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
         }
-        self.import_images(d, used, same_doc_images, &mut out);
         self.import_swatches(d, used, choices, same_doc, &mut out);
+        self.import_images(d, used, same_doc_images, &mut out)?;
         self.import_kinsoku_sets(d, used, same_doc, &mut out);
         let mut defs: Vec<Def<'_>> = vec![];
         for (r, list) in [(Res::CharStyle, &self.char_styles), (Res::ParaStyle, &self.para_styles)] {
@@ -1703,8 +1713,32 @@ impl Clipboard {
     }
 
     /// Image blobs: a different blob under a key the document uses gets a new key.
-    fn import_images(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) {
-        for (key, blob) in self.images.iter().filter(|(k, _)| used.has(Res::Image, k)) {
+    fn import_images(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) -> Result<()> {
+        for (key, original) in self.images.iter().filter(|(k, _)| used.has(Res::Image, k)) {
+            let mut rewritten = None;
+            if !same_doc
+                && original.spot_plates().iter().any(|(name, _)| out.relink.renames.get(&Res::Swatch).is_some_and(|names| names.contains_key(name)))
+            {
+                let mut separated =
+                    original.separated().map(|s| (*s).clone()).ok_or_else(|| bad("edit.paste", "could not read pasted image plates"))?;
+                for plate in &mut separated.plates {
+                    if !vectorcraft_color::cms::PROCESS_PLATES.contains(&plate.name.as_str()) {
+                        out.relink.name(Res::Swatch, &mut plate.name);
+                    }
+                }
+                let separated = vectorcraft_doc::separated::Separated::new(separated.width, separated.height, separated.plates)
+                    .ok_or_else(|| bad("edit.paste", "pasted image plate names cannot be stored"))?;
+                rewritten = Some(
+                    vectorcraft_doc::ImageBlob::separated_tiff_clipped(
+                        &separated,
+                        super::super::fileio::ppi::resolution(&original.bytes),
+                        &original.plate_files(),
+                        original.separated_clip().as_ref(),
+                    )
+                    .ok_or_else(|| bad("edit.paste", "could not store pasted image plates"))?,
+                );
+            }
+            let blob = rewritten.as_ref().unwrap_or(original);
             let p = existing(key, d.images.keys().map(String::as_str), same_doc, |k| d.images.get(k) == Some(blob)).unwrap_or_else(|| {
                 let k = unique_name(key, |n| d.images.contains_key(n));
                 d.images.insert(k.clone(), blob.clone());
@@ -1712,6 +1746,7 @@ impl Clipboard {
             });
             out.placed(Res::Image, key, &p);
         }
+        Ok(())
     }
 
     /// Global and spot colours (a name conflict merges or adds as `choices` say), then the tint
@@ -2035,4 +2070,83 @@ fn add_swatch(d: &mut Document, w: &Swatch, source: &Swatch, same_doc: bool, res
     };
     d.swatches.push(Swatch { name: name.clone(), ..w.clone() });
     (Placed::added(&w.name, name), over_copy || skipped || passed_over)
+}
+
+#[cfg(test)]
+mod separated_tests {
+    use super::*;
+    use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
+
+    /// A renamed plate that cannot round-trip must fail instead of silently losing its ink.
+    #[test]
+    fn pasted_separated_images_reject_unstorable_renames() {
+        let name = "S".repeat(MAX_NAME);
+        let separated = Separated::new(1, 1, vec![InkPlate { name: name.clone(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] }]).unwrap();
+        let blob = vectorcraft_doc::ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
+        let clip = Clipboard { images: BTreeMap::from([("ink".into(), blob.clone())]), ..Default::default() };
+        let mut used = Used::default();
+        used.names.entry(Res::Image).or_default().insert("ink".into());
+        let mut out = Imported::default();
+        out.relink.renames.entry(Res::Swatch).or_default().insert(name.clone(), format!("{name} 2"));
+        let mut d = Document::new(10.0, 10.0);
+        let error = clip.import_images(&mut d, &used, false, &mut out).unwrap_err();
+        assert!(error.to_string().contains("plate names cannot be stored"), "{error}");
+        assert!(d.images.is_empty());
+        assert_eq!(blob.separated().unwrap().plates[0].name, name);
+        // A paste back to the source keeps its resource, without applying cross-document names.
+        clip.import_images(&mut d, &used, true, &mut out).unwrap();
+        assert_eq!(d.images["ink"], blob);
+    }
+    /// Renaming affects only the pasted plates; source samples and resolution survive.
+    #[test]
+    fn pasted_separated_images_relink_names_and_preserve_metadata() {
+        let separated = Separated::new(1, 1, vec![InkPlate { name: "SpotRed".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] }]).unwrap();
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 0.5, 1.0));
+        let files = [vectorcraft_doc::separated::PlateFile { name: "ink.plate".into(), size: 7, modified: 11 }];
+        let blob = vectorcraft_doc::ImageBlob::separated_tiff_clipped(&separated, Some((144.0, 288.0)), &files, Some(&path)).unwrap();
+        let clip = Clipboard { images: BTreeMap::from([("ink".into(), blob.clone())]), ..Default::default() };
+        let mut used = Used::default();
+        used.names.entry(Res::Image).or_default().insert("ink".into());
+        let mut out = Imported::default();
+        out.relink.renames.entry(Res::Swatch).or_default().insert("SpotRed".into(), "SpotRed 2".into());
+        let mut d = Document::new(10.0, 10.0);
+        // A shared existing blob cannot be rewritten in place.
+        d.images.insert("ink".into(), blob.clone());
+        clip.import_images(&mut d, &used, false, &mut out).unwrap();
+        let key = out.relink.renamed(Res::Image, "ink");
+        let pasted = &d.images[&key];
+        assert_eq!(pasted.spot_plates()[0].0, "SpotRed 2");
+        assert_eq!(pasted.plate_files(), files);
+        assert_eq!(pasted.separated_clip(), Some(path));
+        assert_eq!(pasted.separated().unwrap().plates[0].data, separated.plates[0].data);
+        assert_eq!(vectorcraft_doc::ppi::resolution(&pasted.bytes), vectorcraft_doc::ppi::resolution(&blob.bytes));
+        assert_eq!(d.images["ink"], blob);
+        assert_eq!(blob.spot_plates()[0].0, "SpotRed");
+    }
+    /// Damaged samples with readable plate headers must not be pasted under stale ink names.
+    #[test]
+    fn pasted_separated_images_report_unreadable_samples() {
+        use std::io::Cursor;
+        use tiff::{decoder::Decoder, tags::Tag};
+        let separated = Separated::new(1, 1, vec![InkPlate { name: "SpotRed".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] }]).unwrap();
+        let blob = vectorcraft_doc::ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
+        let mut decoder = Decoder::new(Cursor::new(blob.bytes.as_slice())).unwrap();
+        decoder.next_image().unwrap();
+        let offset = decoder.get_tag_u64_vec(Tag::StripOffsets).unwrap()[0] as usize;
+        let length = decoder.get_tag_u64_vec(Tag::StripByteCounts).unwrap()[0] as usize;
+        let mut bytes = (*blob.bytes).clone();
+        bytes[offset..offset + length].fill(0);
+        let broken = vectorcraft_doc::ImageBlob::new("image/tiff", bytes);
+        assert!(!broken.spot_plates().is_empty(), "readable ink header");
+        assert!(broken.separated().is_none(), "damaged sample stream");
+        let clip = Clipboard { images: BTreeMap::from([("ink".into(), broken)]), ..Default::default() };
+        let mut used = Used::default();
+        used.names.entry(Res::Image).or_default().insert("ink".into());
+        let mut out = Imported::default();
+        out.relink.renames.entry(Res::Swatch).or_default().insert("SpotRed".into(), "SpotRed 2".into());
+        let mut d = Document::new(10.0, 10.0);
+        let error = clip.import_images(&mut d, &used, false, &mut out).unwrap_err();
+        assert!(error.to_string().contains("could not read pasted image plates"), "{error}");
+        assert!(d.images.is_empty());
+    }
 }

@@ -729,3 +729,47 @@ fn pasted_plain_text_takes_the_normal_character_style_fill() {
     run(&mut s, "edit.paste", json!({"center": [200, 150]}));
     assert_eq!(text_of(&pasted(&s)[0]).runs[0].style.fill, blue);
 }
+
+/// A raster-only PDF carries its embedded spot dependency through paste and swatch conflicts.
+#[test]
+fn imported_duotone_pdf_pastes_its_spot_plate_and_renames_conflicts() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let tint = "{ dup 3 -1 roll 0 4 1 roll }";
+    let function = format!("<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length {} >>\nstream\n{tint}\nendstream", tint.len());
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let image = format!(
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\n4080C020>\nendstream"
+    );
+    let page =
+        PdfPage { resources: format!("/XObject << /Im1 {} 0 R >>", first_extra(1)), ..PdfPage::new(100.0, 100.0, "q 80 0 0 10 10 20 cm /Im1 Do Q") };
+    let bytes = pdf_with(&[page], &[&image, &function], None);
+    for conflict in ["blank", "add", "merge"] {
+        let mut s = session();
+        if conflict != "blank" {
+            run(&mut s, "swatch.new", json!({"name": "SpotRed", "color": "#0000ff", "global": true, "spot": true}));
+        }
+        run(&mut s, "clipboard.importPdf", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)}));
+        run(&mut s, "edit.paste", if conflict == "blank" { json!({}) } else { json!({"swatchConflict": conflict}) });
+        let d = &s.doc().unwrap().doc;
+        let mut names = Vec::new();
+        d.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                let separated = d.images[&im.key].separated().expect("native separated raster survives paste");
+                assert_eq!(separated.plates[0].data, [64, 192]);
+                assert_eq!(separated.plates[1].data, [128, 32]);
+                let name = &separated.plates[1].name;
+                assert!(d.swatch(name).is_some_and(|s| s.spot), "{conflict}: {name}");
+                assert!(vectorcraft_doc::inks::plates(d).iter().any(|p| p.spot && p.name == *name));
+                assert_eq!(name == "SpotRed", conflict != "add", "{conflict}");
+                names.push(name.clone());
+            }
+        });
+        assert_eq!(names.len(), 1, "{conflict}");
+        // Copying the pasted image again follows the rewritten dependency too.
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+        run(&mut s, "edit.paste", json!({}));
+        let d = &s.doc().unwrap().doc;
+        assert!(d.swatch(&names[0]).is_some_and(|s| s.spot));
+    }
+}

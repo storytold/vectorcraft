@@ -263,6 +263,11 @@ impl<'a> Device<'a> for Builder<'_> {
                     craft::pdf::interpret::CacheKey::cache_key(&r) ^ inline ^ if white { WHITE_KEY } else { 0 } ^ if intent { INTENT_KEY } else { 0 };
                 let key = default_space.map_or(key, |default| crate::import_scan::hash128(&(key, default)));
                 let (w, h) = (r.width(), r.height());
+                // Decide native mixed inks per placement before reusing an RGB fallback from
+                // a drawing whose graphics state could not keep its plates.
+                if !white && self.objects_left > 0 && self.draw_mixed_raster(key, &r, transform) {
+                    return;
+                }
                 // Drawn before: the image is there already, so its pixels aren't converted again.
                 if !transfer && let Some(sf) = self.raster_scales.get(&key).copied().filter(|_| self.image_keys.contains_key(&key)) {
                     let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
@@ -310,11 +315,6 @@ impl<'a> Device<'a> for Builder<'_> {
                         let make = || gray.and_then(|g| gray_png(g, w, h)).map(|png| (ImageBlob::new("image/png", png), w, h));
                         return self.add_image_masked(key ^ 0x5e9_a7e5, make, transform, mask, Some(paint));
                     }
-                }
-                // A DeviceN image of one process plate and one spot ink keeps both as plates when
-                // its tint transform is an exact projection.
-                if !white && self.objects_left > 0 && self.draw_mixed_raster(key, &r, transform) {
-                    return;
                 }
                 // A gray or RGB JPEG is kept as it is (an ICC-based one carrying its profile), so
                 // it is saved as JPEG again. Its mask becomes an opacity mask, as a CMYK image's does.

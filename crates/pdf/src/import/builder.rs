@@ -1112,8 +1112,9 @@ impl<'p> Builder<'p> {
                     *opacity == 1.0 && *blend == BlendMode::Normal && mask.is_none() && !isolate && !knockout
                 }
                 _ => true,
-            })
-            && self.scan.cmyk_defaults.get(&r.stream().dict().obj_id()) == Some(&false);
+            });
+        let color_override = self.scan.cmyk_defaults.get(&r.stream().dict().obj_id()) != Some(&false);
+        let plain = plain && !color_override;
         let (w, h) = (r.width(), r.height());
         if plain && let Some(&(sx, sy)) = self.raster_scales.get(&key) {
             let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
@@ -1126,6 +1127,11 @@ impl<'p> Builder<'p> {
         }
         let Some((space, names)) = mixed_ink_space(r.stream()) else { return false };
         let read = (|| {
+            if color_override {
+                return Err(
+                    "mixed DeviceN images with unsupported ink definitions, tint transforms, or color overrides use their alternate appearance",
+                );
+            }
             if !plain {
                 return Err("mixed DeviceN images with unsupported graphics state use their alternate appearance");
             }
@@ -1217,7 +1223,7 @@ impl<'p> Builder<'p> {
             self.images.insert(k.clone(), blob);
             self.image_keys.insert(mkey, (k, a.width, a.height));
         }
-        self.placed_alpha_mask(mkey, w, h, transform)
+        Ok(self.placed_alpha_mask(mkey, w, h, transform))
     }
 
     fn placed_alpha_mask(&mut self, mkey: u128, w: u32, h: u32, transform: Affine) -> Option<OpacityMask> {
@@ -1227,7 +1233,7 @@ impl<'p> Builder<'p> {
             self.id(),
             NodeKind::Image(Box::new(ImageObject { key: k, width: mw, height: mh, xf, link: None, placement: Default::default(), pixels: None })),
         );
-        Ok(Some(OpacityMask::new(art, true)))
+        Some(OpacityMask::new(art, true))
     }
 
     /// An image of key `key` (its blob made by `make` the first time), placed by `xf`, with opacity

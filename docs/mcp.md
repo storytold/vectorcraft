@@ -1919,11 +1919,11 @@ and Separation and DeviceN inks become spot swatches the art links to at its tin
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
 `/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
 A DeviceN image of one process plate and one spot ink can open as one separated image: a plate per ink in the file's
-order, the spot ink as a global spot swatch, and its gray soft mask as its opacity mask. This needs a DeviceCMYK
-alternate with an unfiltered calculator function that copies each ink into its own CMYK channels; 8-bit samples that are
-unfiltered or ASCIIHex-encoded, in an image (and same-size DeviceGray soft mask) whose dictionary has no optional entries
-such as Decode, Interpolate or Intent; at most 4,194,304 pixels; a drawing without transparency, blending or overprint;
-and an unencrypted file of up to 1,024 objects and 8 MB with no output intents, `DefaultCMYK` or `DefaultGray` spaces or
+order, the spot ink as a global spot swatch, and its gray soft mask as its opacity mask. This needs a four-entry DeviceN
+space with a DeviceCMYK alternate and an unfiltered calculator function that copies each ink into its own CMYK channels;
+8-bit samples that are unfiltered or ASCIIHex-encoded, in an image (and same-size DeviceGray soft mask) whose dictionaries
+omit entries such as Decode, Interpolate or Intent; at most 4,194,304 pixels; a drawing without transparency, blending, overprint,
+or an isolated or knockout group; and an unencrypted file of up to 1,024 objects and 8 MB with no output intents, `DefaultCMYK` or `DefaultGray` spaces or
 transfer functions, and one definition of the spot ink. Any other DeviceN image that mixes a spot ink with other
 colorants opens in RGB with a warning.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
