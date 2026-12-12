@@ -10912,12 +10912,12 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	ફાઇલ › સ્ક્રિપ્ટ્સ › અન્ય સ્ક્રિપ્ટ… થી પસંદ કરેલી સ્ક્રિપ્ટ ચાલે તે પહેલાં બતાવાતી ચેતવણી બંધ કરવાનું આ સ્ક્રિપ્ટ કહે છે. પછી પસંદ કરેલી સ્ક્રિપ્ટો તે ચેતવણી વિના ચાલશે. ચેતવણી બંધ કરવી છે?
 @msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} સ્ક્રિપ્ટ પેલેટ ઇવેન્ટ પહેલેથી રાહ જુએ છે; આ ઇવેન્ટ રાખવામાં આવી નથી
 
-# Print and export diagnostics (2026-12-12). Machine-assisted wording; native review pending.
+# Print and export diagnostics (2026-12-12). Machine-assisted wording; native review pending except for the contributor-corrected missing-font-style row.
 # This also applies to the revised folder-search summary, PDF writer error and PDF/X bleed warning.
 	Production Preflight	પ્રોડક્શન પ્રીફ્લાઇટ
 	Findings	તપાસનાં પરિણામો
 	Missing font; fallback will be used	ફૉન્ટ ઉપલબ્ધ નથી; તેના બદલે બીજો ફૉન્ટ વપરાશે
-	Missing font style; closest style will be used	ફૉન્ટની શૈલી ઉપલબ્ધ નથી; સૌથી મળતી શૈલી વપરાશે
+	Missing font style; closest style will be used	ફૉન્ટની શૈલી ઉપલબ્ધ નથી; સૌથી નજીકની શૈલી વપરાશે
 preflight-output	Screen	સ્ક્રીન
 @plural	{n} folder|{n} folders	{n} ફોલ્ડર|{n} ફોલ્ડરો
 @plural	{n} file|{n} files	{n} ફાઇલ|{n} ફાઇલો
