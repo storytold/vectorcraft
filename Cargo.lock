@@ -8397,6 +8397,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "vectorcraft-engine",
+ "vectorcraft-format",
+ "vectorcraft-pdf",
  "vectorcraft-render",
  "vectorcraft-text",
  "vectorcraft-ui-egui",
