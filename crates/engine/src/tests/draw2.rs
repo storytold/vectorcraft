@@ -1614,6 +1614,32 @@ fn scissors_splits_open_path_in_two() {
     assert!(s.execute("path.split", &json!({"id": id.0, "subpath": 0, "anchor": 0})).is_err());
 }
 
+#[test]
+fn scissors_splits_only_the_selected_path_at_a_snapped_t_junction() {
+    let mut s = session();
+    let selected = line(&mut s, 100.0, 100.0, 200.0, 100.0);
+    let external = line(&mut s, 150.0, 100.0, 150.0, 50.0);
+    s.execute("select.set", &json!({"ids": [selected.0]})).unwrap();
+    let before = paths(&s);
+    let undo = s.doc().unwrap().history.undo.len();
+    let v = ViewInfo { smart_guides: true, snap_to_point: true, snap_to_pixel: false, snap_to_grid: false, ..view() };
+    s.select_tool("scissors", v).unwrap();
+    for phase in [PointerKind::Move, PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(phase, 150.5, 100.25), v).unwrap();
+    }
+
+    let after = paths(&s);
+    assert_eq!(after.len(), 3);
+    assert_eq!(path(&s, external), before.iter().find(|(id, _)| *id == external).unwrap().1);
+    let joint = Point::new(150.0, 100.0);
+    assert!(ends_at(&path(&s, selected).subpaths[0], Point::new(100.0, 100.0), joint, 1e-6));
+    let (_, other_piece) = after.iter().find(|(id, _)| *id != selected && *id != external).unwrap();
+    assert!(ends_at(&other_piece.subpaths[0], joint, Point::new(200.0, 100.0), 1e-6));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(paths(&s), before);
+}
+
 /// An ellipse cut once with the Scissors tool, at an anchor or along a segment, opens with its two
 /// ends on top of each other and one of them selected. A short Direct Selection drag from there,
 /// plain or with Shift, moves that end alone with its handles, in one undo step, so the open path

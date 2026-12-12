@@ -259,9 +259,30 @@ impl AnchorTool {
         let snapping = cx.smart_guides || cx.snap_to_point || cx.snaps_to_pixel(PixelOp::Drawing) || cx.snap_to_grid;
         let anchor_tol = if snapping { 0.0 } else { point };
         if let Some((id, si, ai)) = hit_anchor(cx, p, anchor_tol) {
-            return Some(ScissorsCut::Anchor { id, si, ai });
+            let anchor = ScissorsCut::Anchor { id, si, ai };
+            // A foreign open endpoint can supply the snap without being a cut target. Only
+            // yield to a selected cut through that point, never one merely within pick reach.
+            if (cx.smart_guides || cx.snap_to_point)
+                && !cx.snap_to_grid
+                && !cx.snaps_to_pixel(PixelOp::Drawing)
+                && !cx.selection.contains(id)
+                && anchor.point(cx).is_none()
+                && let Some(cut) = Self::scissors_selected_cut_at(cx, p)
+            {
+                return Some(cut);
+            }
+            return Some(anchor);
         }
         Self::scissors_segment(cx, p).map(|(id, si, seg, t)| ScissorsCut::Segment { id, si, seg, t })
+    }
+
+    fn scissors_selected_cut_at(cx: &ToolContext, p: Point) -> Option<ScissorsCut> {
+        let tol = cx.pick_tol().min(1e-6);
+        super::candidate_paths(cx).into_iter().filter(|&id| cx.selection.contains(id)).find_map(|id| {
+            let (id, si, seg, t) = super::segment_in(cx, [id], p, tol)?;
+            let cut = ScissorsCut::Segment { id, si, seg, t };
+            cut.point(cx).is_some_and(|point| point.distance(p) <= tol).then_some(cut)
+        })
     }
 
     /// The Anchor Point tool as the Pen lends it with Alt held: an Alt-drag on a handle moves only
