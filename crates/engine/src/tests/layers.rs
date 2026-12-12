@@ -824,13 +824,15 @@ fn a_layer_color_with_an_alpha_part_is_refused() {
 }
 
 #[test]
-fn new_layers_go_above_the_current_one_at_its_level() {
+fn new_layers_are_independent_top_level_layers() {
     let mut s = session();
     let (layer, sub, _, g, ..) = tree(&mut s);
+    let layer_children_before = children(&s, layer);
     run(&mut s, "layer.setCurrent", json!({"id": sub.0}));
     let n = id(&run(&mut s, "layer.new", json!({})));
-    assert_eq!(parent(&s, n), Some(layer), "a sublayer beside the current sublayer");
-    assert_eq!(children(&s, layer).iter().position(|c| *c == n), children(&s, layer).iter().position(|c| *c == sub).map(|i| i + 1));
+    assert_eq!(parent(&s, n), None, "a new layer is always an independent top-level layer, even when a sublayer is current");
+    assert_eq!(s.doc().unwrap().doc.layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![layer, n]);
+    assert_eq!(children(&s, layer), layer_children_before, "creating a new layer never nests it inside another layer");
     assert_eq!(s.doc().unwrap().highlighted_rows(), vec![n]);
     let top = id(&run(&mut s, "layer.new", json!({"top": true, "name": "Top", "color": "green", "locked": true})));
     let st = s.doc().unwrap();
@@ -851,8 +853,8 @@ fn new_layers_go_above_the_current_one_at_its_level() {
     assert_eq!(unique.len(), names.len(), "{names:?}");
 }
 
-/// `below` puts a new layer directly below the current layer, at its level, and `bottom` puts a
-/// new sublayer under the parent's contents, each in one undo step.
+/// `below` puts a new independent top-level layer directly below the current top-level layer, and
+/// `bottom` puts a new sublayer under the parent's contents, each in one undo step.
 #[test]
 fn new_layers_go_below_the_current_one_and_sublayers_under_the_contents() {
     let mut s = session();
@@ -860,17 +862,20 @@ fn new_layers_go_below_the_current_one_and_sublayers_under_the_contents() {
     run(&mut s, "layer.setCurrent", json!({"id": sub.0}));
     let before = undos(&s);
     let n = id(&run(&mut s, "layer.new", json!({"below": true})));
-    assert_eq!(children(&s, layer), vec![c, n, sub], "a sublayer directly below the current sublayer");
+    let top_order = |s: &Session| s.doc().unwrap().doc.layers.iter().map(|l| l.id).collect::<Vec<_>>();
+    assert_eq!(parent(&s, n), None, "a new layer with `below` stays at the top level");
+    assert_eq!(top_order(&s), vec![n, layer], "directly below the top-level layer holding the current sublayer");
+    assert_eq!(children(&s, layer), vec![c, sub], "parent layer's children are untouched");
     assert_eq!(undos(&s), before + 1);
     assert_eq!(s.doc().unwrap().highlighted_rows(), vec![n]);
     assert_eq!(s.doc().unwrap().current_layer(), Some(n));
     run(&mut s, "edit.undo", json!({}));
+    assert_eq!(top_order(&s), vec![layer]);
     assert_eq!(children(&s, layer), vec![c, sub]);
     // At the top level: below the current layer, above the layers under it.
     let top = id(&run(&mut s, "layer.new", json!({"top": true, "name": "Top"})));
     let middle = id(&run(&mut s, "layer.new", json!({"below": true, "name": "Middle", "locked": true})));
-    let order = s.doc().unwrap().doc.layers.iter().map(|l| l.id).collect::<Vec<_>>();
-    assert_eq!(order, vec![layer, middle, top]);
+    assert_eq!(top_order(&s), vec![layer, middle, top]);
     assert!(node(&s, middle).locked, "options as without `below`");
     run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
     let bottom = id(&run(&mut s, "layer.new", json!({"below": true})));
@@ -903,32 +908,36 @@ fn new_layers_go_below_the_current_one_and_sublayers_under_the_contents() {
     assert_eq!(children(&s, layer), vec![front, under, back]);
 }
 
-/// In Draw Behind a new layer goes directly below the current layer, at its level, in one undo
-/// step; `top` and `below` keep their meaning, Draw Inside and Draw Normal keep it above, and new
+/// In Draw Behind a new layer goes directly below the current top-level layer in one undo step;
+/// `top` and `below` keep their meaning, Draw Inside and Draw Normal keep it above, and new
 /// sublayers are not affected.
 #[test]
 fn new_layers_go_below_the_current_one_in_draw_behind() {
     let mut s = session();
     let (layer, sub, a, g, _, c) = tree(&mut s);
+    let order = |s: &Session| s.doc().unwrap().doc.layers.iter().map(|l| l.id).collect::<Vec<_>>();
     run(&mut s, "view.drawMode", json!({"mode": "behind"}));
     run(&mut s, "layer.setCurrent", json!({"id": sub.0}));
     let before = undos(&s);
     let n = id(&run(&mut s, "layer.new", json!({})));
-    assert_eq!(children(&s, layer), vec![c, n, sub], "a sublayer directly below the current sublayer");
+    assert_eq!(parent(&s, n), None, "independent top-level layer even when a sublayer is current");
+    assert_eq!(order(&s), vec![n, layer], "directly below the current top-level layer");
+    assert_eq!(children(&s, layer), vec![c, sub]);
     assert_eq!(undos(&s), before + 1);
     assert_eq!(s.doc().unwrap().highlighted_rows(), vec![n]);
     assert_eq!(s.doc().unwrap().current_layer(), Some(n));
     run(&mut s, "edit.undo", json!({}));
+    assert_eq!(order(&s), vec![layer]);
     assert_eq!(children(&s, layer), vec![c, sub]);
-    // The Create New Layer button sends `top: false` for a plain click: still below.
+    // The Create New Layer button sends `top: false` for a plain click: still below at top level.
     run(&mut s, "layer.setCurrent", json!({"id": sub.0}));
     let n = id(&run(&mut s, "layer.new", json!({"top": false})));
-    assert_eq!(children(&s, layer), vec![c, n, sub]);
+    assert_eq!(order(&s), vec![n, layer]);
+    assert_eq!(children(&s, layer), vec![c, sub]);
     run(&mut s, "edit.undo", json!({}));
     // At the top level, and with options.
     run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
     let back = id(&run(&mut s, "layer.new", json!({"name": "Back", "locked": true})));
-    let order = |s: &Session| s.doc().unwrap().doc.layers.iter().map(|l| l.id).collect::<Vec<_>>();
     assert_eq!(order(&s), vec![back, layer]);
     assert!(node(&s, back).locked);
     // `top` and `below` win over the drawing mode.
@@ -1087,7 +1096,7 @@ fn layer_commands_refuse_a_switch_given_as_text() {
     let (mut s, layer, sub, a, g, c) = fixture();
     // A null reads as the key left out.
     let n = id(&run(&mut s, "layer.new", json!({"top": null})));
-    assert_eq!(parent(&s, n), Some(layer), "beside the current sublayer");
+    assert_eq!(parent(&s, n), None, "independent top-level layer above the current top-level layer");
     run(&mut s, "layer.selectAll", json!({"id": sub.0, "add": null}));
     run(&mut s, "layer.selectAll", json!({"id": c.0, "add": true}));
     assert_eq!(s.doc().unwrap().selection.objects, vec![a, g, c]);
