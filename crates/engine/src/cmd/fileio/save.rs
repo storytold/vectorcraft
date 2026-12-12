@@ -124,7 +124,7 @@ impl SavePlan {
 /// File Info's dates for a save to a file: the modified date (and the created date, when it has
 /// none) become `at`. Not an undo step.
 pub fn stamp_save_dates(st: &mut DocState, at: i64) {
-    stamp_doc_dates(std::sync::Arc::make_mut(&mut st.doc), at);
+    st.stamp_dates(|doc| stamp_doc_dates(std::sync::Arc::make_mut(doc), at));
 }
 
 fn stamp_doc_dates(d: &mut Document, at: i64) {
@@ -1259,7 +1259,7 @@ impl SaveJob {
             st.opened_from_pdf_content = false;
             if let Some(at) = self.stamped {
                 if Arc::ptr_eq(&st.doc, &self.source) {
-                    st.doc = self.snapshot.clone();
+                    st.stamp_dates(|doc| doc.clone_from(&self.snapshot));
                 } else if st.same_content(&self.source) {
                     // Changed while the save ran only by changes that are not edits to save
                     // (Puppet Warp pins dropped, Edit Text ended, type laid out again after a font
@@ -1279,7 +1279,7 @@ impl SaveJob {
     }
 
     /// [`SaveJob::finish`] for document `uid` of `s`, if it is still open; a file that became
-    /// its own also ends its Data Recovery copy.
+    /// its own also ends its Data Recovery copy if no unsaved edits remain.
     pub fn complete(self, s: &mut Session, uid: u64) {
         let saved = self.plan.retargets() && self.plan.path.is_some();
         if saved && self.plan.format.id == "vectorcraft" {
@@ -1296,7 +1296,11 @@ impl SaveJob {
             self.finish(st);
         }
         if saved {
-            crate::cmd::recovery::forget(s, uid);
+            // A background save may have written an older snapshot. Keep the recovery copy
+            // while newer edits are still unsaved, including if the next save fails.
+            if s.document_mut(uid).is_none_or(|st| !st.is_dirty()) {
+                crate::cmd::recovery::forget(s, uid);
+            }
             // Also when the document closed while its file was being written.
             s.note_plugin_event(vectorcraft_plugins::Event::DocumentSaved, uid);
         }
