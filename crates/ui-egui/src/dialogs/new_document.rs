@@ -1441,6 +1441,21 @@ mod tests {
         assert_eq!(fields(&app)["name"], json!("Untitled-2"));
     }
 
+    /// Create with the Film & Video profile in the fields opens the document with the transparency
+    /// grid shown; with the Print profile or none it stays hidden.
+    #[test]
+    fn a_film_and_video_profile_creates_a_document_with_the_transparency_grid() {
+        let mut app = app();
+        for (profile, shown) in [(json!("Film & Video"), true), (json!("Print"), false), (Value::Null, false)] {
+            open(&mut app);
+            set(&app, "profile", profile.clone()).unwrap();
+            assert_eq!(fields(&app)["profile"], profile);
+            create(&mut app);
+            assert!(app.dialogs().unwrap().with(|h| !h.is_open::<Hosted>()), "{:?}", app.ui.status);
+            assert_eq!(app.session.active().unwrap().transparency_grid, shown, "{profile}");
+        }
+    }
+
     /// The New Document key and fields in docs/control-protocol.md.
     const CONTROL_NEW_DOCUMENT: [&str; 4] = [
         "opens the `new-document` dialog",

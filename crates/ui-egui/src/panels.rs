@@ -182,15 +182,15 @@ pub(crate) fn corner_radius_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node)
 }
 
 /// The Corner select of a live rectangle whose corners share one radius field: the kind of all
-/// four corners, also while some of them are Direct-Selected, blank when they differ. It is one
-/// number cell wide, as the Corner Radius field above it is. A pick sets it on every corner of each
+/// four corners, also while some of them are Direct-Selected, blank when they differ. It is as
+/// wide as its widest kind, so each kind's name shows whole. A pick sets it on every corner of each
 /// selected live rectangle ([`set_rectangle_kinds`]).
 fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     let Some(lc) = LiveCorners::of(n) else { return };
     let entries = corner_entries();
     let current = lc.style(&lc.all()).1.map_or(Mixed::Mixed, Mixed::Same);
     let picked = Field::new(tl!("Corner"))
-        .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(current), &entries).number_cell().show(ui).events.committed().copied())
+        .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(current), &entries).sizing(Sizing::Content).show(ui).events.committed().copied())
         .inner
         .flatten();
     if let Some(kind) = picked {
@@ -1796,6 +1796,8 @@ mod tests_panel_spacing;
 mod tests_plugin_panel;
 #[cfg(test)]
 mod tests_script_console;
+#[cfg(test)]
+mod tests_selected_text;
 #[cfg(test)]
 mod tests_stroke;
 #[cfg(test)]

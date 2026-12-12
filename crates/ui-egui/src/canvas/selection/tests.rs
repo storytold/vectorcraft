@@ -395,7 +395,7 @@ fn a_selected_linked_image_is_crossed_and_an_embedded_one_is_not() {
         let key = outlines(&app, st).into_iter().find_map(|o| o.key).unwrap();
         assert_eq!(key.elements(), frame_of(corners(&app, id)).as_slice(), "the key object's outline of {id:?}");
         assert_eq!(
-            outline_of(st, id, ViewHides::default()).unwrap().path.elements(),
+            outline_of(&app.canvas.hover_outline, st, id, ViewHides::default()).unwrap().path.elements(),
             frame_of(corners(&app, id)).as_slice(),
             "the hover outline of {id:?}"
         );
@@ -453,7 +453,7 @@ fn a_selected_group_leaves_its_hidden_members_unmarked() {
         let st = app.session.active().unwrap();
         let outlined: Vec<Vec<PathEl>> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.elements().to_vec()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(st, group, ViewHides::of(app)).map(|h| h.path.elements().to_vec());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.elements().to_vec());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app, &[]);
@@ -486,7 +486,7 @@ fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
         let st = app.session.active().unwrap();
         let outlined: Vec<craft_geom::Rect> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.bounding_box()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(st, group, ViewHides::of(app)).map(|h| h.path.bounding_box());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.bounding_box());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app);
@@ -715,6 +715,38 @@ fn hover_scene() -> VectorcraftApp {
 
 fn hovered(app: &VectorcraftApp, still: bool) -> bool {
     hover(app, app.session.active().unwrap(), app.session.tool_id(), Point::new(150.0, 150.0), 1.0, still).is_some()
+}
+
+#[test]
+fn the_hover_outline_is_rebuilt_only_when_its_source_changes() {
+    let cache = HoverOutlineCache::default();
+    let key = |doc, object, templates_hidden, guides_hidden| HoverOutlineKey { doc, object, templates_hidden, guides_hidden };
+    let builds = std::cell::Cell::new(0);
+    let build = || {
+        builds.set(builds.get() + 1);
+        Some(Hovered { path: BezPath::new(), color: Color32::WHITE })
+    };
+
+    for changed in [
+        ((1, 1), NodeId(2), false, false),
+        ((1, 1), NodeId(3), false, false),
+        ((1, 2), NodeId(3), false, false),
+        ((2, 2), NodeId(3), false, false),
+        ((2, 2), NodeId(3), true, false),
+        ((2, 2), NodeId(3), true, true),
+    ] {
+        let (doc, object, templates, guides) = changed;
+        let before = builds.get();
+        assert!(cache.resolve(key(doc, object, templates, guides), build).is_some());
+        assert!(cache.resolve(key(doc, object, templates, guides), build).is_some());
+        assert_eq!(builds.get(), before + 1, "staying over the same object reuses its outline");
+    }
+
+    let excluded = key((3, 2), NodeId(3), false, false);
+    assert!(cache.resolve(excluded, || None).is_none());
+    assert!(cache.resolve(key((3, 2), NodeId(3), false, false), build).is_none(), "a skipped outline is also reused");
+    cache.clear();
+    assert!(cache.resolve(key((3, 2), NodeId(3), false, false), build).is_some(), "leaving the canvas releases the kept outline");
 }
 
 #[test]
@@ -1021,7 +1053,7 @@ fn squares_and_dots(app: &VectorcraftApp, look: &MarkLook) -> (Vec<egui::epaint:
     squares_and_dots_in(app, look, Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 1000.0)))
 }
 
-/// A look with the theme's handle ends 6 and 8 pt across, and `reach`.
+/// A look with the theme's handle ends 6 and 8 pt across, a 1 pt white halo, and `reach`.
 fn mark_look(reach: f32) -> MarkLook {
     MarkLook {
         line: Color32::BLACK,
@@ -1040,8 +1072,8 @@ fn mark_look(reach: f32) -> MarkLook {
 
 // The handle end of another path's selected anchor that lies off the canvas still draws while its dot, sized with the
 // anchors, reaches onto it: at Size 7 a Large end is 12 pt across, so its center 7 pt left of the canvas is within its
-// half side, edge and feathered point of it, though not within the theme's large handle end's. The same holds for the
-// edited path's own handle end.
+// half side, edge and feathered point of it, though not within the theme's large handle end's. Its halo ring reaches
+// one point further, so a center 8.5 pt off still draws. The same holds for the edited path's own handle end.
 #[test]
 fn another_paths_large_handle_end_just_off_the_canvas_draws() {
     let (mut app, curve) = scene();
@@ -1058,6 +1090,8 @@ fn another_paths_large_handle_end_just_off_the_canvas_draws() {
     assert!(ends_at(&all) > 0, "on the whole canvas, the other path's out handle end at (330, 300) draws");
     let (_, beside) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(337.0, 200.0), egui::pos2(600.0, 400.0)));
     assert_eq!(ends_at(&beside), ends_at(&all), "7 pt off the canvas, the end still reaches onto it");
+    let (_, ring) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(338.5, 200.0), egui::pos2(600.0, 400.0)));
+    assert_eq!(ends_at(&ring), ends_at(&all), "8.5 pt off the canvas, the end's halo still reaches onto it");
     let (_, far) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(345.0, 200.0), egui::pos2(600.0, 400.0)));
     assert_eq!(ends_at(&far), 0, "15 pt off the canvas, it does not");
 
@@ -1066,6 +1100,8 @@ fn another_paths_large_handle_end_just_off_the_canvas_draws() {
     assert!(ends_at(&all) > 0, "on the whole canvas, the edited path's out handle end at (330, 300) draws");
     let (_, beside) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(337.0, 200.0), egui::pos2(600.0, 400.0)));
     assert_eq!(ends_at(&beside), ends_at(&all), "7 pt off the canvas, the edited path's end still reaches onto it");
+    let (_, ring) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(338.5, 200.0), egui::pos2(600.0, 400.0)));
+    assert_eq!(ends_at(&ring), ends_at(&all), "8.5 pt off the canvas, the edited path's halo still reaches onto it");
     let (_, far) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(345.0, 200.0), egui::pos2(600.0, 400.0)));
     assert_eq!(ends_at(&far), 0, "15 pt off the canvas, the edited path's end does not");
 }
@@ -1911,6 +1947,19 @@ fn a_whole_pixel_move_keeps_the_mesh_only_when_the_screen_positions_move_by_whol
     let mut off = kept_at_one_pixel_per_point();
     assert!(!off.translate(by, [Point::new(255.5, 10.0), Point::new(255.999_991, 10.0)], &options), "a point whose squares round two pixels on");
     assert_eq!(off.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+}
+
+// The halo square under a mark is 8 points wide here (a 5-point anchor, its 1-point edge and a 1-point halo on each
+// side), so its edges sit a whole number of points from the center while the 5-point marks' edges sit half a point
+// off. At x = 255.49999 the screen position goes from 255.49998 to 256.5: the marks' squares still round one pixel
+// on, but the halo's left edge goes from 251.49998 to 252.5 and rounds two pixels on, so the mesh is tessellated again.
+#[test]
+fn a_whole_pixel_move_keeps_the_mesh_only_when_the_halo_squares_move_by_whole_pixels() {
+    let by = Vec2::new(1.0, 0.0);
+    let options = PathOptionsSettings::default();
+    let mut halo = kept_at_one_pixel_per_point();
+    assert!(!halo.translate(by, [Point::new(255.499_99, 10.0)], &options), "a point whose halo square rounds two pixels on");
+    assert_eq!(halo.moved, [0.0; 2], "the refused move leaves the mesh where it was");
 }
 
 /// A kept mesh of no marks at one physical pixel per point, with the document's coordinates on screen unchanged.

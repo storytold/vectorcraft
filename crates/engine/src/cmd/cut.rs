@@ -12,7 +12,7 @@ use craft_pathops::BoolOp;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
-use super::draw2::{components, erase_outline, erase_outline_within, ids_json, replace_with_pieces};
+use super::draw2::{components, erase_outline, erase_outline_within, ids_json, replace_cut_pieces};
 use super::edit::selected_roots;
 use super::pathops::{Beside, node_path};
 use super::{CommandSpec, Result, Session, bad, cmd, finite_numbers, has_selection, point_param, str_param};
@@ -171,8 +171,9 @@ fn apply(s: &mut Session, label: &str, plan: Plan) -> Result<Value> {
         let (mut all, mut removed) = (vec![], 0);
         let mut cut = Beside::replacing(d, &plan.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         for (id, pieces) in plan {
-            removed += pieces.is_empty() as usize;
-            all.extend(replace_with_pieces(d, &mut cut, id, pieces)?);
+            let made = replace_cut_pieces(d, &mut cut, id, pieces)?;
+            removed += made.is_empty() as usize;
+            all.extend(made);
         }
         cut.finish(d)?;
         sel.set(all.iter().copied());
