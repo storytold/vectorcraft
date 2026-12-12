@@ -235,16 +235,16 @@ impl AnchorTool {
 
     /// The cut path `id` offers at `p`, from every subpath except `excluded`. Each subpath offers
     /// its nearest anchor within `anchor_tol`, and the nearest of those that can be cut wins;
-    /// otherwise each subpath offers its nearest segment hit within `segment_tol` (no segment when
-    /// `None`), and the nearest of those that can be cut wins. A subpath whose nearest anchor
-    /// cannot be cut offers no segment. When nothing can be cut, the nearest anchor, else the
-    /// nearest segment hit, so `path.split` reports why.
+    /// otherwise each subpath offers its nearest segment hit at `segment_pick`'s point and radius
+    /// (no segment when `None`), and the nearest of those that can be cut wins. A subpath whose
+    /// nearest anchor cannot be cut offers no segment. When nothing can be cut, the nearest
+    /// anchor, else the nearest segment hit, so `path.split` reports why.
     fn scissors_path_cut(
         cx: &ToolContext,
         id: NodeId,
         p: Point,
         anchor_tol: f64,
-        segment_tol: Option<f64>,
+        segment_pick: Option<(Point, f64)>,
         excluded: Option<(NodeId, usize)>,
     ) -> Option<ScissorsCut> {
         use craft_geom::kurbo::{ParamCurveNearest, Rect};
@@ -271,7 +271,7 @@ impl AnchorTool {
         if anchor.as_ref().is_some_and(cuttable) {
             return anchor;
         }
-        let segment = segment_tol.and_then(|tol| {
+        let segment = segment_pick.and_then(|(p, tol)| {
             path.subpaths
                 .iter()
                 .enumerate()
@@ -341,8 +341,8 @@ impl AnchorTool {
             let mut segment = None;
             for (index, &id) in paths.iter().enumerate() {
                 // After saving a cuttable unselected segment, only an exact anchor can win.
-                let segment_tol = segment.is_none().then_some(tol.min(1e-6));
-                let Some(cut) = Self::scissors_path_cut(cx, id, p, 0.0, segment_tol, excluded) else { continue };
+                let segment_pick = segment.is_none().then_some((p, tol.min(1e-6)));
+                let Some(cut) = Self::scissors_path_cut(cx, id, p, 0.0, segment_pick, excluded) else { continue };
                 if cut.point(cx).is_some() {
                     if index < selected || matches!(cut, ScissorsCut::Anchor { .. }) {
                         return Some(cut);
@@ -363,8 +363,16 @@ impl AnchorTool {
             if snapping { &[(0.0, Some(tol), true)] } else { &[(point, None, false), (point, Some(tol), true)] };
         let mut first = None;
         for &(anchor_tol, segment_tol, final_hit) in passes {
+            let segment_pick = segment_tol.map(|tol| {
+                // Passing an uncuttable anchor requires a segment that meets that anchor.
+                if !snapping && let Some(ScissorsCut::Anchor { id, si, ai }) = first {
+                    (Self::anchor_pos(cx, id, si, ai).unwrap_or(p), tol.min(1e-6))
+                } else {
+                    (p, tol)
+                }
+            });
             for &id in &paths {
-                let Some(cut) = Self::scissors_path_cut(cx, id, p, anchor_tol, segment_tol, excluded) else { continue };
+                let Some(cut) = Self::scissors_path_cut(cx, id, p, anchor_tol, segment_pick, excluded) else { continue };
                 if cut.point(cx).is_some() {
                     return Some(cut);
                 }

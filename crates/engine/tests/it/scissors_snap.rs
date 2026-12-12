@@ -361,6 +361,36 @@ fn scissors_without_snapping_passes_an_uncut_end_on_and_keeps_anchors_first() {
     }
 }
 
+/// An open endpoint click without snapping must not cut a separate path within pick reach.
+#[test]
+fn scissors_without_snapping_preserves_an_endpoint_above_a_nearby_path() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let line = NodeId(session.execute("shape.line", &json!({"x1": 100, "y1": 300, "x2": 200, "y2": 300})).unwrap()["id"].as_u64().unwrap());
+    let stub = NodeId(session.execute("path.create", &json!({"d": "M150 200 L150 298"})).unwrap()["id"].as_u64().unwrap());
+    session.execute("select.set", &json!({"ids": [stub.0]})).unwrap();
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_grid: false, snap_to_pixel: false, ..ViewInfo::default() };
+    session.select_tool("scissors", view).unwrap();
+    let (line_before, stub_before) = (path(&session, line), path(&session, stub));
+    let document = json!(session.doc().unwrap().doc.as_ref());
+    let selection = session.doc().unwrap().selection.clone();
+    let undo = session.doc().unwrap().history.undo.len();
+    let redo = session.doc().unwrap().history.redo.len();
+
+    session.pointer(&PointerEvent::new(PointerKind::Move, 150.0, 298.0), view).unwrap();
+    assert!(review_8655_session_markers(&session.overlays(view)).is_empty());
+    let error = session.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 298.0), view).unwrap_err();
+    assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
+    session.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 298.0), view).unwrap();
+
+    assert_eq!(path(&session, line), line_before);
+    assert_eq!(path(&session, stub), stub_before);
+    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document);
+    assert_eq!(session.doc().unwrap().selection, selection);
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(session.doc().unwrap().history.redo.len(), redo);
+}
+
 /// A snap to the end of a lone open line, which cannot be cut, gives way to the pointer's own
 /// position when a path there can be cut: the hover marks that cut and the click makes it.
 #[test]
