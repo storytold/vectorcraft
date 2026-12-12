@@ -11,6 +11,41 @@ use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
 #[test]
+fn selection_properties_focus_rejects_presentation_and_clears_pending_focus() {
+    let mut app = new_app();
+    let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);
+    app.run("select.set", json!({"ids": [selected]})).unwrap();
+    let command = "window.focusSelectionProperties";
+    // All modes that show panels accept the request, including both full screen modes.
+    for mode in 0..3 {
+        app.run("view.screenMode", json!({"mode": mode})).unwrap();
+        app.run(command, json!({})).unwrap();
+        assert!(app.ui.properties_panel.focus_selection.is_some());
+    }
+    app.run("view.presentation", json!({})).unwrap();
+    app.run("window.panel.close", json!({"panel": "properties"})).unwrap();
+    let layout = crate::panel_docking::layout_of(&app.ui).clone();
+    let open_panel = app.ui.open_panel.clone();
+    assert_eq!(app.run(command, json!({})).unwrap_err(), "panels can't be shown in Presentation Mode");
+    assert!(app.ui.properties_panel.focus_selection.is_none(), "rejection cancels the earlier request");
+    assert_eq!(crate::panel_docking::layout_of(&app.ui), &layout, "rejection leaves Properties closed");
+    assert_eq!(app.ui.open_panel, open_panel, "rejection opens no flyout");
+    app.run("view.screenMode", json!({"mode": 0})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert!(panel.app().ui.properties_panel.focus_selection.is_none(), "leaving Presentation Mode cannot revive the request");
+    assert!(!panel.focused("Rotate"), "the rejected request cannot take keyboard focus later");
+    panel.app().run(command, json!({})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(panel.focused("Rotate"));
+    panel.type_text("90");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let bounds = panel.app().run("document.node", json!({"id": selected, "summary": true})).unwrap()["bounds"].clone();
+    assert!(bounds["width"].as_f64().unwrap() < bounds["height"].as_f64().unwrap(), "a fresh request rotates the artwork: {bounds}");
+}
+
+#[test]
 fn selection_properties_focus_accepts_keyboard_input_and_discards_stale_requests() {
     let mut app = new_app();
     let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);

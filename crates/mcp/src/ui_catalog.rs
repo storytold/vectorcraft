@@ -805,7 +805,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.focusSelectionProperties",
         "Focus Selection Properties",
         "Alt+Shift+F9",
-        "{} show the Properties panel and give the selected artwork's Rotate field keyboard focus → {field: \"rotate\"}; requires selected artwork with editable transform properties",
+        "{} show the Properties panel and give the selected artwork's Rotate field keyboard focus → {field: \"rotate\"}; requires selected artwork with editable transform properties; unavailable in Presentation Mode",
     ),
     ("window.panel.close", "Close Panel", "", "{panel} hide a panel"),
     (

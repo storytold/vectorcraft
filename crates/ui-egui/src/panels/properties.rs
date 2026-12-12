@@ -61,8 +61,12 @@ impl SelectionFocus {
 
 /// Reveal Properties and focus the Rotate field of the selected artwork once it is drawn.
 pub(crate) fn focus_selection(app: &mut VectorcraftApp) -> Result<Value, String> {
+    // A rejected command must not leave an earlier focus request waiting for the panel.
+    app.ui.properties_panel.focus_selection = None;
+    if app.ui.screen_mode >= 3 {
+        return Err("panels can't be shown in Presentation Mode".into());
+    }
     if app.session.tool_id() == "artboard" || first_selected(app).is_none() || app.selection_box().is_none() {
-        app.ui.properties_panel.focus_selection = None;
         return Err("select artwork with editable transform properties first".into());
     }
     if crate::panel_docking::visible(app, "properties") {
