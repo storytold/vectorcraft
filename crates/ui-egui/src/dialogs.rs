@@ -179,6 +179,7 @@ pub(crate) mod variation;
 pub mod warichu;
 mod warp_effect;
 pub mod width_point;
+pub mod workspace_options;
 
 pub use document_setup::open as open_document_setup;
 pub use effect::open as open_effect_dialog;
