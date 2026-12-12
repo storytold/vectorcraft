@@ -2619,6 +2619,7 @@ mod cmyk_tests {
         place(&mut s, three_inks(), 40, 20);
         let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 3}));
         let (black, cyan, paper) = (Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        assert!(fills.len() >= 2, "{fills:?}");
         assert!(fills.contains(&black) && fills.contains(&cyan), "{fills:?}");
         assert!(fills.iter().all(|c| [black, cyan, paper].contains(c)), "{fills:?}");
     }
@@ -2681,6 +2682,7 @@ mod cmyk_tests {
         let mut s = session(false);
         place(&mut s, three_inks(), 40, 20);
         let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 3}));
+        assert!(!fills.is_empty());
         let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
         let cyan = cms.display_rgb(&Color::cmyk(1.0, 0.0, 0.0, 0.0));
         // The file's samples read as RGB without a profile make cyan ink 0, 255, 255.
