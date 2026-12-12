@@ -15388,6 +15388,7 @@ a click elsewhere, switching documents, or a command that takes the text out of 
 its undo history are as if the click never happened. Commands on the edited text (the Character panel's
 `text.setRangeStyle {id}`) keep it in editing. Area type dragged as a frame and type in or on a path keep their frame
 (Object → Path → Clean Up removes empty text).
+Pressing Escape while dragging out a new type frame cancels the drag and keeps the current text edit active.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.discardEmpty","params":{"id":42}}}

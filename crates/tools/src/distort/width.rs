@@ -138,7 +138,7 @@ pub struct WidthTool {
     /// Selected width points: the stroke's owner and their positions t.
     selected: Option<(NodeId, Vec<f64>)>,
     /// The selected width points when the button went down: a dropped press puts them back.
-    before_press: Option<(NodeId, Vec<f64>)>,
+    before_press: Option<Option<(NodeId, Vec<f64>)>>,
     /// The width points selected before a click on one of them selected just that one, and
     /// whether the button has gone down again since: a double-click on that point edits them all.
     before_click: Option<((NodeId, Vec<f64>), bool)>,
@@ -433,7 +433,7 @@ impl Tool for WidthTool {
                 vec![Action::Dialog("widthPoint".into(), params)]
             }
             PointerKind::Down => {
-                self.before_press = self.selected.clone();
+                self.before_press = Some(self.selected.clone());
                 // Only the press right after the click counts as the double-click's second one.
                 self.before_click = self.before_click.take().filter(|(_, pressed)| !pressed).map(|(sel, _)| (sel, true));
                 let spot = match self.edit_spot_at(cx, p) {
@@ -527,8 +527,8 @@ impl Tool for WidthTool {
                 }
                 vec![Self::preview(d)]
             }
-            PointerKind::Up => match self.drag.take() {
-                Some(mut d) => {
+            PointerKind::Up => match (self.drag.take(), self.before_press.take()) {
+                (Some(mut d), before_press) => {
                     // When the host absorbs a small move into its click slop and sends only Down + Up,
                     // a release past the 2 pt click threshold still applies as a final width drag.
                     if d.add_on_click && !d.moved && p.distance(d.press) >= cx.tol(2.0) {
@@ -555,9 +555,8 @@ impl Tool for WidthTool {
                         // An Alt-click without a drag copies nothing: like a plain click on one of
                         // several selected points, it lets a double-click edit them all.
                         (false, false, _) if d.mode == Mode::Copy && !ev.mods.shift => {
-                            if let Some(sel) = self
-                                .before_press
-                                .clone()
+                            if let Some(sel) = before_press
+                                .flatten()
                                 .filter(|(owner, ts)| *owner == d.spot.owner && ts.len() > 1 && ts.iter().any(|t| (t - d.spot.t).abs() <= SAME_T))
                             {
                                 self.before_click = Some((sel, false));
@@ -568,7 +567,7 @@ impl Tool for WidthTool {
                     };
                     if d.add_on_click && !d.moved { vec![Self::preview(&d), Action::Commit] } else { vec![Action::Commit] }
                 }
-                None => vec![],
+                (None, _) => vec![],
             },
         }
     }
@@ -585,14 +584,16 @@ impl Tool for WidthTool {
     /// selected again.
     fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.drag = None;
-        self.selected = self.before_press.take();
+        if let Some(selected) = self.before_press.take() {
+            self.selected = selected;
+        }
         vec![]
     }
     fn key(&mut self, cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
         if key == ToolKey::Escape {
             // During a drag: the stroke and the selected width points go back.
             if self.drag.take().is_some() {
-                self.selected = self.before_press.take();
+                self.selected = self.before_press.take().flatten();
                 return vec![Action::Cancel];
             }
             self.selected = None;
@@ -1068,6 +1069,23 @@ mod tests {
             assert!(t.pointer(&c, &ev(PointerKind::Up, to.0, to.1, none)).is_empty());
             assert_eq!(t.selected_indices(&c, id), vec![1]);
         }
+    }
+
+    #[test]
+    fn dropping_a_press_after_escape_keeps_the_restored_width_point() {
+        let (d, id) = doc_three_points();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut t = WidthTool::default();
+        let none = Mods::default();
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 200.0, none));
+        t.pointer(&c, &ev(PointerKind::Up, 150.0, 200.0, none));
+        t.pointer(&c, &ev(PointerKind::Down, 200.0, 200.0, none));
+        t.pointer(&c, &ev(PointerKind::Drag, 210.0, 200.0, none));
+        assert_eq!(t.key(&c, ToolKey::Escape, none), vec![Action::Cancel]);
+        assert_eq!(t.selected_indices(&c, id), vec![1]);
+        t.drop_press(&c);
+        assert_eq!(t.selected_indices(&c, id), vec![1]);
     }
 
     /// A dropped press keeps the width points earlier clicks selected: a press away from the
