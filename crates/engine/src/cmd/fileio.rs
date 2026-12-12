@@ -127,8 +127,8 @@ pub(crate) use screens::{
 pub use screens::{
     PRESET_FILE_EXTS as SCREEN_EXPORT_PRESET_EXTS, PRESET_FILE_FORMAT as SCREEN_EXPORT_PRESET_FORMAT, PRESET_KEYS as SCREEN_EXPORT_PRESET_KEYS,
     PRESETS as SCREEN_PRESETS, SHARED_KEYS as SCREEN_SETTINGS_KEYS, ScreenExport, ScreenExportPreset, ScreenSize,
-    builtin_presets as screen_export_builtin_presets, first_file as screen_first_file, preset_list as screen_export_preset_list,
-    preset_rows as screen_preset_rows, validate_naming as validate_screen_naming,
+    builtin_presets as screen_export_builtin_presets, first_file as screen_first_file, fold as export_name_key,
+    preset_list as screen_export_preset_list, preset_rows as screen_preset_rows, validate_naming as validate_screen_naming,
 };
 pub(crate) use svg::{lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing};
 

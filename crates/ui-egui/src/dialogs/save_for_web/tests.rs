@@ -497,7 +497,9 @@ fn save_asks_before_replacing_the_images_beside_the_page() {
     let path = page.to_string_lossy().into_owned();
     let r = app.run("file.saveForWeb", json!({"path": path, "output": "html", "format": "gif"})).unwrap();
     assert_eq!(r["pending"], crate::dialogs::confirm::REPLACE_FILES, "{r}");
-    assert!(asks_about_the_image(&app), "the page is at the path given");
+    let files = crate::dialogs::confirm::open_replace_files(&app).unwrap();
+    assert!(files.iter().any(|f| std::path::Path::new(f) == page));
+    assert!(files.iter().any(|f| std::path::Path::new(f) == image));
     crate::tests::picks::answer_replace(&mut app, true);
     settle(&mut app);
     assert!(std::fs::read_to_string(&page).unwrap().contains("images/Untitled-1.gif"), "OK writes the page");

@@ -1406,6 +1406,11 @@ impl ReplaceAsk {
         Self { check, allowed, doc, scope: ScopeHandle::capture(), automated: app.automation_asked() }
     }
 
+    /// Files an earlier confirmation allowed this export to replace.
+    pub(crate) fn allowed(&self) -> &[String] {
+        &self.allowed
+    }
+
     /// Whether to ask about a file, for an export that checks its files itself.
     pub(crate) fn check(&self) -> Option<fileio::ReplaceCheck> {
         self.check.clone()

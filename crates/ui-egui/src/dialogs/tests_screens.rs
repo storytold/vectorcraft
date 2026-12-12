@@ -853,6 +853,42 @@ fn an_export_queued_behind_another_asks_about_its_files() {
     assert!(svg().contains("#00ff00") || svg().contains("lime"), "{}", svg());
 }
 
+/// A canceled queued export leaves only unrelated edits in the journal; failed writes do too.
+#[test]
+fn queued_exports_do_not_journal_cancellation_or_failure() {
+    for fail in [false, true] {
+        let gate = Gate::default();
+        let (mut app, _) = app(1, false);
+        let dir = vectorcraft_testkit::TempDir::new("queued-export-journal");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let g = gate.clone();
+        app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+            g.wait();
+            if fail { Err("write refused".into()) } else { std::fs::write(p, b).map_err(|e| e.to_string()) }
+        }));
+        app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        let p = json!({"folder": folder, "formats": [{"format": "svg"}]});
+        let before = app.session.journal.len();
+        app.run("file.exportForScreens", p.clone()).unwrap();
+        app.run("file.exportForScreens", p).unwrap();
+        app.run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
+        let edit = app.session.journal.last().unwrap().clone();
+        gate.open();
+        background::wait_all(&mut app);
+        if fail {
+            assert!(app.ui.status.contains("write refused"), "{}", app.ui.status);
+        } else {
+            assert!(super::confirm::open_replace_files(&app).is_some());
+            crate::tests::picks::answer_replace(&mut app, false);
+        }
+        assert!(
+            app.session.journal.since(before).iter().all(|(id, _)| id != "document.exportForScreens"),
+            "canceled, failed, or superseded prepared exports are not recorded"
+        );
+        assert!(app.session.journal.since(before).contains(&edit), "the later edit stays");
+    }
+}
+
 /// Presses OK on Export for Screens, with the frames that close it and open what follows.
 fn confirm_export(app: &mut VectorcraftApp) {
     try_confirm(app).unwrap();
@@ -2135,4 +2171,17 @@ fn space_on_a_checked_artboard_flips_only_its_own_check() {
         w.key(&mut app, egui::Key::Space);
         assert_eq!(field(&app, "boards"), json!([true, false, false]), "{view}: Space unchecks only the second artboard");
     }
+}
+
+/// A successful background export with no intervening commands is journaled once.
+#[test]
+fn a_completed_background_export_is_journaled_once() {
+    let gate = Gate::default();
+    gate.open();
+    let (mut app, _, _) = app_with_worker(1, &gate);
+    let dir = vectorcraft_testkit::TempDir::new("completed-export-journal");
+    let before = app.session.journal.len();
+    app.run("file.exportForScreens", json!({"folder": dir.to_string_lossy(), "formats": [{"format": "svg"}]})).unwrap();
+    background::wait_all(&mut app);
+    assert_eq!(app.session.journal.since(before).iter().filter(|(id, _)| id == "document.exportForScreens").count(), 1);
 }

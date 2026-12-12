@@ -2580,10 +2580,11 @@ warning, and neither do the options of an `exportPreset` or, for `assets.export`
 and `assets.settings.set` check the rows and settings they are given.
 
 In the desktop app, `file.exportForScreens` and the Asset Export panel's Export ask before they replace files that are in
-the folder, and `file.saveForWeb` before it replaces files beside its path: the reply is `{"pending": "replaceFiles"}`,
-and nothing is written until the question is answered (`replaceFiles` in
+the folder, and `file.saveForWeb` before it replaces output files other than the file confirmed by the save panel.
+The reply is `{"pending": "replaceFiles"}`, and nothing is written until the question is answered (`replaceFiles` in
 [control-protocol.md](control-protocol.md)). The engine's `document.exportForScreens`, `assets.export`,
 `assets.export3D` and `document.exportForWeb` replace them without asking.
+The Asset Export panel rejects mesh and picture outputs that share a path before writing either.
 
 A saved PDF preset or Export for Screens preset that holds a key that is no longer read keeps loading. The Export for
 Screens dialog opens remembered settings and presets without such keys, and the Asset Export panel leaves them out of
@@ -14910,7 +14911,7 @@ writes the `.css` file with the PNGs of rasterized art next to it (no path: `dat
 nothing is written. `css.generate` and `css.export {scope: "all"}` do not use `ids` or `id`, but a malformed one is still
 an error. Its `warnings` add the PNGs' notes to the CSS's, each once (an image that couldn't be decoded,
 type written in the fallback font…). In the app, `css.copy` copies the CSS and `css.exportFile` writes it through a save panel (the web
-downloads it; it asks before it replaces a picture's file that is there, as a save does, with the reply
+downloads it; it asks before replacing existing output files except the stylesheet confirmed by the save panel, with the reply
 `{"pending": "replaceFiles"}`) and shows the first note in the status bar, with how many there are; resting the pointer on the
 message lists up to 30 of them, fewer when the list would not fit in the window, with how many were left out.
 

@@ -115,10 +115,51 @@ fn export_asks_before_replacing_a_picture_that_is_there() {
     for proceed in [false, true] {
         let r = app.run("css.exportFile", json!({"path": "/tmp/site/site.css", "scope": "all", "rasterize": true})).unwrap();
         assert_eq!(r["pending"], crate::dialogs::confirm::REPLACE_FILES, "{r}");
-        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![png.clone()]));
+        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![png.clone(), "/tmp/site/site.css".into()]));
         crate::tests::picks::answer_replace(&mut app, proceed);
         assert_eq!(log.borrow().len(), if proceed { 2 } else { 0 });
     }
+}
+
+/// Explicit paths need confirmation even when the stylesheet has no companion images.
+#[test]
+fn explicit_css_paths_ask_without_images_and_preserve_failures() {
+    for (exists, proceed, fails) in [(true, false, false), (true, true, false), (false, true, false), (true, true, true)] {
+        let (app, log) = app();
+        let mut app = crate::testing::windowed(app);
+        app.services.exists = Some(std::sync::Arc::new(move |_| exists));
+        if fails {
+            app.services.write = Some(Box::new(|_, _| Err("write refused".into())));
+        }
+        let r = app.run("css.exportFile", json!({"path": "/tmp/style.css"})).unwrap();
+        if exists {
+            assert_eq!(r["pending"], crate::dialogs::confirm::REPLACE_FILES);
+            assert!(log.borrow().is_empty(), "no write before confirmation");
+            crate::tests::picks::answer_replace(&mut app, proceed);
+        } else {
+            assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
+        }
+        if fails {
+            assert!(app.ui.status.contains("write refused"), "{}", app.ui.status);
+        } else {
+            assert_eq!(!log.borrow().is_empty(), !exists || proceed);
+        }
+    }
+}
+
+/// A save picker already asks about the sheet, so only companion pictures need another question.
+#[test]
+fn a_picked_stylesheet_is_not_asked_about_again() {
+    let (app, log) = app();
+    let mut app = crate::testing::windowed(app);
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.services.exists = Some(std::sync::Arc::new(|_| true));
+    assert_eq!(app.run("css.exportFile", json!({})).unwrap()["pending"], "fileDialog");
+    picker.answer_saved("/tmp/style.css", None);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
+    assert_eq!(log.borrow().len(), 1, "the picked sheet is written");
 }
 
 #[test]

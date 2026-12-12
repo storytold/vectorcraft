@@ -22,8 +22,8 @@ mod tests_read_only_save;
 
 pub use export::{EXPORT_CANCELLED, cancel_exports, export, export_for_screens, export_pdf, hide_exports, reveal, save_command_output};
 pub(crate) use export::{
-    EXPORT_SELECTION, export_files, exported_with_notes, file_url, open_in_app, open_original, reveal_path, run_asking, run_to_file,
-    save_command_output_named, selection_path, take_selection, would_replace,
+    EXPORT_SELECTION, export_files, export_files_then, export_paths, exported_with_notes, file_url, open_in_app, open_original, reveal_path,
+    run_asking, run_to_file, save_command_output_named, selection_path, take_selection,
 };
 pub(crate) use open::{EXPORT_PRESETS, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice, show_opened};
 pub use open::{

@@ -350,25 +350,38 @@ fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Optio
         // The files of the exports and saves started before are there by then.
         crate::background::wait_all(app);
         let asking = io::ReplaceAsk::new(app, "");
-        let mut files = io::would_replace(app, &asking, EXPORT_3D, m.clone());
-        files.extend(io::would_replace(app, &asking, EXPORT, p.clone()));
+        let mesh_paths = io::export_paths(app, EXPORT_3D, m.clone())?;
+        let picture_paths = io::export_paths(app, EXPORT, p.clone())?;
+        let picture_names: std::collections::HashSet<String> =
+            picture_paths.iter().map(|p| vectorcraft_engine::cmd::fileio::export_name_key(p)).collect();
+        if let Some(path) = mesh_paths.iter().find(|m| picture_names.contains(&vectorcraft_engine::cmd::fileio::export_name_key(m))) {
+            return Err(crate::i18n::fmt(
+                tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."),
+                &[("path", path)],
+            ));
+        }
+        let mut files = asking.files(&mesh_paths);
+        files.extend(asking.files(&picture_paths));
         if !files.is_empty() {
-            let named = files.clone();
-            asking.ask(app, &files, Box::new(move |app| write_both(app, meshes, pictures, &named).map(|()| Value::Null)));
+            asking.ask(app, &files, Box::new(move |app| write_assets(app, meshes, pictures).map(|()| Value::Null)));
             return Ok(());
         }
+        return write_both(app, meshes, pictures, asking.allowed());
     }
     write_both(app, meshes, pictures, &[])
 }
 
 /// Writes the `meshes` at once, before the `pictures` start on the background thread; each may
-/// replace the files in `allowed`. When the meshes fail, the pictures are not exported.
+/// replace the files in `allowed`. The pictures wait through mesh confirmation and do not run
+/// when the mesh export fails or is canceled.
 fn write_both(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>, allowed: &[String]) -> Result<(), String> {
-    for (id, p) in [(EXPORT_3D, meshes), (EXPORT, pictures)] {
-        if let Some(p) = p {
-            io::save::allow_replacing(app, allowed);
-            io::export_files(app, id, p)?;
-        }
+    if let Some(meshes) = meshes {
+        let allowed = allowed.to_vec();
+        io::save::allow_replacing(app, &allowed);
+        io::export_files_then(app, EXPORT_3D, meshes, Some(Box::new(move |app| write_both(app, None, pictures, &allowed).map(|()| Value::Null))))?;
+    } else if let Some(pictures) = pictures {
+        io::save::allow_replacing(app, allowed);
+        io::export_files(app, EXPORT, pictures)?;
     }
     Ok(())
 }

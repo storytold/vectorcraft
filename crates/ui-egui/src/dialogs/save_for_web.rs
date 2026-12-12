@@ -299,23 +299,24 @@ pub(crate) fn save(app: &mut VectorcraftApp, mut p: Value) -> Result<Value, Stri
         return Ok(json!({ "files": names, "bytes": r["bytes"], "warnings": r["warnings"] }));
     }
     let ext = if s.output == WebOutput::Html { "html" } else { s.format.ext() };
+    let picked = path.is_none();
     io::target_path(app, path, ext, move |app, path| {
         if let Some(o) = p.as_object_mut() {
             o.insert("path".into(), json!(path));
         }
-        write(app, p, path)
+        write(app, p, path, picked)
     })
 }
 
-/// Writes the export `p` to its `path` and beside it, asking first whether to replace the files
-/// beside it that are there ([`io::ReplaceAsk`]).
-fn write(app: &mut VectorcraftApp, p: Value, path: String) -> Result<Value, String> {
-    let asking = io::ReplaceAsk::new(app, &path);
+/// Writes the export `p` to its `path` and beside it, asking first whether to replace existing output files
+/// except the file confirmed by the save panel ([`io::ReplaceAsk`]).
+fn write(app: &mut VectorcraftApp, p: Value, path: String, picked: bool) -> Result<Value, String> {
+    let asking = io::ReplaceAsk::new(app, if picked { &path } else { "" });
     let again = p.clone();
     let r = io::run_asking(app, &asking, "document.exportForWeb", p)?;
     let replaces = io::ReplaceAsk::replaces(&r);
     if !replaces.is_empty() {
-        return Ok(asking.ask(app, &replaces, Box::new(move |app| write(app, again, path))));
+        return Ok(asking.ask(app, &replaces, Box::new(move |app| write(app, again, path, picked))));
     }
     let n = r["files"].as_array().map_or(0, Vec::len);
     if n > 1 && !has_warnings(&r) {

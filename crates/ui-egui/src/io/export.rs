@@ -647,13 +647,24 @@ pub fn export_for_screens(app: &mut VectorcraftApp, params: Value) -> Result<Val
 /// [`export_for_screens`] through command `id` (`document.exportForScreens` or `assets.export`; or
 /// `assets.export3D`, whose reply takes the same form and which always runs at once).
 /// On the desktop with Background Export on and no action recording, an export into a folder (the `folder` param, else the
-/// one its `exportPreset` keeps) is checked, journaled and prepared from the document as it is now,
+/// one its `exportPreset` keeps) is checked and prepared from the document as it is now,
 /// and the files are encoded and written on the background thread ([`background`]): this returns
 /// `{background: true, status}` at once, with the progress dialog's Cancel, and the status bar
-/// reports the files once they are written. Before any file is written, it asks whether to replace
+/// reports the files once they are written and journals the completed export when its snapshot
+/// still matches. Before any file is written, it asks whether to replace
 /// those that are there, as a save asks ([`ReplaceAsk`]): the reply is `{pending: "replaceFiles"}`,
 /// or comes once the background thread gets to the export.
-pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, mut params: Value) -> Result<Value, String> {
+pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    export_files_then(app, id, params, None)
+}
+
+/// Runs the continuation only after the export writes successfully, carrying it through replacement questions.
+pub(crate) fn export_files_then(
+    app: &mut VectorcraftApp,
+    id: &str,
+    mut params: Value,
+    then: Option<crate::dialogs::confirm::Then>,
+) -> Result<Value, String> {
     let asking = ReplaceAsk::new(app, "");
     let (again, p) = (id.to_string(), params.clone());
     let open_location = params.get("openLocation").and_then(Value::as_bool).unwrap_or(false);
@@ -682,23 +693,27 @@ pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, mut params: Value
         let r = if folder.is_empty() && is_web(app) { app.run_for_download(id, params) } else { run_asking(app, &asking, id, params) }?;
         let replaces = ReplaceAsk::replaces(&r);
         if !replaces.is_empty() {
-            return Ok(asking.ask(app, &replaces, Box::new(move |app| export_files(app, &again, p))));
+            return Ok(asking.ask(app, &replaces, Box::new(move |app| export_files_then(app, &again, p, then))));
         }
-        return report_exported(app, r, &folder, hidden.as_deref(), open_location);
+        let r = report_exported(app, r, &folder, hidden.as_deref(), open_location)?;
+        return then.map_or(Ok(r), |then| then(app));
     }
     let at = app.session.journal.len();
     let export = asking
         .checking(app, |app| app.session.prepare_screen_export(id, &params))
         .map_err(|e| e.to_string())
         .inspect_err(|e| app.ui.status = e.clone())?;
+    // Take the provisional entry back before other commands can run. Cancellation or a worker
+    // collision leaves no export in the journal and cannot remove an unrelated command.
+    let recorded = take_back_step(app, at, id, None);
+    let step = recorded.map(|(id, params, snapshot)| WrittenStep::new(app, &id, params, snapshot)).transpose()?;
     let replaces = export.replaced(asking.check().as_ref());
     if !replaces.is_empty() {
         // Asked before the export starts: it is journaled, and its settings remembered, when it
         // runs again.
-        app.session.take_back_journaled(at, id);
-        return Ok(asking.ask(app, &replaces, Box::new(move |app| export_files(app, &again, p))));
+        return Ok(asking.ask(app, &replaces, Box::new(move |app| export_files_then(app, &again, p, then))));
     }
-    write_prepared(app, Arc::new(Mutex::new(Some(export))), ExportTo { folder, hidden, open_location }, asking)
+    write_prepared(app, Arc::new(Mutex::new(Some(export))), ExportTo { folder, hidden, open_location }, asking, step, then)
 }
 
 /// Where a prepared export goes.
@@ -711,7 +726,14 @@ struct ExportTo {
 
 /// Encodes and writes `export` on the background thread. When it would replace files that are
 /// there, it writes nothing and asks first: OK writes this same export.
-fn write_prepared(app: &mut VectorcraftApp, export: Arc<Mutex<Option<ScreenExport>>>, to: ExportTo, asking: ReplaceAsk) -> Result<Value, String> {
+fn write_prepared(
+    app: &mut VectorcraftApp,
+    export: Arc<Mutex<Option<ScreenExport>>>,
+    to: ExportTo,
+    asking: ReplaceAsk,
+    step: Option<WrittenStep>,
+    then: Option<crate::dialogs::confirm::Then>,
+) -> Result<Value, String> {
     let label = format!("Exporting {}", fileio::file_name(&to.folder));
     let started = format!("{label}…");
     // The progress dialog counts the files, and its Cancel stops the export before the next one.
@@ -744,33 +766,31 @@ fn write_prepared(app: &mut VectorcraftApp, export: Arc<Mutex<Option<ScreenExpor
             }
             let again = move |app: &mut VectorcraftApp| {
                 let asking = ReplaceAsk::new(app, "");
-                write_prepared(app, export, to, asking)
+                write_prepared(app, export, to, asking, step, then)
             };
             return Ok(asking.ask(app, &replaces, Box::new(again)));
         }
         let r = r.inspect_err(|e| report_write_error(app, true, &to.folder, e))?;
-        report_exported(app, r, &to.folder, to.hidden.as_deref(), to.open_location)
+        let r = report_exported(app, r, &to.folder, to.hidden.as_deref(), to.open_location)?;
+        if let Some(step) = step {
+            step.journal(app);
+        }
+        then.map_or(Ok(r), |then| then(app))
     })
 }
 
-/// The files the engine's export command `id` would replace that `asking` asks about. It writes
-/// nothing, and makes nothing for a folder that isn't there yet.
-pub(crate) fn would_replace(app: &mut VectorcraftApp, asking: &ReplaceAsk, id: &str, mut params: Value) -> Vec<String> {
-    let folder = params.get("folder").and_then(Value::as_str).unwrap_or_default();
-    if asking.check().is_none_or(|there| !there(folder)) {
-        return Vec::new();
-    }
+/// Names all files an export would write without writing them, including in a new folder.
+/// Errors stop a joint export before either half writes.
+pub(crate) fn export_paths(app: &mut VectorcraftApp, id: &str, mut params: Value) -> Result<Vec<String>, String> {
     if let Some(o) = params.as_object_mut() {
         o.remove("openLocation");
     }
     let at = app.session.journal.len();
-    // Every file counts as one to ask about, so the export names them all instead of writing them.
     let outer = app.session.replace_check.replace(Arc::new(|_: &str| true));
     let r = app.session.execute(id, &params);
     app.session.replace_check = outer;
     app.session.take_back_journaled(at, id);
-    // An error is the export's own to report, when it runs.
-    r.map(|r| asking.files(&ReplaceAsk::replaces(&r))).unwrap_or_default()
+    r.map(|r| ReplaceAsk::replaces(&r)).map_err(|e| e.to_string())
 }
 
 /// Runs the engine's export command `id`; its reply names the files it would replace when
