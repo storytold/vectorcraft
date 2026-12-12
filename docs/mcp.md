@@ -15788,7 +15788,8 @@ It takes the type object's name, opacity, blend mode, Isolate Blending, Opacity 
 mask and effects. The effects (the object's own, which apply to the type as a whole) keep their order, settings and
 hidden state and stay live on the group; none of them is copied onto the glyph paths. Geometry effects on the group
 (Warp, Free Distort, Transform) move its placed gradients with the whole outline, as they do on the type, not with each
-glyph.
+glyph. Type attached to a perspective plane keeps its drawn geometry in the resulting paths. The command
+leaves projected type with inline graphics or live geometry effects intact when it cannot preserve that appearance.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
 `type.retype` (Type › Retype) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of

@@ -74,6 +74,78 @@ fn type_in_perspective_exports_projected_outlines() {
     assert!((bb.x0 - b.x0).abs() < 1e-6 && (bb.y1 - b.y1).abs() < 1e-6, "{bb:?} {b:?}");
 }
 
+/// Both outline commands must freeze the projected appearance, including the different colours
+/// of the grouped glyphs. Flat type still takes its ordinary outline route.
+#[test]
+fn outlines_keep_grouped_type_drawn_in_perspective() {
+    use vectorcraft_color::Paint;
+
+    fn painted_paths(n: &vectorcraft_doc::Node) -> Vec<(craft_geom::PathData, Paint)> {
+        let mut paths = vec![];
+        n.walk(&mut |child| {
+            if let (Some(path), Some(fill)) = (child.path_data(), child.appearance.fill()) {
+                paths.push((path.clone(), fill.paint.clone()));
+            }
+        });
+        paths
+    }
+
+    for (command, plane, x) in [("type.createOutlines", Some("left"), 220), ("object.expand", Some("right"), 450), ("object.expand", None, 450)] {
+        let (mut s, _) = persp_session();
+        let mut ids = vec![];
+        for (dx, y, text, color) in [(0, 405, "F", "#d51427"), (54, 421, "L", "#174fd8")] {
+            let id = s.execute("text.create", &json!({"x": x + dx, "y": y, "text": text, "size": 54})).unwrap()["id"].as_u64().unwrap();
+            s.execute("paint.setFill", &json!({"id": id, "color": color})).unwrap();
+            ids.push(id);
+        }
+        if let Some(plane) = plane {
+            s.execute("perspective.attach", &json!({"ids": ids, "plane": plane})).unwrap();
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let before = node(&s, group);
+        let mut expected = vec![];
+        for glyph in before.children().unwrap() {
+            let flat = vectorcraft_render::effects::outline_text(glyph).unwrap();
+            if plane.is_some() {
+                let drawn = vectorcraft_render::effects::reshape(None, glyph, None).unwrap();
+                assert_ne!(painted_paths(&drawn), painted_paths(&flat), "{plane:?} must change the drawn art");
+                expected.extend(painted_paths(&drawn));
+            } else {
+                expected.extend(painted_paths(&flat));
+            }
+        }
+        assert_eq!(expected.len(), 2);
+        assert_ne!(expected[0].1, expected[1].1);
+
+        let undo = undo_len(&s);
+        s.execute(command, &json!({})).unwrap();
+        let outlined = node(&s, group);
+        assert_eq!(outlined.children().unwrap().len(), 2);
+        assert!(outlined.children().unwrap().iter().all(|child| child.extras().type_outlines && child.projection().is_none()));
+        assert_eq!(painted_paths(&outlined), expected, "{command} on {plane:?}");
+        assert_eq!(undo_len(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node(&s, group), before);
+        assert_eq!(s.doc().unwrap().selection.objects, [group]);
+    }
+}
+
+#[test]
+fn create_outlines_leaves_projected_type_with_live_geometry_intact() {
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "path.offsetPath", "params": {"offset": 4}})).unwrap();
+    let before = node(&s, id);
+    let undo = undo_len(&s);
+
+    let error = s.execute("type.createOutlines", &json!({})).unwrap_err();
+    assert!(error.to_string().contains("cannot preserve perspective"), "{error}");
+    assert_eq!(node(&s, id), before);
+    assert_eq!(undo_len(&s), undo);
+}
+
 #[test]
 fn type_in_perspective_in_a_group_with_a_geometry_effect_exports_projected() {
     let (mut s, rect) = persp_session();

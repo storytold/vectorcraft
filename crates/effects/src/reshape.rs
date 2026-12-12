@@ -1349,7 +1349,7 @@ fn as_art_opts(
     transform_items(&mut art, paint_doc);
     // Type and symbols in perspective: the art projected onto their plane.
     if let Some(h) = n.projection() {
-        project_leaves(&mut art, &h, paint_doc);
+        project_outlined_art(&mut art, &h, paint_doc);
     }
     // The art is a group with `n`'s id (for an image without fills or strokes that paint, a clip
     // group).
@@ -1547,15 +1547,15 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
     Some(art)
 }
 
-/// Map every path under `art` (and its gradients), and every path in the art of the linked opacity
+/// Map every path in the flat, document-space `art` (and its gradients), and every path in the art of the linked opacity
 /// masks of the objects under it, through the projective map `h`, curves split finely enough to
 /// follow it. The type and live objects in the art of those masks are outlined and evaluated
 /// first ([`outlined_members`], with the symbols of `doc`).
-fn project_leaves(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>) {
+pub fn project_outlined_art(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>) {
     project_art(art, h, doc, false);
 }
 
-/// [`project_leaves`], the linked opacity mask of `art` itself included when `own`.
+/// [`project_outlined_art`], the linked opacity mask of `art` itself included when `own`.
 fn project_art(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, own: bool) {
     project_paths(art, h);
     each_linked_mask_mut(art, own, 0, &mut |m| {
@@ -1567,7 +1567,7 @@ fn project_art(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document
 }
 
 /// The art of the linked opacity masks of the images under `art` (`art` itself, and in groups and
-/// layers, as [`project_images`] reaches them) projected through `h` as [`project_leaves`]
+/// layers, as [`project_images`] reaches them) projected through `h` as [`project_outlined_art`]
 /// projects art, the linked mask of that art's own root included, so that each mask stays on the
 /// object it masks. Unlinked masks stay where they are.
 fn project_image_masks(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>) {
@@ -1597,7 +1597,7 @@ fn outlined_mask_art(doc: Option<&Document>, art: &Node) -> Node {
     }
 }
 
-/// The paths of [`project_leaves`] outside the art of masks.
+/// The paths of [`project_outlined_art`] outside the art of masks.
 fn project_paths(art: &mut Node, h: &craft_geom::Homography) {
     let f = |p: craft_geom::Point| h.apply(p).unwrap_or(p);
     let piece = art.geometric_bounds().map_or(1.0, |b| (b.width().max(b.height()) / 64.0).max(0.25));
