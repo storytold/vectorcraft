@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hasher};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 // PLAN: assumed the framework paths below (craft::text::ui re-exports, craft_ui widgets and runtime, craft::font_manager).
 use craft::behavior::EditEvent;
@@ -35,6 +35,7 @@ use vectorcraft_doc::setup::{LANGUAGES, char_language_name};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind, SymbolPart, TextKind};
 use vectorcraft_engine::DocState;
+use vectorcraft_engine::cmd::clipboard::Clipboard;
 use vectorcraft_tools::{Mods, ToolKey};
 
 // PLAN: assumed crate::edits::{apply_edits, apply_event, EditPath} (wg.A16, widgets-w13).
@@ -879,11 +880,6 @@ fn try_end_typing(app: &mut VectorcraftApp) -> Result<(), String> {
     Ok(())
 }
 
-/// Plain text of the last text copied inside the Type tool (paste from the native menu, which
-/// can't read the system clipboard).
-static CLIP: Mutex<String> = Mutex::new(String::new());
-static CLIP_RUNS: Mutex<Option<Value>> = Mutex::new(None);
-
 /// Copy the Type tool's selected text (with `cut`, for a Cut, whose caller then deletes it).
 pub(crate) fn text_copy(app: &mut VectorcraftApp, cut: bool) -> bool {
     let Some((id, a, b)) = text_editing(app) else { return false };
@@ -893,32 +889,16 @@ pub(crate) fn text_copy(app: &mut VectorcraftApp, cut: bool) -> bool {
         return false;
     }
     // After Select All in threaded text: the whole story.
-    let range = if story.is_some() { json!({"id": id.0, "story": true}) } else { json!({"id": id.0, "start": a, "end": b}) };
-    let Ok(r) = app.session.execute("text.getRange", &range) else { return false };
-    let runs = r["runs"].clone();
-    app.session.set_tool_option("copy", &runs);
-    *CLIP_RUNS.lock().unwrap_or_else(|e| e.into_inner()) = Some(runs.clone());
-    let text = r["text"].as_str().unwrap_or("").to_string();
-    *CLIP.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
-    if let Ok(parsed_runs) = serde_json::from_value::<Vec<vectorcraft_doc::TextRun>>(runs)
-        && !parsed_runs.is_empty()
-    {
-        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", vectorcraft_doc::CharStyle::default());
-        t.runs = parsed_runs;
-        let node = vectorcraft_doc::Node::new(vectorcraft_doc::NodeId(1), vectorcraft_doc::NodeKind::Text(Box::new(t)));
-        let Ok(st) = app.session.doc() else { return false };
-        let clip = vectorcraft_engine::cmd::clipboard::Clipboard::from_node(st, node);
-        app.session.clipboard = clip;
-        // The desktop clipboard must own the same styled art as the internal clipboard. An egui
-        // plain-text copy would replace its formats, so let the publisher provide both text and
-        // rich art. Paste on the canvas can then keep the runs after Type editing ends.
-        if app.clipboard.readable_any_time() {
-            app.publish_clipboard(cut);
-            return true;
-        }
-    }
-    if let Some(ctx) = app.ui_ctx.clone() {
-        ctx.copy_text(text);
+    let range = story.is_none().then_some(a..b);
+    let Some(clip) = app.session.active().and_then(|st| Clipboard::of_type(st, id, range)) else { return false };
+    app.session.clipboard = clip;
+    // The desktop clipboard must own the same styled art as the internal clipboard. An egui
+    // plain-text copy would replace its formats, so let the publisher provide both text and
+    // rich art. Paste on the canvas can then keep the formatting after Type editing ends.
+    if app.clipboard.readable_any_time() {
+        app.publish_clipboard(cut);
+    } else if let Some(ctx) = app.ui_ctx.clone() {
+        ctx.copy_text(app.session.clipboard.text().unwrap_or_default());
     }
     true
 }
@@ -934,29 +914,22 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
     let s = match s {
         Some(text) => text,
         None if app.clipboard.readable_any_time() => app.written_clipboard_text().unwrap_or_default(),
-        None => CLIP.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        // The native menu can't read the system clipboard.
+        None => app.session.clipboard.text().unwrap_or_default(),
     };
     if !s.is_empty() {
-        let internal = app.type_paste_has_our_clipboard();
-        let mut styled = false;
-        if !plain
-            && internal
-            && let Some(runs) = CLIP_RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone()
-        {
-            let clip_text: String =
-                serde_json::from_value::<Vec<vectorcraft_doc::TextRun>>(runs.clone()).unwrap_or_default().into_iter().map(|r| r.text).collect();
-            if clip_text == s {
-                app.session.set_tool_option("copy", &runs);
-                styled = true;
-            }
-        }
-        if !styled {
-            app.session.set_tool_option("copy", &json!([]));
+        // What the Type tool copied last, while the clipboard still holds it.
+        let copied = if !plain && app.type_paste_has_our_clipboard() { app.session.clipboard.type_range.clone() } else { None };
+        // A clipboard may give line breaks back as CR LF.
+        if let Some(f) = copied.filter(|f| f.text() == s.replace("\r\n", "\n")) {
+            app.session.set_tool_option("copy", &json!(*f));
         }
         let v = app.view_info();
         if let Err(e) = app.session.tool_text(&s, v) {
             app.status(e.to_string());
         }
+        // Only this paste takes the copied formatting: typing the same text does not.
+        app.session.set_tool_option("copy", &json!([]));
     }
 }
 

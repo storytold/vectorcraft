@@ -505,6 +505,84 @@ fn replace_range_takes_replaced_style_and_normalizes() {
     assert_eq!(runs[0].style.size, 12.0);
 }
 
+/// Type with `text`, its paragraphs' left indents counting up from `first`.
+fn indented(text: &str, first: f64) -> TextObject {
+    let mut t = TextObject::point(Point::ZERO, text, CharStyle::default());
+    let styles = (0..t.paragraph_count()).map(|i| vectorcraft_doc::ParaStyle { left_indent: first + i as f64, ..Default::default() }).collect();
+    t.set_paragraph_styles(styles);
+    t
+}
+
+#[test]
+fn a_pasted_paragraph_keeps_its_attributes_unless_it_joins_text() {
+    let copied = edit::copy_range(&indented("one\ntwo\nthree", 10.0), 0, 13);
+    // The target's text, the bytes replaced, does its last paragraph go on in the next frame, and
+    // the indents then.
+    for (text, at, continues, want) in [
+        ("", 0..0, false, vec![10.0, 11.0, 12.0]),
+        ("", 0..0, true, vec![10.0, 11.0, 1.0]),
+        ("old", 0..3, false, vec![10.0, 11.0, 12.0]),
+        ("old", 3..3, false, vec![1.0, 11.0, 12.0]),
+        ("old", 0..0, false, vec![10.0, 11.0, 1.0]),
+        ("old", 1..2, false, vec![1.0, 11.0, 1.0]),
+        ("a\nb\nc", 0..4, false, vec![10.0, 11.0, 3.0]),
+        ("a\nb\nc", 1..4, false, vec![1.0, 11.0, 3.0]),
+        ("a\n\nb", 2..2, false, vec![1.0, 10.0, 11.0, 12.0, 3.0]),
+    ] {
+        let mut t = indented(text, 1.0);
+        edit::paste_range(&mut t, at.start, at.end, &copied, continues);
+        let got: Vec<f64> = t.paragraph_styles().iter().map(|p| p.left_indent).collect();
+        assert_eq!(got, want, "{text:?} {at:?} {continues}");
+    }
+    // A word keeps its paragraph's attributes only where no other text is in the paragraph.
+    let word = edit::copy_range(&indented("one\ntwo", 10.0), 4, 6);
+    assert_eq!(word.paras.len(), 1);
+    for (text, at, want) in [("ab", 1..1, 1.0), ("ab", 2..2, 1.0), ("", 0..0, 11.0), ("a\nbc", 0..2, 2.0), ("a\nbc", 1..2, 1.0)] {
+        let mut t = indented(text, 1.0);
+        edit::paste_range(&mut t, at.start, at.end, &word, false);
+        assert_eq!(t.para.left_indent, want, "{text:?} at {at:?}");
+    }
+    // The paragraph after a copied line end is not copied with it.
+    let line = edit::copy_range(&indented("one\ntwo", 10.0), 0, 4);
+    let mut t = indented("", 1.0);
+    edit::paste_range(&mut t, 0, 0, &line, false);
+    assert_eq!(t.paragraph_styles().iter().map(|p| p.left_indent).collect::<Vec<_>>(), [10.0, 1.0]);
+}
+
+#[test]
+fn copied_ruby_goes_where_its_text_is_pasted() {
+    let mut source = TextObject::point(Point::ZERO, "x漢字y", CharStyle::default());
+    source.ruby = vec![vectorcraft_doc::RubySpan::new(1, 7, "かんじ")];
+    assert!(edit::copy_range(&source, 4, 8).ruby.is_empty(), "part of the base text takes no reading");
+    let copied = edit::copy_range(&source, 1, 7);
+    let mut t = TextObject::point(Point::ZERO, "abcd", CharStyle::default());
+    t.ruby = vec![
+        vectorcraft_doc::RubySpan::new(0, 1, "before"),
+        vectorcraft_doc::RubySpan::new(1, 3, "over"),
+        vectorcraft_doc::RubySpan::new(3, 4, "after"),
+    ];
+    edit::paste_range(&mut t, 1, 3, &copied, false);
+    assert_eq!(t.plain_text(), "a漢字d");
+    let ruby: Vec<_> = t.ruby.iter().map(|r| (r.start, r.end, r.text.as_str())).collect();
+    assert_eq!(ruby, [(0, 1, "before"), (1, 7, "かんじ"), (7, 8, "after")]);
+}
+
+#[test]
+fn copies_of_a_storys_frames_join_into_one() {
+    let mut all = vectorcraft_doc::TypeFragment::default();
+    // "two" goes on in the second frame; the third starts a paragraph.
+    for (text, first) in [("", 1.0), ("one\ntw", 10.0), ("o\n", 20.0), ("three", 30.0)] {
+        let mut t = indented(text, first);
+        if text == "three" {
+            t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 5, "3")];
+        }
+        all.append(edit::copy_range(&t, 0, usize::MAX));
+    }
+    assert_eq!(all.text(), "one\ntwo\nthree");
+    assert_eq!(all.paras.iter().map(|p| p.left_indent).collect::<Vec<_>>(), [10.0, 11.0, 30.0]);
+    assert_eq!((all.ruby[0].start, all.ruby[0].end), (8, 13));
+}
+
 /// #2119: deleting all of the text with no runs to insert (Backspace over a full selection, an IME
 /// clearing its marked text) keeps the first replaced character's style, not the default one.
 #[test]
@@ -2152,4 +2230,17 @@ fn glyph_forms_draw_the_fonts_east_asian_forms() {
     let ids: Vec<u32> = layout(db(), &t).glyphs.iter().map(|g| g.gid).collect();
     let (plain, traditional) = (gids("亜", GlyphForm::Default), gids("亜", GlyphForm::Traditional));
     assert_eq!(ids, [plain[0], traditional[0], plain[0]]);
+}
+
+/// Ruby moves by the actual replacement length when endpoints split UTF-8 characters.
+#[test]
+fn replace_text_normalizes_offsets_before_moving_ruby() {
+    for (start, end) in [(0, 0), (1, 1), (2, 1), (99, 99)] {
+        let mut t = TextObject::point(Point::ZERO, "漢字", CharStyle::default());
+        t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 3, "kan")];
+        edit::replace_text(&mut t, start, end, "\n", None);
+        assert_eq!(t.plain_text(), if start == 99 { "漢字\n" } else { "\n漢字" });
+        let ruby = &t.ruby[0];
+        assert_eq!(&t.plain_text()[ruby.start..ruby.end], "漢");
+    }
 }

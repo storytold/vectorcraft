@@ -1,0 +1,107 @@
+use serde::{Deserialize, Serialize};
+
+use super::{ParaStyle, RubySpan, TextObject, TextRun, TextStyleScale};
+
+/// A copied range of type: its styled runs with the paragraph attributes and the ruby they had.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TypeFragment {
+    pub runs: Vec<TextRun>,
+    /// The attributes of each paragraph the runs' text has, one per paragraph; empty for runs
+    /// copied without any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paras: Vec<ParaStyle>,
+    /// The ruby over the text, in bytes of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ruby: Vec<RubySpan>,
+}
+
+impl TypeFragment {
+    pub fn text(&self) -> String {
+        self.runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    /// Add `next`, the range copied from the next frame of the same threaded story. When the text
+    /// so far does not end its paragraph, that paragraph goes on in `next`'s first one and keeps
+    /// its own attributes.
+    pub fn append(&mut self, next: Self) {
+        let len: usize = self.runs.iter().map(|r| r.text.len()).sum();
+        let starts_paragraph = self.runs.iter().rev().find(|r| !r.text.is_empty()).is_none_or(|r| r.text.ends_with('\n'));
+        if starts_paragraph {
+            self.paras.pop();
+            self.paras.extend(next.paras);
+        } else {
+            self.paras.extend(next.paras.into_iter().skip(1));
+        }
+        self.ruby.extend(next.ruby.into_iter().map(|r| RubySpan { start: r.start + len, end: r.end + len, ..r }));
+        self.runs.extend(next.runs);
+    }
+
+    /// The fragment with its sizes, strokes, indents, spacing and tab stops multiplied by `scale`;
+    /// `None` when a size can't be represented. `vertical`: the lines run top to bottom.
+    fn scaled(mut self, scale: TextStyleScale, vertical: bool) -> Option<Self> {
+        if scale == (TextStyleScale { points: 1.0, horizontal: 1.0 }) {
+            return Some(self);
+        }
+        // Remove ordinary rounding noise only when it is negligible relative to the dimension.
+        let near = |v: f64| {
+            let rounded = if v.abs() < 1e9 { (v * 1e6).round() / 1e6 } else { v };
+            if (rounded - v).abs() <= v.abs() * 1e-9 { rounded } else { v }
+        };
+        for run in &mut self.runs {
+            let mut st = TextObject::scaled_char_style(&run.style, scale)?;
+            st.stroke_width = near(st.stroke_width * scale.points);
+            if let Some(d) = &mut st.stroke_dash {
+                d.scale(scale.points);
+            }
+            st.leading = st.leading.map(near);
+            for v in [&mut st.size, &mut st.baseline_shift, &mut st.tcy_up_down, &mut st.tcy_left_right, &mut st.warichu_gap, &mut st.h_scale] {
+                *v = near(*v);
+            }
+            run.style = st;
+            if let Some(inline) = &mut run.inline {
+                inline.baseline_shift = near(inline.baseline_shift * scale.points);
+            }
+        }
+        let across = scale.points * scale.horizontal;
+        let (along, between) = if vertical { (scale.points, across) } else { (across, scale.points) };
+        for para in &mut self.paras {
+            for v in [&mut para.left_indent, &mut para.right_indent, &mut para.first_line_indent, &mut para.hyphenation.zone] {
+                *v = near(*v * along);
+            }
+            for v in [&mut para.space_before, &mut para.space_after] {
+                *v = near(*v * between);
+            }
+            for tab in &mut para.tabs {
+                tab.position = near(tab.position * along);
+            }
+        }
+        Some(self)
+    }
+}
+
+impl TextObject {
+    /// `f`, copied from this object, at the size it has in the document: the object's scale is
+    /// taken into it. As stored when the object's transform is collapsed.
+    pub fn fragment_to_document(&self, f: TypeFragment) -> TypeFragment {
+        self.style_scale().and_then(|s| f.clone().scaled(s, self.vertical)).unwrap_or(f)
+    }
+
+    /// `f`, at its size in the document, as this object stores it: it then shows at that size
+    /// through the object's scale.
+    pub fn fragment_from_document(&self, f: TypeFragment) -> TypeFragment {
+        let mut f = self
+            .style_scale()
+            .map(|s| TextStyleScale { points: 1.0 / s.points, horizontal: 1.0 / s.horizontal })
+            .and_then(|s| f.clone().scaled(s, self.vertical))
+            .unwrap_or(f);
+        // Clipboard distances are in document units. Only destination-local values have the
+        // storage limits, including an identity-scaled destination.
+        for run in &mut f.runs {
+            run.style.keep_dimensions_in_range();
+        }
+        for para in &mut f.paras {
+            para.keep_spacing_in_range();
+        }
+        f
+    }
+}
