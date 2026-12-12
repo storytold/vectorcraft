@@ -1183,7 +1183,8 @@ pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcra
 /// keeps the numbers. `boards`: as [`paste_mismatches`]. Unless `same_doc` (the objects go back
 /// into the document they were copied from), a CMYK `d` then takes their RGB colors in CMYK through
 /// its own color settings ([`super::paint::stored_color`]), as a paint command stores an RGB color
-/// there; Gray, Lab, CMYK and spot definitions in Lab keep their models.
+/// there, whatever `choice` kept or converted and also without source profiles; Gray, Lab, CMYK
+/// and spot definitions in Lab keep their models. The mismatch lines report the profile step only.
 /// → the converted clipboard (`None` when nothing converts; its resources paste as another
 /// document's) and a line for each mismatched model (`{model, clipboard, document, choice}`).
 pub(crate) fn paste_profiles(

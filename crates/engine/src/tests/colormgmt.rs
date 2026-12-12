@@ -280,21 +280,26 @@ fn rgb_cmyk_converts_an_rgb_spot_definition() {
     assert!(plates["plates"].as_array().unwrap().iter().any(|p| p["name"] == "Spot RGB" && p["spot"] == true), "{plates}");
 }
 
-/// The fill color of the first leaf object in the subtree of `id`, the object a paste or place
-/// reply names.
-fn leaf_fill(s: &Session, id: &Value) -> Color {
+/// The fill of the first leaf object in the subtree of `id`, the object a paste or place reply
+/// names.
+fn leaf_fill_paint(s: &Session, id: &Value) -> Paint {
     let id = NodeId(id.as_u64().unwrap());
     let mut out = None;
     s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
         if out.is_none() && n.children().is_none() {
-            out = n.appearance.fill_paint().color();
+            out = Some(n.appearance.fill_paint());
         }
     });
     out.unwrap()
 }
 
-/// Paste and a drop from an RGB document into a document in CMYK mode bring RGB colors in as CMYK,
-/// as Document Color Mode converts them: a plain fill, each gradient stop, a global swatch and
+/// The color of [`leaf_fill_paint`].
+fn leaf_fill(s: &Session, id: &Value) -> Color {
+    leaf_fill_paint(s, id).color().unwrap()
+}
+
+/// Paste, Paste in Front, Paste on All Artboards and a drop from an RGB document into a document
+/// in CMYK mode bring RGB colors in as CMYK, as Document Color Mode converts them: a plain fill, each gradient stop, a global swatch and
 /// a tint of it (both linked to the converted swatch). A spot color defined in Lab keeps its Lab
 /// definition.
 #[test]
@@ -312,6 +317,10 @@ fn paste_into_a_cmyk_document_converts_rgb_colors() {
     s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
     let r = s.execute("edit.paste", &json!({})).unwrap();
     assert_eq!(leaf_fill(&s, &r["ids"][0]), to_cmyk(old_plain));
+    for cmd in ["edit.pasteInFront", "edit.pasteOnAllArtboards"] {
+        let r = s.execute(cmd, &json!({})).unwrap();
+        assert_eq!(leaf_fill(&s, &r["ids"][0]), to_cmyk(old_plain), "{cmd}");
+    }
     let drop = |s: &mut Session, id: NodeId| {
         let r = s.execute("edit.dropSelection", &json!({"sourceDocument": source, "ids": [id.0], "grab": [5, 5], "at": [50, 50]})).unwrap();
         NodeId(r["ids"][0].as_u64().unwrap())
@@ -364,6 +373,10 @@ fn swatch_conflicts_compare_the_cmyk_colors_a_paste_brings() {
     s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
     s.execute("swatch.new", &json!({"name": "Shared", "color": to_cmyk(old_shared), "global": true})).unwrap();
     assert_eq!(s.execute("clipboard.conflicts", &json!({})).unwrap()["swatches"], json!([]));
+    // The paste agrees: the object links to the document's swatch, and nothing comes in renamed.
+    let r = s.execute("edit.paste", &json!({"swatchConflict": "add"})).unwrap();
+    assert_eq!(r["renamed"], json!([]), "{r}");
+    assert_eq!(leaf_fill_paint(&s, &r["ids"][0]), Paint::Solid { color: to_cmyk(old_shared), swatch: Some("Shared".into()), tint: 1.0 });
     // A swatch of that name with another color still conflicts.
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
