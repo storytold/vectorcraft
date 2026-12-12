@@ -255,7 +255,15 @@ fn a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(app: &mut
     let path = "/tmp/background.vectorcraft".to_string();
     let file = fileio::read_for_open_asking("background.vectorcraft", tagged, Some(path.clone()), &json!({}), false, false, true).unwrap();
     assert!(file.read_left());
-    let r = open_or_ask(app, file, Some(path.clone()), OpenRead::Background { hidden: false }).unwrap();
+    let before = std::mem::replace(&mut app.session.prefs.pdf_text_as, "text".into());
+    let r = open_or_ask_then(
+        app,
+        file,
+        Some(path.clone()),
+        OpenRead::Background { hidden: false },
+        Some(Box::new(|app| app.session.prefs.pdf_text_as = "outlines".into())),
+    )
+    .unwrap();
     assert_eq!(r, json!({ "dialog": OPEN_KIND, "queued": true }));
     app.run("edit.colorSettings", json!({"askMismatchOpen": false})).unwrap();
     let id = open_id::<ProfileMismatchDialog>(app);
@@ -265,11 +273,14 @@ fn a_background_open_whose_question_is_gone_finishes_off_the_ui_thread(app: &mut
         assert_eq!(app.opening.pending.len(), 1, "read off the UI thread");
         assert!(crate::opening::any_shown(app));
         assert_eq!(app.session.documents().len(), docs, "not open before its read is done");
+        assert_eq!(app.session.prefs.pdf_text_as, "text", "the queued completion still waits");
         crate::opening::tests::open_ready(app);
+        assert_eq!(app.session.prefs.pdf_text_as, "outlines", "the queued completion runs after opening");
     });
     assert_eq!(app.session.documents().len(), docs + 1);
     assert_eq!(app.ui.recent_files.first(), Some(&path));
     app.run("edit.colorSettings", json!({"askMismatchOpen": true})).unwrap();
+    app.session.prefs.pdf_text_as = before;
 }
 
 /// A profile question deferred behind progress holds the next file until its answer is

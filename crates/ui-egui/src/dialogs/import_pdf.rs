@@ -734,8 +734,13 @@ fn keep_text_as(app: &mut VectorcraftApp, text_as: TextAs) {
     }
 }
 
-/// OK: open the pages or place the page the held values name.
+/// OK: open the pages or place the page the held values name. Opening keeps the Text choice only
+/// after the document opens, including any profile question and remaining background read.
 fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
+    // Asked only for the password, the dialog showed no Text choice to keep; the choice for a `.ai`
+    // or `.ait` file, or a PDF with an editor's copy of its art, is not kept for PDFs, and neither
+    // is one the user didn't pick (a place's `textAs`, or the preference it started from).
+    let keeps = !s.places_linked() && !s.password_only && s.pdf && s.text_as_picked;
     let r = if let Some(place) = &s.place {
         let mut p = with_file(place, s.path.as_deref(), &s.name, &s.file);
         // Asked only for the password: a `page` and `crop` given with the file stand.
@@ -768,19 +773,21 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if s.links_on() {
             p["linkPages"] = json!(true);
         }
+        let text_as = s.text_as;
+        let then = move |app: &mut VectorcraftApp| {
+            if keeps {
+                keep_text_as(app, text_as);
+            }
+        };
         if crate::opening::available()
             && let Some(path) = s.path.as_deref()
         {
-            crate::opening::start_with_visibility(app, path, s.file.bytes.clone(), p, s.open_in_background);
-            Ok(())
-        } else {
-            io::open_document(app, &s.name, &s.file.bytes, s.path.clone(), &p).map(|_| ())
+            crate::opening::start_then(app, path, s.file.bytes.clone(), p, s.open_in_background, then);
+            return Ok(());
         }
+        return io::open_document_then(app, &s.name, &s.file.bytes, s.path.clone(), &p, Some(Box::new(then))).map(|_| ());
     };
-    // Asked only for the password, the dialog showed no Text choice to keep; the choice for a `.ai`
-    // or `.ait` file, or a PDF with an editor's copy of its art, is not kept for PDFs, and neither
-    // is one the user didn't pick (a place's `textAs`, or the preference it started from).
-    if r.is_ok() && !s.places_linked() && !s.password_only && s.pdf && s.text_as_picked {
+    if r.is_ok() && keeps {
         keep_text_as(app, s.text_as);
     }
     r
