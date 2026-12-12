@@ -784,6 +784,65 @@ fn action_replay_keeps_stroke_settings_and_gradient_points_on_the_frame() {
 }
 
 #[test]
+fn an_action_replays_a_single_frame_gradient_stop_without_an_edge_pick() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let linear = json!({"stroke": false, "kind": "linear"});
+    s.execute("paint.editGradient", &linear).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"stroke": false, "stop": {"index": 0, "color": "#00ff00"}})).unwrap();
+    let entries = s.journal_for_action(start);
+    let (cmd, params) = entries.iter().find(|(cmd, _)| cmd == "paint.editGradient").unwrap();
+    assert_eq!(params["areaFrame"], true);
+
+    let mut other = session();
+    let target = area(&mut other, 40.0, 40.0, 160.0, 100.0, "Other area text");
+    let before = text(&other, target).runs;
+    sel(&mut other, &[target]);
+    other.execute("paint.setFill", &json!({"color": "#ff0000", "areaFrame": true})).unwrap();
+    let mut linear = linear;
+    linear["areaFrame"] = json!(true);
+    other.execute("paint.editGradient", &linear).unwrap();
+    assert_eq!(other.selected_area_frame_for_paint(), None);
+    other.replay(cmd, params).unwrap();
+    let fill = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().area_frame_art().unwrap().appearance.fill_paint();
+    let final_frame = fill(&other, target);
+    assert_eq!(final_frame, fill(&s, id));
+    assert_eq!(text(&other, target).runs, before);
+
+    let mut bad = params.clone();
+    bad["angle"] = json!(45);
+    assert!(other.replay(cmd, &bad).unwrap_err().to_string().contains("cannot be combined"));
+    assert_eq!(fill(&other, target), final_frame);
+}
+
+#[test]
+fn a_translucent_area_frame_uses_its_default_style_to_blend_with_the_backdrop() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 235, "height": 170})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ffff"})).unwrap();
+
+    let style = id_of(&s.execute("shape.rectangle", &json!({"x": 300, "y": 0, "width": 60, "height": 60})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let fill_row = s.doc().unwrap().doc.node(style).unwrap().appearance.items.iter().position(|i| i.is_fill()).unwrap();
+    s.execute("transparency.set", &json!({"item": fill_row, "blend": "multiply"})).unwrap();
+    s.execute("graphicStyle.redefine", &json!({"name": "Default Graphic Style", "id": style.0})).unwrap();
+
+    let id = pick_painted_frame(&mut s);
+    let runs = text(&s, id).runs;
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(text(&s, id).runs, runs);
+    s.execute("transparency.set", &json!({"item": null, "opacity": 50})).unwrap();
+    let sample = |s: &Session| {
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 240, 180, Affine::IDENTITY, &Default::default()).pixel(120, 100)
+    };
+    let blended = sample(&s);
+    s.execute("transparency.set", &json!({"item": null, "isolate": true})).unwrap();
+    let isolated = sample(&s);
+    assert!(blended[0] < isolated[0], "Multiply should darken against the cyan backdrop only without isolation: {blended:?} vs {isolated:?}");
+}
+
+#[test]
 fn a_frame_gradient_stop_does_not_follow_the_character_gradient() {
     let mut s = session();
     let id = pick_painted_frame(&mut s);

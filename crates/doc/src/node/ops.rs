@@ -1087,7 +1087,10 @@ impl Node {
     pub fn blends_through_with(&self, inner: &mut dyn FnMut(&Arc<Node>) -> bool) -> bool {
         match self.children() {
             Some(ch) if !matches!(self.kind, NodeKind::Compound { .. }) => Self::children_blend(ch, inner),
-            _ => self.appearance.items.iter().any(|i| i.visible() && i.blend() != BlendMode::Normal),
+            _ => {
+                let blends = |look: &Appearance| look.items.iter().any(|i| i.visible() && i.blend() != BlendMode::Normal);
+                blends(&self.appearance) || self.extras().area_frame_appearance.as_deref().is_some_and(blends)
+            }
         }
     }
 

@@ -1072,7 +1072,9 @@ fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
     let Some(mut stop) = params.get("stop").cloned() else { return Ok(params) };
     edit_one_stop(&Paint::None, &stop, None, false)?;
     if params.as_object().is_some_and(|object| {
-        object.keys().any(|key| !["stop", "keepModel", "stroke", "item", "aligned", "ids", "id", "defaultsOnly", "target"].contains(&key.as_str()))
+        object.keys().any(|key| {
+            !["stop", "keepModel", "stroke", "item", "aligned", "ids", "id", "defaultsOnly", "target", "areaFrame"].contains(&key.as_str())
+        })
     }) {
         return Err("`stop` cannot be combined with other gradient edits".into());
     }
