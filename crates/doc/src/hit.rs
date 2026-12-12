@@ -88,6 +88,8 @@ pub struct HitOptions {
     /// [`Self::path_only`] and in outline. Clipping paths and guides are still hit on their
     /// outline only. [`hit_test`] and [`objects_at`] try every other object first.
     pub unfilled_interiors: bool,
+    /// Pass over locked layers and their contents when sampling visible art.
+    pub skip_locked_layers: bool,
 }
 
 impl Default for HitOptions {
@@ -102,8 +104,15 @@ impl Default for HitOptions {
             area_type_interior: false,
             ignore_layer_preview: false,
             unfilled_interiors: false,
+            skip_locked_layers: false,
             scope: None,
         }
+    }
+}
+
+impl HitOptions {
+    fn skips_locked_layer(self, node: &Node) -> bool {
+        self.skip_locked_layers && node.locked && node.is_layer()
     }
 }
 
@@ -1150,7 +1159,7 @@ fn hit_test_walk(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId
     }
     let mut chain = Vec::new();
     for layer in doc.layers.iter().rev() {
-        if !layer.visible || editable_only && (layer.locked || layer.is_template()) {
+        if !layer.visible || opt.skips_locked_layer(layer) || editable_only && (layer.locked || layer.is_template()) {
             continue;
         }
         // Pattern editing mode: only the tile art is editable.
@@ -1385,8 +1394,8 @@ fn may_reach(parent: &Node, i: usize, c: &Node, opt: HitOptions, editable_only: 
     if shaper_hides(parent, i, opt.scope) {
         return false;
     }
-    // Read-only samples can read locked/template art; hidden art never participates.
-    if !c.visible || editable_only && (c.locked || c.is_template()) {
+    // Read-only samples include locked and template art unless the caller skips locked layers.
+    if !c.visible || opt.skips_locked_layer(c) || editable_only && (c.locked || c.is_template()) {
         return false;
     }
     // A ruler guide is picked by the guide commands, never by an object hit test.

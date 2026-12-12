@@ -1786,6 +1786,7 @@ const SELECTING: HitOptions = HitOptions {
     area_type_interior: false,
     ignore_layer_preview: false,
     unfilled_interiors: false,
+    skip_locked_layers: false,
     scope: None,
 };
 
