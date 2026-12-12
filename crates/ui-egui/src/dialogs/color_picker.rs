@@ -440,7 +440,16 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
     }
     // A color the opener gave is written also when it is left as it is.
     let unchanged = if p.get("color").is_some() { Unchanged::Write } else { unchanged };
-    app.color_dialogs.pickers.push(Open { id, target, start, unchanged, start_model: None, preview: LivePreview::default(), view: Vec::new(), row: None });
+    app.color_dialogs.pickers.push(Open {
+        id,
+        target,
+        start,
+        unchanged,
+        start_model: None,
+        preview: LivePreview::default(),
+        view: Vec::new(),
+        row: None,
+    });
     Ok(Value::Null)
 }
 

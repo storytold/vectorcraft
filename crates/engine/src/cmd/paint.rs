@@ -670,18 +670,6 @@ impl DocState {
     /// (`points`, see [`Session::fill_mesh_points`]): a mesh among them counts with the colors of
     /// its picked points instead of its fill.
     fn proxy_mixed_with(&self, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -> (bool, bool) {
-        self.paints_differ(item, points, None, same_in_proxy)
-    }
-
-    /// [`DocState::proxy_mixed_with`], comparing against `shown` when given, else the first target.
-    /// `same` tells which paints do not differ.
-    fn paints_differ(
-        &self,
-        item: Option<usize>,
-        points: &[(NodeId, Vec<usize>)],
-        shown: Option<&(Paint, Paint)>,
-        same: fn(&Paint, &Paint) -> bool,
-    ) -> (bool, bool) {
         if self.selection.is_empty() {
             return (false, false);
         }
@@ -719,9 +707,8 @@ impl DocState {
                 c if c.is_empty() => vec![proxy_paint(n, stroke, item)],
                 c => c.into_iter().map(Paint::solid).collect(),
             });
-            let first = shown.map(|(fill, line)| if stroke { line.clone() } else { fill.clone() }).or_else(|| paints.next());
-            let Some(p0) = first else { return false };
-            paints.any(|p| !same(&p0, &p))
+            let Some(p0) = paints.next() else { return false };
+            paints.any(|p| !same_in_proxy(&p0, &p))
         };
         (differ(false), differ(true))
     }
@@ -794,9 +781,9 @@ impl Session {
     }
 
     /// Whether the fill proxy (the stroke proxy, with `stroke`) shows the paint of everything that a
-    /// fill (stroke) command naming no objects would paint: the selected objects have one paint,
-    /// swatch link and tint included, no characters are selected with the Type tool, and each
-    /// selected type object or symbol part has one paint, since the proxy shows its first run's.
+    /// fill (stroke) command naming no objects would paint, swatch link and tint included. No
+    /// characters may be selected with the Type tool. When an edit targets characters rather than
+    /// an Appearance row, every run must match, since the proxy shows only the first run's paint.
     pub fn proxy_shows_all(&self, stroke: bool) -> bool {
         if self.tool_paints(stroke) {
             return true;
@@ -808,20 +795,26 @@ impl Session {
         if st.selection.symbol_part.is_some() {
             return st.selected_symbol_part().is_some_and(|n| runs_share_paint(&n, stroke));
         }
-        let (fills, strokes) = st.paints_differ(self.appearance_item(), &self.fill_mesh_points(), Some(&self.proxy_paints()), |a, b| a == b);
-        if if stroke { strokes } else { fills } {
-            return false;
-        }
-        // An active Appearance row stands for the rows equal to it, not for characters.
-        let first = st.selection.objects.first().and_then(|id| st.doc.node(*id));
-        if first.is_some_and(|n| n.appearance.item_of_kind(self.appearance_item(), !stroke).is_some()) {
-            return true;
-        }
-        let mut leaves = vec![];
-        for n in st.doc.nodes_in_order(st.selection.objects.iter().copied()) {
-            painted(n, true, stroke, &mut leaves);
-        }
-        leaves.iter().all(|n| runs_share_paint(n, stroke))
+        let cmd = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        let params = json!({});
+        let Ok(item) = item_target(self, &params, cmd) else { return false };
+        let item = item.of_kind(self, !stroke);
+        let Ok(selected) = item.targets_for(self, &params, !stroke) else { return false };
+        let ids = super::graph::paint_targets(&st.doc, &selected);
+        let (fill, line) = self.proxy_paints();
+        let shown = if stroke { line } else { fill };
+        let points = self.fill_mesh_points();
+        // Resolve aligned rows just as the paint command does. A text target without the row
+        // takes the paint on every character, even when the first selected object has that row.
+        ids.iter().zip(item.each_target(self, &ids)).all(|(id, target)| {
+            let (Some(n), Some(target)) = (st.doc.node(*id), target) else { return false };
+            let Ok(index) = target.resolve(&n.appearance, !stroke, cmd) else { return false };
+            if index.is_none() && !runs_share_paint(n, stroke) {
+                return false;
+            }
+            let colors = if !stroke && index.is_none() { picked_colors(n, &points) } else { vec![] };
+            if colors.is_empty() { proxy_paint(n, stroke, index) == shown } else { colors.into_iter().all(|c| Paint::solid(c) == shown) }
+        })
     }
 }
 

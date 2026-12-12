@@ -674,6 +674,88 @@ fn unchanged_picker_ok_compares_targets_with_the_shown_default() {
     }
 }
 
+/// Each target resolves the active row independently. Missing and wrong-kind rows paint all
+/// characters; an existing aligned row leaves differing characters alone. Both paint kinds also
+/// keep matching rows and runs without an undo step. Uses eight documents and two confirmations each.
+#[test]
+fn unchanged_picker_ok_resolves_each_text_appearance_row() {
+    use vectorcraft_doc::{AppearanceItem, FillLayer, NodeId, NodeKind, StrokeLayer};
+    for stroke in [false, true] {
+        for row in ["missing", "wrong kind", "aligned", "matching runs"] {
+            let (mut app, ctx) = app_with_ink(true);
+            let rect = app.session.doc().unwrap().selection.objects[0];
+            let text = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "AB"})).unwrap()["id"].as_u64().unwrap());
+            app.run("select.set", json!({"ids": [rect.0]})).unwrap();
+            app.run(if stroke { "appearance.addStroke" } else { "appearance.addFill" }, json!({})).unwrap();
+            let index =
+                app.session.doc().unwrap().doc.node(rect).unwrap().appearance.items.iter().rposition(|item| item.is_fill() != stroke).unwrap();
+            app.run("appearance.setActiveItem", json!({"index": index})).unwrap();
+            app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40})).unwrap();
+            let paint = paint_of(&app, stroke);
+            let stack = app.session.doc().unwrap().doc.node(rect).unwrap().appearance.clone();
+            let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+            let n = doc.node_mut(text).unwrap();
+            if row == "aligned" {
+                n.appearance = stack;
+                // An extra row shifts the matching row away from its index in the rectangle.
+                n.appearance.items.insert(
+                    0,
+                    if stroke {
+                        AppearanceItem::Fill(FillLayer::new(Paint::None))
+                    } else {
+                        AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0))
+                    },
+                );
+            } else {
+                n.appearance.items.clear();
+                if row == "wrong kind" {
+                    n.appearance.items.resize(
+                        index + 1,
+                        if stroke {
+                            AppearanceItem::Fill(FillLayer::new(Paint::None))
+                        } else {
+                            AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0))
+                        },
+                    );
+                }
+            }
+            let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+            let mut second = t.runs[0].clone();
+            t.runs[0].text = "A".into();
+            second.text = "B".into();
+            *if stroke { &mut t.runs[0].style.stroke } else { &mut t.runs[0].style.fill } = paint.clone();
+            *if stroke { &mut second.style.stroke } else { &mut second.style.fill } =
+                if row == "matching runs" { paint.clone() } else { Paint::solid(Color::BLACK) };
+            t.runs.push(second);
+            let original = t.runs.clone();
+            app.run("select.set", json!({"ids": [rect.0, text.0]})).unwrap();
+            app.run("appearance.setActiveItem", json!({"index": index})).unwrap();
+            let changes = row == "missing" || row == "wrong kind";
+            assert_eq!(app.session.proxy_shows_all(stroke), !changes, "{row}, stroke={stroke}");
+            let before = undo_len(&app);
+            for _ in 0..2 {
+                app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+                frame(&mut app, &ctx);
+                ok(&mut app, &ctx);
+                let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(text).unwrap().kind else { panic!("expected type") };
+                assert_eq!(t.runs.len(), original.len());
+                if changes {
+                    assert!(t.runs.iter().all(|r| (if stroke { &r.style.stroke } else { &r.style.fill }) == &paint));
+                } else {
+                    assert_eq!(t.runs, original, "row edits leave character paints alone");
+                }
+                assert_eq!(undo_len(&app), before + usize::from(changes));
+                assert!(app.session.proxy_shows_all(stroke));
+            }
+            if changes {
+                app.run("edit.undo", json!({})).unwrap();
+                let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(text).unwrap().kind else { panic!("expected type") };
+                assert_eq!(t.runs, original);
+            }
+        }
+    }
+}
+
 /// Synthetic two-run type in a dynamic symbol. The runs look alike but may differ in link or tint.
 fn symbol_type_picker(stroke: bool, second_tint: Option<f32>) -> (VectorcraftApp, egui::Context, vectorcraft_doc::NodeId) {
     use vectorcraft_doc::{NodeId, NodeKind};
