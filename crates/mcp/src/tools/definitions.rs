@@ -1,4 +1,4 @@
-use super::dispatch::{BRIEF, MAX_SIDE_WINDOW, MENU_FILTER, TRACE_VIEWS};
+use super::dispatch::{BRIEF, MAX_SIDE_WINDOW, MENU_FILTER, TRACE_VIEWS, VIEWPORT_WINDOW};
 use super::handlers::MAX_DIALOG_FIELDS;
 use super::{FORMATS, SAVE_FORMATS, Value, format, json, open_exts};
 
@@ -154,8 +154,14 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "ui_screenshot",
             "Capture the interface",
-            "Capture the connected desktop window as inline PNG; requires a running desktop app. The same call as screenshot with window:true. max_side scales the returned image down to at most that many pixels on its longer side (1..4096; default: the full capture).",
-            obj(json!({"max_side": {"type":"integer","minimum":1,"maximum":4096,"description":MAX_SIDE_WINDOW}}), &[]),
+            "Capture the connected desktop window as inline PNG; requires a running desktop app. The same call as screenshot with window:true. max_side scales the returned image down to at most that many pixels on its longer side (1..4096; default: the full capture). viewport picks the window: the main window (default), the Preferences window or a floating panel's window.",
+            obj(
+                json!({
+                    "max_side": {"type":"integer","minimum":1,"maximum":4096,"description":MAX_SIDE_WINDOW},
+                    "viewport": string(VIEWPORT_WINDOW),
+                }),
+                &[],
+            ),
             true,
         ),
         tool(
@@ -346,7 +352,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "screenshot",
             "Screenshot",
-            "Render the active artboard to PNG and return it as an image (optionally also saving it to `path`). With window:true (desktop app only) captures the whole app window instead, as ui_screenshot does; max_side then scales the returned image down (a file written to `path` keeps the full capture).",
+            "Render the active artboard to PNG and return it as an image (optionally also saving it to `path`). With window:true (desktop app only) captures the whole app window instead, as ui_screenshot does; max_side then scales the returned image down (a file written to `path` keeps the full capture), and viewport picks the Preferences window or a floating panel's window in place of the main window.",
             obj(
                 json!({
                     "path": string("Also write the PNG here"),
@@ -354,6 +360,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "artboard": {"type": "integer", "minimum": 0, "description": "Artboard index (default 0)"},
                     "window": {"type": "boolean", "description": "Capture the app window (desktop app only)"},
                     "max_side": {"type": "integer", "minimum": 1, "maximum": 4096, "description": MAX_SIDE_WINDOW},
+                    "viewport": string(VIEWPORT_WINDOW),
                     "traceViews": {"type": "boolean", "description": TRACE_VIEWS},
                 }),
                 &[],

@@ -4,8 +4,8 @@
 //! every object with a raster effect (any kind of object, or one of its fills or strokes) is
 //! accompanied by an image rendered with the document's raster effects settings (resolution, colour
 //! model, background, anti-aliasing, room around the art). Shadows and outer glows only add the
-//! effect: the image (with the object's own area knocked out) goes under the untouched vector
-//! object. Effects that change the object itself (inner glow, feather, Gaussian blur) replace it
+//! effect: the image (of the shadows and glows alone) goes under the untouched vector object.
+//! Effects that change the object itself (inner glow, feather, Gaussian blur) replace it
 //! with the image. An object whose only raster effect is a Rasterize of its own is replaced with
 //! the image Object › Rasterize makes with that effect's options. Expand Appearance makes its
 //! images with the same helpers.
@@ -152,8 +152,10 @@ pub(crate) fn clip_group(d: &mut Document, path: PathData, rule: FillRule, art: 
     Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true })
 }
 
-/// Render `nodes` alone over transparency: (premultiplied pixels, width, height).
-fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_alias: AntiAlias) -> vectorcraft_render::Rendered {
+/// Render `nodes` alone over transparency: (premultiplied pixels, width, height). With
+/// `shadows_only`, only the shadows and outer glows below their art
+/// ([`RenderOptions::shadows_only`]).
+fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_alias: AntiAlias, shadows_only: bool) -> vectorcraft_render::Rendered {
     struct RestoreLayers<'a> {
         doc: &'a mut Document,
         original: Vec<Arc<Node>>,
@@ -176,7 +178,8 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
     let mut r = vectorcraft_render::Renderer::new();
     r.threads = 0;
     // Art Optimized is supersampled, as in exports: shapes meeting edge to edge leave no seam.
-    r.render_region_with(scoped.doc, region, scale, &RenderOptions { skip_templates: true, anti_alias, supersample: true, ..Default::default() })
+    let opts = RenderOptions { skip_templates: true, anti_alias, supersample: true, shadows_only, ..Default::default() };
+    r.render_region_with(scoped.doc, region, scale, &opts)
 }
 
 /// The note for pixels drawn since [`vectorcraft_render::decode_failures`] stood at `failed`, when
@@ -198,7 +201,8 @@ fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> 
     // What it paints (its members' effects included), and how far its fills' and strokes' raster
     // effects reach beyond that.
     let b = vectorcraft_render::painted_bounds(d, whole)?;
-    let reach = whole.appearance.items.iter().map(|i| effects::outset(i.effects(), b)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
+    let rows = whole.appearance.items.iter().filter(|i| effects::draws_effects(whole, i));
+    let reach = rows.map(|i| effects::outset(i.effects(), b)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
     let b = b.inflate(reach, reach);
     // An area too large for f64 gives a zero scale and an image transform that is not finite.
     let area = b.width() * b.height();
@@ -216,21 +220,31 @@ fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> 
     Some((region, scale))
 }
 
-/// An embedded image (a new node of `out`, its pixels in `out.images`) of `whole` rendered alone
-/// with `out`'s resources at `scale` over all it paints (the reach of its own, its members' and its
-/// fills' and strokes' raster effects included). With `knockout`, the coverage of that art is knocked out
-/// of the image, which then only holds what the effects add around it (a shadow to go under the
-/// vector object). The document's raster effects settings add room around it and finish its pixels.
+/// What [`effect_image`]'s image holds.
+pub(crate) enum Holds<'a> {
+    /// All the object paints.
+    Everything,
+    /// Its shadows and outer glows alone, under its art too.
+    Shadows,
+    /// What the effects add around this art, the object without them: the coverage of the art is
+    /// knocked out.
+    Around(&'a Node),
+}
+
+/// An embedded image (a new node of `out`, its pixels in `out.images`) of what `holds` says of
+/// `whole`, rendered alone with `out`'s resources at `scale` over all it paints (the reach of its
+/// own, its members' and its fills' and strokes' raster effects included). The document's raster
+/// effects settings add room around it and finish its pixels.
 /// `None` when it paints nothing, when the area it covers overflows `f64` or the scale is not
 /// positive, or when its PNG can't be encoded.
-pub(crate) fn effect_image(out: &mut Document, whole: &Node, knockout: Option<&Node>, scale: f64) -> Option<Node> {
+pub(crate) fn effect_image(out: &mut Document, whole: &Node, holds: Holds, scale: f64) -> Option<Node> {
     let (region, scale) = effect_region(out, whole, scale)?;
     let look = out.raster_effects.clone();
     // Anti-alias off: hard edges (the effects themselves stay smooth).
     let anti_alias = if look.anti_alias { AntiAlias::Art } else { AntiAlias::None };
-    let mut img = render(out, vec![whole.clone()], region, scale, anti_alias);
-    if let Some(bare) = knockout {
-        let obj = render(out, vec![bare.clone()], region, scale, anti_alias);
+    let mut img = render(out, vec![whole.clone()], region, scale, anti_alias, matches!(holds, Holds::Shadows));
+    if let Holds::Around(bare) = holds {
+        let obj = render(out, vec![bare.clone()], region, scale, anti_alias, false);
         for (px, o) in img.pixels.as_chunks_mut::<4>().0.iter_mut().zip(obj.pixels.as_chunks::<4>().0) {
             let keep = 1.0 - o[3] as f32 / 255.0;
             for c in px.iter_mut() {
@@ -265,13 +279,35 @@ pub(crate) fn effect_image(out: &mut Document, whole: &Node, knockout: Option<&N
     Some(image)
 }
 
-/// The visible raster effects of `n`: its own and its fills' and strokes' (none on guides and
-/// clipping paths, which paint nothing).
+/// The raster effects `n` draws with: its own visible ones and those of its fills and strokes
+/// ([`effects::draws_effects`]: not a hidden one's). None on guides and clipping paths, which
+/// paint nothing.
 pub(crate) fn raster_fx(n: &Node) -> Vec<RasterFx> {
+    raster_fx_below(n, n.appearance.items.len())
+}
+
+/// [`raster_fx`] without those of the fills and strokes of `n` from `row` up.
+pub(crate) fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
     if matches!(n.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. }) {
         return vec![];
     }
-    std::iter::once(&n.appearance.effects).chain(n.appearance.items.iter().map(|i| i.effects())).flat_map(|e| effects::raster_effects(e)).collect()
+    let rows = n.appearance.items.iter().take(row).filter(|i| effects::draws_effects(n, i)).map(AppearanceItem::effects);
+    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects(e)).collect()
+}
+
+/// Remove the raster effects that [`raster_fx_below`] lists.
+pub(crate) fn strip_raster_below(n: &mut Node, row: usize) {
+    n.appearance.effects.retain(|e| !effects::is_raster(&e.id));
+    for it in n.appearance.items.iter_mut().take(row) {
+        it.effects_mut().retain(|e| !effects::is_raster(&e.id));
+    }
+}
+
+/// Remove the raster effects of the fills and strokes of `n` from `row` up.
+pub(crate) fn strip_raster_rows(n: &mut Node, row: usize) {
+    for it in n.appearance.items.iter_mut().skip(row) {
+        it.effects_mut().retain(|e| !effects::is_raster(&e.id));
+    }
 }
 
 /// Remove the raster effects of `n` (its own and its fills' and strokes') and, with `members`, of
@@ -337,12 +373,16 @@ pub(crate) fn raster_image(d: &mut Document, n: &Node, below: bool, members: boo
         return Some(image);
     }
     let whole = effect_art(n, below, members);
-    let bare = below.then(|| {
-        let mut b = whole.clone();
-        strip_raster(&mut b, false);
-        b
-    });
-    effect_image(d, &whole, bare.as_ref(), image_scale(d, n))
+    let scale = image_scale(d, n);
+    if !below {
+        return effect_image(d, &whole, Holds::Everything, scale);
+    }
+    if vectorcraft_render::casts_alone(&whole, split_at(&whole)) {
+        return effect_image(d, &whole, Holds::Shadows, scale);
+    }
+    let mut bare = whole.clone();
+    strip_raster(&mut bare, false);
+    effect_image(d, &whole, Holds::Around(&bare), scale)
 }
 
 /// The art [`raster_image`] renders the raster effects of `n` from with `below` and `members`:
@@ -519,17 +559,51 @@ fn is_container(n: &Node) -> bool {
 /// nothing painted under them (a stroke's shadow falls on the fills below it, and type's
 /// characters or a group's members paint below its upper fills and strokes).
 fn below_only(n: &Node) -> bool {
-    let contents = (is_container(n) || matches!(n.kind, NodeKind::Text(_))).then(|| n.appearance.contents_at());
-    let mut covered = false;
-    for (i, item) in n.appearance.items.iter().enumerate() {
-        covered |= contents == Some(i);
-        let fx = effects::raster_effects(item.effects());
-        if !fx.iter().all(RasterFx::is_below) || (covered && !fx.is_empty()) {
-            return false;
-        }
-        covered |= effects::paints(item);
+    let over = n.appearance.items.iter().skip(over_art(n)).filter(|i| effects::draws_effects(n, i));
+    raster_fx(n).iter().all(RasterFx::is_below) && over.flat_map(|i| effects::raster_effects(i.effects())).next().is_none()
+}
+
+/// The place of the lowest fill or stroke of `n` with art of `n` painted under it: another fill
+/// or stroke, type's characters or a group's or layer's members. Their number when there is none.
+fn over_art(n: &Node) -> usize {
+    let items = &n.appearance.items;
+    let painted = items.iter().position(effects::paints).map_or(items.len(), |i| i + 1);
+    if is_container(n) || matches!(n.kind, NodeKind::Text(_)) { painted.min(n.appearance.contents_at()) } else { painted }
+}
+
+/// The place of the lowest fill or stroke of `n` whose shadows and outer glows Expand Appearance
+/// makes into images with the object that fill or stroke becomes, as they fall on the art under
+/// it; the number of fills and strokes when there is none. All the raster effects of `n` must
+/// paint below what has them.
+pub(crate) fn split_at(n: &Node) -> usize {
+    let items = &n.appearance.items;
+    let has_fx = |i: &AppearanceItem| effects::draws_effects(n, i) && !effects::raster_effects(i.effects()).is_empty();
+    let three_d = effects::has_solid(n) || effects::has_revolve(n);
+    if three_d || !raster_fx(n).iter().all(RasterFx::is_below) {
+        return items.len();
     }
-    effects::raster_effects(&n.appearance.effects).iter().all(RasterFx::is_below)
+    let over = over_art(n);
+    let at = match n.kind {
+        // Each copy has its own fills and strokes: the shadows of one fall on the copies under it.
+        NodeKind::Path { .. } | NodeKind::Compound { .. } if effects::has_transform_art(n) || effects::has_transform_copies(n) => {
+            if items.iter().skip(over).any(has_fx) { 0 } else { items.len() }
+        }
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => over,
+        // Its fills and strokes become objects among its members.
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => 0,
+        _ => items.len(),
+    };
+    if items.iter().skip(at).any(has_fx) { at } else { items.len() }
+}
+
+/// A path along `path` with stroke `st` alone.
+pub(crate) fn stroke_piece(d: &mut Document, path: &PathData, rule: FillRule, st: &StrokeLayer) -> Node {
+    let mut p = super::pathops::shape_node(d, path.clone(), None);
+    p.appearance = Appearance { items: vec![AppearanceItem::Stroke(st.clone())], ..Default::default() }.into();
+    if let NodeKind::Path { rule: r, .. } | NodeKind::Compound { rule: r, .. } = &mut p.kind {
+        *r = rule;
+    }
+    p
 }
 
 /// A path or compound path with several fills and strokes, some of them with raster effects, as a
@@ -539,19 +613,11 @@ fn split_items(out: &mut Document, n: &Node) -> Option<Node> {
     let items = &n.appearance.items;
     if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         || items.iter().filter(|i| effects::paints(i)).count() < 2
-        || items.iter().all(|i| effects::raster_effects(i.effects()).is_empty())
+        || items.iter().filter(|i| effects::paints(i)).all(|i| effects::raster_effects(i.effects()).is_empty())
     {
         return None;
     }
-    let mut stroke_piece = |d: &mut Document, path: &PathData, rule: FillRule, st: &StrokeLayer| {
-        let mut p = super::pathops::shape_node(d, path.clone(), None);
-        p.appearance = Appearance { items: vec![AppearanceItem::Stroke(st.clone())], ..Default::default() }.into();
-        if let NodeKind::Path { rule: r, .. } | NodeKind::Compound { rule: r, .. } = &mut p.kind {
-            *r = rule;
-        }
-        Some(p)
-    };
-    effects::expand_leaf(out, n, &mut stroke_piece)
+    effects::expand_leaf(out, n, &mut |d: &mut Document, path: &PathData, rule: FillRule, st: &StrokeLayer| Some(stroke_piece(d, path, rule, st)))
 }
 
 /// Symbol instance `n` as a group of its symbol's art (placed, and tinted as the instance tints
@@ -604,7 +670,7 @@ fn simple_rgb_shadow_source(n: &Node, fx: &[RasterFx]) -> bool {
     }
     // Other effects can generate varying source colors even from a single plain paint.
     let only_shadow = std::iter::once(&n.appearance.effects)
-        .chain(n.appearance.items.iter().map(AppearanceItem::effects))
+        .chain(n.appearance.items.iter().filter(|i| effects::draws_effects(n, i)).map(AppearanceItem::effects))
         .flatten()
         .all(|e| !e.visible || e.id == "stylize.dropShadow");
     if !only_shadow || n.extras().mask.is_some() {
