@@ -607,7 +607,7 @@ fn panel_menus_stay_below_the_app_bar() {
     for at in 0..count {
         let mut shown = buttons(&bar);
         shown.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
-        let Some(button) = shown.get(at).cloned() else { continue };
+        let button = *shown.get(at).expect("closing a panel menu keeps every dock group's menu button in reach");
         bar.click_on(&button).settle();
         let menus: Vec<egui::Rect> = {
             let tree = bar.tree();
