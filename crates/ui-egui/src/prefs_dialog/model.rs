@@ -524,9 +524,9 @@ impl PreferencesModel for Live<'_> {
 
 impl PreferencesDraft for Live<'_> {
     /// A row set in the window counts even when it shows the value it opened with: a reset of a row a command changed
-    /// while the window is open is still applied.
+    /// while the window is open is still applied. The Edit Original app, kept outside the draft, counts too.
     fn differs(&self) -> bool {
-        self.w.draft != self.w.opened || !self.w.touched.is_empty()
+        self.w.draft != self.w.opened || !self.w.touched.is_empty() || crate::original_editor::changed(self.app)
     }
 
     fn apply(&mut self) -> Result<(), String> {

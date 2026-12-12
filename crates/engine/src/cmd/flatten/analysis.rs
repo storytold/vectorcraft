@@ -173,9 +173,10 @@ fn visible_fx(fx: &[Effect]) -> bool {
     fx.iter().any(|e| e.visible)
 }
 
-/// Effects on the object or on one of its fills or strokes (raster effects, once baked).
+/// Effects on the object or on one of its fills or strokes that draws them, not a hidden one
+/// (raster effects, once baked).
 pub(super) fn has_effects(n: &Node) -> bool {
-    visible_fx(&n.appearance.effects) || n.appearance.items.iter().any(|i| visible_fx(i.effects()))
+    visible_fx(&n.appearance.effects) || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && visible_fx(i.effects()))
 }
 
 pub(super) fn masked(n: &Node) -> bool {
@@ -191,7 +192,8 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
         Some(ch) if !n.clips() && !matches!(n.kind, NodeKind::Compound { .. }) => ch.iter().filter_map(|c| painted(c)).reduce(|a, b| a.union(b))?,
         _ => n.visual_bounds()?,
     };
-    let fx = n.appearance.items.iter().map(|i| effects::outset(i.effects(), b)).fold(effects::outset(&n.appearance.effects, b), f64::max);
+    let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
+    let fx = rows.map(|i| effects::outset(i.effects(), b)).fold(effects::outset(&n.appearance.effects, b), f64::max);
     Some(b.inflate(fx, fx))
 }
 

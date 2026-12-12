@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PlacedDocument};
 
-use crate::tests_links::{BLUE, Folder, RED, centre_colour, near, open, save, session, write};
+use crate::tests_links::{BLUE, Folder, RED, centre_colour, near, open, save, session, settle, write};
 use crate::*;
 
 /// A VectorCraft document at `path`: one `w`×`h` artboard filled with `rgb` (and `extra` more
@@ -272,6 +272,7 @@ fn ai_export_preserves_placed_links_while_drawing_full_art_or_previews() {
         let dir = Folder::new(&format!("placed-ai-editable-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("placed-ai-editable-{missing}"));
+        settle(&src);
         let mut s = session();
         let id = place(&mut s, &src);
         let parent = dir.file("parent.vectorcraft");
@@ -2217,6 +2218,7 @@ fn pdf_editing_keeps_placed_links_separate_from_drawn_previews() {
         let dir = Folder::new(&format!("pdf-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("pdf-editable-links-{missing}"));
+        settle(&src);
         let mut s = session();
         parent_star(&mut s);
         let id = place(&mut s, &src);
@@ -2282,6 +2284,7 @@ fn eps_editing_keeps_placed_links_and_requested_source_bytes() {
         let dir = Folder::new(&format!("eps-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("eps-editable-links-{missing}"));
+        settle(&src);
         let source_bytes = std::fs::read(&src).unwrap();
         let mut s = session();
         parent_star(&mut s);
@@ -2360,6 +2363,7 @@ fn svg_editing_keeps_placed_links_separate_from_drawn_previews() {
         let dir = Folder::new(&format!("svg-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("svg-editable-links-{missing}"));
+        settle(&src);
         let mut s = session();
         parent_star(&mut s);
         let id = place(&mut s, &src);
