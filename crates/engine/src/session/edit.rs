@@ -43,6 +43,7 @@ impl Session {
         }
         let menu = self.menu.clone();
         let gradient_marks = self.gradient_marks();
+        let appearance_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
         let before = st.doc.clone();
         let before_sel = st.selection.clone();
@@ -178,7 +179,14 @@ impl Session {
                         Some(l) if *l.selection == before_sel => l.selection.clone(),
                         _ => Arc::new(before_sel),
                     };
+                    let baseline = Arc::as_ptr(&before);
                     st.push_undo(label.to_string(), before, selection, Some(gradient_marks));
+                    if let Some(e) = st.history.undo.last_mut()
+                        && Arc::as_ptr(&e.doc) == baseline
+                        && e.appearance_item.is_none()
+                    {
+                        e.appearance_item = Some(appearance_item);
+                    }
                 }
                 Ok(v)
             }
@@ -419,6 +427,7 @@ impl Session {
         if cmd::typing_in_progress(self) || (!dialog && self.tool_id() == vectorcraft_tools::quickpen::ID) {
             return f(self);
         }
+        let appearance_item = self.active_appearance_item.clone();
         let Some(st) = self.active_mut() else { return f(self) };
         let Some(it) = st.interaction.as_ref().filter(|it| it.tool || (it.dialog && !reads_preview(id))) else { return f(self) };
         // A drag that copies: its latest preview, applied or held back by Real-time Drawing off, copies.
@@ -448,6 +457,13 @@ impl Session {
             .then(|| selection_steps(&st.selection, &interaction.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
         let (uid, state) = (st.uid, crate::interaction::ViewState::of(st));
         let paint = self.paint.clone();
+        if previewed
+            && let Some(row) = interaction.active_appearance_item.as_ref()
+            && row.before != row.after
+            && appearance_item == row.after
+        {
+            self.active_appearance_item = row.before.clone();
+        }
         let journaled = reselect.is_some();
         if let Some(steps) = reselect {
             let (from, grouped) = (self.journal.len(), self.undo_group_docs());
@@ -456,7 +472,7 @@ impl Session {
             }
             self.journal_in_undo_groups(Some(uid), &grouped, from);
         }
-        self.held_interaction = Some(crate::HeldInteraction { uid, interaction, shown, state, paint, journaled, refused: false });
+        self.held_interaction = Some(crate::HeldInteraction { uid, interaction, shown, state, appearance_item, paint, journaled, refused: false });
         if previewed {
             self.sync_front_profiles();
         }
@@ -479,7 +495,9 @@ impl Session {
     /// than a move. A document the command left an interaction of its own on keeps that one.
     /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
     pub(crate) fn put_back_interaction(&mut self) {
-        let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, paint, journaled, refused }) = self.held_interaction.take() else {
+        let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, appearance_item, paint, journaled, refused }) =
+            self.held_interaction.take()
+        else {
             return;
         };
         // A selection command loaded the paints of the selection it made into the fill and stroke
@@ -533,6 +551,7 @@ impl Session {
         }
         let active = self.active().is_some_and(|d| d.uid == uid);
         let gradient_marks = self.gradient_marks();
+        let baseline_item = self.active_appearance_item.clone();
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if st.interaction.is_some() {
             return;
@@ -560,7 +579,12 @@ impl Session {
                 st.revision += 1;
                 cmd::globaledit::follow_history(st);
             }
+            let restore_item =
+                previewed && active && it.active_appearance_item.as_ref().is_some_and(|row| row.before != row.after && baseline_item == row.before);
             st.interaction = Some(it);
+            if restore_item {
+                self.active_appearance_item = appearance_item;
+            }
             if let Some(steps) = back {
                 let (from, grouped) = (self.journal.len(), self.undo_group_docs());
                 for step in steps {
@@ -582,6 +606,9 @@ impl Session {
         }
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.gradient_marks = gradient_marks;
+        it.appearance_item_baseline = baseline_item;
+        it.active_appearance_item = None;
+        it.appearance_rows_changed = false;
         st.revision += 1;
         it.revision = st.revision;
         // The drag acts on the objects it began with: a selection the command made (a paste, a
@@ -679,6 +706,7 @@ impl Session {
         self.clear_deferred_overlay_cache();
         let paint = self.paint.clone();
         let gradient_marks = self.gradient_marks();
+        let appearance_item_baseline = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
         if st.interaction.is_some() {
             return Ok(());
@@ -689,6 +717,8 @@ impl Session {
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
             active_appearance_item: None,
+            appearance_item_baseline,
+            appearance_rows_changed: false,
             revision: st.revision,
             preview: None,
             tool: false,
@@ -769,8 +799,9 @@ impl Session {
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
             it.plane_placed = false;
-            // The effect the preview below applies or edits marks the step, not an earlier one's.
+            // The effect and row remaps belong to this preview, not the discarded one.
             it.effect = None;
+            it.appearance_rows_changed = false;
             if selection_changed {
                 st.selection.clone_from(&it.selection);
             }
@@ -837,8 +868,8 @@ impl Session {
         }
         let st = self.doc_mut()?;
         if let Some(it) = &mut st.interaction {
-            it.active_appearance_item =
-                (before_item != after_item).then_some(crate::interaction::PreviewAppearanceItem { before: before_item, after: after_item });
+            // Keep this preview's row snapshots independent of the undo baseline.
+            it.active_appearance_item = Some(crate::interaction::PreviewAppearanceItem { before: before_item, after: after_item });
             it.used_defaults_only |= ran_defaults_only;
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).

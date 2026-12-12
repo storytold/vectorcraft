@@ -1236,8 +1236,8 @@ fn given_rows(p: &Value) -> Vec<Value> {
 fn weigh(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "recolor.weigh";
     let rows = parse_rows(p, C)?;
-    let weights = match p.get("weights") {
-        None | Some(Value::Null) => None,
+    let weights = match crate::cmd::given(p, "weights") {
+        None => None,
         Some(Value::Array(a)) if a.len() == rows.len() => Some(
             a.iter()
                 .map(|v| {
@@ -1389,11 +1389,11 @@ fn weigh(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"map": out, "shares": all}))
 }
 
-/// The `method` parameter (`default` without one, or for null). A `method` that is not a string,
+/// The `method` parameter (`default` without one). A `method` that is not a string,
 /// such as `5`, names no method.
 fn method_param(p: &Value, cmd: &str, default: Method) -> Result<Method> {
-    let (m, named) = match p.get("method") {
-        None | Some(Value::Null) => return Ok(default),
+    let (m, named) = match crate::cmd::given(p, "method") {
+        None => return Ok(default),
         Some(Value::String(m)) => (m.clone(), true),
         Some(v) => (v.to_string(), false),
     };
@@ -1412,15 +1412,15 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     let method = method_param(p, C, Method::ScaleTints)?;
     let palette = super::swatchlib::limit_param(s, p, C)?;
     let def = Preserve::default();
-    let given = match p.get("preserve") {
-        None | Some(Value::Null) => &Value::Null,
+    let given = match crate::cmd::given(p, "preserve") {
+        None => &Value::Null,
         Some(v @ Value::Object(_)) => v,
         Some(_) => return Err(bad(C, "`preserve` must be an object")),
     };
     let flag = |k: &str, d: bool| switch_or(given, k, d, C);
     let preserve = Preserve { white: flag("white", def.white)?, black: flag("black", def.black)?, grays: flag("grays", def.grays)? };
-    let colors = match p.get("colors") {
-        None | Some(Value::Null) => None,
+    let colors = match crate::cmd::given(p, "colors") {
+        None => None,
         Some(_) => Some(index(super::menucmds::whole_or(p, "colors", 0, C)?)),
     };
     let (ids, only) = scope_ids(s, p, C)?;
@@ -1460,10 +1460,10 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The `globalAdjust` parameter: `{saturation?, brightness?, temperature?, luminosity?}`, each a
-/// percentage from -100 to 100 (0 when left out or null), as amounts from -1 to 1.
+/// percentage from -100 to 100 (0 when left out), as amounts from -1 to 1.
 fn adjust_param(p: &Value, cmd: &str) -> Result<GlobalAdjust> {
-    let given = match p.get("globalAdjust") {
-        None | Some(Value::Null) => return Ok(GlobalAdjust::default()),
+    let given = match crate::cmd::given(p, "globalAdjust") {
+        None => return Ok(GlobalAdjust::default()),
         Some(v @ Value::Object(_)) => v,
         Some(_) => return Err(bad(cmd, "`globalAdjust` must be an object")),
     };
@@ -1860,8 +1860,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let doc_model = (model == ModelRule::Document).then_some(mode_model);
     // The colours a colour group takes follow the model too (`document` converts them).
     let in_doc_model = |c: Color| doc_model.map_or(c, |m| c.in_model(m));
-    let group_colors = match p.get("groupColors") {
-        None | Some(Value::Null) => None,
+    let group_colors = match crate::cmd::given(p, "groupColors") {
+        None => None,
         Some(Value::Array(cs)) => Some(cs),
         Some(_) => return Err(bad(C, "`groupColors` must be an array")),
     };
