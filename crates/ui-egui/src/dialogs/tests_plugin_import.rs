@@ -12,7 +12,7 @@ use super::tests_export::{cancel, fields, frame, kind, set, try_confirm};
 use super::*;
 use crate::Services;
 use crate::VectorcraftApp;
-use crate::tests::picks::{poll, scripted};
+use crate::tests::picks::{poll, scripted, scripted_browser};
 
 /// Sends `app.open` with `params` through the control channel and returns the reply.
 fn control(app: &mut VectorcraftApp, params: serde_json::Value) -> serde_json::Value {
@@ -163,6 +163,48 @@ fn open_with_asks_for_an_importer_s_parameters_and_passes_them_on() {
     assert_eq!(app.session.documents().len(), 5);
     app.run("plugin.remove", json!({"id": "test.ui.importparams"})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On the web, whose picker answers a file's name and bytes, Open With opens the picked file with
+/// the importer chosen, also an `.svg` the built-in reader reads; an importer with parameters asks
+/// for them first and opens the bytes with the values set, and a file past the importer's input
+/// limit is refused before the importer runs.
+#[test]
+fn open_with_in_the_browser_opens_the_picked_bytes_with_the_importer() {
+    let mut app = app();
+    install(&mut app, &tpl::returning(&tpl::importer("test.ui.websvg", r#"["svg"]"#, "{}"), RECT));
+    let params = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
+    install(&mut app, &tpl::when_given(&tpl::importer("test.ui.webparams", r#"["twp"]"#, params), Given::Params, r#""density":7.0"#, RECT));
+    let picker = scripted_browser(&mut app);
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><rect width="10" height="10"/></svg>"#;
+
+    app.run("file.openWith", json!({"importer": "plugin.test.ui.websvg"})).unwrap();
+    picker.answer_contents(&[("a.svg", svg)]);
+    poll(&mut app, &crate::testing::ui_context());
+    assert_eq!(app.session.documents().len(), 1, "{}", app.ui.status);
+    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0), "the importer, not the built-in SVG reader");
+
+    app.run("file.openWith", json!({"importer": "plugin.test.ui.webparams"})).unwrap();
+    picker.answer_contents(&[("a.twp", b"not json")]);
+    poll(&mut app, &crate::testing::ui_context());
+    assert_eq!(kind(&app).as_deref(), Some(plugin::IMPORT_KIND));
+    assert_eq!(app.session.documents().len(), 1, "nothing opened before Open");
+    frame(&mut app);
+    set(&mut app, "density", json!(7));
+    try_confirm(&mut app).unwrap();
+    assert!(kind(&app).is_none());
+    assert_eq!(app.session.documents().len(), 2, "{}", app.ui.status);
+    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0), "the importer, given density 7");
+
+    let big = vec![b' '; vectorcraft_plugins::import::MAX_INPUT_BYTES + 1];
+    app.run("file.openWith", json!({"importer": "plugin.test.ui.websvg"})).unwrap();
+    picker.answer_contents(&[("big.svg", &big)]);
+    poll(&mut app, &crate::testing::ui_context());
+    assert_eq!(app.session.documents().len(), 2);
+    assert!(app.ui.status.contains("big.svg"), "{}", app.ui.status);
+
+    app.run("plugin.remove", json!({"id": "test.ui.websvg"})).unwrap();
+    app.run("plugin.remove", json!({"id": "test.ui.webparams"})).unwrap();
 }
 
 /// File › Open's dialog lists an importer's files; the open dialogs whose files only the built-in
