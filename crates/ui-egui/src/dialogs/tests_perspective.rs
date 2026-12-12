@@ -292,6 +292,40 @@ fn a_canceled_define_grid_number_edit_restores_the_value_before_it() {
     }
 }
 
+/// In each Define Grid section the labels share one column, so every control starts at the same x whatever the length
+/// of its own label.
+#[test]
+fn define_grid_controls_start_at_one_left_edge_in_each_section() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("ui.perspectiveGridDialog", json!({})).unwrap();
+    panel.frame();
+    panel.frame();
+    let settings = [
+        ("Type:", Role::COMBO_BOX),
+        ("Units:", Role::COMBO_BOX),
+        ("Scale:", Role::COMBO_BOX),
+        ("Gridline every:", Role::SPIN_BUTTON),
+        ("Viewing Angle:", Role::SPIN_BUTTON),
+        ("Viewing Distance:", Role::SPIN_BUTTON),
+        ("Horizon Height:", Role::SPIN_BUTTON),
+    ];
+    let colors = [("Left Grid:", Role::COLOR_WELL), ("Right Grid:", Role::COLOR_WELL), ("Horizontal Grid:", Role::COLOR_WELL)];
+    for section in [&settings[..], &colors[..]] {
+        let lefts: Vec<(&str, f32)> = section.iter().map(|(name, role)| (*name, panel.rect_role(name, *role).left())).collect();
+        let (first, x) = lefts[0];
+        for (name, left) in &lefts {
+            assert!((left - x).abs() < 0.5, "{name} starts at x {left}, {first} at x {x}");
+        }
+    }
+}
+
 #[test]
 fn enter_is_ok_in_define_grid_and_save_grid_as_preset() {
     let mut app = app();
