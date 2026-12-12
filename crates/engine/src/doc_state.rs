@@ -159,6 +159,13 @@ pub struct DocState {
     /// The format Save writes ([`cmd::fileio::SAVE_FORMATS`]): the one the document was opened
     /// from or last saved as.
     pub format: &'static str,
+    /// Sizing chosen when opening an SVG, reused by Save and File → Revert.
+    /// Documents not opened from SVG keep Legacy sizing.
+    pub svg_open_sizing: vectorcraft_svg::ImportSizing,
+    /// The SVG opened from its native editing data.
+    pub svg_open_restored: bool,
+    /// Restored SVG output used physical dimensions, independently of the native ruler units.
+    pub svg_open_physical: bool,
     /// That format's options as last saved (SVG options for SVG, the Save PDF settings for PDF;
     /// empty for native files): Save reuses them and `file.formatOptions` reads them back.
     pub save_options: serde_json::Map<String, Value>,
@@ -609,6 +616,9 @@ impl DocState {
             show_missing_links: false,
             missing_link_markers: None,
             format: "vectorcraft",
+            svg_open_sizing: vectorcraft_svg::ImportSizing::Legacy,
+            svg_open_restored: false,
+            svg_open_physical: false,
             save_options: Default::default(),
             save_artboards: vec![],
             converted: false,
