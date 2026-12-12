@@ -2346,3 +2346,26 @@ fn new_rectangular_thread_frames_drop_source_corners_but_outline_copies_keep_the
     let c = s.execute("text.thread.add", &json!({"from": source, "at": [600, 300]})).unwrap()["id"].as_u64().unwrap();
     assert_eq!(get(&s, c).frame_corners, original.frame_corners, "at clones the outline and its relative corner kinds");
 }
+
+#[test]
+fn relative_area_corner_conversion_rejects_non_finite_stored_radii_transactionally() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 1000, "height": 800})).unwrap();
+    let make_area = |s: &mut Session| {
+        let path = s.execute("path.create", &json!({"d": "M0 0 L0.05 0 L0.1 0 L0.1 0.1 L0 0.1 Z"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.createInPath", &json!({"path": path, "mode": "area", "text": "x", "fit": "none"})).unwrap()["id"].as_u64().unwrap()
+    };
+
+    let initialized = make_area(&mut s);
+    assert!(s.execute("object.setLiveShape", &json!({"id": initialized, "corners": [1], "radius": 1e308, "relativeRadii": true})).is_err());
+    assert!(matches!(&s.doc().unwrap().doc.node(NodeId(initialized)).unwrap().kind, NodeKind::Text(t) if t.frame_corners.is_none()));
+
+    let existing = make_area(&mut s);
+    s.execute("object.setLiveShape", &json!({"id": existing, "corners": [1], "radius": 1e308})).unwrap();
+    let before = match &s.doc().unwrap().doc.node(NodeId(existing)).unwrap().kind {
+        NodeKind::Text(t) => t.frame_corners.clone(),
+        _ => panic!("area text fixture"),
+    };
+    assert!(s.execute("object.setLiveShape", &json!({"id": existing, "relativeRadii": true})).is_err());
+    assert!(matches!(&s.doc().unwrap().doc.node(NodeId(existing)).unwrap().kind, NodeKind::Text(t) if t.frame_corners == before));
+}

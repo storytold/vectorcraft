@@ -3189,32 +3189,21 @@ fn area_handle_preview_and_release_use_original_frame_source_identity() {
     tool.frame_layouts = BTreeMap::from([(id, old_layout.clone())]);
     tool.pending_frame_sources = BTreeMap::from([(id, [source].into())]);
     tool.pending_handle_layout = Some((id, old_layout));
-    tool.remember_frame_source_points(&before, id);
+    let target = Point::new(280.0, 40.0);
+    tool.remember_area_handle_mapping(&before, id, (0, 2), false, target, false, true);
     tool.state = State::Handle { id, si: 0, ai: 2, out: false, drag: None };
 
-    // Model a rebuilt preview whose base anchor order changed. The point identity maps the
-    // selected original corner onto both drawn anchors of its recut corner.
+    // Match the edit used by path.setHandle and keep the command's final source map.
     let mut preview = d.clone();
-    let live = LiveShape::Path {
-        base: {
-            let mut base = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 260.0, 200.0));
-            base.subpaths[0].anchors.rotate_left(1);
-            base
-        },
-        radii: vec![20.0, 0.0, 20.0, 20.0],
-        kinds: vec![Default::default(); 4],
-        radii_relative: false,
-    };
-    let frame = live.to_path();
     let node = preview.node_mut(id).unwrap();
     let NodeKind::Text(text) = &mut node.kind else { panic!("area fixture") };
-    text.kind = TextKind::Area { frame };
-    text.frame_corners = Some(Box::new(live));
-    let expected: BTreeSet<_> = LiveCorners::of(node).unwrap().sources()[0]
-        .iter()
-        .enumerate()
-        .filter_map(|(ai, current_source)| (*current_source == (source + 3) % 4).then_some((0, ai)))
-        .collect();
+    let mut mapping = None;
+    assert!(text.set_area_handle_with_mapping((0, 2), (false, target), None, false, true, &mut mapping));
+    text.close_area_frame_with_mapping(&mut mapping);
+    let mapping = mapping.unwrap();
+    assert_eq!(tool.pending_frame_source_mapping.get(&id), Some(&mapping));
+    let expected: BTreeSet<_> =
+        mapping[0].iter().enumerate().filter_map(|(ai, original_source)| (*original_source == source).then_some((0, ai))).collect();
     assert_eq!(expected.len(), 2);
     let after = cx(&preview, &selection, &p);
 

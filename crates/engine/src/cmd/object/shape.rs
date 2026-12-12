@@ -106,6 +106,19 @@ fn takes_rounding(live: Option<&LiveShape>) -> bool {
     matches!(live, Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. } | LiveShape::Star { .. } | LiveShape::Path { .. }))
 }
 
+fn ensure_finite_radii(live: &LiveShape) -> Result<()> {
+    let radii: &[f64] = match live {
+        LiveShape::Rectangle { radii, .. } => radii.as_slice(),
+        LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Path { radii, .. } => radii.as_slice(),
+        LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return Ok(()),
+    };
+    if radii.iter().all(|radius| radius.is_finite()) {
+        Ok(())
+    } else {
+        Err(bad("object.setLiveShape", "the converted corner radii must remain finite"))
+    }
+}
+
 /// Live line `l` with Line Length `len` (its first end stays) and then Line Angle `angle` (about
 /// its midpoint; a line whose ends meet has none to turn), or None when neither changes it.
 fn line_edit(l: &LiveShape, len: Option<f64>, angle: Option<f64>) -> Option<LiveShape> {
@@ -537,6 +550,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                         && let Some(live) = t.frame_corners.as_deref_mut()
                     {
                         convert_radii_relative(live, on);
+                        ensure_finite_radii(live)?;
                         *frame = live.to_path();
                     }
                     let initialize_relative = relative_radii.filter(|_| t.frame_corners.is_none());
@@ -553,6 +567,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                         && let Some(live) = t.frame_corners.as_deref_mut()
                     {
                         convert_radii_relative(live, on);
+                        ensure_finite_radii(live)?;
                         *frame = live.to_path();
                     }
                     crate::cmd::typecmd::refresh_bounds(t);
@@ -564,6 +579,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 && let Some(l) = live.as_deref_mut()
             {
                 convert_radii_relative(l, on);
+                ensure_finite_radii(l)?;
                 *path = l.to_path();
             }
             if radius.is_none() && kind.is_none() {

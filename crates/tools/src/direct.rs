@@ -232,16 +232,6 @@ fn frame_layout_keeps_drawn_picks(before: &[Vec<usize>], after: &[Vec<usize>]) -
         && before.iter().zip(after).all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(old, new)| *sources.entry(*new).or_insert(*old) == *old))
 }
 
-fn frame_source_origins(live: &vectorcraft_doc::LiveCorners<'_>, original_points: &[Point]) -> Vec<Option<usize>> {
-    live.base
-        .anchors()
-        .map(|(_, _, anchor)| {
-            let point = live.xf * anchor.p;
-            original_points.iter().position(|original| original.distance(point) <= 1e-7)
-        })
-        .collect()
-}
-
 fn replace_participating_frame_picks(
     mut frames: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
     updated: impl IntoIterator<Item = (NodeId, Vec<AnchorRef>)>,
@@ -358,7 +348,8 @@ pub struct DirectSelectionTool {
     frame_revision: (u64, u64),
     /// Source points to remap only after a deferred preview has been committed.
     pending_frame_sources: BTreeMap<NodeId, BTreeSet<usize>>,
-    pending_frame_source_points: BTreeMap<NodeId, Vec<Point>>,
+    /// Original-source map returned by the area handle command, after it closes and recuts.
+    pending_frame_source_mapping: BTreeMap<NodeId, Vec<Vec<usize>>>,
     /// Drawn-to-source layout at the press, preserving exact picks until topology changes.
     frame_layouts: BTreeMap<NodeId, Vec<Vec<usize>>>,
     pending_handle_layout: Option<(NodeId, Vec<Vec<usize>>)>,
@@ -417,7 +408,7 @@ impl DirectSelectionTool {
             frame: BTreeMap::new(),
             frame_revision: (0, 0),
             pending_frame_sources: BTreeMap::new(),
-            pending_frame_source_points: BTreeMap::new(),
+            pending_frame_source_mapping: BTreeMap::new(),
             frame_layouts: BTreeMap::new(),
             pending_handle_layout: None,
             corner_frame_before: None,
@@ -524,8 +515,8 @@ impl DirectSelectionTool {
             doc.node(id)
                 .and_then(vectorcraft_doc::LiveCorners::of)
                 .map(|live| {
-                    let origins = if matches!(self.state, State::Handle { id: active, .. } if active == id) {
-                        self.pending_frame_source_points.get(&id).map(|points| frame_source_origins(&live, points))
+                    let mapping = if matches!(self.state, State::Handle { id: active, .. } if active == id) {
+                        self.pending_frame_source_mapping.get(&id)
                     } else {
                         None
                     };
@@ -533,11 +524,11 @@ impl DirectSelectionTool {
                         .iter()
                         .enumerate()
                         .flat_map(|(si, refs)| {
-                            let origins = origins.as_deref();
+                            let mapping = mapping;
                             let sources = sources;
                             refs.iter().enumerate().filter_map(move |(ai, source)| {
-                                let original = origins.and_then(|origins| origins.get(*source).copied().flatten()).or(Some(*source));
-                                original.filter(|source| sources.contains(source)).map(|_| (si, ai))
+                                let original = mapping.and_then(|mapping| mapping.get(si)?.get(ai).copied()).unwrap_or(*source);
+                                sources.contains(&original).then_some((si, ai))
                             })
                         })
                         .filter(|(si, ai)| frame.subpaths.get(*si).is_some_and(|sp| *ai < sp.anchors.len()))
@@ -561,14 +552,25 @@ impl DirectSelectionTool {
             .collect();
     }
 
-    fn remember_frame_source_points(&mut self, cx: &ToolContext, id: NodeId) {
-        let points = cx
-            .doc
-            .node(id)
-            .and_then(vectorcraft_doc::LiveCorners::of)
-            .map(|live| live.base.anchors().map(|(_, _, anchor)| live.xf * anchor.p).collect());
-        if let Some(points) = points {
-            self.pending_frame_source_points.insert(id, points);
+    fn remember_area_handle_mapping(
+        &mut self,
+        cx: &ToolContext,
+        id: NodeId,
+        anchor: (usize, usize),
+        out: bool,
+        pos: Point,
+        independent: bool,
+        symmetric: bool,
+    ) {
+        let original = cx.interaction_doc.unwrap_or(cx.doc);
+        let Some(NodeKind::Text(text)) = original.node(id).map(|node| &node.kind) else { return };
+        let mut text = text.as_ref().clone();
+        let mut mapping = None;
+        if text.set_area_handle_with_mapping(anchor, (out, pos), None, independent, symmetric, &mut mapping) {
+            text.close_area_frame_with_mapping(&mut mapping);
+            if let Some(mapping) = mapping {
+                self.pending_frame_source_mapping.insert(id, mapping);
+            }
         }
     }
 
@@ -1415,19 +1417,24 @@ impl Tool for DirectSelectionTool {
                         continue;
                     }
                     let mapped = if handle_layout.as_ref().is_some_and(|(active, before)| *active == id && before != live.sources()) {
-                        let origins = self.pending_frame_source_points.get(&id).map(|points| frame_source_origins(&live, points));
-                        live.sources()
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(si, refs)| {
-                                let origins = origins.as_deref();
-                                let selected = &selected;
-                                refs.iter().enumerate().filter_map(move |(ai, source)| {
-                                    let original = origins.and_then(|origins| origins.get(*source).copied().flatten())?;
-                                    selected.contains(&original).then_some((si, ai))
+                        if let Some(mapping) = self.pending_frame_source_mapping.get(&id) {
+                            mapping
+                                .iter()
+                                .enumerate()
+                                .flat_map(|(si, sources)| {
+                                    let selected = &selected;
+                                    sources.iter().enumerate().filter_map(move |(ai, source)| selected.contains(source).then_some((si, ai)))
                                 })
-                            })
-                            .collect()
+                                .collect()
+                        } else {
+                            live.sources()
+                                .iter()
+                                .enumerate()
+                                .flat_map(|(si, refs)| {
+                                    refs.iter().enumerate().filter(|(_, source)| selected.contains(source)).map(move |(ai, _)| (si, ai))
+                                })
+                                .collect()
+                        }
                     } else {
                         live.sources()
                             .iter()
@@ -1440,7 +1447,7 @@ impl Tool for DirectSelectionTool {
                     self.frame.insert(id, mapped);
                 }
             }
-            self.pending_frame_source_points.clear();
+            self.pending_frame_source_mapping.clear();
             self.frame_revision = cx.revision;
         }
         if what == HANDLES_PICKED {
@@ -1472,6 +1479,7 @@ impl Tool for DirectSelectionTool {
             }
             (PointerKind::Down, _) => {
                 self.pending_frame_sources.clear();
+                self.pending_frame_source_mapping.clear();
                 self.pending_handle_layout = None;
                 // A press anywhere but on a handle lets the picked handles go.
                 let picks = self.picked_handles(cx);
@@ -1622,6 +1630,9 @@ impl Tool for DirectSelectionTool {
                 let mut params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": if out {"out"} else {"in"}, "x": q.x, "y": q.y, "independent": ev.mods.alt});
                 if self.mirrors(ev) {
                     params["symmetric"] = json!(true);
+                }
+                if cx.doc.node(id).is_some_and(is_area_type) {
+                    self.remember_area_handle_mapping(cx, id, (si, ai), out, q, ev.mods.alt, self.mirrors(ev));
                 }
                 vec![Action::Preview(cmd.into(), params)]
             }
@@ -1897,7 +1908,7 @@ impl DirectSelectionTool {
     /// one when the press is released without a drag. A drag moves them all.
     fn press_frame_anchor(&mut self, cx: &ToolContext, id: NodeId, anchor: AnchorRef, p: Point, shift: bool) -> Vec<Action> {
         self.pending_frame_sources.clear();
-        self.pending_frame_source_points.clear();
+        self.pending_frame_source_mapping.clear();
         self.pending_handle_layout = None;
         let mut picked: BTreeMap<NodeId, BTreeSet<AnchorRef>> =
             self.frame_anchors(cx).into_iter().map(|(id, v)| (id, v.into_iter().collect())).collect();
@@ -1943,6 +1954,7 @@ impl DirectSelectionTool {
     /// on a path's path, of `id`: select the text and get ready to drag `items`.
     fn press_type_area(&mut self, cx: &ToolContext, id: NodeId, items: FrameAnchors, p: Point, shift: bool) -> Vec<Action> {
         self.pending_frame_sources.clear();
+        self.pending_frame_source_mapping.clear();
         self.pending_handle_layout = None;
         self.remember_frame_layouts(cx);
         let corners = frame_source_ids(cx, &items);
@@ -2282,7 +2294,7 @@ impl DirectSelectionTool {
     ) -> Vec<Action> {
         if cx.doc.node(id).is_some_and(is_area_type) {
             self.remember_frame_layouts(cx);
-            self.remember_frame_source_points(cx, id);
+            self.pending_frame_source_mapping.remove(&id);
             self.pending_frame_sources = frame_source_ids(cx, &self.frame_anchors(cx));
             self.pending_handle_layout = self.frame_layouts.get(&id).cloned().map(|layout| (id, layout));
         }
