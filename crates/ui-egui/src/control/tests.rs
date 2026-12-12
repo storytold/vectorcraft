@@ -1401,6 +1401,24 @@ fn save_and_close_apply_a_merge_on_another_thread_first() {
     }
 }
 
+#[test]
+fn engine_commands_filters_the_ui_catalogue_without_changing_the_default() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    let call = |app: &mut VectorcraftApp, options| input_request(app, "engine.commands", options)["result"].clone();
+    let full = call(&mut app, json!({}));
+    assert_eq!(full, super::all_commands(&app));
+    assert_eq!(call(&mut app, Value::Null), full);
+    assert!(full.as_array().unwrap().iter().any(|row| row["inputSchema"].is_object()));
+
+    let filtered = call(&mut app, json!({"filter": "TOOL.SELECTLASTSELECTION", "brief": true}));
+    let rows = filtered.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "tool.selectLastSelection");
+    assert_eq!(rows[0]["ui"], true);
+    assert!(rows[0].get("params").is_none());
+    assert_eq!(call(&mut app, json!({"filter": "vc-11818-no-such-command"})), json!([]));
+}
+
 /// `engine.commands` lists each UI command's default shortcut on this platform: Select Last
 /// Selection Tool shows Ctrl+` (`Cmd+~`) on Windows and Linux and none on macOS.
 #[test]

@@ -177,6 +177,54 @@ pub struct CommandInfo {
     pub input_schema: Option<Value>,
 }
 
+/// Narrows a serialized command catalogue: `filter` (or `query`) on the
+/// id, label and menu path, `menu` on the menu path, `enabledOnly`, and `brief` (no `params`
+/// text, `schema` or `inputSchema`: the full catalogue is too large for many clients, #2173).
+pub fn filter_command_catalog(all: Value, a: &Value) -> Value {
+    let text = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_lowercase).filter(|s| !s.is_empty());
+    let needle = text("filter").or_else(|| text("query"));
+    let in_menu = text("menu");
+    let enabled_only = a.get("enabledOnly").and_then(Value::as_bool).unwrap_or(false);
+    let brief = a.get("brief").and_then(Value::as_bool).unwrap_or(false);
+    if needle.is_none() && in_menu.is_none() && !enabled_only && !brief {
+        return all;
+    }
+    let Value::Array(list) = all else { return all };
+    let menu_path = |c: &Value, sep: &str| {
+        c.get("menu")
+            .and_then(Value::as_array)
+            .map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(sep))
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let hit = |c: &Value| {
+        if enabled_only && c.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+        if let Some(m) = &in_menu
+            && !menu_path(c, " > ").contains(m.as_str())
+        {
+            return false;
+        }
+        let Some(n) = &needle else { return true };
+        let field = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_lowercase();
+        field("id").contains(n.as_str()) || field("label").contains(n.as_str()) || menu_path(c, " ").contains(n.as_str())
+    };
+    Value::Array(
+        list.into_iter()
+            .filter(hit)
+            .map(|mut c| {
+                if brief && let Some(o) = c.as_object_mut() {
+                    for key in ["params", "schema", "inputSchema"] {
+                        o.remove(key);
+                    }
+                }
+                c
+            })
+            .collect(),
+    )
+}
+
 /// `schema` as an MCP tool input schema: the root `type` is `"object"`, since the arguments are
 /// always an object, and every other keyword is kept. The root of [`CommandInfo::schema`] also
 /// takes null when no parameter is required.

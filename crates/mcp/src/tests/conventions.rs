@@ -76,6 +76,29 @@ fn command_listings_take_query_menu_and_brief() {
     assert_eq!(ids(&r["commands"]), ids(&by_filter));
 }
 
+#[test]
+fn direct_engine_commands_and_mcp_listings_share_the_catalogue_filters() {
+    let mut h = Headless::with_document();
+    let full = h.call("engine.commands", json!({})).unwrap();
+    assert_eq!(h.call("engine.commands", json!({"filter": "", "query": "", "menu": "", "brief": false})).unwrap(), full);
+    assert_eq!(h.call("engine.commands", json!({"filter": "vc-11818-no-such-command"})).unwrap(), json!([]));
+
+    let options = json!({"filter": "", "query": "Add Anchor Points", "menu": "OBJECT > PATH", "brief": true});
+    let picked = h.call("engine.commands", options.clone()).unwrap();
+    let rows = picked.as_array().unwrap();
+    assert!(rows.iter().any(|row| row["id"] == "object.path.addAnchorPoints"));
+    assert!(rows.iter().all(|row| row.get("params").is_none() && row.get("schema").is_none() && row.get("inputSchema").is_none()));
+
+    let enabled = h.call("engine.commands", json!({"enabledOnly": true})).unwrap();
+    assert!(enabled.as_array().unwrap().len() < full.as_array().unwrap().len());
+    assert!(enabled.as_array().unwrap().iter().all(|row| row["enabled"] != false));
+
+    let mut server = Server::new(Box::new(h));
+    let wrapped = payload(&call(&mut server, "list_commands", options));
+    assert_eq!(wrapped, json!({"count": rows.len(), "commands": picked}));
+    assert_eq!(payload(&call(&mut server, "command_list", json!({"enabled_only": true}))), enabled);
+}
+
 #[path = "../../../apischema/src/conformance.rs"]
 mod conformance;
 
