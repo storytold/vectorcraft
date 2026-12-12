@@ -253,8 +253,9 @@ pub(crate) struct Frame<'a> {
     pub(crate) plates: Option<&'a crate::proof::PlateLut>,
     /// Editor marks use blend-neutral coverage samples in the reference.
     pub(crate) neutral_editor_marks: bool,
+    /// Reference paint, retaining an outer no-op boundary through nested groups.
     pub(crate) editor_reference: u8,
-    /// Original symbol paints after the current instance overrides and stain.
+    /// Source paints after instance overrides, stain, and active color adjustments.
     pub(crate) unseparated_art: Option<&'a Node>,
     /// Set when an editor mark draws while tinting a solo plate.
     pub(crate) editor_marks: Option<&'a std::cell::Cell<bool>>,

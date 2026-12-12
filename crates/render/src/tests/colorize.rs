@@ -1035,3 +1035,131 @@ fn solo_plate_missing_pattern_keeps_its_placeholder_color() {
 fn solo_plate_cyclic_pattern_keeps_its_placeholder_color() {
     assert_unavailable_pattern_color(true);
 }
+
+#[test]
+fn solo_plate_nested_screen_multiply_guides_leave_ink_unchanged() {
+    for filtered in [false, true] {
+        let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+        let layer = Some(doc.layers[0].id);
+        let art = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+        );
+        doc.insert(layer, 0, art).unwrap();
+        let mut guide = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(5.5, 4.5, 23.5, 15.5)), Appearance::default());
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        let mut inner = Node::group(doc.alloc_id(), vec![Arc::new(guide)]);
+        inner.blend = vectorcraft_color::BlendMode::Multiply;
+        if filtered {
+            inner.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "blur.gaussian".into(),
+                params: serde_json::json!({"radius": 0.1}),
+                visible: true,
+            });
+        }
+        let mut outer = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+        outer.blend = vectorcraft_color::BlendMode::Screen;
+        outer.isolate = true;
+        let id = outer.id;
+        doc.insert(layer, 1, outer).unwrap();
+        let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+        let mut renderer = Renderer::new();
+        let baseline = renderer.render(&doc, 40, 20, Affine::IDENTITY, &RenderOptions { hidden: [id].into_iter().collect(), ..opts.clone() });
+        for _ in 0..2 {
+            let shown = renderer.render(&doc, 40, 20, Affine::IDENTITY, &opts);
+            assert_eq!(shown.pixels, baseline.pixels, "the outer Screen group leaves Cyan unchanged");
+        }
+        renderer = Renderer::new();
+        for blend in [vectorcraft_color::BlendMode::Multiply, vectorcraft_color::BlendMode::Screen] {
+            doc.node_mut(id).unwrap().blend = blend;
+            let shown = renderer.render(&doc, 40, 20, Affine::IDENTITY, &opts);
+            let fresh = Renderer::new().render(&doc, 40, 20, Affine::IDENTITY, &opts);
+            assert!(shown.pixels == fresh.pixels, "changing the outer blend invalidates reference rasters");
+        }
+        let red = RenderOptions { guide: ([255, 0, 0], false), ..opts };
+        assert_ne!(renderer.render(&doc, 40, 20, Affine::IDENTITY, &red).pixels, baseline.pixels, "a colored guide still contributes");
+    }
+}
+
+#[test]
+fn solo_plate_filtered_brush_guides_keep_cache_passes_apart() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    let mut doc = Document::new_with_mode(80.0, 40.0, vectorcraft_doc::ColorMode::Cmyk);
+    let mut art = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    if let NodeKind::Path { guide, .. } = &mut art.kind {
+        *guide = true;
+    }
+    vectorcraft_brush::store(
+        &mut doc,
+        &[Brush { name: "Guides".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) }],
+    );
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Guides".into());
+    let stroke = Node::path(doc.alloc_id(), shapes::line((15.0, 20.0).into(), (65.0, 20.0).into()), appearance);
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(stroke)]);
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 0.1}), visible: true });
+    let id = group.id;
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+    let mut renderer = Renderer::new();
+    let first = renderer.render(&doc, 80, 40, Affine::IDENTITY, &opts);
+    assert!(first.pixels.as_chunks::<4>().0.iter().any(|p| p[0] < 100), "the generated guides draw");
+    assert!(first.pixels.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2]), "guide-only art must not invent Cyan coverage");
+    assert_eq!(renderer.render(&doc, 80, 40, Affine::IDENTITY, &opts).pixels, first.pixels, "a warm cache keeps marks neutral");
+    let hidden = RenderOptions { hidden: [id].into_iter().collect(), ..opts.clone() };
+    assert!(
+        renderer.render(&doc, 80, 40, Affine::IDENTITY, &hidden).pixels.as_chunks::<4>().0.iter().all(|p| p == &[255; 4]),
+        "hidden brush art leaves no mark"
+    );
+    assert_eq!(renderer.render(&doc, 80, 40, Affine::IDENTITY, &opts).pixels, first.pixels, "a hidden frame does not poison the cache");
+    let white = RenderOptions { guide: ([255; 3], false), ..opts.clone() };
+    assert!(
+        renderer.render(&doc, 80, 40, Affine::IDENTITY, &white).pixels.as_chunks::<4>().0.iter().all(|p| p == &[255; 4]),
+        "white guides add no ink"
+    );
+    vectorcraft_brush::store(&mut doc, &[]);
+    assert!(
+        renderer.render(&doc, 80, 40, Affine::IDENTITY, &opts).pixels.as_chunks::<4>().0.iter().all(|p| p == &[255; 4]),
+        "an unavailable brush falls back without inventing Cyan"
+    );
+}
+
+#[test]
+fn solo_plate_inner_screen_guides_leave_group_artwork_unchanged() {
+    let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = Some(doc.layers[0].id);
+    let make_art = |id| {
+        Node::path(
+            id,
+            shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+        )
+    };
+    let backdrop = make_art(doc.alloc_id());
+    doc.insert(layer, 0, backdrop).unwrap();
+    let art = make_art(doc.alloc_id());
+    let mut guide = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(5.5, 4.5, 23.5, 15.5)), Appearance::default());
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let id = guide.id;
+    let mut inner = Node::group(doc.alloc_id(), vec![Arc::new(art), Arc::new(guide)]);
+    inner.blend = vectorcraft_color::BlendMode::Screen;
+    inner.isolate = true;
+    let mut outer = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+    outer.blend = vectorcraft_color::BlendMode::Multiply;
+    outer.isolate = true;
+    doc.insert(layer, 1, outer).unwrap();
+    let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+    let mut renderer = Renderer::new();
+    let baseline = renderer.render(&doc, 40, 20, Affine::IDENTITY, &RenderOptions { hidden: [id].into_iter().collect(), ..opts.clone() });
+    let shown = renderer.render(&doc, 40, 20, Affine::IDENTITY, &opts);
+    assert!(shown.pixels == baseline.pixels, "inner Screen preserves the artwork under its black guide");
+}

@@ -184,3 +184,55 @@ fn solo_plate_color_glyphs_keep_dynamic_instance_paints() {
         }
     }
 }
+
+#[test]
+fn solo_plate_colr_foregrounds_keep_live_adjustments() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    for scope in ["text", "group", "symbol", "missing-symbol"] {
+        let mut doc = Document::new(160.0, 160.0);
+        let style =
+            CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: Paint::solid(Color::rgb(0.0, 1.0, 1.0)), ..Default::default() };
+        let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
+        let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let mut node = match scope {
+            "group" => Node::group(doc.alloc_id(), vec![Arc::new(node)]),
+            "symbol" | "missing-symbol" => {
+                if scope == "symbol" {
+                    doc.symbols.push(vectorcraft_doc::Symbol { name: "Adjusted".into(), art: Arc::new(node), dynamic: true });
+                }
+                Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Adjusted".into(), xf: Affine::IDENTITY })
+            }
+            _ => node,
+        };
+        node.appearance.effects.push(vectorcraft_doc::Effect { id: "addon.color.invert".into(), params: serde_json::json!({}), visible: true });
+        let id = node.id;
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+        let opts = RenderOptions { proof: Some(proof), color_single_plate: true, background: Some([255; 4]), ..Default::default() };
+        let mut renderer = Renderer::new();
+        let adjusted = renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts);
+        doc.node_mut(id).unwrap().appearance.effects[0].visible = false;
+        let plain = renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts);
+        // Plain palette red has no Cyan. Sample the solid foreground, since a group
+        // adjustment can also invert the palette art underneath it.
+        let darkest = plain.pixels.as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap_or(255);
+        let foreground: Vec<usize> = plain
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[0] == darkest && p[1].saturating_sub(p[0]) > 30 && p[2].saturating_sub(p[0]) > 30)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(foreground.is_empty(), scope == "missing-symbol", "available foreground art prints: {scope}");
+        assert!(foreground.iter().all(|i| adjusted.pixels[i * 4] > 200), "the inverted red foreground has no Cyan: {scope}");
+        doc.node_mut(id).unwrap().appearance.effects[0].visible = true;
+        assert_eq!(
+            renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts).pixels,
+            adjusted.pixels,
+            "restoring the effect invalidates cached foregrounds"
+        );
+    }
+}

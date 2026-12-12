@@ -111,7 +111,10 @@ pub(crate) fn raster_can_hold_editor_marks(f: &crate::frame::Frame, node: &Node)
             NodeKind::SymbolInstance { symbol: name, .. } => symbol(f, name, seen),
             _ => f.opts.trace_views && node.extras().trace.is_some() || node.drawn_children().any(|child| holds(f, child, seen)),
         };
-        own || node.appearance.items.iter().filter(|i| i.visible()).any(|i| paint(f, i.paint(), seen))
+        // Brush pieces are generated after this scan. Their definitions can carry guides or
+        // other editing marks, so reserve separate reference rasters for brushed strokes.
+        own || node.appearance.painted_strokes().any(|stroke| stroke.brush.is_some())
+            || node.appearance.items.iter().filter(|i| i.visible()).any(|i| paint(f, i.paint(), seen))
             || matches!(&node.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
                 paint(f, &r.style.fill, seen) || paint(f, &r.style.stroke, seen)
                     || r.inline.as_ref().is_some_and(|inline| symbol(f, &inline.symbol, seen))
@@ -832,14 +835,6 @@ fn proof_from_view(v: ProofView) -> Option<ProofSetup> {
         None if v.proof_colors => Some(ProofSetup { separations: None, ..v.setup }),
         None => None,
     }
-}
-
-/// Apply the current color proof and separations preview to an opt-in preview render.
-pub fn apply_active_view(opts: &mut RenderOptions) {
-    let view = view();
-    opts.overprint_preview = view.overprint || view.separations.is_some();
-    opts.color_single_plate = view.color_single_plate;
-    opts.proof = proof_from_view(view);
 }
 
 /// Whether [`RenderOptions::overprint_preview`] should be on (Separations Preview implies it).

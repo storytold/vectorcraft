@@ -551,7 +551,19 @@ impl Renderer {
         if let Some(proof) = separations
             && previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &art))
         {
-            let made = crate::proof::generated_black(f.doc, proof, &art);
+            // Symbol effects outline their type before drawing, so live foreground
+            // restoration cannot reach it. Evaluate from source inks before separating.
+            let source = f.unseparated.and_then(|doc| {
+                matches!(a.kind, NodeKind::SymbolInstance { .. }).then(|| f.unseparated_node(a.id).map(|source| (doc, source))).flatten()
+            });
+            let made = match source {
+                Some((doc, source)) => {
+                    let symbols = doc.symbol_boxes().quick();
+                    let original = self.make_fx_art(&symbols, &Arc::new(source.clone()));
+                    crate::proof::generated_colors(doc, f.opts, &original)
+                }
+                None => crate::proof::generated_black(f.doc, proof, &art),
+            };
             if !Arc::ptr_eq(&made, &art) {
                 if let Some((_, bounds)) = self.three_d_bounds.remove(&(Arc::as_ptr(&art) as usize)) {
                     self.three_d_bounds.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), bounds));
@@ -565,6 +577,24 @@ impl Renderer {
                 art = made;
             }
         }
+        // Restore COLR foregrounds from source paints after the same live adjustments,
+        // including adjustments inherited from a containing group or symbol instance.
+        let original = f.unseparated.and_then(|doc| {
+            let source = f.unseparated_node(a.id)?;
+            let outer = matches!(source.kind, NodeKind::SymbolInstance { .. }).then(|| effects::color_map(&source.appearance.effects)).flatten();
+            let source = match &source.kind {
+                NodeKind::SymbolInstance { symbol, .. } => {
+                    let definition = doc.symbols.iter().find(|s| s.name == *symbol)?;
+                    crate::brush_fx::instance_art(&definition.art, source)
+                }
+                _ => source.clone(),
+            };
+            effects::adjust(&source, outer.as_ref(), &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _| None, &|key| {
+                doc.images.contains_key(key)
+            })
+        });
+        let frame = Frame { unseparated_art: original.as_ref().or(f.unseparated_art), ..*f };
+        let f = &frame;
         // Art the cache did not keep is made again in the next frame.
         let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &art));
         let outer = self.made_again;

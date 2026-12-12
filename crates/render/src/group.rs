@@ -61,11 +61,17 @@ impl Renderer {
     /// no layer open around it, else it is drawn isolated), from transparency when it is (so
     /// non-isolated groups inside can copy their backdrop).
     pub(crate) fn group(&mut self, ctx: &mut RenderContext, f: &Frame, mut c: Composite, draw: &mut Content) {
-        let editor_reference = match c.blend {
-            Blend::Normal => f.editor_reference,
-            Blend::Screen | Blend::Lighten | Blend::ColorDodge | Blend::Difference | Blend::Exclusion => 0,
-            Blend::Overlay | Blend::SoftLight | Blend::HardLight => 128,
-            _ => 255,
+        // An outer no-op boundary must continue omitting the mark through nested blends.
+        // Other boundaries keep the inner blend's reference for artwork inside that group.
+        let editor_reference = if f.blending_editor_marks && f.editor_reference == 0 {
+            f.editor_reference
+        } else {
+            match c.blend {
+                Blend::Normal => f.editor_reference,
+                Blend::Screen | Blend::Lighten | Blend::ColorDodge | Blend::Difference | Blend::Exclusion => 0,
+                Blend::Overlay | Blend::SoftLight | Blend::HardLight => 128,
+                _ => 255,
+            }
         };
         let frame = Frame { editor_reference, blending_editor_marks: f.blending_editor_marks || c.blend != Blend::Normal, ..*f };
         if f.editor_probe.is_some() && c.editor_marks {

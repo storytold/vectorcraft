@@ -1535,8 +1535,12 @@ fn solo_plate_color_command_changes_the_preview_and_rejects_partial_updates() {
     let reply = s.execute("view.separationsPreview", &json!({"only": "Cyan", "colorSinglePlate": true})).unwrap();
     assert_eq!(reply["colorSinglePlate"], true);
     let preview = |s: &Session| {
-        let mut opts = RenderOptions::default();
-        vectorcraft_render::proof::apply_active_view(&mut opts);
+        let opts = RenderOptions {
+            proof: vectorcraft_render::proof::active_proof(),
+            color_single_plate: vectorcraft_render::proof::color_single_plate(),
+            overprint_preview: vectorcraft_render::proof::overprint_preview_on(),
+            ..Default::default()
+        };
         render(&s.doc().unwrap().doc, opts)
     };
     let [r, g, b, _] = preview(&s).pixel(50, 50);
