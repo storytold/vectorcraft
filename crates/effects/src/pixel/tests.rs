@@ -1657,6 +1657,9 @@ fn texture_basis_follows_only_visible_invertible_transforms() {
         assert!(turned_texture_basis(id, &json!({}), Affine::scale(f64::INFINITY)).is_none());
         let extreme = json!({"_textureBasis": [1e160, 0, 0, 1e-160]});
         assert!(turned_texture_basis(id, &extreme, Affine::scale_non_uniform(1e160, 1e-160)).is_none());
+        // Finite shears can lose the unit term when composed and leave a singular frame.
+        let shear = json!({"_textureBasis": [1, 0, 1e8, 1]});
+        assert!(turned_texture_basis(id, &shear, Affine::new([1.0, 1e8, 0.0, 1.0, 0.0, 0.0])).is_none());
         let (_, once) = turned_texture_basis(id, &json!({}), Affine::rotate(PI / 2.0)).unwrap();
         let (_, twice) = turned_texture_basis(id, &json!({"_textureBasis": once}), Affine::rotate(PI / 2.0)).unwrap();
         let basis = valid_texture_basis(&twice).unwrap();

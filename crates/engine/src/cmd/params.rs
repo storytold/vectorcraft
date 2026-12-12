@@ -466,8 +466,8 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// glow's `mode` that names a blend mode ([`check_effect_blend`]). A stored `_textureBasis`
 /// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse.
 /// Except for Halftone's `minDot`, numbers out of range pass: the effect clamps them when it draws.
-/// An installed effect plug-in's are checked against its
-/// manifest, and an unknown effect is the command's to report.
+/// An installed effect plug-in's parameters are checked against its manifest, and an unknown effect
+/// is the command's to report.
 pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()> {
     let Value::Object(given) = params else { return Ok(()) };
     if effect.starts_with(vectorcraft_plugins::effect::PREFIX) {

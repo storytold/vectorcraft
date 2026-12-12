@@ -757,8 +757,8 @@ fn texture_basis_params_round_trip_and_reject_invalid_edits() {
 fn an_effect_parameter_without_a_default_is_held_to_its_type() {
     use crate::cmd::params::undefaulted_type;
     use vectorcraft_render::effects::effect_catalog;
-    // Read by checks of their own: a stored texture or a texture to load, an SVG filter and its axes, a Warp's
-    // map, the style of Crop Marks and a custom bevel's name and points.
+    // Read by checks of their own: a stored texture or a texture to load, a stored texture frame,
+    // an SVG filter and its axes, a Warp's map, the style of Crop Marks and a custom bevel's name and points.
     let own_check = |effect: &str, key: &str| match key {
         "textureImage" | "name" | "xml" => true,
         "axes" => effect == "svg.filter",
