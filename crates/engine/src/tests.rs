@@ -579,6 +579,61 @@ fn rotate_and_scale() {
 }
 
 #[test]
+fn set_length_scales_selection_uniformly() {
+    let mut s = session();
+    // A 10x10 square: perimeter (its path length) 40.
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    assert_eq!(s.selection_length(&[a]), Some(40.0));
+    s.execute("object.setLength", &json!({"length": 80})).unwrap();
+    assert_eq!(s.selection_length(&[a]), Some(80.0));
+    // Uniform: both sides doubled along with the perimeter, the shape unchanged.
+    let b = s.doc().unwrap().doc.node(a).unwrap().geometric_bounds().unwrap();
+    assert!((b.width() - 20.0).abs() < 1e-9 && (b.height() - 20.0).abs() < 1e-9);
+    // Zero and negative lengths are rejected; the selection is left as it was.
+    assert!(s.execute("object.setLength", &json!({"length": 0})).is_err());
+    assert!(s.execute("object.setLength", &json!({"length": -5})).is_err());
+    assert_eq!(s.selection_length(&[a]), Some(80.0));
+}
+
+/// With some anchors direct-selected on the path, `apply_transform` would move only those anchors
+/// while the length used for the scale factor is the whole path's — the result would not reach the
+/// requested length. `object.setLength` refuses this instead of silently missing it (#1277 review).
+#[test]
+fn set_length_refuses_a_partial_anchor_selection() {
+    let mut s = session();
+    let square = json!({"anchors": [{"x": 0, "y": 0}, {"x": 10, "y": 0}, {"x": 10, "y": 10}, {"x": 0, "y": 10}], "closed": true});
+    let id = NodeId(s.execute("path.create", &square).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(s.selection_length(&[id]), Some(40.0));
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
+    assert!(s.execute("object.setLength", &json!({"length": 80})).is_err());
+    // Unchanged: the refusal left the document as it was.
+    assert_eq!(s.selection_length(&[id]), Some(40.0));
+    // Selecting the whole path again (no direct-selected anchors) allows it.
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.setLength", &json!({"length": 80})).unwrap();
+    assert_eq!(s.selection_length(&[id]), Some(80.0));
+}
+
+/// A `length` far past what the scale factor would keep inside [`vectorcraft_engine::MAX_COORD`]
+/// is rejected like any other edit that would push geometry out of range ([`Session::edit`]'s
+/// `doc_sane` check, shared by every command): the drawing and the undo history are left exactly as
+/// they were, not just the field left unset (#1277 review).
+#[test]
+fn set_length_rejects_a_length_that_would_leave_the_drawing_area() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    assert_eq!(s.selection_length(&[a]), Some(40.0));
+    let undo = s.doc().unwrap().history.undo.len();
+    // A scale factor of 2.5e7 (length / 40) moves the 10x10 square's corners far past MAX_COORD
+    // (4.0e6): the edit is rejected before it reaches the document.
+    assert!(s.execute("object.setLength", &json!({"length": 1.0e9})).is_err());
+    assert_eq!(s.selection_length(&[a]), Some(40.0));
+    let st = s.doc().unwrap();
+    assert_eq!(st.history.undo.len(), undo);
+    assert_eq!(st.doc.node(a).unwrap().geometric_bounds().unwrap().width(), 10.0);
+}
+
+#[test]
 fn copy_paste_front_back() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
@@ -1541,6 +1596,7 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
         ("object.scale", json!({"sx": 200, "corners": [true]}), "corners"),
         ("object.reflect", json!({"patterns": "true"}), "patterns"),
         ("object.shear", json!({"angle": 10, "typeAreas": 1}), "typeAreas"),
+        ("object.setLength", json!({"copy": "true"}), "copy"),
         ("object.transformAgain", json!({"copy": "true"}), "copy"),
         ("object.setBounds", json!({"width": 100, "proportional": "true"}), "proportional"),
         ("object.setBounds", json!({"width": 100, "copy": "false"}), "copy"),

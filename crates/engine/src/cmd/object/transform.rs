@@ -2,7 +2,7 @@ use super::align::choice;
 use super::{
     Affine, Arc, Document, EngineError, LastTransform, Node, NodeId, NodeKind, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad,
     bool_or, check_numbers, check_switches, duplicate_beside, effects, f64_or, f64_req, ids_param, json, matrix_param, ok, outermost, point_param,
-    selected_roots_to_transform,
+    selected_roots, selected_roots_to_transform,
 };
 
 /// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
@@ -593,6 +593,44 @@ fn basis_frame(s: &mut Session, p: &Value, cmd: &str, ids: &[NodeId]) -> Result<
     let angle = if page || anchors { 0.0 } else { st.doc.bbox_angle(ids) };
     s.note_journal("basis", json!(if page { "page" } else { "box" }));
     Ok(OrientedBox { angle, rect: Rect::ZERO })
+}
+
+/// The total length of every path in `ids`' subtrees (every `NodeKind::Path`, so a compound
+/// path's children and the paths inside a selected group all count): a path's own length plus
+/// its descendants', summed across `ids`. `path` is already in document units, so no per-node
+/// transform needs applying.
+pub(crate) fn selection_length(d: &Document, ids: &[NodeId]) -> f64 {
+    let mut total = 0.0;
+    for n in ids.iter().filter_map(|id| d.node(*id)) {
+        n.walk(&mut |c| {
+            if let NodeKind::Path { path, .. } = &c.kind {
+                total += path.length();
+            }
+        });
+    }
+    total
+}
+
+pub(super) fn set_length(s: &mut Session, p: &Value) -> Result<Value> {
+    check_switches(p, &TRANSFORM_SWITCHES, "object.setLength")?;
+    let ids = selected_roots(s)?;
+    // With anchors direct-selected and no copy, `apply_transform` below moves those anchors alone
+    // (see its doc comment), while `selection_length` sums whole paths: the scale factor computed
+    // from the whole length would then move only part of the path, missing the requested `length`.
+    // Refuse rather than silently fall short of it; select the whole path(s) instead.
+    if !bool_or(p, "copy", false) && transforms_objects(p) && !s.doc()?.selection.anchors.is_empty() {
+        return Err(bad("object.setLength", "select whole paths to set a length: direct-selected anchors would scale only part of the path"));
+    }
+    let o = origin_of(s, p, &ids)?;
+    let cur = selection_length(&s.doc()?.doc, &ids);
+    if cur <= 1e-9 {
+        return Err(bad("object.setLength", "selection has no length to scale"));
+    }
+    let len = f64_req(p, "length", "object.setLength")?;
+    if len <= 0.0 {
+        return Err(bad("object.setLength", "length must be greater than zero"));
+    }
+    apply_transform(s, "Set Length", ids, about(o, Affine::scale(len / cur)), p, true)
 }
 
 pub(super) fn reflect(s: &mut Session, p: &Value) -> Result<Value> {

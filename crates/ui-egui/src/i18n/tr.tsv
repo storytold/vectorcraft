@@ -2592,6 +2592,8 @@ shape	Open	Açık
 	Flattener Preset	Düzleştirici ön ayarı
 	X	X
 	Y	Y
+	Set Length	Uzunluğu Ayarla
+	Selection has no length to scale	Seçimin ölçeklenecek bir uzunluğu yok
 	Paths: {paths}    Anchors: {anchors}    Colors: {colors}	Yollar: {paths} Bağlantılar: {anchors} Renkler: {colors}
 	Pattern	Desen
 	Pattern Editing	Desen Düzenleme

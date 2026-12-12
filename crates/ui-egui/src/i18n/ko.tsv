@@ -3695,6 +3695,7 @@ mark-style	Japanese	일본식
 	Set Bounds	경계 설정
 	Set Current Layer	현재 레이어 설정
 	Set Keyboard Shortcut	키보드 단축키 설정
+	Set Length	길이 설정
 	Set Mesh Point Color	메시 점 색상 설정
 	Set Preference	환경 설정 지정
 	Set Slice Rectangle	슬라이스 사각형 설정
@@ -4334,6 +4335,8 @@ gradient-kind	Radial	방사형
 	Number:	개수:
 	Longest:	최장:
 	Path:	패스:
+	Length:	길이:
+	Selection has no length to scale	선택 항목에 조정할 길이가 없습니다
 	Largest:	최대:
 	Direction:	방향:
 	Symbolism Tools Options	심볼 도구 옵션
