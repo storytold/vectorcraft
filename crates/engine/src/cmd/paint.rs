@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Default Fill and Stroke",
             [],
             Some("D"),
-            "{ids?|id?, defaultsOnly?: bool} white fill and 1 pt black stroke for the selection and the defaults (in a document whose Default Graphic Style differs from the shipped one, as a New Document profile can redefine it: that style's fills, strokes and effects, without its opacity or a link to it); type gets black fill and no stroke. A Live Paint group's faces get no fill and its edges get a 0.5 pt black stroke, in place of their whole appearance and also when the Default Graphic Style is redefined, and with only Live Paint groups selected (or in ids) the defaults become no fill and a 0.5 pt black stroke (with New Art Has Basic Appearance off, new art then takes the selection's appearance, as after any command). On a path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke, and on a graph label the black fill and no stroke of its characters for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (exceptions: docs/mcp.md). While the Live Paint Bucket or the Shape Builder is the active tool and no ids or id are given (a null one counts as none), or `defaultsOnly: true` is given, only the defaults change",
+            "{ids?|id?, defaultsOnly?: bool} white fill and 1 pt black stroke for the selection and the defaults (in a document whose Default Graphic Style differs from the shipped one, as a New Document profile can redefine it: that style's fills, strokes and effects, without its opacity or a link to it); type characters get black fill and no stroke. With only type paths selected and no non-null ids or id, the type paths instead get the default art appearance (white fill and 1 pt black stroke, or the redefined Default Graphic Style), and the characters keep their appearance. A Live Paint group's faces get no fill and its edges get a 0.5 pt black stroke, in place of their whole appearance and also when the Default Graphic Style is redefined, and with only Live Paint groups selected (or in ids) the defaults become no fill and a 0.5 pt black stroke (with New Art Has Basic Appearance off, new art then takes the selection's appearance, as after any command). On a path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke, and on a graph label the black fill and no stroke of its characters for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (exceptions: docs/mcp.md). While the Live Paint Bucket or the Shape Builder is the active tool and no ids or id are given (a null one counts as none), or `defaultsOnly: true` is given, only the defaults change",
             has_doc,
             default_paint
         ),
@@ -1035,6 +1035,7 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
 /// command, its opacity included. An opacity that would go only to type
 /// characters, to an object selected in a symbol instance, or to no target at all is an error.
 /// A selection span places a gradient once on the targeted object or type path paint bounds.
+/// An opacity-only type path edit counts only paths with a row that takes the opacity.
 fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity: Option<f32>, fill: bool) -> Result<Value> {
     let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
     let for_tool = tool_color_params(s, p, cmd, !fill)?;
@@ -1159,6 +1160,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             Some(_) if fill => "Fill Color",
             Some(_) => "Stroke Color",
         };
+        let mut took_opacity = 0;
         super::typepath::edit(s, &type_paths, label, |ap, _, b| {
             if let Some(paint) = &paint {
                 if ap.paint_at(index, fill).is_none() {
@@ -1182,6 +1184,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
                 let item = if fill { ap.fill_at_mut(index).map(|f| &mut f.opacity) } else { ap.stroke_at_mut(index).map(|s| &mut s.opacity) };
                 if let Some(item) = item {
                     *item = o;
+                    took_opacity += 1;
                 }
             }
             Ok(())
@@ -1193,7 +1196,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             paint_new_art(s, paint, fill);
             s.remember_paint(paint);
         }
-        return Ok(json!({"objects": type_paths.len()}));
+        return Ok(json!({"objects": if paint.is_some() { type_paths.len() } else { took_opacity }}));
     }
     // Resolve the requested targets before mutating defaults or the active proxy.
     let item = item_target(s, p, cmd)?.of_kind(s, fill);

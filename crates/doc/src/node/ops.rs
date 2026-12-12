@@ -558,7 +558,7 @@ impl Node {
     }
 
     /// The box of [`Node::visual_bounds`], or of [`Node::visual_bounds_with`] when `symbols` is
-    /// given.
+    /// given. Type path strokes contribute only outside perspective, where the type path draws.
     pub(crate) fn visual(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         match &self.kind {
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
@@ -610,7 +610,8 @@ impl Node {
             }
             NodeKind::Text(t) => {
                 // The characters' strokes paint around the glyphs, and the type path's around it.
-                let o = self.appearance.outset().max(t.char_stroke_outset()).max(t.type_path_outset());
+                let path_outset = if self.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
+                let o = self.appearance.outset().max(t.char_stroke_outset()).max(path_outset);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             // An image is measured by its frame, without its own fills and strokes.

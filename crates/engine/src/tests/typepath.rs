@@ -115,6 +115,33 @@ fn a_selected_type_path_takes_the_fill_and_stroke_and_the_characters_keep_theirs
     assert_eq!(text(&s, id).runs, runs);
 }
 
+/// An opacity-only fill edit counts only selected type paths with a fill, even when the
+/// requested opacity already matches, and leaves paths without that row unchanged.
+#[test]
+fn type_path_fill_opacity_counts_only_paths_with_a_fill() {
+    let mut s = session();
+    let filled = area(&mut s);
+    let empty = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [filled.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let before = type_path(&s, filled);
+    let runs = (text(&s, filled).runs, text(&s, empty).runs);
+    s.execute("select.typePath", &json!({"ids": [filled.0, empty.0]})).unwrap();
+    let n = undo_len(&s);
+    let reply = s.execute("paint.setFill", &json!({"opacity": 50})).unwrap();
+    assert_eq!(reply["objects"], json!(1));
+    assert!(type_path(&s, filled).fill().unwrap().opacity < before.fill().unwrap().opacity);
+    assert!(text(&s, empty).type_path_appearance().is_none());
+    assert_eq!(undo_len(&s), n + 1);
+    let reply = s.execute("paint.setFill", &json!({"opacity": 50})).unwrap();
+    assert_eq!(reply["objects"], json!(1));
+    assert_eq!(undo_len(&s), n + 1, "unchanged opacity records no step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(type_path(&s, filled), before);
+    assert!(text(&s, empty).type_path_appearance().is_none());
+    assert_eq!((text(&s, filled).runs, text(&s, empty).runs), runs);
+}
+
 #[test]
 fn swap_default_none_and_invert_act_on_the_type_path() {
     let mut s = session();
@@ -550,6 +577,57 @@ fn the_type_path_draws_behind_the_characters_on_the_canvas_and_in_svg_pdf_and_ep
     assert!(r.abs_diff(red) * 20 < red && d > 0, "EPS: {r} red, {d} dark against the canvas's {red}, {dark}");
 }
 
+/// A viewport that misses the characters and frame still draws the type path's shadow.
+#[test]
+fn a_type_path_shadow_reaches_a_viewport_outside_the_text_bounds() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let viewport = Rect::new(300.0, 0.0, 500.0, 200.0);
+    let bounds = doc.node(id).unwrap().visual_bounds().unwrap();
+    assert!(bounds.x1 < viewport.x0, "the viewport misses the text and its frame");
+    let dark_pixels = |doc: &Document| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let image = Renderer::new().render(doc, 200, 200, Affine::translate((-viewport.x0, -viewport.y0)), &opts);
+        let mut dark = 0;
+        for y in 0..200 {
+            for x in 0..200 {
+                let p = image.pixel(x, y);
+                dark += usize::from(p[0] < 80 && p[1] < 80 && p[2] < 80);
+            }
+        }
+        dark
+    };
+    assert_eq!(dark_pixels(&doc), 0, "without the effect nothing reaches the viewport");
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+    t.type_path_paint.as_deref_mut().unwrap().effects.push(vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 300, "y": 0, "blur": 0, "opacity": 100}),
+        visible: true,
+    });
+    assert!(dark_pixels(&doc) > 0, "the type path's shadow reaches the viewport");
+}
+
+/// A stored type path stroke grows ordinary type bounds but contributes nothing in perspective.
+#[test]
+fn perspective_type_bounds_ignore_the_stored_type_path_stroke() {
+    let mut s = session();
+    let id = area(&mut s);
+    let mut plain = s.doc().unwrap().doc.node(id).unwrap().clone();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 100})).unwrap();
+    let mut stroked = s.doc().unwrap().doc.node(id).unwrap().clone();
+    assert!(stroked.visual_bounds().unwrap().width() > plain.visual_bounds().unwrap().width());
+    let attachment = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)));
+    plain.extras_mut().perspective = attachment.clone();
+    stroked.extras_mut().perspective = attachment;
+    assert!(stroked.type_path_shape().is_none(), "the stored type path does not draw in perspective");
+    assert_eq!(stroked.visual_bounds(), plain.visual_bounds());
+}
+
 #[test]
 fn the_type_paths_stroke_reaches_into_the_visual_bounds_and_scales_with_the_type() {
     let mut s = session();
@@ -616,6 +694,71 @@ fn gradient_edits_paint_the_selected_type_path_and_leave_the_runs_unchanged() {
     assert_eq!(g.geom.unwrap().end, Point::new(frame.x1, frame.y1));
     assert_eq!(type_path(&s, id).fill_paint(), fill, "an explicit stroke row keeps the fill");
     assert_eq!(text(&s, id).runs, original.runs);
+}
+
+/// Null target keys leave the active type path stroke row in charge of both gradient commands,
+/// even with the Fill proxy in front.
+#[test]
+fn type_path_gradient_edits_with_null_targets_use_the_active_row_kind() {
+    for (cmd, edit) in [("paint.editGradient", json!({"kind": "radial"})), ("paint.setGradientGeom", json!({"start": [20, 20], "end": [180, 140]}))] {
+        for target in [json!({"ids": null}), json!({"id": null}), json!({"ids": null, "id": null})] {
+            let mut s = session();
+            let id = area(&mut s);
+            let runs = text(&s, id).runs;
+            s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+            s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+            s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+            s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+            s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+            assert!(s.fill_active);
+            assert_eq!(s.appearance_item(), Some(1));
+            let before = type_path(&s, id);
+            let mut params = target;
+            params.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
+            s.execute(cmd, &params).unwrap();
+            let after = type_path(&s, id);
+            assert!(matches!(after.stroke_at(Some(1)).unwrap().paint, Paint::Gradient(_)), "{cmd}: {params}");
+            assert_eq!(after.fill_paint(), before.fill_paint(), "{cmd}: {params}");
+            assert_eq!(text(&s, id).runs, runs);
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(type_path(&s, id), before);
+        }
+    }
+}
+
+/// Both gradient commands repaint a stroke cleared with None using the shared default weight,
+/// keep its other options and the characters, and restore the cleared row on Undo.
+#[test]
+fn type_path_gradients_restore_the_weight_of_a_cleared_stroke() {
+    for (cmd, params) in [
+        ("paint.editGradient", json!({"item": 1, "kind": "radial", "aspect": 60})),
+        ("paint.setGradientGeom", json!({"item": 1, "start": [20, 20], "end": [180, 140]})),
+    ] {
+        let mut s = session();
+        let id = area(&mut s);
+        let runs = text(&s, id).runs;
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 4, "cap": "round"})).unwrap();
+        s.execute("paint.none", &json!({})).unwrap();
+        let cleared = type_path(&s, id);
+        let old = cleared.stroke_at(Some(1)).unwrap();
+        assert!(old.paint.is_none());
+        assert_eq!(old.width, 0.0);
+        let n = undo_len(&s);
+        s.execute(cmd, &params).unwrap();
+        let after = type_path(&s, id);
+        let stroke = after.stroke_at(Some(1)).unwrap();
+        assert!(matches!(stroke.paint, Paint::Gradient(_)), "{cmd}");
+        assert!(stroke.width > old.width, "{cmd}: the stroke paints with a positive weight");
+        assert_eq!(stroke.cap, old.cap);
+        assert_eq!(after.fill_paint(), cleared.fill_paint());
+        assert_eq!(text(&s, id).runs, runs);
+        assert_eq!(undo_len(&s), n + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(type_path(&s, id), cleared);
+    }
 }
 
 /// Selected type paths fit gradients to their own paint bounds by default, while a selection

@@ -36,8 +36,8 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
 /// The type path's own fill and stroke ([`TextObject::type_path_appearance`]) as a text object's
 /// frame or path holds them: at most one solid fill below at most one plain solid stroke, each
 /// shown at full opacity in Normal mode, without effects. Strokes need a finite, positive width.
-/// `Some((None, None))` without drawable rows; `None`
-/// when the type path has fills or strokes the frame or path can't hold.
+/// `Some((None, None))` without drawable rows; `None` when the type path has fills or strokes the
+/// frame or path can't hold, or drawable rows on more than one non-empty subpath.
 fn type_path_inline(t: &TextObject) -> Option<(Option<&FillLayer>, Option<&StrokeLayer>)> {
     let Some(ap) = t.type_path_appearance() else { return Some((None, None)) };
     // A fill or stroke without paint, or a stroke without a drawable width, draws nothing.
@@ -47,9 +47,20 @@ fn type_path_inline(t: &TextObject) -> Option<(Option<&FillLayer>, Option<&Strok
     if !ap.effects.is_empty() || !items.iter().all(plain) {
         return None;
     }
+    if items.is_empty() {
+        return Some((None, None));
+    }
+    // The text object's frame or path holds one subpath; paint on more goes to a path of its own.
+    let path = match &t.kind {
+        TextKind::Point => None,
+        TextKind::Area { frame } => Some(frame),
+        TextKind::OnPath { path, .. } => Some(path),
+    };
+    if path.is_some_and(|p| p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).take(2).count() > 1) {
+        return None;
+    }
     let solid = |f: &FillLayer| matches!(f.paint, Paint::Solid { .. });
     match items.as_slice() {
-        [] => Some((None, None)),
         [AppearanceItem::Fill(f)] if solid(f) => Some((Some(f), None)),
         [AppearanceItem::Stroke(s)] if direct_stroke(s) => Some((None, Some(s))),
         [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if solid(f) && direct_stroke(s) => Some((Some(f), Some(s))),

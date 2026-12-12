@@ -451,8 +451,14 @@ const DUPLICATE_ITEM: &str = "ui.appearance.duplicateItem";
 const REMOVE_ITEM: &str = "ui.appearance.removeItem";
 const THUMBNAIL: &str = "ui.appearance.thumbnail";
 
+/// Whether the selection supports adding, duplicating, deleting and reordering appearance rows.
+/// Type paths keep their fixed fill and stroke rows.
+fn can_edit_stack(app: &VectorcraftApp) -> bool {
+    !app.session.active().is_some_and(|st| st.selection.is_type_paths())
+}
+
 /// The Appearance panel: the object row, the stack of the selected object (or of new art with
-/// nothing selected) and the footer; Delete in the list removes the picked rows.
+/// nothing selected) and the footer; Delete removes picked rows when the selection supports stack edits.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let node = first_subject(app);
     let summary = summary(app);
@@ -468,8 +474,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let list_id = ui.scope_id().with(("appearance-rows", document));
     // A selected type path takes only a fill and a stroke: the rows edit them, and the footer's
     // buttons, which add, remove and reorder rows, stay off.
-    let type_paths = app.session.active().is_some_and(|st| st.selection.is_type_paths());
-    let has = node.is_some() && !type_paths;
+    let has = node.is_some() && can_edit_stack(app);
     // A dragged fill/stroke or effect row lights Duplicate and Delete up, also with nothing picked.
     let dragged = craft::ui::runtime::drag::active::<ListDrag<RowKey>>(ui.ctx())
         .is_some_and(|drag| drag.list == list_id && button_drop_command(&drag.keys, true).is_some());
@@ -568,7 +573,8 @@ fn object_row_label(app: &VectorcraftApp, summary: Option<&Summary>, mixed: bool
     }
 }
 
-/// The list over `rows` (`order` their keys), bound to `selection`.
+/// The list over `rows` (`order` their keys), bound to `selection`, with dragging and reordering
+/// off when the selection does not support stack edits.
 fn show_list(
     ui: &mut Ui,
     cx: &RowCx<'_>,
@@ -578,6 +584,7 @@ fn show_list(
     list_id: egui::Id,
     copy: bool,
 ) -> CollectionResponse<RowKey, RowEvent> {
+    let can_edit = can_edit_stack(cx.app);
     let columns = vec![
         ColumnSpec::toggle(EYE, Label::Empty, ToggleColumn::default()).icon(IconId::new("eye")),
         ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0)),
@@ -589,10 +596,14 @@ fn show_list(
         // start where the Stroke and Fill labels do.
         .tree_leaves(TreeLeaves::Aligned)
         .columns(columns)
+        // The list takes Delete even for rows it can't delete, so the key doesn't reach the
+        // canvas and delete the selected objects; [`apply_list`] ignores it then.
         .deletable(true)
         .selection(Bind::bound(selection))
-        .can_drag(|key: &RowKey| key.drags());
-    if let Some(n) = cx.node {
+        .can_drag(move |key: &RowKey| can_edit && key.drags());
+    if let Some(n) = cx.node
+        && can_edit
+    {
         let mix = cx.mix;
         list = list
             .reorder(ReorderRule::new().copy_with(CopyKeys::Alt).into_groups())
@@ -602,7 +613,7 @@ fn show_list(
 }
 
 /// Applies what the list reported: the picks (the one-list rule, then the active row), opened
-/// rows, eyes, activations, Delete and a reorder.
+/// rows, eyes and activations; deletion and reordering run only for selections that support stack edits.
 fn apply_list(
     app: &mut VectorcraftApp,
     node: Option<&Node>,
@@ -611,6 +622,7 @@ fn apply_list(
     selection: Selection<RowKey>,
     list: CollectionResponse<RowKey, RowEvent>,
 ) {
+    let can_edit = can_edit_stack(app);
     let (mut picked, mut deleted) = (false, false);
     let (mut eyes, mut activated, mut moved) = (vec![], vec![], None);
     for event in list.events {
@@ -627,8 +639,8 @@ fn apply_list(
             }
             CollectionEvent::Activate(key) => activated.push(key),
             CollectionEvent::ContextMenu(request) => app.ui.appearance_panel.menu = Some(request.key),
-            CollectionEvent::Delete(_) => deleted = true,
-            CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) => moved = Some(after),
+            CollectionEvent::Delete(_) if can_edit => deleted = true,
+            CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) if can_edit => moved = Some(after),
             _ => {}
         }
     }
@@ -668,9 +680,11 @@ enum RowAct {
 /// The context menu of row `key` of `n`, hanging from the list, which picked the row unless it was picked already:
 /// Clear Appearance and Reduce to Basic Appearance on the object row; Duplicate, Delete and Hide or Show on a
 /// fill/stroke row, and Edit Effect…, Duplicate, Delete and Hide or Show on an effect row, Duplicate and Delete for
-/// every picked row of its kind. The other rows have none.
+/// every picked row of its kind. Duplicate and Delete are disabled when the selection does not support
+/// stack edits. The other rows have none.
 fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &Node, key: RowKey) {
     let sel = current_sel(app, Some(n));
+    let can_edit = can_edit_stack(app);
     let rows: Vec<(RowAct, &str, bool)> = match key {
         RowKey::Object => vec![
             (RowAct::Clear, tl!("Clear Appearance"), true),
@@ -690,7 +704,7 @@ fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &
                 (true, false) => tl!("Hide Fill"),
                 (false, false) => tl!("Show Fill"),
             };
-            vec![(RowAct::Duplicate, duplicate, true), (RowAct::Delete, delete, true), (RowAct::Eye(!it.visible()), eye, true)]
+            vec![(RowAct::Duplicate, duplicate, can_edit), (RowAct::Delete, delete, can_edit), (RowAct::Eye(!it.visible()), eye, true)]
         }
         RowKey::Effect(_) | RowKey::ItemEffect(..) => {
             let Some((item, k)) = key.effect() else { return };
@@ -701,8 +715,8 @@ fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &
             let eye = if e.visible { tl!("Hide Effect") } else { tl!("Show Effect") };
             vec![
                 (RowAct::EditEffect, tl!("Edit Effect…"), true),
-                (RowAct::Duplicate, duplicate, true),
-                (RowAct::Delete, delete, true),
+                (RowAct::Duplicate, duplicate, can_edit),
+                (RowAct::Delete, delete, can_edit),
                 (RowAct::Eye(!e.visible), eye, true),
             ]
         }

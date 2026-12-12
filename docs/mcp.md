@@ -1006,8 +1006,14 @@ paint and stroke. Row resolution applies to `paint.setFill`, `paint.setStroke`, 
 `stroke.widthProfile.set`, `stroke.weightUp` and `stroke.weightDown`: without `item`, they use the active row only
 when every target has the edited kind at that index; otherwise they use the topmost row of that kind. `paint.none`
 always omits `item`. `paint.swap` swaps the top fill and stroke, and `paint.default` replaces the type path's
-appearance; neither resolves `item` or the active row. Paint opacity proxies and mixed values in the Stroke panel
-use the same row resolution.
+appearance; neither resolves `item` or the active row. Type paths receive the default art appearance, a white fill and
+1 pt black stroke, or the redefined Default Graphic Style; their characters keep their appearance. When type objects
+are selected instead, their characters receive a black fill and no stroke. Paint opacity proxies and mixed values in
+the Stroke panel use the same row resolution. Null `ids` and `id` count as omitted when the gradient commands infer the
+edited kind from the active type path row. Repainting a type path stroke cleared with `paint.none` restores its 1 pt
+weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
+An opacity-only `paint.setFill` or `paint.setStroke` reports only the paths with a row that takes the opacity as
+`objects`; paths without that row are skipped, and a request with no such path is refused.
 For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient once across the targeted type paths'
 bounds: geometric bounds for fills, stroke paint bounds for strokes. The
 default `span: "object"` fits each path separately; invalid span values are refused. A click or a marquee on a type

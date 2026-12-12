@@ -128,7 +128,8 @@ impl Selection {
         self.set(ids.iter().copied());
         self.type_paths.extend(ids);
     }
-    /// Are type paths selected, and nothing else ([`Selection::type_paths`])?
+    /// Is [`Selection::type_paths`] nonempty, with every selected object id in it?
+    /// Other selection kinds, such as guides, are not checked.
     pub fn is_type_paths(&self) -> bool {
         !self.type_paths.is_empty() && self.objects.iter().all(|id| self.type_paths.contains(id))
     }

@@ -2211,6 +2211,56 @@ fn a_type_path_keeps_its_fill_and_stroke() {
     assert!(near(rgb_of(&path.stroke_paint()), blue) && (path.stroke_width() - 3.0).abs() < 1e-6, "{path:?}");
 }
 
+/// A solid fill on a two-contour area frame survives as a separate compound path behind the type.
+#[test]
+fn a_compound_area_frame_keeps_both_painted_contours() {
+    let mut doc = typed();
+    let area = texts(&doc)[1].0.id;
+    let Some(NodeKind::Text(t)) = doc.node_mut(area).map(|n| &mut n.kind) else { panic!("area type is missing") };
+    let TextKind::Area { frame } = &mut t.kind else { panic!("expected area type") };
+    frame.subpaths.extend(shapes::rectangle(Rect::new(120.0, 0.0, 160.0, 50.0)).subpaths);
+    paint_type_path(&mut doc, area, Appearance::basic(red(), Paint::None, 0.0));
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    let back = crate::import(&out.bytes).unwrap().document;
+    let read = texts(&back);
+    let TextKind::Area { frame } = &read[1].1.kind else { panic!("expected area type after import") };
+    assert_eq!(frame.subpaths.len(), 1, "the text object still uses its first contour as its frame");
+    assert!(read[1].1.type_path_appearance().is_none(), "paint belongs to the separate compound path");
+    let mut painted_contours = 0;
+    back.walk(|n| {
+        if let NodeKind::Compound { children, .. } = &n.kind
+            && !n.appearance.fill_paint().is_none()
+        {
+            painted_contours += children.iter().filter_map(|c| c.path_data()).map(|p| p.subpaths.len()).sum::<usize>();
+            let [r, g, b] = n.appearance.fill_paint().color().expect("solid frame fill").to_rgb();
+            assert!(r > g && r > b, "the compound path keeps its red fill");
+        }
+    });
+    assert_eq!(painted_contours, 2, "both frame contours are painted after export and import");
+}
+
+/// A two-contour area frame whose only stroke has no width draws nothing, so no path is written
+/// for it beside the type.
+#[test]
+fn a_compound_area_frame_without_drawable_paint_writes_no_path() {
+    let mut doc = typed();
+    let area = texts(&doc)[1].0.id;
+    let Some(NodeKind::Text(t)) = doc.node_mut(area).map(|n| &mut n.kind) else { panic!("area type is missing") };
+    let TextKind::Area { frame } = &mut t.kind else { panic!("expected area type") };
+    frame.subpaths.extend(shapes::rectangle(Rect::new(120.0, 0.0, 160.0, 50.0)).subpaths);
+    paint_type_path(&mut doc, area, Appearance::basic(Paint::None, red(), 0.0));
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    let back = crate::import(&out.bytes).unwrap().document;
+    let mut shapes = 0;
+    back.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            shapes += 1;
+        }
+    });
+    assert_eq!(shapes, 0, "only the type objects come back");
+    assert_eq!(texts(&back).len(), texts(&doc).len());
+}
+
 /// A zero-width frame stroke stays absent after export and import, with or without a fill.
 #[test]
 fn zero_width_type_path_strokes_do_not_become_hairlines() {

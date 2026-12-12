@@ -1085,6 +1085,20 @@ fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
     Ok(params)
 }
 
+/// Resolve a gradient edit's row, treating null target keys as omitted for selected type paths
+/// so the active row also determines the implicit fill or stroke kind.
+fn gradient_item_target(s: &Session, p: &Value, cmd: &str) -> Result<ItemTarget> {
+    let null_target = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(Value::is_null));
+    if null_target && !super::typepath::targets(s, p)?.is_empty() {
+        let mut p = p.clone();
+        if let Some(params) = p.as_object_mut() {
+            params.retain(|key, value| !matches!(key.as_str(), "ids" | "id") || !value.is_null());
+        }
+        return item_target(s, &p, cmd);
+    }
+    item_target(s, p, cmd)
+}
+
 /// Whether a gradient edit `cmd` with params `p` changes a stroke ([`edits_stroke`]). With type
 /// paths selected ([`super::typepath::targets`]): the `stroke` param, else the kind of the type
 /// path's row that `item` names, else the stroke when the Stroke proxy is in front.
@@ -1105,13 +1119,15 @@ fn gradient_edits_stroke(s: &Session, p: &Value, item: ItemTarget, cmd: &str) ->
     edits_stroke(s, p, item, !s.fill_active, cmd)
 }
 
+/// Edit the targeted gradient, restoring an unpainted type path stroke's weight before fitting
+/// new paint to it. A stop-only edit leaves rows without a gradient unchanged.
 fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.editGradient";
     // While the active tool paints with the chosen fill or stroke, the gradient it paints with changes; the
     // selection keeps its own.
     let for_tool = super::paint::tool_gradient_params(s, p, C)?;
     let p = for_tool.as_ref().unwrap_or(p);
-    let item = item_target(s, p, C)?;
+    let item = gradient_item_target(s, p, C)?;
     let stroke = gradient_edits_stroke(s, p, item, C)?;
     check_switches(p, &["reverse", "dither"], C)?;
     check_numbers(p, &["angle"], C)?;
@@ -1189,6 +1205,9 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         let shapes: std::collections::BTreeMap<_, _> =
             type_paths.iter().filter_map(|id| Some((*id, super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?))).collect();
         let changed = super::typepath::edit(s, &type_paths, "Gradient", |ap, id, bounds| {
+            if stroke && !stop_edit {
+                super::paint::restore_unpainted_stroke(ap, index, &new_default);
+            }
             let b = if stroke { ap.stroke_at(index).map(|st| st.paint_bounds(bounds)) } else { Some(bounds) };
             let inside = shapes.get(&id).map(|n| n.contains_fn());
             let inside: &dyn Fn(Point) -> bool = match &inside {
@@ -1406,6 +1425,8 @@ fn vector_paint(cur: &Paint, e: &GeomEdit, to_doc: Affine, bounds: Option<Rect>,
     Ok(Some(Paint::Gradient(Box::new(gp))))
 }
 
+/// Set the targeted gradient's placement, restoring an unpainted type path stroke's weight
+/// before fitting the gradient to its paint bounds.
 fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.setGradientGeom";
     let edit = GeomEdit::parse(p).map_err(|e| bad(C, e))?;
@@ -1415,7 +1436,7 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
         p["item"] = i;
     }
     let p = &p;
-    let item = item_target(s, p, C)?;
+    let item = gradient_item_target(s, p, C)?;
     let stroke = gradient_edits_stroke(s, p, item, C)?;
     let item = item.of_kind(s, !stroke);
     let type_paths = super::typepath::targets(s, p)?;
@@ -1423,9 +1444,12 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
         let index = super::typepath::item(s, p, &type_paths, !stroke, C)?;
         let model = super::paint::new_color_model(s, &Value::Null);
         let changed = super::typepath::edit(s, &type_paths, "Gradient", |ap, _, bounds| {
+            let cur = Paint::Gradient(Box::new(gradient_for_edit(ap.paint_at(index, !stroke).unwrap_or(&Paint::None), model.as_ref())));
+            if stroke {
+                super::paint::restore_unpainted_stroke(ap, index, &cur);
+            }
             let b = if stroke { ap.stroke_at(index).map(|st| st.paint_bounds(bounds)) } else { Some(bounds) };
-            let cur = ap.paint_at(index, !stroke).unwrap_or(&Paint::None);
-            if let Some(np) = vector_paint(cur, &edit, Affine::IDENTITY, b, model.as_ref()).map_err(|e| bad(C, e))? {
+            if let Some(np) = vector_paint(&cur, &edit, Affine::IDENTITY, b, model.as_ref()).map_err(|e| bad(C, e))? {
                 ap.set_paint_at(index, !stroke, np);
             }
             Ok(())

@@ -48,6 +48,8 @@ const MAX_TAB_POSITION: f64 = 100_000.0;
 const MAX_STORY_TABS: usize = 1 << 20;
 /// The warning when [`MAX_STORY_TABS`] leaves tab stops out.
 const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
+/// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.
+const TYPE_PATH_PATTERN_LEFT_OUT: &str = "pattern fills on the frame or path of type were left out";
 /// Most values read before one operator in a re-encoding section.
 const MAX_ENCODING_VALUES: usize = 1024;
 /// Most text paths read in one text object (its linked areas); the frames of others are left out,
@@ -86,6 +88,10 @@ struct TextPath {
     /// The fill and stroke the frame or path was painted with (`F`, `S`, `B` and their closing
     /// forms): the type path's own ([`TextObject::type_path_paint`]). None for `N` and `n`.
     paint: Option<vectorcraft_doc::Appearance>,
+    /// A requested fill or stroke has an unresolved pattern and no gradient replacing it.
+    unread_paint: bool,
+    /// The operator that painted the frame or path asked for a stroke, read or not.
+    stroked: bool,
 }
 
 /// Paragraphs in a row that start with the same attributes.
@@ -515,7 +521,7 @@ impl Reader<'_> {
         let start = start.filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(0.0);
         t.past_limit |= t.paths.len() >= MAX_TEXT_PATHS;
         if !t.past_limit {
-            t.paths.push(TextPath { matrix, start, path: None, paint: None });
+            t.paths.push(TextPath { matrix, start, path: None, paint: None, unread_paint: false, stroked: false });
         }
         t.in_path = true;
     }
@@ -523,10 +529,10 @@ impl Reader<'_> {
     /// The path painted with `op` (or `TP`, ending the text path, with none): the text path's
     /// frame or path. Lowercase operators close its last subpath. A fill or stroke it is painted
     /// with is the type path's own. Pending gradient paint belongs to this path and is consumed here.
+    /// Missing gradients invalidate symbol art; unresolved patterns mark the frame unread.
     pub(super) fn text_path(&mut self, op: Option<&str>) {
         let mut path = std::mem::take(&mut self.path);
         let kinds = std::mem::take(&mut self.path_kinds);
-        self.end_path_quietly();
         if op.and_then(|op| op.chars().next()).is_some_and(|c| c.is_ascii_lowercase()) {
             close(&mut path);
         }
@@ -540,12 +546,24 @@ impl Reader<'_> {
             self.set_instance(&i);
         }
         let (fill_paint, stroke_paint) = (self.pending_fill.take(), self.pending_stroke.take());
+        let missing = self.symbol.as_mut().map_or((false, false), |h| (std::mem::take(&mut h.missing_fill), std::mem::take(&mut h.missing_stroke)));
+        self.end_path_quietly();
+        if path.elements().is_empty() {
+            return;
+        }
+        if (missing.0 && fill) || (missing.1 && stroke) {
+            self.left_out_of_symbol();
+        }
+        // A pattern that isn't read leaves its fill or stroke out of the type path.
+        let unread_fill = fill && self.pending_unread_fill && fill_paint.is_none();
+        let unread_stroke = stroke && self.pending_unread_stroke && stroke_paint.is_none();
+        let unread = unread_fill || unread_stroke;
         let gs = self.gs.clone();
         let mut items = vec![];
-        if fill {
+        if fill && !unread_fill {
             items.push(AppearanceItem::Fill(FillLayer { overprint: gs.overprint_fill, ..FillLayer::new(fill_paint.unwrap_or(gs.fill.clone())) }));
         }
-        if stroke {
+        if stroke && !unread_stroke {
             items.push(AppearanceItem::Stroke(self.stroke_layer(stroke_paint.unwrap_or(gs.stroke.clone()), &gs)));
         }
         if let Some(p) = self.text.as_mut().filter(|t| !t.past_limit).and_then(|t| t.paths.last_mut())
@@ -554,23 +572,35 @@ impl Reader<'_> {
         {
             p.path = Some((path, kinds));
             p.paint = (!items.is_empty()).then(|| vectorcraft_doc::Appearance { items, ..Default::default() });
+            p.unread_paint = unread;
+            p.stroked = stroke;
         }
     }
 
     /// Add the current stroke to the text path's saved appearance after a gradient fill
     /// (`1 BB` or `2 BB`), keeping its fill and any stroke already present. Close the saved path's
-    /// last subpath first when `close_path` is true (`2 BB`); preserve its closure for `1 BB`.
+    /// last subpath first when `close_path` is true (`2 BB`); preserve its closure for `1 BB`. A
+    /// stroke whose pattern isn't read is left out, and the text path is marked as having unread paint.
     pub(super) fn stroke_text_path(&mut self, close_path: bool) {
         let gs = self.gs.clone();
         let stroke = self.stroke_layer(gs.stroke.clone(), &gs);
+        let unread = self.pending_unread_stroke;
+        // The path was painted (with paint that was read, or a fill whose pattern was left out)
+        // without a stroke, read or left out.
         if let Some(p) = self.text.as_mut().filter(|t| !t.past_limit).and_then(|t| t.paths.last_mut())
-            && let Some(paint) = p.paint.as_mut()
-            && !paint.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(_)))
+            && p.path.is_some()
+            && (p.paint.is_some() || p.unread_paint)
+            && !p.stroked
         {
+            p.stroked = true;
             if close_path && let Some((path, _)) = p.path.as_mut() {
                 close(path);
             }
-            paint.items.push(AppearanceItem::Stroke(stroke));
+            if unread {
+                p.unread_paint = true;
+            } else {
+                p.paint.get_or_insert_with(Default::default).items.push(AppearanceItem::Stroke(stroke));
+            }
         }
     }
 
@@ -942,7 +972,8 @@ impl Reader<'_> {
     /// area (final-form, §15.1) is laid out again. The frames are added last to first, so the
     /// object's dictionary that follows names the first one ([`Reader::each_linked_frame`]).
     /// Point type is read at its first text path; area type and type on a path at the first one
-    /// that has a frame or path (else at the first one, as point type).
+    /// that has a frame or path (else at the first one, as point type). Unresolved frame paint
+    /// follows ordinary paths' handling for patterns, hidden art, masks, and unread objects.
     pub(super) fn end_text(&mut self, hidden: bool) -> Result<(), String> {
         let Some(mut t) = self.text.take() else { return Ok(()) };
         if t.runs.is_empty() {
@@ -961,11 +992,11 @@ impl Reader<'_> {
             kind => vec![(kind, areas.first().copied().or(t.paths.first()))],
         };
         // Each frame or path keeps the fill and stroke it was painted with.
-        let placed: Vec<(Affine, TextKind, Option<vectorcraft_doc::Appearance>)> = picked
+        let placed: Vec<(Affine, TextKind, Option<vectorcraft_doc::Appearance>, bool)> = picked
             .into_iter()
             .map(|(kind, p)| {
                 let (m, kind) = placed(kind, p);
-                (m, kind, p.and_then(|p| p.paint.clone()))
+                (m, kind, p.and_then(|p| p.paint.clone()), p.is_some_and(|p| p.unread_paint))
             })
             .collect();
         if t.kind == 1 && (t.past_limit || all_areas > placed.len()) {
@@ -993,7 +1024,7 @@ impl Reader<'_> {
         // The tab stops copied into the paragraphs and frames.
         let mut copied = 0;
         let mut nodes = Vec::with_capacity(placed.len());
-        for (m, kind, paint) in placed {
+        for (m, kind, paint, unread) in placed {
             let mut obj = TextObject::point(kurbo::Point::ZERO, "", last_style.clone());
             // Point type has no type path to paint.
             obj.type_path_paint = paint.filter(|_| !matches!(kind, TextKind::Point)).map(Box::new);
@@ -1011,12 +1042,12 @@ impl Reader<'_> {
                 }
                 None => obj.set_all_paras(within_tabs(&last_para, &mut copied, &mut t.tabs_left_out)),
             }
-            nodes.push(self.new_node(NodeKind::Text(Box::new(obj)), &t.gs));
+            nodes.push((self.new_node(NodeKind::Text(Box::new(obj)), &t.gs), unread));
         }
         if t.tabs_left_out {
             self.warn(TABS_LEFT_OUT);
         }
-        let frames: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+        let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
         // Type used as a mask clips the objects of its clipping group, as a `W` path does. A
         // clipping path is one object, and wraparound text and compound paths don't clip their
         // objects with type, so the frames of linked areas and type in those don't clip, with a
@@ -1032,7 +1063,7 @@ impl Reader<'_> {
         if t.clips && !can_clip {
             self.warn(MASK_NOT_CLIPPED);
         }
-        for node in nodes.into_iter().rev() {
+        for (node, unread) in nodes.into_iter().rev() {
             if t.clips
                 && can_clip
                 && let Some(f) = self.frames.last_mut()
@@ -1040,6 +1071,21 @@ impl Reader<'_> {
                 f.clips.push(f.children.len());
             }
             self.add(node, t.hidden || hidden)?;
+            // A type path fill or stroke whose pattern isn't read is left out with a warning; the
+            // type is kept rather than replaced by page art, which would match only its frame or
+            // path and drop the characters.
+            // In a pattern tile or an opacity mask, the art is incomplete as it is for a path.
+            if unread && self.pattern.is_some() {
+                self.unsupported.insert("pattern fills".into());
+            } else if unread && (((t.hidden || hidden) && !self.in_mask()) || t.gs.hidden || !self.shown()) {
+                self.hidden_unread.insert("pattern fills".into());
+            } else if unread && self.in_mask() {
+                self.unreadable("pattern fills", false);
+            } else if unread {
+                // A symbol's art missing a fill or stroke is not a complete definition.
+                self.left_out_of_symbol();
+                self.warn(TYPE_PATH_PATTERN_LEFT_OUT);
+            }
         }
         if frames.len() > 1 {
             self.doc.text_threads.push(frames);
