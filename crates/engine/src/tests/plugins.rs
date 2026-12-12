@@ -2239,6 +2239,25 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
     assert_eq!(r["failed"].as_array().map(Vec::len), Some(2), "{r}");
 }
 
+/// A plug-in file a load has opened is checked by its real path in the scope the load began in,
+/// also on another thread: inside the read root it passes, and outside it is refused.
+#[cfg(unix)]
+#[test]
+fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
+    use crate::file_access::{AutomationRoots, ScopeHandle, confine};
+    let base = crate::tests_links::Folder::new("plugin-opened-check");
+    let (inside, outside) = (base.0.join("in"), base.0.join("out"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let (inside, outside) = (std::fs::canonicalize(&inside).unwrap(), std::fs::canonicalize(&outside).unwrap());
+    let roots = AutomationRoots::new(&[&inside], &[]).unwrap();
+    let check = confine(roots.as_ref(), || crate::cmd::plugin::opened_check(ScopeHandle::capture_now()));
+    let (a, b) = (inside.join("a.wasm"), outside.join("b.wasm"));
+    let (a, b) = std::thread::spawn(move || (check(&a), check(&b))).join().unwrap();
+    assert_eq!(a, Ok(()));
+    assert!(b.as_ref().is_err_and(|e| e.contains("b.wasm")), "{b:?}");
+}
+
 /// Under automation read roots, a plug-in turned off for the next launch is listed with a file
 /// outside them named by its file name, and `plugin.setEnabled` turns it on by that name.
 #[test]

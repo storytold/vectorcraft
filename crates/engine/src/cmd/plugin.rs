@@ -1758,20 +1758,23 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The plug-in in the `.wasm` file `path`, or in the `.vcplugin` manifest `path` and the `.js` file
 /// it names, and its module: for a JavaScript plug-in, the manifest with the script's text
-/// ([`registry::read_js_package`]). Under automation read roots the script must be inside them too.
+/// ([`registry::read_js_package`]). Under automation read roots the script must be inside them too,
+/// and each file is checked again once open, by its real path ([`opened_check`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn load_path(path: &str) -> Result<(Plugin, Vec<u8>)> {
     crate::file_access::check_read(path).map_err(EngineError::Other)?;
     let limits = vectorcraft_plugins::Limits::default();
     let file = std::path::Path::new(path);
+    let opened = opened_check(crate::file_access::ScopeHandle::capture());
     let bytes = if registry::is_js_package(file) {
         let allow = |script: &std::path::Path| match script.to_str() {
             Some(script) => crate::file_access::check_read(script),
             None => Err(format!("automation path rejected: {} isn't valid text", script.display())),
         };
-        registry::read_js_package(file, &allow).map_err(err)?
+        registry::read_js_package_bound(file, &allow, &opened).map_err(err)?
     } else {
-        crate::store::read_capped(file, limits.max_module_bytes as u64).map_err(EngineError::Other)?
+        let bound = |f: &std::fs::File| registry::opened_path(f).map_or(Ok(()), |real| opened(&real));
+        crate::store::read_capped_checked(file, limits.max_module_bytes as u64, bound).map_err(EngineError::Other)?
     };
     Ok((Plugin::load(&bytes, limits).map_err(err)?.with_source(path), bytes))
 }
@@ -1989,6 +1992,7 @@ fn start_folder_files(s: &Session, folder: &str, only: Option<&std::path::Path>,
     // thread, in the scope in force here (the automation roots and the script gate), as the
     // folder itself was.
     let scope = crate::file_access::ScopeHandle::capture_now();
+    let opened = opened_check(scope.clone());
     let allow = move |f: &std::path::Path| {
         scope.clone().run(|| match f.to_str() {
             Some(f) => crate::file_access::check_read(f),
@@ -2001,10 +2005,28 @@ fn start_folder_files(s: &Session, folder: &str, only: Option<&std::path::Path>,
     };
     // The modules start loading once the loads queued before them are done.
     let listed = match only {
-        Some(file) => registry::FolderLoad::list_file(file, allow),
-        None => registry::FolderLoad::list(std::path::Path::new(folder), allow),
+        Some(file) => registry::FolderLoad::list_file(file, allow, opened),
+        None => registry::FolderLoad::list(std::path::Path::new(folder), allow, opened),
     };
     pending(listed.map_err(|e| json!({"folder": folder, "error": e.to_string()})))
+}
+
+/// The check, in `scope`, of a plug-in file opened for reading, given the real path the system
+/// gives the open file ([`registry::OpenedCheck`]): a link put in place of a file after its path was
+/// checked is checked where it leads.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn opened_check(
+    scope: crate::file_access::ScopeHandle,
+) -> impl Fn(&std::path::Path) -> std::result::Result<(), String> + Send + Sync + 'static {
+    move |real: &std::path::Path| {
+        #[cfg(unix)]
+        return scope.clone().run(|| crate::file_access::check_read_real(real));
+        #[cfg(not(unix))]
+        {
+            let _ = (&scope, real);
+            Ok(())
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
