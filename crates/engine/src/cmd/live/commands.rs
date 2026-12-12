@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reshape Spine Segment",
             [],
             None,
-            "{id? (default: the selected blend), segment: index, t: 0..1, dx, dy, perpendicular?: bool} bend a segment of the blend's spine so its point at t moves by (dx, dy), as path.reshapeSegment bends a path's (perpendicular too): a straight spine turns into a curve (#1111)",
+            "{id? (default: the selected blend), segment: index, t: 0..1, dx, dy, perpendicular?: bool, keepAngles?: bool (default: prefs reshapeKeepsHandleAngles)} bend a segment of the blend's spine so its point at t moves by (dx, dy), as path.reshapeSegment bends a path's (perpendicular and keepAngles too): a straight spine turns into a curve (#1111)",
             has_doc,
             spine_reshape_segment
         ),
