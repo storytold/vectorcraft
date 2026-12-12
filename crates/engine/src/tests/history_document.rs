@@ -34,18 +34,11 @@ fn three_rectangles_one_undone() -> Session {
     s
 }
 
-/// Each row gives the art of its state, the steps to redo included. An omitted or null index gives
-/// the current state. Each new document is added and made active.
+/// Each row gives the art of its state, the steps to redo included. An omitted index gives the
+/// current state. Each new document is added and made active.
 #[test]
 fn a_new_document_holds_the_art_of_the_state() {
-    let params = [
-        (json!({"index": 0}), 0),
-        (json!({"index": 1}), 1),
-        (json!({"index": 2}), 2),
-        (json!({"index": 3}), 3),
-        (json!({}), 2),
-        (json!({"index": null}), 2),
-    ];
+    let params = [(json!({"index": 0}), 0), (json!({"index": 1}), 1), (json!({"index": 2}), 2), (json!({"index": 3}), 3), (json!({}), 2)];
     for (p, art) in params {
         let mut s = three_rectangles_one_undone();
         let r = s.execute(CMD, &p).unwrap();

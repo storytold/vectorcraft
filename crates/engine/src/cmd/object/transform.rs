@@ -519,10 +519,9 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         if dx == 0.0 && dy == 0.0 {
             return ok();
         }
-        return crate::cmd::path::nudge_anchors(
-            s,
-            &json!({ "dx": dx, "dy": dy, "patterns": p.get("patterns"), "interpolate": p.get("interpolate") }),
-        );
+        let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate"]);
+        (q["dx"], q["dy"]) = (json!(dx), json!(dy));
+        return crate::cmd::path::nudge_anchors(s, &q);
     }
     if objects && s.doc()?.selection.is_empty() {
         let copy = bool_or(p, "copy", false);
