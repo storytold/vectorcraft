@@ -35,6 +35,12 @@ struct L {
     bare: bool,
     /// The Pascal name's bytes, with no Unicode name block.
     legacy: Option<&'static [u8]>,
+    /// In a CMYK file, the C, M, Y and K samples as stored (255 − ink amount), the same for every
+    /// pixel, in place of `rgba`'s colors.
+    inks: Option<[u8; 4]>,
+    /// In a 16-bit CMYK file, the C, M, Y and K samples as stored, the same for every pixel, raw, in
+    /// place of `inks`.
+    wide_inks: Option<[u16; 4]>,
 }
 
 fn layer(name: &'static str, rect: [i32; 4], rgba: [u8; 4]) -> L {
@@ -53,6 +59,8 @@ fn layer(name: &'static str, rect: [i32; 4], rgba: [u8; 4]) -> L {
         zip: None,
         bare: false,
         legacy: None,
+        inks: None,
+        wide_inks: None,
     }
 }
 
@@ -154,11 +162,21 @@ fn layer_info(layers: &[L], depth: u16, rle: bool, psb: bool) -> Vec<u8> {
     for l in layers {
         let [t, lf, b, r] = l.rect;
         let (w, h) = ((r - lf).max(0) as usize, (b - t).max(0) as usize);
-        let mut channels: Vec<(i16, Vec<u8>)> = [(-1, l.rgba[3]), (0, l.rgba[0]), (1, l.rgba[1]), (2, l.rgba[2])]
-            .iter()
+        let colors: Vec<(i16, u8)> = match l.inks {
+            Some([c, m, y, k]) => vec![(0, c), (1, m), (2, y), (3, k)],
+            None => vec![(0, l.rgba[0]), (1, l.rgba[1]), (2, l.rgba[2])],
+        };
+        let mut channels: Vec<(i16, Vec<u8>)> = std::iter::once((-1, l.rgba[3]))
+            .chain(colors)
             .filter(|_| !l.bare)
-            .map(|&(id, v)| (id, channel(v, w * h, w, depth, rle, psb, l.zip)))
+            .map(|(id, v)| (id, channel(v, w * h, w, depth, rle, psb, l.zip)))
             .collect();
+        if let Some(wide) = l.wide_inks {
+            for ((_, d), v) in channels.iter_mut().skip(1).zip(wide) {
+                *d = vec![0, 0];
+                d.extend(std::iter::repeat_n(v.to_be_bytes(), w * h).flatten());
+            }
+        }
         if let (Some(pixels), Some((_, d))) = (&l.alpha, channels.first_mut()) {
             *d = vec![0, 0];
             for &p in pixels {
@@ -226,6 +244,19 @@ fn layer_info(layers: &[L], depth: u16, rle: bool, psb: bool) -> Vec<u8> {
 /// An RGB document of `w` × `h` pixels at 72 ppi holding `layers` (bottom first). 16- and 32-bit
 /// documents keep their layers in an `Lr16` or `Lr32` block.
 fn file(w: u32, h: u32, layers: &[L], depth: u16, rle: bool, psb: bool) -> Vec<u8> {
+    file_in(w, h, layers, depth, (rle, psb), 3, &[])
+}
+
+/// A CMYK document of `w` × `h` pixels at 72 ppi holding `layers` (bottom first, their inks in
+/// [`L::inks`]), with image resources `resources`.
+fn cmyk_file(w: u32, h: u32, layers: &[L], depth: u16, resources: &[u8]) -> Vec<u8> {
+    file_in(w, h, layers, depth, (false, false), 4, resources)
+}
+
+/// A document in color mode `mode` (3 RGB, 4 CMYK) as [`file`] describes, with image resources
+/// `resources`.
+fn file_in(w: u32, h: u32, layers: &[L], depth: u16, (rle, psb): (bool, bool), mode: u16, resources: &[u8]) -> Vec<u8> {
+    let colors = if mode == 4 { 4 } else { 3 };
     let info = layer_info(layers, depth, rle, psb);
     let length = |n: usize, out: &mut Vec<u8>| {
         if psb {
@@ -247,19 +278,20 @@ fn file(w: u32, h: u32, layers: &[L], depth: u16, rle: bool, psb: bool) -> Vec<u
     let mut f = b"8BPS".to_vec();
     f.extend(if psb { 2u16 } else { 1 }.to_be_bytes());
     f.extend([0; 6]);
-    f.extend(4u16.to_be_bytes());
+    f.extend((colors as u16 + 1).to_be_bytes());
     f.extend(h.to_be_bytes());
     f.extend(w.to_be_bytes());
     f.extend(depth.to_be_bytes());
-    f.extend(3u16.to_be_bytes());
+    f.extend(mode.to_be_bytes());
     f.extend(0u32.to_be_bytes());
-    f.extend(0u32.to_be_bytes());
+    f.extend((resources.len() as u32).to_be_bytes());
+    f.extend(resources);
     length(section.len(), &mut f);
     f.extend(section);
     // The merged image: raw, mid gray, opaque.
     f.extend([0, 0]);
     let n = (w * h) as usize * usize::from(depth / 8);
-    f.extend(std::iter::repeat_n(128, n * 3));
+    f.extend(std::iter::repeat_n(128, n * colors));
     f.extend(std::iter::repeat_n(255, n));
     f
 }
@@ -2102,6 +2134,338 @@ fn solid_color_fills_read_every_color_model() {
     assert_eq!(colors[4], [0, 255, 0, 255]);
     assert_eq!(image_of(&s, &d.layers[5]).1.get_pixel(0, 0).0, [7, 8, 9, 255]);
     assert_eq!(warnings, ["3 fill layers were not drawn (a gradient or pattern fill, a color that can't be read, or a shape that stores no pixels)"]);
+}
+
+/// The CMYK image blob `n`, an image object, refers to.
+fn cmyk_blob<'d>(d: &'d vectorcraft_doc::Document, n: &Node) -> &'d vectorcraft_doc::ImageBlob {
+    let NodeKind::Image(img) = &n.kind else { panic!("{} isn't an image", name(n)) };
+    &d.images[&img.key]
+}
+
+/// In a CMYK file, an opaque layer keeps its inks and the file's profile, as does a solid color
+/// fill in a CMYK color; a layer with transparency and a fill in an RGB color come in as RGB.
+/// Opened and placed alike.
+#[test]
+fn cmyk_layers_and_fills_keep_their_inks() {
+    let (profile, resources) = cmyk_profile_resource();
+    let mut fill = layer("Fill", [0, 0, 0, 0], [0; 4]);
+    fill.blocks.push((*b"SoCo", descriptor(&[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 60.0), (b"Blck", 20.0)])));
+    let mut rgb_fill = layer("Rgb fill", [0, 0, 0, 0], [0; 4]);
+    rgb_fill.blocks.push((*b"SoCo", descriptor(&[(b"redFloat", 0.0), (b"greenFloat", 0.0), (b"blueFloat", 1.0)])));
+    let layers = [
+        fill,
+        rgb_fill,
+        L { inks: Some([191, 127, 63, 223]), ..layer("Opaque", [1, 2, 2, 4], [0, 0, 0, 255]) },
+        L { inks: Some([191, 127, 63, 223]), ..layer("Faded", [0, 0, 2, 2], [0, 0, 0, 128]) },
+    ];
+    let f = cmyk_file(4, 4, &layers, 8, &resources);
+    let (s, r) = open(&f, json!({}));
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Fill", "Rgb fill", "Opaque", "Faded"], "{r}");
+    let image = |l: &Node| l.children().unwrap()[0].clone();
+    let fill = cmyk_blob(d, &image(&d.layers[0]));
+    assert!(fill.is_cmyk() && !fill.is_cmyk16());
+    let inks = fill.cmyk().unwrap();
+    assert_eq!((inks.width, inks.height), (4, 4), "the fill covers the canvas");
+    assert_eq!(inks.data[..4], [0, 255, 153, 51]);
+    assert!(!cmyk_blob(d, &image(&d.layers[1])).is_cmyk(), "an RGB color stays RGB");
+    let opaque = image(&d.layers[2]);
+    let blob = cmyk_blob(d, &opaque);
+    assert_eq!(blob.cmyk().unwrap().data, [64, 128, 192, 32, 64, 128, 192, 32], "two pixels of the stored inks");
+    assert_eq!(blob.cmyk_icc_profile().as_deref(), Some(&profile[..]));
+    let NodeKind::Image(im) = &opaque.kind else { panic!("the layer holds an image") };
+    assert_eq!(im.xf * kurbo::Point::ZERO, kurbo::Point::new(2.0, 1.0), "at its place on the canvas");
+    let faded = image(&d.layers[3]);
+    assert!(!cmyk_blob(d, &faded).is_cmyk(), "transparency isn't kept with inks");
+    assert_eq!(pixels_of(&s, &faded).1.get_pixel(0, 0).0[3], 128);
+    // Placed with its layers, the same images.
+    let (s, r) = place(&f, json!({"layers": true}));
+    let g = placed(&s, &r.unwrap());
+    let d = &s.doc().unwrap().doc;
+    let kids = g.children().unwrap();
+    assert_eq!(cmyk_blob(d, &kids[2]).cmyk().unwrap().data, [64, 128, 192, 32, 64, 128, 192, 32]);
+    assert!(cmyk_blob(d, &kids[0]).is_cmyk() && !cmyk_blob(d, &kids[3]).is_cmyk());
+}
+
+/// The generic CMYK profile, and the image resources that embed it in a file (resource 1039).
+fn cmyk_profile_resource() -> (std::sync::Arc<[u8]>, Vec<u8>) {
+    let profile = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GENERIC_CMYK).unwrap();
+    let mut resources = b"8BIM".to_vec();
+    resources.extend(1039u16.to_be_bytes());
+    resources.extend([0, 0]);
+    resources.extend((profile.len() as u32).to_be_bytes());
+    resources.extend(profile.iter());
+    resources.resize(resources.len().next_multiple_of(2), 0);
+    (profile, resources)
+}
+
+/// Every layer kept as inks holds its own copy of the file's profile, which counts against the
+/// import's memory allowance (eight times the allowance for one image): as many 1 × 1 layers as
+/// that allowance holds, with 4 bytes of inks and a profile each, fit, and one more doesn't.
+#[test]
+fn kept_inks_count_their_profile_against_the_allowance() {
+    let (profile, resources) = cmyk_profile_resource();
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let layers =
+        |n: usize| -> Vec<L> { (0..n as i32).map(|x| L { inks: Some([0, 0, 0, 0]), ..layer("Ink", [0, x, 1, x + 1], [0, 0, 0, 255]) }).collect() };
+    // Room for one layer's inks and their TIFF, with three copies of the profile.
+    let allowed = psdlayers::ink_tiff_bytes(4, profile.len() as u64);
+    let fit = (8 * allowed / (profile.len() as u64 + 4)) as usize;
+    let file = |n: usize| cmyk_file(n as u32, 1, &layers(n), 8, &resources);
+    let (doc, _) = psdlayers::import(&file(fit), false, allowed, cms).unwrap().unwrap();
+    assert_eq!(doc.images.values().filter(|b| b.is_cmyk()).count(), 1, "the identical layers share one image");
+    assert_eq!(doc.layers.len(), fit);
+    let e = psdlayers::import(&file(fit + 1), false, allowed, cms).err();
+    assert!(e.as_deref().is_some_and(|e| e.contains("take more memory to read than allowed")), "{e:?}");
+}
+
+/// Inks are kept only when they, the TIFF made from them and three copies of the profile fit the
+/// allowance for one image together: beside the profiles and the TIFF's headroom, 8 bytes for a
+/// 1 × 1 layer and 16 for a fill over a 2 × 1 canvas. Past that, each comes in as RGB.
+#[test]
+fn kept_inks_and_their_tiff_fit_the_allowance_for_one_image() {
+    let (profile, resources) = cmyk_profile_resource();
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let mut fill = layer("Fill", [0, 0, 0, 0], [0; 4]);
+    fill.blocks.push((*b"SoCo", descriptor(&[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 60.0), (b"Blck", 20.0)])));
+    let layers = [fill, L { inks: Some([0, 0, 0, 0]), ..layer("Ink", [0, 0, 1, 1], [0, 0, 0, 255]) }];
+    let f = cmyk_file(2, 1, &layers, 8, &resources);
+    let kept = |extra: u64| -> Vec<bool> {
+        let allowed = 3 * profile.len() as u64 + 16 + (1 << 20) + extra;
+        let (doc, _) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
+        doc.layers.iter().map(|l| cmyk_blob(&doc, &l.children().unwrap()[0]).is_cmyk()).collect()
+    };
+    assert_eq!(kept(7), [false, false]);
+    assert_eq!(kept(8), [false, true]);
+    assert_eq!(kept(16), [true, true]);
+}
+
+/// The allowance covers the TIFF writer's reservation (its samples, 16 bytes of strip tables per
+/// MiB of samples and one more, and 1 MiB of headroom) beside the inks, for samples spanning more
+/// than one strip, at either depth.
+#[test]
+fn kept_inks_allow_for_the_tiff_strip_tables() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    for depth in [8, 16] {
+        let ink = L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 513, 512], [0, 0, 0, 255]) };
+        let f = cmyk_file(512, 513, &[ink], depth, &[]);
+        let samples = 4 * 512 * 513 * u64::from(depth / 8);
+        let allowed = 2 * samples + 16 * (samples / (1 << 20) + 1) + (1 << 20);
+        for (limit, kept) in [(allowed - 1, false), (allowed, true)] {
+            let (doc, warnings) = psdlayers::import(&f, false, limit, cms).unwrap().unwrap();
+            assert_eq!(cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]).is_cmyk(), kept, "{depth}: {warnings:?}");
+        }
+    }
+}
+
+/// Opaque layers use Deflate when its growing output fits the allowance, or an uncompressed
+/// TIFF when only that writer fits. Both keep the same inks at either depth.
+#[test]
+fn kept_inks_compress_only_when_the_writer_fits() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    for depth in [8, 16] {
+        let ink = L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 512, 512], [0, 0, 0, 255]) };
+        let f = cmyk_file(512, 512, &[ink], depth, &[]);
+        let pixel = if depth == 8 { vec![64, 128, 192, 32] } else { [64u16, 128, 192, 32].iter().flat_map(|v| (v * 257).to_ne_bytes()).collect() };
+        let expected = pixel.repeat(512 * 512);
+        let samples = expected.len() as u64;
+        for (allowed, compressed) in [(32 << 20, true), (psdlayers::ink_tiff_bytes(samples, 0), false)] {
+            let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
+            assert!(warnings.is_empty(), "{depth}: {warnings:?}");
+            let blob = cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]);
+            assert!(blob.is_cmyk());
+            assert_eq!(blob.is_cmyk16(), depth == 16);
+            if compressed {
+                assert!(blob.bytes.len() < expected.len() / 10, "a solid layer compresses well");
+            } else {
+                assert!(blob.bytes.len() >= expected.len(), "the TIFF is uncompressed");
+            }
+            assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().data(), expected);
+        }
+    }
+}
+
+/// PackBits-compressed channels in a CMYK PSB keep all four inks at either depth.
+#[test]
+fn packbits_cmyk_psb_layers_keep_their_inks() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    for depth in [8, 16] {
+        let ink = L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 2, 3], [0, 0, 0, 255]) };
+        let f = file_in(3, 2, &[ink], depth, (true, true), 4, &[]);
+        let (doc, warnings) = psdlayers::import(&f, false, 16 << 20, cms).unwrap().unwrap();
+        assert!(warnings.is_empty(), "{depth}: {warnings:?}");
+        let blob = cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]);
+        assert!(blob.is_cmyk());
+        assert_eq!(blob.is_cmyk16(), depth == 16);
+        let pixel = if depth == 8 { vec![64, 128, 192, 32] } else { [64u16, 128, 192, 32].iter().flat_map(|v| (v * 257).to_ne_bytes()).collect() };
+        assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().data(), pixel.repeat(6));
+    }
+}
+
+/// Memory fallbacks count opaque layers and canvas fills once each, in both warning forms.
+/// Transparent layers are RGB without that warning, even when their inks wouldn't fit.
+#[test]
+fn cmyk_memory_fallbacks_warn_but_transparency_does_not() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let mut fill = layer("Fill", [0; 4], [0; 4]);
+    fill.blocks.push((*b"SoCo", descriptor(&[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 60.0), (b"Blck", 20.0)])));
+    let opaque = L { inks: Some([191, 127, 63, 223]), ..layer("Opaque", [0, 0, 1, 1], [0, 0, 0, 255]) };
+    let faded = L { rgba: [0, 0, 0, 128], ..opaque.clone() };
+    for depth in [8, 16] {
+        for (layers, expected) in [
+            (vec![faded.clone()], vec![]),
+            (vec![opaque.clone(), faded.clone()], vec!["1 CMYK layer came in as RGB: its inks need more memory than allowed"]),
+            (vec![fill.clone(), opaque.clone(), faded.clone()], vec!["2 CMYK layers came in as RGB: their inks need more memory than allowed"]),
+        ] {
+            let (doc, warnings) = psdlayers::import(&cmyk_file(1, 1, &layers, depth, &[]), false, 256, cms).unwrap().unwrap();
+            assert_eq!(warnings, expected, "{depth}");
+            assert_eq!(doc.layers.len(), layers.len());
+            assert!(doc.layers.iter().all(|l| !cmyk_blob(&doc, &l.children().unwrap()[0]).is_cmyk()));
+            let faded = cmyk_blob(&doc, &doc.layers.last().unwrap().children().unwrap()[0]);
+            assert_eq!(craft_image_codecs::decode(&faded.bytes).unwrap().data()[3], 128);
+        }
+    }
+    let (doc, warnings) =
+        psdlayers::import(&file(1, 1, &[layer("RGB", [0, 0, 1, 1], [64, 128, 192, 255])], 8, false, false), false, 256, cms).unwrap().unwrap();
+    assert_eq!(doc.layers.len(), 1);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// When the inks don't fit, the transparency read respects the RGBA path's allowance before
+/// allocating a decoded plane.
+#[test]
+fn cmyk_transparency_is_not_read_past_the_allowance() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    for (depth, allowed) in [(8, 9), (16, 14)] {
+        let faded = L { inks: Some([191, 127, 63, 223]), ..layer("Faded", [0, 0, 1, 1], [0, 0, 0, 128]) };
+        let f = cmyk_file(1, 1, &[faded], depth, &[]);
+        psdlayers::ALPHA_DECODES.set(0);
+        let e = psdlayers::import(&f, false, allowed - 1, cms).err();
+        assert!(e.as_deref().is_some_and(|e| e.contains("too large to read")), "{depth}: {e:?}");
+        assert_eq!(psdlayers::ALPHA_DECODES.get(), 0);
+        let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
+        assert_eq!(psdlayers::ALPHA_DECODES.get(), 1);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(doc.layers.len(), 1);
+    }
+}
+
+/// Hide channel `index` of the first layer in synthetic PSD layer info.
+fn hide_channel(f: &mut [u8], info: &[u8], index: usize) {
+    let start = f.windows(info.len()).position(|b| b == info).unwrap();
+    // After the layer count, bounds and channel count, each entry is a 2-byte id and a 4-byte
+    // length. Change the channel's id to an unused id so its samples are no longer read.
+    let at = start + 20 + index * 6;
+    f[at..at + 2].copy_from_slice(&(-3i16).to_be_bytes());
+}
+
+/// An opaque layer keeps its inks without a warning when the native read fits but the RGBA read
+/// doesn't, with or without a transparency channel. A transparent layer still needs the RGBA read.
+#[test]
+fn cmyk_native_read_fits_without_room_for_rgba() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let mut layers = [L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 1000, 1200], [0, 0, 0, 255]) }];
+    let allowed = psdlayers::ink_tiff_bytes(4 * 1200 * 1000, 0);
+    let mut f = cmyk_file(1200, 1000, &layers, 8, &[]);
+    for transparency in [true, false] {
+        if !transparency {
+            hide_channel(&mut f, &layer_info(&layers, 8, false, false), 0);
+        }
+        let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
+        assert!(cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]).is_cmyk(), "{transparency}");
+        assert!(warnings.is_empty(), "{transparency}: {warnings:?}");
+    }
+    layers[0].rgba[3] = 128;
+    let f = cmyk_file(1200, 1000, &layers, 8, &[]);
+    let e = psdlayers::import(&f, false, allowed, cms).err();
+    assert!(e.as_deref().is_some_and(|e| e.contains("too large to read")), "{e:?}");
+}
+
+/// Without a transparency channel, an opaque layer still keeps its inks when they fit, or warns
+/// when it comes in as RGB, without reading a transparency plane.
+#[test]
+fn cmyk_memory_fallback_without_a_transparency_channel() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let layers = [L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 1, 1], [0, 0, 0, 255]) }];
+    let info = layer_info(&layers, 8, false, false);
+    let mut f = cmyk_file(1, 1, &layers, 8, &[]);
+    hide_channel(&mut f, &info, 0);
+    for (allowed, kept) in [(256, false), (psdlayers::ink_tiff_bytes(4, 0), true)] {
+        psdlayers::ALPHA_DECODES.set(0);
+        let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
+        assert_eq!(psdlayers::ALPHA_DECODES.get(), 0);
+        assert_eq!(cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]).is_cmyk(), kept);
+        assert_eq!(warnings.is_empty(), kept, "{warnings:?}");
+    }
+}
+
+/// A missing ink channel takes the RGB path without a memory warning, even under a small allowance.
+#[test]
+fn cmyk_layer_with_a_missing_ink_channel_is_rgb_without_a_warning() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    for depth in [8, 16] {
+        let layers = [L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 1, 1], [0, 0, 0, 255]) }];
+        let mut f = cmyk_file(1, 1, &layers, depth, &[]);
+        // Transparency is entry 0; magenta is entry 2. The RGB path reads a missing channel as
+        // zero, which CMYK's inversion turns into full magenta ink before conversion.
+        hide_channel(&mut f, &layer_info(&layers, depth, false, false), 2);
+        for allowed in [256, 16 << 20] {
+            let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
+            assert!(warnings.is_empty(), "{depth}: {warnings:?}");
+            let blob = cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]);
+            assert!(!blob.is_cmyk());
+            assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().data(), [64, 255, 192, 255]);
+        }
+    }
+}
+
+/// A merge reads RGB without an ink warning. When its canvas doesn't fit, the layers kept apart
+/// count once each, after the failed trial's drawing has been rolled back.
+#[test]
+fn cmyk_memory_warnings_count_only_layers_kept_after_merge_trials() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    for (left, merged) in [(1, true), (100, false)] {
+        let lower = L { inks: Some([191, 127, 63, 223]), ..layer("Lower", [0, 0, 1, 1], [0, 0, 0, 255]) };
+        let top = L { blend: b"diss", rect: [0, left, 1, left + 1], ..lower.clone() };
+        let (doc, warnings) = psdlayers::import(&cmyk_file(101, 1, &[lower, top], 8, &[]), false, 256, cms).unwrap().unwrap();
+        assert_eq!(doc.layers.len(), if merged { 1 } else { 2 }, "{warnings:?}");
+        let expected = if merged {
+            vec![psdlayers::MERGED_WARNING.replace("{modes}", "Dissolve")]
+        } else {
+            vec![
+                "1 layer in blend modes VectorCraft doesn't have came in as Normal: the merge needs more memory than allowed".to_string(),
+                "2 CMYK layers came in as RGB: their inks need more memory than allowed".to_string(),
+            ]
+        };
+        assert_eq!(warnings, expected);
+    }
+}
+
+/// A CMYK layer with transparency decodes its transparency once, for the test of whether it is
+/// opaque and for its RGBA pixels alike.
+#[test]
+fn a_transparent_cmyk_layer_decodes_its_transparency_once() {
+    let faded = L { inks: Some([191, 127, 63, 223]), ..layer("Faded", [0, 0, 2, 2], [0, 0, 0, 128]) };
+    psdlayers::ALPHA_DECODES.set(0);
+    let (s, r) = open(&cmyk_file(2, 2, &[faded], 8, &[]), json!({}));
+    assert_eq!(psdlayers::ALPHA_DECODES.get(), 1, "{r}");
+    let d = &s.doc().unwrap().doc;
+    let image = d.layers[0].children().unwrap()[0].clone();
+    assert_eq!(pixels_of(&s, &image).1.get_pixel(1, 1).0[3], 128);
+}
+
+/// A 16-bit CMYK file's opaque layers keep their 16-bit inks, high and low bytes alike.
+#[test]
+fn sixteen_bit_cmyk_layers_keep_their_inks() {
+    let stored = [0xbf12_u16, 0x7f34, 0x3f56, 0xdf78];
+    let opaque = L { inks: Some([0; 4]), wide_inks: Some(stored), ..layer("Opaque", [0, 0, 1, 1], [0, 0, 0, 255]) };
+    let (s, r) = open(&cmyk_file(2, 2, &[opaque], 16, &[]), json!({}));
+    let d = &s.doc().unwrap().doc;
+    let blob = cmyk_blob(d, &d.layers[0].children().unwrap()[0]);
+    assert!(blob.is_cmyk16(), "{r}");
+    assert_eq!(blob.cmyk_icc_profile(), None, "the file has no profile");
+    let expected: Vec<u8> = stored.iter().flat_map(|v| (65535 - v).to_ne_bytes()).collect();
+    assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().data(), expected);
 }
 
 /// VectorCraft's own PSD export opens with the layers it wrote: groups as layers of sublayers,

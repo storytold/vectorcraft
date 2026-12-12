@@ -12630,7 +12630,8 @@ Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
 report CMYK for these images. VectorCraft's native CMYK limit is 536,870,912 pixels (134,217,728 on the web). Composites with transparency,
 images beyond that limit, and native samples beyond the allocation allowance use the RGB import path, subject to
-its allocation limit. Importing individual layers with `layers: true` retains its existing behavior.
+its allocation limit. With `layers: true`, the layers of an 8-bit or 16-bit CMYK file keep their inks as described
+for `document.open` below.
 Editable art that `file.place` places (with `link: false` or from `dataBase64`) and that `links.embed` embeds brings
 the composite fonts its type and graph labels name, including those of the symbols, patterns and brushes it uses.
 Placement first reuses an equal composite font with the same name (in any case) in the document, keeping its name.
@@ -15197,6 +15198,15 @@ The rest are VectorCraft's own rules:
   stores. A solid color fill layer that stores no pixels and has no vector mask comes in as an image of its color
   (RGB, CMYK, Grayscale, Lab or HSB) over the canvas. One whose shape is a vector mask isn't drawn, and the layers
   clipped to it are left out.
+- In an 8-bit or 16-bit CMYK file, a layer that comes in on its own, stores its four ink channels and whose pixels
+  are opaque everywhere (its opacity and layer mask are applied to the layer as usual) becomes a CMYK image of its ink
+  samples at the file's depth, carrying the file's CMYK ICC profile and resolution. A solid color fill drawn over the
+  canvas in a CMYK color becomes an 8-bit CMYK image of its inks. The stored TIFF uses Deflate when the memory allowance
+  covers the compressed writer's worst case, including its growing output buffer; otherwise it stays uncompressed.
+  Layers with a missing ink channel, layers whose pixels have transparency, layers past the native CMYK pixel limit,
+  layers whose inks need more memory than allowed, and merged layers are read as RGB, converted with the color settings'
+  CMYK, within the RGB path's own memory allowance.
+  A warning counts the CMYK layers read as RGB because their inks exceed the pixel or memory limit.
 - An Invert, Threshold or Posterize adjustment layer (`nvrt`, `thrs` and `post` in the PSD file format
   specification) is merged with the visible layers below it in its group, which it changes. Clipped to a layer, it
   changes only that layer and the layers clipped to it. Each color channel is taken as an 8-bit sRGB value: Invert
