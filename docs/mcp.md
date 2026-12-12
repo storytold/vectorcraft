@@ -16398,8 +16398,9 @@ any set other than None or Line-end Punctuation Half Width as left out, and the 
 
 With East Asian options shown, **Before Latin Text** and **After Latin Text** independently set the gap at a
 Japanese–Latin boundary. The values are percentages of the adjacent Japanese character's em, from 0 to 100.
-The controls also apply to Latin digits. **Use Mojikumi Preset Spacing** clears both overrides. Choosing a
-different Mojikumi Set changes its punctuation rules and the spacing on sides that follow the preset.
+The controls also apply to Latin digits. In vertical text, tate-chu-yoko blocks, including grouped digits,
+keep both surrounding gaps unchanged. **Use Mojikumi Preset Spacing** clears both overrides. Choosing a different
+Mojikumi Set changes its punctuation rules and the spacing on sides that follow the preset.
 
 `text.setFormat` accepts `mojikumiBeforeRoman` and `mojikumiAfterRoman`. Give a percentage to override that side,
 or `"preset"` to restore the set's value for that side. Omit either key to keep its current setting. An invalid

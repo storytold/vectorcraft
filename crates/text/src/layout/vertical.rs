@@ -283,7 +283,7 @@ pub(super) fn space_japanese_and_latin(sg: &mut [SGlyph], before_roman: u16, aft
         } else {
             continue;
         };
-        let aki = (f64::from(spacing) / 1000.0) * japanese.face.units_per_em() * japanese.sx;
+        let aki = (f64::from(spacing) / 1000.0) * japanese.spacing_em;
         a.adv += aki;
         added[j - 1] = aki;
     }

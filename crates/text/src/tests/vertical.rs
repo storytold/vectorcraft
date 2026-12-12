@@ -1046,6 +1046,55 @@ fn mojikumi_roman_spacing_uses_each_side_of_latin_text() {
     }
 }
 
+/// Spacing uses the Japanese glyph's em, including its size but no vertical-type scale.
+#[test]
+fn mojikumi_roman_spacing_keeps_the_vertical_em_unscaled() {
+    for vertical in [false, true] {
+        for h_scale in [50.0, 100.0, 150.0] {
+            for v_scale in [50.0, 100.0, 150.0] {
+                let advances = |before, after| {
+                    let mut t = TextObject::point(Point::ZERO, "雅A楽", CharStyle { size: 20.0, h_scale, v_scale, ..CharStyle::default() });
+                    t.vertical = vertical;
+                    t.para.mojikumi_before_roman = Some(before);
+                    t.para.mojikumi_after_roman = Some(after);
+                    layout(FontDb::global(), &t).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>()
+                };
+                let baseline = advances(0, 0);
+                assert_eq!(baseline.len(), 3);
+                for (before, after) in [(500, 0), (0, 750), (500, 750)] {
+                    let spaced = advances(before, after);
+                    assert_eq!(spaced.len(), baseline.len());
+                    let em = if vertical { 20.0 } else { 20.0 * h_scale / 100.0 };
+                    for ((on, off), fraction) in spaced.iter().zip(&baseline).zip([f64::from(before) / 1000.0, f64::from(after) / 1000.0, 0.0]) {
+                        assert!((on - off - fraction * em).abs() < 1e-6, "vertical={vertical}, h={h_scale}, v={v_scale}: {on} {off}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mojikumi_roman_overrides_leave_vertical_blocks_unchanged() {
+    for (block, manual) in [("10", false), ("AB", true)] {
+        let plain = CharStyle { size: 20.0, ..CharStyle::default() };
+        let mut t = vertical_styled("第", plain.clone());
+        t.runs.push(TextRun::new(block, CharStyle { tate_chu_yoko: manual, ..plain.clone() }));
+        t.runs.push(TextRun::new("回", plain));
+        let baseline = layout(FontDb::global(), &t);
+        assert_eq!(baseline.glyphs.len(), 4);
+        for (before, after) in [(Some(500), None), (None, Some(750)), (Some(500), Some(750))] {
+            t.para.mojikumi_before_roman = before;
+            t.para.mojikumi_after_roman = after;
+            let spaced = layout(FontDb::global(), &t);
+            assert_eq!(spaced.glyphs.len(), baseline.glyphs.len());
+            for (on, off) in spaced.glyphs.iter().zip(&baseline.glyphs) {
+                assert_eq!((on.advance, on.origin), (off.advance, off.origin));
+            }
+        }
+    }
+}
+
 /// Mojikumi applies to type holding Japanese punctuation or a Japanese letter; type without either
 /// lays out the same with Line-end Punctuation Half Width as with Mojikumi None, across lines and
 /// list markers too.
