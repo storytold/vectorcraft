@@ -77,7 +77,36 @@ impl Renderer {
                         }
                     }
                 }
+                // A group with a Pathfinder effect also takes in the effect's result, which can draw past
+                // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
+                // and a placed document's file art can reach past its box.
+                if effects::has_pathfinder(a) {
+                    if patch.is_some_and(|f| {
+                        children.iter().any(|child| child.visible && subtree_needs_three_d_bounds(symbols, child)) && f.reject_patch()
+                    }) {
+                        return None;
+                    }
+                    acc = self.pathfinder_result_bounds(symbols, a, children, acc, patch);
+                    if patch.is_some_and(Frame::patch_rejected) {
+                        return None;
+                    }
+                }
                 acc
+            }
+            NodeKind::Layer { children, clip: true, .. } if effects::has_pathfinder(a) && !fx::has_object_fx(a) => {
+                if patch
+                    .is_some_and(|f| children.iter().any(|child| child.visible && subtree_needs_three_d_bounds(symbols, child)) && f.reject_patch())
+                {
+                    return None;
+                }
+                // The clip region and every visible result object contribute to viewport bounds.
+                let pad = brush_fx::pad(symbols, a);
+                let shown = fx::plain_cull_bounds(symbols, a).map(|b| b.inflate(pad, pad));
+                let b = self.pathfinder_result_bounds(symbols, a, children, shown, patch);
+                if patch.is_some_and(Frame::patch_rejected) {
+                    return None;
+                }
+                b
             }
             // A 3D effect's art, measured as this renderer draws and keeps it ([`Self::fx_art`]): one
             // build for the measure and the draw. Crop Marks and Vector Halftone draw other art, and
@@ -109,6 +138,29 @@ impl Renderer {
         };
         self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, stamp: self.stamp });
         b
+    }
+
+    /// Unions `acc` with every visible object in the cached Pathfinder result of `a`.
+    fn pathfinder_result_bounds(
+        &mut self,
+        symbols: &SymbolBoxes,
+        a: &Arc<Node>,
+        children: &[Arc<Node>],
+        mut acc: Option<Rect>,
+        patch: Option<&Frame<'_>>,
+    ) -> Option<Rect> {
+        let items = self.live_expanded(symbols, a, true);
+        let members: std::collections::HashSet<*const Node> = children.iter().map(Arc::as_ptr).collect();
+        for c in items.iter().filter(|c| c.visible) {
+            let _mode = enter_layer(c);
+            // Members use cached bounds; generated pieces stay outside the geometry cache.
+            let b = if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch) } else { brush_fx::cull_bounds(symbols, c) };
+            acc = craft_geom::union_opt(acc, b);
+            if patch.is_some_and(Frame::patch_rejected) {
+                return None;
+            }
+        }
+        acc
     }
 
     /// The kept path of long path or compound path `a` ([`KeptPath`]), made, or brought up to date
@@ -155,11 +207,37 @@ impl Renderer {
         })
     }
 
+    /// Drop the cached bounds of objects that hold a placed document or a symbol instance when a
+    /// placed file has been read or let go since the last check, along with kept live expansions
+    /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
+    /// that hold type, a placed document or a symbol instance when the fonts have changed
+    /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
+    /// apply to bounds kept for a pass over artboards.
+    pub(crate) fn check_reads_and_fonts(&mut self) {
+        let reads = vectorcraft_doc::placed_document::reads_revision();
+        if reads != self.placed_reads {
+            self.placed_reads = reads;
+            self.pass_bounds.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_pieces.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.geom.retain(|_, e| !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
+            self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+        }
+        let fonts = vectorcraft_text::layout_inputs();
+        if fonts != self.layout_fonts {
+            self.layout_fonts = fonts;
+            self.pass_bounds.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_pieces.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
+        }
+    }
+
     /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
     /// symbols are not those of the document last drawn (by name and art): those bounds measured
     /// the instances by their symbol's art. Likewise drop those of objects measured by a 3D
     /// effect's art, and of the objects that hold them, when the brush library has changed.
+    /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
+        self.check_reads_and_fonts();
         let same = self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
         if !same {
@@ -192,11 +270,12 @@ impl Renderer {
     /// When a plug-in has been installed or removed since the last check
     /// ([`effects::plugin_revision`]), drop what the caches keep from plug-in effects: the effect
     /// geometry of paths with a plug-in effect, the cull bounds of objects that have one or hold one,
-    /// of symbol instances and of the objects that hold them, the regions of clipping paths that
+    /// of symbol instances and placed documents and of the objects that hold them, the regions of clipping paths that
     /// have one or hold one, and the art drawn for the effects of
     /// objects that have a plug-in effect or hold one. Rasters of raster effects and evaluations of live objects hold
     /// the revision in their keys when what they draw has a plug-in effect (`fx::Inputs`,
-    /// `live::resources_key`).
+    /// `live::resources_key`). Bounds kept for a pass over artboards are dropped for objects that
+    /// hold a plug-in effect, a symbol instance or a placed document.
     ///
     /// The same caches are dropped when a live-effect plug-in that paints its pieces is installed
     /// and the names of `doc`'s swatches or patterns have changed since the last check: whether its
@@ -215,9 +294,11 @@ impl Renderer {
             self.paint_names = names;
         }
         if stale {
+            self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.pass_pieces.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0));
-            self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node));
+            self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node) && !crate::holds_placed_document(&e.node));
             // The art of a group holds what its members' plug-in effects draw.
             self.fx_arts.retain(|(node, ..)| !holds_plugin_effect(node));
             // A clipping path's plug-in effects shape the region it clips to.

@@ -77,8 +77,8 @@ pub use predicates::casts_alone;
 #[cfg(test)]
 pub(crate) use bounds::visual_bounds;
 pub(crate) use bounds::{
-    brushed_cull_bounds, cull_bounds, drawn_outline, drawn_outlines, painted_brush_width, painted_cull_bounds, painted_reach, path_cull_bounds,
-    rasterize_stage, three_d_art_bounds, with_own_raster_reach,
+    brushed_cull_bounds, cull_bounds, drawn_outline, drawn_outlines, effect_cull_bounds, painted_brush_width, painted_cull_bounds, painted_reach,
+    path_cull_bounds, plain_cull_bounds, rasterize_stage, three_d_art_bounds, with_own_raster_reach,
 };
 #[cfg(test)]
 pub(crate) use entries::Drawn;

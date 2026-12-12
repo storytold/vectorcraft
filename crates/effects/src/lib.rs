@@ -91,9 +91,10 @@ pub use raster::{
     staged_effects, without_geometry,
 };
 pub use reshape::{
-    SYMBOL_ART_MAX_NODES, add_instance_row_effects_to_parts, expand_outlined, follows_image_pixels, gives_image_shape, has_copied_row_raster,
-    has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_transform_art, has_transform_copies,
-    has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects, outline_art, outline_text, paint_type_piece, reshape,
+    SYMBOL_ART_MAX_NODES, add_instance_row_effects_to_parts, expand_outlined, follows_image_pixels, geometry_makes_copies, gives_image_shape,
+    has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_transform_art,
+    has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects, outline_art, outline_text,
+    paint_type_piece, reshape,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
@@ -141,7 +142,7 @@ pub use geometry::{
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};
 pub use params::{
     any_plugin_paints_output, check_returned_effect, default_params, has_geometry, has_painted_plugin_effect, has_plugin_effect, is_geometry,
-    is_raster, merged_params, new_effect, plugin_revision, scale_effect, upgrade_params,
+    is_geometry_only, is_raster, merged_params, new_effect, plugin_revision, scale_effect, upgrade_params,
 };
 /// What a live-effect plug-in shows besides its geometry: lines the canvas draws above the artwork
 /// and nothing else does ([`apply_geometry_bez_showing`]).

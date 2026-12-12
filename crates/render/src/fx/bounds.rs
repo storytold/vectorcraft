@@ -382,21 +382,59 @@ fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     Some(b.inflate(pad, pad))
 }
 
+/// Does this evaluated container still size an image from its source geometry?
+fn has_rasterize(n: &Node) -> bool {
+    effects::raster_effects(&n.appearance.effects).iter().any(|fx| matches!(fx, effects::RasterFx::Rasterize(_)))
+}
+
 /// [`art_bounds`] without brush art.
 fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     // The visible members of `g` (a Shaper group's first member is its source art, which paints
     // nothing).
-    let union = |g: &Node| {
+    let union = |g: &Node, painted_results: bool| {
         let members = g.children()?.get(usize::from(g.extras().shaper.is_some())..).unwrap_or_default();
-        members.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, painted_reach(symbols, c)))
+        members
+            .iter()
+            .filter(|c| c.visible && (!painted_results || crate::bounds::result_piece_paints(c)))
+            .fold(None, |acc, c| craft_geom::union_opt(acc, painted_reach(symbols, c)))
     };
     match &n.kind {
         _ if effects::has_container_appearance(n) => {
-            let art = effects::evaluate_container(Some(symbols.document()), n);
+            let mut art = effects::evaluate_container(Some(symbols.document()), n);
+            if let Some(art) = art.as_mut() {
+                crate::bounds::retain_painted_results(n, art);
+            }
             let art = art.as_ref().unwrap_or(n);
-            if art.clips() { art.visual_bounds_with(symbols) } else { union(art) }
+            // Nested evaluated results were filtered by source ID. Only an operation on this
+            // container makes all its immediate evaluated members result pieces, except where
+            // Rasterize still needs their source geometry to size its image.
+            if art.clips() { art.visual_bounds_with(symbols) } else { union(art, effects::has_pathfinder(n) && !has_rasterize(art)) }
         }
-        NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => union(n),
+        NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
+            let members = union(n, false);
+            // A group with a Pathfinder effect also takes in the effect's result, which can draw past
+            // its members (see [`cull_bounds_in`]).
+            if effects::has_pathfinder(n)
+                && let Some(items) = crate::bounds::container_result_members(symbols.document(), n)
+            {
+                crate::bounds::container_result_pieces(n, &items)
+                    .filter(|c| crate::bounds::result_piece_paints(c))
+                    .fold(members, |acc, c| craft_geom::union_opt(acc, painted_reach(symbols, c)))
+            } else {
+                members
+            }
+        }
+        // A clipping layer with a Pathfinder effect: the region its clip shows, and the result's
+        // objects that paint past it (see [`cull_bounds_in`]).
+        NodeKind::Layer { clip: true, .. } if effects::has_pathfinder(n) => {
+            let shown = plain_shape_bounds(symbols, n);
+            match crate::bounds::container_result_members(symbols.document(), n) {
+                Some(items) => crate::bounds::container_result_pieces(n, &items)
+                    .filter(|c| crate::bounds::result_piece_paints(c))
+                    .fold(shown, |acc, c| craft_geom::union_opt(acc, painted_reach(symbols, c))),
+                None => shown,
+            }
+        }
         _ if has_fx(n) => {
             let g = effected_path(symbols.document(), n, &node_bezpath(n)?);
             // The path as the fills and strokes without geometry effects of their own paint it
@@ -440,12 +478,16 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
             let a = a.max(live_content_reach(symbols, n));
             Some(b.inflate(a, a))
         }
-        _ => {
-            let b = n.visual_bounds_with(symbols)?;
-            let a = art_effects_reach(symbols, n).max(live_content_reach(symbols, n));
-            Some(b.inflate(a, a))
-        }
+        _ => plain_shape_bounds(symbols, n),
     }
+}
+
+/// [`shape_bounds`] of `n` measured by its visual bounds ([`Node::visual_bounds_with`]), grown by
+/// how far the effects in a symbol instance's art and a live object's content paint past them.
+fn plain_shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let b = n.visual_bounds_with(symbols)?;
+    let a = art_effects_reach(symbols, n).max(live_content_reach(symbols, n));
+    Some(b.inflate(a, a))
 }
 
 /// Is `n` a symbol instance whose active fill or stroke has geometry or raster effects that the
@@ -624,26 +666,33 @@ fn outset(symbols: &SymbolBoxes, fx: &[Effect], b: Rect) -> f64 {
 /// the subtree (a shadow can reach the view while its object is outside it). Symbol instances are
 /// measured by their art from `symbols`.
 pub(crate) fn cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    cull_bounds_in(symbols, n, true, false)
+    cull_bounds_in(symbols, n, true, false, false)
+}
+
+/// [`cull_bounds`] for effect and export measurements: container traversal omits unpainted
+/// Pathfinder result pieces, except in a remaining Rasterize image's source geometry. Viewport
+/// culling continues to include their geometry.
+pub(crate) fn effect_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    cull_bounds_in(symbols, n, true, false, true)
 }
 
 /// [`cull_bounds`] with room for the brush art of the members of the groups and layers in `n`, each
 /// member measured as [`crate::brush_fx::cull_bounds`] measures it. The room for `n`'s own brushed
 /// strokes is left to the caller.
 pub(crate) fn brushed_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    cull_bounds_in(symbols, n, true, true)
+    cull_bounds_in(symbols, n, true, true, false)
 }
 
 /// [`cull_bounds_in`] of `c`, a member of a group or layer; with `brush`, grown by the room its
 /// brushed strokes leave for brush art, as [`crate::brush_fx::cull_bounds`] measures it.
-fn member_cull_bounds(symbols: &SymbolBoxes, c: &Node, after_reshape: bool, brush: bool) -> Option<Rect> {
+fn member_cull_bounds(symbols: &SymbolBoxes, c: &Node, after_reshape: bool, brush: bool, painted_results: bool) -> Option<Rect> {
     if !brush {
-        return cull_bounds_in(symbols, c, after_reshape, false);
+        return cull_bounds_in(symbols, c, after_reshape, false, painted_results);
     }
     if let Some(b) = painted_cull_bounds(symbols, c) {
         return b;
     }
-    let b = cull_bounds_in(symbols, c, after_reshape, true)?;
+    let b = cull_bounds_in(symbols, c, after_reshape, true, painted_results)?;
     let pad = crate::brush_fx::pad(symbols, c);
     Some(b.inflate(pad, pad))
 }
@@ -670,16 +719,18 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 /// ([`reshaped_art_effects_reach`]). With `after_reshape` false, they are measured on the art
 /// before those effects run ([`art_effects_reach`]), which `symbols` keeps for each symbol and
 /// linear part. With `brush` true, the members of a group or layer are measured with the room
-/// their brushed strokes leave for brush art ([`member_cull_bounds`]).
-fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: bool) -> Option<Rect> {
+/// their brushed strokes leave for brush art ([`member_cull_bounds`]). With `painted_results` true,
+/// unpainted Pathfinder result pieces are omitted, including through effect-bearing ancestors,
+/// except where a remaining Rasterize image still needs their source geometry.
+fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: bool, painted_results: bool) -> Option<Rect> {
     // A layer is measured in the mode its Layer Options draw it in, as the renderer measures the
     // members of a group or layer without effects ([`crate::Renderer::bounds_of`]).
     let _mode = crate::placed_document::enter_layer(n);
-    let inner = |c: &Node| cull_bounds_in(symbols, c, after_reshape, false);
-    let member = |c: &Node| member_cull_bounds(symbols, c, after_reshape, brush);
+    let inner = |c: &Node| cull_bounds_in(symbols, c, after_reshape, false, painted_results);
+    let member = |c: &Node| member_cull_bounds(symbols, c, after_reshape, brush, painted_results);
     // The art that a group's or layer's crop marks or Vector Halftone draw holds its members. The
     // caller leaves the room for an object's own brushed strokes.
-    let held = |art: &Node| cull_bounds_in(symbols, art, after_reshape, brush && is_container(n));
+    let held = |art: &Node| cull_bounds_in(symbols, art, after_reshape, brush && is_container(n), painted_results);
     match &n.kind {
         // The object and its crop marks.
         _ if effects::has_crop_marks(n) => effects::crop_marks_art(n).and_then(|art| held(&art)),
@@ -697,17 +748,91 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
         }
         // The evaluated art (its fills, strokes and geometry effects) and the raster effects' reach.
         _ if effects::has_container_appearance(n) => {
-            let art = effects::evaluate_container(Some(symbols.document()), n);
+            // Source IDs identify nested operations after geometry has removed their effects.
+            // Viewport measurements keep their unpainted result geometry.
+            let mut art = effects::evaluate_container(Some(symbols.document()), n);
+            if painted_results && let Some(art) = art.as_mut() {
+                crate::bounds::retain_painted_results(n, art);
+            }
             let art = art.as_ref().unwrap_or(n);
+            let painted_results = painted_results && !has_rasterize(art);
+            let filter_results = painted_results && effects::has_pathfinder(n);
             let b = if art.clips() {
                 art.visual_bounds_with(symbols).map(|b| with_clip_region(symbols, art, b))
             } else {
-                art.children()?.iter().fold(None, |acc, c| craft_geom::union_opt(acc, member(c)))
+                art.children()?
+                    .iter()
+                    .filter(|c| !filter_results || crate::bounds::result_piece_paints(c))
+                    .fold(None, |acc, c| craft_geom::union_opt(acc, member_cull_bounds(symbols, c, after_reshape, brush, painted_results)))
             }?;
             Some(with_own_raster_reach(symbols, n, b))
         }
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
-            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, member(c)))
+            let members = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, member(c)));
+            // A group with a Pathfinder effect also takes in the effect's result, which can draw past
+            // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
+            // and a placed document's file art can reach past its box.
+            if effects::has_pathfinder(n)
+                && let Some(items) = crate::bounds::container_result_members(symbols.document(), n)
+            {
+                crate::bounds::container_result_pieces(n, &items)
+                    .filter(|c| !painted_results || crate::bounds::result_piece_paints(c))
+                    .fold(members, |acc, c| craft_geom::union_opt(acc, member(c)))
+            } else {
+                members
+            }
+        }
+        // A clipping layer with a Pathfinder effect draws the effect's result without its clip: the
+        // region the clip shows, measured as for a clipping layer without one, and the result's
+        // visible objects, including unpainted paths in Outline view and path guides.
+        NodeKind::Layer { clip: true, .. } if effects::has_pathfinder(n) => {
+            let shown = plain_cull_bounds(symbols, n);
+            match crate::bounds::container_result_members(symbols.document(), n) {
+                Some(items) => items
+                    .iter()
+                    .filter(|c| c.visible && (!painted_results || (!c.is_guide() && !c.is_template() && crate::bounds::result_piece_paints(c))))
+                    .fold(shown, |acc, c| craft_geom::union_opt(acc, member(c))),
+                None => shown,
+            }
+        }
+        // External art has its own Pathfinder operations. Filter after the instance's geometry
+        // runs so Transform keeps the same reference box for painted and unpainted pieces.
+        NodeKind::SymbolInstance { symbol, .. }
+            if painted_results
+                && symbols.symbol(symbol).is_some_and(|s| {
+                    crate::node_checks::holds_pathfinder(&s.art)
+                        || crate::node_checks::holds_instance(&s.art)
+                        || crate::node_checks::holds_placed_document(&s.art)
+                }) =>
+        {
+            let fallback = || cull_bounds_in(symbols, n, after_reshape, brush, false);
+            symbols
+                .measure_art(symbol, |source| {
+                    effects::instance_as_art(Some(symbols.document()), n, Some(&dynamic_art(source, n)))
+                        .map(|mut art| {
+                            crate::bounds::retain_painted_results(source, &mut art);
+                            inner(&art)
+                        })
+                        .unwrap_or_else(fallback)
+                })
+                .unwrap_or_else(fallback)
+        }
+        NodeKind::PlacedDocument(p) if painted_results => {
+            let source = p.art(n);
+            if source.is_empty() {
+                cull_bounds_in(symbols, n, after_reshape, brush, false)
+            } else if has_object_fx(n) {
+                match effects::reshape(Some(symbols.document()), n, None) {
+                    Some(mut art) => {
+                        let source = Node::group(n.id, source.into_iter().map(Arc::new).collect());
+                        crate::bounds::retain_painted_results(&source, &mut art);
+                        inner(&art)
+                    }
+                    None => cull_bounds_in(symbols, n, after_reshape, brush, false),
+                }
+            } else {
+                source.iter().fold(None, |acc, c| craft_geom::union_opt(acc, inner(c)))
+            }
         }
         _ if has_fx(n) => visual_bounds(symbols, n),
         // The reshaped art (a symbol instance's reshaped art is made from its symbol's art; type's
@@ -728,7 +853,7 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
                 && let Some(r) = &reshaped
             {
                 let a = live_content_reach(symbols, n);
-                return cull_bounds_in(symbols, r, after_reshape, false).map(|b| b.inflate(a, a));
+                return cull_bounds_in(symbols, r, after_reshape, false, painted_results).map(|b| b.inflate(a, a));
             }
             let b = match &reshaped {
                 Some(r) if has_instance_row_effects(n) => instance_piece_bounds(symbols, r),
@@ -765,16 +890,21 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
             let a = live_content_reach(symbols, n);
             craft_geom::union_opt(Some(b.inflate(a, a)), placed_live_effect_bounds(symbols, n))
         }
-        _ => {
-            let b = n.visual_bounds_with(symbols)?;
-            let b = match &n.kind {
-                NodeKind::Text(t) => craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset())).unwrap_or(b),
-                _ => with_clip_region(symbols, n, b),
-            };
-            let a = live_content_reach(symbols, n);
-            Some(b.inflate(a, a))
-        }
+        _ => plain_cull_bounds(symbols, n),
     }
+}
+
+/// [`cull_bounds`] of `n` measured by its visual bounds ([`Node::visual_bounds_with`]): type with
+/// its glyph boxes, a clip group or clipping layer with the region its clipping path clips to
+/// ([`with_clip_region`]), grown by how far a live object's content paints past them.
+pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let b = n.visual_bounds_with(symbols)?;
+    let b = match &n.kind {
+        NodeKind::Text(t) => craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset())).unwrap_or(b),
+        _ => with_clip_region(symbols, n, b),
+    };
+    let a = live_content_reach(symbols, n);
+    Some(b.inflate(a, a))
 }
 
 /// `b`, the visual bounds of `n`, grown to the region a clip group's or clipping layer's clipping
@@ -968,7 +1098,7 @@ fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node) -> f64 
     if !symbols.has_effects(symbol) {
         return 0.0;
     }
-    let art = r.children().into_iter().flatten().fold(None, |acc, c| craft_geom::union_opt(acc, cull_bounds_in(symbols, c, false, false)));
+    let art = r.children().into_iter().flatten().fold(None, |acc, c| craft_geom::union_opt(acc, cull_bounds_in(symbols, c, false, false, false)));
     match (art, r.visual_bounds_with(symbols)) {
         (Some(c), Some(v)) => [v.x0 - c.x0, v.y0 - c.y0, c.x1 - v.x1, c.y1 - v.y1].into_iter().fold(0.0, f64::max),
         _ => 0.0,

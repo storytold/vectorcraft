@@ -2241,9 +2241,9 @@ fn delete_empty_artboards_check_measures_a_document_once() {
 }
 
 /// Whether Fit to Artwork Bounds has art to fit on `indices`, as a menu asks for it, with the
-/// plug-ins' and fonts' generations `outside`, and how many times asking measured a document on
-/// this thread.
-fn art_to_fit_counted(s: &Session, indices: &[usize], outside: (u64, u64)) -> (bool, usize) {
+/// plug-ins', layout inputs', and placed-document reads' generations `outside`, and how many times
+/// asking measured a document on this thread.
+fn art_to_fit_counted(s: &Session, indices: &[usize], outside: (u64, u64, u64)) -> (bool, usize) {
     let measures = || crate::doc_state::ART_TO_FIT_MEASURES.with(std::cell::Cell::get);
     let before = measures();
     let any = s.doc().unwrap().any_art_to_fit_with(indices, outside);
@@ -2258,18 +2258,68 @@ fn art_to_fit_counted(s: &Session, indices: &[usize], outside: (u64, u64)) -> (b
 fn art_to_fit_is_measured_once_for_a_version_of_the_document() {
     let mut s = row_of_artboards(2);
     let both = [0, 1];
-    assert_eq!(art_to_fit_counted(&s, &both, (0, 0)), (false, 1), "the first frame");
-    assert_eq!(art_to_fit_counted(&s, &both, (0, 0)), (false, 0), "a later frame");
+    assert_eq!(art_to_fit_counted(&s, &both, (0, 0, 0)), (false, 1), "the first frame");
+    assert_eq!(art_to_fit_counted(&s, &both, (0, 0, 0)), (false, 0), "a later frame");
     let art = box_at(&mut s, 10.0, 20.0);
-    assert_eq!(art_to_fit_counted(&s, &both, (0, 0)), (true, 1), "an edit puts art on artboard 1");
+    assert_eq!(art_to_fit_counted(&s, &both, (0, 0, 0)), (true, 1), "an edit puts art on artboard 1");
     s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
-    assert_eq!(art_to_fit_counted(&s, &both, (0, 0)), (true, 0), "after a change of the selection");
+    assert_eq!(art_to_fit_counted(&s, &both, (0, 0, 0)), (true, 0), "after a change of the selection");
     s.execute("view.transparencyGrid", &json!({})).unwrap();
-    assert_eq!(art_to_fit_counted(&s, &both, (0, 0)), (true, 0), "after a change of the view");
-    assert_eq!(art_to_fit_counted(&s, &[1], (0, 0)), (false, 1), "other artboards");
-    assert_eq!(art_to_fit_counted(&s, &[1], (1, 0)), (false, 1), "a plug-in installed or removed");
-    assert_eq!(art_to_fit_counted(&s, &[1], (1, 1)), (false, 1), "fonts installed");
-    assert_eq!(art_to_fit_counted(&s, &[1], (1, 1)), (false, 0));
+    assert_eq!(art_to_fit_counted(&s, &both, (0, 0, 0)), (true, 0), "after a change of the view");
+    assert_eq!(art_to_fit_counted(&s, &[1], (0, 0, 0)), (false, 1), "other artboards");
+    assert_eq!(art_to_fit_counted(&s, &[1], (1, 0, 0)), (false, 1), "a plug-in installed or removed");
+    assert_eq!(art_to_fit_counted(&s, &[1], (1, 1, 0)), (false, 1), "fonts installed");
+    assert_eq!(art_to_fit_counted(&s, &[1], (1, 1, 0)), (false, 0));
+}
+
+/// Fit to Artwork Bounds finds a transformed layer's placed file art once the file is read.
+#[test]
+fn art_to_fit_is_measured_again_when_its_placed_file_is_read() {
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, LinkInfo, Node, PlacedDocument};
+
+    if !super::in_own_process("tests::panelcmds::art_to_fit_is_measured_again_when_its_placed_file_is_read") {
+        return;
+    }
+    let dir = crate::tests_links::Folder::new("art-to-fit-read-later");
+    let path = dir.file("card.vectorcraft");
+    let mut source = Document::new(40.0, 20.0);
+    let layer = source.layers[0].id;
+    for (i, bounds) in [Rect::new(0.0, 0.0, 40.0, 20.0), Rect::new(0.0, 0.0, 10.0, 40.0)].into_iter().enumerate() {
+        let id = source.alloc_id();
+        let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        source.insert(Some(layer), i, Node::path(id, shapes::rectangle(bounds), blue)).unwrap();
+    }
+    crate::tests_links::write(&path, &vectorcraft_format::save_file(&source));
+
+    let mut s = row_of_artboards(1);
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let p = PlacedDocument {
+        link: LinkInfo::new(&path),
+        key: "art-to-fit-read-later".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 20.0,
+        xf: Affine::translate((10.0, 10.0)) * Affine::scale(2.0),
+        placement: Default::default(),
+    };
+    d.images.insert(p.key.clone(), ImageBlob::new("application/json", std::fs::read(&path).unwrap()));
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(p.clone())))).unwrap();
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+    layer.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": 300}), visible: true });
+    // The unread box ends at y 350 after the move; the file's united art reaches y 390.
+    d.artboards[0].rect = Rect::new(15.0, 365.0, 25.0, 385.0);
+
+    let st = s.doc().unwrap();
+    assert!(vectorcraft_doc::placed_document::read_cached(&p).is_none(), "the file has not been read");
+    assert!(!st.any_art_to_fit(&[0]), "the unread placed box does not reach the artboard");
+    st.doc.with_placed_art();
+    assert!(vectorcraft_doc::placed_document::read_cached(&p).is_some(), "the file is now read");
+    assert!(st.any_art_to_fit(&[0]), "the file's art reaches the artboard once read");
 }
 
 /// A change made to the document in place (`Arc::make_mut`, with no other holder and no change
@@ -2279,13 +2329,13 @@ fn art_to_fit_is_measured_once_for_a_version_of_the_document() {
 fn art_to_fit_follows_a_change_in_place() {
     let mut s = row_of_artboards(2);
     box_at(&mut s, 10.0, 20.0);
-    assert_eq!(art_to_fit_counted(&s, &[0], (0, 0)), (true, 1), "art on artboard 1");
+    assert_eq!(art_to_fit_counted(&s, &[0], (0, 0, 0)), (true, 1), "art on artboard 1");
     let st = s.doc_mut().unwrap();
     assert_eq!(Arc::strong_count(&st.doc), 1, "the undo history holds the document before the edit");
     let (revision, empty_spot) = (st.revision, st.doc.artboards[1].rect);
     Arc::make_mut(&mut st.doc).artboards[0].rect = empty_spot;
     assert_eq!(st.revision, revision);
-    assert_eq!(art_to_fit_counted(&s, &[0], (0, 0)), (false, 1), "artboard 1 moved off the art");
+    assert_eq!(art_to_fit_counted(&s, &[0], (0, 0, 0)), (false, 1), "artboard 1 moved off the art");
 }
 
 /// The enabled state follows an edit, an undo, a redo, an added and a removed artboard, a locked

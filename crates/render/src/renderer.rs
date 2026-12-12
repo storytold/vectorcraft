@@ -63,6 +63,8 @@ impl Renderer {
             symbols: vec![],
             plugin_revision: 0,
             brush_library: None,
+            placed_reads: vectorcraft_doc::placed_document::reads_revision(),
+            layout_fonts: vectorcraft_text::layout_inputs(),
             painting_plugins: false,
             paint_names: 0,
             strokes: PtrMap::default(),
@@ -97,6 +99,7 @@ impl Renderer {
             measured_budget: lru::MEASURED_BUDGET,
             measuring: false,
             pass_bounds: PtrMap::default(),
+            pass_pieces: PtrMap::default(),
             three_d_bounds: PtrMap::default(),
             three_d_kept: 0,
             #[cfg(test)]
