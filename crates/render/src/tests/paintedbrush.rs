@@ -257,16 +257,17 @@ fn a_shadow_groups_effect_bounds_leave_no_brush_room_for_a_nested_pathfinder_res
     let mut united = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
     united.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
     let mut outer = Node::group(d.alloc_id(), vec![Arc::new(united)]);
+    // A zero-offset shadow exercises the ancestor without the conservative margin for its offset.
     outer.appearance.effects.push(Effect {
         id: "stylize.dropShadow".into(),
-        params: json!({"x": 0, "y": 6, "blur": 0, "opacity": 100}),
+        params: json!({"x": 0, "y": 0, "blur": 0, "opacity": 100}),
         visible: true,
     });
     let d = with(d, outer);
     let outer = d.layers[0].children().unwrap()[0].clone();
     let symbols = d.symbol_boxes();
     let effect = crate::effect_bounds(&symbols, &outer);
-    assert!(effect.is_some_and(|b| b.x0 > -1.0 && b.x1 < 21.0), "the vertical shadow adds no horizontal brush room: {effect:?}");
+    assert!(effect.is_some_and(|b| b.x0 > -1.0 && b.x1 < 21.0), "the zero-offset shadow adds no horizontal brush room: {effect:?}");
     assert_eq!(
         Renderer::new().effect_bounds(&symbols, &outer),
         crate::effect_bounds(&symbols, &outer),

@@ -395,10 +395,13 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     };
     match &n.kind {
         _ if effects::has_container_appearance(n) => {
-            let art = effects::evaluate_container(Some(symbols.document()), n);
+            let mut art = effects::evaluate_container(Some(symbols.document()), n);
+            if let Some(art) = art.as_mut() {
+                crate::bounds::retain_painted_results(n, art);
+            }
             let art = art.as_ref().unwrap_or(n);
-            // Filter the results of this container's own Pathfinder operation. A nested
-            // operation is measured recursively and must not exclude unrelated source members.
+            // Nested evaluated results were filtered by source ID. Only an operation on this
+            // container makes all its immediate evaluated members result pieces.
             if art.clips() { art.visual_bounds_with(symbols) } else { union(art, effects::has_pathfinder(n)) }
         }
         NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
@@ -737,10 +740,13 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
         }
         // The evaluated art (its fills, strokes and geometry effects) and the raster effects' reach.
         _ if effects::has_container_appearance(n) => {
-            // Only this container's Pathfinder operation makes these members result pieces.
-            // Descendants receive the output mode through `member` independently.
+            // Source IDs identify nested operations after geometry has removed their effects.
+            // Viewport measurements keep their unpainted result geometry.
+            let mut art = effects::evaluate_container(Some(symbols.document()), n);
+            if painted_results && let Some(art) = art.as_mut() {
+                crate::bounds::retain_painted_results(n, art);
+            }
             let painted_results = painted_results && effects::has_pathfinder(n);
-            let art = effects::evaluate_container(Some(symbols.document()), n);
             let art = art.as_ref().unwrap_or(n);
             let b = if art.clips() {
                 art.visual_bounds_with(symbols).map(|b| with_clip_region(symbols, art, b))

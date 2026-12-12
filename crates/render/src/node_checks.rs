@@ -1,4 +1,4 @@
-use super::{Affine, AppearanceItem, Arc, Document, Node, NodeKind, Rect, StrokeLayer, SymbolBoxes, brush_fx, effects};
+use super::{Affine, AppearanceItem, Arc, Document, Node, NodeKind, Rect, StrokeLayer, brush_fx, effects};
 
 /// Most pixels from the origin that a shape handed to the rasterizer may reach, or a stroke be
 /// wide. A document's art stays within 4 million points, 2.6 billion pixels at the closest zoom.
@@ -109,7 +109,7 @@ pub(crate) fn holds_placed_document(n: &Node) -> bool {
     holds
 }
 
-/// Does `n` hold an object with a visible Pathfinder effect? Its viewport bounds can include
+/// Does `n` hold a visible Pathfinder operation or a compound shape? Its viewport bounds can include
 /// unpainted result geometry that effect and export measurements omit.
 pub(crate) fn holds_pathfinder(n: &Node) -> bool {
     let mut holds = false;

@@ -111,11 +111,7 @@ pub(crate) fn clipping_result_bounds_with(
     let shown = fx::plain_cull_bounds(symbols, n);
     let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
     container_result_pieces(n, items).filter(|c| result_piece_paints(c)).fold(shown, |acc, c| {
-        let bounds = if retained.contains(&Arc::as_ptr(c)) {
-            member_bounds(c)
-        } else {
-            fx::effect_cull_bounds(symbols, c)
-        };
+        let bounds = if retained.contains(&Arc::as_ptr(c)) { member_bounds(c) } else { fx::effect_cull_bounds(symbols, c) };
         craft_geom::union_opt(acc, bounds)
     })
 }
@@ -148,12 +144,59 @@ pub(crate) fn container_result_pieces<'a>(n: &Node, items: &'a [Arc<Node>]) -> i
 pub(crate) fn result_piece_paints(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-            n.appearance.items.iter().any(|i| {
-                crate::effects::paints(i) || (crate::effects::draws_effects(n, i) && i.effects().iter().any(|e| e.visible))
-            }) || n.appearance.effects.iter().any(|e| e.visible)
+            n.appearance
+                .items
+                .iter()
+                .any(|i| crate::effects::paints(i) || (crate::effects::draws_effects(n, i) && i.effects().iter().any(|e| e.visible)))
+                || n.appearance.effects.iter().any(|e| e.visible)
         }
         _ => true,
     }
+}
+
+/// Omit unpainted results after container evaluation, including nested operations whose effects
+/// evaluation has removed. Source container IDs also identify their evaluated placements.
+/// Filtering after geometry preserves Transform's reference bounds. Clipping geometry and the
+/// source geometry of a remaining Rasterize image stay whole.
+pub(crate) fn retain_painted_results(source: &Node, art: &mut Node) {
+    let mut operations = std::collections::HashSet::new();
+    source.walk(&mut |n| {
+        if crate::effects::has_pathfinder(n) {
+            operations.insert(n.id);
+        }
+    });
+    if operations.is_empty() {
+        return;
+    }
+    fn retain(art: &mut Node, operations: &std::collections::HashSet<vectorcraft_doc::NodeId>) {
+        if !matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            return;
+        }
+        // Rasterize measures this evaluated container's geometry to size its image. Even blank
+        // members can determine visible white pixels; measure the intact subtree at that boundary.
+        if crate::effects::raster_effects(&art.appearance.effects).iter().any(|fx| matches!(fx, crate::effects::RasterFx::Rasterize(_))) {
+            return;
+        }
+        // Retained operations still need their source geometry when their own appearance runs.
+        let result = operations.contains(&art.id) && !crate::effects::has_pathfinder(art);
+        let clip = usize::from(art.clips());
+        let Some(children) = art.children_mut() else { return };
+        // A clipping object's geometry clips even when it has no paint, at every depth of its art.
+        for child in children.iter_mut().skip(clip) {
+            if matches!(child.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+                retain(Arc::make_mut(child), operations);
+            }
+        }
+        if result {
+            let mut index = 0;
+            children.retain(|child| {
+                let keep = index < clip || (child.visible && !child.is_guide() && !child.is_template() && result_piece_paints(child));
+                index += 1;
+                keep
+            });
+        }
+    }
+    retain(art, &operations);
 }
 
 /// Bounds of what `n` draws with its own and its members' geometry effects applied and with the
