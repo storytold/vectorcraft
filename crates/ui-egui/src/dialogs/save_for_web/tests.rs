@@ -74,6 +74,16 @@ pub(super) fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
     host(app).with(|h| h.set_json_field(&ctx, id, key, value)).unwrap();
 }
 
+#[test]
+fn visible_dialog_options_take_precedence_over_remembered_engine_values() {
+    let options = SaveForWebOptions::default();
+    let shown = serde_json::to_value(&options).unwrap();
+    let kept = json!({"dither": "noise", "engineOnlyOption": true});
+    let settings = settings_of(&options, &Value::Null, &kept, None);
+    assert_eq!(settings["dither"], shown["dither"]);
+    assert_eq!(settings["engineOnlyOption"], kept["engineOnlyOption"]);
+}
+
 /// One frame of the host and the pump; returns what the frame asked the platform to open.
 fn frame_opened(app: &mut VectorcraftApp) -> Vec<String> {
     let ctx = app.ui_ctx.clone().expect("the app has a window");
@@ -426,8 +436,7 @@ fn save_for_web_requires_a_fresh_approval_after_file_revert() {
     assert!(std::fs::read(&outputs[0]).unwrap().starts_with(b"\x89PNG"));
 }
 
-/// The remembered Transparency Dither, which the dialog does not show, reaches the file Save writes
-/// and stays remembered after Done.
+/// The remembered Transparency Dither reaches the file Save writes and stays remembered after Done.
 #[test]
 fn save_keeps_the_remembered_transparency_dither() {
     let dir = vectorcraft_testkit::temp_dir("sfw-tdither");
