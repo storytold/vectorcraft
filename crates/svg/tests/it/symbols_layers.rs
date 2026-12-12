@@ -331,6 +331,24 @@ fn instances_the_def_cant_stand_for_get_their_own_art() {
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.002);
 }
 
+/// Area type with a stroked type path reuses its symbol when moved, but a scaled instance gets
+/// its own art so the type path's stroke weight stays unchanged.
+#[test]
+fn scaled_area_type_with_a_type_path_stroke_gets_its_own_art() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut d = Document::new(200.0, 120.0);
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "Hi", CharStyle::default());
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 30.0)) };
+    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0)));
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    assert!(art.appearance.items.is_empty());
+    d.symbols.push(Symbol { dynamic: false, name: "Framed Type".into(), art: Arc::new(art) });
+    instance(&mut d, "Framed Type", Affine::translate((20.0, 20.0)));
+    instance(&mut d, "Framed Type", Affine::translate((100.0, 20.0)) * Affine::scale(1.5));
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!((svg.matches("<symbol ").count(), svg.matches("<use ").count()), (1, 1), "{svg}");
+}
+
 /// An instance half stained red whose Transform effect moves it 60 pt right is written in its
 /// stained colors where the canvas draws it, on its own and inside a group.
 #[test]

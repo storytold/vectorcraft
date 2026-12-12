@@ -59,7 +59,8 @@ impl Reuse {
         r
     }
 
-    /// Narrow down to what `n` (inside symbols nested `depth` deep) allows.
+    /// Narrow down to what `n` (inside symbols nested `depth` deep) allows, including its type
+    /// path's stroke weights and brush orientation.
     fn scan<'d>(&mut self, doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, n: &Node, depth: u32) {
         let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
         let text_patterns = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke)));
@@ -72,7 +73,11 @@ impl Reuse {
         if effects(&n.appearance.effects) || n.appearance.items.iter().any(|i| effects(i.effects())) {
             (self.turns, self.scales) = (false, false);
         }
-        for i in &n.appearance.items {
+        let type_path = match &n.kind {
+            NodeKind::Text(t) => t.type_path_appearance().map_or(&[][..], |ap| ap.items.as_slice()),
+            _ => &[],
+        };
+        for i in n.appearance.items.iter().chain(type_path) {
             if let AppearanceItem::Stroke(s) = i
                 && s.visible
                 && !s.paint.is_none()

@@ -1142,6 +1142,41 @@ fn advanced_arrows_edit_selected_type_paths() {
     assert_eq!(type_path(&s, b), before);
 }
 
+/// Advanced brush edits keep options for the same brush and clear them when changing or removing
+/// the brush on a selected type path, without changing the characters.
+#[test]
+fn advanced_brush_edits_preserve_only_the_same_brush_options_on_type_paths() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    let runs = text(&s, id).runs;
+    let options = json!({"width": 50.0}).as_object().unwrap().clone();
+    for brush in [Some("Arrow"), Some("3 pt. Round"), None] {
+        let mut ap = type_path(&s, id);
+        let stroke = ap.stroke_at_mut(None).unwrap();
+        stroke.brush = Some("Arrow".into());
+        stroke.brush_options = options.clone();
+        s.edit("Prepare type path brush options", |d, _| {
+            if let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind {
+                t.type_path_paint = Some(Box::new(ap.clone()));
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("stroke.setAdvanced", &json!({"brush": brush})).unwrap();
+        let painted = type_path(&s, id);
+        let stroke = painted.stroke().unwrap();
+        assert_eq!(stroke.brush.as_deref(), brush);
+        if brush == Some("Arrow") {
+            assert_eq!(stroke.brush_options, options);
+        } else {
+            assert!(stroke.brush_options.is_empty());
+        }
+        assert_eq!(text(&s, id).runs, runs);
+    }
+}
+
 /// Profile flips use the selected type path's active stroke row, leaving other rows and the
 /// type's characters and appearance unchanged; invalid targeting is rejected before editing.
 #[test]
