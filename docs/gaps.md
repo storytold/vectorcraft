@@ -754,6 +754,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   tried with a pen). On native Wayland, the pen's pressure, tilt, bearing, barrel rotation, airbrush wheel and
   eraser end, and its moves and presses, read from the compositor's tablet v2 protocol when a pen is attached
   as the app starts and the compositor offers the protocol (#491, #764; not yet tried with a pen).
+  Native floating panels become reachable after the first pen motion or button event over the main window.
 - **Missing:** tilt, bearing and barrel rotation on the web.
 - **Estimate:** 4–10 h; needs pen hardware to verify.
 

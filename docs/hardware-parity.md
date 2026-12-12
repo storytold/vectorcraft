@@ -16,8 +16,8 @@ native Wayland, and it reads the pen's eraser end on Windows, on macOS, on Linux
 and on the web when it presses. It reads the pen's tilt and barrel rotation on Windows with Windows Ink (#372), on macOS
 and on Linux under X11, XWayland and native Wayland. On native Wayland it reads the pen through the compositor's tablet
 v2 protocol (`tablet-unstable-v2`) when a pen is attached as the app starts and the compositor offers the protocol; its
-floating panels, document windows and dialogs are drawn inside the main window after the first pen motion or button event, where
-the pen reaches them. A reader that fails to start leaves the existing window policy unchanged. The pen does not reach
+floating panels, document windows and dialogs are drawn inside the main window after the first pen motion or button event over the main window.
+Until then, the pen cannot reach a native floating panel. A reader that fails to start leaves the existing window policy unchanged. The pen does not reach
 window decorations that the windowing library draws; the mouse still does. At a display scale of 1, where a tool's own
 pointer is a cursor image, the pen shows a crosshair in its place.
 

@@ -428,6 +428,8 @@ impl WaylandInput {
 struct WaylandEvents {
     readings: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Option<PointerSample>>>>,
     pending: std::collections::VecDeque<WaylandEvent>,
+    /// The pose attached to subsequent buttons, even after a mouse pass clears the shared feed.
+    sample: Option<PointerSample>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -460,9 +462,21 @@ impl WaylandEvents {
             // A lift or a stopped reader can clear the feed after its last event.
             self.pending.extend(readings.drain(..).map(WaylandEvent::Reading));
         }
+        let mut moved = false;
+        let mut published = false;
         while let Some(event) = self.pending.pop_front() {
             match event {
-                WaylandEvent::Reading(sample) => pen.set(sample),
+                WaylandEvent::Reading(sample) => {
+                    // The runtime drops zero-pressure readings from a batch with contact.
+                    // Keep hover and leave in a separate pass so its move count still matches.
+                    if moved && sample.map(|s| s.pressure > 0.0) != self.sample.map(|s| s.pressure > 0.0) {
+                        self.pending.push_front(WaylandEvent::Reading(sample));
+                        break;
+                    }
+                    self.sample = sample;
+                    pen.set(sample);
+                    published = true;
+                }
                 WaylandEvent::Input(event) => {
                     // Actual tablet input confirms the reader started. A missing protocol or
                     // startup failure must leave the application's viewport policy unchanged.
@@ -470,6 +484,12 @@ impl WaylandEvents {
                         ctx.set_embed_viewports(true);
                     }
                     let press = matches!(event, egui::Event::PointerButton { pressed: true, .. });
+                    if press && !published {
+                        // A barrel press can defer the tip to another pass. Restore its pose
+                        // only when admitted, keeping intervening mouse passes free of pen input.
+                        pen.set(self.sample);
+                    }
+                    moved |= matches!(event, egui::Event::PointerMoved(_));
                     raw.events.push(event);
                     if press {
                         break;
@@ -527,7 +547,8 @@ impl WaylandPenStart {
     /// when it runs after the runtime's plugin. When the reader cannot start, it logs why and
     /// writes nothing. The pen then reaches the window only where the compositor turns it into
     /// pointer input, and the viewport policy stays unchanged. The first pen motion or button
-    /// event confirms startup before embedding the other windows.
+    /// event over the main window confirms startup before embedding the other windows.
+    /// Until then, a pen over a native floating panel cannot reach it.
     ///
     /// While the reader runs, the compositor moves no pointer for the pen over any of the app's
     /// windows, and the reader gives the pen's moves and presses to the main window only. So the
@@ -1054,6 +1075,116 @@ mod tests {
             events.read(&frames.ctx, &mut raw, &pen, |_| {});
             assert!(raw.events.is_empty(), "an idle or failed reader repeats no events");
             assert!(pen.current().is_none(), "cleanup cannot revive a sample on an idle frame");
+        }
+    }
+
+    /// Hover and leave cannot change the readings of contact moves in the same drain.
+    #[test]
+    fn wayland_events_separate_contact_from_hover_and_leave() {
+        use craft::behavior::PointerEvent;
+        use craft::ui::runtime::pointer::with_pass_pointer;
+        for tail in [Some(craft::tablet::Sample::default()), None] {
+            let pen = PenSource::default();
+            let mut events = WaylandEvents::default();
+            let feed = events.sink();
+            let mut frames = craft::ui::testing::Frames::uninstalled();
+            craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+            let mut raw = egui::RawInput::default();
+            events.read(&frames.ctx, &mut raw, &pen, |raw| {
+                for (x, pressure) in [(10.0, 0.2), (20.0, 0.9)] {
+                    feed(Some(craft::tablet::Sample { pressure, ..Default::default() }));
+                    raw.events.push(egui::Event::PointerMoved(egui::pos2(x, 20.0)));
+                }
+                raw.events.push(egui::Event::PointerButton {
+                    pos: egui::pos2(20.0, 20.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                });
+                feed(tail);
+                raw.events.push(if tail.is_some() { egui::Event::PointerMoved(egui::pos2(30.0, 20.0)) } else { egui::Event::PointerGone });
+            });
+            let mut seen = Vec::new();
+            frames.frame(raw.events, |ui| {
+                with_pass_pointer(ui.ctx(), |pass| {
+                    seen.extend(pass.events.iter().filter_map(|event| match event {
+                        PointerEvent::Moved { sample, .. } => sample.map(|s| s.pressure),
+                        _ => None,
+                    }));
+                })
+            });
+            assert_eq!(seen, [0.2, 0.9], "contact moves retain their own pressure before hover or leave");
+            let mut raw = egui::RawInput::default();
+            events.read(&frames.ctx, &mut raw, &pen, |_| panic!("hover or leave is queued"));
+            assert_eq!(pen.current(), tail.map(vectorcraft_ui_egui::stylus::reading));
+            assert_eq!(raw.events.len(), 1, "hover or leave follows the contact pass");
+            frames.frame(raw.events, |_| {});
+            let mut raw = egui::RawInput::default();
+            events.read(&frames.ctx, &mut raw, &pen, |_| {});
+            assert!(raw.events.is_empty(), "an idle reader repeats nothing");
+        }
+    }
+
+    /// A queued tip press keeps its pose even if a mouse pass clears the shared source.
+    #[test]
+    fn wayland_events_restore_a_deferred_press_after_mouse_takeover() {
+        for takeover in [false, true] {
+            let pen = PenSource::default();
+            let mut input = WaylandInput::default();
+            let mut events = WaylandEvents::default();
+            let feed = events.sink();
+            let mut frames = craft::ui::testing::Frames::uninstalled();
+            craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+            let at = egui::pos2(10.0, 20.0);
+            let sample = craft::tablet::Sample { pressure: 0.7, eraser: true, ..Default::default() };
+            let mut raw = egui::RawInput::default();
+            input.read(&mut raw, &pen, |raw| {
+                events.read(&frames.ctx, raw, &pen, |raw| {
+                    feed(Some(sample));
+                    raw.events.push(egui::Event::PointerMoved(at));
+                    for button in [egui::PointerButton::Secondary, egui::PointerButton::Primary] {
+                        raw.events.push(egui::Event::PointerButton { pos: at, button, pressed: true, modifiers: Default::default() });
+                    }
+                })
+            });
+            frames.frame(raw.events, |_| {});
+            if takeover {
+                let mut raw = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(40.0, 50.0))], ..Default::default() };
+                assert!(input.read(&mut raw, &pen, |_| panic!("the mouse owns this pass")));
+                assert!(pen.current().is_none(), "the mouse must have no pen pose");
+                frames.frame(raw.events, |_| {});
+            }
+            let mut raw = egui::RawInput::default();
+            input.read(&mut raw, &pen, |raw| events.read(&frames.ctx, raw, &pen, |_| panic!("the tip press is queued")));
+            assert!(matches!(raw.events.as_slice(), [egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. }]));
+            assert_eq!(pen.current(), Some(vectorcraft_ui_egui::stylus::reading(sample)), "the tip press retains its original pose");
+            frames.frame(raw.events, |ui| {
+                craft::ui::runtime::pointer::with_pass_pointer(ui.ctx(), |pass| {
+                    assert_eq!(
+                        pass.frame.as_ref().and_then(|frame| frame.sample),
+                        Some(vectorcraft_ui_egui::stylus::reading(sample)),
+                        "the runtime admits the deferred tip as pen input"
+                    );
+                })
+            });
+            let mut raw = egui::RawInput::default();
+            input.read(&mut raw, &pen, |raw| events.read(&frames.ctx, raw, &pen, |_| {}));
+            assert!(raw.events.is_empty(), "a failed or idle reader cannot replay the press");
+            events.read(&frames.ctx, &mut raw, &pen, |raw| {
+                feed(None);
+                raw.events.push(egui::Event::PointerGone);
+            });
+            frames.frame(raw.events, |_| {});
+            let mut raw = egui::RawInput::default();
+            events.read(&frames.ctx, &mut raw, &pen, |raw| {
+                raw.events.push(egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                })
+            });
+            assert!(pen.current().is_none(), "cleanup invalidates the retained pose before a later button");
         }
     }
 
