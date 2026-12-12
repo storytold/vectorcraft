@@ -181,6 +181,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Command Click to Select Objects Behind", bool),
     p!("zoomToSelection", "Selection & Anchor Display", "Selection", "Zoom to Selection", bool),
     p!("moveLockedWithArtboard", "Selection & Anchor Display", "Selection", "Move Locked and Hidden Artwork with Artboard", bool),
+    p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
     p!("anchorSize", "Selection & Anchor Display", "Anchor Points, Handle, and Bounding Box Display", "Size", int(1, 7)),
     p!(
         "handleStyle",
@@ -412,6 +413,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("recentFilesCount", "File Handling", "Files", "Number of Recent Files to Display", int(0, 30)),
     p!("lowResProxyEps", "File Handling", "Files", "Use Low Resolution Proxy for Linked EPS", bool),
     p!("pdfImportEmbeddedFonts", "File Handling", "Files", "Use fonts embedded in imported PDFs", bool),
+    p!("svgImportStandardSizing", "File Handling", "Files", "Use standard sizing when opening SVG files", bool),
     p!("smoothBitmaps", "File Handling", "Files", "Display Bitmaps as Anti-aliased Images", bool),
     p!("antiAliasedBitmaps", "File Handling", "Files", "Display Bitmaps as Anti-aliased Images in Pixel Preview", bool),
     p!(

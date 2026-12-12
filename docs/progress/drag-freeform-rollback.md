@@ -1,0 +1,1 @@
+Canceling a drag restores its saved freeform point selection after a failed command batch. Deleting another point during a drag preview keeps the saved point selected at its adjusted index; deleting the saved point clears it. Deletion follows the edited gradient, including explicit object, stroke, and appearance-item targets.

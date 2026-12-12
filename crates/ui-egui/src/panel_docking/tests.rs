@@ -1689,6 +1689,45 @@ fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
     assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
 }
 
+/// In an icon-column flyout short of room, a tab whose name does not fit ends its name in an ellipsis inside the tab,
+/// and hovering it shows the whole name.
+#[test]
+fn a_cut_flyout_tab_name_ends_in_an_ellipsis_and_shows_whole_on_hover() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    const NAME: &str = "Transform";
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    // A fourth tab leaves the Transform, Align and Pathfinder flyout short of room.
+    app.run("window.panel.dock", json!({"panel": "navigator", "onto": "align"})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    window.room(SCREEN.size());
+    window.app().ui.open_panel = Some("align".to_owned());
+    for _ in 0..3 {
+        window.frame();
+    }
+    let tab = window.rect_role(NAME, Role::TAB);
+    let (shapes, _) = window.paint_at(1.0);
+    let shown: Vec<String> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Text(text) if tab.expand(0.5).contains_rect(text.visual_bounding_rect()) => Some(text.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        shown.iter().any(|text| text.strip_suffix('\u{2026}').is_some_and(|kept| !kept.is_empty() && NAME.starts_with(kept))),
+        "the {NAME} tab {tab:?} shows the start of its name and an ellipsis: {shown:?}"
+    );
+    let before = window.painted(NAME).len();
+    window.frame_with(vec![Event::PointerMoved(tab.center())]);
+    window.advance(craft::ui::contract::tooltip::DELAY);
+    window.frame();
+    window.frame();
+    let after = window.painted(NAME);
+    assert_eq!(after.len(), before + 1, "hovering the tab shows its whole name once more: {after:?}");
+}
+
 /// A Stroke link click in a pass egui discards still opens Stroke Options. The click is not
 /// replayed, so the rerun reads the open state saved on the discarded pass; the save runs on
 /// every pass. A closed popover's body still runs through its exit fade, so the last check is
@@ -1716,4 +1755,32 @@ fn a_discarded_stroke_link_click_opens_stroke_options() {
         h.frames(2);
         assert!(has_stroke_options(&h), "{label}: Stroke Options is still open once any exit fade has ended");
     }
+}
+
+/// The expanded icon column in a 790 pt cell keeps each list panel's group at least the list panels' least height
+/// below its tab strip. The dock stacks a column's groups in its cell, or, where their least heights need more, in a
+/// body as tall as those heights that scrolls in the cell.
+#[test]
+fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
+    use craft::ui::docking::{ColumnBar, group_rects, stacked_height};
+    let app = VectorcraftApp::new(Session::new(), Default::default());
+    let specs = Specs::of(&app);
+    let spec = |panel: &String| specs.spec(panel);
+    let groups = crate::state::ICON_PANEL_GROUPS.iter().map(|group| Group::new(group.iter().map(|panel| (*panel).to_owned()).collect(), 0));
+    let column = Column::new(groups.collect());
+    let sizes = DockSizes::of(&egui::Context::default());
+    let cell = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 790.0));
+    let room = cell.with_max_y(cell.max.y.max(stacked_height(&column, &spec, &sizes) + sizes.bar));
+    for (group, rect) in column.groups.iter().zip(group_rects(&column, &spec, room, ColumnBar::Own, &sizes)) {
+        if group.panels.iter().any(|panel| LIST_PANELS.contains(&panel.as_str())) {
+            let body = rect.height() - sizes.strip;
+            assert!(body >= LIST_PANEL_MIN_HEIGHT - 0.5, "{:?} keeps {body} pt below its tabs, under {LIST_PANEL_MIN_HEIGHT} pt", group.panels);
+        }
+    }
+    // A panel outside the list groups still fits a shorter cell.
+    let compact = Column::new(vec![Group::new(vec!["transform".to_owned()], 0)]);
+    let cell = Rect::from_min_size(Pos2::ZERO, vec2(300.0, LIST_PANEL_MIN_HEIGHT / 2.0));
+    let room = cell.with_max_y(cell.max.y.max(stacked_height(&compact, &spec, &sizes) + sizes.bar));
+    let rect = group_rects(&compact, &spec, room, ColumnBar::Own, &sizes).into_iter().next().unwrap();
+    assert!(rect.height() - sizes.strip < LIST_PANEL_MIN_HEIGHT, "a non-list panel can keep its compact body");
 }

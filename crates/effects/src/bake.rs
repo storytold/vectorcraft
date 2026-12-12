@@ -1021,7 +1021,13 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline_strokes: bool) -
                     }
                     None => {
                         let effects = st.effects.clone();
-                        let fill = FillLayer { opacity: st.opacity, blend: st.blend, effects, ..FillLayer::new(st.paint.stroke_as_fill()) };
+                        let fill = FillLayer {
+                            source_inks: st.source_inks.clone(),
+                            opacity: st.opacity,
+                            blend: st.blend,
+                            effects,
+                            ..FillLayer::new(st.paint.stroke_as_fill())
+                        };
                         piece(outline, FillRule::NonZero, AppearanceItem::Fill(fill))
                     }
                 }

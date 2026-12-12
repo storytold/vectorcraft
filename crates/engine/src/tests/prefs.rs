@@ -1378,7 +1378,7 @@ fn transform_again_repeats_the_options_of_the_transform_it_repeats() {
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert_eq!(top_left(&s, id), (120.0, 100.0), "the square moved twice");
     assert_eq!(pattern_tiles(&s, id), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], "the tiles stay");
-    assert_eq!(s.journal.last().unwrap().1, json!({"patterns": false}), "the journal keeps the choice");
+    assert_eq!(s.journal.last().unwrap().1, json!({"patterns": false, "guideBox": true}), "the journal keeps the choice");
     s.execute("object.scale", &json!({"sx": 200, "strokes": true})).unwrap();
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance.stroke_width(), 4.0, "the 1 pt stroke scaled twice");
@@ -1394,7 +1394,7 @@ fn a_recorded_transform_again_plays_back_with_its_transform_patterns() {
     let start = s.journal.len();
     s.execute("object.transformAgain", &json!({})).unwrap();
     let action = s.journal_for_action(start);
-    assert_eq!(action, [("object.transformAgain".to_string(), json!({"patterns": false}))], "recorded with the preference off");
+    assert_eq!(action, [("object.transformAgain".to_string(), json!({"patterns": false, "guideBox": true}))], "recorded with the preference off");
     // With the preference on, a Move moves the tiles, and the recorded Transform Again leaves them.
     set_pref(&mut s, "transformPatternTiles", json!(true));
     s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();

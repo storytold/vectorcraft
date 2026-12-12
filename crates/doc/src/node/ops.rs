@@ -623,9 +623,13 @@ impl Node {
     }
 
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
-    /// end point, and the place a generator's art is drawn again at, with what `sc` scales.
+    /// end point, the place a generator's art is drawn again at, with what `sc` scales, and the axes
+    /// a graph's art is drawn square to.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
+        if let Some(graph) = &mut e.graph {
+            graph.angle = crate::orient::transformed_angle(graph.angle, a);
+        }
         if let Some(dimension) = &mut e.dimension {
             dimension.transform(a);
         }

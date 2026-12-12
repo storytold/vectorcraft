@@ -1,10 +1,11 @@
 //! The preferences file: opened before the window, sampled while the app runs and saved on exit.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use craft::settings::{LegacyFile, LoadReport, Location, OpenOptions, SectionError, SettingsStore, SharedSettings};
+use craft::settings::{
+    LegacyFile, LoadReport, Location, OpenOptions, ReadOnlyReason, SaveStatus, SectionError, SettingsError, SettingsStore, SharedSettings,
+};
 use craft::window::restore::{FILE_NAME as PLACEMENT_FILE, Store};
 use vectorcraft_ui_egui::{AppSettings, from_app, parse_legacy};
 
@@ -101,39 +102,217 @@ pub(crate) fn load_prefs(app: &mut VectorcraftApp, store: &SharedSettings<AppSet
     vectorcraft_ui_egui::workspaces::sync_units(app);
 }
 
+/// Tells the user in the status bar that the preferences file does not take their changes.
+#[derive(Default)]
+pub(crate) struct Unsaved {
+    /// The message, while changes are not being saved.
+    message: Option<String>,
+    /// The message has been shown.
+    shown: bool,
+    /// When [`save_tick`] last sampled the settings.
+    sampled: Option<Instant>,
+    /// The last accepted local snapshot, kept separate from values merged from other windows.
+    local: Option<AppSettings>,
+    /// The last rejected local snapshot, kept until a later sample is accepted.
+    rejected: Option<AppSettings>,
+    /// The last write failure, separate from a newer sample that could not be submitted.
+    write_error: Option<String>,
+}
+
+impl Unsaved {
+    /// For the store that opened with `report`.
+    pub(crate) fn new(report: &LoadReport) -> Self {
+        let message = report.read_only.as_ref().map(|why| match why {
+            ReadOnlyReason::NewerSchema { .. } => {
+                "A newer version of VectorCraft saved these preferences, so changes to them are not saved".to_string()
+            }
+            why => Self::because(&why.to_string()),
+        });
+        Self { message, ..Self::default() }
+    }
+
+    fn because(why: &str) -> String {
+        format!("Changes to the preferences are not being saved: {why}")
+    }
+
+    fn error_message(e: &SettingsError) -> String {
+        let why = match e {
+            SettingsError::ReadOnly(why) | SettingsError::Serialize(why) => why.clone(),
+            SettingsError::Io(e) => e.to_string(),
+        };
+        Self::because(&why)
+    }
+
+    /// A save that begins to fail is news, shown at once.
+    fn failed(&mut self, message: String) -> bool {
+        if self.message.as_ref() == Some(&message) {
+            return false;
+        }
+        log::warn!("{message}");
+        self.message = Some(message);
+        true
+    }
+
+    /// The failure no longer applies: clear its message if it is still in the status bar.
+    fn saved(&mut self, app: &mut VectorcraftApp) -> bool {
+        self.shown = false;
+        let was_up = self.message.take().is_some_and(|message| message == app.ui.status);
+        if was_up {
+            app.status("");
+        }
+        was_up
+    }
+
+    /// Whether, while changes are not being saved, `sample` holds a setting the user changed since `last`.
+    fn changed(&self, last: &AppSettings, sample: &AppSettings) -> bool {
+        self.message.is_some() && chosen_settings(last) != chosen_settings(sample)
+    }
+
+    /// Shows the message when a change was made that is not saved (`now`), or once when the status
+    /// bar is free. Says whether it did. File › Exit's "quit" stays: the status carries it to the
+    /// window.
+    fn show(&mut self, app: &mut VectorcraftApp, now: bool) -> bool {
+        let wanted = app.ui.status != "quit" && (now || (!self.shown && app.ui.status.is_empty()));
+        let Some(message) = self.message.as_ref().filter(|_| wanted) else { return false };
+        app.status(message.clone());
+        self.shown = true;
+        true
+    }
+}
+
+/// The saved settings without histories recorded while working. Clear fields by their schema
+/// locations so user-named workspace records and arbitrary command parameters remain intact.
+fn chosen_settings(settings: &AppSettings) -> Option<serde_json::Value> {
+    let mut settings = settings.clone();
+    let ui = &mut settings.ui;
+    ui.recent_files.clear();
+    ui.last_folders.clear();
+    ui.recent_fonts.clear();
+    ui.recent_commands.clear();
+    ui.command_uses = Default::default();
+    ui.learn_progress = Default::default();
+    ui.group_tool.clear();
+    ui.tools_last_used = Default::default();
+    ui.glyphs_panel.recent.clear();
+    if let Some(prefs) = ui.engine_prefs.as_object_mut() {
+        prefs.remove("recentNewDocs");
+    }
+    for toolbar in &mut ui.custom_toolbars {
+        toolbar.last_used = Default::default();
+    }
+    for record in ui.workspaces.records.values_mut().chain(ui.workspaces.edited.values_mut()) {
+        record.tools_last_used = Default::default();
+        for toolbar in &mut record.toolbars {
+            toolbar.last_used = Default::default();
+        }
+    }
+    serde_json::to_value(settings).ok()
+}
+
 /// How often [`save_tick`] samples the UI state for changes.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 
 /// Once per frame: hand the store the current settings when a preference was confirmed (#1747) or
 /// every [`SAVE_EVERY`] (the workspace, panels, toolbars and the other UI settings change without
 /// the dialog, #4625), then let the store write what it holds. The store decides when to write and
-/// merges another window's changes; a sample equal to what it holds saves nothing.
-pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSettings>, now: Instant) {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+/// merges another window's changes; an unchanged local sample submits no changes. A file that does
+/// not take the changes is reported in the status bar ([`Unsaved`]). Returns when the next frame is
+/// due: `now` to draw that report, later to sample preferences or write what waits in the store.
+pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved, now: Instant) -> Option<Instant> {
     let confirmed = app.take_prefs_changed();
-    let sample = {
-        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-        let sample = confirmed || last.is_none_or(|t| now.duration_since(t) >= SAVE_EVERY);
-        if sample {
-            *last = Some(now);
-        }
-        sample
-    };
-    let mut store = store.lock();
-    if sample && store.is_persistent() {
-        store.set(from_app(app));
+    let sample = confirmed || unsaved.sampled.is_none_or(|t| now.duration_since(t) >= SAVE_EVERY);
+    if sample {
+        unsaved.sampled = Some(now);
     }
-    store.tick(now);
+    let mut store = store.lock();
+    let mut changed = confirmed;
+    let mut redraw = false;
+    if sample && store.is_persistent() {
+        let settings = from_app(app);
+        // Compare local observations, including rejected ones, rather than merged store values.
+        changed |= unsaved.rejected.as_ref().or(unsaved.local.as_ref()).is_some_and(|last| unsaved.changed(last, &settings));
+        if let Err(e) = submit(&mut store, &mut unsaved.local, &settings) {
+            unsaved.rejected = Some(settings);
+            changed |= unsaved.failed(Unsaved::error_message(&e));
+        } else if unsaved.rejected.take().is_some() {
+            // A corrected sample exposes the accepted write's outstanding error, if any.
+            if let Some(message) = unsaved.write_error.clone() {
+                changed |= unsaved.failed(message);
+            } else if !store.is_read_only() {
+                redraw = unsaved.saved(app);
+            }
+        }
+    }
+    // Even a rejected sample must leave older accepted changes able to retry.
+    let tick = store.tick(now);
+    match tick.status {
+        SaveStatus::Saved => {
+            unsaved.write_error = None;
+            redraw |= unsaved.rejected.is_none() && unsaved.saved(app);
+        }
+        SaveStatus::Failed(e) => {
+            let message = Unsaved::error_message(&e);
+            unsaved.write_error = Some(message.clone());
+            if unsaved.rejected.is_none() {
+                changed |= unsaved.failed(message);
+            }
+        }
+        SaveStatus::Idle | SaveStatus::Pending => {}
+    }
+    redraw |= unsaved.show(app, changed);
+    let sample_due = unsaved.sampled.unwrap_or(now) + SAVE_EVERY;
+    if redraw { Some(now) } else { Some(tick.next_deadline.map_or(sample_due, |due| due.min(sample_due))) }
 }
 
-/// On exit: save the app's last state, with what changed since the last sample.
-pub(crate) fn flush(app: &VectorcraftApp, store: &SharedSettings<AppSettings>) {
+/// Submits only changes since the last local snapshot, preserving merged values even when
+/// the window still displays its old values. Keep the prior snapshot on failure so the next sample retries.
+fn submit(store: &mut SettingsStore<AppSettings>, local: &mut Option<AppSettings>, sample: &AppSettings) -> Result<(), SettingsError> {
+    if local.as_ref() == Some(sample) {
+        return Ok(());
+    }
+    // These edits stay in memory; the known read-only reason still explains why they cannot save.
+    if store.is_read_only() {
+        store.set(sample.clone());
+        *local = Some(sample.clone());
+        return Ok(());
+    }
+    use craft::settings::document::{deserialize_sections, merge_changes, merge_into, new_document};
+    let document = |settings: &AppSettings| {
+        let mut doc = new_document(<AppSettings as craft::settings::Settings>::SCHEMA_VERSION);
+        merge_into(&mut doc, settings).map_err(|e| SettingsError::Serialize(e.to_string()))?;
+        Ok::<_, SettingsError>(doc)
+    };
+    // Validate the first writable snapshot too, before it can replace the store's readable value.
+    let sample_document = document(sample)?;
+    let next = if let Some(last) = local.as_ref() {
+        let mut merged = document(store.get())?;
+        merge_changes::<AppSettings>(&document(last)?, &sample_document, &mut merged);
+        let (next, errors) = deserialize_sections::<AppSettings>(&merged);
+        if !errors.is_empty() {
+            return Err(SettingsError::Serialize(format!("{errors:?}")));
+        }
+        next
+    } else {
+        sample.clone()
+    };
+    store.set(next);
+    *local = Some(sample.clone());
+    Ok(())
+}
+
+/// On exit: submit the final sample, then save accepted changes even if that sample was rejected.
+pub(crate) fn flush(app: &VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved) {
     let mut store = store.lock();
     if !store.is_persistent() {
         return;
     }
-    store.set(from_app(app));
     // Preferences are best effort: a failed write is logged, never fatal at exit.
+    if let Err(e) = submit(&mut store, &mut unsaved.local, &from_app(app)) {
+        log::warn!("the final preferences sample was rejected: {e}");
+        if !store.is_dirty() {
+            return;
+        }
+    }
     if let Err(e) = store.flush() {
         log::warn!("the preferences were not saved: {e}");
     }
@@ -172,6 +351,24 @@ mod tests {
         }
     }
 
+    /// A sampling clock that moves only when the test advances it. Its origin is also late enough
+    /// for tests to seed a store write without relying on how long fixture setup takes.
+    struct SampleClock(Instant);
+
+    impl SampleClock {
+        fn new() -> Self {
+            Self(Instant::now() + Duration::from_secs(3600))
+        }
+
+        fn now(&self) -> Instant {
+            self.0
+        }
+
+        fn advance(&mut self, by: Duration) {
+            self.0 += by;
+        }
+    }
+
     fn temp() -> tempfile::TempDir {
         tempfile::Builder::new().prefix("vc-prefs-").tempdir().unwrap()
     }
@@ -182,6 +379,624 @@ mod tests {
 
     fn set_names(settings: &AppSettings) -> Vec<String> {
         settings.ui.actions.sets().into_iter().map(str::to_string).collect()
+    }
+
+    /// Preferences a newer version saved: the window says changes are not saved, at start and on
+    /// each change to a preference, and leaves the file as it was.
+    #[test]
+    fn preferences_a_newer_version_saved_say_that_changes_are_not_saved() {
+        let dir = temp();
+        let file = dir.path().join("config.toml");
+        let text = "schema_version = 999\n";
+        std::fs::write(&file, text).unwrap();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut now = Instant::now();
+        app.ui.status.clear();
+        assert!(save_tick(&mut app, &store, &mut unsaved, now).is_some(), "a frame draws the notice");
+        let notice = std::mem::take(&mut app.ui.status);
+        assert!(notice.contains("not saved"), "{notice}");
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert!(app.ui.status.is_empty(), "nothing changed");
+        app.run("prefs.set", serde_json::json!({"key": "showToolTips", "value": false})).unwrap();
+        app.ui.status = "Saved".to_string();
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, notice);
+        let prefs = app.session.prefs.clone();
+        app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+        app.ui.status = "Saved".into();
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, notice, "the known read-only reason survives an unserializable in-memory edit");
+        app.session.prefs = prefs;
+        app.run("prefs.set", serde_json::json!({"key": "showToolTips", "value": true})).unwrap();
+        app.ui.status = "quit".to_string();
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, "quit", "File › Exit still ends the app");
+        flush(&app, &store, &mut unsaved);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "the newer file is left as it was");
+    }
+
+    /// A preferences file that stops taking changes while the window is open is reported once, and
+    /// a file that takes them is not.
+    #[test]
+    fn a_save_that_fails_while_the_app_runs_is_reported() {
+        let dir = temp();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.status.clear();
+        // Each tick is past the store's quiet period, which it counts from the real time.
+        let later = |now: Instant| now + Duration::from_secs(3600);
+        let mut now = later(Instant::now());
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert!(dir.path().join("config.toml").is_file(), "the file takes the settings");
+        assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+        std::fs::write(dir.path().join("config.toml"), "schema_version = 999\n").unwrap();
+        app.ui.status_bar = !app.ui.status_bar;
+        app.ui.status = "Saved".to_string();
+        now = later(now);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert!(app.ui.status.contains("not being saved"), "{}", app.ui.status);
+        app.ui.status = "Saved".to_string();
+        now = later(now);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, "Saved", "reported once");
+    }
+
+    /// A setting outside the engine preferences brings the notice back when it changes; a recent file or
+    /// glyph does not.
+    #[test]
+    fn a_changed_interface_setting_says_that_changes_are_not_saved() {
+        let dir = temp();
+        std::fs::write(dir.path().join("config.toml"), "schema_version = 999\n").unwrap();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut now = Instant::now();
+        app.ui.status.clear();
+        save_tick(&mut app, &store, &mut unsaved, now);
+        let notice = app.ui.status.clone();
+        assert!(notice.contains("not saved"), "{notice}");
+        app.ui.recent_files.push("drawing.svg".to_string());
+        app.ui.status = "Opened".to_string();
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, "Opened", "a recent file is not a preference");
+        app.ui.glyphs_panel.recent.push("A".to_string());
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, "Opened", "a recent glyph is not a preference");
+        app.run("window.helpBar", serde_json::Value::Null).unwrap();
+        app.ui.status = "Opened".to_string();
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, notice);
+    }
+
+    /// Overwriting a named workspace changes a preference even when its name matches a history field.
+    #[test]
+    fn user_named_workspace_settings_are_not_filtered_out() {
+        let dir = temp();
+        std::fs::write(dir.path().join("config.toml"), "schema_version = 999\n").unwrap();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut now = Instant::now();
+        for name in [
+            "recent_files",
+            "recentNewDocs",
+            "last_folders",
+            "recent_fonts",
+            "recent",
+            "recent_commands",
+            "command_uses",
+            "learn_progress",
+            "group_tool",
+            "tools_last_used",
+            "toolsLastUsed",
+            "last_used",
+            "mine",
+        ] {
+            vectorcraft_ui_egui::workspaces::save_as(&mut app.ui, name).unwrap();
+            app.ui.help_bar = !app.ui.help_bar;
+            now += SAVE_EVERY;
+            save_tick(&mut app, &store, &mut unsaved, now);
+            app.ui.status = "Opened".into();
+            vectorcraft_ui_egui::workspaces::save_as(&mut app.ui, name).unwrap();
+            now += SAVE_EVERY;
+            save_tick(&mut app, &store, &mut unsaved, now);
+            assert!(app.ui.status.contains("not saved"), "{name}: {}", app.ui.status);
+            app.ui.status = "Opened".into();
+            now += SAVE_EVERY;
+            save_tick(&mut app, &store, &mut unsaved, now);
+            assert_eq!(app.ui.status, "Opened", "unchanged workspace {name}");
+        }
+    }
+
+    /// History field names inside tool settings remain preferences; histories at schema paths do not.
+    #[test]
+    fn history_names_inside_tool_settings_are_preserved() {
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut before = from_app(&app);
+        before.ui.engine_prefs["toolSettings"] = serde_json::json!({"pen": {"last_used": true}});
+        let mut after = before.clone();
+        after.ui.engine_prefs["toolSettings"]["pen"]["last_used"] = serde_json::json!(false);
+        assert_ne!(chosen_settings(&before), chosen_settings(&after));
+        after = before.clone();
+        after.ui.recent_files.push("drawing.svg".into());
+        after.ui.glyphs_panel.recent.push("A".into());
+        after.ui.engine_prefs["recentNewDocs"] = serde_json::json!([{"name": "Drawing"}]);
+        assert_eq!(chosen_settings(&before), chosen_settings(&after), "histories at their schema paths do not count");
+    }
+
+    /// Tool histories in both saved and remembered workspaces are excluded without dropping their settings.
+    #[test]
+    fn workspace_and_toolbar_histories_do_not_count_as_choices() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.custom_toolbars.push(serde_json::from_value(serde_json::json!({"id": 1, "name": "Tools", "slots": [["pen", "curvature"]]})).unwrap());
+        vectorcraft_ui_egui::workspaces::save_as(&mut app.ui, "recent").unwrap();
+        let record = app.ui.workspaces.records["recent"].clone();
+        app.ui.workspaces.edited.insert("recent".into(), record);
+        let before = from_app(&app);
+        let mut after = before.clone();
+        let slot = 0;
+        after.ui.custom_toolbars[0].last_used.set(slot, "curvature".into());
+        for record in after.ui.workspaces.records.values_mut().chain(after.ui.workspaces.edited.values_mut()) {
+            record.tools_last_used.set(slot, "curvature".into());
+            record.toolbars[0].last_used.set(slot, "curvature".into());
+        }
+        assert_eq!(chosen_settings(&before), chosen_settings(&after), "remembered tool choices are history");
+        after.ui.custom_toolbars[0].name = "Drawing".into();
+        assert_ne!(chosen_settings(&before), chosen_settings(&after), "a renamed toolbar is a preference");
+        after = before.clone();
+        after.ui.workspaces.edited.get_mut("recent").unwrap().help_bar = !before.ui.workspaces.edited["recent"].help_bar;
+        assert_ne!(chosen_settings(&before), chosen_settings(&after), "remembered workspace settings remain preferences");
+    }
+
+    /// A deferred UI preference change wakes an idle window even when the read-only store has no write due.
+    #[test]
+    fn the_next_sample_wakes_an_idle_read_only_window() {
+        let dir = temp();
+        std::fs::write(dir.path().join("config.toml"), "schema_version = 999\n").unwrap();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut clock = SampleClock::new();
+        let now = clock.now();
+        app.ui.status.clear();
+        assert_eq!(save_tick(&mut app, &store, &mut unsaved, now), Some(now), "draw the startup notice now");
+        app.ui.status = "Opened".into();
+        app.run("window.helpBar", serde_json::Value::Null).unwrap();
+        app.ui.status = "Opened".into();
+        clock.advance(Duration::from_millis(100));
+        let due = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+        assert!(due > clock.now() && due <= now + SAVE_EVERY, "the next sample has a deadline");
+        assert_eq!(app.ui.status, "Opened", "not sampled early");
+        clock.advance(due.duration_since(clock.now()));
+        assert_eq!(save_tick(&mut app, &store, &mut unsaved, clock.now()), Some(clock.now()), "draw the changed-preference notice now");
+        assert!(app.ui.status.contains("not saved"), "{}", app.ui.status);
+        app.ui.status = "Opened".into();
+        clock.advance(SAVE_EVERY);
+        let next = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+        assert!(next > clock.now(), "unchanged settings schedule another sample without a redraw loop");
+        assert_eq!(app.ui.status, "Opened");
+    }
+
+    /// The first preference changed after a save began to fail brings the message back.
+    #[test]
+    fn the_first_change_after_a_failed_save_is_reported() {
+        let dir = temp();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.status.clear();
+        let later = |now: Instant| now + Duration::from_secs(3600);
+        let mut now = later(Instant::now());
+        save_tick(&mut app, &store, &mut unsaved, now);
+        std::fs::write(dir.path().join("config.toml"), "schema_version = 999\n").unwrap();
+        app.ui.status_bar = !app.ui.status_bar;
+        now = later(now);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        let notice = std::mem::take(&mut app.ui.status);
+        assert!(notice.contains("not being saved"), "{notice}");
+        app.run("prefs.set", serde_json::json!({"key": "showToolTips", "value": false})).unwrap();
+        app.ui.status = "Saved".to_string();
+        now = later(now);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, notice);
+    }
+
+    /// A change that waits in the store for its quiet period asks for the frame that writes it.
+    #[test]
+    fn a_change_that_waits_to_be_saved_asks_for_a_frame() {
+        let dir = temp();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let clock = SampleClock::new();
+        let now = clock.now();
+        store.lock().update_at(now, |settings| *settings = from_app(&app));
+        let due = save_tick(&mut app, &store, &mut unsaved, now).unwrap();
+        let write_due = store.lock().tick(now).next_deadline.unwrap();
+        assert_eq!(due, write_due, "keep the earlier pending-write deadline");
+        assert!(due < now + SAVE_EVERY);
+        assert!(!dir.path().join("config.toml").exists(), "the change waits");
+    }
+
+    /// Recovery clears its own notice immediately and preserves a newer status message.
+    #[test]
+    fn a_save_that_works_again_takes_the_message_away() {
+        for replace_notice in [false, true] {
+            let dir = temp();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            // A folder in the file's place.
+            let in_the_way = dir.path().join("config.toml");
+            std::fs::create_dir(&in_the_way).unwrap();
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.ui.status.clear();
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(app.ui.status.contains("not being saved"), "{}", app.ui.status);
+            if replace_notice {
+                app.ui.status = "Opened".into();
+            }
+            std::fs::remove_dir(&in_the_way).unwrap();
+            clock.advance(Duration::from_secs(3600));
+            let due = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+            if replace_notice {
+                assert_eq!(app.ui.status, "Opened", "recovery preserves the newer message");
+                assert!(due > clock.now(), "no status redraw is needed");
+            } else {
+                assert_eq!(due, clock.now(), "draw the cleared notice immediately");
+                assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+            }
+        }
+    }
+
+    /// A save that fails for another reason than the last one: the message gives the new reason.
+    #[test]
+    fn a_save_that_fails_for_a_different_reason_updates_the_message() {
+        let dir = temp();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let file = dir.path().join("config.toml");
+        std::fs::create_dir(&file).unwrap();
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.status.clear();
+        let mut now = Instant::now() + Duration::from_secs(3600);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert!(app.ui.status.contains("not being saved"), "{}", app.ui.status);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "schema_version = 999\n").unwrap();
+        now += Duration::from_secs(3600);
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert!(app.ui.status.contains("schema version 999"), "{}", app.ui.status);
+    }
+
+    /// Real files exercise merging, failed writes and retries across two windows. Idle samples,
+    /// later edits and exit must preserve the other window's settings.
+    #[test]
+    fn local_samples_preserve_merged_preferences() {
+        for fail_write in [false, true] {
+            let dir = temp();
+            Window::open(dir.path()).save();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let mut app = Window::open(dir.path()).app;
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            let mut other = Window::open(dir.path());
+            other.app.ui.status_bar = !app.ui.status_bar;
+            other.save();
+            app.ui.help_bar = !app.ui.help_bar;
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(saved(dir.path()).ui.status_bar, other.app.ui.status_bar, "the first write merges the other window's edit");
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(!store.lock().is_dirty(), "an idle sample does not resubmit stale values");
+            assert_eq!(saved(dir.path()).ui.status_bar, other.app.ui.status_bar);
+            let file = dir.path().join("config.toml");
+            if fail_write {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+            }
+            app.ui.help_bar = !app.ui.help_bar;
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            if fail_write {
+                assert!(app.ui.status.contains("not being saved"), "{}", app.ui.status);
+                assert!(store.lock().is_dirty(), "the failed change waits for retry");
+                std::fs::remove_dir(&file).unwrap();
+                clock.advance(SAVE_EVERY);
+                save_tick(&mut app, &store, &mut unsaved, clock.now());
+            }
+            let back = saved(dir.path());
+            assert_eq!(back.ui.help_bar, app.ui.help_bar, "later local edits are saved");
+            assert_eq!(back.ui.status_bar, other.app.ui.status_bar, "later local edits preserve merged values");
+            app.ui.help_bar = !app.ui.help_bar;
+            flush(&app, &store, &mut unsaved);
+            let back = saved(dir.path());
+            assert_eq!(back.ui.help_bar, app.ui.help_bar, "exit saves unsampled local edits");
+            assert_eq!(back.ui.status_bar, other.app.ui.status_bar, "exit preserves merged values");
+        }
+    }
+
+    /// Real files exercise rejection and write recovery in one lifecycle. A rejected snapshot
+    /// preserves the stored settings and baseline; correcting it still saves the local edits.
+    #[test]
+    fn an_invalid_local_sample_keeps_the_baseline_for_retry() {
+        for (reject_first, keep_edit) in [(false, true), (false, false), (true, true)] {
+            let dir = temp();
+            Window::open(dir.path()).save();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut app = Window::open(dir.path()).app;
+            let mut clock = SampleClock::new();
+            if !reject_first {
+                save_tick(&mut app, &store, &mut unsaved, clock.now());
+            }
+            let baseline = unsaved.local.clone();
+            let file = dir.path().join("config.toml");
+            let original = std::fs::read_to_string(&file).unwrap();
+            // TOML integers cannot hold an unsigned value above i64::MAX.
+            app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+            app.ui.help_bar = !app.ui.help_bar;
+            clock.advance(SAVE_EVERY);
+            assert_eq!(save_tick(&mut app, &store, &mut unsaved, clock.now()), Some(clock.now()));
+            assert!(app.ui.status.contains("not being saved"), "{}", app.ui.status);
+            assert_eq!(unsaved.local, baseline, "a rejected sample does not advance the baseline");
+            app.ui.status = "Opened".into();
+            clock.advance(SAVE_EVERY);
+            let due = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+            assert!(due > clock.now(), "a repeated serialization failure waits before retrying");
+            assert_eq!(app.ui.status, "Opened", "an unchanged rejected sample does not repeat the notice");
+            app.session.prefs.tool_settings.get_mut("pen").unwrap().insert("size".into(), serde_json::json!(u64::MAX - 1));
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(app.ui.status.contains("not being saved"), "a changed rejected sample brings the notice back");
+            app.ui.status = "quit".into();
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(app.ui.status, "quit", "a serialization failure does not prevent exit");
+            flush(&app, &store, &mut unsaved);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original, "exit also preserves the file on failure");
+            app.session.prefs.tool_settings.remove("pen");
+            if !keep_edit {
+                app.ui.help_bar = !app.ui.help_bar;
+            }
+            app.ui.status = unsaved.message.clone().unwrap();
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(app.ui.status.is_empty(), "correcting or reverting the rejected edit clears its notice");
+            assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar, "the corrected sample retries the local edit");
+            assert!(unsaved.message.is_none(), "a successful retry clears the failure");
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            app.ui.help_bar = !app.ui.help_bar;
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(app.ui.status.contains("not being saved"), "a later write failure is reported");
+            app.ui.status = "Opened".into();
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(app.ui.status, "Opened", "the earlier rejected sample no longer counts as a local change");
+        }
+    }
+
+    /// Saving an older valid snapshot cannot dismiss a newer rejection. Only correcting or
+    /// reverting the rejected edit clears the notice, including after another write failure.
+    #[test]
+    fn saving_an_older_snapshot_keeps_the_rejection_notice() {
+        for keep_edit in [false, true] {
+            let dir = temp();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            let file = dir.path().join("config.toml");
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            app.ui.help_bar = !app.ui.help_bar;
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(store.lock().is_dirty(), "the valid snapshot waits for retry");
+            app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(unsaved.rejected.is_some(), "the newer snapshot cannot be serialized");
+            let notice = app.ui.status.clone();
+            assert!(notice.contains("not being saved"), "{notice}");
+            std::fs::remove_dir(&file).unwrap();
+            clock.advance(Duration::from_millis(1));
+            let retry = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+            assert!(store.lock().is_dirty(), "the sampling retry started a new backoff period");
+            assert!(retry > clock.now(), "the pending write has a future deadline");
+            assert_eq!(app.ui.status, notice, "waiting for retry preserves the rejection");
+            clock.advance(retry.duration_since(clock.now()));
+            let due = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+            assert!(!store.lock().is_dirty(), "the older valid snapshot was saved");
+            assert_eq!(app.ui.status, notice, "saving older settings does not dismiss the rejection");
+            assert_eq!(unsaved.message.as_ref(), Some(&notice));
+            assert!(due > clock.now(), "no redraw is needed while the notice stays up");
+            assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar);
+            assert!(!saved_prefs(dir.path()).tool_settings.contains_key("pen"), "the rejected setting was not saved");
+            app.session.prefs.tool_settings.remove("pen");
+            if keep_edit {
+                app.ui.help_bar = !app.ui.help_bar;
+                // The corrected snapshot must also survive a failed write before recovery.
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+            }
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(unsaved.rejected.is_none(), "the corrected or reverted sample is accepted");
+            if keep_edit {
+                assert!(app.ui.status.contains("not being saved"), "a failed corrected write keeps a notice");
+                assert!(store.lock().is_dirty());
+                std::fs::remove_dir(&file).unwrap();
+                clock.advance(SAVE_EVERY);
+                save_tick(&mut app, &store, &mut unsaved, clock.now());
+            }
+            assert!(app.ui.status.is_empty(), "recovery dismisses the notice");
+            assert!(unsaved.message.is_none());
+            assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar, "the accepted settings reach disk");
+        }
+    }
+
+    /// Rejected samples retain the earlier write deadline and allow both failed and successful
+    /// retries of accepted settings. Repeated sampling alone must also make progress.
+    #[test]
+    fn rejected_samples_keep_accepted_writes_running() {
+        let dir = temp();
+        Window::open(dir.path()).save();
+        let (store, report) =
+            SettingsStore::<AppSettings>::open_with(OpenOptions::new(Location::Dir(dir.path().into())).debounce(SAVE_EVERY + Duration::from_secs(1)));
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = Window::open(dir.path()).app;
+        let mut clock = SampleClock::new();
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        app.ui.help_bar = !app.ui.help_bar;
+        clock.advance(SAVE_EVERY);
+        store.lock().update_at(clock.now(), |settings| *settings = from_app(&app));
+        let file = dir.path().join("config.toml");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        let notice = app.ui.status.clone();
+        clock.advance(SAVE_EVERY);
+        let due = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+        assert!(due > clock.now() && due < clock.now() + SAVE_EVERY, "keep the earlier accepted-write deadline");
+        clock.advance(due.duration_since(clock.now()));
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        assert!(store.lock().is_dirty(), "the failed write remains pending");
+        assert_eq!(app.ui.status, notice, "an older write failure cannot replace the rejection");
+        std::fs::remove_dir(&file).unwrap();
+        clock.advance(SAVE_EVERY);
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        assert!(!store.lock().is_dirty(), "a sampling frame retries the accepted write");
+        assert_eq!(app.ui.status, notice, "saving older settings preserves the rejection");
+        assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar);
+        assert!(!saved_prefs(dir.path()).tool_settings.contains_key("pen"));
+        app.session.prefs.tool_settings.remove("pen");
+        clock.advance(SAVE_EVERY);
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        assert!(app.ui.status.is_empty(), "correction after write recovery clears the rejection");
+        assert!(unsaved.write_error.is_none(), "the recovered write leaves no stale error");
+    }
+
+    /// A newer rejection takes precedence over write failures, including repeated retries. A
+    /// correction before the next retry must immediately reveal the outstanding write error.
+    #[test]
+    fn correcting_a_rejection_restores_the_pending_write_error() {
+        for becomes_read_only in [false, true] {
+            let dir = temp();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            let file = dir.path().join("config.toml");
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            app.ui.help_bar = !app.ui.help_bar;
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            let write_notice = app.ui.status.clone();
+            app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            let rejection = app.ui.status.clone();
+            assert_ne!(rejection, write_notice, "serialization and write failures have different reasons");
+            if becomes_read_only {
+                std::fs::remove_dir(&file).unwrap();
+                std::fs::write(&file, "schema_version = 999\n").unwrap();
+            }
+            clock.advance(Duration::from_millis(1));
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(app.ui.status, rejection, "a nonsampling write retry preserves the rejection reason");
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(app.ui.status, rejection, "repeated rejected samples do not alternate reasons");
+            let outstanding = unsaved.write_error.clone().unwrap();
+            if becomes_read_only {
+                assert!(outstanding.contains("schema version 999"), "the accepted write discovers the new read-only reason");
+            } else {
+                assert_eq!(outstanding, write_notice);
+            }
+            app.session.prefs.tool_settings.remove("pen");
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(unsaved.rejected.is_none());
+            assert!(store.lock().is_dirty(), "the corrected snapshot still awaits a write");
+            assert_eq!(app.ui.status, outstanding, "the outstanding write error is shown after correction");
+            if becomes_read_only {
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "schema_version = 999\n", "the newer file is preserved");
+                continue;
+            }
+            std::fs::remove_dir(&file).unwrap();
+            clock.advance(Duration::from_secs(3600));
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(app.ui.status.is_empty(), "write recovery clears its own notice");
+            assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar);
+        }
+    }
+
+    /// Exit flushes accepted edits even if the final sample is rejected. A clean store stays
+    /// untouched, and an obstructed dirty store retains its accepted snapshot for another attempt.
+    #[test]
+    fn exit_with_a_rejected_sample_preserves_accepted_settings() {
+        for (dirty, blocked) in [(false, false), (true, false), (true, true)] {
+            let dir = temp();
+            Window::open(dir.path()).save();
+            let file = dir.path().join("config.toml");
+            let original = std::fs::read_to_string(&file).unwrap();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut app = Window::open(dir.path()).app;
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            if dirty {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+                app.ui.help_bar = !app.ui.help_bar;
+                clock.advance(SAVE_EVERY);
+                save_tick(&mut app, &store, &mut unsaved, clock.now());
+                assert!(store.lock().is_dirty());
+                if !blocked {
+                    std::fs::remove_dir(&file).unwrap();
+                }
+            } else {
+                // No accepted changes: even a now-missing file must not be recreated on rejection.
+                std::fs::remove_file(&file).unwrap();
+            }
+            app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+            flush(&app, &store, &mut unsaved);
+            if !dirty {
+                assert!(!file.exists(), "a rejected sample without accepted edits writes nothing");
+                std::fs::write(&file, &original).unwrap();
+                flush(&app, &store, &mut unsaved);
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), original, "an existing clean file is untouched too");
+                continue;
+            }
+            if blocked {
+                assert!(file.is_dir(), "a failed exit write preserves the obstruction");
+                assert!(store.lock().is_dirty(), "accepted settings survive the failed exit write");
+                std::fs::remove_dir(&file).unwrap();
+                flush(&app, &store, &mut unsaved);
+            }
+            assert!(!store.lock().is_dirty(), "exit saved the accepted snapshot");
+            assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar);
+            assert!(!saved_prefs(dir.path()).tool_settings.contains_key("pen"), "rejected data never reaches disk");
+        }
     }
 
     /// The status line and open palette reset at start: a window that has them up neither saves
