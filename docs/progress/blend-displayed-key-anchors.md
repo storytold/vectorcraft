@@ -1,0 +1,1 @@
+The Blend tool picks and marks key anchors at their displayed positions. The command keeps the original anchor indices. `object.blend.options` rejects a top-level `starts: null` before changing the blend or its history; null entries inside the array keep their existing starts.
