@@ -3983,3 +3983,48 @@ fn a_color_drag_during_a_location_gesture_keeps_recoloring_the_moved_stop() {
     let hexes: Vec<String> = fill(&app).gradient.stops.iter().map(|s| s.color.to_hex()).collect();
     assert_eq!(hexes, ["#ffffff", "#404040", "#0000ff", "#000000"], "only the moved stop takes the drag's colors");
 }
+
+/// A replacement that has not written cannot cancel a later edit after its inherited opener disappears.
+#[test]
+fn a_replacement_location_scrub_leaves_a_continued_preview_open() {
+    for ending in ["commit", "cancel", "failed preview"] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let original = fill(&app).gradient;
+        apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+        let replacement = GestureId::new(1);
+        let mut events = EditEvents::new();
+        events.push(EditEvent::begin(replacement, Mixed::Same(Some(80.0)), "Location".into(), None));
+        apply_location(&mut app, &events, true);
+        let continued = json!({"stroke": false, "angle": 45.0, "stops": [
+            {"offset": 0, "color": "#ffffff"},
+            {"offset": 0.6, "color": "#404040"},
+            {"offset": 0.8, "color": "#808080"},
+            {"offset": 1, "color": "#000000"}
+        ]});
+        app.session.preview("paint.editGradient", &continued).unwrap();
+        if ending == "failed preview" {
+            assert!(app.session.preview("paint.editGradient", &json!({"angle": "invalid"})).is_err());
+        }
+        let shown = fill(&app).gradient;
+        let undo = app.session.doc().unwrap().history.undo.len();
+        crate::edits::end_removed(&mut app, &[GestureId::default()]);
+        let mut events = EditEvents::new();
+        events.push(EditEvent::cancel(replacement, CancelReason::Escape, None));
+        apply_location(&mut app, &events, true);
+        assert!(app.session.in_interaction(), "the replacement's cancel leaves the continued preview open");
+        assert_eq!(fill(&app).gradient, shown, "the continued preview is unchanged");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "the replacement adds no step");
+        if ending != "commit" {
+            app.session.cancel_interaction().unwrap();
+            assert_eq!(fill(&app).gradient, original, "the continuing edit can still cancel");
+            end_lost_location_scrub(&mut app);
+            assert_eq!(app.session.selected_stop(), Some(1), "canceling restores the original stop selection");
+        } else {
+            app.session.commit_interaction().unwrap();
+            assert_eq!(fill(&app).gradient, shown, "the continuing edit can still commit");
+            end_lost_location_scrub(&mut app);
+            assert_eq!(app.session.selected_stop(), Some(2), "committing selects the moved stop");
+        }
+    }
+}

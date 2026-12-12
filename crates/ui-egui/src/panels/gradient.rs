@@ -301,6 +301,16 @@ fn removed_location_may_commit(s: &LocationScrub, app: &VectorcraftApp) -> bool 
 /// whose preview another edit or a tool drag wrote to after the gesture's last write.
 pub(crate) fn end_removed_location_scrub(app: &mut VectorcraftApp, removed: &[GestureId]) {
     retire_selected_location_scrub(app);
+    // When another edit continued the inherited preview, the replacement leaves it to that edit.
+    if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| {
+        s.opened
+            && owns_location_interaction(s, app)
+            && s.previous_preview.is_some_and(|id| removed.contains(&id) && !crate::edits::removed_preview_may_commit(app, id))
+    }) && let Some(s) = app.ui.gradient_panel.location_scrub.as_mut()
+    {
+        s.opened = false;
+        s.previous_preview = None;
+    }
     // A replacement that has not written still tracks the opener's preview record.
     if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| {
         s.opened

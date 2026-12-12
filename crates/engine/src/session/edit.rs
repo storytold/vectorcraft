@@ -996,7 +996,7 @@ impl Session {
                         step.insert("requireSavePath".into(), Value::Bool(true));
                     }
                 }
-                commands.extend(direct.into_iter().map(|(command, params)| serde_json::json!({ "command": command, "params": params })));
+                commands.extend(direct.into_iter().map(standalone_batch_step));
             }
             if let Some(options) = preview.1.as_object_mut() {
                 for key in ["artboard", "fileAccess", "requireSavePath"] {
@@ -1005,8 +1005,7 @@ impl Session {
             }
             preview
         } else {
-            let commands: Vec<_> =
-                std::iter::once(preview).chain(direct).map(|(command, params)| serde_json::json!({ "command": command, "params": params })).collect();
+            let commands: Vec<_> = std::iter::once(preview).chain(direct).map(standalone_batch_step).collect();
             ("command.batch".into(), serde_json::json!({ "commands": commands }))
         };
         self.journal.push(entry);
@@ -1049,21 +1048,8 @@ impl Session {
         // With New Art Has Basic Appearance off, a preview that selected new art from an empty
         // selection gave that art's appearance to the new-art paints; after the undo nothing is
         // selected to take them from, so the cancel puts back the paints the interaction began with.
-        if let Some(paint) = self
-            .active()
-            .and_then(|st| st.interaction.as_ref())
-            .filter(|it| {
-                tool_paints
-                    || it.tool_paints
-                    || it.used_defaults_only
-                    || it.preserve_paint_on_cancel
-                    || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
-                    || it.color_mode_paints.is_some()
-                    || it.inherited_preview_paint.is_some()
-                    || it.inherited_preview_paint_used
-                    || (!self.prefs.new_art_basic && it.preview.is_some() && it.selection.is_empty())
-            })
-            .map(|it| it.paint.clone())
+        if let Some(paint) =
+            self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.canceled_paint(tool_paints, self.prefs.new_art_basic))
         {
             self.paint = paint;
         }
@@ -1318,4 +1304,18 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
         steps.push(("select.key".into(), json!({ "id": key.0 })));
     }
     steps
+}
+
+/// Preserve a standalone command's target when it becomes a batch step. Batch Fit to Artwork
+/// Bounds otherwise uses the Artboard tool's selection, while the standalone command uses board 0.
+fn standalone_batch_step((command, mut params): (String, Value)) -> Value {
+    if command == "artboard.fitToArt" && params.get("index").is_none() && params.get("indices").is_none() {
+        if params.is_null() {
+            params = serde_json::json!({});
+        }
+        if let Some(o) = params.as_object_mut() {
+            o.insert("index".into(), serde_json::json!(0));
+        }
+    }
+    serde_json::json!({ "command": command, "params": params })
 }

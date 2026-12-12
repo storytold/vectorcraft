@@ -338,7 +338,9 @@ impl Session {
         if journaled && self.depth == 0 && (!self.previewing || self.active().is_none_or(|d| d.interaction.is_none())) {
             // Session::preview takes the notes for previews itself, after execute returns.
             let p = self.noted(params);
-            if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()) {
+            // Refreshing fonts changes shared font state and measured bounds, not artwork. It
+            // survives preview cancellation and must not turn layout cache changes into an undo step.
+            if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|_| id != "text.rescanFonts") {
                 // Commands run directly in a panel's preview change its shown document. Keep them
                 // with the preview for replay; replacing or canceling the preview discards them too.
                 if it.preview.is_some() {

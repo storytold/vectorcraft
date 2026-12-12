@@ -5701,3 +5701,128 @@ fn scope_restoration_discards_stale_panel_interactions() {
         }
     }
 }
+
+/// A standalone Fit keeps board 0 when replayed beside direct edits, even with several boards selected.
+#[test]
+fn panel_preview_fit_targets_survive_batch_conversion() {
+    for source in ["preview", "direct", "batch"] {
+        for params in [json!({}), json!(null), json!({"index": 1}), json!({"indices": [0, 1]})] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+            let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+            for board in &boards {
+                rect(&mut s, board.x0 + 10.0, board.y0 + 10.0, 20.0, 20.0);
+            }
+            s.select_tool("artboard", ViewInfo::default()).unwrap();
+            s.set_tool_option("selected", &json!([0, 1]));
+            s.begin_interaction("Fit").unwrap();
+            if source == "preview" {
+                s.preview("artboard.fitToArt", &params).unwrap();
+            } else {
+                if source == "batch" {
+                    s.preview("command.batch", &json!({"commands": [{"command": "object.move", "params": {"dx": 1, "dy": 0}}]})).unwrap();
+                } else {
+                    s.preview("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+                }
+                s.execute("artboard.fitToArt", &params).unwrap();
+            }
+            s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+            let shown = s.doc().unwrap().doc.clone();
+            assert!(s.execute("artboard.fitToArt", &json!({"index": 99})).is_err());
+            assert_eq!(s.doc().unwrap().doc, shown, "a refused fit leaves the shown document alone");
+            s.commit_interaction().unwrap();
+            let mut replay = Session::new();
+            replay.select_tool("artboard", ViewInfo::default()).unwrap();
+            replay.set_tool_option("selected", &json!([0, 1]));
+            for (id, params) in s.journal.since(0) {
+                replay.replay(id, params).unwrap();
+            }
+            assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{source} {params}: fit targets survive conversion");
+        }
+    }
+}
+
+/// Scope rollback restores tentative defaults without bringing back the preview's obsolete document.
+#[test]
+fn scope_restoration_cleans_up_tentative_paints() {
+    for joined in [false, true] {
+        for ending in ["cancel", "accept", "failed preview"] {
+            let mut s = session();
+            s.prefs.new_art_basic = true;
+            rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            let original = s.doc().unwrap().doc.clone();
+            let paint = s.paint.clone();
+            if joined {
+                s.begin_undo_group();
+            }
+            let scope = s.begin_undo_scope().unwrap();
+            s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+            s.begin_interaction("Fill").unwrap();
+            s.preview("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+            assert_ne!(s.paint.fill, paint.fill, "the preview changes the new-art fill");
+            if ending == "failed preview" {
+                assert!(s.preview("paint.setFill", &json!({"color": "invalid", "defaultsOnly": true})).is_err());
+            }
+            s.end_undo_scope(scope, ending != "accept");
+            if ending == "accept" {
+                assert!(s.in_interaction(), "accepting the scope leaves the preview open");
+                assert_ne!(s.paint.fill, paint.fill, "accepting keeps its tentative paint");
+            } else {
+                assert!(!s.in_interaction(), "canceling the scope discards its obsolete preview");
+                assert_eq!(s.doc().unwrap().doc, original, "the scope baseline stays restored");
+                assert_eq!(s.paint.fill, paint.fill, "scope cancellation restores the tentative fill");
+                assert!(s.pending_paint.is_none(), "a discarded preview leaves no paint waiting to be remembered");
+            }
+            s.cancel_interaction().unwrap();
+            assert_eq!(s.paint.fill, paint.fill, "a late cancel keeps the original fill");
+            if joined {
+                s.end_undo_group(false);
+            }
+        }
+    }
+}
+
+/// A queued tool preview replaces earlier panel edits just as an eager tool preview does.
+#[test]
+fn deferred_tool_previews_discard_replaced_panel_edits() {
+    use vectorcraft_tools::Action;
+    for (previous, params) in [("object.move", json!({"dx": 10, "dy": 0})), ("shape.rectangle", json!({"x": 30, "y": 30, "width": 20, "height": 20}))]
+    {
+        for realtime in [false, true] {
+            for ending in ["commit", "cancel", "failed preview"] {
+                let mut s = session();
+                rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+                let original = s.doc().unwrap().doc.clone();
+                s.prefs.real_time_drawing = realtime;
+                s.begin_interaction("Panel scrub").unwrap();
+                s.preview(previous, &params).unwrap();
+                s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+                let rollbacks = s.doc().unwrap().rollbacks;
+                s.apply_actions(vec![Action::Begin("Tool move".into()), Action::Preview("object.move".into(), json!({"dx": 30, "dy": 0}))]).unwrap();
+                assert_eq!(s.doc().unwrap().rollbacks > rollbacks, previous == "shape.rectangle", "discarding allocated nodes advances rollbacks");
+                if !realtime {
+                    assert_eq!(s.doc().unwrap().doc, original, "queuing a replacement restores the snapshot before discarding direct edits");
+                }
+                match ending {
+                    "cancel" => {
+                        s.apply_actions(vec![Action::Cancel]).unwrap();
+                    }
+                    "failed preview" => {
+                        s.apply_actions(vec![Action::Preview("object.move".into(), json!({"dx": "invalid"})), Action::Commit]).unwrap();
+                    }
+                    _ => {
+                        s.apply_actions(vec![Action::Commit]).unwrap();
+                    }
+                }
+                let mut replay = Session::new();
+                for (id, params) in s.journal.since(0) {
+                    replay.replay(id, params).unwrap();
+                }
+                assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{realtime} {ending}: replay matches the tool result");
+                if ending != "commit" {
+                    assert_eq!(s.doc().unwrap().doc, original, "cancellation or failure discards every preview edit");
+                }
+            }
+        }
+    }
+}

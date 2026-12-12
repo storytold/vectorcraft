@@ -15,7 +15,7 @@ pub struct Interaction {
     /// baseline advances it to the document's next revision.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
-    /// Successful direct commands applied after the last preview, replayed with it on commit.
+    /// Successful direct commands retained with the last preview for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
@@ -84,6 +84,20 @@ pub struct Interaction {
 }
 
 impl Interaction {
+    /// Tentative new-art paints restored when this preview is canceled or its scope is rolled back.
+    pub(crate) fn canceled_paint(&self, tool_paints: bool, new_art_basic: bool) -> Option<vectorcraft_tools::PaintDefaults> {
+        (tool_paints
+            || self.tool_paints
+            || self.used_defaults_only
+            || self.preserve_paint_on_cancel
+            || self.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(p))
+            || self.color_mode_paints.is_some()
+            || self.inherited_preview_paint.is_some()
+            || self.inherited_preview_paint_used
+            || (!new_art_basic && self.preview.is_some() && self.selection.is_empty()))
+        .then(|| self.paint.clone())
+    }
+
     /// The active tool began it (a drag).
     pub fn by_tool(&self) -> bool {
         self.tool

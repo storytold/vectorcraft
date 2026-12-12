@@ -106,6 +106,8 @@ impl Session {
         let mut kept = self.gradient_marks();
         let paint_before = self.paint.clone();
         let mut paints_restored = false;
+        let tool_paints = self.tool_paints(false) || self.tool_paints(true);
+        let new_art_basic = self.prefs.new_art_basic;
         for st in &mut self.docs {
             if only.is_some_and(|uid| uid != st.uid) {
                 continue;
@@ -132,6 +134,10 @@ impl Session {
                 if let Some(m) = e.gradient_marks {
                     marks.push((st.uid, m, g.paint, e.color_mode_paints.is_some()));
                 }
+                if let Some(paint) = st.interaction.as_ref().and_then(|it| it.canceled_paint(tool_paints, new_art_basic)) {
+                    self.paint = paint;
+                    paints_restored = true;
+                }
                 if let Some((before, _)) = e.color_mode_paints {
                     self.paint = before;
                     paints_restored = true;
@@ -139,7 +145,9 @@ impl Session {
                 let undone = std::mem::replace(&mut st.doc, e.doc);
                 // The restored document no longer belongs to the open preview's snapshot.
                 // Discard it so a later update, cancel or commit cannot resurrect the canceled group.
-                st.interaction = None;
+                if st.interaction.take().is_some() {
+                    self.pending_paint = None;
+                }
                 st.selection = Arc::unwrap_or_clone(e.selection);
                 st.selections = st.selections.wrapping_add(1);
                 deselect_hidden(&self.menu, &st.doc, &mut st.selection);
@@ -286,6 +294,8 @@ impl Session {
             return;
         };
         let menu = self.menu.clone();
+        let tool_paints = self.tool_paints(false) || self.tool_paints(true);
+        let new_art_basic = self.prefs.new_art_basic;
         let Some(st) = self.document_mut(scope.uid) else { return };
         let Some(g) = &mut st.undo_group else { return };
         let newest = g.first.as_ref().is_some_and(|f| st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, f)));
@@ -309,7 +319,9 @@ impl Session {
         }
         let undone = std::mem::replace(&mut st.doc, doc);
         // A joined scope restores its own baseline, just as a canceled group does.
-        st.interaction = None;
+        let interaction = st.interaction.take();
+        let discarded_preview = interaction.is_some();
+        let canceled_paint = interaction.and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
         st.selection = selection;
         st.selections = st.selections.wrapping_add(1);
         st.restore_isolation(scope.isolation, &undone);
@@ -321,8 +333,13 @@ impl Session {
             st.history_restores += 1;
         }
         st.revision += 1;
+        if discarded_preview {
+            self.pending_paint = None;
+        }
         if colors_changed {
             self.paint = scope.paint;
+        } else if let Some(paint) = canceled_paint {
+            self.paint = paint;
         }
         self.journal.truncate(scope.journal);
         // The next commands take the cut entries' numbers, so no open undo group keeps them.
