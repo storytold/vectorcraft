@@ -91,7 +91,7 @@ fn anchor_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<Start> {
     let clips = vectorcraft_doc::hit::AncestorClips::new(cx.doc, id, cx.hit_options());
     // The anchor of `n` nearest `p` and its distance, counted as `start_paths` counts them.
     let nearest = |n: &vectorcraft_doc::Node, transform: craft_geom::Affine| {
-        vectorcraft_doc::blend::pickable_start_points(n, outline, |a| (transform * a).distance(p) <= tol)
+        vectorcraft_doc::blend::pickable_start_points(n, outline, cx.isolation, |a| (transform * a).distance(p) <= tol)
             .into_iter()
             .map(|(i, a)| (i, transform * a))
             .filter(|(_, a)| clips.contains_inclusive(*a))
@@ -859,6 +859,37 @@ mod tests {
         let mut t = BlendTool::default();
         t.pointer(&c, &down(20.0, 350.0));
         assert_eq!(t.pointer(&c, &down(45.0, 300.0)), vec![Action::Exec("object.blend.options".into(), json!({"id": blend.0, "starts": [2, 0]}))]);
+    }
+
+    #[test]
+    fn blend_key_anchor_picking_follows_retained_source_isolation() {
+        use craft_geom::{Rect, shapes::rectangle};
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Node};
+
+        let (mut d, _) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let (sources, key, blend) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let mut leaf = |r| Arc::new(Node::path(d.alloc_id(), rectangle(r), Appearance::default_art()));
+        let source = leaf(Rect::new(0.0, 300.0, 50.0, 350.0));
+        let result = leaf(Rect::new(0.0, 300.0, 75.0, 375.0));
+        let other = leaf(Rect::new(300.0, 300.0, 350.0, 350.0));
+        let mut group = Node::group(key, vec![Arc::new(Node::group(sources, vec![source])), result]);
+        group.extras_mut().shaper = Some(Box::default());
+        d.insert(Some(layer), 1, Node::new(blend, NodeKind::Blend { children: vec![Arc::new(group), other], spec: Default::default() })).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let mut c = cx(&d, &selection, &paint);
+        let hidden = Point::new(50.0, 350.0);
+        let visible = Point::new(75.0, 375.0);
+        assert!(anchor_at(&c, blend, hidden).is_none());
+        assert_eq!(anchor_at(&c, blend, visible), Some(Start::Key(0, 6)));
+        let mut t = BlendTool::default();
+        assert_eq!(t.cursor(&c, hidden, Mods::default()), Cursor::BlendObject);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, hidden.x, hidden.y));
+        assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 350.0, 350.0)).is_empty(), "hidden source cannot update starts");
+        c.isolation = Some(sources);
+        assert_eq!(anchor_at(&c, blend, hidden), Some(Start::Key(0, 2)));
+        assert!(anchor_at(&c, blend, visible).is_none(), "source isolation hides generated results");
     }
 
     #[test]

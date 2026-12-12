@@ -1250,9 +1250,10 @@ pub fn start_paths(n: &Node) -> Vec<(&PathData, bool)> {
 /// Pickable start anchors in stored coordinates, paired with their original start indices.
 /// Hidden paths and anchors outside any ancestor's clipping region are excluded; effective mask boundaries count. `outline`
 /// selects the plain clipping geometry instead of the region with live effects applied.
+/// `scope` makes retained source visibility follow isolation, as in hit testing.
 /// `candidate` limits points before testing masks, for example by displayed picking tolerance.
-pub fn pickable_start_points(n: &Node, outline: bool, candidate: impl Fn(Point) -> bool) -> Vec<(usize, Point)> {
-    fn walk(n: &Node, outline: bool, candidate: &impl Fn(Point) -> bool, index: &mut usize, out: &mut Vec<(usize, Point)>) {
+pub fn pickable_start_points(n: &Node, outline: bool, scope: Option<NodeId>, candidate: impl Fn(Point) -> bool) -> Vec<(usize, Point)> {
+    fn walk(n: &Node, outline: bool, scope: Option<NodeId>, candidate: &impl Fn(Point) -> bool, index: &mut usize, out: &mut Vec<(usize, Point)>) {
         if !n.visible {
             *index += start_anchor_count(n);
             return;
@@ -1268,7 +1269,7 @@ pub fn pickable_start_points(n: &Node, outline: bool, candidate: impl Fn(Point) 
             }
             NodeKind::Compound { children, .. } => {
                 for child in children.iter().filter(|c| c.path_data().is_some()) {
-                    walk(child, outline, candidate, index, out);
+                    walk(child, outline, scope, candidate, index, out);
                 }
             }
             NodeKind::Group { children, clip } => {
@@ -1276,7 +1277,11 @@ pub fn pickable_start_points(n: &Node, outline: bool, candidate: impl Fn(Point) 
                 // children share one prepared region, and only nearby candidates reach it.
                 let mut begin = out.len();
                 for (i, child) in children.iter().enumerate() {
-                    walk(child, outline, candidate, index, out);
+                    if crate::hit::shaper_hides(n, i, scope) {
+                        *index += start_anchor_count(child);
+                    } else {
+                        walk(child, outline, scope, candidate, index, out);
+                    }
                     if i == 0 {
                         begin = out.len();
                     }
@@ -1292,7 +1297,7 @@ pub fn pickable_start_points(n: &Node, outline: bool, candidate: impl Fn(Point) 
         }
     }
     let mut out = vec![];
-    walk(n, outline, &candidate, &mut 0, &mut out);
+    walk(n, outline, scope, &candidate, &mut 0, &mut out);
     out
 }
 
@@ -2685,6 +2690,29 @@ pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn pickable_blend_starts_follow_retained_source_isolation() {
+        let leaf = |id, rect| Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), Appearance::default_art()));
+        let sources = Arc::new(Node::group(NodeId(3), vec![leaf(1, Rect::new(0.0, 0.0, 50.0, 50.0)), leaf(2, Rect::new(25.0, 25.0, 75.0, 75.0))]));
+        let mut key = Node::group(NodeId(5), vec![sources.clone(), leaf(4, Rect::new(0.0, 0.0, 75.0, 75.0))]);
+        key.extras_mut().shaper = Some(Box::default());
+        for outline in [false, true] {
+            for scope in [None, Some(key.id), Some(NodeId(99))] {
+                let points = pickable_start_points(&key, outline, scope, |_| true);
+                assert!(!points.is_empty());
+                assert!(points.iter().all(|(i, _)| *i >= 8), "retained sources cannot supply picks");
+                assert!(points.contains(&(10, Point::new(75.0, 75.0))), "result keeps its stored index");
+            }
+            let points = pickable_start_points(&key, outline, Some(sources.id), |_| true);
+            assert!(points.contains(&(2, Point::new(50.0, 50.0))), "isolated sources are pickable");
+            assert!(!points.is_empty());
+            assert!(points.iter().all(|(i, _)| *i < 8), "result is hidden during source isolation");
+            assert!(pickable_start_points(&key, outline, None, |_| false).is_empty());
+        }
+        key.extras_mut().shaper = None;
+        assert!(pickable_start_points(&key, false, None, |_| true).contains(&(2, Point::new(50.0, 50.0))), "ordinary groups keep source anchors");
+    }
+
+    #[test]
     fn pickable_blend_starts_respect_nested_masks_visibility_and_compounds() {
         let leaf = |rect| Arc::new(Node::path(NodeId(0), craft_geom::shapes::rectangle(rect), Appearance::default_art()));
         let group = |children, clip| Arc::new(Node::new(NodeId(0), NodeKind::Group { children, clip }));
@@ -2696,16 +2724,16 @@ mod tests {
         let compound = Arc::new(Node::new(NodeId(0), NodeKind::Compound { children: vec![Arc::new(hidden), art], rule: Default::default() }));
         let key = group(vec![outer, group(vec![inner, compound], true)], true);
         for outline in [false, true] {
-            let points = pickable_start_points(&key, outline, |_| true);
+            let points = pickable_start_points(&key, outline, None, |_| true);
             assert!(points.contains(&(12, Point::new(5.0, 5.0))), "visible compound member keeps its original index");
             assert!(!points.iter().any(|(i, _)| (8..12).contains(i)), "hidden member contributes indices, not picks");
             assert!(!points.iter().any(|(_, p)| p.x > 20.0 || p.y > 20.0), "outer mask clips the nested mask and art");
         }
         let empty = Arc::new(Node::path(NodeId(0), PathData::default(), Appearance::default_art()));
         let key = group(vec![empty, leaf(Rect::new(5.0, 5.0, 10.0, 10.0))], true);
-        assert!(pickable_start_points(&key, false, |_| true).is_empty(), "an empty mask exposes no art anchors");
+        assert!(pickable_start_points(&key, false, None, |_| true).is_empty(), "an empty mask exposes no art anchors");
         let open = group(vec![leaf(Rect::new(0.0, 0.0, 10.0, 10.0)), leaf(Rect::new(50.0, 50.0, 60.0, 60.0))], false);
-        assert!(pickable_start_points(&open, false, |_| true).contains(&(6, Point::new(60.0, 60.0))), "ordinary groups do not clip");
+        assert!(pickable_start_points(&open, false, None, |_| true).contains(&(6, Point::new(60.0, 60.0))), "ordinary groups do not clip");
     }
 
     #[test]
@@ -2716,7 +2744,7 @@ mod tests {
         let art = leaf(PathData::single(SubPath::polyline(&anchors, false)));
         let key = Node::new(NodeId(0), NodeKind::Group { children: vec![mask, art], clip: true });
         for outline in [false, true] {
-            let picks = pickable_start_points(&key, outline, |_| true);
+            let picks = pickable_start_points(&key, outline, None, |_| true);
             for (i, p) in anchors[..3].iter().enumerate() {
                 assert!(picks.contains(&(4 + i, *p)), "visible boundary anchor retains its index: {p:?}");
             }
@@ -2733,13 +2761,13 @@ mod tests {
         let key = Node::new(NodeId(0), NodeKind::Group { children, clip: true });
         let work = || crate::hit::CLIP_WORK.with(std::cell::Cell::get);
         let before = work();
-        let points = pickable_start_points(&key, false, |p| p.distance(Point::new(10.0, 10.0)) < 4.0);
+        let points = pickable_start_points(&key, false, None, |p| p.distance(Point::new(10.0, 10.0)) < 4.0);
         assert!(!points.is_empty());
         assert!(points.iter().all(|(_, p)| p.distance(Point::new(10.0, 10.0)) < 4.0));
         let near = work();
         assert!(near.0 - before.0 < points.len(), "several nearby anchors share one prepared mask");
         assert_eq!(near.1 - before.1, points.len(), "distant anchors never reach containment testing");
-        assert!(pickable_start_points(&key, false, |p| p.x < 0.0).is_empty());
+        assert!(pickable_start_points(&key, false, None, |p| p.x < 0.0).is_empty());
         assert_eq!(work(), near, "no mask is prepared when no candidate is nearby");
     }
 
