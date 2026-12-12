@@ -292,15 +292,19 @@ impl Writer<'_> {
                     let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
                     let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     match (&w.shape, pixel_gradient(&s.paint, false).zip(paint_bounds(s))) {
+                        // Empty outlines paint no ink, including gradients clipped to them.
+                        (WrittenShape::Fill(outlines), _) if outlines.is_empty() => {}
                         (WrittenShape::Stroke { width }, Some((g, b))) => {
                             // The stroke's outline clips the gradient's image.
                             let bp = bp.get_or_insert_with(|| doc_path(paths));
                             let outline = stroke::line_outline(bp, s, *width, OUTLINE_TOLERANCE);
-                            let clip = self.path_d(&PathData::from_bezpath(&outline), self.xf);
-                            p.extend(opacity);
-                            p.extend(blend);
-                            let reach = if outline.elements().is_empty() { b } else { b.union(craft_geom::kurbo::Shape::bounding_box(&outline)) };
-                            self.raster_paint(g, b, reach, &[clip], FillRule::NonZero, &p, &side, false);
+                            if !outline.elements().is_empty() {
+                                let clip = self.path_d(&PathData::from_bezpath(&outline), self.xf);
+                                p.extend(opacity);
+                                p.extend(blend);
+                                let reach = b.union(craft_geom::kurbo::Shape::bounding_box(&outline));
+                                self.raster_paint(g, b, reach, &[clip], FillRule::NonZero, &p, &side, false);
+                            }
                         }
                         (WrittenShape::Fill(outlines), Some((g, b))) if s.path_gradient().is_none() => {
                             let clip: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), self.xf)).collect();

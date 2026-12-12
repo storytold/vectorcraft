@@ -1200,37 +1200,38 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
     let colorization = brush.kind.colorization();
     // Attribution follows only solid paints that colorization changes. Gradient and pattern
     // paints keep their own inks, and omitted pieces are never reported by the exporter.
-    fn attribute(n: &mut Node, sources: &vectorcraft_doc::PaintSources) {
+    fn attribute(n: &mut Node, sources: &vectorcraft_doc::PaintSources, mode: Colorization) {
+        let used = |paint: &Paint| paint.color().is_some_and(|c| colorize::uses_stroke(&c, mode)).then(|| sources.clone()).flatten();
         for item in &mut n.appearance.items {
             if matches!(item.paint(), Paint::Solid { .. }) {
                 match item {
-                    vectorcraft_doc::AppearanceItem::Fill(f) => f.source_inks = sources.clone(),
-                    vectorcraft_doc::AppearanceItem::Stroke(s) => s.source_inks = sources.clone(),
+                    vectorcraft_doc::AppearanceItem::Fill(f) => f.source_inks = used(&f.paint),
+                    vectorcraft_doc::AppearanceItem::Stroke(s) => s.source_inks = used(&s.paint),
                 }
             }
         }
         if let NodeKind::Text(t) = &mut n.kind {
             for run in &mut t.runs {
                 if matches!(run.style.fill, Paint::Solid { .. }) {
-                    run.style.fill_source_inks = sources.clone();
+                    run.style.fill_source_inks = used(&run.style.fill);
                 }
                 if matches!(run.style.stroke, Paint::Solid { .. }) {
-                    run.style.stroke_source_inks = sources.clone();
+                    run.style.stroke_source_inks = used(&run.style.stroke);
                 }
             }
         }
         for child in n.children_mut().into_iter().flatten() {
-            attribute(Arc::make_mut(child), sources);
+            attribute(Arc::make_mut(child), sources, mode);
         }
     }
     let uses_color = matches!(stroke.paint, Paint::Solid { .. })
         && (colorization != Colorization::None || matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)));
     let sources = vectorcraft_doc::symbol_overrides::paint_sources(&stroke.paint, &stroke.source_inks);
     for n in &mut out {
-        colorize(n, colorization, &stroke.paint);
         if uses_color {
-            attribute(n, &sources);
+            attribute(n, &sources, colorization);
         }
+        colorize(n, colorization, &stroke.paint);
     }
     // One piece per copy, in the order the copies run along the path.
     if let BrushKind::Scatter(s) = &brush.kind {

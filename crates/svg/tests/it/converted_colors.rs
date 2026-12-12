@@ -134,7 +134,8 @@ fn a_spot_stroke_is_reported_when_its_brush_colorizes_with_it() {
         }
         let mut d = doc_with(vec![Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }]);
         d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), global: true, spot: true });
-        let mut art = ArtBrush { colorization, ..ArtBrush::default() };
+        let tile = square(&mut d, Paint::solid(Color::rgb(0.5, 0.5, 0.5)));
+        let mut art = ArtBrush { art: tile, colorization, ..ArtBrush::default() };
         if empty {
             art.art = Node::group(d.alloc_id(), vec![]);
         }
@@ -483,9 +484,10 @@ fn stained_fill_does_not_borrow_an_unused_brush_stroke_ink() {
         let mut stroke = StrokeLayer::new(ink(), 8.0);
         stroke.brush = Some("Tile".into());
         art.appearance.items.push(AppearanceItem::Stroke(stroke));
+        let tile = square(&mut d, Paint::solid(Color::rgb(0.5, 0.5, 0.5)));
         vectorcraft_brush::store(
             &mut d,
-            &[Brush { name: "Tile".into(), kind: BrushKind::Art(ArtBrush { colorization: method, ..ArtBrush::default() }) }],
+            &[Brush { name: "Tile".into(), kind: BrushKind::Art(ArtBrush { art: tile, colorization: method, ..ArtBrush::default() }) }],
         );
         let inst = stained_symbol(&mut d, "Fill and stroke", art, Paint::solid(Color::rgb8(0, 0, 255)), 0.5);
         insert_ink(&mut d, inst);
@@ -630,8 +632,20 @@ fn baked_stroke_outlines_retain_only_contributing_source_inks() {
         art.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(ink(), width))];
         let inst = stained_symbol(&mut d, "Outlined", art.clone(), Paint::solid(Color::rgb8(0, 0, 255)), amount);
         let stained = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_brush::instance_art(&art, &inst));
-        let baked = vectorcraft_effects::bake_appearance(Some(&d), &stained).unwrap_or(stained);
-        insert_ink(&mut d, baked);
+        let baked = vectorcraft_effects::bake_appearance(Some(&d), &stained);
+        if width > 0.0 {
+            let baked = baked.expect("a positive-width stroke produces baked art");
+            fn has_fill(n: &Node) -> bool {
+                (n.path_data().is_some_and(|path| !path.to_bezpath().elements().is_empty())
+                    && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if !f.paint.is_none())))
+                    || n.children().into_iter().flatten().any(|child| has_fill(child))
+            }
+            assert!(has_fill(&baked), "the baked stroke contains a filled outline");
+            insert_ink(&mut d, baked);
+        } else {
+            assert!(baked.is_none(), "a zero-width stroke produces no baked outline");
+            insert_ink(&mut d, stained);
+        }
         assert_inks(&d, count);
     }
 }
@@ -654,5 +668,139 @@ fn outlined_character_strokes_retain_source_inks_under_unequal_scaling() {
         } else {
             assert_eq!(warnings, vec![format!("{PREFIX} 1 CMYK, Lab or spot color is written as sRGB")]);
         }
+    }
+}
+
+#[test]
+fn empty_stroke_outlines_do_not_report_gradient_or_solid_inks() {
+    use vectorcraft_doc::{Dash, LineCap, WidthProfile};
+    for mode in [StrokeGradientMode::Along, StrokeGradientMode::Across, StrokeGradientMode::Within] {
+        for (dash, cap, count) in [(0.0, LineCap::Butt, 0), (3.0, LineCap::Butt, 1), (0.0, LineCap::Round, 1)] {
+            for (raster, profile) in [(false, true), (true, false), (true, true)] {
+                let mut d = Document::new(200.0, 200.0);
+                let mut stop = GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0));
+                stop.swatch = Some("Ink".into());
+                let mut gradient = Gradient::new(GradientKind::Linear, vec![stop, GradientStop::new(1.0, Color::WHITE)]);
+                if raster {
+                    gradient.method = vectorcraft_color::GradientMethod::Perceptual;
+                }
+                let paint = if mode == StrokeGradientMode::Within && !raster {
+                    Paint::solid(Color::cmyk(0.8, 0.1, 0.4, 0.0))
+                } else {
+                    Paint::Gradient(Box::new(GradientPaint::new(gradient)))
+                };
+                let mut stroke = StrokeLayer::new(paint, 8.0);
+                stroke.gradient_mode = mode;
+                stroke.cap = cap;
+                stroke.dash = Some(Dash { pattern: vec![dash, 6.0], ..Default::default() });
+                // Force filled outlines for the solid case; raster cases also exercise plain strokes.
+                if profile && mode == StrokeGradientMode::Within {
+                    stroke.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+                }
+                let mut bp = craft_geom::kurbo::BezPath::new();
+                bp.move_to((10.0, 30.0));
+                bp.line_to((70.0, 30.0));
+                let art = Node::path(
+                    d.alloc_id(),
+                    craft_geom::PathData::from_bezpath(&bp),
+                    Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() },
+                );
+                let inst = stained_symbol(&mut d, "Dashed", art, Paint::solid(Color::rgb8(0, 0, 255)), 0.5);
+                insert_ink(&mut d, inst);
+                assert_eq!(!converted(&d).is_empty(), count > 0, "{mode:?}, dash={dash}, cap={cap:?}, raster={raster}, profile={profile}");
+                assert_inks(&d, count);
+            }
+        }
+    }
+}
+
+#[test]
+fn inline_placeholders_and_empty_runs_do_not_report_unused_character_inks() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+    for stain in [false, true] {
+        for (characters, missing, count) in [(false, false, 0), (true, false, 1), (false, true, 0)] {
+            let mut d = Document::new(200.0, 200.0);
+            let tile = square(&mut d, Paint::solid(Color::BLACK));
+            d.symbols.push(Symbol { name: "Tile".into(), art: std::sync::Arc::new(tile), dynamic: false });
+            let style = CharStyle { fill: ink(), stroke: ink(), stroke_width: 1.0, size: 24.0, ..Default::default() };
+            let mut text = TextObject::point(Point::new(10.0, 50.0), "", style.clone());
+            text.runs = vec![TextRun::inline(InlineArt::new(if missing { "Missing" } else { "Tile" }), style.clone())];
+            text.runs.push(TextRun { text: if characters { "Ink".into() } else { String::new() }, style, inline: None });
+            let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            let art = if stain { stained_symbol(&mut d, "Text", art, Paint::solid(Color::rgb8(0, 0, 255)), 0.5) } else { art };
+            insert_ink(&mut d, art);
+            assert_inks(&d, count);
+        }
+    }
+}
+
+#[test]
+fn brush_endpoints_and_neutral_hue_shifts_do_not_borrow_stroke_inks() {
+    for (method, tile_color, count) in [
+        (Colorization::TintsAndShades, Color::BLACK, 0),
+        (Colorization::TintsAndShades, Color::WHITE, 0),
+        (Colorization::TintsAndShades, Color::rgb(0.5, 0.5, 0.5), 1),
+        (Colorization::HueShift { key: Color::rgb(1.0, 0.0, 0.0) }, Color::BLACK, 0),
+        (Colorization::HueShift { key: Color::rgb(1.0, 0.0, 0.0) }, Color::rgb(0.5, 0.5, 0.5), 0),
+        (Colorization::HueShift { key: Color::BLACK }, Color::BLACK, 1),
+        (Colorization::HueShift { key: Color::BLACK }, Color::rgb(0.0, 1.0, 0.0), 1),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let tile = square(&mut d, Paint::solid(tile_color));
+        vectorcraft_brush::store(
+            &mut d,
+            &[Brush { name: "Tile".into(), kind: BrushKind::Art(ArtBrush { art: tile, colorization: method, ..Default::default() }) }],
+        );
+        let mut stroke = StrokeLayer::new(ink(), 8.0);
+        stroke.brush = Some("Tile".into());
+        let mut art = square(&mut d, Paint::None);
+        art.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+        insert_ink(&mut d, art);
+        assert_inks(&d, count);
+    }
+}
+
+#[test]
+fn empty_text_runs_do_not_supply_base_inks_on_or_off_a_path() {
+    use vectorcraft_doc::{TextKind, TextRun};
+    for on_path in [false, true] {
+        for (content, paint, count) in [("", ink(), 0), ("Text", Paint::solid(Color::BLACK), 0), ("Text", ink(), 1)] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut text = TextObject::point(Point::new(10.0, 50.0), "", CharStyle { fill: ink(), ..Default::default() });
+            text.runs.push(TextRun { text: content.into(), style: CharStyle { fill: paint, ..Default::default() }, inline: None });
+            if on_path {
+                let mut bp = craft_geom::kurbo::BezPath::new();
+                bp.move_to((10.0, 50.0));
+                bp.line_to((190.0, 50.0));
+                text.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&bp), start: 0.0, end: None };
+            }
+            let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            let inst = stained_symbol(&mut d, "Text", art, Paint::solid(Color::rgb8(0, 0, 255)), 0.5);
+            insert_ink(&mut d, inst);
+            assert_inks(&d, count);
+        }
+    }
+}
+
+#[test]
+fn empty_profiled_solid_strokes_do_not_report_source_inks() {
+    use vectorcraft_doc::{Dash, LineCap, WidthProfile};
+    for (dash, cap, count) in [(0.0, LineCap::Butt, 0), (3.0, LineCap::Butt, 1), (0.0, LineCap::Round, 1)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::cmyk(0.8, 0.1, 0.4, 0.0)), 8.0);
+        stroke.cap = cap;
+        stroke.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        stroke.dash = Some(Dash { pattern: vec![dash, 6.0], ..Default::default() });
+        let mut bp = craft_geom::kurbo::BezPath::new();
+        bp.move_to((10.0, 30.0));
+        bp.line_to((70.0, 30.0));
+        let art = Node::path(
+            d.alloc_id(),
+            craft_geom::PathData::from_bezpath(&bp),
+            Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() },
+        );
+        let inst = stained_symbol(&mut d, "Dashed solid", art, Paint::solid(Color::rgb8(0, 0, 255)), 0.5);
+        insert_ink(&mut d, inst);
+        assert_inks(&d, count);
     }
 }
