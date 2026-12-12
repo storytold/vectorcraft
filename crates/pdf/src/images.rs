@@ -728,6 +728,50 @@ pub(crate) fn coverage_sized(w: u32, h: u32, cover: Vec<u8>, size: (f64, f64), c
     Some((w, h, out.into_raw()))
 }
 
+/// An opaque colorized image's darkness `dark` and its own `alpha` (one sample a pixel each,
+/// `w` × `h`, see [`ImageBlob::darkness_and_alpha`]) placed `size` points wide and high, resampled
+/// as [`coverage_sized`] resamples the darkness. The alpha is resampled the same way, and the
+/// darkness under clear pixels doesn't count where neighbors blend: it is multiplied by the alpha
+/// before resampling and divided by the resampled alpha after, as [`resampled_inks`] does.
+pub(crate) fn darkness_sized(
+    w: u32,
+    h: u32,
+    dark: Vec<u8>,
+    alpha: Option<Vec<u8>>,
+    size: (f64, f64),
+    c: &CompressionSettings,
+) -> Option<vectorcraft_doc::DarknessAndAlpha> {
+    let Some(alpha) = alpha else {
+        return coverage_sized(w, h, dark, size, c).map(|(w, h, dark)| (w, h, dark, None));
+    };
+    let mono = bilevel_coverage(&dark);
+    let rule = rule(c, if mono { Kind::Mono } else { Kind::Gray });
+    let to = sized(&rule, (w, h), size);
+    if to == (w, h) {
+        return Some((w, h, dark, Some(alpha)));
+    }
+    let weighted = resampling(&rule) != Resample::Filter(FilterType::Nearest);
+    let mut dark = dark;
+    if weighted {
+        for (d, &a) in dark.iter_mut().zip(&alpha) {
+            *d = ((u16::from(*d) * u16::from(a) + 127) / 255) as u8;
+        }
+    }
+    let gray = |v: Vec<u8>| Some(resample(DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, v)?), &rule, to).into_luma8().into_raw());
+    let alpha = gray(alpha)?;
+    let mut dark = gray(dark)?;
+    for (d, &a) in dark.iter_mut().zip(&alpha) {
+        if weighted {
+            *d = if a == 0 { 0 } else { ((u32::from(*d) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8 };
+        }
+        // Resampling grays the edges of a mono image: back to its two tints.
+        if mono {
+            *d = if *d >= 128 { 255 } else { 0 };
+        }
+    }
+    Some((to.0, to.1, dark, Some(alpha)))
+}
+
 /// [`recode`] of CMYK image `blob` ([`ImageBlob::cmyk`]): a JPEG already as asked is kept as it
 /// is when its numbers are (`convert` is `None`); otherwise its ink amounts are resampled,
 /// converted by `convert` and compressed again. With `alpha` (one sample a pixel, see
@@ -902,6 +946,26 @@ fn to_jpeg(samples: &[u8], space: ImageColorspace, width: u32, height: u32, qual
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The darkness of an opaque colorized image with alpha, resampled, keeps the tint of the
+    /// opaque pixels: the white under the clear pixels beside them doesn't lighten it, for a gray
+    /// image and for a black-and-white one.
+    #[test]
+    fn darkness_sized_keeps_the_tint_beside_clear_pixels() {
+        for (kind, tint) in [("gray", 128), ("mono", 255)] {
+            for method in ["average", "bicubic", "subsample"] {
+                let c: CompressionSettings = serde_json::from_value(serde_json::json!({kind: {"downsample": method}})).unwrap();
+                let dark = [tint, 0].repeat(8);
+                let alpha = [255, 0].repeat(8);
+                let (w, h, dark, alpha) = darkness_sized(16, 1, dark, Some(alpha), (0.25, 0.25), &c).unwrap();
+                let alpha = alpha.unwrap();
+                assert!(w < 16 && (dark.len(), alpha.len()) == ((w * h) as usize, (w * h) as usize), "{kind} {method}: {w} × {h}");
+                for (&d, &a) in dark.iter().zip(&alpha) {
+                    assert!(a == 0 || d.abs_diff(tint) <= 1, "{kind} {method}: darkness {d} at alpha {a}");
+                }
+            }
+        }
+    }
 
     /// The inks of a CMYK image with alpha, resampled, keep the amounts of the opaque pixels: the
     /// inks under the clear pixels beside them don't thin them out.
