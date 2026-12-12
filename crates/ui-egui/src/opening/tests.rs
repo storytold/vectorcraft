@@ -114,6 +114,16 @@ fn wait_read(app: &mut VectorcraftApp) {
     }
 }
 
+/// Wait until every file being opened has been read, and hand [`poll`] the error `e` in place of each result.
+pub(crate) fn fail_reads(app: &mut VectorcraftApp, e: &str) {
+    for p in &mut app.opening.pending {
+        let (tx, done) = std::sync::mpsc::channel();
+        let _ = p.done.recv();
+        let _ = tx.send(Err(e.to_string()));
+        p.done = done;
+    }
+}
+
 std::thread_local! {
     /// Opening happens off the UI thread in this test ([`with_threads`]).
     static THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -132,7 +142,6 @@ pub(crate) fn with_threads<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Wait until every file being opened has been read, then open the files that may open now.
 /// Whether the missing-fonts question is open once a frame has drawn the dialogs.
 fn asks_fonts(app: &mut VectorcraftApp) -> bool {
     let ctx = app.ui_ctx.clone().expect("a window context");
@@ -140,6 +149,7 @@ fn asks_fonts(app: &mut VectorcraftApp) -> bool {
     open_dialogs(app).iter().any(|d| d.key.as_deref() == Some(crate::dialogs::missing_fonts::KIND))
 }
 
+/// Wait until every file being opened has been read, then open the files that may open now.
 pub(crate) fn open_ready(app: &mut VectorcraftApp) {
     wait_read(app);
     poll(app);

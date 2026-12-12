@@ -318,6 +318,23 @@ fn the_anchor_search_does_not_search_the_hit_path_twice() {
     assert_eq!(SelectionTool::hover_point(&cx(&d, &s, &p), c), Some((Point::new(304.0, 304.0), "anchor")));
 }
 
+#[test]
+fn the_anchor_search_keeps_the_first_rounded_distance_tie_at_the_reach() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let first = Point::new(4.0, 5e-8);
+    let second = Point::new(4.0, 0.0);
+    let pointer = Point::ZERO;
+    assert!((first - pointer).hypot2() > (second - pointer).hypot2());
+    assert_eq!(first.distance(pointer), second.distance(pointer));
+
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[first, second], false));
+    let node = Node::path(NodeId(1), path, Appearance::default_art());
+    let mut budget = 3;
+    assert_eq!(anchor_near(&node, pointer, 4.0, &mut budget, None), Some(first));
+    assert_eq!(budget, 1);
+}
+
 /// #11235: while a mask is edited, a press on a selected Shaper original shape over the art the
 /// group shows grabs that shape by its own anchor, not by an anchor of the art shown.
 #[test]
