@@ -60,7 +60,11 @@ impl FontFace {
 
     /// The face as a font file to embed: the glyphs of `chars` alone when its licence allows
     /// subsetting, else the whole face. Ligatures, kerning and other layout features are left out
-    /// of subsets (viewers draw each character's own glyph). A named instance of a variable font
+    /// of subsets (viewers draw each character's own glyph), so a face that sets Thai is embedded
+    /// whole when its licence allows it: Thai tone marks and vowels sit by the glyph variants and
+    /// mark positioning of those features, and without them they overlap the consonant. (Named
+    /// instances of variable fonts take the instance path below instead, whatever the characters.)
+    /// A named instance of a variable font
     /// ([`FontFace::variations`]) is embedded as a static font of that instance (the variable file
     /// would show its default instance), CFF2 outlines becoming TrueType ones. `None` when the
     /// licence forbids embedding or the font can't be read.
@@ -77,6 +81,7 @@ impl FontFace {
                 subset(self, &font, &all, true).map(|(data, cff)| EmbeddedFont { data, cff, subset: false })
             }
             Embedding::Whole => whole(),
+            Embedding::Subset if !instance && chars.iter().any(|c| is_thai(*c)) => whole(),
             Embedding::Subset => match subset(self, &font, chars, false) {
                 Some((data, cff)) => Some(EmbeddedFont { data, cff, subset: true }),
                 // Outlines the subsetter can't read: what the licence allows anyway (a named
@@ -86,6 +91,11 @@ impl FontFace {
             },
         }
     }
+}
+
+/// Whether `c` is in the Thai block, whose marks need the face's layout features.
+pub fn is_thai(c: char) -> bool {
+    ('\u{0e00}'..='\u{0e7f}').contains(&c)
 }
 
 /// Every table of `font`, by tag.
