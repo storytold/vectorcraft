@@ -751,7 +751,7 @@ mod tests {
         panel.frame();
         panel.frame();
         let columns = panel.rect_role("Columns:", Role::SPIN_BUTTON);
-        for (name, role) in [("Spacing:", Role::SPIN_BUTTON), ("Options:", Role::CHECK_BOX)] {
+        for (name, role) in [("Spacing:", Role::SPIN_BUTTON), ("Move Artwork with Artboard", Role::CHECK_BOX)] {
             let rect = panel.rect_role(name, role);
             assert!((rect.left() - columns.left()).abs() <= 0.5, "{name} starts at {rect:?}, Columns: at {columns:?}");
         }
