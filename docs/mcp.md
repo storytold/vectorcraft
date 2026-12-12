@@ -13348,7 +13348,12 @@ Linux's image are encoded as PNG there, and the bitmap is read as `clipboard.imp
 centered where the view was and goes where new art went (the current layer, the isolated group, the object Draw
 Inside drew into), and Paste in Front and Paste in Back paste next
 to the objects selected when it was given (a second paste given before the first is pasted goes next to the first).
-A Copy or Cut made meanwhile keeps the internal clipboard it made. `edit.paste*` over MCP and scripts reads the bitmap at once.
+A Copy or Cut made meanwhile keeps the internal clipboard it made. A decoded bitmap waits while a dialog is open or a
+drag is held, and the status bar then says it is pasted when the dialog closes or the drag ends. A press the canvas
+gave a tool whose release never arrived (no gesture on the canvas and no pointer button down) is dropped after the
+canvas's next pass, so the paste goes in. `file.cancelPlace` drops every queued paste with no undo step; a paste that
+asks its own Swatch Conflict or Paste Profile Mismatch question waits for that answer. `edit.paste*` over MCP
+and scripts reads the bitmap at once.
 When another app's copy is on the clipboard but can't be read (a bitmap over the size limit or one that can't be
 decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste pastes
 nothing, not the internal clipboard, records no undo step, and the status bar

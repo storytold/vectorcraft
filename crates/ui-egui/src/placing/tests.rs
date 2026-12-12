@@ -2325,6 +2325,184 @@ fn cancelling_a_place_places_nothing() {
     assert_eq!(app.session.doc().unwrap().history.undo.len(), 0, "no undo step added");
 }
 
+/// One frame of the canvas on an 800 × 600 window with `events`.
+fn canvas_frame(app: &mut VectorcraftApp, events: Vec<egui::Event>) {
+    let ctx = app.ui_ctx.clone().unwrap();
+    let raw =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
+    out.textures_delta.clear();
+}
+
+fn primary(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+}
+
+/// A Paste the user gives with another app's 60 × 40 PNG on the clipboard, read off the UI thread, while the Selection
+/// tool's marquee press from (350, 250) to (380, 270) is held in the engine → the app.
+fn paste_during_a_press() -> VectorcraftApp {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut app, _) = pasting_app(true, Some(Flavour { mime: PNG, data: picture(Png, 60, 40) }), None, true);
+    canvas_frame(&mut app, vec![]);
+    app.select_tool("selection");
+    let view = app.view_info();
+    for (kind, x, y) in [(PointerKind::Down, 350.0, 250.0), (PointerKind::Drag, 380.0, 270.0)] {
+        crate::canvas::dispatch(&mut app, &PointerEvent::new(kind, x, y), view);
+    }
+    assert!(app.session.tool_busy() && app.session.pointer_held());
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1);
+    app
+}
+
+/// A paste whose bitmap is ready while a press is held waits and says so in the status bar. When the canvas gave the
+/// tool that press and its release never came (the framework holds no gesture and no button is down), the next canvas
+/// frame drops the press, and the paste goes in.
+#[test]
+fn a_paste_waiting_on_a_press_whose_release_was_lost_is_pasted() {
+    let mut app = paste_during_a_press();
+    // The press came from the canvas, which keeps where it landed until its release or cancel.
+    app.canvas.grab = Some(craft_geom::Point::new(350.0, 250.0));
+    let undo = app.session.doc().unwrap().history.undo.len();
+    poll_read(&mut app);
+    assert_eq!(app.placing.pending.len(), 1, "the paste waits for the press");
+    assert_eq!(app.ui.status, WAITING);
+    canvas_frame(&mut app, vec![]);
+    assert!(app.canvas.grab.is_none() && !app.session.pointer_held() && !app.session.tool_busy(), "the lost press is dropped");
+    poll(&mut app);
+    assert!(app.placing.pending.is_empty(), "the paste goes in");
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.history.undo.len(), undo + 1, "one undo step, the paste's");
+    assert_eq!(st.selection.objects.len(), 1, "the picture is selected");
+    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+}
+
+/// A paste still waits for a drag the user holds on the canvas, frame after frame, and goes in once it is released.
+#[test]
+fn a_paste_waits_for_a_drag_held_on_the_canvas() {
+    let (mut app, _) = pasting_app(true, Some(Flavour { mime: PNG, data: picture(Png, 60, 40) }), None, true);
+    canvas_frame(&mut app, vec![]);
+    app.select_tool("selection");
+    let view = app.canvas_view().unwrap();
+    let (from, to) = (view.to_screen(craft_geom::Point::new(350.0, 250.0)), view.to_screen(craft_geom::Point::new(380.0, 270.0)));
+    canvas_frame(&mut app, vec![egui::Event::PointerMoved(from), primary(from, true)]);
+    canvas_frame(&mut app, vec![egui::Event::PointerMoved(to)]);
+    assert!(app.canvas.grab.is_some() && app.session.tool_busy() && app.session.pointer_held());
+    let undo = app.session.doc().unwrap().history.undo.len();
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    poll_read(&mut app);
+    for _ in 0..3 {
+        canvas_frame(&mut app, vec![]);
+        poll(&mut app);
+        assert_eq!(app.placing.pending.len(), 1, "the paste waits while the drag is held");
+        assert!(app.session.pointer_held(), "the held press stays the tool's");
+    }
+    assert_eq!(app.ui.status, WAITING);
+    canvas_frame(&mut app, vec![primary(to, false)]);
+    poll(&mut app);
+    assert!(app.placing.pending.is_empty(), "the paste goes in after the release");
+    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.history.undo.len(), undo + 1, "one undo step, the paste's");
+    let pasted = st.selection.objects.first().and_then(|id| st.doc.node(*id)).map(|n| &n.kind);
+    assert!(matches!(pasted, Some(vectorcraft_doc::NodeKind::Image(_))), "the picture is pasted and selected: {pasted:?}");
+}
+
+/// A press the canvas gave the tool is kept while a pointer button is down, also one the framework holds no gesture
+/// for: here the secondary button.
+#[test]
+fn a_press_is_kept_while_a_pointer_button_is_down() {
+    let mut app = paste_during_a_press();
+    app.canvas.grab = Some(craft_geom::Point::new(350.0, 250.0));
+    let at = app.canvas_view().unwrap().to_screen(craft_geom::Point::new(100.0, 100.0));
+    let secondary = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() };
+    canvas_frame(&mut app, vec![egui::Event::PointerMoved(at), secondary]);
+    canvas_frame(&mut app, vec![]);
+    assert!(app.canvas.grab.is_some() && app.session.pointer_held(), "the press stays the tool's while a button is down");
+    poll_read(&mut app);
+    assert_eq!(app.placing.pending.len(), 1, "the paste waits");
+}
+
+/// A paste whose bitmap could not be decoded, or whose copy could not be read at all, keeps "Pasting…" while a press is
+/// held, not the line that says it will be pasted, and reports the failure once the press ends, with nothing pasted.
+#[test]
+fn a_failed_paste_read_during_a_press_does_not_say_it_will_paste() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let not_a_picture = Flavour { mime: PNG, data: b"not a picture".to_vec() };
+    // Bytes that do not decode, and a copy the host can't convert.
+    for (bitmap, converts, fails) in [(Some(not_a_picture), false, false), (None, true, true)] {
+        let (mut app, _) = pasting_app(true, bitmap.clone(), None, converts);
+        app.clipboard = Clipboard::new(OtherApps { bitmap, text: None, converts, fails, thread: Arc::new(Mutex::new(None)), holds: vec![] });
+        app.select_tool("selection");
+        let view = app.view_info();
+        for (kind, x, y) in [(PointerKind::Down, 350.0, 250.0), (PointerKind::Drag, 380.0, 270.0)] {
+            crate::canvas::dispatch(&mut app, &PointerEvent::new(kind, x, y), view);
+        }
+        let before = state(&app);
+        crate::menus::invoke(&mut app, "edit.paste", json!({}));
+        poll_read(&mut app);
+        assert_eq!(app.placing.pending.len(), 1, "fails: {fails}: the paste waits for the press");
+        assert_eq!(app.ui.status, "Pasting…", "fails: {fails}");
+        crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Up, 380.0, 270.0), view);
+        poll(&mut app);
+        assert!(app.placing.pending.is_empty());
+        assert!(app.ui.status.starts_with("Couldn't paste from the clipboard: "), "fails: {fails}: {}", app.ui.status);
+        let after = state(&app);
+        assert!(after.0 == before.0 && after.2 == before.2, "fails: {fails}: nothing is pasted and no undo step is recorded");
+    }
+}
+
+/// Cancel Place drops a paste that waits for a press: nothing is pasted, the status bar clears and no undo step is
+/// recorded, also once the press ends.
+#[test]
+fn canceling_drops_a_waiting_paste() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut app = paste_during_a_press();
+    let before = state(&app);
+    poll_read(&mut app);
+    assert_eq!(app.ui.status, WAITING);
+    assert!(crate::menus::enabled(&app, "file.cancelPlace"));
+    let cancelled = app.run("file.cancelPlace", json!({})).unwrap();
+    assert_eq!(cancelled["cancelled"], 1);
+    assert!(app.placing.pending.is_empty());
+    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    assert!(!crate::menus::enabled(&app, "file.cancelPlace"));
+    let view = app.view_info();
+    crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Up, 380.0, 270.0), view);
+    poll(&mut app);
+    let after = state(&app);
+    assert!(after.0 == before.0, "nothing is pasted");
+    assert_eq!(after.2, before.2, "no undo step");
+}
+
+/// A paste canceled behind one that waits on its Swatch Conflict question leaves their chain, and the question's
+/// answer still pastes the first one: then no paste of the chain waits.
+#[test]
+fn canceling_a_paste_behind_a_swatch_question_leaves_its_chain() {
+    let (mut app, _) = pasting_app(true, None, None, true);
+    app.run("swatch.new", json!({"name": "Brand", "color": "#ff0000", "global": true})).unwrap();
+    let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"ids": [source], "swatch": "Brand"})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("swatch.new", json!({"name": "Brand", "color": "#0000ff", "global": true})).unwrap();
+    crate::menus::invoke(&mut app, "edit.pasteInPlace", json!({}));
+    placed(&mut app);
+    assert!(swatches_asked(&app));
+    app.placing.for_user = true;
+    let queued = app.run("edit.pasteInPlace", json!({}));
+    app.placing.for_user = false;
+    assert_eq!(queued.unwrap()["background"], true);
+    assert_eq!(app.placing.chains.len(), 1, "the second paste joins the first one's chain");
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    let undo = app.session.doc().unwrap().history.undo.len();
+    answer_swatches(&mut app, true);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.history.undo.len(), undo + 1, "the answered paste goes in, as one undo step");
+    assert_eq!(st.doc.layers[0].children().unwrap().len(), 1, "one copy is pasted");
+    assert!(app.placing.chains.is_empty() && app.placing.latest_chain.is_empty(), "no paste of the chain waits");
+}
+
 /// The selection a failed Replace gives back, after the object it swaps was selected in its place.
 fn swapped_out(app: &mut VectorcraftApp, other: NodeId) -> Reselect {
     let user = app.session.doc().unwrap().selection.clone();

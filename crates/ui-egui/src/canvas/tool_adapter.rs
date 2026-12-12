@@ -852,6 +852,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
         drop(tool);
         response
     };
+    drop_lost_press(app, ui, pass);
     // The framework ends a press at Escape; the engine's tool still takes the release that ends it.
     if app.canvas.escaped_press && !ui.input(|i| i.pointer.primary_down()) {
         app.canvas.escaped_press = false;
@@ -898,6 +899,21 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     }
     show_overlays(app, ui, pass, view_info);
     response
+}
+
+/// Drops the press the canvas gave the tool ([`crate::caches::CanvasCache::grab`]) when neither its release nor a
+/// cancel reached the tool: after this pass the framework holds no gesture on the canvas and no pointer button is down.
+/// The tool drops it as it drops a press the framework cancels, so the work that waits for the press to end (a paste, a
+/// placed or opened file, a trace) goes on. [`run`] runs only for the current window's canvas, the one that takes
+/// presses.
+fn drop_lost_press(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
+    if app.canvas.grab.is_none() || ToolHost::in_gesture(ui.ctx(), pass.id) || ui.input(|i| i.pointer.any_down()) {
+        return;
+    }
+    app.canvas.grab = None;
+    let view = app.view_info();
+    let r = app.session.drop_tool_press(view).map(|()| vec![]);
+    apply_requests(app, r);
 }
 
 fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> ToolHostResponse {
