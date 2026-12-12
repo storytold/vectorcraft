@@ -252,7 +252,8 @@ impl ArtboardTool {
     /// [`Self::snap_move`] for a move Shift keeps to its line (through the press, along `d`):
     /// every snap slides the move along that line. Whole pixels and the grid slide it by the
     /// shorter of the ways that put its top-left on a whole pixel or a gridline on either axis
-    /// ([`slide_along`]); Smart Guides slide it until an edge or the centre lines up
+    /// ([`slide_along`]). In proximity mode, grid candidates qualify by axis distance first.
+    /// Smart Guides slide it until an edge or the centre lines up
     /// ([`Targets::snap_rects_along`]). A move of zero length does not snap.
     fn snap_move_along(&mut self, cx: &ToolContext, rect: Rect, d: Vec2, copy: bool) -> Vec2 {
         self.guides.clear();
@@ -267,7 +268,7 @@ impl ArtboardTool {
         }
         if cx.snap_to_grid {
             let pull = craft_geom::snap::snap_point_to_grid(tl, cx.grid_step()) - tl;
-            return d + u * cx.grid_adjustment(slide_along(pull, u));
+            return d + u * cx.grid_adjustment_along(pull, u);
         }
         let Some(t) = (if copy { &self.copy_targets } else { &self.targets }) else { return d };
         let moved = rect + d;

@@ -439,7 +439,8 @@ impl MoveSnap {
     /// [`Self::snap`] for a move Shift keeps to its line (the line through `start` along `d`):
     /// every snap slides the move along that line. With Snap to Grid or Snap to Pixel, the move
     /// slides along the line by the shorter of the two distances that put it on a gridline or a
-    /// whole pixel on either axis (the one axis of a level or upright line). The bounds line up
+    /// whole pixel on either axis (the one axis of a level or upright line). In proximity mode,
+    /// grid candidates must be within reach on their axis before conversion to travel. The bounds line up
     /// with the other art ([`Targets::snap_rects_along`]) and the grabbed point lands where the line
     /// passes an anchor or crosses a ruler guide ([`Targets::snap_point_along`]). A move of zero
     /// length does not snap, and Snap to Last Location goes back to where the move began first, as
@@ -460,7 +461,7 @@ impl MoveSnap {
         if cx.snap_to_grid
             && let Some(b) = self.bounds
         {
-            d += u * cx.grid_adjustment(along(grid_pull(b + d, cx.grid_step())));
+            d += u * cx.grid_adjustment_along(grid_pull(b + d, cx.grid_step()), u);
         }
         if let Some(t) = points {
             let (q, ov) = t.snap_point_along(start + d, u, cx.tol(cx.snap_tolerance));

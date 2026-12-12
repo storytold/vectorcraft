@@ -489,9 +489,18 @@ impl ToolContext<'_> {
     pub(crate) fn grid_tolerance(&self) -> f64 {
         if self.force_snap_to_grid { self.grid_step() } else { self.tol(2.0) }
     }
-    /// A grid adjustment along one axis, or along the line of a constrained drag.
+    /// A grid adjustment along one axis.
     pub(crate) fn grid_adjustment(&self, delta: f64) -> f64 {
         if self.force_snap_to_grid || delta.abs() <= self.grid_tolerance() { delta } else { 0.0 }
+    }
+    /// Choose a reachable gridline by its axis distance, then travel along unit direction `u`.
+    pub(crate) fn grid_adjustment_along(&self, pull: Vec2, u: Vec2) -> f64 {
+        [(pull.x, u.x), (pull.y, u.y)]
+            .into_iter()
+            .filter(|(p, c)| c.abs() > 1e-9 && (self.force_snap_to_grid || p.abs() <= self.grid_tolerance()))
+            .map(|(p, c)| p / c)
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .unwrap_or(0.0)
     }
     pub(crate) fn snap_grid_axis(&self, value: f64) -> f64 {
         let snapped = craft_geom::snap::snap_to_grid(value, self.grid_step(), 0.0);

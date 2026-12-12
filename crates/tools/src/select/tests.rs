@@ -1750,6 +1750,39 @@ fn a_move_keeps_an_object_on_the_grid_when_its_center_is_off_it() {
     assert!(moved_by(m, (20.0, 0.0)), "the pull from a nearby grid line stays on the constrained axis: {m:?}");
 }
 
+/// Grid reach is measured perpendicular to the gridline, before traveling along Shift's line.
+#[test]
+fn a_proximity_grid_shift_move_uses_axis_distance() {
+    let (mut d, id) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = ToolContext { snap_to_grid: true, force_snap_to_grid: false, ..cx(&d, &s, &p) };
+    for (to, want) in [
+        ((168.5, 168.5), (20.0, 20.0)),
+        ((131.5, 168.5), (-20.0, 20.0)),
+        ((168.0, 168.0), (20.0, 20.0)),
+        ((167.9, 167.9), (17.9, 17.9)),
+        ((158.0, 158.0), (8.0, 8.0)),
+        ((150.0, 168.5), (0.0, 20.0)),
+    ] {
+        let (m, _) = shift_moved(&c, to);
+        assert!(moved_by(m, want), "{to:?}: {m:?}, expected {want:?}");
+    }
+    let delta = Vec2::new(197.9, 18.5);
+    let rotated = ToolContext { constrain_angle: -delta.y.atan2(delta.x).to_degrees(), ..c };
+    let (m, _) = shift_moved(&rotated, (150.0 + delta.x, 150.0 + delta.y));
+    assert!((m.y - 20.0).abs() < 1e-9, "the eligible y gridline wins: {m:?}");
+    assert!((m.x * delta.y - m.y * delta.x).abs() < 1e-9, "the move stays on its line: {m:?}");
+    let zoomed = ToolContext { zoom: 2.0, ..c };
+    let (m, _) = shift_moved(&zoomed, (168.5, 168.5));
+    assert!(moved_by(m, (18.5, 18.5)), "outside the zoomed reach: {m:?}");
+    let forced = ToolContext { force_snap_to_grid: true, ..zoomed };
+    let (m, _) = shift_moved(&forced, (158.0, 158.0));
+    assert!(moved_by(m, (0.0, 0.0)), "forced mode keeps reaching across the cell: {m:?}");
+}
+
 /// A Shift-constrained move with Snap to Pixel on puts the top-left on a whole pixel on the
 /// axis its line runs along, and on a diagonal on the axis that needs the shorter way there.
 #[test]
