@@ -1493,7 +1493,7 @@ a script does the same with those commands.
 SVG Options: `export` to SVG takes them in `options`, flat or as `{"svg": {…}}`: `styling` (`presentation`,
 `style`, `entities`, `css`), `outlineText`, `images` (`embed`, or `link`: embedded images are written next to the
 SVG, or returned as `linked`), `objectIds` (`layerNames`, `minimal`, `unique`), `decimals` (1–7), `minify`,
-`responsive`, `units` (`px`, `pt`, `mm`, `cm` or `in`: overrides the document unit for `width` and `height`; omit to retain the document unit, explicit null is rejected; `px` means bare numbers, the `viewBox` stays in points; ignored with `responsive`), `useArtboards`, `range: "all"` (one SVG per artboard, listed in `files`, each holding only the art over its artboard), `preserveEditing` (the SVG
+`responsive`, `units` (`px`, `pt`, `mm`, `cm` or `in`: overrides the document unit for `width` and `height`; omit to retain the document unit, where a document in points writes bare numbers unless it was opened from an SVG whose root `width` is in `pt` (native saves keep this; with Preserve Editing, a point-sized root also sets this default, and a responsive root retains the stored default); explicit null is rejected; `px` means bare numbers, the `viewBox` stays in points; ignored with `responsive`), `useArtboards`, `range: "all"` (one SVG per artboard, listed in `files`, each holding only the art over its artboard), `preserveEditing` (the SVG
 reopens as the full document), `metadata` and `fewerTspans` (one `<tspan>` per line of type). Unknown keys inside `svg` are rejected; `run_command document.formats`
 lists every option with its default. If `decimals` would round a positive dimension to zero, root `width`/`height` values in unitless or px form and `viewBox` sizes use enough digits to stay positive, with scientific notation when more than 14 decimal places are needed. `encoding` is `utf8`, `utf16` (big-endian after a byte order mark) or `latin1`
 (ISO 8859-1, other characters as `&#x…;` references); `document.serialize` still answers `text`, plus `dataBase64`
@@ -9231,7 +9231,7 @@ and `layerRows`, the rows highlighted in the panel.
   control or `ui.dialog.set`; Cmd/Ctrl+Alt+L runs `ui.newLayer` for a new layer; in isolation mode `ui.newLayer` for a
   layer that would be outside the isolated art is an error, OK in the dialog checks again and returns the same error,
   and the Layers panel's New Layer and New Sublayer are off then), `ui.layersPanelOptions` opens Panel Options (`ui.layersPanelOptions`:
-  layersOnly, locateSelected, rowSize small|medium|large|other, otherSize, thumbLayers, thumbGroups, thumbObjects), and
+  layersOnly, locateSelected, rowSize small|medium|large|other, otherSize (12 to 100 pt, at least the theme's label height), thumbLayers, thumbGroups, thumbObjects), and
   `ui.layersExpand {ids?, open?}` opens or closes rows as their triangles do (Alt-click: everything inside).
   With `locateSelected` on (Locate Selected Objects, off by default), when the last selected object changes on the canvas
   or by a command, the panel opens the layers and groups around it and scrolls to its row, as after `layer.locate`, but
@@ -12370,6 +12370,12 @@ and Align New Objects to Pixel Grid still apply. The profile's art, layers and a
 starts with one empty layer. The grid comes from Preferences › Guides & Grid, as it does for every document. When the
 preset's color mode differs from the profile's, the profile's colors are converted as `file.documentColorMode`
 converts them.
+
+The shipped Film & Video profile starts its documents with View › Show Transparency Grid on
+(`view.transparencyGrid`), as the profile that has transparency grid options
+([reference guide, page 68](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=68)).
+The other shipped profiles, and a document made with `profile: null`, start with it off. An edited profile's own
+setting applies to its documents.
 
 A profile also sets the default fill and stroke of its documents (VectorCraft's own rule). When the profile's Default
 Graphic Style differs from the shipped one (white fill, 1 pt black stroke, with the shipped colors converted to the
@@ -15897,6 +15903,25 @@ In the app, Edit › Edit Custom Dictionary… (`text.spelling.dictionary` with 
 the words, with an Entry field and Add, Delete and Change; Done runs `text.spelling.editDictionary {remove, add}` for
 the words that differ, which deletes and adds them and saves once, all or none (a save that fails keeps none of them),
 and Cancel changes nothing.
+
+Import… merges a plain UTF-8 word list into the dialog's draft; Done accepts it and
+Cancel discards it. Export… writes the current draft without accepting its changes.
+These file-transfer actions are VectorCraft extensions requested in #4936, separate
+from the documented Illustrator Add, Delete and Change actions.
+
+`text.spelling.importDictionary {path? | data? | dataBase64?, preview?}` takes exactly
+one source. Each nonblank line must contain one valid custom word. A leading UTF-8
+BOM and CRLF line endings are accepted; words are normalized and deduplicated.
+An invalid line rejects the whole import. `preview: true` returns `{words}` without
+changing the dictionary; otherwise the command merges and saves once and returns
+`{words, added}`. Input is limited to 1,000,000 bytes and 10,000 nonblank lines.
+
+`text.spelling.exportDictionary {words?}` returns `{data}` containing sorted UTF-8
+words, one per line. Without `words`, it exports the saved dictionary. Giving a
+word list exports a draft without changing the dictionary. Exports are limited to
+10,000 words and 1,000,000 bytes; oversized lists report an error rather than
+silently omitting words. The dialog also rejects imports that would exceed these
+limits when combined with its existing draft.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.spelling.addWord","params":{"word":"VectorCraft"}}}
