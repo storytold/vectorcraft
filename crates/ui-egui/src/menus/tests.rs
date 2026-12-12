@@ -817,6 +817,77 @@ fn names_in_menus_are_not_interface_labels() {
     }
 }
 
+/// Effect menu rows follow the same target as effect application, including layer targeting.
+#[test]
+fn effect_menu_follows_the_appearance_target() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.last_effect = Some(("blur.gaussian".into(), json!({})));
+
+    let states = |app: &VectorcraftApp| {
+        let rows = menu_entries(app);
+        let is_on = |command, effect: Option<&str>| {
+            rows.iter()
+                .find(|row| row.command.as_deref() == Some(command) && effect.is_none_or(|id| row.params["effect"] == id))
+                .expect("a top-level Effect menu entry")
+                .enabled
+        };
+        [
+            is_on("effect.apply", Some("addon.color.invert")),
+            is_on("effect.dialog", Some("blur.gaussian")),
+            is_on("effect.applyLast", None),
+            is_on("effect.last", None),
+        ]
+    };
+    assert_eq!(states(&app), [false; 4], "an empty selection has no effect target");
+
+    let layer = app.run("layer.new", json!({"name": "Empty target"})).unwrap()["id"].clone();
+    app.run("layer.target", json!({"id": layer})).unwrap();
+    assert!(app.session.doc().unwrap().selection.objects.is_empty(), "the target is a layer without selected objects");
+    assert_eq!(states(&app), [true; 4], "targeting a layer makes the effects available");
+
+    let art = app.run("shape.rectangle", json!({"x": 12, "y": 15, "width": 40, "height": 25})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [art]})).unwrap();
+    assert_eq!(states(&app), [true; 4], "ordinary artwork can take effects");
+}
+
+/// A layer target cannot supply Map Art surfaces, from either an effect row or Last Effect.
+#[test]
+fn map_art_dialogs_require_selected_artwork() {
+    for effect in [vectorcraft_effects::CLASSIC_EXTRUDE, vectorcraft_effects::CLASSIC_REVOLVE] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+        app.last_effect = Some((effect.into(), json!({})));
+        let dialog_on = |app: &VectorcraftApp| {
+            menu_entries(app).iter().find(|row| row.command.as_deref() == Some("effect.dialog") && row.params["effect"] == effect).unwrap().enabled
+        };
+        assert!(!dialog_on(&app), "no document supplies surfaces");
+        assert!(!enabled(&app, "effect.last"));
+        let error = app.run("effect.last", json!({})).unwrap_err();
+        assert!(error.contains("Select artwork"), "a request without a document explains the missing artwork: {error}");
+
+        app.run("file.new", json!({})).unwrap();
+        let layer = app.run("layer.new", json!({"name": "Empty target"})).unwrap()["id"].clone();
+        app.run("layer.target", json!({"id": layer})).unwrap();
+        assert!(!dialog_on(&app), "a layer target has no selected surface source");
+        assert!(!enabled(&app, "effect.last"), "Last Effect opens the same dialog");
+        assert!(enabled(&app, "effect.applyLast"), "applying stored settings needs no surface controls");
+        for (command, params) in [("effect.dialog", json!({"effect": effect})), ("effect.last", json!({}))] {
+            let error = app.run(command, params).unwrap_err();
+            assert!(error.contains("Select artwork"), "direct requests explain the missing surface source: {error}");
+            assert!(app.three_d_dialog.is_none(), "a refused request opens no dialog");
+        }
+
+        let art = app.run("shape.rectangle", json!({"x": 12, "y": 15, "width": 40, "height": 25})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [art]})).unwrap();
+        assert!(dialog_on(&app), "selected artwork supplies surfaces");
+        assert!(enabled(&app, "effect.last"));
+        app.run("effect.dialog", json!({"effect": effect})).unwrap();
+        assert!(app.three_d_dialog.is_some());
+        app.run("effect.last", json!({})).unwrap();
+        assert!(app.three_d_dialog.is_some());
+    }
+}
+
 #[test]
 fn last_effect_dialog_and_view_toggles() {
     let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
