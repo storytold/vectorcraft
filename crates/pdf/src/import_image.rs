@@ -7,13 +7,14 @@
 //! ([`jpeg_with_icc`]), or, when its segments can't hold it, is stored as a CMYK TIFF carrying it.
 //! In a file with a PDF/X output intent of CMYK, a DeviceCMYK image keeps that intent's profile
 //! the same way ([`output_intent_cmyk`]), since the intent describes DeviceCMYK there.
-//! A mask (`/SMask`, `/Mask`) doesn't change that: the importer
+//! An ordinary mask (`/SMask`, `/Mask`) doesn't change that: the importer
 //! carries it as the image's opacity mask ([`has_mask`]). A DeviceN image of process plates only
 //! keeps them the same way, as a CMYK image ([`process_devicen`]). An image of one ink (a
 //! Separation, or a DeviceN of one colorant) keeps it: its tints are read as a grayscale image
 //! ([`tint_gray`]) that the ink colorizes. An Indexed image whose base is one of these spaces
 //! keeps its inks the same way, each pixel taking its palette entry ([`indexed_cmyk`],
-//! [`tint_gray`]). Named palettes are resolved in resource scope; Indexed draws with transfer
+//! [`tint_gray`]). Images with Matte soft masks use decoded colors and alpha instead
+//! ([`has_matte`]). Named palettes are resolved in resource scope; Indexed draws with transfer
 //! functions, nested interpretations or conflicting scopes use the interpreter instead. A gray or
 //! RGB JPEG is kept as it is ([`plain_jpeg`]), an ICC-based one carrying its color space's profile,
 //! and its mask, if any, becomes its opacity mask. A decoded
@@ -276,7 +277,7 @@ pub(crate) fn plain_jpeg(st: &Stream<'_>) -> Option<ImageBlob> {
     }
     // A soft mask with Matte holds colors premultiplied by its matte color, which only the
     // decoded image undoes.
-    if d.get::<Stream<'_>>(b"SMask").is_some_and(|m| m.dict().contains_key(b"Matte")) {
+    if has_matte(st) {
         return None;
     }
     // A ColorTransform parameter says how the samples are coded, which a JPEG file on its own
@@ -573,6 +574,11 @@ pub(crate) fn tint_gray(st: &Stream<'_>, cs: Option<&Object<'_>>, width: u32, he
         }
     }
     Ok(out)
+}
+
+/// Does the image's soft mask declare colors preblended against a matte color?
+pub(crate) fn has_matte(st: &Stream<'_>) -> bool {
+    st.dict().get::<Stream<'_>>(b"SMask").is_some_and(|m| m.dict().contains_key(b"Matte"))
 }
 
 /// Does the image carry its own transparency (a soft mask, a stencil mask or a colour key)?

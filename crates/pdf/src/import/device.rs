@@ -279,7 +279,9 @@ impl<'a> Device<'a> for Builder<'_> {
                     self.warn("an image has an unresolved or conflicting resource color space; its inks could not be preserved");
                 }
                 let indexed = crate::import_image::is_indexed(cs);
-                let preserve = !ambiguous && !(transfer && indexed);
+                // A Matte soft mask declares preblended image colors, including palette entries.
+                // Keep both colors and alpha on the decoded path instead of retaining those inks.
+                let preserve = !ambiguous && !crate::import_image::has_matte(st) && !(indexed && transfer);
                 let (w, h) = (r.width(), r.height());
                 // Drawn before: the image is there already, so its pixels aren't converted again.
                 if !transfer

@@ -2113,3 +2113,116 @@ fn indexed_missing_palette_definitions_warn_before_image_dispatch() {
         }
     }
 }
+
+/// Preblended Indexed palettes must use decoded colors, while ordinary soft masks keep inks.
+/// Repeated draws must retain both their alpha and their choice of decoded or native colors.
+#[test]
+fn indexed_matte_masks_decode_colors_but_ordinary_masks_keep_inks() {
+    let bases = [
+        ("/DeviceCMYK", "8000000000400000", "0 0 0 0"),
+        ("[/DeviceN [/Cyan /Magenta] /DeviceCMYK 7 0 R]", "80000040", "0 0"),
+        ("[/Separation /TestInk /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]", "4080", "0"),
+        ("[/DeviceN [/TestInk] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]", "4080", "0"),
+    ];
+    for (base, table, matte) in bases {
+        for named in [false, true] {
+            for mask in ["none", "ordinary", "matte"] {
+                let space = format!("[/Indexed {base} 1 <{table}>]");
+                let cs = if named { "/CS0" } else { &space };
+                let smask = if mask == "none" { "" } else { "/SMask 6 0 R" };
+                let matte = if mask == "matte" { format!("/Matte [{matte}]") } else { String::new() };
+                let images = [(format!("/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace {cs} {smask}"), vec![0, 1])];
+                let extra = [
+                    stream(
+                        &format!("/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray {matte}"),
+                        &[128, 128],
+                    ),
+                    stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", b"{ 0 0 }"),
+                ];
+                let content = "q 50 0 0 50 10 10 cm /Im0 Do Q q 50 0 0 50 70 10 cm /Im0 Do Q";
+                let report = import_with_report(
+                    &pdf_with_content(&images, &extra, "", &format!("/ColorSpace << /CS0 {space} >>"), content, ""),
+                    &ImportOptions::default(),
+                )
+                .unwrap();
+                let blobs = indexed_blobs(&report.document);
+                assert_eq!(blobs.len(), 2, "{base} named={named} mask={mask}: {:?}", report.warnings);
+                assert_eq!(blobs[0].bytes, blobs[1].bytes);
+                let mut colorized = vec![];
+                for layer in &report.document.layers {
+                    layer.walk(&mut |n| {
+                        if matches!(n.kind, NodeKind::Image(_)) {
+                            colorized.push(n.extras().colorize.is_some());
+                        }
+                    });
+                }
+                assert_eq!(colorized.len(), blobs.len());
+                if mask == "matte" {
+                    assert!(blobs.iter().all(|b| !b.is_cmyk()), "{base} named={named}");
+                    assert!(colorized.iter().all(|c| !c), "{base} named={named}");
+                    let rgba = craft_image_codecs::decode(&blobs[0].bytes).unwrap().to_rgba8();
+                    assert_eq!(rgba.len(), 8);
+                    assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 128), "{base}: {rgba:?}");
+                } else {
+                    assert!(blobs.iter().all(ImageBlob::is_cmyk) || colorized.iter().all(|c| *c), "{base} named={named} mask={mask}");
+                }
+            }
+        }
+    }
+}
+
+/// A Matte fallback whose samples cannot be decoded must report the skipped image.
+#[test]
+fn indexed_matte_images_with_unreadable_samples_warn_and_are_skipped() {
+    for base in ["/DeviceCMYK", "[/Separation /TestInk /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]"] {
+        let images = [(
+            format!("/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace [/Indexed {base} 1 <00000000FFFFFFFF>] /SMask 6 0 R /Filter /DCTDecode"),
+            b"invalid JPEG".to_vec(),
+        )];
+        let mask = stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Matte [0]", &[128, 128]);
+        let report = import_with_report(&pdf_with_images(&images, &[mask]), &ImportOptions::default()).unwrap();
+        assert!(indexed_blobs(&report.document).is_empty(), "{base}");
+        assert!(report.warnings.iter().any(|w| w == "an image could not be decoded and was skipped"), "{base}: {:?}", report.warnings);
+        assert!(!report.document.swatches.iter().any(|s| s.spot));
+    }
+}
+
+/// Direct process and single-ink samples can be preblended too; extracting only mask alpha
+/// must not retain those samples as native inks. Ordinary masks still preserve them.
+#[test]
+fn direct_matte_masks_decode_colors_but_ordinary_masks_keep_inks() {
+    for (space, samples, matte) in [
+        ("/DeviceCMYK", vec![128, 0, 0, 0, 0, 64, 0, 0], "0 0 0 0"),
+        ("[/DeviceN [/Cyan /Magenta] /DeviceCMYK 7 0 R]", vec![128, 0, 0, 64], "0 0"),
+        ("[/Separation /TestInk /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]", vec![64, 128], "0"),
+        ("[/DeviceN [/TestInk] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]", vec![64, 128], "0"),
+    ] {
+        for preblended in [false, true] {
+            let images = [(format!("/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace {space} /SMask 6 0 R"), samples.clone())];
+            let matte = if preblended { format!("/Matte [{matte}]") } else { String::new() };
+            let extra = [
+                stream(
+                    &format!("/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray {matte}"),
+                    &[128, 128],
+                ),
+                stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", b"{ 0 0 }"),
+            ];
+            let d = import(&pdf_with_images(&images, &extra)).unwrap();
+            let blobs = indexed_blobs(&d);
+            assert_eq!(blobs.len(), 1, "{space} matte={preblended}");
+            let mut colorized = false;
+            for layer in &d.layers {
+                layer.walk(&mut |n| colorized |= n.extras().colorize.is_some());
+            }
+            if preblended {
+                assert!(!blobs[0].is_cmyk(), "{space}");
+                assert!(!colorized, "{space}");
+                let rgba = craft_image_codecs::decode(&blobs[0].bytes).unwrap().to_rgba8();
+                assert_eq!(rgba.len(), 8);
+                assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 128), "{space}: {rgba:?}");
+            } else {
+                assert!(blobs[0].is_cmyk() || colorized, "{space}");
+            }
+        }
+    }
+}

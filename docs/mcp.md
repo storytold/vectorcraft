@@ -1940,7 +1940,8 @@ definition also gives a warning when the image cannot be drawn. Resource-named p
 scope. If the same image's name resolves differently between resource scopes on one page, its draws open in RGB
 with a warning. Different pages retain their own resolved palettes.
 Indexed images on a page with image transfer functions, and those interpreted in pattern cells, soft masks, or Type 3 glyph artwork,
-open in RGB so each draw keeps its transfer function. In a file with a CMYK
+open in RGB so each draw keeps its transfer function. Images whose soft mask declares `/Matte` also use
+the decoded path, leaving color unpreblending to the decoder. Ordinary masks still preserve supported inks. In a file with a CMYK
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
 `/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
