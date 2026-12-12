@@ -1046,6 +1046,32 @@ fn on_the_web_checked_installs_ask_one_at_a_time() {
     assert!(asks(&app).contains(second), "{}", asks(&app));
 }
 
+/// Plug-in files picked together in File › Open on the web are checked one at a time: the second
+/// file's check starts once the first one has been checked and installed (#11373).
+#[test]
+fn on_the_web_plugin_files_picked_together_are_checked_in_turn() {
+    let (mut app, fake) = web_app();
+    let module = |id: &str| wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), TRIANGLE)).unwrap();
+    let (first, second) = ("test.ui.web.pickedfirst", "test.ui.web.pickedsecond");
+    crate::opening::queue(&mut app, [("first.wasm".to_string(), Some(module(first))), ("second.wasm".to_string(), Some(module(second)))]);
+    assert_eq!(fake.started.borrow().len(), 1, "the second file waits while the first is checked");
+    assert_eq!(app.opening.queued.len(), 1);
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    assert!(registry::get(first).is_some());
+    crate::opening::poll(&mut app);
+    assert_eq!(fake.started.borrow().len(), 2, "the second file's check starts once the first installed");
+    fake.ready(1);
+    plugin_runs::poll(&mut app);
+    fake.serve(1);
+    plugin_runs::poll(&mut app);
+    assert!(registry::get(second).is_some());
+    registry::remove(first);
+    registry::remove(second);
+}
+
 /// A worker's inbox keeps its latest progress report and a few other messages; one more, a message
 /// the page can't read, or a worker of another protocol ends what it is doing.
 #[test]
