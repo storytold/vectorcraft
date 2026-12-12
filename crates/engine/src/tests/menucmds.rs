@@ -6183,8 +6183,8 @@ fn crop_image_trim_cuts_to_the_opaque_pixels_as_they_are() {
 }
 
 /// A crop on the pixel grid and a trim keep the samples as the file stores them (gray or color, 8
-/// or 16 bits), its ICC profile and its resolution; a crop resampled to a resolution keeps the
-/// profile and gray. Undo brings the image back.
+/// or 16 bits), its compatible ICC profile and its resolution; a pixel-grid crop resampled to a
+/// resolution keeps the compatible profile and gray. Undo brings the image back.
 #[test]
 fn crop_and_trim_keep_the_samples_depth_and_icc_profile() {
     use image::{DynamicImage, ImageEncoder as _, imageops::crop_imm};
@@ -6260,6 +6260,49 @@ fn crop_and_trim_keep_the_samples_depth_and_icc_profile() {
         let (cut, kept) = vectorcraft_doc::decode::decode_within(&bytes, crate::cmd::fileio::MAX_RASTER_ALLOC).unwrap().unwrap();
         assert_eq!((cut.width(), cut.height(), cut.color().has_color()), (5, 5, px.color().has_color()), "{what}, resampled");
         assert_eq!(kept.as_deref(), Some(icc.as_slice()), "{what}, resampled: the ICC profile");
+    }
+}
+
+/// Trimming an image without transparent borders changes nothing, and a fully transparent
+/// image is refused without an edit, for both sample depths and both alpha layouts.
+#[test]
+fn crop_image_trim_no_op_and_transparent_failure_keep_the_original() {
+    use image::DynamicImage as D;
+    let opaque = [
+        D::ImageLuma8(image::GrayImage::from_pixel(4, 3, image::Luma([9]))),
+        D::ImageLuma16(image::ImageBuffer::from_pixel(4, 3, image::Luma([0x1234]))),
+        D::ImageRgb8(image::RgbImage::from_pixel(4, 3, image::Rgb([9, 20, 30]))),
+        D::ImageRgb16(image::ImageBuffer::from_pixel(4, 3, image::Rgb([0x1234, 20, 30]))),
+    ];
+    let alpha = [0, 1].into_iter().flat_map(|a| {
+        [
+            D::ImageLumaA8(image::GrayAlphaImage::from_pixel(4, 3, image::LumaA([9, a]))),
+            D::ImageLumaA16(image::ImageBuffer::from_pixel(4, 3, image::LumaA([0x1234, u16::from(a)]))),
+            D::ImageRgba8(image::RgbaImage::from_pixel(4, 3, image::Rgba([9, 20, 30, a]))),
+            D::ImageRgba16(image::ImageBuffer::from_pixel(4, 3, image::Rgba([0x1234, 20, 30, u16::from(a)]))),
+        ]
+        .into_iter()
+        .map(move |px| (px, a == 0))
+    });
+    for (px, transparent) in opaque.into_iter().map(|px| (px, false)).chain(alpha) {
+        let mut png = Vec::new();
+        px.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "art.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let img = selected(&s)[0];
+        let original = node(&s, img);
+        let before = s.doc().unwrap().history.undo.len();
+        let result = s.execute("object.cropImage", &json!({"trim": true}));
+        if transparent {
+            assert!(result.unwrap_err().to_string().contains("the image is fully transparent"));
+        } else {
+            assert_eq!(result.unwrap()["trimmed"], false);
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), before);
+        let NodeKind::Image(im) = node(&s, img).kind else { panic!("an image") };
+        assert_eq!(node(&s, img), original);
+        assert_eq!(s.doc().unwrap().doc.images[&im.key].bytes.as_slice(), png.as_slice());
     }
 }
 

@@ -1668,7 +1668,7 @@ fn trim_image(s: &mut Session, id: NodeId, im: ImageObject) -> Result<Value> {
 }
 
 /// Crop Image's edit for a cut made from the image's own pixels: the cut takes the image's place,
-/// as a PNG of its samples with its ICC profile. Returns its size in pixels.
+/// as a PNG of its samples with a compatible ICC profile. Returns its size in pixels.
 fn put_pixels(s: &mut Session, id: NodeId, cut: Cut) -> Result<(u32, u32)> {
     let Cut { px, icc, ppi, xf } = cut;
     let png = fileio::samples_png(px, icc, ppi)?;
