@@ -412,7 +412,15 @@ pub(crate) fn offered(app: &mut VectorcraftApp) -> Option<Offer> {
     let mut offer = offer?;
     let on_artboards = app.session.tool_id() == "artboard";
     let blank = !on_artboards && blank_canvas(app);
-    offer.anchor = anchor(app, &view, on_artboards, blank);
+    let uid = app.session.active()?.uid;
+    // A live font preview restyles the selected text, so its bounds follow the hovered family and would drag the bar,
+    // and the font list open from it, along. The bar stays where it hung before the preview began.
+    let held = app.font_preview_owner.and_then(|_| app.canvas.task_bar_anchor.take()).filter(|(held_uid, _)| *held_uid == uid);
+    offer.anchor = match held {
+        Some((_, points)) => points,
+        None => anchor(app, &view, on_artboards, blank),
+    };
+    app.canvas.task_bar_anchor = (!offer.anchor.is_empty()).then(|| (uid, offer.anchor.clone()));
     (!offer.anchor.is_empty()).then_some(offer)
 }
 

@@ -633,3 +633,25 @@ fn show_samples_on_white_is_a_saved_preference_the_menus_follow() {
     let older: vectorcraft_engine::Prefs = serde_json::from_str("{}").unwrap();
     assert!(!older.font_samples_on_white, "preferences saved before it read as off");
 }
+
+/// The Contextual Task Bar hangs under the selection, and a live font preview changes the selected type's width: the
+/// bar, and the font list open from it, stay where they were while the preview shows, and follow the type again once it ends.
+#[test]
+fn the_task_bar_holds_its_place_while_a_font_previews() {
+    use crate::canvas::task_bar::offered;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    selected_inter(&mut app);
+    let view = app.view_mut().unwrap();
+    view.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    let before = offered(&mut app).expect("the bar hangs under the selected type").anchor;
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
+    let bounds = app.selection_bounds().unwrap();
+    assert_ne!(bounds.x1, before[1].x, "the preview resized the type");
+    assert_eq!(offered(&mut app).unwrap().anchor, before, "the bar stays under where the type was");
+    apply_preview(&mut app, owner(), Preview::Shows("Source Sans 3".into()), None);
+    assert_eq!(offered(&mut app).unwrap().anchor, before, "and through the next family's preview");
+    apply_preview(&mut app, owner(), Preview::Ended, None);
+    assert_eq!(offered(&mut app).unwrap().anchor, before, "the type is back as it was");
+    apply_family(&mut app, set("Inter", "Source Serif 4"), None);
+    assert_ne!(offered(&mut app).unwrap().anchor, before, "a pick moves the bar with the type");
+}

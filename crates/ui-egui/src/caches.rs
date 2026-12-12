@@ -133,6 +133,9 @@ pub struct CanvasCache {
     pub selection_box: Option<((u64, u64, vectorcraft_effects::preview::Measure), Option<vectorcraft_doc::OrientedBox>)>,
     /// [`VectorcraftApp::selection_bounds`] for (document uid, revision).
     pub selection_bounds: Option<((u64, u64), Option<craft_geom::Rect>)>,
+    /// Where the Contextual Task Bar hung on the last pass, with the document's uid: a live font preview holds it
+    /// there, as the preview changes the selection's bounds under the open list ([`canvas::task_bar::offered`]).
+    pub task_bar_anchor: Option<(u64, Vec<craft_geom::Point>)>,
     /// The selection's outlines, anchors and dots the canvas drew last ([`canvas::selection::SelectionMarks`]).
     pub(crate) selection_marks: Option<canvas::selection::SelectionMarks>,
     /// [`VectorcraftApp::content_bounds_of`] for (document uid, revision), one entry for each open document.
