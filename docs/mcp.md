@@ -820,6 +820,10 @@ Artboard Options also refuses to save a draft after its opening color context ch
 the previous mode selected, and
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does.
+Opened without `color`, OK with the color left as it opened keeps a solid fill or stroke with its swatch link, tint and
+color model. When every target already has that paint, OK adds no undo step. When the command targets differ,
+they all take that paint. A text target without a matching active Appearance row takes it on every run, as does a selected
+text part in a dynamic symbol instance.
 While the picker is open, it adds no dimming of its own over the canvas of the current window, so the live preview shows the picked color. Another open dialog, such as New Swatch, can still dim the canvas with its own scrim.
 The wheel scrolls and zooms the view, and a middle-button drag or a drag with Space held pans it; other presses on the
 canvas do not reach the tools or sample a color.
