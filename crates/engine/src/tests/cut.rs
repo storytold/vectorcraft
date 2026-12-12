@@ -229,6 +229,38 @@ fn mirror_cut_closes_an_open_half() {
     assert!(near(bounds(&s, p), Rect::new(0.0, 0.0, 100.0, 100.0)));
 }
 
+/// Line Cut across a clip group whose clipping path is a compound path keeps every piece of the
+/// compound path in the clipping path, so the art each piece clips stays visible.
+#[test]
+fn line_cut_keeps_a_compound_clipping_path_whole() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 300.0, 300.0);
+    s.execute("paint.setFill", &json!({"ids": [art.0], "color": "#0000ff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [art.0], "none": true})).unwrap();
+    let left = rect(&mut s, 50.0, 50.0, 90.0, 200.0);
+    let right = rect(&mut s, 160.0, 50.0, 90.0, 200.0);
+    select(&mut s, &[left, right]);
+    let mask = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    select(&mut s, &[art, mask]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    select(&mut s, &[group]);
+    let before = undo_depth(&s);
+    s.execute("path.lineCut", &json!({"from": [0, 150], "to": [300, 150]})).unwrap();
+    assert_eq!(undo_depth(&s), before + 1);
+    let doc = &s.doc().unwrap().doc;
+    let children: Vec<NodeId> = doc.node(group).unwrap().children().unwrap().iter().map(|n| n.id).collect();
+    assert_eq!(children.len(), 3, "the mask and the two pieces of the art: {children:?}");
+    assert_eq!(children[0], mask, "the compound path stays the clipping path");
+    assert!(matches!(&doc.node(mask).unwrap().kind, NodeKind::Compound { children, .. } if children.len() == 4), "every piece stays in the mask");
+    let image = vectorcraft_render::Renderer::new().render(doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default());
+    for (x, y) in [(100, 100), (100, 200), (200, 100), (200, 200)] {
+        assert_eq!(image.pixel(x, y), [0, 0, 255, 255], "clipped art shows at ({x}, {y})");
+    }
+    for (x, y) in [(150, 100), (20, 20), (280, 280)] {
+        assert_eq!(image.pixel(x, y)[3], 0, "nothing shows outside the mask at ({x}, {y})");
+    }
+}
+
 #[test]
 fn cut_commands_need_paths() {
     let mut s = session();

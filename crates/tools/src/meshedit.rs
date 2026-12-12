@@ -303,7 +303,12 @@ impl MeshEdit {
         self.focus = self.focus.filter(|f| self.picked.contains(f));
         let mut meshes: Vec<NodeId> = inside.iter().map(|(id, _)| *id).collect();
         meshes.dedup();
-        meshes.into_iter().map(|id| (id, self.picked.range((id, 0)..=(id, usize::MAX)).next().is_some())).collect()
+        meshes.into_iter().map(|id| (id, self.picks(id))).collect()
+    }
+
+    /// Are any points of mesh `id` picked?
+    pub fn picks(&self, id: NodeId) -> bool {
+        self.picked.range((id, 0)..=(id, usize::MAX)).next().is_some()
     }
 
     /// An arrow key's nudge of the picked points of the meshes `shown` accepts
@@ -663,6 +668,50 @@ mod tests {
         let out = t.pointer(&c, &PointerEvent::new(PointerKind::Down, 125.0, 125.0));
         assert_eq!(out, vec![Action::Exec("select.set".into(), json!({"ids": [m.0]})), Action::Begin("Move Mesh Points".into())]);
         assert_eq!(picked(&t), set(&[(100.0, 100.0), (150.0, 100.0), (100.0, 150.0), (150.0, 150.0)]));
+    }
+
+    /// Direct Selection's Shift-marquee that picks the first points of a mesh inside a selected
+    /// group adds the mesh to the selection instead of toggling it out of the group's, and one that
+    /// takes its last picked point away toggles it.
+    #[test]
+    fn a_shift_marquee_round_mesh_points_inside_a_selected_group_keeps_the_mesh_selected() {
+        let (mut d, m) = doc_with_mesh();
+        let mesh = d.node(m).cloned().unwrap();
+        d.remove(m).unwrap();
+        let (g, l) = (d.alloc_id(), d.layers[0].id);
+        d.insert(Some(l), 0, Node::group(g, vec![Arc::new(mesh)])).unwrap();
+        let p = paint();
+        let mut s = Selection::default();
+        s.set([g]);
+        let marquee = |t: &mut crate::direct::DirectSelectionTool, s: &Selection| {
+            let c = cx(&d, s, &p);
+            t.pointer(&c, &shift(PointerKind::Down, 90.0, 90.0));
+            t.pointer(&c, &shift(PointerKind::Drag, 110.0, 110.0));
+            t.pointer(&c, &shift(PointerKind::Up, 110.0, 110.0))
+        };
+        let many = |items: Value, mode: &str| Action::Exec("select.anchorsMany".into(), json!({"items": items, "mode": mode}));
+        let mut t = crate::direct::DirectSelectionTool::new(false);
+        let item = json!([{"id": m.0, "anchors": []}]);
+        assert_eq!(marquee(&mut t, &s), [many(json!([]), "toggle"), many(item.clone(), "add")]);
+        assert_eq!(picked(&t).len(), 1);
+        // The Lasso's Alt-drag round points that are not picked leaves the mesh selected, and one
+        // round its last picked point deselects it.
+        let mut lasso = crate::xform::LassoTool::default();
+        let subtract = |t: &mut crate::xform::LassoTool| {
+            let c = cx(&d, &s, &p);
+            let alt = |kind, x, y| PointerEvent::new(kind, x, y).with_mods(Mods { alt: true, ..Mods::default() });
+            t.pointer(&c, &alt(PointerKind::Down, 90.0, 90.0));
+            t.pointer(&c, &alt(PointerKind::Drag, 130.0, 90.0));
+            t.pointer(&c, &alt(PointerKind::Drag, 90.0, 130.0));
+            t.pointer(&c, &alt(PointerKind::Up, 90.0, 130.0))
+        };
+        assert_eq!(subtract(&mut lasso), [many(json!([]), "subtract")]);
+        lasso.set_option("meshPoints", &t.options()["meshPoints"]);
+        assert_eq!(subtract(&mut lasso), [many(item.clone(), "subtract")]);
+        let mut both = s.clone();
+        both.add(m);
+        assert_eq!(marquee(&mut t, &both), [many(item, "toggle")]);
+        assert!(picked(&t).is_empty());
     }
 
     /// The tools that pick mesh points pick again the points a `meshPoints` option lists (those the
