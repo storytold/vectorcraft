@@ -45,7 +45,8 @@ use std::collections::HashMap;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, selected_hidden_at};
-use vectorcraft_doc::{NodeId, OrientedBox};
+use vectorcraft_doc::objects_on_path::is_objects_on_path;
+use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -59,6 +60,25 @@ use crate::rulerguide::GuideEdit;
 use crate::sidewidget::{self, SideDrag};
 use crate::typewidget;
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, Tool, ToolContext, ToolKey, json_ids};
+
+/// Whether a selected container can give way to its members when a member is deselected.
+pub fn opens_for_deselection(n: &Node) -> bool {
+    match n.kind {
+        NodeKind::Group { .. } => {
+            let extras = n.extras();
+            !is_objects_on_path(n)
+                && !crate::builder::is_live_paint(n)
+                && !n.is_compound_shape()
+                && extras.graph.is_none()
+                && extras.dimension.is_none()
+                && extras.flare.is_none()
+                && extras.trace.is_none()
+                && extras.generated.is_none()
+        }
+        NodeKind::Compound { .. } => true,
+        _ => false,
+    }
+}
 
 /// The release of the widget drag `d`: released away from the last press or drag (`away`), it is
 /// dragged there first (`drag`); then it ends (`finish`).
