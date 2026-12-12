@@ -41,19 +41,44 @@ impl eframe::App for App {
         }
         let _timed = BEACON.enter_timed(Stage::Input);
         self.frame_start = Some(std::time::Instant::now());
+        // Hidden windows run logic without a UI pass, so track caption focus on the input path too.
+        super::window_frame::caption_layout_input(ctx, raw);
         // winit gives the window its caption back when it changes the window's flags (maximize,
         // restore, …): take it off again before the frame is laid out (#1758).
         if let Some(window_frame) = self.window_frame.as_mut() {
             window_frame(super::window_frame::main_window_fullscreen(raw));
         }
-        // The keypad digits of Alt + keypad codes leave the frame (#5108).
-        #[cfg(windows)]
-        super::windows_alt_codes::raw_input_hook(ctx, raw);
-        // Symbol-font characters a keyboard tool typed (NHM Writer legacy Tamil).
-        #[cfg(windows)]
-        super::windows_symbol_chars::raw_input_hook(raw);
+        #[cfg(not(windows))]
         self.app.raw_input(ctx, raw);
+        #[cfg(windows)]
+        {
+            use super::host_services::CLIPBOARD_KEYS;
+            use super::windows_clipboard::{remove_key_receipts, rewrite_text_with_key_receipts};
+
+            let mut receipts = CLIPBOARD_KEYS.with_borrow_mut(|keys| keys.take_native(raw.viewport_id));
+            let mut removed = Vec::new();
+            super::windows_alt_codes::raw_input_hook(ctx, raw, |index| removed.push(index));
+            remove_key_receipts(&mut receipts, &removed);
+            rewrite_text_with_key_receipts(raw, &mut receipts, super::windows_symbol_chars::raw_input_hook);
+            removed.clear();
+            self.app.raw_input_with_removed_keys(ctx, raw, |index| removed.push(index));
+            remove_key_receipts(&mut receipts, &removed);
+            CLIPBOARD_KEYS.with_borrow_mut(|keys| keys.set_native(raw.viewport_id, receipts));
+        }
         file_access::unconfined(|| embed::before_input(ctx, |out| self.app.frame_input(out)));
+        #[cfg(windows)]
+        {
+            vectorcraft_ui_egui::sysclip::clear_shortcut_offers(ctx);
+            if let Some(error) = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.cut_error"))) {
+                self.app.status(vectorcraft_ui_egui::i18n::fmt(
+                    vectorcraft_ui_egui::i18n::t("Couldn't cut to the clipboard: {error}"),
+                    &[("error", &error)],
+                ));
+            }
+            if let Some(error) = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))) {
+                self.app.status(format!("Couldn't paste from the clipboard: {error}"));
+            }
+        }
         BEACON.enter(Stage::Idle);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -73,7 +98,10 @@ impl eframe::App for App {
         file_access::unconfined(|| self.app.ui(ui));
         // Preferences are written when confirmed, not only at exit: a session ended any other way
         // (the system shutting down, the process ended or crashing) used to lose them (#1747).
-        file_access::unconfined(|| save_tick(&mut self.app, &self.settings, std::time::Instant::now()));
+        let now = std::time::Instant::now();
+        if let Some(due) = file_access::unconfined(|| save_tick(&mut self.app, &self.settings, &mut self.unsaved, now)) {
+            ui.ctx().request_repaint_after(due.saturating_duration_since(now));
+        }
         // The native dialogs the app asked for in this frame show now, over the window, in the
         // interface language.
         let lang = vectorcraft_ui_egui::i18n::current();
@@ -109,7 +137,7 @@ impl App {
         // of a stall the interface came back from is removed.
         let log_dir = super::prefs::log_dir().filter(|_| super::prefs::prefs_enabled());
         super::hang_watch::closing(log_dir.as_deref(), &super::hang_watch::CLOSING, &BEACON);
-        file_access::unconfined(|| flush(&self.app, &self.settings));
+        file_access::unconfined(|| flush(&self.app, &self.settings, &mut self.unsaved));
         // A ready update installs once the process has exited. The macOS exit below skips
         // dropping the app, so the helper is started here.
         self.app.start_pending_update();

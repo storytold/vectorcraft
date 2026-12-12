@@ -89,7 +89,9 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
         if let Some(grid) = grid_of(n) {
             inside.extend(grid.points.iter().enumerate().filter(|(_, q)| point_in_polygon(poly, q.p)).map(|(i, _)| (n.id, i)));
         }
-        if let NodeKind::Path { path, .. } = &n.kind {
+        if let NodeKind::Path { path, guide, .. } = &n.kind
+            && (cx.guides || !*guide)
+        {
             let v: BTreeSet<AnchorRef> = path.anchors().filter(|(_, _, a)| point_in_polygon(poly, a.p)).map(|(s, i, _)| (s, i)).collect();
             if !v.is_empty() {
                 hits.push((n.id, v));
@@ -101,8 +103,11 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     // The mesh points inside the loop are picked, and their meshes selected whole;
     // Alt deselects a mesh only when it loses its last picked point.
     inside.retain(|(id, _)| editable(*id) && cx.doc.is_visible(*id));
+    // A mesh selected only through a group around it stays selected when none of its points was
+    // picked: the loop takes nothing of it away.
+    let kept: BTreeSet<NodeId> = inside.iter().map(|(id, _)| *id).filter(|id| sub && !cx.selection.contains(*id) && !mesh.picks(*id)).collect();
     for (id, any) in mesh.lasso(&inside, add, sub) {
-        if any != sub {
+        if any != sub && !kept.contains(&id) {
             hits.push((id, BTreeSet::new()));
         }
     }
@@ -265,6 +270,27 @@ mod tests {
         assert_eq!(v["items"][0]["anchors"].as_array().unwrap().len(), 1);
         assert_eq!(v["mode"], "set");
         assert!(point_in_polygon(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], Point::new(2.0, 2.0)));
+    }
+
+    #[test]
+    fn lasso_picks_guide_anchors_only_when_guides_are_pickable() {
+        let (mut d, id) = doc_with_rect();
+        let NodeKind::Path { guide, .. } = &mut d.node_mut(id).unwrap().kind else { panic!() };
+        *guide = true;
+        let (s, p) = (Selection::default(), paint());
+        let mut cx = cx(&d, &s, &p);
+        let poly = [Point::new(80.0, 80.0), Point::new(140.0, 80.0), Point::new(80.0, 140.0)];
+
+        for guides in [false, true] {
+            cx.guides = guides;
+            let Action::Exec(_, params) = lasso_select(&cx, &mut MeshEdit::default(), &poly, false, true) else { panic!() };
+            let items = params["items"].as_array().unwrap();
+            assert_eq!(items.len(), usize::from(guides));
+            if guides {
+                assert_eq!(items[0]["id"], id.0);
+                assert_eq!(items[0]["anchors"].as_array().unwrap().len(), 1);
+            }
+        }
     }
 
     /// A Lasso loop round a corner of a path warped by a mesh envelope still selects the path's

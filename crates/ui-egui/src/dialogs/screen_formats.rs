@@ -30,7 +30,7 @@ use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
 
-use super::export_for_screens::{drop_unread_screen_settings, editable_row, folders};
+use super::export_for_screens::{NAMING_KEYS, drop_unread_screen_settings, editable_row, folders};
 use super::{form, png_options, svg_options};
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
@@ -252,10 +252,9 @@ pub(crate) fn preset_set(presets: &[Value], fields: &mut Map<String, Value>) -> 
     let name = text(fields, "exportPreset").to_string();
     let preset = presets.iter().find(|p| p["name"] == name.as_str()).cloned();
     match preset {
-        Some(preset) => {
-            apply_preset(fields, &preset);
-            Ok(())
-        }
+        Some(preset) => apply_preset(fields, &preset).inspect_err(|_| {
+            fields.insert("exportPreset".into(), json!(""));
+        }),
         None => {
             fields.insert("exportPreset".into(), json!(""));
             if name.is_empty() { Ok(()) } else { Err(format!("no export preset `{name}` (see document.exportPresets.list)")) }
@@ -267,10 +266,7 @@ pub(crate) fn preset_set(presets: &[Value], fields: &mut Map<String, Value>) -> 
 /// preset's keys that the dialog does not show (a file name pattern, Full Document, a folder).
 pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Value>, pick: PresetPick) {
     let done = match pick {
-        PresetPick::Apply(preset) => {
-            apply_preset(fields, &preset);
-            Ok(())
-        }
+        PresetPick::Apply(preset) => apply_preset(fields, &preset),
         // The name as saved (trimmed and capped).
         PresetPick::Save(name) => {
             let applied = text(fields, "exportPreset");
@@ -286,6 +282,13 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
             settings.insert("formats".into(), fields.get("formats").cloned().unwrap_or(json!([])));
             settings.insert("settings".into(), fields.get("settings").cloned().unwrap_or(json!({})));
             settings.insert("prefix".into(), json!(text(fields, "prefix")));
+            if fields.contains_key("name") {
+                for key in NAMING_KEYS {
+                    if let Some(value) = fields.get(key) {
+                        settings.insert(key.into(), value.clone());
+                    }
+                }
+            }
             settings.insert("folders".into(), json!(folders(fields)));
             for key in ["includeBleed", "includeArtboardFill"] {
                 settings.insert(key.into(), json!(flag(fields, key)));
@@ -309,10 +312,17 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
 }
 
 /// Set the dialog's `fields` to format preset `preset` (`{name, settings}`): its rows (or the mobile
-/// or density rows it names), their settings, the prefix and the sub-folders; what it doesn't name
-/// keeps the dialog's value.
-pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) {
+/// or density rows it names), their settings, the prefix and the sub-folders. A preset that
+/// replaces the filename pattern also supplies its naming defaults.
+pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> Result<(), String> {
     let st = &preset["settings"];
+    let mut naming = Map::from_iter(NAMING_KEYS.into_iter().filter_map(|key| st.get(key).map(|value| (key.into(), value.clone()))));
+    if naming.get("name").is_some_and(Value::is_null) {
+        naming.insert("name".into(), json!(""));
+    }
+    if fields.contains_key("name") {
+        fileio::validate_screen_naming(&Value::Object(naming.clone())).map_err(|error| error.to_string())?;
+    }
     if let Some(rows) = st["formats"].as_array() {
         fields.insert("formats".into(), json!(rows.iter().filter(|r| r.is_object()).map(editable_row).collect::<Vec<_>>()));
         fields.insert("preset".into(), json!(""));
@@ -345,12 +355,21 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) {
     if let Some(prefix) = st["prefix"].as_str() {
         fields.insert("prefix".into(), json!(prefix));
     }
+    if fields.contains_key("name") {
+        if naming.contains_key("name") {
+            for key in NAMING_KEYS {
+                fields.remove(key);
+            }
+        }
+        fields.extend(naming);
+    }
     for key in ["includeBleed", "includeArtboardFill"] {
         if let Some(b) = st[key].as_bool() {
             fields.insert(key.into(), json!(b));
         }
     }
     fields.insert("exportPreset".into(), json!(preset["name"]));
+    Ok(())
 }
 
 /// The dialog's format presets menu, drawn in the Formats row over the dialog's fields.

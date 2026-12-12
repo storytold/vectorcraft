@@ -48,6 +48,8 @@ pub struct RenderOptions {
     pub dim_templates: bool,
     /// Soft proof / separations preview (see [`proof`]).
     pub proof: Option<proof::ProofSetup>,
+    /// Show the actual ink color when one plate is visible in Separations Preview.
+    pub color_single_plate: bool,
     /// Overprint Preview (see [`proof`] for what overprints).
     pub overprint_preview: bool,
     /// Trim View: clip the artwork to the artboards (nothing on the pasteboard is drawn).
@@ -143,6 +145,10 @@ pub struct RenderOptions {
     /// Dashed strokes draw as solid lines, without their dashes (the Navigator's Draw Dashed Lines
     /// as Solid Lines). Off, they draw their dashes.
     pub solid_dashes: bool,
+    /// Raster effect images of one object that [`crate::casts_alone`] accepts: only the drop shadows
+    /// and outer glows it paints below all its art draw (its own, and those of its lowest fill or
+    /// stroke that paints), and the art does not. Off, everything draws.
+    pub shadows_only: bool,
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -203,6 +209,7 @@ impl Default for RenderOptions {
             hidden: HashSet::new(),
             dim_templates: true,
             proof: None,
+            color_single_plate: false,
             overprint_preview: false,
             trim: false,
             skip_templates: false,
@@ -230,6 +237,7 @@ impl Default for RenderOptions {
             three_d_draft: false,
             rich_black: false,
             solid_dashes: false,
+            shadows_only: false,
         }
     }
 }
