@@ -28,6 +28,10 @@ pub(super) fn app(dir: &std::path::Path, web: bool) -> (VectorcraftApp, Log) {
         }));
     }
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.services.write_new = Some(crate::testing::new_file_writer());
+    }
     // The files go to disk, where the tests read them back.
     app.services.write = Some(Box::new(|path: &str, bytes: &[u8]| std::fs::write(path, bytes).map_err(|e| e.to_string())));
     let dir = dir.to_path_buf();
@@ -1066,6 +1070,7 @@ fn a_picked_page_appearing_during_confirmation_is_checked() {
             if outcome == "fail" {
                 std::fs::remove_file(&page).unwrap();
                 std::fs::create_dir(&page).unwrap();
+                app.services.write = Some(Box::new(|_, _| Err("page write refused".into())));
             }
             crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
         }
@@ -1077,8 +1082,83 @@ fn a_picked_page_appearing_during_confirmation_is_checked() {
             if outcome == "cancel" {
                 assert_eq!(std::fs::read(&page).unwrap(), b"late page");
             } else {
-                assert!(!app.ui.status.is_empty(), "a refused page write reports its error");
+                assert!(app.ui.status.contains("page write refused"), "{}", app.ui.status);
             }
+        }
+    }
+}
+
+/// A companion arriving during commit pauses without replacing it or rewriting the page on OK.
+#[test]
+fn web_exports_resume_the_retained_companion_after_a_commit_collision() {
+    for outcome in ["accept", "cancel", "fail"] {
+        let dir = vectorcraft_testkit::TempDir::new("web-commit-collision");
+        let (mut app, _) = app(&dir, false);
+        let page = dir.join("page.html");
+        let image = dir.join("images/page.gif");
+        app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+        let create = app.services.write_new.clone().unwrap();
+        app.services.write_new = Some(Arc::new(move |path, bytes| {
+            if path.ends_with("page.gif") {
+                std::fs::write(path, b"late image").map_err(|e| e.to_string())?;
+                return Ok(false);
+            }
+            create(path, bytes)
+        }));
+        let r = app.run("file.saveForWeb", json!({"path": page, "output": "html", "format": "gif"})).unwrap();
+        assert_eq!(r["pending"], "replaceFiles");
+        assert!(std::fs::read_to_string(&page).unwrap().contains("images/page.gif"));
+        assert_eq!(std::fs::read(&image).unwrap(), b"late image");
+        std::fs::write(&page, b"completed page changed").unwrap();
+        app.run("edit.clear", json!({})).unwrap();
+        if outcome == "fail" {
+            app.services.write = Some(Box::new(|_, _| Err("companion write refused".into())));
+        }
+        crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
+        assert_eq!(std::fs::read(&page).unwrap(), b"completed page changed");
+        if outcome == "accept" {
+            assert!(std::fs::read(&image).unwrap().starts_with(b"GIF89a"));
+        } else {
+            assert_eq!(std::fs::read(&image).unwrap(), b"late image");
+            if outcome == "fail" {
+                assert!(app.ui.status.contains("companion write refused"));
+            }
+        }
+    }
+}
+
+/// Only a native save-panel answer exempts the selected page; setting path alone grants no approval.
+#[test]
+fn the_hosted_web_dialog_keeps_only_native_panel_approval() {
+    for (picked, fails) in [(false, false), (true, false), (true, true)] {
+        let dir = vectorcraft_testkit::TempDir::new("web-hosted-approval");
+        let (mut app, _) = app(&dir, false);
+        let page = dir.join("Untitled-1.html");
+        std::fs::write(&page, b"old page").unwrap();
+        let selected = page.clone();
+        save_panel(&mut app, move |_| Some(selected.to_string_lossy().into_owned()));
+        app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "html", json!(true));
+        if !picked {
+            set(&mut app, "path", json!(page));
+        }
+        if fails {
+            app.services.write = Some(Box::new(|_, _| Err("native page write refused".into())));
+        }
+        save(&mut app);
+        if fails {
+            assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
+            assert_eq!(std::fs::read(&page).unwrap(), b"old page");
+            assert!(app.ui.status.contains("native page write refused"), "{}", app.ui.status);
+        } else if picked {
+            assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
+            assert!(std::fs::read_to_string(&page).unwrap().contains("images/Untitled-1.gif"));
+        } else {
+            assert_eq!(std::fs::read(&page).unwrap(), b"old page");
+            assert!(crate::dialogs::confirm::open_replace_files(&app).unwrap().iter().map(std::path::Path::new).eq([page.as_path()]));
+            crate::tests::picks::answer_replace(&mut app, false);
+            assert_eq!(std::fs::read(&page).unwrap(), b"old page");
         }
     }
 }

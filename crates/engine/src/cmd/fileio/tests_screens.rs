@@ -1652,3 +1652,43 @@ fn collision_bearing_prepared_exports_keep_settings_until_success() {
         }
     }
 }
+
+/// An unapproved destination appearing after preflight survives synchronous encoding.
+#[test]
+fn checked_synchronous_exports_preserve_files_created_after_preflight() {
+    for mode in ["late", "approved", "unchecked", "failure"] {
+        let dir = vectorcraft_testkit::TempDir::new("screens-sync-check");
+        let target = dir.join("Artboard-1.svg");
+        let mut s = session(1);
+        if mode != "unchecked" {
+            let late = target.clone();
+            let first = std::sync::atomic::AtomicBool::new(true);
+            s.replace_check = Some(std::sync::Arc::new(move |_| {
+                if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    if mode == "failure" {
+                        std::fs::create_dir(&late).unwrap();
+                    } else {
+                        std::fs::write(&late, b"late artwork").unwrap();
+                    }
+                    return false;
+                }
+                mode == "late"
+            }));
+        } else {
+            std::fs::write(&target, b"late artwork").unwrap();
+        }
+        let r = s.execute("document.exportForScreens", &json!({"folder": dir.to_str().unwrap(), "formats": [{"format": "svg"}]}));
+        match mode {
+            "late" => {
+                assert_eq!(r.unwrap()["replaces"], json!([target]));
+                assert_eq!(std::fs::read(&target).unwrap(), b"late artwork");
+                assert!(s.doc().unwrap().doc.export_settings.is_empty());
+            }
+            "failure" => {
+                assert!(r.unwrap_err().to_string().contains("Artboard-1.svg"));
+                assert!(target.is_dir());
+            }
+            _ => assert!(std::fs::read_to_string(&target).unwrap().contains("<svg")),
+        }
+    }
+}

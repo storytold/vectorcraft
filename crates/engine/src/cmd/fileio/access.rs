@@ -371,6 +371,38 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
 }
 
+/// Commit an engine export with replacement checks. A name taken during encoding is returned
+/// to the caller for confirmation; an approved existing destination may be replaced.
+pub(crate) fn write_export_file(path: &str, bytes: &[u8], check: Option<&super::ReplaceCheck>) -> Result<bool> {
+    let Some(check) = check else {
+        write_file(path, bytes)?;
+        return Ok(true);
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        may_write(path)?;
+        match write_new_file_with(path, |f| std::io::Write::write_all(f, bytes)) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if check(path) {
+                    return Ok(false);
+                }
+                write_file(path, bytes)?;
+                Ok(true)
+            }
+            Err(error) => Err(write_error(path, error)),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        if check(path) {
+            return Ok(false);
+        }
+        write_file(path, bytes)?;
+        Ok(true)
+    }
+}
+
 /// [`vectorcraft_format::write_atomic_with`] for `path`, which [`may_write`] allowed. While writes
 /// are checked ([`crate::file_access::writes_checked`]), the folder that receives the file is
 /// checked again as it is opened, and the file goes into that open folder

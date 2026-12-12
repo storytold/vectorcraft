@@ -12,7 +12,6 @@ use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, check_screen_settings, create_dir, export_crop, export_screens,
     image_maps, mesh_file_names, mesh_files, replaced, replaces_reply, safe_file_name, store_screen_settings, textures, with_screen_export_preset,
-    write_file,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -344,7 +343,9 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
                     return Ok(replaces_reply(&replaced));
                 }
                 create_dir(dir)?;
-                write_file(&path, &archive)?;
+                if !super::fileio::write_export_file(&path, &archive, s.replace_check.as_ref())? {
+                    return Ok(replaces_reply(&[path]));
+                }
                 Ok(json!({ "path": path, "bytes": archive.len(), "files": names }))
             }
             None => Ok(json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(&archive), "bytes": archive.len(), "files": names })),
@@ -359,7 +360,9 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
             }
             create_dir(dir)?;
             for (path, (_, bytes)) in paths.iter().zip(&files) {
-                write_file(path, bytes)?;
+                if !super::fileio::write_export_file(path, bytes, s.replace_check.as_ref())? {
+                    return Ok(replaces_reply(std::slice::from_ref(path)));
+                }
             }
             Ok(json!({ "files": paths }))
         }

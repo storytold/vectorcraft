@@ -2640,8 +2640,10 @@ the folder, and `file.saveForWeb` before it replaces output files other than the
 The reply is `{"pending": "replaceFiles"}`. A collision found before writing leaves every output untouched; a collision during the final writes preserves the colliding file and explains that Cancel skips only the remaining files (`replaceFiles` in
 [control-protocol.md](control-protocol.md)). The engine's `document.exportForScreens`, `assets.export`,
 `assets.export3D` and `document.exportForWeb` replace them without asking.
-The Asset Export panel rejects mesh and picture outputs that resolve to the same file before writing either.
+Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
 Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
+Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.
+CSS export rejects a stylesheet and companion image that resolve to the same destination.
 
 A saved PDF preset or Export for Screens preset that holds a key that is no longer read keeps loading. The Export for
 Screens dialog opens remembered settings and presets without such keys, and the Asset Export panel leaves them out of

@@ -632,12 +632,26 @@ impl Package {
     /// `folder/name`, making its folders first, or into the zip without a folder → the reply of
     /// `file.package`, with the read roots in force where it was prepared, on any thread.
     pub fn write(self, write: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-        self.scope.clone().run(|| collect_and_write(self, write))
+        self.write_with_destinations(write).map(|(reply, _)| reply)
+    }
+
+    /// Write with metadata for checking source-file protection again after a confirmation.
+    /// A caller staging the bytes can retain this metadata without retaining a second payload copy.
+    pub fn write_with_destinations(self, write: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<(Value, Option<PackageDestinations>)> {
+        self.scope.clone().run(|| {
+            let mut destinations = None;
+            let reply = collect_and_write(self, write, &mut destinations)?;
+            Ok((reply, destinations))
+        })
     }
 }
 
 /// [`Package::write`].
-fn collect_and_write(package: Package, write: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+fn collect_and_write(
+    package: Package,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
+    destinations: &mut Option<PackageDestinations>,
+) -> Result<Value> {
     let Package { o, doc_path, links_from, stem, name, root, info, doc: original, scope: _, replace_check } = package;
     let mut doc = (*original).clone();
     let doc_name = format!("{stem}.{}", vectorcraft_format::EXTENSION);
@@ -685,8 +699,13 @@ fn collect_and_write(package: Package, write: &mut dyn FnMut(&str, &[u8]) -> Res
         Some(root) => {
             // Never replace the open document or a file it links to: the folder may be the document's own.
             let sources: Vec<&str> = std::iter::once(doc_path.as_str()).chain(copied_sources.iter().map(String::as_str)).collect();
-            check_no_overwrite(&root, &entries, &sources)?;
             let paths: Vec<String> = entries.iter().map(|(rel, _)| root.join(rel).to_string_lossy().into_owned()).collect();
+            let guard = PackageDestinations {
+                paths: paths.iter().map(PathBuf::from).collect(),
+                sources: sources.iter().map(|source| source.to_string()).collect(),
+            };
+            guard.check_remaining(0)?;
+            *destinations = Some(guard);
             let replaced = replaced(replace_check.as_ref(), paths.iter().map(String::as_str));
             if !replaced.is_empty() {
                 return Ok(replaces_reply(&replaced));
@@ -711,19 +730,25 @@ fn collect_and_write(package: Package, write: &mut dyn FnMut(&str, &[u8]) -> Res
     Ok(out)
 }
 
-/// An error when writing any of `entries` (paths relative to `root`) would replace one of the
-/// `sources` (compared by their real paths, so aliases and `..` don't hide a collision).
-fn check_no_overwrite(root: &Path, entries: &[Entry], sources: &[&str]) -> Result<()> {
-    let real: Vec<PathBuf> = sources.iter().filter_map(|s| std::fs::canonicalize(s).ok()).collect();
-    for (rel, _) in entries {
-        let path = root.join(rel);
-        if let Ok(dest) = std::fs::canonicalize(&path)
-            && real.contains(&dest)
-        {
-            return Err(bad(C, format!("`{}` would be overwritten by the package: choose a different folder or name", path.display())));
+/// Source and destination names retained independently of collected file bytes.
+pub struct PackageDestinations {
+    paths: Vec<PathBuf>,
+    sources: Vec<String>,
+}
+
+impl PackageDestinations {
+    /// Refuse remaining destinations resolving to the original document or a collected source.
+    pub fn check_remaining(&self, completed: usize) -> Result<()> {
+        let real: Vec<PathBuf> = self.sources.iter().filter_map(|source| std::fs::canonicalize(source).ok()).collect();
+        for path in self.paths.iter().skip(completed) {
+            if let Ok(dest) = std::fs::canonicalize(path)
+                && real.contains(&dest)
+            {
+                return Err(bad(C, format!("`{}` would be overwritten by the package: choose a different folder or name", path.display())));
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 // ---------- zip archives ----------

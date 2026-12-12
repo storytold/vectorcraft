@@ -690,7 +690,11 @@ pub(crate) fn export_files_then(
         && !is_web(app)
         && !folder.is_empty()
         && id != "assets.export3D";
-    if !in_background {
+    if id == "assets.export3D" && !folder.is_empty() && !is_web(app) {
+        background::wait_all(app);
+        return write_mesh_export(app, params, folder, open_location, asking, then);
+    }
+    if !in_background && (folder.is_empty() || id == "assets.export3D") {
         // Made at once, after the exports and saves started before it.
         background::wait_all(app);
         let r = if folder.is_empty() && is_web(app) { app.run_for_download(id, params) } else { run_asking(app, &asking, id, params) }?;
@@ -705,6 +709,9 @@ pub(crate) fn export_files_then(
         let r = report_exported(app, r, &folder, hidden.as_deref(), open_location)?;
         return then.map_or(Ok(r), |then| then(app));
     }
+    if !in_background {
+        background::wait_all(app);
+    }
     let at = app.session.journal.len();
     let mut export = asking
         .checking(app, |app| app.session.prepare_screen_export(id, &params))
@@ -714,21 +721,68 @@ pub(crate) fn export_files_then(
     // collision leaves no export in the journal and cannot remove an unrelated command.
     let recorded = take_back_step(app, at, id, None);
     let step = recorded.map(|(id, params, snapshot)| WrittenStep::new(app, &id, params, snapshot)).transpose()?;
-    let replaces = export.replaced(asking.check().as_ref());
-    if !replaces.is_empty() {
-        // Asked before the export starts: it is journaled, and its settings remembered, when it
-        // runs again.
-        return asking.ask(app, &replaces, Box::new(move |app| export_files_then(app, &again, p, then, retry)));
-    }
     let settings = export.take_settings();
     write_prepared(
         app,
         Arc::new(Mutex::new(ScreenWork { export: Some(export), files: StagedFiles::default(), reply: None, written: 0 })),
-        ExportTo { folder, hidden, open_location },
+        ExportTo { folder, hidden, open_location, enabled: in_background },
         asking,
         step,
         then,
         settings,
+    )
+}
+
+/// Mesh-only exports use the same retained commit flow as the joint asset batch.
+fn write_mesh_export(
+    app: &mut VectorcraftApp,
+    params: Value,
+    folder: String,
+    open_location: bool,
+    asking: ReplaceAsk,
+    then: Option<crate::dialogs::confirm::Then>,
+) -> Result<Value, String> {
+    let snapshot = WriteSnapshot::capture(app);
+    let mut download = params.clone();
+    if let Some(object) = download.as_object_mut() {
+        object.remove("folder");
+    }
+    let at = app.session.journal.len();
+    let reply = app.session.execute("assets.export3D", &download);
+    app.session.take_back_journaled(at, "assets.export3D");
+    let mut reply = reply.map_err(|error| error.to_string())?;
+    let step = WrittenStep::new(app, "assets.export3D", params, snapshot)?;
+    let mut batch = OutputBatch::engine_files();
+    let mut paths = Vec::new();
+    if let Some(data) = reply["dataBase64"].as_str() {
+        let name = reply["name"].as_str().ok_or("the export returned no file name")?;
+        let path = format!("{folder}/{name}");
+        let bytes = vectorcraft_format::base64_decode(data).ok_or("the export returned unreadable data")?;
+        batch.push(&path, &bytes)?;
+        if let Some(object) = reply.as_object_mut() {
+            object.remove("dataBase64");
+        }
+        reply["path"] = json!(path);
+    } else {
+        for file in reply["files"].as_array().into_iter().flatten() {
+            let name = file["name"].as_str().ok_or("the export returned no file name")?;
+            let bytes = file["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or("the export returned unreadable data")?;
+            let path = format!("{folder}/{name}");
+            batch.push(&path, &bytes)?;
+            paths.push(path);
+        }
+        reply["files"] = json!(paths);
+    }
+    vectorcraft_engine::file_access::check_write(&folder)?;
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    batch.write(
+        app,
+        asking,
+        Box::new(move |app| {
+            let reply = report_exported(app, reply, &folder, None, open_location)?;
+            step.journal(app);
+            then.map_or(Ok(reply), |then| then(app))
+        }),
     )
 }
 
@@ -738,42 +792,58 @@ struct ExportTo {
     /// The folder's name when the reply leaves it out.
     hidden: Option<String>,
     open_location: bool,
+    enabled: bool,
 }
 
-/// A batch's encoded bytes live in one private temporary file. Only the output currently
+/// Desktop batches keep encoded bytes in one private temporary file. Only the output currently
 /// being committed is read back into memory; dropping the batch closes and removes the spool.
+/// Browser downloads retain their bytes in memory.
 #[derive(Default)]
 struct StagedFiles {
+    #[cfg(not(target_arch = "wasm32"))]
     spool: Option<std::fs::File>,
+    #[cfg(target_arch = "wasm32")]
+    downloads: Vec<Vec<u8>>,
     entries: Vec<(String, u64, usize)>,
 }
 
 impl StagedFiles {
     fn push(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
-        use std::io::{Seek, SeekFrom, Write};
-        if self.spool.is_none() {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.entries.push((path.to_string(), 0, bytes.len()));
+            self.downloads.push(bytes.to_vec());
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            if self.spool.is_none() {
                 self.spool = Some(tempfile::tempfile().map_err(|e| e.to_string())?);
             }
-            #[cfg(target_arch = "wasm32")]
-            return Err("desktop export staging is unavailable in the browser".into());
+            let file = self.spool.as_mut().ok_or("no export staging file")?;
+            let offset = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+            file.write_all(bytes).map_err(|e| export_write_error(path, e.to_string()))?;
+            self.entries.push((path.to_string(), offset, bytes.len()));
+            Ok(())
         }
-        let file = self.spool.as_mut().ok_or("no export staging file")?;
-        let offset = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-        file.write_all(bytes).map_err(|e| export_write_error(path, e.to_string()))?;
-        self.entries.push((path.to_string(), offset, bytes.len()));
-        Ok(())
     }
 
     fn read(&mut self, index: usize) -> Result<Vec<u8>, String> {
-        use std::io::{Read, Seek, SeekFrom};
-        let (path, offset, len) = &self.entries[index];
-        let file = self.spool.as_mut().ok_or("no export staging file")?;
-        file.seek(SeekFrom::Start(*offset)).map_err(|e| e.to_string())?;
-        let mut bytes = vec![0; *len];
-        file.read_exact(&mut bytes).map_err(|e| export_write_error(path, e.to_string()))?;
-        Ok(bytes)
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(self.downloads[index].clone())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let (path, offset, len) = &self.entries[index];
+            let file = self.spool.as_mut().ok_or("no export staging file")?;
+            file.seek(SeekFrom::Start(*offset)).map_err(|e| e.to_string())?;
+            let mut bytes = vec![0; *len];
+            file.read_exact(&mut bytes).map_err(|e| export_write_error(path, e.to_string()))?;
+            Ok(bytes)
+        }
     }
 }
 
@@ -785,8 +855,8 @@ struct ScreenWork {
     written: usize,
 }
 
-/// Encodes and writes `export` on the background thread. When it would replace files that are
-/// there, it writes nothing and asks first: OK writes this same export.
+/// Encode and write the prepared export, using the background thread when enabled.
+/// Existing destinations are checked before writing; a late collision resumes only unwritten files.
 fn write_prepared(
     app: &mut VectorcraftApp,
     export: Arc<Mutex<ScreenWork>>,
@@ -796,13 +866,32 @@ fn write_prepared(
     then: Option<crate::dialogs::confirm::Then>,
     settings: Option<fileio::ScreenExportSettings>,
 ) -> Result<Value, String> {
+    let enabled = to.enabled;
     let label = format!("Exporting {}", fileio::file_name(&to.folder));
     let started = format!("{label}…");
     // The progress dialog counts the files, and its Cancel stops the export before the next one.
     let progress = Progress::of_files();
     let (reporting, asked) = (progress.clone(), progress.clone());
     let (prepared, check) = (export.clone(), asking.check());
-    let (allowed, new_file) = (asking.allowed().to_vec(), app.services.write_new.clone());
+    let allowed = asking.allowed().to_vec();
+    let (new_file, engine_writer) = export_writers(app, true);
+    let replaces = export
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .export
+        .as_ref()
+        .map(|export| export.replaced(asking.check().as_ref()))
+        .unwrap_or_default();
+    if !replaces.is_empty() {
+        return asking.ask(
+            app,
+            &replaces,
+            Box::new(move |app| {
+                let asking = ReplaceAsk::new(app, "");
+                write_prepared(app, export, to, asking, step, then, settings)
+            }),
+        );
+    }
     let hidden_error = to.hidden.as_ref().map(|_| to.folder.clone());
     let work = move |write: Writer| {
         progress::scope(&reporting, || {
@@ -817,6 +906,9 @@ fn write_prepared(
                     .map_err(|e| e.to_string())?;
                 prepared.reply = Some(reply);
             }
+            // Encoding can create parents or outlive a change to directory aliases.
+            let paths: Vec<String> = prepared.files.entries.iter().map(|(path, _, _)| path.clone()).collect();
+            validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
             // Check all encoded outputs before committing the first one.
             let replaced = fileio::replaced(check.as_ref(), prepared.files.entries[prepared.written..].iter().map(|(p, _, _)| p.as_str()));
             if !replaced.is_empty() {
@@ -834,6 +926,8 @@ fn write_prepared(
                     if !new_file(path, &bytes).map_err(|e| export_write_error(path, e))? {
                         return Ok(json!({ "replaces": [path] }));
                     }
+                } else if engine_writer {
+                    fileio::write_file_with(path, &mut |file| std::io::Write::write_all(file, &bytes)).map_err(|error| error.to_string())?;
                 } else {
                     write(path, &bytes).map_err(|e| export_write_error(path, e))?;
                 }
@@ -846,7 +940,7 @@ fn write_prepared(
             None => e,
         })
     };
-    background::run_with_progress(app, true, label, None, Some(progress), work, move |app, r| {
+    background::run_with_progress(app, enabled, label, None, Some(progress), work, move |app, r| {
         let replaces = r.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
         // Files written before the Cancel arrived stay in the folder.
         if (r.is_err() || !replaces.is_empty()) && asked.cancelled() {
@@ -875,20 +969,6 @@ fn write_prepared(
         }
         then.map_or(Ok(r), |then| then(app))
     })
-}
-
-/// Names all files an export would write without writing them, including in a new folder.
-/// Errors stop a joint export before either half writes.
-pub(crate) fn export_paths(app: &mut VectorcraftApp, id: &str, mut params: Value) -> Result<Vec<String>, String> {
-    if let Some(o) = params.as_object_mut() {
-        o.remove("openLocation");
-    }
-    let at = app.session.journal.len();
-    let outer = app.session.replace_check.replace(Arc::new(|_: &str| true));
-    let r = app.session.execute(id, &params);
-    app.session.replace_check = outer;
-    app.session.take_back_journaled(at, id);
-    r.map(|r| ReplaceAsk::replaces(&r)).map_err(|e| e.to_string())
 }
 
 /// Runs the engine's export command `id`; its reply names the files it would replace when
@@ -978,7 +1058,28 @@ impl JointAssets {
         files
     }
 
+    pub(crate) fn validate_destinations(&self) -> Result<(), String> {
+        let all = Some(Arc::new(|_: &str| true) as fileio::ReplaceCheck);
+        let mut paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
+        if let Some(export) = &self.export {
+            paths.extend(export.replaced(all.as_ref()));
+        }
+        validate_destinations(&paths, tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."))
+    }
+
     pub(crate) fn write(self, app: &mut VectorcraftApp, asking: ReplaceAsk) -> Result<(), String> {
+        // Before picture encoding, removed assets still invalidate the joint request.
+        // An encoded batch owns its remaining output even if an asset is later removed.
+        if self.export.is_some() {
+            let state = app.session.active().ok_or("no document")?;
+            for request in [&self.meshes, &self.pictures] {
+                for id in request["assets"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+                    if state.doc.asset(id).is_none() {
+                        return Err(crate::i18n::fmt(tl!("no such asset {id}"), &[("id", &id.to_string())]));
+                    }
+                }
+            }
+        }
         let steps = WrittenStep::together(app, [("assets.export3D", self.meshes.clone()), ("assets.export", self.pictures.clone())], self.snapshot)?;
         let enabled = app.session.prefs.background_export && app.ui.recording.is_none();
         let progress = Progress::of_files();
@@ -1000,6 +1101,15 @@ impl JointAssets {
                     cancel::check().map_err(|e| e.to_string())?;
                     let mut state = prepared.lock().unwrap_or_else(PoisonError::into_inner);
                     let batch = state.as_mut().ok_or("nothing to export")?;
+                    // A resumed initial question checks newly conflicting paths before encoding.
+                    // Keep the unencoded request subject to asset validation until it can proceed.
+                    if !allowed.is_empty() && batch.export.is_some() {
+                        let mut replaced = fileio::replaced(check.as_ref(), batch.files.entries.iter().map(|(path, _, _)| path.as_str()));
+                        replaced.extend(batch.export.as_ref().map(|export| export.replaced(check.as_ref())).unwrap_or_default());
+                        if !replaced.is_empty() {
+                            return Ok(json!({ "replaces": replaced }));
+                        }
+                    }
                     if let Some(export) = batch.export.take() {
                         batch.reply = export
                             .write(&mut |p, b| batch.files.push(p, b).map_err(vectorcraft_engine::EngineError::Other))
@@ -1058,7 +1168,7 @@ impl JointAssets {
         Ok(())
     }
 
-    fn ask(self, app: &mut VectorcraftApp, asking: ReplaceAsk, files: Vec<String>) -> Result<(), String> {
+    pub(crate) fn ask(self, app: &mut VectorcraftApp, asking: ReplaceAsk, files: Vec<String>) -> Result<(), String> {
         let note = committed_note(self.written);
         asking.ask_noting(
             app,
@@ -1114,6 +1224,135 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, pi
     })
 }
 
+/// Prepared bytes and a cursor shared by synchronous exports and background package work.
+#[derive(Default)]
+pub(crate) struct OutputBatch {
+    files: StagedFiles,
+    reply: Value,
+    written: usize,
+    engine_fallback: bool,
+}
+
+impl OutputBatch {
+    /// Engine-backed commands keep working before a host supplies file-service callbacks.
+    pub(crate) fn engine_files() -> Self {
+        Self { engine_fallback: true, ..Self::default() }
+    }
+
+    pub(crate) fn push(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        self.files.push(path, bytes)
+    }
+
+    pub(crate) fn reply(&mut self, reply: Value) {
+        self.reply = reply;
+    }
+
+    pub(crate) fn commit(
+        &mut self,
+        check: Option<&fileio::ReplaceCheck>,
+        allowed: &[String],
+        create: Option<&crate::services::WriteNewFn>,
+        write: Writer,
+    ) -> Result<Value, String> {
+        let paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
+        validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
+        let replaces = fileio::replaced(check, paths[self.written..].iter().map(String::as_str));
+        if !replaces.is_empty() {
+            return Ok(json!({"replaces": replaces}));
+        }
+        while self.written < paths.len() {
+            cancel::check().map_err(|e| e.to_string())?;
+            let path = &paths[self.written];
+            vectorcraft_engine::file_access::check_write(path)?;
+            let bytes = self.files.read(self.written)?;
+            if check.is_some() && !allowed.contains(path) {
+                let create = create.ok_or("the export writer cannot create files without replacing them")?;
+                if !create(path, &bytes).map_err(|e| export_write_error(path, e))? {
+                    return Ok(json!({"replaces": [path]}));
+                }
+            } else {
+                write(path, &bytes).map_err(|e| export_write_error(path, e))?;
+            }
+            self.written += 1;
+        }
+        Ok(self.reply.clone())
+    }
+
+    /// Resume these exact bytes, leaving every completed output alone.
+    pub(crate) fn write(mut self, app: &mut VectorcraftApp, asking: ReplaceAsk, then: crate::dialogs::confirm::Then) -> Result<Value, String> {
+        let (create, engine_writer) = export_writers(app, self.engine_fallback);
+        let result = self.commit(asking.check().as_ref(), asking.allowed(), create.as_ref(), &mut |path, bytes| {
+            if engine_writer {
+                fileio::write_file_with(path, &mut |file| std::io::Write::write_all(file, bytes)).map_err(|error| error.to_string())
+            } else {
+                super::write_to(&mut app.services, path, bytes)
+            }
+        })?;
+        let replaces = ReplaceAsk::replaces(&result);
+        if replaces.is_empty() {
+            return then(app);
+        }
+        self.ask(app, asking, &replaces, then)
+    }
+
+    pub(crate) fn ask(
+        self,
+        app: &mut VectorcraftApp,
+        asking: ReplaceAsk,
+        replaces: &[String],
+        then: crate::dialogs::confirm::Then,
+    ) -> Result<Value, String> {
+        asking.ask_noting(
+            app,
+            replaces,
+            committed_note(self.written),
+            Box::new(move |app| {
+                let asking = ReplaceAsk::new(app, "");
+                self.write(app, asking, then)
+            }),
+        )
+    }
+
+    pub(crate) fn written(&self) -> usize {
+        self.written
+    }
+}
+
+/// A custom host must supply exclusive creation. Engine-backed commands can also run before
+/// host callbacks are installed, using the engine's confined filesystem writer.
+fn export_writers(app: &VectorcraftApp, engine_fallback: bool) -> (Option<crate::services::WriteNewFn>, bool) {
+    let fallback = engine_fallback
+        && cfg!(not(target_arch = "wasm32"))
+        && app.services.write.is_none()
+        && app.services.write_shared.is_none()
+        && app.services.download.is_none();
+    let create = app.services.write_new.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    let create = create.or_else(|| {
+        fallback.then(|| {
+            Arc::new(|path: &str, bytes: &[u8]| {
+                use std::io::Write;
+                match fileio::write_new_file_with(path, |file| file.write_all(bytes)) {
+                    Ok(()) => Ok(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(error) => Err(error.to_string()),
+                }
+            }) as crate::services::WriteNewFn
+        })
+    });
+    (create, fallback)
+}
+
+fn validate_destinations(paths: &[String], message: &str) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for path in paths {
+        if !seen.insert(fileio::export_destination_key(path)) {
+            return Err(crate::i18n::fmt(message, &[("path", path)]));
+        }
+    }
+    Ok(())
+}
+
 /// A commit-time collision can follow completed files, which Cancel cannot undo.
 fn committed_note(written: usize) -> &'static str {
     if written == 0 { "" } else { tl!("Some files have already been exported. Cancel skips only the remaining files.") }
@@ -1152,7 +1391,7 @@ mod staging_tests {
         write_prepared(
             &mut app,
             Arc::new(Mutex::new(work)),
-            ExportTo { folder: dir.to_string_lossy().into_owned(), hidden: None, open_location: false },
+            ExportTo { folder: dir.to_string_lossy().into_owned(), hidden: None, open_location: false, enabled: true },
             asking,
             None,
             None,

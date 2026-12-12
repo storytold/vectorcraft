@@ -2,8 +2,7 @@
 //! for the whole document, the export options, and Copy Selected Style and Export through their UI
 //! commands.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use vectorcraft_engine::Session;
@@ -16,16 +15,21 @@ use crate::{Services, VectorcraftApp};
 /// The accessible name of the code view.
 const CODE: &str = "CSS code";
 
-type Log = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+type Log = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 /// An app with a selected red 30 × 20 rectangle; files written go to the log.
 fn app() -> (VectorcraftApp, Log) {
     let log = Log::default();
     let l = log.clone();
+    let created = log.clone();
     let services = Services {
         write: Some(Box::new(move |path: &str, bytes: &[u8]| {
-            l.borrow_mut().push((path.to_string(), bytes.to_vec()));
+            l.lock().unwrap().push((path.to_string(), bytes.to_vec()));
             Ok(())
+        })),
+        write_new: Some(Arc::new(move |path, bytes| {
+            created.lock().unwrap().push((path.to_string(), bytes.to_vec()));
+            Ok(true)
         })),
         ..Services::default()
     };
@@ -95,7 +99,7 @@ fn copy_and_export_go_through_the_ui_commands() {
     assert_eq!(r["rules"], json!(2));
     let png = std::path::Path::new("/tmp/site").join("star.png").to_string_lossy().into_owned();
     assert_eq!(r["images"], json!([png]));
-    let log = log.borrow();
+    let log = log.lock().unwrap();
     let names: Vec<&str> = log.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(names, ["/tmp/site/site.css", png.as_str()]);
     let css = String::from_utf8(log[0].1.clone()).unwrap();
@@ -115,9 +119,9 @@ fn export_asks_before_replacing_a_picture_that_is_there() {
     for proceed in [false, true] {
         let r = app.run("css.exportFile", json!({"path": "/tmp/site/site.css", "scope": "all", "rasterize": true})).unwrap();
         assert_eq!(r["pending"], crate::dialogs::confirm::REPLACE_FILES, "{r}");
-        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![png.clone(), "/tmp/site/site.css".into()]));
+        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec!["/tmp/site/site.css".into(), png.clone()]));
         crate::tests::picks::answer_replace(&mut app, proceed);
-        assert_eq!(log.borrow().len(), if proceed { 2 } else { 0 });
+        assert_eq!(log.lock().unwrap().len(), if proceed { 2 } else { 0 });
     }
 }
 
@@ -134,7 +138,7 @@ fn explicit_css_paths_ask_without_images_and_preserve_failures() {
         let r = app.run("css.exportFile", json!({"path": "/tmp/style.css"})).unwrap();
         if exists {
             assert_eq!(r["pending"], crate::dialogs::confirm::REPLACE_FILES);
-            assert!(log.borrow().is_empty(), "no write before confirmation");
+            assert!(log.lock().unwrap().is_empty(), "no write before confirmation");
             crate::tests::picks::answer_replace(&mut app, proceed);
         } else {
             assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
@@ -142,7 +146,7 @@ fn explicit_css_paths_ask_without_images_and_preserve_failures() {
         if fails {
             assert!(app.ui.status.contains("write refused"), "{}", app.ui.status);
         } else {
-            assert_eq!(!log.borrow().is_empty(), !exists || proceed);
+            assert_eq!(!log.lock().unwrap().is_empty(), !exists || proceed);
         }
     }
 }
@@ -159,7 +163,7 @@ fn a_picked_stylesheet_is_not_asked_about_again() {
     let ctx = app.ui_ctx.clone().unwrap();
     crate::tests::picks::poll(&mut app, &ctx);
     assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
-    assert_eq!(log.borrow().len(), 1, "the picked sheet is written");
+    assert_eq!(log.lock().unwrap().len(), 1, "the picked sheet is written");
 }
 
 #[test]
@@ -209,7 +213,7 @@ fn export_says_in_the_status_bar_when_an_image_could_not_be_decoded() {
     let r = app.run("css.exportFile", json!({"path": "/tmp/site/site.css", "scope": "all", "rasterize": true})).unwrap();
     assert_eq!(r["warnings"], json!([WARNING]));
     assert_eq!(app.ui.status, format!("Exported /tmp/site/site.css with 1 note: {WARNING}"));
-    assert_eq!(log.borrow().len(), 3, "the sheet and the image's picture are still written");
+    assert_eq!(log.lock().unwrap().len(), 3, "the sheet and the image's picture are still written");
 }
 
 /// A CSS export with several notes: the status bar names the first, counts them, and keeps every
@@ -283,7 +287,7 @@ fn a_picked_stylesheet_appearing_during_confirmation_is_checked() {
         late.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::tests::picks::answer_replace(&mut app, true);
         if !existing {
-            assert!(log.borrow().is_empty());
+            assert!(log.lock().unwrap().is_empty());
             assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec!["/tmp/site/site.css".to_string()]));
             if outcome == "fail" {
                 app.services.write = Some(Box::new(|_, _| Err("write refused".into())));
@@ -292,9 +296,71 @@ fn a_picked_stylesheet_appearing_during_confirmation_is_checked() {
         } else {
             assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
         }
-        assert_eq!(!log.borrow().is_empty(), outcome == "accept");
+        if outcome == "accept" {
+            let paths: Vec<std::path::PathBuf> = log.lock().unwrap().iter().map(|(path, _)| path.into()).collect();
+            assert_eq!(paths, [std::path::PathBuf::from("/tmp/site/site.css"), std::path::Path::new("/tmp/site").join("star.png")]);
+        } else {
+            assert!(log.lock().unwrap().is_empty());
+        }
         if outcome == "fail" {
             assert!(app.ui.status.contains("write refused"), "{}", app.ui.status);
+        }
+    }
+}
+
+/// The stylesheet and a raster image cannot share a destination, even before it exists.
+#[test]
+fn css_exports_reject_duplicate_destination_identities() {
+    for existing in [false, true] {
+        let (app, log) = app();
+        let mut app = crate::testing::windowed(app);
+        app.services.exists = Some(Arc::new(move |_| existing));
+        app.run("shape.star", json!({"cx": 100, "cy": 50, "radius1": 30, "radius2": 15})).unwrap();
+        let error = app.run("css.exportFile", json!({"path": "/tmp/site/star.png", "scope": "all", "rasterize": true})).unwrap_err();
+        assert!(error.contains("same file") && error.contains("star.png"), "{error}");
+        assert!(log.lock().unwrap().is_empty());
+        assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
+    }
+}
+
+/// A commit collision preserves the completed stylesheet, including later external edits.
+#[test]
+fn css_exports_resume_only_unwritten_outputs_after_a_late_collision() {
+    for outcome in ["accept", "cancel", "fail"] {
+        let (app, _) = app();
+        let mut app = crate::testing::windowed(app);
+        let dir = vectorcraft_testkit::TempDir::new("css-commit-collision");
+        let sheet = dir.join("site.css");
+        let picture = dir.join("star.png");
+        app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+        app.services.write = Some(Box::new(|p, b| std::fs::write(p, b).map_err(|e| e.to_string())));
+        let create = crate::testing::new_file_writer();
+        app.services.write_new = Some(Arc::new(move |path, bytes| {
+            if path.ends_with("star.png") {
+                std::fs::write(path, b"late picture").map_err(|e| e.to_string())?;
+                return Ok(false);
+            }
+            create(path, bytes)
+        }));
+        app.run("shape.star", json!({"cx": 100, "cy": 50, "radius1": 30, "radius2": 15})).unwrap();
+        let r = app.run("css.exportFile", json!({"path": sheet, "scope": "all", "rasterize": true})).unwrap();
+        assert_eq!(r["pending"], "replaceFiles");
+        assert!(std::fs::read_to_string(&sheet).unwrap().contains("star.png"));
+        assert_eq!(std::fs::read(&picture).unwrap(), b"late picture");
+        std::fs::write(&sheet, b"completed sheet changed").unwrap();
+        app.run("edit.clear", json!({})).unwrap();
+        if outcome == "fail" {
+            app.services.write = Some(Box::new(|_, _| Err("picture write refused".into())));
+        }
+        crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
+        assert_eq!(std::fs::read(&sheet).unwrap(), b"completed sheet changed");
+        if outcome == "accept" {
+            assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"));
+        } else {
+            assert_eq!(std::fs::read(&picture).unwrap(), b"late picture");
+            if outcome == "fail" {
+                assert!(app.ui.status.contains("picture write refused"));
+            }
         }
     }
 }

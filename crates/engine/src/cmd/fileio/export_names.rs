@@ -309,7 +309,7 @@ mod tests {
 
 /// A destination compared by its resolved parent, including parents not yet created.
 /// File names follow export case folding; resolved parent identities keep their case.
-pub fn export_destination_key(path: &str) -> String {
+pub fn export_destination_key(path: &str) -> std::path::PathBuf {
     #[cfg(not(target_arch = "wasm32"))]
     let path = crate::file_access::resolve(path)
         .ok()
@@ -322,13 +322,28 @@ pub fn export_destination_key(path: &str) -> String {
         (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
         _ => path,
     }
-    .to_string_lossy()
-    .into_owned()
 }
 
 #[cfg(all(test, unix))]
 mod destination_tests {
     use super::export_destination_key;
+
+    #[test]
+    fn destination_keys_keep_non_utf8_targets_distinct() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = vectorcraft_testkit::TempDir::new("export-target-bytes");
+        let key = |name: &str| export_destination_key(dir.join(name).to_str().unwrap());
+        for (name, byte) in [("picture.png", 0xff), ("model.obj", 0xfe)] {
+            let target = std::ffi::OsString::from_vec(vec![b'x', byte]);
+            std::fs::write(dir.join(&target), b"original").unwrap();
+            std::os::unix::fs::symlink(&target, dir.join(name)).unwrap();
+        }
+        assert_ne!(key("picture.png"), key("model.obj"));
+        std::os::unix::fs::symlink("picture.png", dir.join("alias.png")).unwrap();
+        assert_eq!(key("picture.png"), key("alias.png"));
+        std::fs::remove_file(dir.join("picture.png")).unwrap();
+        assert_eq!(key("picture.png"), key("alias.png"));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

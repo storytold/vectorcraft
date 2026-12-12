@@ -233,21 +233,20 @@ fn write_export(app: &mut VectorcraftApp, r: Value, path: String, approved: bool
     let folder = std::path::Path::new(&path).parent();
     let beside = |name: &str| folder.map_or_else(|| name.to_string(), |f| f.join(name).to_string_lossy().into_owned());
     let asking = io::ReplaceAsk::new(app, if approved { &path } else { "" });
-    let mut pictures: Vec<String> = r["images"].as_array().into_iter().flatten().filter_map(|im| im["name"].as_str()).map(beside).collect();
-    pictures.push(path.clone());
-    let there = asking.files(&pictures);
-    if !there.is_empty() {
-        return asking.ask(app, &there, Box::new(move |app| write_export(app, r, path, approved)));
-    }
-    io::write_to(&mut app.services, &path, r["data"].as_str().unwrap_or_default().as_bytes())?;
+    let mut batch = io::export::OutputBatch::default();
+    batch.push(&path, r["data"].as_str().unwrap_or_default().as_bytes())?;
     let mut images = Vec::new();
     for im in r["images"].as_array().into_iter().flatten() {
         let (Some(name), Some(data)) = (im["name"].as_str(), im["dataBase64"].as_str()) else { continue };
         let bytes = vectorcraft_format::base64_decode(data).ok_or("the export returned unreadable data")?;
         let at = beside(name);
-        io::write_to(&mut app.services, &at, &bytes)?;
+        batch.push(&at, &bytes)?;
         images.push(at);
     }
+    batch.write(app, asking, Box::new(move |app| report_export(app, r, path, images)))
+}
+
+fn report_export(app: &mut VectorcraftApp, r: Value, path: String, images: Vec<String>) -> Result<Value, String> {
     // The status bar shows the warnings as Export As shows them.
     let warnings = io::notes_of(&r);
     let status = match warnings.first() {

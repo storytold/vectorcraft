@@ -271,3 +271,16 @@ pub(crate) fn two_stacks() -> vectorcraft_doc::Document {
     }
     d
 }
+
+/// The desktop exclusive writer for filesystem-backed export fixtures.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_file_writer() -> crate::services::WriteNewFn {
+    std::sync::Arc::new(|path, bytes| {
+        use std::io::Write;
+        match vectorcraft_engine::cmd::fileio::write_new_file_with(path, |file| file.write_all(bytes)) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    })
+}

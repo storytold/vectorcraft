@@ -899,7 +899,10 @@ fn temp_path(target: &Path) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = target.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", target.display())))?;
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    Ok(target.with_file_name(format!(".{}.{}-{n}.tmp", name.to_string_lossy(), std::process::id())))
+    // Leave room for the process id and counter even at their maximum lengths.
+    let name = name.to_string_lossy();
+    let name = if name.len() > 180 { "vectorcraft" } else { &name };
+    Ok(target.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id())))
 }
 
 /// The replacement keeps the replaced file's permissions, group and (Linux) access ACL: the same
@@ -954,6 +957,24 @@ pub fn keep_permissions(_: &Path, _: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_supports_maximum_length_destination_names() {
+        let dir = vectorcraft_testkit::TempDir::new("long-write-name");
+        let path = dir.join(format!("{}.ase", "a".repeat(251)));
+        write_new_with(&path, |f| f.write_all(b"library")).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"library");
+        assert_eq!(write_new_with(&path, |f| f.write_all(b"replacement")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"library");
+        std::fs::remove_file(&path).unwrap();
+        assert!(write_new_with(&path, |_| Err(io::Error::other("fill refused"))).unwrap_err().to_string().contains("fill refused"));
+        assert!(!path.exists());
+        #[cfg(unix)]
+        {
+            write_new_checked(&path, |f| f.write_all(b"checked"), |_| Ok(())).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"checked");
+        }
+    }
 
     #[test]
     fn readonly_classification_uses_the_terminal_kind_and_excludes_recovery() {

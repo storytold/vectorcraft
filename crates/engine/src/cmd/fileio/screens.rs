@@ -1314,7 +1314,16 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             Ok(asks.unwrap_or_default())
         }
         (None, Some(asks)) => Ok(asks),
-        (None, None) => export.write(&mut |path, bytes| write_file(path, bytes)),
+        (None, None) => {
+            let mut collision = None;
+            let reply = export.write(&mut |path, bytes| {
+                if collision.is_none() && !super::access::write_export_file(path, bytes, s.replace_check.as_ref())? {
+                    collision = Some(path.to_string());
+                }
+                Ok(())
+            })?;
+            Ok(collision.map_or(reply, |path| replaces_reply(&[path])))
+        }
     }
 }
 

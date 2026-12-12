@@ -114,6 +114,10 @@ fn close_all(app: &VectorcraftApp) {
 /// An app writing through `std::fs`, with a saved document holding a placed linked image.
 fn saved(dir: &Folder) -> VectorcraftApp {
     let mut app = windowed();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.services.write_new = Some(crate::testing::new_file_writer());
+    }
     app.services.write = Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     let mut png = vec![];
@@ -215,6 +219,13 @@ fn saved_with_worker(dir: &Folder, gate: &Gate) -> (VectorcraftApp, Files) {
         recorded.lock().unwrap().push((p.to_string(), b.to_vec()));
         Ok(())
     }));
+    let write = app.services.write_shared.clone().unwrap();
+    app.services.write_new = Some(Arc::new(move |path, bytes| {
+        if std::path::Path::new(path).exists() {
+            return Ok(false);
+        }
+        write(path, bytes).map(|()| true)
+    }));
     (app, files)
 }
 
@@ -303,6 +314,10 @@ fn package_asks_before_replacing_files_that_are_there() {
         let (mut app, files) = saved_with_worker(&dir, &gate);
         app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
         app.session.execute("prefs.set", &json!({"values": {"backgroundExport": in_background}})).unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !in_background {
+            app.services.write_new = Some(crate::testing::new_file_writer());
+        }
         let out = dir.path("out");
         let root = std::path::Path::new(&out).join("card Folder");
         let links = root.join("Links");
@@ -739,4 +754,103 @@ fn held_package_approval_does_not_write_output_after_revert() {
     package_dialog(&mut app, &out);
     assert!(press_ok(&mut app));
     assert!(output.join("card.vectorcraft").exists());
+}
+
+/// Collection is retained across approval; a late report collision never rewrites completed files.
+#[test]
+fn package_confirmation_retains_links_and_resumes_only_remaining_entries() {
+    for worker in [false, true] {
+        for late in [false, true] {
+            for outcome in ["accept", "cancel", "fail"] {
+                let dir = Folder::new(&format!("retained-{worker}-{late}-{outcome}"));
+                let mut app = saved(&dir);
+                app.session.prefs.background_export = worker;
+                app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+                app.services.write_shared = Some(Arc::new(|p, b| std::fs::write(p, b).map_err(|e| e.to_string())));
+                let out = dir.path("out");
+                let root = std::path::Path::new(&out).join("card Folder");
+                let document = root.join("card.vectorcraft");
+                let image = root.join("Links/pic.png");
+                let report = root.join("card Report.txt");
+                let original = std::fs::read(dir.path("pic.png")).unwrap();
+                if late {
+                    let create = app.services.write_new.clone().unwrap();
+                    app.services.write_new = Some(Arc::new(move |path, bytes| {
+                        if path.ends_with(" Report.txt") {
+                            std::fs::write(path, b"late report").map_err(|e| e.to_string())?;
+                            return Ok(false);
+                        }
+                        create(path, bytes)
+                    }));
+                } else {
+                    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+                    std::fs::write(&image, b"other image").unwrap();
+                }
+                package_dialog(&mut app, &out);
+                let before = app.session.journal.len();
+                assert!(press_ok(&mut app));
+                background::wait_all(&mut app);
+                let ctx = app.ui_ctx.clone().unwrap();
+                crate::tests::picks::draw_dialogs(&mut app, &ctx);
+                assert!(app.session.journal.since(before).iter().all(|(id, _)| id != "file.package"));
+                let target = if late { &report } else { &image };
+                assert!(confirm::open_replace_files(&app).unwrap().iter().map(std::path::Path::new).eq([target.as_path()]));
+                std::fs::write(dir.path("pic.png"), b"source changed after staging").unwrap();
+                if late {
+                    assert_eq!(std::fs::read(&image).unwrap(), original);
+                    std::fs::write(&document, b"completed document changed").unwrap();
+                } else {
+                    assert!(!document.exists());
+                }
+                if outcome == "fail" {
+                    std::fs::remove_file(target).unwrap();
+                    std::fs::create_dir(target).unwrap();
+                }
+                crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
+                background::wait_all(&mut app);
+                let completed = app.session.journal.since(before).iter().filter(|(id, _)| id == "file.package").count();
+                assert_eq!(completed, usize::from(outcome == "accept"));
+                if late {
+                    assert_eq!(std::fs::read(&document).unwrap(), b"completed document changed");
+                }
+                if outcome == "accept" {
+                    assert_eq!(std::fs::read(&image).unwrap(), original);
+                    assert!(std::fs::read_to_string(&report).unwrap().contains("Package:"));
+                } else if outcome == "cancel" {
+                    assert_eq!(std::fs::read(target).unwrap(), if late { b"late report".as_slice() } else { b"other image".as_slice() });
+                } else {
+                    assert!(target.is_dir());
+                    assert!(app.ui.status.contains(target.file_name().unwrap().to_str().unwrap()), "{}", app.ui.status);
+                }
+            }
+        }
+    }
+}
+
+/// Retaining collected bytes must still recheck aliases that would overwrite an original source.
+#[cfg(unix)]
+#[test]
+fn package_confirmation_rechecks_source_aliases_without_recollecting() {
+    let dir = Folder::new("retained-source-alias");
+    let mut app = saved(&dir);
+    app.session.prefs.background_export = false;
+    app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+    let source = dir.path("card.vectorcraft");
+    let original = std::fs::read(&source).unwrap();
+    let out = dir.path("out");
+    let root = std::path::Path::new(&out).join("card Folder");
+    let image = root.join("Links/pic.png");
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::write(&image, b"other image").unwrap();
+    package_dialog(&mut app, &out);
+    assert!(press_ok(&mut app));
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::tests::picks::draw_dialogs(&mut app, &ctx);
+    assert!(confirm::open_replace_files(&app).is_some());
+    std::fs::remove_file(&image).unwrap();
+    std::os::unix::fs::symlink(&source, &image).unwrap();
+    crate::tests::picks::answer_replace(&mut app, true);
+    assert!(app.ui.status.contains("would be overwritten by the package"), "{}", app.ui.status);
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert!(!root.join("card.vectorcraft").exists());
 }

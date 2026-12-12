@@ -155,6 +155,7 @@ mod formats;
 pub(crate) use access::FILES_READ;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
+pub(crate) use access::write_export_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub use access::write_new_file_with;
 pub(crate) use access::{READ_TOO_LARGE, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};

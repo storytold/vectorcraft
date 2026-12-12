@@ -350,27 +350,11 @@ fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Optio
         // The files of the exports and saves started before are there by then.
         crate::background::wait_all(app);
         let asking = io::ReplaceAsk::new(app, "");
-        let mesh_paths = io::export_paths(app, EXPORT_3D, m.clone())?;
-        let picture_paths = io::export_paths(app, EXPORT, p.clone())?;
-        let picture_names: std::collections::HashSet<String> =
-            picture_paths.iter().map(|p| vectorcraft_engine::cmd::fileio::export_destination_key(p)).collect();
-        if let Some(path) = mesh_paths.iter().find(|m| picture_names.contains(&vectorcraft_engine::cmd::fileio::export_destination_key(m))) {
-            return Err(crate::i18n::fmt(
-                tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."),
-                &[("path", path)],
-            ));
-        }
-        let mut files = asking.files(&mesh_paths);
-        files.extend(asking.files(&picture_paths));
-        if !files.is_empty() {
-            asking.ask(app, &files, Box::new(move |app| write_assets(app, meshes, pictures).map(|()| Value::Null)))?;
-            return Ok(());
-        }
         let staged = io::export::stage_joint_assets(app, m.clone(), p.clone())?;
+        staged.validate_destinations()?;
         let files = staged.replaced(&asking);
         if !files.is_empty() {
-            asking.ask(app, &files, Box::new(move |app| write_assets(app, meshes, pictures).map(|()| Value::Null)))?;
-            return Ok(());
+            return staged.ask(app, asking, files);
         }
         return staged.write(app, asking);
     }

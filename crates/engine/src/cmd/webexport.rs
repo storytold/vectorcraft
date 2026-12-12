@@ -1226,6 +1226,23 @@ fn page(doc: &Document, stem: &str, (w, h): (u32, u32), placed: &[(Option<&Cell>
 
 // ---------- commands ----------
 
+/// Encoded output retained by a caller that checks replacement consent at commit time.
+pub struct WebExportFiles {
+    pub files: Vec<(String, Vec<u8>)>,
+    pub reply: Value,
+}
+
+impl Session {
+    /// Prepare and journal the export without writing any output file.
+    pub fn prepare_web_export(&mut self, params: &Value) -> Result<WebExportFiles> {
+        self.web_hand_off = Some(None);
+        let result = self.execute(C, params);
+        let prepared = self.web_hand_off.take().flatten();
+        result?;
+        prepared.ok_or_else(|| bad(C, "no prepared export"))
+    }
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let settings = s.web_settings(p).map_err(|e| bad(C, e))?;
     let st = s.doc()?;
@@ -1251,6 +1268,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let targets: Vec<String> =
         files.iter().map(|f| if files.len() == 1 && !f.name.contains('/') { path.to_string() } else { format!("{dir}{}", f.name) }).collect();
     super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
+    if let Some(slot) = &mut s.web_hand_off {
+        let reply = json!({"path": targets.first(), "files": targets, "bytes": total, "width": width, "height": height, "warnings": warnings});
+        *slot = Some(WebExportFiles { files: files.into_iter().zip(targets).map(|(f, path)| (path, f.bytes)).collect(), reply });
+        return Ok(Value::Null);
+    }
     let replaced = super::fileio::replaced(s.replace_check.as_ref(), targets.iter().map(String::as_str));
     if !replaced.is_empty() {
         return Ok(super::fileio::replaces_reply(&replaced));
@@ -1260,7 +1282,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut written = vec![];
     for (f, target) in files.iter().zip(targets) {
-        super::fileio::write_file(&target, &f.bytes)?;
+        if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref())? {
+            return Ok(super::fileio::replaces_reply(&[target]));
+        }
         written.push(target);
     }
     Ok(json!({ "path": written.first(), "files": written, "bytes": total, "width": width, "height": height, "warnings": warnings }))
