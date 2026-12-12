@@ -1600,6 +1600,9 @@ could not be read or has a file name that is not valid Unicode, and a folder tha
 at most 100 characters without path characters. These are VectorCraft's own choices: the file is VectorCraft's own JSON format (extension `.vcproof`) of
 at most 64 KiB, checked by size before it is read; a file whose device is a profile that is not loaded is refused
 with an error naming the profile, and nothing changes.
+Clear **Show Single Plates in Black** in the Separations Preview panel to see a solo plate in its ink color.
+`view.separationsPreview {colorSinglePlate: true}` sets the same canvas view option. Ordinary image export and PDF output keep their usual colors.
+
 `view.separationsPreview {soloToggle: plate}` is the Separations panel's Alt-click on a plate's eye: it shows that
 plate alone, and when that plate is already the only one of the active document's plates shown, it shows every
 plate, spot plates included ([Print color separations](https://helpx.adobe.com/illustrator/using/printing-color-separations.html)
