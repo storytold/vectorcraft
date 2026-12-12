@@ -483,6 +483,37 @@ fn scissors_without_snapping_does_not_redirect_an_endpoint_to_its_own_subpath() 
     assert_eq!(session.doc().unwrap().history.redo.len(), redo);
 }
 
+/// A grid snap just past an open end must not cut a farther segment of the same subpath.
+#[test]
+fn scissors_grid_snap_does_not_redirect_an_endpoint_to_its_own_subpath() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = NodeId(session.execute("path.create", &json!({"d": "M100 298 L200 298 L200 300 L120.5 300"})).unwrap()["id"].as_u64().unwrap());
+    let mut prefs = session.prefs.clone();
+    prefs.gridline_every = 10.0;
+    prefs.grid_subdivisions = 1;
+    session.apply_prefs(prefs);
+    session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_grid: true, snap_to_pixel: false, ..ViewInfo::default() };
+    session.select_tool("scissors", view).unwrap();
+    let document = json!(session.doc().unwrap().doc.as_ref());
+    let selection = session.doc().unwrap().selection.clone();
+    let undo = session.doc().unwrap().history.undo.len();
+    let redo = session.doc().unwrap().history.redo.len();
+
+    // The grid puts the click at (120, 300), 0.5 pt past the end and 2 pt from the first segment.
+    let raw = Point::new(120.2, 300.2);
+    session.pointer(&PointerEvent::new(PointerKind::Move, raw.x, raw.y), view).unwrap();
+    let error = session.pointer(&PointerEvent::new(PointerKind::Down, raw.x, raw.y), view).unwrap_err();
+    assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
+    session.pointer(&PointerEvent::new(PointerKind::Up, raw.x, raw.y), view).unwrap();
+
+    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document);
+    assert_eq!(session.doc().unwrap().selection, selection);
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(session.doc().unwrap().history.redo.len(), redo);
+}
+
 /// Every subpath ending at the click must be excluded from the nearby segment search.
 #[test]
 fn scissors_without_snapping_excludes_all_subpaths_with_endpoint_hits() {
