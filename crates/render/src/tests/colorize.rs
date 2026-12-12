@@ -1133,7 +1133,9 @@ fn opaque_tint_mips_convert_only_visible_source_tiles() {
         TINT_SAMPLES.with(|n| n.set(0));
         let pending = r.render(&d, 64, 64, view, &RenderOptions { kept_images_only: true, ..opts.clone() });
         assert_eq!(TINT_SAMPLES.with(std::cell::Cell::get), 0, "missing retained tiles never trigger conversion");
+        crate::images::CROP_PIXELS.with(|n| n.set(0));
         let cold = r.render(&d, 64, 64, view, &opts);
+        assert_eq!(crate::images::CROP_PIXELS.with(std::cell::Cell::get), 0, "opaque mips borrow source rows without a crop allocation");
         let converted = TINT_SAMPLES.with(std::cell::Cell::get);
         assert!(converted > 0 && converted < (w * h) as usize / 2, "only visible source blocks are converted: {converted}");
         TINT_SAMPLES.with(|n| n.set(0));
@@ -1741,4 +1743,267 @@ fn solo_plate_inner_screen_guides_leave_group_artwork_unchanged() {
     let baseline = renderer.render(&doc, 40, 20, Affine::IDENTITY, &RenderOptions { hidden: [id].into_iter().collect(), ..opts.clone() });
     let shown = renderer.render(&doc, 40, 20, Affine::IDENTITY, &opts);
     assert!(shown.pixels == baseline.pixels, "inner Screen preserves the artwork under its black guide");
+}
+
+#[test]
+fn opaque_tint_keeps_its_captured_conversion_until_sampling() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    let conversions = [cms::SRGB, cms::PROPHOTO_RGB].map(|rgb| Arc::new(Cms::new(&ColorSettings { rgb: rgb.into(), ..Default::default() }).unwrap()));
+    let mut d = doc(ImageBlob::new("image/tiff", gray_pixel_tiff(128)), Some(Paint::solid(Color::BLACK)));
+    let id = d.layers[0].children().unwrap()[1].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let sample = vello_cpu::color::PremulRgba8 { r: 128, g: 128, b: 128, a: 255 };
+    let source = vello_cpu::Pixmap::from_parts(vec![sample], 1, 1);
+    let (tint, expected) = cms::with_active(conversions[0].clone(), || {
+        let tint = crate::renderer::image_tint(&d, d.node(id).unwrap(), crate::ink::Ink::Display, None).unwrap();
+        let expected = crate::images::colorized(&source, tint.clone());
+        (tint, expected)
+    });
+    cms::with_active(conversions[1].clone(), || {
+        let shown = crate::images::colorized(&source, tint);
+        assert_eq!(shown.data(), expected.data(), "sampling retains the conversion captured with the key");
+        let current = crate::renderer::image_tint(&d, d.node(id).unwrap(), crate::ink::Ink::Display, None).unwrap();
+        assert_ne!(shown.data(), crate::images::colorized(&source, current).data(), "the two conversions have different midtones");
+        d.node_mut(id).unwrap().extras_mut().colorize = None;
+        assert!(crate::renderer::image_tint(&d, d.node(id).unwrap(), crate::ink::Ink::Display, None).is_none());
+    });
+}
+
+#[test]
+fn opaque_tint_table_scans_retain_a_useful_resident_set() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    cms::with_active(Arc::new(Cms::new(&ColorSettings::default()).unwrap()), || {
+        let d = Document::new(20.0, 20.0);
+        let proof = separations(&["Cyan"]).proof.unwrap();
+        let paints: Vec<_> = (0..65).map(|i| Paint::solid(Color::cmyk(i as f32 / 64.0, 0.0, 0.0, 0.0))).collect();
+        let mut first = Vec::new();
+        for paint in &paints {
+            first.push(proof::opaque_tint_table(&d, paint, &proof, crate::ink::Ink::Display).unwrap());
+        }
+        for _ in 0..3 {
+            proof::OPAQUE_TABLE_BUILDS.with(|n| n.set(0));
+            for (paint, expected) in paints.iter().zip(&first) {
+                let shown = proof::opaque_tint_table(&d, paint, &proof, crate::ink::Ink::Display).unwrap();
+                assert_eq!(*shown, **expected);
+            }
+            assert!(proof::OPAQUE_TABLE_BUILDS.with(std::cell::Cell::get) <= 1, "a repeated scan retains 64 useful tables");
+        }
+        assert!(proof::opaque_tint_table(&d, &Paint::None, &proof, crate::ink::Ink::Display).is_none());
+    });
+}
+
+#[test]
+fn opaque_tint_decode_reduction_converts_samples_before_averaging() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    cms::with_active(Arc::new(Cms::new(&ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..Default::default() }).unwrap()), || {
+        let color = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+        for alpha in [255, 128, 0] {
+            let raw: Vec<_> = (0..800 * 800).flat_map(|i| [if i % 2 == 0 { 0 } else { 255 }, alpha]).collect();
+            let image =
+                craft_image_codecs::Image::from_raw(800, 800, craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, raw)
+                    .unwrap();
+            let bytes = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+            let mut d = doc_of(ImageBlob::png(bytes.clone()), Some(Paint::solid(color)), (800, 800), 1.0);
+            let id = d.layers[0].children().unwrap()[1].id;
+            d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+            let tint = crate::renderer::image_tint(&d, d.node(id).unwrap(), crate::ink::Ink::Display, None).unwrap();
+            struct Restore;
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    crate::paint::TEST_ALLOWANCE.with(|v| v.set(None));
+                    crate::paint::TEST_ROOM.with(|v| v.set(None));
+                }
+            }
+            let _restore = Restore;
+            crate::paint::TEST_ALLOWANCE.with(|v| v.set(Some(800 * 800)));
+            crate::paint::TEST_ROOM.with(|v| v.set(Some(0)));
+            assert_eq!(crate::paint::decode_reduced_tinted(&bytes, &tint).err(), Some(crate::paint::Undecoded::NoRoom));
+            crate::paint::TEST_ROOM.with(|v| v.set(None));
+            let pm = crate::paint::decode_reduced_tinted(&bytes, &tint).unwrap();
+            assert!(pm.width() < 800 && pm.height() < 800, "the decode allowance still reduces the image");
+            let endpoint = color.to_rgb();
+            let want = endpoint.map(|v| ((v + 1.0) * f32::from(alpha) / 2.0).round() as u8);
+            let px = pm.data()[pm.data().len() / 2];
+            assert!(
+                near([px.r, px.g, px.b, px.a], [want[0], want[1], want[2], alpha], 1),
+                "tinted source samples must be averaged: {px:?} vs {want:?}"
+            );
+            let failures = crate::paint::decode_failures();
+            assert!(crate::paint::decode_reduced_tinted(&[1, 2, 3], &tint).is_err());
+            assert!(crate::paint::decode_failures() > failures, "failed decode is reported");
+            let opts = RenderOptions { background: None, smooth_images: false, ..Default::default() };
+            let shown = Renderer::new().render(&d, 40, 20, Affine::scale(1.0 / 30.0), &opts);
+            if alpha == 255 {
+                assert!(near(shown.pixel(10, 10), [want[0], want[1], want[2], alpha], 2), "the renderer uses converted reduced pixels");
+                let mut duplicate = d.node(id).unwrap().clone();
+                duplicate.id = d.alloc_id();
+                d.insert(Some(d.layers[0].id), 2, duplicate).unwrap();
+                let stacked = Renderer::new().render(&d, 40, 20, Affine::scale(1.0 / 30.0), &opts);
+                assert!(near(stacked.pixel(10, 10), shown.pixel(10, 10), 2), "reduced stack samples are not tinted twice");
+                let mut corrupt = bytes.clone();
+                let at = corrupt.windows(4).position(|v| v == b"IDAT").unwrap() + 4;
+                corrupt[at] = 0;
+                let bad = ImageBlob::png(corrupt);
+                assert!(crate::paint::reduced_size(&bad.bytes).is_some(), "the corrupt source retains its reducible header");
+                d.images.insert("pic".into(), bad);
+                let mut renderer = Renderer::new();
+                let marked = RenderOptions { mark_undecoded_images: true, ..opts.clone() };
+                let failed = renderer.render(&d, 40, 20, Affine::scale(1.0 / 30.0), &marked);
+                let attempts = crate::paint::image_decodes();
+                renderer.render(&d, 40, 20, Affine::scale(1.0 / 30.0), &marked);
+                assert_eq!(crate::paint::image_decodes(), attempts, "an unreadable reduced source is not decoded each frame");
+                d.images.insert("pic".into(), ImageBlob::png(bytes.clone()));
+                let repaired = renderer.render(&d, 40, 20, Affine::scale(1.0 / 30.0), &marked);
+                assert_ne!(failed.pixel(10, 10), repaired.pixel(10, 10));
+                assert!(near(repaired.pixel(10, 10), shown.pixel(10, 10), 2), "repair recovers the converted source samples");
+            }
+        }
+    });
+}
+
+#[test]
+fn opaque_symbol_images_in_pattern_tiles_follow_selected_plates() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    let mut d = doc(ImageBlob::new("image/tiff", gray_pixel_tiff(0)), None);
+    d.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), global: true, spot: true });
+    let id = d.layers[0].children().unwrap()[1].id;
+    let mut image = d.node(id).unwrap().clone();
+    image.extras_mut().colorize = Some(Box::new(Paint::Solid { color: Color::rgb(1.0, 0.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 }));
+    image.extras_mut().colorize_opaque = true;
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Image".into(), dynamic: false, art: Arc::new(image) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Image".into(), xf: Affine::IDENTITY });
+    let mut pattern = PatternDef::new("Image tiles", vec![Arc::new(instance)]);
+    pattern.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+    d.patterns.push(pattern);
+    *d.node_mut(id).unwrap() =
+        Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(pattern_paint("Image tiles"), Paint::None, 0.0));
+    let mut r = Renderer::new();
+    for plate in ["Cyan", "Ink", "Cyan"] {
+        let shown = r.render(&d, 40, 20, Affine::IDENTITY, &separations(&[plate]));
+        if plate == "Cyan" {
+            assert_eq!(shown.pixel(10, 10), [255; 4], "hidden spot ink contributes no process color");
+        } else {
+            assert!(shown.pixel(10, 10)[0] < 20, "the visible spot plate paints its coverage");
+        }
+    }
+    let good = d.images.insert("pic".into(), ImageBlob::png(vec![1, 2, 3])).unwrap();
+    let opts = RenderOptions { mark_undecoded_images: true, ..separations(&["Ink"]) };
+    let failed = r.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+    d.images.insert("pic".into(), good);
+    let repaired = r.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+    assert_ne!(failed, repaired, "failed pattern pixels cannot remain after the source is repaired");
+}
+
+#[test]
+fn separation_masks_resolve_original_symbol_colors() {
+    let mut d = Document::new(40.0, 20.0);
+    let rect = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0));
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Mask".into(), dynamic: false, art: Arc::new(art) });
+    let mask = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mask".into(), xf: Affine::IDENTITY });
+    let mut owner = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let id = owner.id;
+    owner.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    d.insert(Some(d.layers[0].id), 0, owner).unwrap();
+    let opts = RenderOptions { mask_view: Some(id), ..Default::default() };
+    let mut r = Renderer::new();
+    let expected = r.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+    assert!(expected[0] < 250, "cyan has less luminance than white");
+    for plates in [&["Black"][..], &["Cyan"], &["Black"]] {
+        let shown = r.render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { proof: separations(plates).proof, ..opts.clone() });
+        assert_eq!(shown.pixel(10, 10), expected, "the mask resolves unseparated symbol art");
+    }
+    d.symbols.clear();
+    let missing = r.render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { proof: separations(&["Black"]).proof, ..opts.clone() });
+    assert_ne!(missing.pixel(10, 10), expected, "missing symbols must not reuse old mask pixels");
+}
+
+#[test]
+fn opaque_tint_borrowed_regions_preserve_edges_and_reject_invalid_bounds() {
+    let mut d = doc(ImageBlob::new("image/tiff", gray_pixel_tiff(128)), Some(Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.5))));
+    let id = d.layers[0].children().unwrap()[1].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let tint = crate::renderer::image_tint(&d, d.node(id).unwrap(), crate::ink::Ink::Display, None).unwrap();
+    let data = (0..35)
+        .map(|i| {
+            let g = (i * 7) as u8;
+            vello_cpu::color::PremulRgba8 { r: g, g, b: g, a: 255 }
+        })
+        .collect();
+    let pm = Arc::new(vello_cpu::Pixmap::from_parts(data, 7, 5));
+    for region in [(0, 0, 7, 5), (2, 2, 5, 3), (6, 4, 1, 1)] {
+        let (x, y, w, h) = region;
+        let copied = Arc::new(crate::images::crop(&pm, x, y, w, h).unwrap());
+        let expected = crate::images::stacked(&[copied], std::slice::from_ref(&tint), 2).unwrap();
+        let borrowed = crate::images::stacked_region(std::slice::from_ref(&pm), std::slice::from_ref(&tint), 2, region).unwrap();
+        assert_eq!(borrowed[0].data(), expected[0].data(), "odd edge blocks keep the same samples");
+    }
+    for region in [(0, 0, 0, 1), (0, 0, 1, 0), (7, 0, 1, 1), (0, 5, 1, 1), (u32::MAX, 0, 2, 1)] {
+        assert!(crate::images::stacked_region(std::slice::from_ref(&pm), std::slice::from_ref(&tint), 2, region).is_none());
+    }
+}
+
+#[test]
+fn opaque_tint_table_scans_adapt_when_some_paints_stay_warm() {
+    // GUARDS: a hit on one retained tint must not keep unrelated stale tables alive.
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    for retained in [1, 32, 63] {
+        cms::with_active(Arc::new(Cms::new(&ColorSettings::default()).unwrap()), || {
+            let d = Document::new(20.0, 20.0);
+            let proof = separations(&["Cyan"]).proof.unwrap();
+            let paints: Vec<_> = (0..128).map(|i| Paint::solid(Color::cmyk(i as f32 / 128.0, 0.0, 0.0, 0.0))).collect();
+            let mut original = Vec::new();
+            for paint in &paints[..64] {
+                original.push(proof::opaque_tint_table(&d, paint, &proof, crate::ink::Ink::Display).unwrap());
+            }
+            let changed: Vec<_> = paints[..retained].iter().chain(&paints[64..128 - retained]).collect();
+            let expected: Vec<_> =
+                changed.iter().map(|paint| proof::opaque_tint_table(&d, paint, &proof, crate::ink::Ink::Display).unwrap()).collect();
+            // Even a hit between every miss must allow stale entries to age out.
+            for _ in 0..65 {
+                for (paint, expected) in changed.iter().zip(&expected) {
+                    let kept = proof::opaque_tint_table(&d, &paints[0], &proof, crate::ink::Ink::Display).unwrap();
+                    assert!(Arc::ptr_eq(&kept, &original[0]), "the retained tint stays resident");
+                    let shown = proof::opaque_tint_table(&d, paint, &proof, crate::ink::Ink::Display).unwrap();
+                    assert_eq!(*shown, **expected, "admission preserves the converted colors");
+                }
+            }
+            proof::OPAQUE_TABLE_BUILDS.with(|n| n.set(0));
+            for _ in 0..3 {
+                for paint in &changed {
+                    proof::opaque_tint_table(&d, paint, &proof, crate::ink::Ink::Display).unwrap();
+                }
+            }
+            assert_eq!(proof::OPAQUE_TABLE_BUILDS.with(std::cell::Cell::get), 0, "the changed working set warms with {retained} retained tints");
+        });
+    }
+}
+
+#[test]
+fn opaque_tint_table_scans_adapt_after_proof_settings_change() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    cms::with_active(Arc::new(Cms::new(&ColorSettings::default()).unwrap()), || {
+        let d = Document::new(20.0, 20.0);
+        let paints: Vec<_> = (0..65).map(|i| Paint::solid(Color::cmyk(i as f32 / 64.0, 0.0, 0.0, 0.0))).collect();
+        for plate in ["Cyan", "Black", "Cyan"] {
+            let proof = separations(&[plate]).proof.unwrap();
+            // One scan retires a stale full set, the next fills the new resident set.
+            for _ in 0..2 {
+                for paint in &paints {
+                    proof::opaque_tint_table(&d, paint, &proof, crate::ink::Ink::Display).unwrap();
+                }
+            }
+            proof::OPAQUE_TABLE_BUILDS.with(|n| n.set(0));
+            for paint in &paints {
+                proof::opaque_tint_table(&d, paint, &proof, crate::ink::Ink::Display).unwrap();
+            }
+            assert!(proof::OPAQUE_TABLE_BUILDS.with(std::cell::Cell::get) <= 1, "changed proof settings acquire a useful warm set");
+            assert!(proof::opaque_tint_table(&d, &Paint::None, &proof, crate::ink::Ink::Display).is_none());
+            let paint = &paints[0];
+            proof::OPAQUE_TABLE_BUILDS.with(|n| n.set(0));
+            proof::opaque_tint_table(&d, paint, &proof, crate::ink::Ink::Display).unwrap();
+            proof::opaque_tint_table(&d, paint, &proof, crate::ink::Ink::Display).unwrap();
+            assert_eq!(proof::OPAQUE_TABLE_BUILDS.with(std::cell::Cell::get), 0, "unusable paint does not discard the resident set");
+        }
+    });
 }

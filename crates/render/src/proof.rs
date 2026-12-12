@@ -184,6 +184,8 @@ struct OpaqueTintTable {
     paint: Paint,
     ink: crate::ink::Ink,
     display: u64,
+    /// Full-cache misses for this conversion since this entry was last used.
+    cold_misses: u8,
     table: Arc<[[u32; 3]; 256]>,
 }
 
@@ -196,28 +198,38 @@ pub(crate) fn opaque_tint_table(doc: &Document, paint: &Paint, proof: &ProofSetu
     let visible = proof.separations.as_deref()?;
     let Paint::Solid { color, swatch, tint } = paint else { return None };
     let c = cms::active();
-    let plates = Plates::new(doc, proof, &c);
-    let display = crate::ink::conversion_identity();
-    let mut tables = OPAQUE_TINT_TABLES.lock().unwrap_or_else(|e| e.into_inner());
-    tables.retain(|e| e.plates.cms.strong_count() > 0);
-    if let Some(entry) = tables.iter().find(|e| e.plates == plates && e.paint == *paint && e.ink == ink && e.display == display) {
-        return Some(entry.table.clone());
-    }
-    #[cfg(test)]
-    OPAQUE_TABLE_BUILDS.with(|n| n.set(n.get() + 1));
-    let table = Arc::new(std::array::from_fn(|dark| {
-        let dark = dark as f32 / 255.0;
-        let link = swatch.as_deref().map(|s| (s, tint * dark));
-        ink.rgb(&plate_color(doc, &c, proof, visible, &color.tinted(dark), link, None)).map(f32::to_bits)
-    }));
-    // Other live documents cannot evict this conversion's warm tint tables.
-    if tables.iter().filter(|e| e.display == display).count() >= 64
-        && let Some(oldest) = tables.iter().position(|e| e.display == display)
-    {
-        tables.remove(oldest);
-    }
-    tables.push(OpaqueTintTable { plates, paint: paint.clone(), ink, display, table: table.clone() });
-    Some(table)
+    cms::with_active(c.clone(), || {
+        let plates = Plates::new(doc, proof, &c);
+        let display = crate::ink::conversion_identity();
+        let mut tables = OPAQUE_TINT_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        tables.retain(|e| e.plates.cms.strong_count() > 0);
+        if let Some(entry) = tables.iter_mut().find(|e| e.plates == plates && e.paint == *paint && e.ink == ink && e.display == display) {
+            entry.cold_misses = 0;
+            return Some(entry.table.clone());
+        }
+        #[cfg(test)]
+        OPAQUE_TABLE_BUILDS.with(|n| n.set(n.get() + 1));
+        let table = Arc::new(std::array::from_fn(|dark| {
+            let dark = dark as f32 / 255.0;
+            let link = swatch.as_deref().map(|s| (s, tint * dark));
+            ink.rgb(&plate_color(doc, &c, proof, visible, &color.tinted(dark), link, None)).map(f32::to_bits)
+        }));
+        // Retain a useful resident set during scans larger than the cache. Admitting each
+        // miss would evict the next frame's first hit and rebuild the entire scan. Age each
+        // entry separately so hits protect only the tables actually used, allowing changed
+        // paints and proof settings to replace stale entries even amid frequent hits.
+        if tables.iter().filter(|e| e.display == display).count() >= 64 {
+            for entry in tables.iter_mut().filter(|e| e.display == display) {
+                entry.cold_misses = entry.cold_misses.saturating_add(1);
+            }
+            tables.retain(|e| e.display != display || e.cold_misses < 64);
+            if tables.iter().filter(|e| e.display == display).count() >= 64 {
+                return Some(table);
+            }
+        }
+        tables.push(OpaqueTintTable { plates, paint: paint.clone(), ink, display, cold_misses: 0, table: table.clone() });
+        Some(table)
+    })
 }
 
 /// A configured effect color is still in its original inks when the effect creates pixels.

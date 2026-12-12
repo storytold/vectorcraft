@@ -19,11 +19,20 @@ pub(crate) fn image_tint(doc: &Document, n: &Node, ink: Ink, proof: Option<&proo
     {
         return None;
     }
-    let rgb = |c: &vectorcraft_color::Color| ink.rgb(c).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-    Some(images::Tint {
-        rgb: rgb(&c),
-        plates: if n.colorize_opaque() { proof.and_then(|p| proof::opaque_tint_table(doc, n.extras().colorize.as_deref()?, p, ink)) } else { None },
-        paper: n.colorize_opaque().then(|| (c.into(), ink, ink::conversion_identity(), vectorcraft_color::cms::profiles_generation())),
+    let cms = vectorcraft_color::cms::active();
+    vectorcraft_color::cms::with_active(cms.clone(), || {
+        let rgb = |c: &vectorcraft_color::Color| ink.rgb(c).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        Some(images::Tint {
+            rgb: rgb(&c),
+            direct: false,
+            conversion: n.colorize_opaque().then(|| images::TintConversion(cms, ink::conversion_identity())),
+            plates: if n.colorize_opaque() {
+                proof.and_then(|p| proof::opaque_tint_table(doc, n.extras().colorize.as_deref()?, p, ink))
+            } else {
+                None
+            },
+            paper: n.colorize_opaque().then(|| (c.into(), ink, ink::conversion_identity(), vectorcraft_color::cms::profiles_generation())),
+        })
     })
 }
 
@@ -183,6 +192,12 @@ impl Renderer {
             kept
         } else if let Some(pm) = mips.then(|| self.kept_mip(f, im, embedded, outline, tint.clone(), unit)).flatten() {
             Some(pm)
+        } else if let Some(reduced) = tint.as_ref().and_then(|t| reduced_opaque(f.doc, im, embedded, t)) {
+            reduced.map(|(key, pm)| {
+                let source = (pm.width(), pm.height());
+                let (key, pm) = if mips { image_mip(key, pm, unit) } else { (key, pm) };
+                Shown::mip(pm, source, key.mip)
+            })
         } else {
             self.image_pixmap(f.doc, &im.key, im.pixels.as_deref(), embedded, outline, !mips).and_then(|(key, pm)| {
                 let level = mip_level(unit, pm.width(), pm.height());
@@ -335,11 +350,16 @@ impl Renderer {
         for n in stack.members.iter() {
             let NodeKind::Image(im) = &n.kind else { return None };
             let shown = doc.shown_image(n, im);
-            let (mut k, pm) = self.image_pixmap(doc, &shown.key, shown.pixels.as_deref(), n.extras().embedded_profile, false, true)?;
+            let mut tint = image_tint(doc, n, f.ink, f.opts.proof.as_ref())?;
+            let (mut k, pm) = if let Some(reduced) = reduced_opaque(doc, &shown, n.extras().embedded_profile, &tint) {
+                tint.direct = true;
+                reduced?
+            } else {
+                self.image_pixmap(doc, &shown.key, shown.pixels.as_deref(), n.extras().embedded_profile, false, true)?
+            };
             k.tint = n.colorize_opaque().then_some(images::Tint::OPAQUE);
             own.push((k, (pm.width(), pm.height())));
             pixels.push(pm);
-            let tint = image_tint(doc, n, f.ink, f.opts.proof.as_ref())?;
             tints.push(tint);
         }
         let keys = crate::stacked::StackKeys::new(own);
@@ -356,7 +376,8 @@ impl Renderer {
         }
         let mut made = None;
         for (at, pm) in images::stacked(&pixels, &tints, level)?.into_iter().enumerate() {
-            let Some(tint) = tints.get(at).cloned() else { continue };
+            let Some(mut tint) = tints.get(at).cloned() else { continue };
+            tint.direct = false;
             let Some(k) = key(&keys, at, tint, level) else { continue };
             let pm = images::store().insert(k.clone(), Arc::new(pm));
             if k == wanted {
@@ -787,8 +808,13 @@ fn opaque_mip(key: images::ImageKey, pm: Arc<Pixmap>, tint: images::Tint, level:
         let tile_key = images::ImageKey { tile: Some((col as u16, row as u16)), ..key.clone() };
         let tile = lookup(&tile_key, true).or_else(|| {
             let (x, y) = (col * t * side, row * t * side);
-            let part = images::crop(&pm, x, y, (t * side).min(w - x), (t * side).min(h - y))?;
-            let made = images::stacked(&[Arc::new(part)], std::slice::from_ref(&tint), level)?.pop()?;
+            let made = images::stacked_region(
+                std::slice::from_ref(&pm),
+                std::slice::from_ref(&tint),
+                level,
+                (x, y, (t * side).min(w - x), (t * side).min(h - y)),
+            )?
+            .pop()?;
             Some(images::store().insert(tile_key, Arc::new(made)))
         })?;
         images::paste(&mut out, &tile, (col * t - at.0) as usize, (row * t - at.1) as usize);
@@ -850,4 +876,37 @@ fn colorized_pixmap(key: images::ImageKey, pm: &Pixmap, tint: images::Tint) -> (
     }
     let pm = images::store().insert(key.clone(), Arc::new(images::colorized(pm, tint)));
     (key, pm)
+}
+
+type DecodedTint = (images::ImageKey, Arc<Pixmap>);
+
+/// A large opaque image must convert source samples while the decoder still has them.
+/// `None` leaves ordinary decoding in charge; an inner failure is never retried as grayscale.
+fn reduced_opaque(doc: &Document, im: &vectorcraft_doc::ImageObject, embedded: bool, tint: &images::Tint) -> Option<Option<DecodedTint>> {
+    let blob = doc.image_blob(im)?;
+    if tint.paper.is_none() || crate::paint::reduced_size(&blob.bytes).is_none() {
+        return None;
+    }
+    let (key, _, _) = blob_key_with(blob, embedded);
+    let key = images::ImageKey { tint: Some(tint.clone()), ..key };
+    Some((|| {
+        if let Some(pm) = lookup(&key, true) {
+            return Some((key, pm));
+        }
+        if images::store().is_undecodable(&key.content) {
+            crate::paint::add_decode_failures(1);
+            return None;
+        }
+        let pm = match crate::paint::decode_reduced_tinted(&blob.bytes, tint) {
+            Ok(pm) => pm,
+            Err(why) => {
+                if why == crate::paint::Undecoded::Unreadable {
+                    images::store().set_undecodable(key.content.clone());
+                }
+                return None;
+            }
+        };
+        images::remember_size(blob, (pm.width(), pm.height()));
+        Some((key.clone(), images::store().insert(key, Arc::new(pm))))
+    })())
 }
