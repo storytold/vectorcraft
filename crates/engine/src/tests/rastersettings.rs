@@ -823,7 +823,7 @@ fn the_images_of_spot_inks_look_like_the_art() {
     let d = &s.doc().unwrap().doc;
     assert_eq!(images_at(d, d.node(r).unwrap(), CENTER).len(), 2, "the process colors and the ink");
     let off = look(&s).iter().zip(&art).map(|(a, b)| a.abs_diff(*b)).max();
-    assert!(off.is_some_and(|v| v <= 10),"at most {off:?} of 255 off");
+    assert!(off.is_some_and(|v| v <= 10), "at most {off:?} of 255 off");
 }
 
 /// A colorized image that raster effects turn into new pixels is not colorized again: its color is
@@ -863,6 +863,9 @@ fn some_raster_effects_make_spot_inks_process_colors() {
     let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
     one_process_image(&flat, flat.node(r).unwrap(), "grayscale");
     s.execute(C, &json!({"colorModel": "rgb"})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"linear": true}, "ids": [r.0]})).unwrap();
+    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+    one_process_image(&flat, flat.node(r).unwrap(), "linear Gaussian Blur");
     s.execute("effect.apply", &json!({"effect": "artistic.filmGrain", "ids": [r.0]})).unwrap();
     let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
     one_process_image(&flat, flat.node(r).unwrap(), "Film Grain");
@@ -929,5 +932,33 @@ fn rasterize_to_grayscale_or_bitmap_makes_a_grayscale_image() {
         let img = id(&s.execute("object.rasterize", &json!({"ppi": 72, "colorModel": "grayscale"})).unwrap());
         s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [img.0]})).unwrap();
         assert!(s.doc().unwrap().doc.node(img).unwrap().extras().colorize.is_some(), "{mode}: colorized");
+    }
+}
+
+#[test]
+fn blending_that_changes_white_uses_a_process_image_without_changing_the_art() {
+    use vectorcraft_color::BlendMode;
+    for mode in [BlendMode::Screen, BlendMode::Lighten, BlendMode::Overlay, BlendMode::SoftLight, BlendMode::HardLight, BlendMode::ColorDodge] {
+        let (mut s, r) = inked("rgb", 100);
+        let top = id(&s.execute("shape.rectangle", &json!({"x": 80, "y": 50, "width": 100, "height": 100})).unwrap());
+        s.execute("paint.setFill", &json!({"color": "#4080c0", "ids": [top.0]})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true, "ids": [top.0]})).unwrap();
+        let mut d = (*s.doc().unwrap().doc).clone();
+        d.node_mut(top).unwrap().blend = mode;
+        let group = vectorcraft_doc::Node::group(d.alloc_id(), vec![Arc::new(d.node(r).unwrap().clone()), Arc::new(d.node(top).unwrap().clone())]);
+        let group_id = group.id;
+        let mut group = group;
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+        d.layers = vec![Arc::new(group)];
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let images = images_at(&flat, flat.node(group_id).unwrap(), CENTER);
+        assert!(images.len() == 1 && images[0].0.is_none(), "{mode:?}: process fallback");
+        let area = craft_geom::Rect::new(0.0, 0.0, 220.0, 200.0);
+        // Effect images use export supersampling, rather than the canvas's shape-by-shape edges.
+        let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, supersample: true, ..Default::default() };
+        let expected = vectorcraft_render::Renderer::new().render_region_with(&d, area, 1.0, &opts).pixels;
+        let actual = vectorcraft_render::Renderer::new().render_region(&flat, area, 1.0, true).pixels;
+        let off = expected.iter().zip(actual).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        assert!(off <= 3, "{mode:?}: fallback differs by {off}");
     }
 }

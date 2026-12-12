@@ -13129,14 +13129,15 @@ them; any of them changes them
 in one undo step.
 
 With `preserveSpotColors` (default true) and the document's `colorModel`, PDF export and Expand Appearance keep the spot
-inks of objects that shadows, glows, Feather, Gaussian Blur, Radial Blur or Effect › Rasterize turn into images
+inks of objects that shadows, glows, Feather, nonlinear Gaussian Blur, Radial Blur or Effect › Rasterize turn into images
 ([Spot colors and transparency](https://helpx.adobe.com/illustrator/using/effects.html)). Each ink becomes an image
 colorized with its swatch, multiplied over an image of the process colors, in one group, with an opacity mask where the
 object is see-through. An object in one solid spot ink
 is that ink's image alone in the group. VectorCraft makes one process-color image instead when the object has another
-raster effect, a 3D effect, a color adjustment, a brush stroke, a color mask or a placed document, or a Difference,
-Exclusion, Hue, Saturation, Color or Luminosity blending mode inside it. Shadows and outer glows under vector art, and
-the images in SVG, are in process colors. With it off, every image is in process colors.
+raster effect (including linear Gaussian Blur), a 3D effect, a color adjustment, a brush stroke, a color mask or a placed
+document, or a blending mode other than Normal, Multiply, Darken or Color Burn inside it. Opacity masks inside the
+rasterized art that use symbols, patterns, brush strokes or placed documents also use this fallback. Shadows and outer
+glows under vector art, and the images in SVG, are in process colors. With it off, every image is in process colors.
 
 PDF export renders the raster effects of every kind of object this way (paths, groups, layers, type,
 images, symbol instances, live objects, and those in opacity masks, symbols and pattern tiles): shadows and outer glows
@@ -13174,8 +13175,9 @@ are part of the image, and the shadows and glows below it are cast by the image.
 8.4 million pixels, at most 32,768 a side, on its own grid and then at the view's zoom: an image pixel wider than a
 screen pixel shows as one flat square, and smaller ones are averaged. A larger image is made from the art drawn at the canvas's resolution
 (lower for very large art), and its pixels no wider than a pixel of that drawing show the art as drawn.
-When Rasterize is an object's only raster effect, Expand Appearance and PDF and SVG export replace the object with the
-image `object.rasterize` makes with the same options.
+When Rasterize is an object's only raster effect, Expand Appearance and PDF export replace the object with spot-ink
+images when the preservation rules above apply, or the process-color image `object.rasterize` makes with the same
+options otherwise. SVG export and `object.rasterize` always make process-color images.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"rasterize","params":{"useDocumentResolution":false,"resolution":150,"background":"white"}}}}

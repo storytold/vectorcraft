@@ -1220,13 +1220,13 @@ fn the_images_of_spot_inks_count_toward_the_raster_budget() {
         let pixels = super::rasterfx::raster_pixels(&d, &n, false, true);
 
         let mut budget = super::RasterBudget { images: 2, pixels: pixels * 10, left: 0 };
-        assert!(super::raster_image(&mut d, &n, &mut budget).is_err(), "{tint}%: three images may be needed");
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: three images may be needed");
         let mut budget = super::RasterBudget { images: 10, pixels: pixels * 3 - 1, left: 0 };
-        assert!(super::raster_image(&mut d, &n, &mut budget).is_err(), "{tint}%: and their pixels");
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: and their pixels");
 
         let mut budget = super::RasterBudget { images: 10, pixels: pixels * 10, left: 0 };
         let before = d.images.len();
-        assert!(super::raster_image(&mut d, &n, &mut budget).unwrap().is_some());
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).unwrap().is_some());
         assert_eq!((d.images.len() - before, budget.images, budget.pixels), (made, 10 - made as u32, pixels * (10 - made as u64)), "{tint}%");
     }
 }

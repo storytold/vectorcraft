@@ -7,9 +7,9 @@
 //! effect: the image (of the shadows and glows alone) goes under the untouched vector object.
 //! Effects that change the object itself (inner glow, feather, Gaussian blur) replace it
 //! with the image. An object whose only raster effect is a Rasterize of its own is replaced with
-//! the image Object › Rasterize makes with that effect's options. Expand Appearance makes its
-//! images with the same helpers. With Preserve Spot Colors, those images keep the spot inks of the
-//! object's colors ([`spots`]).
+//! process-color image Object › Rasterize makes with that effect's options, or a group of images
+//! keeping its spot inks when Preserve Spot Colors applies ([`spots`]). Expand Appearance makes
+//! its images with the same helpers.
 //!
 //! SVG has filters for shadows, glows, blurs and feathers but none for the Photoshop-style
 //! effects (Radial Blur, Unsharp Mask…) or Rasterize. Darkness shadows also need rendered images
@@ -483,7 +483,7 @@ pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) 
         .map_or(0, |(r, scale)| ((r.width() * scale).round() * (r.height() * scale).round()) as u64)
 }
 
-/// The image Object › Rasterize makes of `n` with the options of `n`'s Effect › Rasterize, when
+/// The images Effect › Rasterize makes of `n`, keeping its spot inks when eligible, when
 /// that is its only visible raster effect and is its own (not a fill's or a stroke's): made of `n`
 /// without that effect and without its transparency, which stays on the object. When Transform
 /// effects after the Rasterize effect move or copy its image ([`vectorcraft_render::rasterize_stage`]),
@@ -500,7 +500,7 @@ fn rasterize_effect_image(d: &mut Document, n: &Node) -> Option<Node> {
         "clippingMask": r.clipping_mask,
         "addAround": r.add_around,
     });
-    // shortcut: expanded Rasterize effects stay RGB, as the object keeps its own opacity mask and the
+    // The process-color fallback stays RGB, as the object keeps its own opacity mask and the
     // image's transparency would need one too; upgrade when CMYK images carry alpha.
     let mut image = match rasterize_in_spots(d, &whole, &p) {
         Some(image) => image,
@@ -527,7 +527,7 @@ fn rasterize_effect_image(d: &mut Document, n: &Node) -> Option<Node> {
     }
 }
 
-/// The images Object › Rasterize makes of `whole` with the params `p`, keeping the spot inks it is
+/// The images Effect › Rasterize makes of `whole` with the params `p`, keeping the spot inks it is
 /// painted with ([`spots::group`]); `None` when it keeps none, or an image can't be made.
 fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value) -> Option<Node> {
     if p["colorModel"] != RasterColorModel::Document.id() {
@@ -554,7 +554,7 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value) -> Option<Node>
     spots::group(d, (&pixels, width), plates, &place)
 }
 
-/// What [`rasterize_effect_image`] makes its image of:`n`, or the art before the Transform effects
+/// What [`rasterize_effect_image`] makes its image of: `n`, or the art before the Transform effects
 /// that move or copy the image, without the Rasterize effect and without its transparency; that
 /// effect's options; and the maps those Transform effects place the image by, the lowest first,
 /// without those that flatten it. `None` when `n` has another raster effect, when the Rasterize
@@ -931,7 +931,7 @@ fn inks_for(out: &mut Document, which: Which) {
     }
 }
 
-/// A copy of `doc` with [`staged`] applied in its layers,symbol definitions and pattern tiles,
+/// A copy of `doc` with [`staged`] applied in its layers, symbol definitions and pattern tiles,
 /// `None` when nothing changes.
 fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let holds = doc.layers.iter().any(|n| holds_stage(n))

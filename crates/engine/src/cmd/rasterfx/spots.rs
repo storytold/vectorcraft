@@ -112,8 +112,11 @@ impl Found {
                 NodeKind::PlacedDocument(_) => false,
                 NodeKind::Text(t) => t.runs.iter().all(|r| self.paint(d, &r.style.fill) && self.paint(d, &r.style.stroke)),
                 NodeKind::SymbolInstance { symbol, .. } => {
-                    !self.symbols.insert(symbol.clone())
-                        || d.symbols.iter().find(|s| s.name == *symbol).is_none_or(|s| self.visit(d, &s.art, true))
+                    e.symbol_overrides
+                        .iter()
+                        .all(|o| o.blend.is_none_or(blends_inks) && [&o.fill, &o.stroke].into_iter().flatten().all(|p| self.paint(d, p)))
+                        && (!self.symbols.insert(symbol.clone())
+                            || d.symbols.iter().find(|s| s.name == *symbol).is_none_or(|s| self.visit(d, &s.art, true)))
                 }
                 _ => true,
             };
@@ -143,30 +146,24 @@ impl Found {
 /// those, which would change the mask.
 fn plain(n: &Node) -> bool {
     let mut plain = true;
-    n.walk(&mut |n| {
-        let patterned = |p: &Paint| matches!(p, Paint::Pattern { .. });
-        plain &= match &n.kind {
-            NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => false,
-            NodeKind::Text(t) => !t.runs.iter().any(|r| patterned(&r.style.fill) || patterned(&r.style.stroke)),
-            _ => true,
-        } && !n.appearance.items.iter().any(|i| patterned(i.paint()));
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+        plain &= !matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+            && !vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }))
+            && !n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(l) if l.brush.is_some()));
     });
     plain
 }
 
-/// Does blending mode `mode` blend each ink by itself, leaving the ink below where there is none
-/// above or removing it? Difference, Exclusion and the modes that mix hue, saturation, color and
-/// luminosity don't.
+/// Does blending mode `mode` work with the white that replaces colors absent from a plate?
+/// Normal knocks out the ink below; Multiply, Darken and Color Burn leave it there. Other modes
+/// either change that ink or combine channels, so their art falls back to process colors.
 fn blends_inks(mode: BlendMode) -> bool {
-    !matches!(
-        mode,
-        BlendMode::Difference | BlendMode::Exclusion | BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity
-    )
+    matches!(mode, BlendMode::Normal | BlendMode::Multiply | BlendMode::Darken | BlendMode::ColorBurn)
 }
 
 /// Does effect `e` treat every ink alike? Those that move geometry, shadows, glows, Feather,
-/// Gaussian and Radial Blur, and Rasterize in the document's color model do. The other raster
-/// effects, 3D and color adjustments work on the mixed colors.
+/// nonlinear Gaussian Blur, Radial Blur, and Rasterize in the document's color model do. Linear
+/// Gaussian Blur, the other raster effects, 3D and color adjustments work on the mixed colors.
 fn keeps_inks(e: &Effect) -> bool {
     if !e.visible || effects::is_geometry(&e.id) {
         return !e.visible || vectorcraft_plugins::effect::plugin_id(&e.id).is_none();
@@ -212,17 +209,25 @@ fn uncolor(d: &Document, n: &mut Node, white: &mut BTreeMap<String, ImageBlob>) 
     for item in &mut n.appearance.items {
         item.effects_mut().iter_mut().for_each(uncolor_effect);
     }
-    let colorized = n.extras().colorize.is_some();
+    let colorized = n.extras().colorize.as_deref().and_then(Paint::color).is_some()
+        && match &n.kind {
+            NodeKind::Image(im) => d.image_blob(im).is_some_and(ImageBlob::takes_colorize),
+            _ => false,
+        };
     if let NodeKind::Image(im) = &mut n.kind
         && !colorized
     {
-        let key = format!("{}\u{0}white", im.key);
-        let blank = white.get(&key).cloned().or_else(|| d.images.get(&im.key)?.map_rgb(|_| [255; 3]));
+        // Match the renderer's source, including pixels carried by the image itself.
+        let source = d.image_blob(im);
+        let key = format!("{}\u{0}white", source.map_or_else(|| im.key.clone(), ImageBlob::content_key));
+        let blank = white.get(&key).cloned().or_else(|| source?.map_rgb(|_| [255; 3]));
         // One that is white already, or can't be decoded, stays as it is.
         if let Some(blank) = blank {
             white.insert(key.clone(), blank);
             im.key = key;
+            im.pixels = None;
         }
+        n.extras_mut().colorize = None;
     }
     for c in n.children_mut().into_iter().flatten() {
         uncolor(d, Arc::make_mut(c), white);
@@ -320,3 +325,6 @@ fn colorize(n: &mut Node, paint: &Paint) {
         colorize(Arc::make_mut(c), paint);
     }
 }
+
+#[cfg(test)]
+mod tests;
