@@ -24,8 +24,7 @@ pub fn install(ctx: &egui::Context, app: &mut VectorcraftApp) -> Option<NativeMe
 
 /// Once per frame, before the UI: take what the native menu reported and run the clicks.
 pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let gate =
-        Gate::default().modal(app.file_dialog_open()).recording_shortcut(recording_shortcut(app)).text_editing(ctx.egui_wants_keyboard_input());
+    let gate = gate(app, ctx);
     let Some(menu) = app.services.native_menu.as_mut() else { return };
     menu.set_gate(gate);
     let clicks = menu.take_clicks(ctx);
@@ -39,9 +38,19 @@ pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// What the native menu may run this frame. File dialogs and app dialogs that take the keyboard block menu commands.
+/// A text field or the Type tool can take the keyboard. A focused document tab or button leaves it to the window.
+pub(crate) fn gate(app: &VectorcraftApp, ctx: &egui::Context) -> Gate {
+    Gate::default()
+        .modal(app.file_dialog_open() || app.dialog_has_keys())
+        .recording_shortcut(recording_shortcut(app))
+        .text_editing(crate::shortcuts::text_has_keys(app, ctx))
+}
+
 /// Once per frame, after the UI: bring the native menu up to date. A frame with a click away from
 /// the canvas or a key a field or a dialog took reads the menus again, as that input may change
-/// state the key doesn't list ([`last_press`]).
+/// state the key doesn't list ([`last_press`]). The model is built again first when its rows' state
+/// changed since the frame began, so a row this frame added (a recent font) is in the menus.
 pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if app.services.native_menu.is_none() {
         return;
@@ -52,15 +61,19 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let options = options().keys(&keys);
     // Out of the app while the layout reads it.
     let Some(mut menu) = app.services.native_menu.take() else { return };
-    for c in menu.sync_with(&state, || mac_layout(&stated(app), &options)) {
+    let read = || {
+        refresh(app, ctx);
+        mac_layout(&stated(app), &options)
+    };
+    for c in menu.sync_with(&state, read) {
         log::info!("menu: {} is {} on macOS and {} in VectorCraft, which keeps it", c.shortcut.portable(), c.system, c.command.id);
     }
     app.services.native_menu = Some(menu);
 }
 
 /// The menus with each item's title, shortcut, and whether it is on and checked, as they are now: AppKit's items show
-/// their own, where the in-window bar reads them from the command states. Read here and not from the model, which is
-/// built before the frame's input: a drag released or an Escape in this frame already shows. Each item's shortcut is
+/// their own, where the in-window bar reads them from the command states. Read here and not from the model: a drag
+/// released or an Escape in this frame already shows. Each item's shortcut is
 /// the one the menus show for it ([`crate::menus::item_shortcut`]), else its command's chord in the keymap, the user's
 /// set included, as the in-window bar's rows show it. It is also the item's key equivalent. The model's own shortcuts
 /// (Window rows, Settings' first page) are read again here: the model built before the window's first keymap has none.

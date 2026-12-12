@@ -183,6 +183,29 @@ fn the_print_dialog_is_titled_print_and_the_preset_editor_keeps_its_title() {
 }
 
 #[test]
+fn print_lengths_show_and_take_the_documents_general_unit() {
+    let (mut app, _) = app();
+    app.run("document.setUnits", json!({"units": "mm"})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("custom"));
+    // A4's width, and 10 mm, both stored in points.
+    set(&mut app, "width", json!(595.2756));
+    set(&mut app, "placement.x", json!(28.346457));
+    let texts = window_texts(&mut app);
+    let shows = |text: &str| texts.iter().any(|(t, _)| t == text);
+    assert!(shows("210 mm"), "Width shows in millimeters: {texts:?}");
+    assert!(shows("10 mm"), "the placement X shows in millimeters: {texts:?}");
+    assert!(!shows("595.28 pt"), "Width is not shown in points: {texts:?}");
+    // A number typed into Width is read in millimeters and stored in points.
+    press_control(&mut app, json!({"name": "Width", "index": 0}));
+    call(&mut app, "ui.text", json!({"text": "100"}));
+    call(&mut app, "ui.key", json!({"key": "Tab"}));
+    let width = fields(&app)["width"].as_f64().unwrap();
+    assert!((width - 100.0 * 72.0 / 25.4).abs() < 1e-6, "100 mm is stored as {width} pt");
+}
+
+#[test]
 fn print_sends_every_page_to_the_chosen_printer_and_keeps_the_settings() {
     let (mut app, jobs) = app();
     app.run("file.print", json!({})).unwrap();
@@ -243,6 +266,48 @@ fn done_keeps_the_settings_without_printing_and_bad_settings_keep_the_dialog() {
         (json!("Proofer"), json!(true), json!(true))
     );
     assert!(!crate::menus::enabled(&app, "print.printerSetup"), "the mock has no settings to open");
+}
+
+#[test]
+fn a_document_never_set_up_opens_print_on_the_paper_kept_last() {
+    let (mut app, _) = app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    // 100 × 150 mm, and a copy count, which stays with the document.
+    set(&mut app, "media", json!("custom"));
+    set(&mut app, "width", json!(283.4646));
+    set(&mut app, "height", json!(425.1969));
+    set(&mut app, "copies", json!(3));
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    let kept = app.session.prefs.last_print_paper.clone();
+    // Asking for the settings keeps nothing.
+    app.session.prefs.last_print_paper.clear();
+    app.run("print.setup", json!({})).unwrap();
+    assert!(app.session.prefs.last_print_paper.is_empty());
+    app.session.prefs.last_print_paper = kept.clone();
+
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    assert!(app.session.active().unwrap().doc.print_setup.is_none());
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "custom", "the custom paper comes back: {f}");
+    let near = |k: &str, pt: f64| f[k].as_f64().is_some_and(|v| (v - pt).abs() < 1e-3);
+    assert!(near("width", 283.4646) && near("height", 425.1969), "{f}");
+    assert_eq!(f["copies"], 1, "only the paper is carried to another document");
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert_eq!(app.session.prefs.last_print_paper, kept, "the same paper is kept");
+
+    // A kept paper that no longer reads (narrower than 72 pt) leaves the defaults.
+    app.session.prefs.last_print_paper.insert("width".into(), json!(5.0));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    let default = serde_json::to_value(vectorcraft_pdf::PrintSettings::default()).unwrap();
+    assert_eq!(fields(&app)["media"], default["media"]);
 }
 
 #[test]
@@ -1438,6 +1503,114 @@ fn a_spot_inks_icon_converts_it_to_process_and_back() {
     call_raw(&mut app, "ui.click", json!({"control": {"name": "Keep Gold as spot"}}));
     pump(&mut app);
     assert_eq!(inks(&app), json!([{"name": "Gold", "print": true, "convertToProcess": false}]));
+}
+
+#[test]
+fn a_separations_preview_shows_each_inks_plate() {
+    let services = Services { print: Some(Box::new(MockPrint(Jobs::default()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    // A 100% cyan square on the left and a 100% magenta one on the right.
+    for (x, color) in [(10, json!({"c": 100, "m": 0, "y": 0, "k": 0})), (110, json!({"c": 0, "m": 100, "y": 0, "k": 0}))] {
+        let id = app.session.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 80, "height": 80})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": color, "ids": [id]})).unwrap();
+        app.run("paint.setStroke", json!({"none": true, "ids": [id]})).unwrap();
+    }
+    let pv = app.session.execute("print.preview", &json!({"settings": {"output": {"mode": "separations"}}})).unwrap();
+    let job: vectorcraft_pdf::PrintSettings = serde_json::from_value(pv["settings"].clone()).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    // The gray of each square's middle on sheet `index`'s picture, 0 black to 255 white.
+    let grays = |index: usize| {
+        let sheet = &pv["sheets"][index];
+        let a: Vec<f64> = sheet["area"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+        let area = craft_geom::Rect::new(a[0], a[1], a[2], a[3]);
+        let image = super::print::art_image(&doc, job.print_layers, area, Some((&job, sheet["ink"].as_str().unwrap())));
+        let scale = image.size[0] as f64 / area.width();
+        [50.0, 150.0].map(|x| {
+            let (px, py) = (((x - area.x0) * scale) as usize, ((50.0 - area.y0) * scale) as usize);
+            let p = image.pixels[py * image.size[0] + px];
+            assert!(p.r() == p.g() && p.g() == p.b(), "sheet {index}: a plate is gray, got {p:?}");
+            p.r()
+        })
+    };
+    assert_eq!((pv["sheets"][0]["ink"].clone(), pv["sheets"][1]["ink"].clone()), (json!("Cyan"), json!("Magenta")));
+    let ([cyan_on_cyan, magenta_on_cyan], [cyan_on_magenta, magenta_on_magenta]) = (grays(0), grays(1));
+    assert!(cyan_on_cyan < 20 && magenta_on_cyan > 235, "Cyan plate: {cyan_on_cyan} under the cyan square, {magenta_on_cyan} under the magenta");
+    assert!(
+        cyan_on_magenta > 235 && magenta_on_magenta < 20,
+        "Magenta plate: {cyan_on_magenta} under the cyan square, {magenta_on_magenta} under the magenta"
+    );
+    // The dialog's preview pictures the first sheet's plate.
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "section", json!("Output"));
+    set(&mut app, "output.mode", json!("separations"));
+    pump(&mut app);
+    assert_eq!(super::print::shown_plate(&app).as_deref(), Some("Cyan"));
+}
+
+/// A colored shadow is separated as rendered pixels, while composite thumbnails keep its color.
+#[test]
+fn a_separations_preview_separates_raster_effects() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+    s.execute(
+        "effect.apply",
+        &json!({"ids": [id], "effect": "stylize.dropShadow", "params": {
+            "x": 40, "y": 40, "blur": 0, "opacity": 100, "mode": "normal", "color": "#ff00ff"
+        }}),
+    )
+    .unwrap();
+    let doc = &s.active().unwrap().doc;
+    let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+    let render = |ink: Option<&str>| super::print::art_image(doc, set.print_layers, area, ink.map(|ink| (&set, ink)));
+    let shadow = |image: &egui::ColorImage| image.pixels[(image.size[1] * 60 / 100) * image.size[0] + image.size[0] * 60 / 100];
+    let composite = render(None);
+    let p = shadow(&composite);
+    assert!(i16::from(p.r()) > i16::from(p.g()) + 50 && i16::from(p.b()) > i16::from(p.g()) + 50, "composite shadow stays colored: {p:?}");
+    let cyan = render(Some("Cyan"));
+    let magenta = render(Some("Magenta"));
+    for image in [&cyan, &magenta] {
+        assert!(!image.pixels.is_empty(), "the plate draws pixels");
+        assert!(image.pixels.iter().all(|p| p.r() == p.g() && p.g() == p.b()), "every plate pixel is gray");
+    }
+    assert!(i16::from(shadow(&cyan).r()) > i16::from(shadow(&magenta).r()) + 50, "magenta shadow belongs on the Magenta plate");
+    assert_eq!(render(None).pixels, composite.pixels, "plate rendering does not change composite state");
+}
+
+#[test]
+fn a_separations_preview_preserves_character_overprints() {
+    for stroke in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+        let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        s.execute("paint.setFill", &json!({"ids": [rect], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [rect], "none": true})).unwrap();
+        let text = s.execute("text.create", &json!({"x": 10, "y": 85, "text": "H", "size": 80})).unwrap()["id"].clone();
+        let paint = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        s.execute(paint, &json!({"ids": [text], "color": {"c": 50, "m": 0, "y": 0, "k": 0}})).unwrap();
+        if stroke {
+            s.execute("paint.setFill", &json!({"ids": [text], "none": true})).unwrap();
+        }
+        let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+        let render =
+            |s: &Session, plate: bool| super::print::art_image(&s.active().unwrap().doc, set.print_layers, area, plate.then_some((&set, "Cyan")));
+        let knockout = render(&s, true);
+        let composite = render(&s, false);
+        let glyph = knockout.pixels.iter().position(|p| p.r() > 100 && p.r() < 200).expect("the lighter glyph draws over cyan");
+        s.execute("object.setOverprint", &json!({"ids": [text], "fill": !stroke, "stroke": stroke})).unwrap();
+        let overprint = render(&s, true);
+        assert!(overprint.pixels[glyph].r() < 20, "overprinting characters keep solid cyan underneath");
+        assert_eq!(render(&s, false).pixels, composite.pixels, "composite rendering keeps its overprint behavior");
+        s.execute("object.setOverprint", &json!({"ids": [text], "fill": false, "stroke": false})).unwrap();
+        assert_eq!(render(&s, true).pixels, knockout.pixels, "a later knockout does not inherit cached overprint options");
+    }
 }
 
 /// What the Advanced section shows, read from the window's access tree after the pump has run: whether

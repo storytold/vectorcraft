@@ -200,6 +200,63 @@ fn tools_open_their_options() {
     }
 }
 
+#[test]
+fn select_by_path_opens_options_dialog_on_options_and_enter_and_has_help_bar_hint() {
+    let mut app = app_with(600, 400);
+    let ctx = crate::testing::ui_context();
+    settled(&mut app, &ctx, 0.1, 400.0);
+    app.select_tool(vectorcraft_tools::select_by_path::ID);
+    assert_eq!(
+        app.session.tool_options_of(vectorcraft_tools::select_by_path::ID)[vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS],
+        json!(false)
+    );
+
+    let opened = open_options(&mut app, vectorcraft_tools::select_by_path::ID).unwrap();
+    assert_eq!(opened["dialog"], json!(crate::dialogs::select_by_path_options::KIND));
+    assert_eq!(
+        app.dialogs().unwrap().with(|h| h.open_dialogs().last().and_then(|d| d.key.clone())),
+        Some(crate::dialogs::select_by_path_options::KIND.to_string())
+    );
+
+    // Closing the dialog and pressing Enter while Select by Path Tool is active opens it again.
+    let id = app.dialogs().unwrap().with(|h| h.open_dialogs().last().map(|d| d.id)).unwrap();
+    app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, id));
+    settled(&mut app, &ctx, 0.3, 400.0);
+    assert!(app.dialogs().unwrap().with(|h| h.open_dialogs().is_empty()), "closing the dialog clears it");
+    let view = app.view_info();
+    assert!(crate::canvas::tool_enter(&mut app, Mods::default(), view));
+    assert_eq!(
+        app.dialogs().unwrap().with(|h| h.open_dialogs().last().and_then(|d| d.key.clone())),
+        Some(crate::dialogs::select_by_path_options::KIND.to_string()),
+        "Enter while Select by Path Tool is active opens its options dialog"
+    );
+
+    // Toggling the option via tool.setOption updates the tool's option and persists across tool switches.
+    app.run(
+        "tool.setOption",
+        json!({ "tool": vectorcraft_tools::select_by_path::ID, "key": vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS, "value": true }),
+    )
+    .unwrap();
+    app.select_tool("selection");
+    app.select_tool(vectorcraft_tools::select_by_path::ID);
+    assert_eq!(
+        app.session.tool_options_of(vectorcraft_tools::select_by_path::ID)[vectorcraft_tools::select_by_path::IGNORE_FILL_AREAS],
+        json!(true),
+        "ignoreFillAreas persists across tool switches"
+    );
+
+    let hint: String = crate::chrome::tool_hint(vectorcraft_tools::select_by_path::ID, false).unwrap().into_iter().map(|(s, _)| s).collect();
+    assert!(
+        hint.starts_with("Drag across objects to select")
+            && hint.contains("Click to select one")
+            && hint.contains("Shift+Drag to toggle")
+            && hint.contains("Alt+Drag to remove")
+            && hint.contains("Alt+Shift+Drag to add")
+            && hint.ends_with("Escape cancels"),
+        "{hint}"
+    );
+}
+
 /// Type on a Path opens its options for the selected type on a path only: nothing selected and a path without type refuse.
 #[test]
 fn type_on_a_path_tools_open_options_for_the_selected_type_on_a_path() {
@@ -288,30 +345,44 @@ fn polygon_and_star_canvas_counts_persist_without_new_toolbar_dialogs() {
     }
 }
 
-/// The paint chips, drawing modes and the rest of the footer lie inside the rail at one and at two columns (one column
-/// shows the current drawing mode alone), and in two columns the three drawing modes sit side by side, each setting
-/// its mode (#1129). The window is tall enough for every tool and the controls under them, which scroll with the tools.
+/// The paint chips, drawing modes and the rest of the footer lie inside the rail's columns of tools at one and at two
+/// columns (one column shows the current drawing mode alone), with Compact Tools off and on. In two columns each of the
+/// three drawing modes has a button of its own, as large as Change Screen Mode's, that sets its mode (#1129): Draw
+/// Normal and Draw Behind side by side, Draw Inside and Change Screen Mode under them. The window is tall enough for
+/// every tool and the controls under them, which scroll with the tools.
 #[test]
 fn the_paint_and_drawing_mode_buttons_fit_the_toolbar_width() {
     let mut app = app_with(200, 200);
     let ctx = reader();
     let height = 2000.0;
-    let footer =
-        ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)", "Draw Normal (Shift+D)", "Draw Behind (Shift+D)", "Draw Inside (Shift+D)"];
-    let mut nodes = vec![];
-    for (k, double) in [false, true].into_iter().enumerate() {
+    let one = ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)", "Draw Normal (Shift+D)", "Change Screen Mode (F)"];
+    let modes = ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)", "Draw Inside (Shift+D)"];
+    let mut t0 = 0.0;
+    for (double, compact) in [(false, false), (false, true), (true, true), (true, false)] {
         app.run("window.toolbarColumns", json!({ "double": double })).unwrap();
-        nodes = settled(&mut app, &ctx, k as f64 * 10.0, height);
-        // The rail itself, not its dock grip, which is named for the pane too.
-        let rail = nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools")).and_then(bounds).expect("the rail is drawn");
-        for label in &footer[..if double { 6 } else { 4 }] {
+        app.run("window.toolbarCompact", json!({ "on": compact })).unwrap();
+        let nodes = settled(&mut app, &ctx, t0, height);
+        t0 += 10.0;
+        let case = format!("double {double}, compact {compact}");
+        let tools = cells(&app, &nodes).into_iter().reduce(egui::Rect::union).expect("the rail shows tools");
+        for label in one.iter().chain(if double { &modes[..] } else { &[] }) {
             let r = named_rect(&nodes, label);
-            assert!(rail.expand(0.5).contains_rect(r), "double {double}: {label} {r:?} in {rail:?}");
+            assert!(shown(&r), "{case}: {label} is hidden: {r:?}");
+            assert!(r.left() >= tools.left() - 0.5 && r.right() <= tools.right() + 0.5, "{case}: {label} {r:?} in {tools:?}");
+        }
+        if double {
+            let [normal, behind, inside] = modes.map(|label| named_rect(&nodes, label));
+            let screen = named_rect(&nodes, "Change Screen Mode (F)");
+            let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+            assert!(near(normal.top(), behind.top()) && near(inside.top(), screen.top()), "{case}: two lines of two");
+            assert!(normal.right() <= behind.left() && normal.bottom() <= inside.top(), "{case}: apart");
+            for r in [normal, behind, inside] {
+                assert!(near(r.width(), screen.width()) && near(r.height(), screen.height()), "{case}: {r:?} against {screen:?}");
+            }
         }
     }
-    let modes = ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)", "Draw Inside (Shift+D)"].map(|label| named_rect(&nodes, label));
-    assert!(modes.iter().all(|r| (r.top() - modes[0].top()).abs() < 0.5), "side by side: {modes:?}");
-    click(&mut app, &ctx, 20.0, modes[1].center(), height);
+    let nodes = settled(&mut app, &ctx, t0, height);
+    click(&mut app, &ctx, t0 + 10.0, named_rect(&nodes, modes[1]).center(), height);
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind);
 }
 
@@ -972,4 +1043,434 @@ fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
             assert!(glyph + 2.0 * gap <= side + 0.01, "scale {scale}: a {glyph}-point glyph and {gap}-point gaps fit the {what} {r:?}");
         }
     }
+}
+
+/// The shapes a frame painted inside `button`, leaving out its own fill and edge, which span it.
+fn painted_in(shapes: &[egui::Shape], button: egui::Rect) -> Vec<&egui::Shape> {
+    shapes
+        .iter()
+        .filter(|shape| {
+            let b = shape.visual_bounding_rect();
+            b.is_positive() && button.expand(0.01).contains_rect(b) && !(b.width() > button.width() * 0.9 && b.height() > button.height() * 0.9)
+        })
+        .collect()
+}
+
+/// The square a button's glyph is painted in: the largest shape painted inside it.
+fn glyph_square(shapes: &[egui::Shape], button: egui::Rect) -> egui::Rect {
+    painted_in(shapes, button)
+        .into_iter()
+        .map(egui::Shape::visual_bounding_rect)
+        .max_by(|a, b| a.area().total_cmp(&b.area()))
+        .unwrap_or_else(|| panic!("a glyph is painted in {button:?}"))
+}
+
+/// Whether `glyph` is `side` points square.
+fn square_of(glyph: egui::Rect, side: f32) -> bool {
+    (glyph.width() - side).abs() < 0.01 && (glyph.height() - side).abs() < 0.01
+}
+
+/// One column of tools in a window tall enough for all of them at UI scale `scale`: the screen-reader nodes and the
+/// painted shapes of a settled frame.
+fn one_column_frame(scale: f32) -> (Vec<Node>, Vec<egui::Shape>) {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.session.prefs.ui_scaling = f64::from(scale);
+    app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+    let height = 2000.0;
+    let nodes = settled(&mut app, &ctx, 0.0, height);
+    assert_eq!(ctx.zoom_factor(), scale, "the frames run at UI scale {scale}");
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, height)));
+    let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(0.3), screen_rect, ..Default::default() });
+    (nodes, crate::tests_labels::flat_painted_shapes(&out.shapes))
+}
+
+/// The tool buttons draw their glyphs 18 points square (18 pixels at UI scale 1, 36 at 2), centered in the 28-point
+/// button, while the icon column's glyphs stay 20 points square and Fill and Stroke keeps its 28 by 41 points.
+#[test]
+fn tool_glyphs_draw_18_points_square_in_their_buttons() {
+    for scale in [1.0_f32, 2.0] {
+        let (nodes, shapes) = one_column_frame(scale);
+        for tool in ["selection", "rectangle", "pen", "type"] {
+            let button = tool_rect(&nodes, tool);
+            assert!(square_of(button, 28.0), "scale {scale}: {tool}'s button {button:?}");
+            let glyph = glyph_square(&shapes, button);
+            assert!(square_of(glyph, 18.0), "scale {scale}: {tool}'s glyph {glyph:?}");
+            let pixels = glyph.width() * scale;
+            assert!((pixels - 18.0 * scale).abs() < 0.01, "scale {scale}: {tool}'s glyph covers {pixels} pixels");
+            let (left, right) = (glyph.left() - button.left(), button.right() - glyph.right());
+            let (top, bottom) = (glyph.top() - button.top(), button.bottom() - glyph.bottom());
+            assert!((left - right).abs() < 0.01 && (top - bottom).abs() < 0.01, "scale {scale}: {tool}'s glyph {glyph:?} centered in {button:?}");
+        }
+        let swatches = tl!("Swatches").to_string();
+        let cell = nodes
+            .iter()
+            .find(|n| n.role() == Role::Button && n.label() == Some(swatches.as_str()))
+            .and_then(bounds)
+            .expect("the icon column draws Swatches");
+        let glyph = glyph_square(&shapes, cell);
+        assert!(square_of(glyph, 20.0), "scale {scale}: the icon column's glyph {glyph:?}");
+        let proxy = named_rect(&nodes, "Fill and Stroke");
+        assert!((proxy.width() - 28.0).abs() < 0.01 && (proxy.height() - 41.0).abs() < 0.01, "scale {scale}: Fill and Stroke {proxy:?}");
+    }
+}
+
+/// The points that outline a painted shape: a path's points, or a mesh's visible vertices (its feathered edge's
+/// transparent ones left out).
+fn outline(shape: &egui::Shape) -> Vec<Pos2> {
+    match shape {
+        egui::Shape::Path(path) => path.points.clone(),
+        egui::Shape::Mesh(mesh) => mesh.vertices.iter().filter(|v| v.color.a() > 0).map(|v| v.pos).collect(),
+        other => panic!("an outline of {other:?}"),
+    }
+}
+
+/// The corner triangle of a tool group's button stays clear of the glyph: its long edge lies beyond the glyph square's
+/// bottom end corner, at UI scales 1 and 2.
+#[test]
+fn tool_group_triangles_clear_the_glyphs() {
+    for scale in [1.0_f32, 2.0] {
+        let (nodes, shapes) = one_column_frame(scale);
+        for tool in ["rectangle", "pen", "type"] {
+            let button = tool_rect(&nodes, tool);
+            let glyph = glyph_square(&shapes, button);
+            let triangle = painted_in(&shapes, button)
+                .into_iter()
+                .find(|shape| shape.visual_bounding_rect().min.x > button.center().x && shape.visual_bounding_rect().min.y > button.center().y)
+                .unwrap_or_else(|| panic!("scale {scale}: {tool}'s button paints its group's triangle"));
+            let edge = outline(triangle).iter().map(|p| p.x + p.y).fold(f32::INFINITY, f32::min);
+            let corner = glyph.right() + glyph.bottom();
+            assert!(edge > corner, "scale {scale}: {tool}'s triangle edge at x + y = {edge} clears its glyph {glyph:?} (corner at {corner})");
+        }
+    }
+}
+
+/// An icon button inside the rail's scope draws the rail's glyph through the ribbon place, and one in the controls under
+/// the tools keeps the standard place and the full `size.icon.lg` glyph. Fails if the ribbon look stops reaching the
+/// rail's buttons.
+#[test]
+fn rail_scope_sets_the_ribbon_glyph_and_the_footer_puts_back_the_standard_place() {
+    use craft::theme::Size;
+    use craft::ui::runtime::env::RootEnv;
+    use craft::ui::testing::Fixture;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    type Seen = (ControlPlace, u8, egui::Rect, ControlPlace, RibbonLook, egui::Rect, f32);
+    let seen: Rc<Cell<Option<Seen>>> = Rc::new(Cell::new(None));
+    let seen_in = Rc::clone(&seen);
+    let mut fixture = Fixture::new(move |ui| {
+        let lg = Env::of(ui).tokens.tokens().size.icon.lg;
+        let found = with_rail_glyph(ui, |ui| {
+            let place = Env::of(ui).get::<ControlPlace>();
+            let small = Env::of(ui).get::<RibbonLook>().small;
+            let rail = IconButton::new(IconId::new("more")).label("Rail").show(ui).response.rect;
+            let (footer_place, footer_look, footer) = with_standard_place(ui, |ui| {
+                let (place, look) = (Env::of(ui).get::<ControlPlace>(), Env::of(ui).get::<RibbonLook>());
+                (place, look, IconButton::new(IconId::new("more")).label("Footer").show(ui).response.rect)
+            });
+            (place, small, rail, footer_place, footer_look, footer)
+        });
+        let (place, small, rail, footer_place, footer_look, footer) = found;
+        seen_in.set(Some((place, small, rail, footer_place, footer_look, footer, lg)));
+    });
+    let mut root = RootEnv::new().density(Size::Compact);
+    root.sizes = crate::theme::app_sizes();
+    fixture.root(root).record_paint();
+    fixture.frame(vec![]);
+    let (place, small, rail, footer_place, footer_look, footer, lg) = seen.get().expect("the fixture drew a frame");
+    assert_eq!(place, ControlPlace::Ribbon, "the rail's scope is a ribbon place");
+    assert_eq!(f32::from(small), lg - 2.0, "the rail's glyph is two points under size.icon.lg ({lg})");
+    assert_eq!(footer_place, ControlPlace::Standard, "the controls under the tools are in the standard place");
+    assert_eq!(footer_look, RibbonLook::default(), "the controls under the tools have no ribbon look");
+    let mut paint = fixture.take_paint().expect("the fixture recorded its paint");
+    // The test reads the shapes; no renderer applies the textures.
+    paint.textures_delta.clear();
+    let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes);
+    let rail_glyph = glyph_square(&shapes, rail);
+    assert!(square_of(rail_glyph, lg - 2.0), "the rail's icon button draws a {} glyph: {rail_glyph:?}", lg - 2.0);
+    let footer_glyph = glyph_square(&shapes, footer);
+    assert!(!square_of(footer_glyph, lg - 2.0), "the footer's icon button keeps its own glyph: {footer_glyph:?}");
+}
+
+/// The textures the frames of one test uploaded, kept as their pixels are now: a full upload replaces a texture, a
+/// partial one writes its region into it, and a free drops it.
+#[derive(Default)]
+struct Textures(std::collections::HashMap<egui::TextureId, egui::ColorImage>);
+
+impl Textures {
+    /// Applies a frame's texture changes.
+    fn apply(&mut self, delta: &egui::TexturesDelta) {
+        for (id, changes) in &delta.set {
+            for change in changes {
+                let egui::ImageData::Color(image) = &change.image;
+                match change.pos {
+                    None => {
+                        self.0.insert(*id, (**image).clone());
+                    }
+                    Some([x0, y0]) => {
+                        let kept = self.0.get_mut(id).unwrap_or_else(|| panic!("a partial upload to {id:?} follows a full one"));
+                        for y in 0..image.size[1] {
+                            for x in 0..image.size[0] {
+                                kept.pixels[(y0 + y) * kept.size[0] + x0 + x] = image.pixels[y * image.size[0] + x];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for id in &delta.free {
+            self.0.remove(id);
+        }
+    }
+
+    /// Whether `id` is uploaded, not freed, and has a pixel that is not fully transparent.
+    fn live(&self, id: egui::TextureId) -> bool {
+        self.0.get(&id).is_some_and(|image| image.pixels.iter().any(|p| p.a() > 0))
+    }
+}
+
+/// One whole app frame in a window of `size`, keeping `textures` up to date; returns its nodes and output.
+fn tracked_frame(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    textures: &mut Textures,
+    time: f64,
+    events: Vec<Event>,
+    size: egui::Vec2,
+) -> (Vec<Node>, egui::FullOutput) {
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, size));
+    let mut out =
+        crate::testing::part_frame_uploads(app, ctx, egui::RawInput { time: Some(time), events, screen_rect, ..Default::default() }, |app, ui| {
+            app.tick(ui.ctx());
+            app.ui(ui);
+        });
+    textures.apply(&out.textures_delta);
+    out.textures_delta.clear();
+    let nodes = out.platform_output.accesskit_update.take().map(|u| u.nodes.into_iter().map(|(_, n)| n).collect()).unwrap_or_default();
+    (nodes, out)
+}
+
+/// The Tools rail's rect.
+fn tools_rail(nodes: &[Node]) -> egui::Rect {
+    nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools")).and_then(bounds).expect("the Tools rail is drawn")
+}
+
+/// The rail button named by one of `tools`, as the rail draws a slot under the name of the tool it shows.
+fn slot_button(nodes: &[Node], rail: egui::Rect, tools: &[&str]) -> Option<egui::Rect> {
+    let names: Vec<String> = tools.iter().filter_map(|id| tool_info(id).map(button_name)).collect();
+    nodes
+        .iter()
+        .filter(|n| n.role() == Role::Button && n.toggled().is_some() && n.label().is_some_and(|l| names.iter().any(|name| name == l)))
+        .filter_map(bounds)
+        .find(|r| rail.expand(0.5).contains_rect(*r) || !shown(r))
+}
+
+/// The row of `tool` in an open flyout menu, looked up apart from the rail's buttons.
+fn flyout_row(nodes: &[Node], tool: &str) -> Option<egui::Rect> {
+    let name = tool_info(tool).map(button_name)?;
+    nodes
+        .iter()
+        .filter(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox | Role::MenuItemRadio) && n.label() == Some(name.as_str()))
+        .find_map(bounds)
+}
+
+/// Every slot of the toolbar layout has its rail button, and each one in view paints an icon: a textured shape with
+/// a tint that is not fully transparent, over a texture that is live in `textures`.
+fn assert_slots_show_icons(app: &VectorcraftApp, nodes: &[Node], out: &egui::FullOutput, textures: &Textures, label: &str) {
+    use egui::epaint::Shape;
+    let rail = tools_rail(nodes);
+    let painted = crate::tests::labels::painted_shapes(&out.shapes);
+    let mut in_view = 0;
+    let mut missing = Vec::new();
+    for (_, tools) in slots(app) {
+        let Some(cell) = slot_button(nodes, rail, &tools) else {
+            missing.push(format!("{tools:?}: no rail button"));
+            continue;
+        };
+        if !shown(&cell) {
+            continue;
+        }
+        in_view += 1;
+        let inner = cell.shrink(2.0);
+        let icon = painted.iter().any(|(shape, transform, clip)| {
+            clip.intersects(inner)
+                && match shape {
+                    Shape::Mesh(mesh) => {
+                        (*transform * mesh.calc_bounds()).intersects(inner)
+                            && mesh.texture_id != egui::TextureId::default()
+                            && textures.live(mesh.texture_id)
+                            && mesh.vertices.iter().any(|v| v.color.a() > 0)
+                    }
+                    Shape::Rect(r) => {
+                        (*transform * r.rect).intersects(inner)
+                            && r.fill_texture_id() != egui::TextureId::default()
+                            && textures.live(r.fill_texture_id())
+                            && r.fill.a() > 0
+                    }
+                    _ => false,
+                }
+        });
+        if !icon {
+            missing.push(format!("{tools:?} at {cell:?}: no visible icon"));
+        }
+    }
+    assert!(in_view > 0, "{label}: the rail shows tool slots");
+    assert!(missing.is_empty(), "{label}: {missing:#?}");
+}
+
+/// Direct Selection picked from its flyout by a right click and by a press held on its slot, and by its key, in the
+/// Basic and Advanced toolbars, in one and two columns, at 1.5x and in a short scrolled rail, leaves every slot of the
+/// Tools rail that is in view with a visible icon (#10208).
+#[test]
+fn selecting_direct_selection_keeps_tool_icons_visible() {
+    let mut app = app_with(300, 300);
+    let ctx = reader();
+    let mut tex = Textures::default();
+    let away = |p: Pos2| Event::PointerMoved(p);
+    let button =
+        |at: Pos2, which: PointerButton, pressed: bool| Event::PointerButton { pos: at, button: which, pressed, modifiers: Default::default() };
+    let wheel = |dy: f32| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    let menu_open = |nodes: &[Node]| nodes.iter().any(|n| n.role() == Role::Menu);
+    let mut t = 0.0;
+    // Settles a few frames; returns the last one.
+    let settle = |app: &mut VectorcraftApp, tex: &mut Textures, t: &mut f64, size: egui::Vec2| {
+        let mut last = None;
+        for _ in 0..4 {
+            last = Some(tracked_frame(app, &ctx, tex, *t, vec![away(egui::pos2(size.x * 0.6, size.y * 0.5))], size));
+            *t += 0.05;
+        }
+        last.expect("frames ran")
+    };
+    // The Direct Selection slot shows Group Selection, so its rail button cannot pick Direct Selection and only the
+    // flyout's row can; Selection is the current tool.
+    let show_group_selection = |app: &mut VectorcraftApp, tex: &mut Textures, t: &mut f64, size: egui::Vec2| {
+        app.run("tool.select", json!({ "tool": "groupSelection" })).unwrap();
+        settle(app, tex, t, size);
+        app.run("tool.select", json!({ "tool": "selection" })).unwrap();
+        let (nodes, _) = settle(app, tex, t, size);
+        let rail = tools_rail(&nodes);
+        assert!(slot_button(&nodes, rail, &["directSelection"]).is_none(), "no rail button picks Direct Selection");
+        slot_button(&nodes, rail, &["groupSelection"]).expect("the slot shows Group Selection").center()
+    };
+
+    // 1. Basic toolbar at the issue's window size: right-click the slot, then click Direct Selection's row.
+    let size = egui::vec2(1523.0, 900.0);
+    let (nodes, out) = settle(&mut app, &mut tex, &mut t, size);
+    assert_slots_show_icons(&app, &nodes, &out, &tex, "initial");
+    let slot = show_group_selection(&mut app, &mut tex, &mut t, size);
+    tracked_frame(&mut app, &ctx, &mut tex, t, vec![away(slot), button(slot, PointerButton::Secondary, true)], size);
+    let (nodes, out) = tracked_frame(&mut app, &ctx, &mut tex, t + 0.05, vec![button(slot, PointerButton::Secondary, false)], size);
+    t += 0.1;
+    assert!(menu_open(&nodes), "a right click opens the slot's flyout");
+    assert_slots_show_icons(&app, &nodes, &out, &tex, "right-click flyout open");
+    let row = flyout_row(&nodes, "directSelection").expect("the flyout lists Direct Selection").center();
+    tracked_frame(&mut app, &ctx, &mut tex, t, vec![away(row), button(row, PointerButton::Primary, true)], size);
+    tracked_frame(&mut app, &ctx, &mut tex, t + 0.05, vec![button(row, PointerButton::Primary, false)], size);
+    t += 0.1;
+    assert_eq!(app.session.tool_id(), "directSelection", "the flyout's row picks Direct Selection");
+    for k in 0..4 {
+        let (nodes, out) = settle(&mut app, &mut tex, &mut t, size);
+        assert!(!menu_open(&nodes), "picking a row closes the flyout");
+        assert_slots_show_icons(&app, &nodes, &out, &tex, &format!("after the right-click row, settle {k}"));
+    }
+
+    // 2. Advanced toolbar at 1.5x, after several flyouts have uploaded their icons: the A key.
+    ctx.set_pixels_per_point(1.5);
+    app.run("window.toolbarAdvanced", json!({ "advanced": true })).unwrap();
+    app.run("tool.select", json!({ "tool": "selection" })).unwrap();
+    let (nodes, out) = settle(&mut app, &mut tex, &mut t, size);
+    assert_slots_show_icons(&app, &nodes, &out, &tex, "advanced at 1.5x");
+    for group in ["pen", "rectangle", "paintbrush", "eraser", "rotate", "freeTransform", "columnGraph"] {
+        let (nodes, _) = settle(&mut app, &mut tex, &mut t, size);
+        let p = slot_button(&nodes, tools_rail(&nodes), &[group]).unwrap_or_else(|| panic!("{group}'s slot is drawn")).center();
+        tracked_frame(&mut app, &ctx, &mut tex, t, vec![away(p), button(p, PointerButton::Secondary, true)], size);
+        let (nodes, _) = tracked_frame(&mut app, &ctx, &mut tex, t + 0.05, vec![button(p, PointerButton::Secondary, false)], size);
+        assert!(menu_open(&nodes), "a right click opens {group}'s flyout");
+        let escape = |pressed| Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        tracked_frame(&mut app, &ctx, &mut tex, t + 0.1, vec![escape(true)], size);
+        tracked_frame(&mut app, &ctx, &mut tex, t + 0.15, vec![escape(false)], size);
+        t += 0.2;
+        let (nodes, _) = settle(&mut app, &mut tex, &mut t, size);
+        assert!(!menu_open(&nodes), "Escape closes {group}'s flyout");
+    }
+    let key_a = |pressed| Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    tracked_frame(&mut app, &ctx, &mut tex, t, vec![key_a(true)], size);
+    tracked_frame(&mut app, &ctx, &mut tex, t + 0.05, vec![key_a(false)], size);
+    t += 0.1;
+    assert_eq!(app.session.tool_id(), "directSelection", "A picks Direct Selection");
+    for k in 0..4 {
+        let (nodes, out) = settle(&mut app, &mut tex, &mut t, size);
+        assert_slots_show_icons(&app, &nodes, &out, &tex, &format!("advanced after A, settle {k}"));
+    }
+
+    // 3. Basic toolbar in two columns, in a short window: hold the press on the slot, then release on Direct
+    // Selection's row.
+    ctx.set_pixels_per_point(1.0);
+    app.run("window.toolbarAdvanced", json!({ "advanced": false })).unwrap();
+    app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    let short = egui::vec2(1200.0, 560.0);
+    let slot = show_group_selection(&mut app, &mut tex, &mut t, short);
+    tracked_frame(&mut app, &ctx, &mut tex, t, vec![away(slot), button(slot, PointerButton::Primary, true)], short);
+    let mut held = Vec::new();
+    for k in 1..=10 {
+        held = tracked_frame(&mut app, &ctx, &mut tex, t + f64::from(k) * 0.1, vec![], short).0;
+    }
+    t += 1.1;
+    assert!(menu_open(&held), "holding the press opens the slot's flyout");
+    let row = flyout_row(&held, "directSelection").expect("the held flyout lists Direct Selection").center();
+    tracked_frame(&mut app, &ctx, &mut tex, t, vec![away(row)], short);
+    tracked_frame(&mut app, &ctx, &mut tex, t + 0.05, vec![button(row, PointerButton::Primary, false)], short);
+    t += 0.1;
+    assert_eq!(app.session.tool_id(), "directSelection", "releasing the hold on the row picks Direct Selection");
+    for k in 0..4 {
+        let (nodes, out) = settle(&mut app, &mut tex, &mut t, short);
+        assert_slots_show_icons(&app, &nodes, &out, &tex, &format!("two columns after the held row, settle {k}"));
+    }
+
+    // 4. One column in a short window, so the rail scrolls: the right-click row again, then scroll the rail down and
+    // back up.
+    app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+    let short = egui::vec2(1200.0, 600.0);
+    let slot = show_group_selection(&mut app, &mut tex, &mut t, short);
+    tracked_frame(&mut app, &ctx, &mut tex, t, vec![away(slot), button(slot, PointerButton::Secondary, true)], short);
+    let (nodes, _) = tracked_frame(&mut app, &ctx, &mut tex, t + 0.05, vec![button(slot, PointerButton::Secondary, false)], short);
+    t += 0.1;
+    assert!(menu_open(&nodes), "a right click opens the slot's flyout in one column");
+    let row = flyout_row(&nodes, "directSelection").expect("the flyout lists Direct Selection").center();
+    tracked_frame(&mut app, &ctx, &mut tex, t, vec![away(row), button(row, PointerButton::Primary, true)], short);
+    tracked_frame(&mut app, &ctx, &mut tex, t + 0.05, vec![button(row, PointerButton::Primary, false)], short);
+    t += 0.1;
+    assert_eq!(app.session.tool_id(), "directSelection", "the row picks Direct Selection in one column");
+    let (nodes, out) = settle(&mut app, &mut tex, &mut t, short);
+    assert_slots_show_icons(&app, &nodes, &out, &tex, "one column after the row");
+
+    // The hover point and the landmark come from the settled rail, not from a frame with the flyout open.
+    let rail = tools_rail(&nodes);
+    let over_rail = rail.center();
+    let top = named_rect(&nodes, "Fill and Stroke");
+    for k in 0..6 {
+        tracked_frame(&mut app, &ctx, &mut tex, t + f64::from(k) * 0.05, vec![away(over_rail), wheel(-120.0)], short);
+    }
+    t += 0.3;
+    tracked_frame(&mut app, &ctx, &mut tex, t, vec![away(over_rail)], short);
+    let (nodes, out) = tracked_frame(&mut app, &ctx, &mut tex, t + 0.05, vec![away(over_rail)], short);
+    t += 0.1;
+    let down = named_rect(&nodes, "Fill and Stroke");
+    assert!(down.top() < top.top() - 1.0, "scrolling down moves Fill and Stroke up the rail: {top:?} to {down:?}");
+    assert_slots_show_icons(&app, &nodes, &out, &tex, "one column scrolled down");
+    for k in 0..6 {
+        tracked_frame(&mut app, &ctx, &mut tex, t + f64::from(k) * 0.05, vec![away(over_rail), wheel(120.0)], short);
+    }
+    t += 0.3;
+    tracked_frame(&mut app, &ctx, &mut tex, t, vec![away(over_rail)], short);
+    let (nodes, out) = tracked_frame(&mut app, &ctx, &mut tex, t + 0.05, vec![away(over_rail)], short);
+    let up = named_rect(&nodes, "Fill and Stroke");
+    assert!((up.top() - top.top()).abs() < 0.5, "scrolling back up returns Fill and Stroke: {top:?}, then {up:?}");
+    assert_slots_show_icons(&app, &nodes, &out, &tex, "one column scrolled back up");
 }

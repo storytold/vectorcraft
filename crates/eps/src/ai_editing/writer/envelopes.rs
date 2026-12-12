@@ -24,7 +24,7 @@ use vectorcraft_doc::live::{
 };
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use super::{MAX_NEST, Writer, Xy, hide};
+use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
 use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, warp_number};
 use crate::ps;
 
@@ -445,11 +445,13 @@ impl Writer<'_> {
     /// An envelope's contents, where type may be written as type ([`Self::text`]): `copied` when
     /// they are in its dictionary, where the reader reads a copy of each text object.
     fn contents(&mut self, content: &[Arc<Node>], copied: bool) {
-        let level = self.contents_level.replace((self.hidden, self.nest, copied));
+        let previous = self.contents_level;
+        let level = (self.hidden, self.nest);
         for c in content {
+            self.contents_level = Some(EnvelopeContents { level, copied, member: c.id });
             self.node(c);
         }
-        self.contents_level = level;
+        self.contents_level = previous;
     }
 
     /// An envelope's grid, when it has one, as a gray gradient mesh (`/Mesh X!` … `/End X!`): its

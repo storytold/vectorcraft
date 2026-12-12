@@ -129,10 +129,8 @@ pub(crate) struct ReplaceFiles {
     pub(crate) files: Vec<String>,
     /// The files an earlier OK allowed.
     pub(crate) allowed: Vec<String>,
-    /// The command OK runs again on that document.
-    pub(crate) command: String,
-    /// Its params.
-    pub(crate) params: Value,
+    /// The write OK runs again on that document.
+    pub(crate) then: Then,
     /// The automation roots in force when asked: the command runs again under them.
     pub(crate) scope: ScopeHandle,
     /// Automation asked ([`VectorcraftApp::automation_asked`]): the command runs again as automation.
@@ -149,6 +147,13 @@ pub fn ask(app: &mut VectorcraftApp, message: &str, detail: &str, command: &str,
 pub(crate) fn ask_in_document(app: &mut VectorcraftApp, message: &str, detail: &str, command: &str, params: Value) {
     if let Some(document) = app.session.active().map(|st| DocumentOwner { uid: st.uid, reverts: None }) {
         ask_for(app, Some(document), message, detail, command, params);
+    }
+}
+
+/// Ask about the active document. OK runs `then` only while that document is active.
+pub(crate) fn ask_in_document_then(app: &mut VectorcraftApp, message: &str, detail: &str, then: Then) {
+    if let Some(document) = app.session.active().map(|st| DocumentOwner { uid: st.uid, reverts: None }) {
+        ask_with(app, Some(document), message, detail, String::new(), Value::Null, Some(then));
     }
 }
 
@@ -236,6 +241,12 @@ fn open_or_wait<D: StackDialog>(host: &mut DialogHost, dialog: D) {
 /// linked image). OK runs `command` with `params` again on that document, now replacing those
 /// files and `allowed` (those an earlier OK allowed); Cancel writes nothing.
 pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], command: &str, params: Value) {
+    let command = command.to_string();
+    ask_replace_files_then(app, doc, files, allowed, Box::new(move |app| app.run(&command, params)));
+}
+
+/// Ask before replacing `files`. OK runs `then` on document `doc` and allows replacing those files and `allowed`.
+pub(crate) fn ask_replace_files_then(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], then: Then) {
     let Some(dialogs) = app.dialogs() else {
         return;
     };
@@ -245,8 +256,7 @@ pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[Str
         doc,
         files: files.to_vec(),
         allowed: allowed.to_vec(),
-        command: command.to_string(),
-        params,
+        then,
         scope: ScopeHandle::capture(),
         automated: app.automation_asked(),
     });
@@ -259,8 +269,9 @@ pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[Str
 /// tool names in `p` (`token`, `missing` and `style`: "family style" names, `more`: how many more
 /// there are). The detail names each font (family and style, the family's own names, which are
 /// not translated). OK starts the edit where the type was clicked; Cancel and Escape start nothing.
-/// While another dialog is open (a press sent with `ui.pointer` reaches the tool then), that dialog
-/// stays and the Type tool forgets the edit, as Cancel would.
+/// While another dialog or a popup is open (a press sent with `ui.pointer` reaches the tool then),
+/// it stays and the Type tool forgets the edit, as Cancel would. A panel in an icon column's flyout
+/// does not count, and the question asks over it ([`VectorcraftApp::dialog_has_keys`]).
 pub(crate) fn ask_missing_font_edit(app: &mut VectorcraftApp, p: &Value) {
     let Some(token) = p.get("token").and_then(Value::as_u64) else {
         return;
@@ -269,7 +280,7 @@ pub(crate) fn ask_missing_font_edit(app: &mut VectorcraftApp, p: &Value) {
         answer_missing_font_edit(app, token, false);
         return;
     };
-    if app.any_dialog_open() && !dialogs.with(|host| host.is_open::<MissingFontQuestion>()) {
+    if app.dialog_has_keys() && !dialogs.with(|host| host.is_open::<MissingFontQuestion>()) {
         answer_missing_font_edit(app, token, false);
         return;
     }

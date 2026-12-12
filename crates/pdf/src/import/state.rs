@@ -138,6 +138,8 @@ pub(super) struct Builder<'p> {
     pub(super) raster_scales: HashMap<u128, (f32, f32)>,
     /// The images kept with their CMYK samples ([`crate::import_image`]).
     pub(super) cmyk_keys: HashSet<u128>,
+    /// These keys identify retained gray and RGB JPEG images.
+    pub(super) jpeg_keys: HashSet<u128>,
     /// The file's PDF/X output intent profile of CMYK, which DeviceCMYK images are tagged with
     /// ([`crate::import_image::output_intent_cmyk`]).
     pub(super) intent_cmyk: Option<Vec<u8>>,
@@ -147,7 +149,7 @@ pub(super) struct Builder<'p> {
     /// The fill overprint (`/op`) and overprint mode (`/OPM`) the interpreter reported last. It
     /// reports them before each image it draws, and an image paints with the fill's overprint.
     pub(super) fill_overprint: (bool, u8),
-    /// Mask keys of CMYK images whose mask turned out to hide nothing.
+    /// These mask keys identify images whose decoded alpha is opaque.
     pub(super) opaque: HashSet<u128>,
     pub(super) warnings: Vec<String>,
     /// Fonts by cache key → base font name and whether the file carries its glyphs (from
@@ -392,8 +394,9 @@ pub(super) fn rgba_png(rgba: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
     png(&img)
 }
 
-pub(super) fn rgb_png(rgb: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
-    let img = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, rgb).ok()?;
+/// 8-bit samples `px` of `w` × `h` pixels in channel layout `layout` as a PNG.
+pub(super) fn samples_png(px: Vec<u8>, w: u32, h: u32, layout: craft_image_codecs::ChannelLayout) -> Option<Vec<u8>> {
+    let img = craft_image_codecs::Image::from_raw(w, h, layout, craft_image_codecs::SampleType::U8, px).ok()?;
     png(&img)
 }
 

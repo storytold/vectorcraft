@@ -262,8 +262,8 @@ fn web_offers_a_language_only_when_its_scripts_have_a_face() {
 
 /// The web build embeds only its Japanese interface face and serves the rest (the `startup` and
 /// `demand` lines of `crates/text/web-fonts.txt`): with those, it offers every language the
-/// craft-fonts checkout has faces for, and it has a face for Gujarati and Lao where the checkout
-/// has one. An older checkout that lacks a face leaves that language out on the web only.
+/// craft-fonts checkout has faces for, and it has a face for Gujarati, Lao and Hebrew where the
+/// checkout has one. An older checkout that lacks a face leaves that language out on the web only.
 #[test]
 fn web_serves_a_face_for_every_offered_language() {
     let has = |script: &str| vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script));
@@ -273,7 +273,7 @@ fn web_serves_a_face_for_every_offered_language() {
     }
     let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
     web.push(&["Jpan"]);
-    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo")] {
+    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo"), ("he", "Hebr")] {
         if has(script) {
             assert!(has_face_for(code, &web), "{code}: the checkout has a {script} face, but the web does not serve it");
         }
@@ -1236,7 +1236,8 @@ fn has_message_row(catalog: &I18n, lang: Lang, m: &str) -> bool {
 /// Prints, per language, the strings its catalog has no row for: menu strings (titles, submenus,
 /// items, headers, command labels and menu paths), `tl!` literals, undo step names and their
 /// templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
-/// status and error messages, PostScript error meanings and default swatch names. The interface
+/// status and error messages, PostScript error meanings, default swatch names and the words of the
+/// Missing Profile and Embedded Profile Mismatch questions. The interface
 /// shows a missing string in English, so a gap never fails this test; its assertions catch a scan
 /// that stopped finding strings. `cargo xtask ci` and `cargo xtask i18n-report` run it with
 /// `--nocapture`.
@@ -1300,6 +1301,7 @@ fn untranslated_report() {
             RENDER_SITE_ROWS.iter().filter(|(ctx, src)| catalog.get(lang, ctx, src).is_none()).map(|(ctx, src)| format!("{ctx}: {src}"));
         add(code, "render-site labels", render_site.collect());
         add(code, "swatch names", swatch_names.iter().filter(|n| catalog.get(lang, "swatch", n).is_none()).cloned().collect::<BTreeSet<_>>());
+        add(code, "profile question words", framework_word_gaps(&catalog, lang));
     }
 
     // The menu labels as the menus show them, with what menu strings don't hold: the labels
@@ -1374,12 +1376,51 @@ fn untranslated_report() {
 }
 
 /// The status and error messages [`untranslated_report`] checks: the message literals of
-/// [`MESSAGE_CRATES`] and the phrases a parameter schema's error builds at run time
-/// ([`SCHEMA_PHRASES`]), which no literal holds.
+/// [`MESSAGE_CRATES`], the phrases a parameter schema's error builds at run time
+/// ([`SCHEMA_PHRASES`]), which no literal holds, and the path operation errors the engine and the
+/// effects pass on ([`path_op_messages`]).
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
     messages.extend(SCHEMA_PHRASES.iter().map(|p| p.to_string()));
+    messages.extend(path_op_messages());
     messages
+}
+
+/// The messages of `craft_pathops::PathOpsError`, which comes from craft-libs, so no crate in this
+/// workspace holds its literals. The match lists every variant, so a new one does not compile
+/// until it is added here.
+fn path_op_messages() -> Vec<String> {
+    use craft_pathops::PathOpsError as E;
+    let all = [E::NonFinite, E::OpenPath, E::Degenerate, E::TooComplex];
+    all.iter()
+        .map(|e| match e {
+            E::NonFinite | E::OpenPath | E::Degenerate | E::TooComplex => e.to_string(),
+        })
+        .collect()
+}
+
+/// The English text of the words of the Missing Profile and Embedded Profile Mismatch questions that
+/// the catalog of `lang` does not translate. The dialog takes its words from the app's catalogs by
+/// their id or their English text, and so does this lookup.
+fn framework_word_gaps(catalog: &std::sync::Arc<I18n>, lang: Lang) -> std::collections::BTreeSet<String> {
+    use craft::i18n::WordSet as _;
+    let words = craft::i18n::Words::from_i18n(std::sync::Arc::clone(catalog), lang);
+    let untranslated = |w: &&craft::i18n::Word| matches!(words.get(**w), std::borrow::Cow::Borrowed(_));
+    craft::color_ui::ui::ProfileWords::WORDS.iter().filter(untranslated).map(|w| w.english.to_string()).collect()
+}
+
+/// The untranslated report lists the profile questions' words, and leaves out a word whose row the
+/// catalog has.
+#[test]
+fn untranslated_report_checks_the_profile_question_words() {
+    let catalog = shared();
+    let english = framework_word_gaps(&catalog, Lang::EN);
+    for word in ["Leave as is (don't color manage)", "The document \u{201c}{name}\u{201d} does not have an embedded {mode} profile."] {
+        assert!(english.contains(word), "the report skips {word:?}");
+    }
+    let cs = lang("cs");
+    assert_ne!(tr(cs, "Missing Profile"), "Missing Profile", "the catalog has the title's row");
+    assert!(!framework_word_gaps(&catalog, cs).contains("Missing Profile"), "a translated word is not listed");
 }
 
 /// The untranslated report checks the messages of the effects and of the crates whose errors the
@@ -1392,8 +1433,10 @@ fn untranslated_report_checks_every_message_crate() {
         ("color", "not a swatch library (.vcswatches or .gpl)"),
         ("render", "invalid scale {scale}"),
         ("three-d", "3D effects require one to ten lights"),
-        ("pathops", "the shapes are too degenerate to combine"),
     ];
+    for m in ["the shapes are too degenerate to combine", "the shapes cross themselves and each other too often to combine"] {
+        assert!(reported.contains(m), "the report skips the path operation error {m}");
+    }
     for (krate, m) in passed_on {
         assert!(message_literals_in(&[krate]).contains(m), "{krate}: {m}");
         assert!(reported.contains(m), "the report skips {krate}: {m}");
@@ -2220,10 +2263,10 @@ const COMPLETE_MESSAGES: &[&str] = &[
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the
 /// engine and the effects pass on included (effects, swatch libraries, raster sizes and encoders,
-/// 3D solids, path operations).
+/// 3D solids). Path operation errors come from craft-libs ([`path_op_messages`]).
 const MESSAGE_CRATES: &[&str] = &[
     "ui-egui", "engine", "doc", "format", "svg", "pdf", "eps", "text", "plugins", "metafile", "cad", "trace", "js", "effects", "color", "render",
-    "three-d", "pathops",
+    "three-d",
 ];
 
 /// Where a message literal starts: a status, an error value, a `thiserror` message.

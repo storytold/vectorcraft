@@ -1,18 +1,18 @@
 //! Cutting tools' commands: Mirror & Cut, Line Cut and Rectangle Cut.
 //!
 //! They work on the selected paths and compound paths (inside groups too; a compound path is cut
-//! as one shape): filled shapes through `vectorcraft-pathops` booleans against a half-plane or a
+//! as one shape): filled shapes through `craft-pathops` booleans against a half-plane or a
 //! rectangle, open paths by splitting them where they cross the line or the rectangle's edge (the
 //! Knife and Path Eraser helpers). Each command is one undo step; the tools in
 //! `vectorcraft_tools::cut` preview it live while dragging.
 
 use craft_geom::{Affine, Anchor, FillRule, PathData, Point, Rect, SubPath, Vec2};
+use craft_pathops as po;
+use craft_pathops::BoolOp;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::BoolOp;
 
-use super::draw2::{components, erase_outline, ids_json, replace_with_pieces};
+use super::draw2::{components, erase_outline, ids_json, replace_cut_pieces};
 use super::edit::selected_roots;
 use super::pathops::{Beside, node_path};
 use super::{CommandSpec, Result, Session, bad, cmd, finite_numbers, has_selection, point_param, str_param};
@@ -171,8 +171,9 @@ fn apply(s: &mut Session, label: &str, plan: Plan) -> Result<Value> {
         let (mut all, mut removed) = (vec![], 0);
         let mut cut = Beside::replacing(d, &plan.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         for (id, pieces) in plan {
-            removed += pieces.is_empty() as usize;
-            all.extend(replace_with_pieces(d, &mut cut, id, pieces)?);
+            let made = replace_cut_pieces(d, &mut cut, id, pieces)?;
+            removed += made.is_empty() as usize;
+            all.extend(made);
         }
         cut.finish(d)?;
         sel.set(all.iter().copied());

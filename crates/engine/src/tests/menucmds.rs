@@ -1610,6 +1610,57 @@ fn crop_image_to_a_rect_between_pixels_keeps_the_rect() {
     assert!(close(b.x0, 21.0) && close(b.y0, 11.0) && close(b.width(), 60.0) && close(b.height(), 40.0), "{b:?}");
 }
 
+/// A crop that draws the image (off the pixel grid, or turned) cuts its own pixels: an opacity
+/// mask and a colorize color apply once to the cropped image, and taking them off shows the pixels
+/// as they were.
+#[test]
+fn a_drawn_crop_leaves_an_opacity_mask_and_a_colorize_color_out_of_the_pixels() {
+    let px = image::GrayImage::from_pixel(100, 80, image::Luma([128]));
+    let mut png = Vec::new();
+    px.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let shown = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        vectorcraft_render::Renderer::new().render_region(doc, Rect::new(0.0, 0.0, 100.0, 80.0), 1.0, false).pixel(50, 40)
+    };
+    let alike = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2);
+    for turned in [false, true] {
+        for masked in [false, true] {
+            let case = format!("turned: {turned}, masked: {masked}");
+            let mut s = Session::new();
+            s.execute("document.open", &json!({"name": "gray.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+            s.execute("select.all", &json!({})).unwrap();
+            let img = selected(&s)[0];
+            if turned {
+                s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+            }
+            let plain = shown(&s);
+            assert!(alike(plain, [128, 128, 128, 255]), "{case}: {plain:?}");
+            if masked {
+                let m = rect(&mut s, -100.0, -100.0, 300.0, 300.0);
+                s.execute("paint.setFill", &json!({"color": "#808080", "ids": [m.0]})).unwrap();
+                let r = s.execute("transparency.makeOpacityMask", &json!({"ids": [img.0, m.0]})).unwrap();
+                assert_eq!(r["id"], img.0, "{case}");
+            } else {
+                s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": [img.0]})).unwrap();
+                assert!(node(&s, img).extras().colorize.is_some(), "{case}");
+            }
+            let before = shown(&s);
+            assert!((120..=136).contains(&before[3]), "{case}: half covered: {before:?}");
+            sel(&mut s, &[img]);
+            s.execute("object.cropImage", &json!({"rect": [20.5, 10.5, 60, 60]})).unwrap();
+            let after = shown(&s);
+            assert!(alike(after, before), "{case}: {before:?} before the crop, {after:?} after");
+            if masked {
+                s.execute("transparency.disableOpacityMask", &json!({"ids": [img.0]})).unwrap();
+            } else {
+                s.execute("paint.setFill", &json!({"none": true, "ids": [img.0]})).unwrap();
+            }
+            let own = shown(&s);
+            assert!(alike(own, plain), "{case}: {plain:?} in the image, {own:?} cut");
+        }
+    }
+}
+
 /// Crop Image's `ppi` resamples the cut pixels to that resolution; the image keeps the box's size.
 #[test]
 fn crop_image_resamples_the_cut_to_the_resolution_asked_for() {
@@ -2086,6 +2137,21 @@ fn convert_to_artboards_and_rearrange() {
     let d = &s.doc().unwrap().doc;
     assert_eq!(d.artboards[1].rect, Rect::new(0.0, 650.0, 200.0, 750.0));
     assert_eq!(bounds(&s, b), Rect::new(50.0, 675.0, 60.0, 685.0));
+}
+
+/// Rearrange moves art partly on an artboard, its center on none, with the artboard that owns it,
+/// as Move Artboard takes it (#1295); art on no artboard stays.
+#[test]
+fn rearrange_moves_art_partly_on_an_artboard_with_it() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 900, "y": 0, "width": 200, "height": 100})).unwrap();
+    // 50 pt on artboard 2, its center past the artboard's right edge.
+    let hanging = rect(&mut s, 1050.0, 20.0, 250.0, 20.0);
+    let away = rect(&mut s, 1500.0, 20.0, 50.0, 20.0);
+    s.execute("artboard.rearrange", &json!({"columns": 1, "spacing": 50, "moveArtwork": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards[1].rect, Rect::new(0.0, 650.0, 200.0, 750.0));
+    assert_eq!(bounds(&s, hanging), Rect::new(150.0, 670.0, 400.0, 690.0));
+    assert_eq!(bounds(&s, away), Rect::new(1500.0, 20.0, 1550.0, 40.0));
 }
 
 /// Convert to Artboards names an artboard one past the highest artboard id the document has, also
@@ -6114,6 +6180,130 @@ fn crop_image_trim_cuts_to_the_opaque_pixels_as_they_are() {
     let r = s.execute("object.cropImage", &json!({"trim": true})).unwrap();
     assert_eq!((r["trimmed"].as_bool(), r["width"].as_u64()), (Some(false), Some(30)), "{r}");
     assert_eq!(bounds(&s, img), b);
+}
+
+/// A crop on the pixel grid and a trim keep the samples as the file stores them (gray or color, 8
+/// or 16 bits), its compatible ICC profile and its resolution; a pixel-grid crop resampled to a
+/// resolution keeps the compatible profile and gray. Undo brings the image back.
+#[test]
+fn crop_and_trim_keep_the_samples_depth_and_icc_profile() {
+    use image::{DynamicImage, ImageEncoder as _, imageops::crop_imm};
+    // A made-up ICC profile for color space `space`.
+    let profile = |space: &[u8; 4]| {
+        let mut icc = vec![7u8; 588];
+        icc[..4].copy_from_slice(&588u32.to_be_bytes());
+        icc[12..16].copy_from_slice(b"mntr");
+        icc[16..20].copy_from_slice(space);
+        icc[36..40].copy_from_slice(b"acsp");
+        icc
+    };
+    // 40 × 30 px, transparent past the block at (10, 5)–(30, 25) px, its left column barely there.
+    let v = |x: u32, y: u32| u16::try_from(0x1234 + x * 0x0403 + y * 0x0211).unwrap();
+    let alpha = |x: u32, y: u32| match ((10..30).contains(&x) && (5..25).contains(&y), x) {
+        (false, _) => 0,
+        (true, 10) => 1,
+        (true, _) => u16::MAX,
+    };
+    let rgba16 = image::ImageBuffer::from_fn(40, 30, |x, y| image::Rgba([v(x, y), v(y, x), u16::MAX - v(x, y), alpha(x, y)]));
+    let graya16 = image::ImageBuffer::from_fn(40, 30, |x, y| image::LumaA([v(x, y), alpha(x, y)]));
+    let rgba8 = image::RgbaImage::from_fn(40, 30, |x, y| image::Rgba([(v(x, y) >> 8) as u8, 9, 200, alpha(x, y).min(255) as u8]));
+    let graya8 = image::GrayAlphaImage::from_fn(40, 30, |x, y| image::LumaA([(v(x, y) >> 8) as u8, alpha(x, y).min(255) as u8]));
+    let rgb16 = image::ImageBuffer::from_fn(40, 30, |x, y| image::Rgb([v(x, y), v(y, x), 0x00FF]));
+    let gray16 = image::ImageBuffer::from_fn(40, 30, |x, y| image::Luma([v(x, y)]));
+    // (what, the pixels, the block cut out of them)
+    let cases = [
+        ("RGBA 16", DynamicImage::ImageRgba16(rgba16.clone()), DynamicImage::ImageRgba16(crop_imm(&rgba16, 10, 5, 20, 20).to_image())),
+        ("gray and alpha 16", DynamicImage::ImageLumaA16(graya16.clone()), DynamicImage::ImageLumaA16(crop_imm(&graya16, 10, 5, 20, 20).to_image())),
+        ("RGBA 8", DynamicImage::ImageRgba8(rgba8.clone()), DynamicImage::ImageRgba8(crop_imm(&rgba8, 10, 5, 20, 20).to_image())),
+        ("gray and alpha 8", DynamicImage::ImageLumaA8(graya8.clone()), DynamicImage::ImageLumaA8(crop_imm(&graya8, 10, 5, 20, 20).to_image())),
+        ("RGB 16", DynamicImage::ImageRgb16(rgb16.clone()), DynamicImage::ImageRgb16(crop_imm(&rgb16, 10, 5, 20, 20).to_image())),
+        ("gray 16", DynamicImage::ImageLuma16(gray16.clone()), DynamicImage::ImageLuma16(crop_imm(&gray16, 10, 5, 20, 20).to_image())),
+    ];
+    for (what, px, want) in cases {
+        let icc = profile(if px.color().has_color() { b"RGB " } else { b"GRAY" });
+        let mut png = Vec::new();
+        let mut enc = image::codecs::png::PngEncoder::new(&mut png);
+        enc.set_icc_profile(icc.clone()).unwrap();
+        px.write_with_encoder(enc).unwrap();
+        let png = crate::cmd::fileio::ppi::with_png_resolution(&png, (144.0, 144.0));
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "art.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let img = selected(&s)[0];
+        let stored = |s: &Session| {
+            let NodeKind::Image(im) = node(s, img).kind else { panic!("an image") };
+            s.doc().unwrap().doc.images[&im.key].bytes.clone()
+        };
+        let opened = stored(&s);
+        let b = bounds(&s, img);
+        let pt = b.width() / 40.0;
+        let block = Rect::new(b.x0 + 10.0 * pt, b.y0 + 5.0 * pt, b.x0 + 30.0 * pt, b.y0 + 25.0 * pt);
+        let rect = json!([block.x0, block.y0, block.width(), block.height()]);
+        // Only an image with alpha has anything to trim.
+        let runs = [(json!({ "rect": rect }), "crop"), (json!({"trim": true}), "trim")];
+        for (p, run) in runs.into_iter().take(if px.color().has_alpha() { 2 } else { 1 }) {
+            let case = format!("{what}, {run}");
+            s.execute("object.cropImage", &p).unwrap();
+            let bytes = stored(&s);
+            let (cut, kept) = vectorcraft_doc::decode::decode_within(&bytes, crate::cmd::fileio::MAX_RASTER_ALLOC).unwrap().unwrap();
+            assert!(cut == want, "{case}: {:?} pixels of {:?}", (cut.width(), cut.height()), cut.color());
+            assert_eq!(kept.as_deref(), Some(icc.as_slice()), "{case}: the ICC profile");
+            let ppi = crate::cmd::fileio::ppi::resolution(&bytes).unwrap_or_default();
+            assert!((ppi.0 - 144.0).abs() < 0.1 && (ppi.1 - 144.0).abs() < 0.1, "{case}: {ppi:?} ppi");
+            let c = bounds(&s, img);
+            assert!(close(c.x0, block.x0) && close(c.y0, block.y0) && close(c.x1, block.x1) && close(c.y1, block.y1), "{case}: {c:?}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(stored(&s) == opened, "{case}: undone");
+        }
+        s.execute("object.cropImage", &json!({"rect": rect, "ppi": 18.0 / pt})).unwrap();
+        let bytes = stored(&s);
+        let (cut, kept) = vectorcraft_doc::decode::decode_within(&bytes, crate::cmd::fileio::MAX_RASTER_ALLOC).unwrap().unwrap();
+        assert_eq!((cut.width(), cut.height(), cut.color().has_color()), (5, 5, px.color().has_color()), "{what}, resampled");
+        assert_eq!(kept.as_deref(), Some(icc.as_slice()), "{what}, resampled: the ICC profile");
+    }
+}
+
+/// Trimming an image without transparent borders changes nothing, and a fully transparent
+/// image is refused without an edit, for both sample depths and both alpha layouts.
+#[test]
+fn crop_image_trim_no_op_and_transparent_failure_keep_the_original() {
+    use image::DynamicImage as D;
+    let opaque = [
+        D::ImageLuma8(image::GrayImage::from_pixel(4, 3, image::Luma([9]))),
+        D::ImageLuma16(image::ImageBuffer::from_pixel(4, 3, image::Luma([0x1234]))),
+        D::ImageRgb8(image::RgbImage::from_pixel(4, 3, image::Rgb([9, 20, 30]))),
+        D::ImageRgb16(image::ImageBuffer::from_pixel(4, 3, image::Rgb([0x1234, 20, 30]))),
+    ];
+    let alpha = [0, 1].into_iter().flat_map(|a| {
+        [
+            D::ImageLumaA8(image::GrayAlphaImage::from_pixel(4, 3, image::LumaA([9, a]))),
+            D::ImageLumaA16(image::ImageBuffer::from_pixel(4, 3, image::LumaA([0x1234, u16::from(a)]))),
+            D::ImageRgba8(image::RgbaImage::from_pixel(4, 3, image::Rgba([9, 20, 30, a]))),
+            D::ImageRgba16(image::ImageBuffer::from_pixel(4, 3, image::Rgba([0x1234, 20, 30, u16::from(a)]))),
+        ]
+        .into_iter()
+        .map(move |px| (px, a == 0))
+    });
+    for (px, transparent) in opaque.into_iter().map(|px| (px, false)).chain(alpha) {
+        let mut png = Vec::new();
+        px.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "art.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let img = selected(&s)[0];
+        let original = node(&s, img);
+        let before = s.doc().unwrap().history.undo.len();
+        let result = s.execute("object.cropImage", &json!({"trim": true}));
+        if transparent {
+            assert!(result.unwrap_err().to_string().contains("the image is fully transparent"));
+        } else {
+            assert_eq!(result.unwrap()["trimmed"], false);
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), before);
+        let NodeKind::Image(im) = node(&s, img).kind else { panic!("an image") };
+        assert_eq!(node(&s, img), original);
+        assert_eq!(s.doc().unwrap().doc.images[&im.key].bytes.as_slice(), png.as_slice());
+    }
 }
 
 #[test]

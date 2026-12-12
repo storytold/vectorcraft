@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PlacedDocument};
 
-use crate::tests_links::{BLUE, Folder, RED, centre_colour, near, open, save, session, write};
+use crate::tests_links::{BLUE, Folder, RED, centre_colour, near, open, save, session, settle, write};
 use crate::*;
 
 /// A VectorCraft document at `path`: one `w`×`h` artboard filled with `rgb` (and `extra` more
@@ -272,6 +272,7 @@ fn ai_export_preserves_placed_links_while_drawing_full_art_or_previews() {
         let dir = Folder::new(&format!("placed-ai-editable-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("placed-ai-editable-{missing}"));
+        settle(&src);
         let mut s = session();
         let id = place(&mut s, &src);
         let parent = dir.file("parent.vectorcraft");
@@ -571,6 +572,74 @@ fn relink_points_a_placed_document_at_another_file() {
     assert_eq!(r["relinked"], json!([id.0]), "{r}");
     assert_eq!(placed(&s, id).link.path, b);
     assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
+}
+
+/// The linear part of `xf` (its scale, turn and skew).
+fn linear(xf: craft_geom::Affine) -> [f64; 4] {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    [a, b, c, d]
+}
+
+fn same_linear(a: [f64; 4], b: [f64; 4]) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6)
+}
+
+fn same_point(a: craft_geom::Point, b: craft_geom::Point) -> bool {
+    (a - b).hypot() < 1e-6
+}
+
+/// Replace swaps a placed document that was scaled out of proportion and turned for each kind of
+/// art (a raster image, another placed page, vector art): the new art takes the old box's center,
+/// scale and turn relative to its 100% size, the stacking place, and one Undo brings the old
+/// object back (#11329).
+#[test]
+fn replace_keeps_a_placed_documents_scale_and_turn() {
+    let dir = Folder::new("placed-replace");
+    let (page, other) = (dir.file("page.vectorcraft"), dir.file("other.vectorcraft"));
+    source(&page, 200.0, 100.0, RED, 0);
+    source(&other, 60.0, 40.0, BLUE, 0);
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20"><path d="M0 0 L40 0 L40 20 L0 20 Z" fill="#00f"/></svg>"##;
+    let data = |name: &str, bytes: &[u8]| json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)});
+    let replacements = [data("dot.png", &crate::tests_links::png(20, 10, BLUE)), json!({"path": other}), data("art.svg", svg)];
+    for with in replacements {
+        let mut s = session();
+        let old = place(&mut s, &page);
+        s.execute("object.scale", &json!({"sx": 50, "sy": 150})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        let before = placed(&s, old);
+        let (turn, centre) = (linear(before.xf), before.xf * before.natural().center());
+        assert!(turn[1].abs() > 0.1 && (turn[0].hypot(turn[1]) - turn[2].hypot(turn[3])).abs() > 0.1, "turned and out of proportion: {turn:?}");
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        s.execute("select.set", &json!({"ids": [old.0]})).unwrap();
+        let mut params = with.clone();
+        params["replace"] = json!(true);
+        let r = s.execute("file.place", &params).unwrap();
+        let id = NodeId(r["ids"][0].as_u64().unwrap());
+        let doc = &s.doc().unwrap().doc;
+        let top = doc.layers[0].children().unwrap();
+        assert_eq!((top.len(), top[0].id), (2, id), "{with}: same place in the stacking order");
+        let n = doc.node(id).unwrap();
+        match &n.kind {
+            NodeKind::Image(im) => {
+                assert!(same_linear(linear(im.xf), turn), "{with}: {:?} vs {turn:?}", im.xf);
+                assert!(same_point(im.xf * craft_geom::Point::new(10.0, 5.0), centre), "{with}");
+            }
+            NodeKind::PlacedDocument(p) => {
+                assert!(same_linear(linear(p.xf), turn), "{with}: {:?} vs {turn:?}", p.xf);
+                assert!(same_point(p.xf * p.natural().center(), centre), "{with}");
+            }
+            _ => {
+                // The 40×20 square under the same scale and turn.
+                let want =
+                    craft_geom::Affine::new([turn[0], turn[1], turn[2], turn[3], 0.0, 0.0]).transform_rect_bbox(Rect::new(0.0, 0.0, 40.0, 20.0));
+                let got = n.geometric_bounds().unwrap();
+                assert!(same_point(got.center(), centre), "{with}: {got:?}");
+                assert!((got.width() - want.width()).abs() < 1e-6 && (got.height() - want.height()).abs() < 1e-6, "{with}: {got:?} vs {want:?}");
+            }
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(placed(&s, old), before, "{with}: one Undo brings the placed document back");
+    }
 }
 
 /// Missing Links from This Folder finds a missing placed document by name, except with copy, which
@@ -1905,6 +1974,7 @@ fn pdf_editing_keeps_placed_links_separate_from_drawn_previews() {
         let dir = Folder::new(&format!("pdf-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("pdf-editable-links-{missing}"));
+        settle(&src);
         let mut s = session();
         parent_star(&mut s);
         let id = place(&mut s, &src);
@@ -1970,6 +2040,7 @@ fn eps_editing_keeps_placed_links_and_requested_source_bytes() {
         let dir = Folder::new(&format!("eps-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("eps-editable-links-{missing}"));
+        settle(&src);
         let source_bytes = std::fs::read(&src).unwrap();
         let mut s = session();
         parent_star(&mut s);
@@ -2048,6 +2119,7 @@ fn svg_editing_keeps_placed_links_separate_from_drawn_previews() {
         let dir = Folder::new(&format!("svg-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("svg-editable-links-{missing}"));
+        settle(&src);
         let mut s = session();
         parent_star(&mut s);
         let id = place(&mut s, &src);

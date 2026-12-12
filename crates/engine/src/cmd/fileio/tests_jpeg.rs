@@ -1,5 +1,5 @@
 //! JPEG Options: colour model, coding method, scans, profile and image maps; JPEG files named
-//! `.jpe` open and place.
+//! `.jpe`, `.jfif`, `.jfi` and `.jif` open and place.
 
 use serde_json::{Value, json};
 
@@ -85,20 +85,27 @@ fn image_maps_list_the_objects_with_a_url() {
     assert_eq!(r["linked"][0], dir.join("pic.html").to_string_lossy().as_ref());
     assert!(std::fs::read_to_string(dir.join("pic.html")).unwrap().contains("src=\"pic.jpeg\""));
     let _ = std::fs::remove_dir_all(dir);
+    // A document portal folder keeps only the answered name: the map beside the image is refused,
+    // and the message names the image map among the options to change.
+    let portal = "/run/user/1000/doc/a1b2c3d4/pic.jpeg";
+    let error = s.execute("document.export", &json!({"path": portal, "imageMap": "client"})).unwrap_err().to_string();
+    assert!(error.contains("only “pic.jpeg”") && error.contains("1 other file ") && error.contains("an image map"), "{error}");
+    assert!(error.contains("change the options so that the export writes only “pic.jpeg”"), "{error}");
     // One file only: Export for Screens can't add the map.
     assert!(s.execute("document.exportForScreens", &json!({"formats": [{"format": "jpg", "imageMap": "client"}]})).is_err());
 }
 
-/// JPEG files named `.jpe` open and place as JPEG, in any case; the dialogs and a drop on the
-/// window take them by their extension, the desktop packaging doesn't associate them, and exports
-/// still write `.jpg`.
+/// JPEG files named `.jpe`, `.jfif`, `.jfi` or `.jif` open and place as JPEG, in any case; the
+/// dialogs and a drop on the window take them by their extension, the desktop packaging doesn't
+/// associate them, and an export picks JPEG by extension only for `.jpg` and `.jpeg` (an explicit
+/// `format: "jpg"` writes JPEG to any name).
 #[test]
-fn jpe_files_open_and_place() {
+fn jpe_and_jfif_files_open_and_place() {
     let mut s = session();
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
     let jpg = b64(&s.execute("document.export", &json!({"format": "jpg"})).unwrap());
     let data = vectorcraft_format::base64_encode(&jpg);
-    for name in ["art.jpe", "ART.JPE"] {
+    for name in ["art.jpe", "ART.JPE", "art.jfif", "ART.JFIF", "art.jfi", "art.Jif"] {
         assert_eq!(readable_format_for_name(name).map(|f| f.id), Some("jpg"), "{name}");
         let r = s.execute("document.open", &json!({"name": name, "dataBase64": data})).unwrap();
         assert_eq!((&r["format"], &r["warnings"]), (&json!("jpg"), &json!([])), "{name}: {r}");
@@ -106,10 +113,14 @@ fn jpe_files_open_and_place() {
         let r = s.execute("file.place", &json!({"name": name, "dataBase64": data})).unwrap();
         assert_eq!((&r["format"], r["ids"].as_array().map(Vec::len)), (&json!("jpg"), Some(1)), "{name}: {r}");
     }
-    assert!(OPEN_EXTS.contains(&"jpe") && PLACE_EXTS.contains(&"jpe") && UNASSOCIATED_EXTS.contains(&"jpe"));
-    let jpeg = ("JPEG", &["jpg", "jpeg", "jpe"][..]);
+    let jpeg = ("JPEG", &["jpg", "jpeg", "jpe", "jfif", "jfi", "jif"][..]);
     assert!(open_filters().any(|f| f == jpeg) && place_filters().any(|f| f == jpeg));
-    assert!(!export_extensions().contains(&"jpe"));
-    assert!(format_for_name("x.jpe").is_none() && writable_format(None, Some("x.jpe")).is_err());
-    assert!(s.execute("document.export", &json!({"path": "x.jpe"})).is_err());
+    for ext in ["jpe", "jfif", "jfi", "jif"] {
+        assert!(OPEN_EXTS.contains(&ext) && PLACE_EXTS.contains(&ext) && UNASSOCIATED_EXTS.contains(&ext), "{ext}");
+        assert!(!export_extensions().contains(&ext), "{ext}");
+        let path = format!("x.{ext}");
+        assert!(format_for_name(&path).is_none() && writable_format(None, Some(&path)).is_err(), "{ext}");
+        assert_eq!(writable_format(Some("jpg"), Some(&path)).map(|f| f.id), Ok("jpg"), "{ext}");
+        assert!(s.execute("document.export", &json!({"path": path})).is_err(), "{ext}");
+    }
 }

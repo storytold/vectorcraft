@@ -13,7 +13,7 @@ use vectorcraft_tools::addons::trim::plan::{self, Limits, Pick, Stretches};
 
 use super::super::super::draw2::replace_with_pieces;
 use super::super::super::pathops::Beside;
-use super::super::super::{CommandSpec, bad, cmd, finite_numbers, has_doc, number_or};
+use super::super::super::{CommandSpec, bad, cmd, finite_numbers, has_doc, number_or, switch_or};
 use crate::{Result, Session};
 
 #[cfg(test)]
@@ -35,7 +35,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Trim at Crossings",
         [],
         None,
-        "{at: [x, y], tolerance?: pt 0..100 (3; how near `at` a path counts as under it)} or {rect: [x, y, width, height]} or {points: [[x, y]…] (2 to 100000 points)} remove stretches of paths, a stretch running between two neighboring places where the path is crossed by another path or by itself, or from such a place to an open end: `at` removes the stretch of the nearest path at that point, `rect` every stretch the rectangle touches, `points` every stretch the line through the points crosses. Give exactly one of the three. Every path that can be edited takes part, selected or not, compound path members included; hidden and locked paths, guides and clipping paths (compound ones' members included) are neither trimmed nor counted as crossing; in isolation mode only paths inside the isolated object are trimmed. A path that ends on another, or within 0.001 pt of it, marks a place on the other; paths that lie along each other don't cross. A closed path that loses a stretch becomes open, an open path that loses a middle stretch becomes two paths with its appearance in its place in the stacking order, and a path nothing crosses is removed whole; a live shape becomes a plain path. One undo step, none when nothing is removed → {ids (the paths left of those trimmed), removed (stretches)}",
+        "{at: [x, y], tolerance?: pt 0..100 (3; how near `at` a path counts as under it), join?: bool (true)} or {rect: [x, y, width, height], join?} or {points: [[x, y]…] (2 to 100000 points), join?} remove stretches of paths, a stretch running between two neighboring places where the path is crossed by another path or by itself, or from such a place to an open end: `at` removes the stretch of the nearest path at that point, `rect` every stretch the rectangle touches, `points` every stretch the line through the points crosses. Give exactly one of the three. With `join` true the stretches a path keeps side by side stay one piece; with false, in a subpath that loses a stretch, each stretch that stays between two crossings or between a crossing and an open end becomes a piece of its own. Every path that can be edited takes part, selected or not, compound path members included; hidden and locked paths, guides and clipping paths (compound ones' members included) are neither trimmed nor counted as crossing; in isolation mode only paths inside the isolated object are trimmed. A path that ends on another, or within 0.001 pt of it, marks a place on the other; paths that lie along each other don't cross. A closed path that loses a stretch becomes open, with `join` true an open path of only one subpath that loses just one middle stretch becomes two paths with its appearance in its place in the stacking order (with `join` false each stretch that stays between two crossings or between a crossing and an open end in a trimmed subpath becomes a piece of its own), and a path nothing crosses is removed whole; a live shape becomes a plain path. One undo step, none when nothing is removed → {ids (the paths left of those trimmed), removed (stretches)}",
         has_doc,
         trim
     )]
@@ -82,10 +82,11 @@ fn pick(p: &Value) -> Result<Pick> {
 fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.pathtools.trim";
     let pick = pick(p)?;
+    let join = switch_or(p, "join", true, C)?;
     let st = s.doc()?;
     // In isolation mode only the isolated object's paths are trimmed; paths outside it still cross them.
     let root = crate::cmd::ordinary_isolation(st);
-    let trimmed = plan::plan(&st.doc, root, &pick, Limits::COMMAND, &mut Stretches::default()).map_err(|e| bad(C, e.message()))?;
+    let trimmed = plan::plan_joined(&st.doc, root, &pick, Limits::COMMAND, &mut Stretches::default(), join).map_err(|e| bad(C, e.message()))?;
     let removed: usize = trimmed.iter().map(|t| t.count).sum();
     let plan: Vec<(NodeId, Vec<_>)> = trimmed.into_iter().map(|t| (t.id, t.pieces)).collect();
     if plan.is_empty() {

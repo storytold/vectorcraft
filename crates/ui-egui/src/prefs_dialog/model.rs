@@ -36,23 +36,43 @@ const RESET_WARNINGS_KEY: &str = "resetWarningDialogs";
 /// The draft key of the agent settings of Preferences › AI Integrations (`prefs.agents`).
 pub(super) const AGENTS_KEY: &str = "integrations";
 
-/// Preferences › AI Integrations: with the suite's `AI-MCP` flag, the framework's Agents page over the agent settings
-/// in the draft (the ArtCraft Launcher's switch decides; the page has none of its own); without it, a line that says
-/// so, as VectorCraft had no agent settings before the switch. Returns whether the draft changed.
+/// Preferences › AI Integrations: the framework's Agents page over the agent settings in the draft. With the suite's
+/// `AI-MCP` flag the ArtCraft Launcher's switch decides and the page shows the link, the folders and the closed-app
+/// choice. Without it, Let AI agents use this window ([`crate::agents::CONNECT_AGENTS`], VectorCraft's own consent)
+/// comes first, under a line that says what it does, then the page's Allow Agent Control (a veto either way) and
+/// Control Port. A pass driven by the agent link or the control channel (a simulated click or key) changes none of
+/// them: an agent can't grant itself access. Returns whether the draft changed.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
-    use craft::ui::contract::Show as _;
+    use craft::ui::choice::Checkbox;
+    use craft::ui::contract::{Bind, Props as _, Show as _};
     use craft::ui::display::{Shade, Text};
     let Some((status, mcp_flag)) = crate::agents::page_state(live.app) else { return false };
+    let before = live.w.draft.get::<Value>(AGENTS_KEY);
+    let mut changed = false;
     if !mcp_flag {
         Text::new(tl!(
-            "Agents use VectorCraft without a window. The ArtCraft Launcher's Settings › AI agents switch lets them into the open window once the suite's AI-MCP flag is on."
+            "While Let AI agents use this window and Allow Agent Control are on, AI apps on this computer can use this window through vectorcraft-cli mcp. Agents open and save files only in their agent folders, by default Documents/ArtCraft/Agents/VectorCraft."
         ))
         .shade(Shade::Muted)
         .show(ui);
+        let key = format!("{AGENTS_KEY}.{}", crate::agents::CONNECT_AGENTS);
+        let on = live.w.draft.get::<bool>(&key).unwrap_or(false);
+        if let Some(next) =
+            Checkbox::new(Bind::given(on)).label(tl!("Let AI agents use this window")).show(ui).value().copied().filter(|next| *next != on)
+        {
+            live.w.draft.set(&key, &next);
+            changed = true;
+        }
+    }
+    changed |= craft::automation::ui::agents::AgentsPage::new(AGENTS_KEY, &mut live.w.draft, &status).mcp_flag(mcp_flag).show(ui).changed;
+    if changed && live.app.automation_is_acting() {
+        if let Some(before) = before {
+            live.w.draft.set(AGENTS_KEY, &before);
+        }
         return false;
     }
-    craft::automation::ui::agents::AgentsPage::new(AGENTS_KEY, &mut live.w.draft, &status).mcp_flag(true).show(ui).changed
+    changed
 }
 
 /// Turns the warning preferences `keys` back on in the draft, as Reset All Warning Dialogs does; OK or Apply writes
@@ -139,6 +159,8 @@ impl Live<'_> {
     /// Whether the row `key` acts now: a setting that works only while another allows it is dimmed otherwise.
     fn enabled(&self, key: &str) -> bool {
         match key {
+            // These settings are saved for compatibility while their features are unavailable.
+            "scratchPrimary" | "scratchSecondary" | "copyAicb" | "aicbMode" => false,
             // Only tells points from picas: dimmed unless a unit is Picas.
             "numbersWithoutUnitsArePoints" => self.picas_in_use(),
             // Replaces the tool tips: dimmed while Show Tool Tips is off.
@@ -165,6 +187,8 @@ impl Live<'_> {
             "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
             "appTitleBar" => APP_TITLE_BAR_SHOWN,
             "linuxDisplayServer" => cfg!(target_os = "linux"),
+            // The macOS menu bar is the system's, and Alt (Option) does not reach it.
+            "altSelectsMenuBar" => !cfg!(target_os = "macos"),
             "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),
             // Only where the session keeps script grants: not without a settings folder, and not on the web.
             script_access::KEY => self.w.script_access.is_some(),
@@ -489,6 +513,8 @@ impl PreferencesModel for Live<'_> {
     }
 
     fn nested(&mut self, ui: &mut egui::Ui) {
+        // Called each pass from the window's body, so `ui` is in the window's viewport.
+        self.w.viewport = Some(ui.ctx().viewport_id());
         self.w.nested.run(ui);
         self.take_answers();
     }
@@ -500,9 +526,9 @@ impl PreferencesModel for Live<'_> {
 
 impl PreferencesDraft for Live<'_> {
     /// A row set in the window counts even when it shows the value it opened with: a reset of a row a command changed
-    /// while the window is open is still applied.
+    /// while the window is open is still applied. The Edit Original app, kept outside the draft, counts too.
     fn differs(&self) -> bool {
-        self.w.draft != self.w.opened || !self.w.touched.is_empty()
+        self.w.draft != self.w.opened || !self.w.touched.is_empty() || crate::original_editor::changed(self.app)
     }
 
     fn apply(&mut self) -> Result<(), String> {
@@ -532,8 +558,7 @@ impl PreferencesDraft for Live<'_> {
         // so a refused agent setting leaves the preferences unapplied too.
         if let Some(agents) = edited.get(AGENTS_KEY).and_then(Value::as_object) {
             let read = self.w.source.get::<Map<String, Value>>(AGENTS_KEY).unwrap_or_default();
-            let given: Map<String, Value> =
-                agents.iter().filter(|(k, v)| *k != "allowAgentControl" && read.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let given: Map<String, Value> = agents.iter().filter(|(k, v)| read.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
             // Agents can't widen the folders they work in. Once automation drove the window, its agent settings are
             // put back as they were read for as long as it stays open (a field may still hold injected text), and OK
             // applies nothing. An OK automation sends is refused and leaves the draft as it is.

@@ -218,7 +218,7 @@ fn artboard_shadows_are_on_for_old_preferences_and_the_dialog_persists_off() {
 #[test]
 fn saved_scheme_accent_and_canvas_color_show_from_the_first_frame() {
     let mut app = app();
-    for (key, value) in [("uiColorScheme", "classic"), ("uiAccent", "pink"), ("canvasColor", "white")] {
+    for (key, value) in [("uiColorScheme", "modern"), ("uiAccent", "pink"), ("canvasColor", "white")] {
         app.run("prefs.set", json!({"key": key, "value": value})).unwrap();
     }
     let ctx = crate::testing::ui_context();
@@ -227,12 +227,34 @@ fn saved_scheme_accent_and_canvas_color_show_from_the_first_frame() {
         out.textures_delta.clear();
         let shown = crate::theme::root_theme(&app.session.prefs);
         assert_ne!(shown.0, crate::theme::root_theme(&Prefs::default()).0, "the saved scheme");
-        // Classic keeps its own accent whatever accent is saved, as production's Classic tokens did.
-        let classic = Prefs { ui_color_scheme: "classic".into(), ui_brightness: app.session.prefs.ui_brightness.clone(), ..Prefs::default() };
-        let want = crate::theme::root_theme(&classic);
-        assert!(shown.0 == want.0 && shown.2 == want.2, "the saved accent");
+        // Modern seeds the theme with the saved accent; its default accent, Coral, is in its theme files.
+        let coral = Prefs { ui_color_scheme: "modern".into(), ui_brightness: app.session.prefs.ui_brightness.clone(), ..Prefs::default() };
+        let modern = crate::theme::root_theme(&coral);
+        assert!(shown.0 == modern.0 && shown.2.is_some() && shown.2 != modern.2, "the saved accent");
         assert_eq!(canvas_color(&app.session.prefs.canvas_color), Some(egui::Color32::WHITE));
     }
+}
+
+/// #11351: a new install and a preferences file without a Color Scheme start with Classic, a file
+/// that saved Modern keeps it, and a value this version does not know draws Classic.
+#[test]
+fn classic_is_the_default_scheme_and_a_saved_modern_is_kept() {
+    use crate::theme::{Scheme, root_theme};
+    let scheme = |a: &VectorcraftApp| Scheme::parse(&a.session.prefs.ui_color_scheme);
+    let fresh = app();
+    assert_eq!(scheme(&fresh), Some(Scheme::Classic), "a new install");
+    let restored = |saved: Value| {
+        let mut a = app();
+        a.ui.engine_prefs = saved;
+        restore(&mut a);
+        a
+    };
+    assert_eq!(scheme(&restored(json!({"gridlineEvery": 50}))), Some(Scheme::Classic), "a file without a Color Scheme");
+    let modern = restored(json!({"uiColorScheme": "modern"}));
+    assert_eq!(scheme(&modern), Some(Scheme::Modern), "a saved Modern");
+    assert_ne!(root_theme(&modern.session.prefs).0, root_theme(&fresh.session.prefs).0, "Modern draws its own theme");
+    let unknown = restored(json!({"uiColorScheme": "sepia"}));
+    assert_eq!(root_theme(&unknown.session.prefs).0, root_theme(&fresh.session.prefs).0, "an unknown scheme");
 }
 
 /// A Render Threads change made after the preferences were applied restarts the canvas renderer at
@@ -402,6 +424,35 @@ fn reset_preferences_keeps_an_edit_of_general_units() {
     confirm(&mut c).unwrap();
     assert_eq!(c.session.prefs.units_general, Prefs::default().units_general, "the saved unit is reset");
     assert_eq!(c.session.active().unwrap().doc.units.key(), Prefs::default().units_general, "the document's units stay");
+}
+
+/// A General unit chosen in Preferences still sets the document's units, with one undo step, when another page is
+/// reset before Apply or OK.
+#[test]
+fn a_reset_of_another_page_keeps_a_general_units_edit() {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    for apply in [true, false] {
+        let mut a = app();
+        a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        a.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        let undo = a.session.active().unwrap().history.undo.len();
+        open(&mut a, Some("Units"));
+        set_field(&mut a, "unitsGeneral", json!("inches")).unwrap();
+        let mut w = a.prefs.take().expect("Preferences is open");
+        let mut m = model::Live { app: &mut a, w: &mut w };
+        m.reset_page("Type");
+        if apply {
+            m.apply().unwrap();
+        }
+        a.prefs = Some(w);
+        if !apply {
+            confirm(&mut a).unwrap();
+        }
+        let st = a.session.active().unwrap();
+        assert_eq!(st.doc.units, vectorcraft_doc::Unit::Inches, "apply: {apply}");
+        assert_eq!(st.history.undo.len(), undo + 1, "one undo step, apply: {apply}");
+        assert_eq!(a.session.prefs.units_general, "inches");
+    }
 }
 
 /// Smart Guides, Snap to Grid and Enable Contextual Task Bar, the UI-only rows.
@@ -822,6 +873,22 @@ fn the_documented_title_bar_state_is_not_a_preferences_field() {
         let r = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": field, "value": false}));
         assert_eq!(r["ok"], false, "Preferences takes {field}: {r}");
         assert_eq!(r["error"], format!("unknown preference `{field}`"), "{r}");
+    }
+}
+
+#[test]
+fn preferences_explains_unavailable_scratch_disk_and_legacy_clipboard_controls() {
+    let mut a = app();
+    open(&mut a, None);
+    for (key, explanation) in [
+        ("scratchPrimary", "does not use scratch disks yet"),
+        ("scratchSecondary", "does not use scratch disks yet"),
+        ("copyAicb", "do not use a legacy vector clipboard format yet"),
+        ("aicbMode", "does not use it yet"),
+    ] {
+        let (enabled, help) = row_state(&mut a, key).unwrap_or_else(|| panic!("missing row {key}"));
+        assert!(!enabled, "{key} is disabled until its feature is available");
+        assert!(help.is_some_and(|h| h.contains(explanation)), "{key} explains why it is unavailable");
     }
 }
 
@@ -1637,7 +1704,7 @@ fn ai_integrations_page_saves_the_agent_settings_on_ok() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1665,7 +1732,7 @@ fn ok_does_not_save_agent_settings_edited_while_automation_drove_the_window() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1712,7 +1779,7 @@ fn ok_sent_by_automation_keeps_the_persons_agent_edit_unsaved_in_the_window() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1740,7 +1807,7 @@ fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1754,4 +1821,106 @@ fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
     let last = saved.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last.read_root, "/elsewhere", "the window did not send back the folder it opened with");
     assert_eq!(last.when_app_closed, craft::automation::agents::WhenAppClosed::Error);
+}
+
+/// Without the suite's `AI-MCP` flag, "Let AI agents use this window" is ticked only by the person: an agent's click
+/// through the control channel reaches the window and leaves it off, and the person's own click turns it on.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn only_the_persons_click_lets_agents_use_the_window() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    const NAME: &str = "Let AI agents use this window";
+    fn pass(a: &mut VectorcraftApp, events: Vec<Event>) -> egui::accesskit::TreeUpdate {
+        let ctx = a.ui_ctx.clone().expect("a window context");
+        let time = ctx.input(|i| i.time) + 0.1;
+        let raw = RawInput {
+            events,
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+            focused: true,
+            ..Default::default()
+        };
+        crate::testing::app_frame(a, &ctx, raw).platform_output.accesskit_update.expect("an accessibility tree")
+    }
+    let on = |a: &VectorcraftApp| a.prefs.as_ref().and_then(|w| w.draft.get::<bool>("integrations.connectAgents")).unwrap_or(false);
+    let save: crate::agents::SaveFn = Box::new(|_, _| Ok(()));
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    for _ in 0..4 {
+        pass(&mut a, vec![]);
+    }
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    // Named by role too, so no other node with the same name (a label beside it) makes the target ambiguous.
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.click", json!({"control": {"name": NAME, "role": "CheckBox"}}));
+    if let craft::automation::Reply::Done(r) = crate::control::handle(&mut a, &ctx, &request) {
+        assert_eq!(r["ok"], true, "the agent's click: {r}");
+    }
+    for _ in 0..3 {
+        pass(&mut a, vec![]);
+    }
+    assert!(a.prefs.as_ref().is_some_and(|w| w.automated), "the agent's click reached the window");
+    assert!(!on(&a), "an agent's click doesn't let agents in");
+    cancel(&mut a);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    let mut tree = pass(&mut a, vec![]);
+    for _ in 0..3 {
+        tree = pass(&mut a, vec![]);
+    }
+    let (_, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some(NAME) && n.bounds().is_some()).expect("the checkbox, by its name");
+    let b = node.bounds().unwrap();
+    let at = Pos2::new((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+    pass(&mut a, vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        pass(&mut a, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    pass(&mut a, vec![]);
+    assert!(on(&a), "the person's click");
+}
+
+/// After a frame of the whole app: whether the root it gives the runtime runs right to left, and whether egui's own
+/// widgets are laid out right to left.
+fn interface_rtl(a: &mut VectorcraftApp) -> (bool, bool) {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    crate::testing::app_frame(a, &ctx, egui::RawInput::default());
+    let root = a.frame_input(craft::ui::runtime::frame::take_output(&ctx)).root.direction.is_rtl();
+    (root, ctx.global_style().right_to_left)
+}
+
+/// User Interface › Direction: Language lays an Arabic or Persian interface out right to left and an English one left to
+/// right, egui's own widgets included; Left to Right and Right to Left override the language both ways.
+#[test]
+fn direction_follows_the_language_unless_set() {
+    let mut a = app();
+    assert_eq!(a.session.prefs.ui_direction, "language");
+    assert_eq!(interface_rtl(&mut a), (false, false), "English runs left to right");
+    for rtl in ["ar", "fa"] {
+        a.run("prefs.set", json!({"key": "interfaceLanguage", "value": rtl})).unwrap();
+        assert_eq!(interface_rtl(&mut a), (true, true), "{rtl} runs right to left");
+    }
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "ltr"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (false, false), "Left to Right keeps a Persian interface left to right");
+    a.run("prefs.set", json!({"key": "interfaceLanguage", "value": "en"})).unwrap();
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "rtl"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (true, true), "Right to Left lays an English interface out right to left");
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "language"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (false, false), "back to the language's direction");
+}
+
+/// Direction chosen in Preferences shows before OK, Cancel puts the saved one back, and OK keeps it.
+#[test]
+fn direction_shows_before_ok_and_cancel_restores_it() {
+    let mut a = app();
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiDirection", json!("rtl")).unwrap();
+    assert_eq!(interface_rtl(&mut a), (true, true), "the draft's direction shows while the window is open");
+    cancel(&mut a);
+    assert_eq!(interface_rtl(&mut a), (false, false), "Cancel puts the saved direction back");
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiDirection", json!("rtl")).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.ui_direction, "rtl");
+    assert_eq!(interface_rtl(&mut a), (true, true), "OK keeps it");
 }

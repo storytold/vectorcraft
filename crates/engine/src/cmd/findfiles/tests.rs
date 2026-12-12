@@ -327,18 +327,18 @@ fn the_search_ends_at_its_limits_and_when_stopped() {
 fn the_search_answers_at_its_deadline_while_a_walker_is_blocked() {
     let root = tree("blocked", &["f.ttf"]);
     let (tx, reading, visitor) = blocked();
-    let started = Instant::now();
     let s = begin(root.clone(), rules(&root), Limits::default(), 1, 1, visitor);
-    // The walker is blocked reading the file.
+    // The walker is blocked reading the file. Just before the default 60 s are up, the search runs.
     assert!(reading.recv_timeout(WAIT).is_ok(), "the walker reads the file");
-    assert_eq!((s.progress().state(), s.progress().read), ("searching", 1));
-    s.expire();
+    s.set_elapsed(Duration::from_millis(59_500));
     let p = s.progress();
-    // The search ended when it answered, and it ran no longer than the test has waited.
-    let waited = started.elapsed().as_secs_f64();
-    assert_eq!((p.state(), p.stopped()), ("stopped", Some("time")), "{p:?}");
-    assert!(p.seconds <= waited, "{p:?}, {waited} s");
-    assert_eq!(s.progress().seconds, p.seconds, "the time it ended at stays");
+    assert_eq!((p.state(), p.read, p.seconds), ("searching", 1, 59.5), "{p:?}");
+    // At 60 s it has ended, when it answered, and the time it ended at stays.
+    s.set_elapsed(Duration::from_secs(60));
+    let p = s.progress();
+    assert_eq!((p.state(), p.stopped(), p.seconds), ("stopped", Some("time"), 60.0), "{p:?}");
+    s.set_elapsed(Duration::from_secs(61));
+    assert_eq!(s.progress().seconds, 60.0, "the time it ended at stays");
     // A limit of no seconds has run out as the search starts; a long one hasn't.
     let (_tx0, _, visitor) = blocked();
     let none = begin(root.clone(), rules(&root), Limits { seconds: 0.0, ..Limits::default() }, 1, 1, visitor);
@@ -668,4 +668,47 @@ fn windows_paths_lose_the_verbatim_prefix_where_they_read_the_same() {
     if !cfg!(windows) {
         assert_eq!(plain(PathBuf::from(r"\\?\C:\a")), PathBuf::from(r"\\?\C:\a"), "other systems' paths stay as they are");
     }
+}
+
+/// Windows compares paths without regard to letter case and allows both separators and removable prefixes.
+#[test]
+fn same_path_compares_names_as_the_system_does() {
+    let same = |a: &str, b: &str| same_path(Path::new(a), Path::new(b));
+    for (a, b) in [("/x/a.png", "/x/a.png"), ("/x//a.png", "/x/./a.png"), ("/x/a/", "/x/a")] {
+        assert!(same(a, b), "{a} and {b}");
+    }
+    for (a, b) in [("/x/a.png", "/x/b.png"), ("/x/y/../a.png", "/x/a.png"), ("/x/a.png", "/a.png"), ("", "/")] {
+        assert!(!same(a, b), "{a} and {b}");
+    }
+    for (a, b) in [(r"C:\x\a.png", "C:/x/a.png"), (r"C:\x\a.png", r"c:\X\A.PNG"), (r"\\?\C:\x\a.png", r"C:\x\a.png"), ("/x/É", "/x/é")] {
+        assert_eq!(same(a, b), cfg!(windows), "{a} and {b}");
+    }
+}
+
+#[test]
+fn same_path_compares_single_character_uppercase_forms() {
+    let same = |a: &str, b: &str| same_path(Path::new(a), Path::new(b));
+    assert_eq!(same(r"C:\work\Σ.png", r"C:\work\ς.png"), cfg!(windows));
+    for (a, b) in [(r"C:\work\ß.png", r"C:\work\SS.png"), (r"C:\work\ı.png", r"C:\work\I.png"), (r"C:\work\ſ.png", r"C:\work\S.png")] {
+        assert!(!same(a, b), "{a} and {b}");
+    }
+}
+
+#[test]
+fn same_path_keeps_a_required_verbatim_prefix() {
+    let verbatim = Path::new(r"\\?\C:\work\report.ai.");
+    let unprefixed = Path::new(r"C:\work\report.ai.");
+    assert!(!same_path(verbatim, unprefixed));
+    assert!(!same_path(unprefixed, verbatim));
+    assert_eq!(same_path(verbatim, Path::new(r"\\?\c:\WORK\REPORT.AI.")), cfg!(windows));
+}
+
+/// An ordinary file loses a removable verbatim prefix; a missing file is an error.
+#[test]
+fn real_path_has_no_verbatim_prefix() {
+    let root = tree("real-path", &["sub/font.ttf"]);
+    let real = real_path(root.join("sub").join("..").join("sub").join("font.ttf")).unwrap();
+    assert_eq!(real, root.join("sub").join("font.ttf"));
+    assert!(!real.to_string_lossy().starts_with(r"\\?\"), "{real:?}");
+    assert_eq!(real_path(root.join("none")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }

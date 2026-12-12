@@ -13,10 +13,9 @@
 //! Colors as the panel menu does, and switches RGB to percent and back. `ui.colorRgbPercent`
 //! switches RGB between percent and 0 to 255 from the command palette or a keyboard shortcut.
 
-use craft::behavior::Mixed;
 use craft::color_ui::ui::{
     ColorPanel, ColorPanelAction, ColorPanelCommand, ColorPanelLayout, ColorPanelMenu, ColorPanelMode, ColorPanelOutput, ColorPanelShown,
-    ColorPanelState, Gamut, PairWell, PanelTarget, PickedColor, TintRow, Well,
+    ColorPanelState, Gamut, PanelTarget, PickedColor, TintRow, Well,
 };
 use craft::color_ui::web_safe;
 use craft::keymap::CommandRef;
@@ -29,10 +28,9 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, Paint};
 
-use super::{Live, active_paint, color_json, live_run, proxy_events};
+use super::{Live, active_paint, color_json, live_run, proxy_events, try_live_run};
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_event};
-use crate::paint_preview::well_paint;
 
 /// The layout the app's panel and its menu use.
 const LAYOUT: ColorPanelLayout = ColorPanelLayout::FillStroke;
@@ -157,11 +155,28 @@ pub fn color_of_values(v: &ModelValues) -> Color {
     }
 }
 
-/// The colour a framework pick holds: its model values when it has them, else its sRGB.
-fn picked_color(p: &PickedColor) -> Color {
+/// The colour a framework pick stands for in the document: its own model values when it has them (CMYK inks, Lab
+/// outside sRGB), else its display sRGB (a spectrum or chip pick, a hex value) in the working RGB space.
+pub(crate) fn picked_color(p: &PickedColor) -> Color {
     match &p.model {
         Some(values) => color_of_values(values),
-        None => Color::rgb(p.color.r, p.color.g, p.color.b),
+        None => crate::screen_color::sampled(&cms::active(), [p.color.r, p.color.g, p.color.b]),
+    }
+}
+
+/// The colour a pick for the shown `mode` sets: one picked without model values (the spectrum, a chip, the hex
+/// field) in the CMYK sliders goes in as CMYK, so the sliders don't switch to RGB (#11407). It goes through the front
+/// document's color settings, as the document stores an RGB colour given to it, so the colour shown is the one picked.
+/// Other modes keep the pick as picked: a colour picked in the Grayscale sliders is not made gray, and an RGB pick in
+/// the HSB or Web Safe RGB sliders is not snapped to the web-safe colours.
+fn picked_in(app: &VectorcraftApp, mode: Option<ColorPanelMode>, p: &PickedColor) -> Color {
+    let c = picked_color(p);
+    match mode {
+        Some(m) if p.model.is_none() && mode_model(m) == cms::Model::Cmyk && !holds(m, &c) => {
+            let inks = app.session.active().map_or_else(cms::active, |st| vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc));
+            inks.convert(&c, cms::Model::Cmyk, inks.settings().intent)
+        }
+        _ => c,
     }
 }
 
@@ -170,11 +185,12 @@ fn picked_color(p: &PickedColor) -> Color {
 /// It reads the active colour management when called, so a settings or profile change follows.
 pub(crate) fn gamut(_app: &VectorcraftApp) -> Gamut<'static> {
     Gamut::new(|c: Srgba| {
-        let color = Color::rgb(c.r, c.g, c.b);
-        if !color.out_of_gamut() {
+        let cms = cms::active();
+        // The panel tests display sRGB: the same color in the working RGB space.
+        let color = crate::screen_color::sampled(&cms, [c.r, c.g, c.b]);
+        if !cms.out_of_gamut(&color) {
             return c;
         }
-        let cms = cms::active();
         let [r, g, b] = cms.convert(&color, cms::Model::Cmyk, cms.settings().intent).to_rgb();
         Srgba::new(r, g, b, c.a)
     })
@@ -352,8 +368,7 @@ fn target_with(app: &VectorcraftApp, mixed: bool) -> Target {
         }
         Paint::Gradient(g) => {
             let i = app.session.shown_stop().unwrap_or(0).min(g.gradient.stops.len().saturating_sub(1));
-            let (color, tint) = g.gradient.stops.get(i).map_or((Color::BLACK, None), |s| (s.color, Tint::of(app, s.swatch.as_deref(), s.tint)));
-            Target::Stop { paint: p.clone(), index: i, color, tint }
+            Target::stop(app, p.clone(), i)
         }
         Paint::Solid { color, swatch, tint } => Target::Paint(Some(*color), Tint::of(app, swatch.as_deref(), *tint)),
         _ => Target::Paint(None, None),
@@ -368,22 +383,22 @@ pub(crate) fn wheel_target(app: &VectorcraftApp, ui: &Ui) -> Target {
 /// Apply `c` to the target, or with `behind` (an Alt-click) to the inactive proxy as a solid
 /// colour, keeping the active proxy in front.
 pub(crate) fn apply(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behind: bool) {
+    let _ = try_apply(app, tgt, c, phase, behind);
+}
+
+fn try_apply(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behind: bool) -> Result<(), String> {
     match tgt {
-        Target::Stop { paint: Paint::Gradient(g), index, .. } if !behind => {
-            let mut stops = g.gradient.stops.clone();
-            if let Some(s) = stops.get_mut(*index) {
-                s.set_color(c, None);
-            }
-            recolor_stop(app, *index, |app| super::gradient::set_stops_keeping_models(app, &stops, None, phase));
+        Target::Stop { paint: Paint::Gradient(_), index, .. } if !behind => {
+            recolor_stop(app, *index, |app| super::gradient::edit_stop(app, *index, json!({"color": color_json(&c)}), true, None, phase))
         }
         Target::Point { index, .. } if !behind => {
             let p = json!({"index": index, "color": color_json(&c), "stroke": !app.session.fill_active, "keepModel": true});
-            live_run(app, "Color", "paint.freeform.setPoint", p, phase);
+            super::gradient::try_edit_point(app, "Color", p, phase)
         }
         _ => {
             let cmd = super::proxy_cmd(app, behind);
             // The panel's sliders work in the model picked there, even in a CMYK document.
-            live_run(app, "Color", cmd, json!({"color": color_json(&c), "focus": !behind, "keepModel": true}), phase);
+            try_live_run(app, "Color", cmd, json!({"color": color_json(&c), "focus": !behind, "keepModel": true}), phase)
         }
     }
 }
@@ -391,16 +406,17 @@ pub(crate) fn apply(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Liv
 /// Recolor stop `index` with `write`. When an open interaction's preview shows that stop (`Session::shown_stop`),
 /// or a Location gesture moves it, the recolor changes the stops they found it among, so both are pointed at the
 /// recolored stop after the write and later updates of the same drag keep editing it.
-fn recolor_stop(app: &mut VectorcraftApp, index: usize, write: impl FnOnce(&mut VectorcraftApp)) {
+fn recolor_stop(app: &mut VectorcraftApp, index: usize, write: impl FnOnce(&mut VectorcraftApp) -> Result<(), String>) -> Result<(), String> {
     let shown = app.session.previews_stop() && app.session.shown_stop() == Some(index);
     let moved = super::gradient::location_scrub_moves(app, index);
-    write(app);
+    write(app)?;
     if shown {
         app.session.preview_stop(Some(index));
     }
     if moved {
         super::gradient::follow_recolored_location_stop(app, index);
     }
+    Ok(())
 }
 
 /// [`apply`] a color chosen in the panel; once the pick ends, it also becomes the Color Guide's
@@ -415,12 +431,10 @@ fn choose(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behind:
 /// Set the target's tint of its swatch to `t` (0..1), keeping the link (the T slider).
 fn apply_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase: Live) {
     match tgt {
-        Target::Stop { paint: Paint::Gradient(g), index, .. } => {
-            let mut stops = g.gradient.stops.clone();
-            if let Some(s) = stops.get_mut(*index) {
-                s.set_color(tint.base.tinted(t), Some((tint.swatch.clone(), t)));
-            }
-            recolor_stop(app, *index, |app| super::gradient::set_stops(app, &stops, None, phase));
+        Target::Stop { paint: Paint::Gradient(_), index, .. } => {
+            let _ = recolor_stop(app, *index, |app| {
+                super::gradient::edit_stop(app, *index, json!({"swatch": tint.swatch, "tint": t * 100.0}), false, None, phase)
+            });
         }
         _ => {
             let cmd = super::proxy_cmd(app, false);
@@ -431,14 +445,67 @@ fn apply_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase
 
 /// Switch the panel to `mode`, converting the colour to its model (a tint becomes a process
 /// colour).
-pub(crate) fn set_mode(app: &mut VectorcraftApp, tgt: &Target, mode: ColorPanelMode) {
+pub(crate) fn set_mode(app: &mut VectorcraftApp, tgt: &Target, mode: ColorPanelMode) -> Result<(), String> {
+    if app.session.active().is_some() {
+        convert_target_to_mode(app, tgt, mode)?;
+    }
     app.ui.color_panel.mode = mode;
+    Ok(())
+}
+
+fn convert_target_to_mode(app: &mut VectorcraftApp, tgt: &Target, mode: ColorPanelMode) -> Result<(), String> {
+    if mode != ColorPanelMode::LabSliders {
+        if !mode_changes(app, tgt, mode) {
+            return Ok(());
+        }
+        let model = match mode {
+            ColorPanelMode::GrayscaleSlider => "grayscale",
+            ColorPanelMode::CmykSliders => "cmyk",
+            ColorPanelMode::WebColorSliders => "websafe",
+            _ => "rgb",
+        };
+        match tgt {
+            Target::Stop { paint: Paint::Gradient(_), index, .. } => {
+                return recolor_stop(app, *index, |app| {
+                    super::gradient::edit_stop(app, *index, json!({"colorMode": model}), true, None, Live::Released)
+                });
+            }
+            Target::Point { index, .. } => {
+                let p = json!({"index": index, "colorMode": model, "stroke": !app.session.fill_active});
+                return super::gradient::try_edit_point(app, "Color", p, Live::Released);
+            }
+            _ => {}
+        }
+    }
     if let Some(c) = tgt.color() {
         let conv = convert_to(mode, &c);
         if conv != c || tgt.tint().is_some() {
-            apply(app, tgt, conv, Live::Released, false);
+            return try_apply(app, tgt, conv, Live::Released, false);
         }
     }
+    Ok(())
+}
+
+fn mode_changes(app: &VectorcraftApp, tgt: &Target, mode: ColorPanelMode) -> bool {
+    let changes = |color: Color| convert_to(mode, &color) != color;
+    if tgt.color().is_some_and(changes) || tgt.tint().is_some() {
+        return true;
+    }
+    if !matches!(tgt, Target::Stop { .. } | Target::Point { .. }) {
+        return false;
+    }
+    app.session.gradient_edit_paints(!app.session.fill_active).map_or(true, |paints| {
+        !paints.all_paints_match(|paint| match (tgt, paint) {
+            (Target::Stop { index, .. }, Paint::Gradient(g)) if g.gradient.kind != vectorcraft_color::GradientKind::Freeform => {
+                g.gradient.stops.get(*index).is_none_or(|stop| !changes(stop.color) && stop.swatch.is_none())
+            }
+            (Target::Stop { .. }, _) => true,
+            (Target::Point { index, .. }, Paint::Gradient(g)) if g.gradient.kind == vectorcraft_color::GradientKind::Freeform => {
+                super::gradient::shown_points(g).points.get(*index).is_some_and(|point| !changes(point.color))
+            }
+            _ => false,
+        })
+    })
 }
 
 /// Invert (`invert`) or Complement, as the panel menu's items do: a gradient stop or freeform point
@@ -461,11 +528,22 @@ fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) {
     }
 }
 
-/// Run the panel's edits, Tint row, None, recolour clicks and proxy events on the document. The
-/// gradient stop popover, which embeds the panel, hands its output here too.
-pub(crate) fn apply_output(app: &mut VectorcraftApp, out: &ColorPanelOutput) {
-    let tgt = target_now(app);
-    apply_with(app, &tgt, PanelTarget::Foreground, out);
+/// Run the output of the Color panel that the gradient stop popover embeds on `tgt`, the stop or point the popover
+/// edits ([`Target::stop`]). With several objects selected whose gradients differ, the active proxy shows "?", and
+/// [`target_now`] then names no stop: the edit would paint every object with a solid color.
+pub(crate) fn apply_output(app: &mut VectorcraftApp, tgt: &Target, out: &ColorPanelOutput) {
+    apply_with(app, tgt, PanelTarget::Foreground, out, None);
+}
+
+impl Target {
+    /// Stop `index` of gradient `paint`, with the global swatch it is a tint of.
+    pub(crate) fn stop(app: &VectorcraftApp, paint: Paint, index: usize) -> Self {
+        let (color, tint) = match &paint {
+            Paint::Gradient(g) => g.gradient.stops.get(index).map_or((Color::BLACK, None), |s| (s.color, Tint::of(app, s.swatch.as_deref(), s.tint))),
+            _ => (Color::BLACK, None),
+        };
+        Target::Stop { paint, index, color, tint }
+    }
 }
 
 /// [`target`] with the "?" state of [`mixed_now`], for callers without the panel's pass.
@@ -473,11 +551,14 @@ pub(crate) fn target_now(app: &VectorcraftApp) -> Target {
     target_with(app, mixed_now(app))
 }
 
-fn apply_with(app: &mut VectorcraftApp, tgt: &Target, active: PanelTarget, out: &ColorPanelOutput) {
+/// `mode` is the mode the Color panel showed for this pass: a pick without model values goes in as that mode's model
+/// ([`picked_in`]). The popovers, whose panels keep their own mode, pass `None`.
+fn apply_with(app: &mut VectorcraftApp, tgt: &Target, active: PanelTarget, out: &ColorPanelOutput, mode: Option<ColorPanelMode>) {
     for (which, event) in &out.edits {
         let behind = *which != active;
         apply_event(app, event, &EditPath::Preview, &mut |app, picked: &PickedColor, phase| {
-            choose(app, tgt, picked_color(picked), phase, behind);
+            let c = if behind { picked_color(picked) } else { picked_in(app, mode, picked) };
+            choose(app, tgt, c, phase, behind);
         });
     }
     if let (Some(event), Some(tint)) = (&out.tint, tgt.tint()) {
@@ -516,7 +597,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
     let recent = crate::menus::opt_bool(p, "recentColors")?;
     let percent = crate::menus::opt_bool(p, "rgbPercent")?;
     if let Some(m) = mode {
-        set_mode(app, &target_now(app), m);
+        set_mode(app, &target_now(app), m)?;
     }
     if let Some(shown) = options {
         app.ui.color_panel.hide_options = !shown;
@@ -563,53 +644,62 @@ fn switch_rgb_units(app: &mut VectorcraftApp) -> bool {
     app.ui.color_panel.rgb_percent
 }
 
-/// The proxy's paint as one well, drawn as the Tools panel's proxy draws it (a gradient, None or a
-/// pattern as itself), and the color the panel is given for it: a solid paint's color, black for any other paint.
-fn well(label: &'static str, paint: &Paint, mixed: bool) -> (PairWell, Srgba) {
-    let color = srgba(&paint.color().unwrap_or(Color::BLACK));
-    (PairWell::paint(label, if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) }), color)
+/// The color the panel is given for a proxy's paint: a solid paint's color, black for any other paint.
+fn well_color(paint: &Paint) -> Srgba {
+    srgba(&paint.color().unwrap_or(Color::BLACK))
 }
 
 /// Draw numeric paint controls and run what they report.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let tgt = target(app, ui);
-    let (fill_mixed, stroke_mixed) = super::mixed_paints(app, ui.ctx());
     let (fill, stroke) = super::current_paints(app);
-    let (fill_well, fill_color) = well(tl!("Fill"), &fill, fill_mixed);
-    let (stroke_well, stroke_color) = well(tl!("Stroke"), &stroke, stroke_mixed);
+    let (fill_color, stroke_color) = (well_color(&fill), well_color(&stroke));
+    // The same wells as the Tools panel's proxy, so the Stroke well is a ring here too.
+    let wells = super::proxy_wells(app, ui.ctx());
     // The shared panel uses fixed slots for both the displayed colors and its edit targets.
     let (active, active_target) =
         if app.session.fill_active { (Well::Primary, PanelTarget::Foreground) } else { (Well::Secondary, PanelTarget::Background) };
     let edited = tgt.color().map(|c| PickedColor::in_model(srgba(&c), model_values(&c)));
     let rows = shown(app, &tgt);
+    let shown_mode = match &rows {
+        ColorPanelShown::Mode(m) => Some(*m),
+        _ => None,
+    };
     let printable = gamut(app);
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
     let chips: Vec<Srgba> = stored.iter().map(srgba).collect();
+    // A chip names its model, so the CMYK sliders don't turn an RGB recent color into inks (#11407) and a Lab color
+    // outside sRGB isn't clipped; a gray chip sets its sRGB, so it keeps the RGB sliders.
+    let recent_models: Vec<_> = stored.iter().map(|color| (!matches!(color, Color::Gray { .. })).then(|| model_values(color))).collect();
+    // A chip shows its color's values in the color's own model, as the Swatches panel's chips do (#11408).
+    let recent_labels: Vec<_> = stored.iter().map(|color| Some(super::libraries::own_value(color).into())).collect();
     let before = app.ui.color_panel;
     let out = ColorPanel::new(Bind::bound(&mut app.ui.color_panel), [fill_color, stroke_color])
         .layout(LAYOUT)
-        .wells([fill_well, stroke_well], Bind::given(active))
+        .wells(wells, Bind::given(active))
         .edited(edited)
         .shown(rows)
         .recent(&chips)
+        .recent_models(&recent_models)
+        .recent_labels(&recent_labels)
         // The drag keeps a recent colour's own model for the Swatches panel.
         .recent_payload(move |i| stored.get(i).copied())
         .gamut(printable)
         .working_rgb(&WorkingRgb)
         .show(ui);
-    // PLAN: a click on a recent chip reports only its sRGB, so a CMYK recent colour paints as RGB; co.K18 needs the edit to name the chip.
-    apply_with(app, &tgt, active_target, &out);
+    apply_with(app, &tgt, active_target, &out, shown_mode);
     let now = app.ui.color_panel.mode;
     // Shift-click on the spectrum cycles the mode inside the panel; the colour follows it here.
     if now != before.mode && picked_mode(now).is_some() {
-        set_mode(app, &tgt, now);
+        app.ui.color_panel.mode = before.mode;
+        let _ = set_mode(app, &tgt, now);
     }
 }
 
 /// Carry out what the panel menu asked of the app.
 fn carry_out(app: &mut VectorcraftApp, tgt: &Target, action: ColorPanelAction) -> Result<(), String> {
     match action {
-        ColorPanelAction::Mode(m) => set_mode(app, tgt, m),
+        ColorPanelAction::Mode(m) => return set_mode(app, tgt, m),
         ColorPanelAction::Copy(text) => {
             if let Some(ctx) = &app.ui_ctx {
                 ctx.copy_text(text);
@@ -654,11 +744,37 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
 }
 
 /// Run the menu row `id` (a `colorPanel.*` command); `None` when it is not one of this panel's.
-pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let command = ColorPanelCommand::from_ref(&CommandRef::new(id))?;
-    let tgt = target_now(app);
+    if !params.is_null() && !params.is_object() {
+        return Some(Err(tl!("Color panel parameters must be an object or null").into()));
+    }
+    let tgt = match params.get("target") {
+        None => target_now(app),
+        Some(Value::String(target)) if target == crate::dialogs::gradient_stop::KIND => {
+            let Some(mode) = ColorPanelMode::FILL_STROKE.iter().copied().find(|mode| mode.command() == command) else {
+                return Some(Err(tl!("Only color mode commands can target the gradient stop popover").into()));
+            };
+            match crate::dialogs::gradient_stop::mode_target(app, mode) {
+                Ok(target) => target,
+                Err(error) => {
+                    crate::dialogs::gradient_stop::finish_mode_command(app, false);
+                    return Some(Err(error));
+                }
+            }
+        }
+        Some(_) => return Some(Err(tl!("The target must be gradientStop").into())),
+    };
+    let scoped = params.get("target").is_some();
     let edited = srgba(&tgt.color().unwrap_or(Color::BLACK));
+    let previous_mode = app.ui.color_panel.mode;
     let outcome = ColorPanelMenu::run_command(&mut app.ui.color_panel, command, edited).map_or(Ok(()), |action| carry_out(app, &tgt, action));
+    if outcome.is_err() {
+        app.ui.color_panel.mode = previous_mode;
+    }
+    if scoped {
+        crate::dialogs::gradient_stop::finish_mode_command(app, outcome.is_ok());
+    }
     Some(outcome.map(|()| Value::Null))
 }
 

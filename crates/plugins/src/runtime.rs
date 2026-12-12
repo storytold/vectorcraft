@@ -23,7 +23,7 @@ pub const FUEL_SLICE: u64 = 20_000_000;
 /// wasmi's fuel costs, but compiling costs nothing. wasmi compiles a function when it is first
 /// called, and charges the run that calls it by the function's size. When the slice a run was in
 /// ran out meanwhile, wasmi ended the run with an error, not an out-of-fuel pause the host resumes:
-/// a first run failed with `Limit("instruction budget")` and most of its budget left, as where the
+/// a first run failed with `Limit(INSTRUCTION_BUDGET)` and most of its budget left, as where the
 /// slices fell decided. So a run pays for its own instructions only, as many on a first run as on
 /// the next. Copying keeps wasmi's default cost, a unit for every 64 bytes.
 const FUEL_COSTS: CustomFuelCosts = CustomFuelCosts { bytes_copied_per_fuel: 64, fuel_per_bytes_translated: 0, fuel_per_bytes_validated: 0 };
@@ -172,6 +172,14 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// The instructions `vc_run` gets for `input_bytes` of input: [`Limits::fuel_base`] plus
+    /// [`Limits::fuel_per_byte`] for each byte.
+    pub fn run_fuel(&self, input_bytes: usize) -> u64 {
+        self.fuel_base.saturating_add((input_bytes as u64).saturating_mul(self.fuel_per_byte))
+    }
+}
+
 /// Do the plug-ins loaded from now on keep their module's bytes ([`Plugin::module_bytes`])?
 static KEEP_MODULES: AtomicBool = AtomicBool::new(false);
 
@@ -298,7 +306,7 @@ impl Live {
 fn charge(live: &mut Live, left: &mut u64, cost: u64) -> Result<()> {
     let held = live.store.get_fuel().map_err(wasm_err)?;
     if held.saturating_add(*left) < cost {
-        return Err(Error::Limit("instruction budget".into()));
+        return Err(Error::Limit(host::INSTRUCTION_BUDGET.into()));
     }
     let from_left = cost.min(*left);
     *left -= from_left;
@@ -317,7 +325,7 @@ fn slice<T>(live: &mut Live, left: &mut u64, step: impl FnOnce(&mut Store<Host>)
 
 /// Why a storage call ended a run of `store` ([`host::Run::storage_stop`]).
 fn stop_reason(store: &mut Store<Host>) -> Error {
-    store.data_mut().run.storage_stop.take().unwrap_or_else(|| Error::Limit("instruction budget".into()))
+    store.data_mut().run.storage_stop.take().unwrap_or_else(|| Error::Limit(host::INSTRUCTION_BUDGET.into()))
 }
 
 /// The error `e` that a run of `store` ended with: a storage call's reason ([`host::StorageStop`])
@@ -327,7 +335,7 @@ fn run_err(store: &mut Store<Host>, e: wasmi::Error) -> Error {
 }
 
 fn wasm_err(e: wasmi::Error) -> Error {
-    if e.as_trap_code() == Some(wasmi::TrapCode::OutOfFuel) { Error::Limit("instruction budget".into()) } else { Error::Trap(e.to_string()) }
+    if e.as_trap_code() == Some(wasmi::TrapCode::OutOfFuel) { Error::Limit(host::INSTRUCTION_BUDGET.into()) } else { Error::Trap(e.to_string()) }
 }
 
 /// `vc_run(input_ptr, input_len, params_ptr, params_len) -> len << 32 | ptr` (negative: error).
@@ -626,6 +634,17 @@ impl Plugin {
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
+    /// Does a run take `bytes` of input and parameters together? One past half its memory (less
+    /// for a JavaScript plug-in, whose heap holds the input as text) ends with
+    /// [`SELECTION_TOO_LARGE`] before the plug-in runs.
+    pub fn takes(&self, bytes: usize) -> bool {
+        let max = self.limits.max_memory_bytes;
+        let js = match &self.code {
+            Code::Js(_) => crate::js::takes(bytes, max),
+            Code::Wasm { .. } => true,
+        };
+        bytes <= i32::MAX as usize && bytes <= max / 2 && js
+    }
     /// Its limits with the Large instruction budget: at least [`LARGE_FUEL`] instructions besides
     /// those for each byte of input, and every other limit, the time budget included, as it is. A
     /// heavy filter keeps its larger budget.
@@ -779,7 +798,7 @@ impl Plugin {
                     let held = live.store.get_fuel().map_err(wasm_err)?;
                     let total = held.saturating_add(*left);
                     if need > total {
-                        return Err(Error::Limit("instruction budget".into()));
+                        return Err(Error::Limit(host::INSTRUCTION_BUDGET.into()));
                     }
                     deadline.check()?;
                     vectorcraft_doc::cancel::check().map_err(|_| Error::Cancelled)?;
@@ -887,8 +906,7 @@ impl Plugin {
     }
 
     fn begin_inner(&self, input: &[u8], params: &[u8], limits: &Limits, calls: bool) -> (Option<Paused>, Step) {
-        let total = input.len().checked_add(params.len()).filter(|b| *b <= i32::MAX as usize && *b <= self.limits.max_memory_bytes / 2);
-        if total.is_none() {
+        if !input.len().checked_add(params.len()).is_some_and(|b| self.takes(b)) {
             return (None, Step::Done(Err(Error::Limit(SELECTION_TOO_LARGE.into())), Report::default()));
         }
         let deadline = Deadline::new(limits.wall_time_ms);
@@ -942,7 +960,7 @@ impl Plugin {
         };
         let iptr = place(live, input)?;
         let pptr = place(live, params)?;
-        *left = limits.fuel_base.saturating_add((input.len() as u64).saturating_mul(limits.fuel_per_byte));
+        *left = limits.run_fuel(input.len());
         let args = (iptr as i32, input.len() as i32, pptr as i32, params.len() as i32);
         Self::first_slice(live, left, |store| run.call_resumable(store, args))
     }

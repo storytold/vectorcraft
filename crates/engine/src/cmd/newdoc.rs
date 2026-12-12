@@ -81,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Profile Defaults",
             [],
             None,
-            "{name: a built-in category of file.newPresets (not Recent or Saved)} give the active document the default fill and stroke and the default font of the category's New Document profile (VectorCraft's own command; a category without a profile file gives the shipped ones): the document's Default Graphic Style takes the fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] the profile's attributes (a composite font of the profile they name replaces the document's of that name, as type.compositeFonts.import does), the profile's colors converted to the document's color mode, with the swatches, patterns, symbols and brushes they paint with, in one undo step (none when applying the profile leaves the document unchanged). As Redefine Graphic Style and Redefine Character Style do, objects still linked to the Default Graphic Style and type in [Normal Character Style] take the new definitions and keep their overrides. New art then starts as paint.default gives it (see appearance.newArt), and new type in the profile's [Normal Character Style]. An error when the profile's file can't be read, its [Normal Character Style] has attributes charStyle.new does not take, or the composite font it names can't join the document's (as type.compositeFonts.set checks them) → {name, changed: whether the document changed, warnings?: [text] (a color profile or font the profile's file carries that can't be used)}",
+            "{name: a built-in category of file.newPresets (not Recent or Saved)} give the active document the default fill and stroke and the default font of the category's New Document profile (VectorCraft's own command, File › Use Profile Defaults › <category>; a category without a profile file gives the shipped ones): the document's Default Graphic Style takes the fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] the profile's attributes (a composite font of the profile they name replaces the document's of that name, as type.compositeFonts.import does), the profile's colors converted to the document's color mode, with the swatches, patterns, symbols and brushes they paint with, in one undo step (none when applying the profile leaves the document unchanged). As Redefine Graphic Style and Redefine Character Style do, objects still linked to the Default Graphic Style and type in [Normal Character Style] take the new definitions and keep their overrides. New art then starts as paint.default gives it (see appearance.newArt), and new type in the profile's [Normal Character Style]. An error when the profile's file can't be read, its [Normal Character Style] has attributes charStyle.new does not take, or the composite font it names can't join the document's (as type.compositeFonts.set checks them) → {name, changed: whether the document changed, warnings?: [text] (a color profile or font the profile's file carries that can't be used)}",
             has_doc,
             apply_defaults
         ),
@@ -451,7 +451,8 @@ impl DocSettings {
         origins.into_iter().map(|o| Rect::from_origin_size(o, (self.width, self.height))).collect()
     }
 
-    /// The new document (title and swatches set by `file.new`).
+    /// The new document (title and swatches set by `file.new`). The transparency grid is shown in a
+    /// document of the Film & Video profile and hidden in the others.
     pub fn document(&self) -> Document {
         let mut d = Document::new_with_mode(self.width, self.height, self.color_mode);
         d.units = self.units;
@@ -459,6 +460,7 @@ impl DocSettings {
         d.setup.bleed = self.bleed;
         d.setup.background = self.background;
         d.setup.align_new_objects_to_pixel_grid = self.align_new_objects_to_pixel_grid;
+        d.transparency_grid = self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE);
         d.artboards = self
             .boards()
             .into_iter()
@@ -762,8 +764,10 @@ pub const CATEGORIES: &[Category] = &[
             ("A3", 297.0, 420.0, MM),
             ("A4", 210.0, 297.0, MM),
             ("A5", 148.0, 210.0, MM),
-            ("B4", 250.0, 353.0, MM),
-            ("B5", 176.0, 250.0, MM),
+            ("B4 (ISO)", 250.0, 353.0, MM),
+            ("B5 (ISO)", 176.0, 250.0, MM),
+            ("B4 (JIS)", 257.0, 364.0, MM),
+            ("B5 (JIS)", 182.0, 257.0, MM),
         ],
     ),
     (
@@ -828,6 +832,11 @@ pub const CATEGORIES: &[Category] = &[
 /// (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/pixel-preview-mode-for-web-graphics.html>).
 const PIXEL_ALIGNED_CATEGORIES: [&str; 2] = ["Mobile", "Web"];
 
+/// The New Document profile whose documents start with View › Show Transparency Grid on: Film &
+/// Video, the profile that has transparency grid options
+/// (<https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=68>).
+const TRANSPARENCY_GRID_PROFILE: &str = "Film & Video";
+
 /// The category tabs in order: Recent, Saved, then the built-in categories.
 pub fn category_names() -> impl Iterator<Item = &'static str> {
     ["Recent", "Saved"].into_iter().chain(CATEGORIES.iter().map(|c| c.0))
@@ -862,6 +871,20 @@ pub fn category(s: &Session, name: &str) -> Option<Vec<DocSettings>> {
     CATEGORIES.iter().find(|c| c.0.eq_ignore_ascii_case(name)).map(|c| builtin(c, s.default_units()).collect())
 }
 
+/// Built-in presets that earlier versions listed under another name, as (old name, name): scripts,
+/// saved steps and Recent entries that use the old name find the same size.
+const RENAMED: [(&str, &str); 2] = [("B4", "B4 (ISO)"), ("B5", "B5 (ISO)")];
+
+/// The preset called `name` (any case) in `presets`, else the one a [`RENAMED`] old name now names.
+fn named(presets: Vec<DocSettings>, name: &str) -> Option<DocSettings> {
+    let renamed = RENAMED.iter().find(|(old, _)| old.eq_ignore_ascii_case(name)).map(|&(_, new)| new);
+    let at = presets
+        .iter()
+        .position(|p| p.name.eq_ignore_ascii_case(name))
+        .or_else(|| renamed.and_then(|new| presets.iter().position(|p| p.name == new)))?;
+    presets.into_iter().nth(at)
+}
+
 /// A preset by name (any case): a saved one first, then the built-in ones.
 pub fn find(s: &Session, name: &str) -> Option<DocSettings> {
     let name = name.trim();
@@ -870,7 +893,7 @@ pub fn find(s: &Session, name: &str) -> Option<DocSettings> {
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(name))
         .cloned()
-        .or_else(|| CATEGORIES.iter().flat_map(|c| builtin(c, s.default_units())).find(|p| p.name.eq_ignore_ascii_case(name)))
+        .or_else(|| named(CATEGORIES.iter().flat_map(|c| builtin(c, s.default_units())).collect(), name))
 }
 
 /// The preset the `preset` param of `cmd` names, looked up in the category `presetCategory` names
@@ -883,7 +906,7 @@ fn preset_param(s: &Session, p: &Value, cmd: &str) -> Result<DocSettings> {
     if s.replaying() {
         let Some(name) = str_param(p, "preset") else { return Ok(s.default_settings()) };
         let found = match str_param(p, "presetCategory") {
-            Some(c) => category(s, c).and_then(|ps| ps.into_iter().find(|q| q.name.eq_ignore_ascii_case(name.trim()))),
+            Some(c) => category(s, c).and_then(|ps| named(ps, name.trim())),
             None => find(s, name),
         };
         return found.ok_or_else(|| bad(cmd, format!("no preset called `{name}` (see file.newPresets)")));
@@ -903,7 +926,7 @@ fn preset_param(s: &Session, p: &Value, cmd: &str) -> Result<DocSettings> {
         };
     };
     let found = match wanted {
-        Some(c) => category(s, c).and_then(|ps| ps.into_iter().find(|q| q.name.eq_ignore_ascii_case(name.trim()))),
+        Some(c) => category(s, c).and_then(|ps| named(ps, name.trim())),
         None => find(s, name),
     };
     found.ok_or_else(|| bad(cmd, format!("no preset called `{name}` (see file.newPresets)")))

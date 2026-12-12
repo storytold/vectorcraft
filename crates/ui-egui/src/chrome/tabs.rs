@@ -1,10 +1,12 @@
 use super::{Ui, VectorcraftApp, json, zoom_label};
 use crate::doc_windows::{self, GRAB, Win};
 use crate::panel_drag::PanelDrag;
+use craft::host::target::{Caps, Os};
 use craft::ui::bars::{Bar, BarKind, BreadcrumbBar};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Row;
+use craft::ui::runtime::windows::{WindowAction, WindowHost, shell_of};
 use craft::ui::tabs::{DocumentTab, DocumentTabs, DocumentTabsEvent};
 
 /// [`view_tab_title`] for a document with one view.
@@ -159,12 +161,42 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The tab at the top of window `w`'s floating OS window ([`crate::doc_windows`]): a strip with the
 /// window's tab and its ×, as the tab has under the main strip. Dragged onto the main strip it
-/// docks there ([`doc_tabs`]); the window moves by its title bar, so a tear-off is ignored. →
-/// whether the tab's × or a middle click asked to close the window.
-pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win) -> bool {
+/// docks there ([`doc_tabs`]); the window moves by its title bar, so a tear-off is ignored. With
+/// `in_title_bar`, the strip sits in the title bar the app draws for the window, and a drag that starts on the
+/// strip's room past the tab moves the window as the rest of the bar does. → whether the tab's × or a middle click
+/// asked to close the window.
+pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar: bool) -> bool {
     let tabs = [DocumentTab::new(w, document_window_title(app, w).unwrap_or_default())];
     let strip = DocumentTabs::new(tl!("Window"), &tabs).selected(w).reorderable(true).tear_off(true).large(app.session.prefs.large_tabs);
-    strip.show(ui).events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w))
+    let out = strip.show(ui);
+    if in_title_bar {
+        move_by_empty_room(ui, &out.response, out.hovered.is_some());
+    }
+    out.events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w))
+}
+
+/// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). A tracked macOS move starts on the
+/// press. Elsewhere, Windows included, it starts after the pointer passes a click's reach, and a click on the room
+/// does not start a move.
+fn move_by_empty_room(ui: &Ui, strip: &egui::Response, on_tab: bool) {
+    let key = strip.id.with("vectorcraft.movesWindow");
+    let (pressed, down, dragging) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging()));
+    if pressed {
+        let on_room = strip.contains_pointer() && !on_tab;
+        let shell = shell_of(ui.ctx(), ui.ctx().viewport_id());
+        let from_press = shell.caps.contains(Caps::OS_MOVES_TRACKED) && shell.os == Os::Mac;
+        if on_room && from_press {
+            ui.data_mut(|d| d.remove::<bool>(key));
+            WindowHost::of(ui.ctx()).act(ui.ctx().viewport_id(), WindowAction::StartMove);
+        } else {
+            ui.data_mut(|d| d.insert_temp(key, on_room));
+        }
+    }
+    if !down {
+        ui.data_mut(|d| d.remove::<bool>(key));
+    } else if dragging && ui.data_mut(|d| d.remove_temp::<bool>(key)) == Some(true) {
+        WindowHost::of(ui.ctx()).act(ui.ctx().viewport_id(), WindowAction::StartMove);
+    }
 }
 
 /// Makes document `i` the current one, as a click on its tab does: the Home screen closes, and

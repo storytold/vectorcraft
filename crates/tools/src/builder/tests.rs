@@ -167,12 +167,7 @@ fn square_row_at(n: usize, y: f64) -> (Document, Selection) {
 
 /// Polls `t`, as the desktop app does each frame, until it stops waiting.
 fn poll_until_ready(t: &mut dyn Tool, cx: &ToolContext) {
-    let start = std::time::Instant::now();
-    while t.waiting() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(60), "the tool is still waiting");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        t.poll(cx, false);
-    }
+    poll_actions(t, cx);
 }
 
 #[test]
@@ -227,15 +222,22 @@ fn shape_builder_hover_builds_a_large_map_on_another_thread() {
     assert!(!t.waiting());
 }
 
+/// How long [`poll_actions`] waits for a map build or merge to finish before it fails.
+const BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Polls `t` until it stops waiting, as the desktop app does each frame, and returns the
-/// actions the polls gave.
+/// actions the polls gave. A poll that leaves it waiting is followed by the next one once
+/// another map build or merge has finished, since the one it waits on had not finished before
+/// that poll.
 fn poll_actions(t: &mut dyn Tool, cx: &ToolContext) -> Vec<Action> {
-    let start = std::time::Instant::now();
+    let finished = background_finished();
     let mut acts = vec![];
     while t.waiting() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(60), "the tool is still waiting");
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        let seen = finished.seen();
         acts.extend(t.poll(cx, false));
+        if t.waiting() {
+            assert!(finished.more_than(seen, BACKGROUND_WAIT), "the tool is still waiting, and no map build or merge finished");
+        }
     }
     acts
 }
@@ -1825,12 +1827,12 @@ fn bucket_triple_click_on_a_made_group_skips_open_paths() {
     look.set_fill(blue);
     d.insert(Some(l), 1, Node::path(front, PathData::single(SubPath::polyline(&u, false)), look)).unwrap();
     // The face the planar map makes there takes its fill from the square, as the group's would.
-    let shapes: Vec<vectorcraft_pathops::Shape> = [back, front]
+    let shapes: Vec<craft_pathops::Shape> = [back, front]
         .iter()
         .enumerate()
-        .filter_map(|(k, id)| node_outline(d.node(*id)?).map(|(path, rule)| vectorcraft_pathops::Shape::new(path, rule, k as u64)))
+        .filter_map(|(k, id)| node_outline(d.node(*id)?).map(|(path, rule)| craft_pathops::Shape::new(path, rule, k as u64)))
         .collect();
-    let (regions, _) = vectorcraft_pathops::live_paint(&shapes);
+    let (regions, _) = craft_pathops::live_paint(&shapes);
     let face = regions.iter().find(|r| r.contains(Point::new(75.0, 25.0))).expect("a face at (75, 25)");
     assert_eq!(face.top(), Some(0), "the square is the face's top shape");
     let mut s = Selection::default();

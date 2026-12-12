@@ -58,6 +58,8 @@ pub struct PrefsWindow {
     touched: std::collections::BTreeSet<String>,
     /// The colour picker and the Reset question, drawn in the window's own viewport.
     nested: DialogHost,
+    /// The viewport the window drew in last pass: its own OS window, or the main window where it shows as a layer.
+    viewport: Option<egui::ViewportId>,
     reset_asked: Option<DialogId>,
     /// The draft's text and choice values, which the model's rows borrow (the draft hands out owned values only).
     strings: std::collections::BTreeMap<String, String>,
@@ -161,16 +163,17 @@ impl PrefsWindow {
         self.sync_strings();
     }
 
-    /// Sets every key of `keys` to its default; Units ▸ General among them is then the reset value.
+    /// Sets every key of `keys` to its default; Units ▸ General among them is then the reset value. A reset that
+    /// leaves out Units ▸ General keeps a unit chosen in the window, so OK still sets the document's units.
     fn reset_keys<'k>(&mut self, keys: impl IntoIterator<Item = &'k str>) {
         let defaults = Prefs::default().to_json();
         for key in keys {
             if let Some(v) = defaults.get(key) {
                 self.set_row(key, v);
+                if key == "unitsGeneral" {
+                    self.reset_units = v.as_str().map(str::to_string);
+                }
             }
-        }
-        if self.draft.get::<String>("unitsGeneral").is_some() {
-            self.reset_units = self.draft.get::<String>("unitsGeneral");
         }
         self.sync_strings();
     }
@@ -248,6 +251,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         reset_units: None,
         touched: Default::default(),
         nested: DialogHost::new(),
+        viewport: None,
         reset_asked: None,
         strings: Default::default(),
         script_access,
@@ -303,16 +307,46 @@ pub(crate) fn is_open(app: &VectorcraftApp) -> bool {
     app.prefs.is_some()
 }
 
+/// The viewport the open window drew in last pass; `None` while it is closed or before its first pass.
+pub(crate) fn viewport(app: &VectorcraftApp) -> Option<egui::ViewportId> {
+    app.prefs.as_ref().and_then(|w| w.viewport)
+}
+
 /// The English name of the category the window shows.
 #[cfg(test)]
 pub(crate) fn page(app: &VectorcraftApp) -> Option<&str> {
     app.prefs.as_ref().map(|w| w.state.selected.as_str())
 }
 
+/// Whether Apply is enabled: the window holds a change it has not applied.
+#[cfg(test)]
+pub(crate) fn can_apply(app: &mut VectorcraftApp) -> bool {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let Some(mut w) = app.prefs.take() else { return false };
+    let differs = Live { app: &mut *app, w: &mut w }.differs();
+    app.prefs = Some(w);
+    differs
+}
+
+/// Apply: applies the window's changes and keeps it open.
+#[cfg(test)]
+pub(crate) fn apply(app: &mut VectorcraftApp) -> Result<(), String> {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let Some(mut w) = app.prefs.take() else { return Err("no dialog open".into()) };
+    let r = Live { app: &mut *app, w: &mut w }.apply();
+    app.prefs = Some(w);
+    r
+}
+
 /// The language the draft chooses, so a change shows before OK; `None` while the window is closed.
 pub(crate) fn draft_language(app: &VectorcraftApp) -> Option<crate::i18n::Lang> {
     let code = app.prefs.as_ref()?.draft.get::<String>("interfaceLanguage")?;
     Some(crate::i18n::Lang::from_pref(&code))
+}
+
+/// The Direction the draft chooses (`uiDirection`), so a change shows before OK; `None` while the window is closed.
+pub(crate) fn draft_direction(app: &VectorcraftApp) -> Option<String> {
+    app.prefs.as_ref()?.draft.get::<String>("uiDirection")
 }
 
 /// The draft as JSON, plus `__category`, `__search` and General › Script File Access's rows and error

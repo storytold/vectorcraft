@@ -1,6 +1,6 @@
 //! The system clipboard's formats: Copy and Cut publish every flavour the engine makes
 //! ([`Session::clipboard_flavours`](vectorcraft_engine::Session::clipboard_flavours): text, SVG,
-//! PDF, PNG), and a Paste first turns what another app copied (SVG, PDF, EPS, an EMF, text, a bitmap,
+//! PDF, an EMF where the system clipboard carries one, PNG), and a Paste first turns what another app copied (SVG, PDF, EPS, an EMF, text, a bitmap,
 //! or a copied file that is one of them or a DXF, DWG or HP-GL file) into the internal clipboard
 //! with the `clipboard.import*` commands. Both go through [`VectorcraftApp::clipboard`]. Where the host can read its clipboard only
 //! inside a paste event (the web) Copy publishes SVG text and Paste takes SVG text, and the pictures
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::channel;
 
 // PLAN: crates/ui-egui/Cargo.toml needs craft-platform with its `clipboard` feature (hub-w1).
-use craft::platform::clipboard::{Clipboard, Flavor, RGBA8, Written};
+use craft::platform::clipboard::{Clipboard, ClipboardError, Flavor, RGBA8, Written};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::clipboard::{
     AI, BITMAP, DWG, DXF, EMF, EPS, Flavour, HPGL, ImageRead, PASTE_ORDER, PDF, PNG, SVG, TEXT, looks_like_svg, names_a_picture, read_image,
@@ -22,12 +22,140 @@ use vectorcraft_engine::cmd::clipboard::{
 use crate::VectorcraftApp;
 use crate::background::{self, Writer};
 
+/// Notify clipboard bookkeeping after a host publishes an editor copy directly.
+/// This carries no output command: the host has already written the clipboard.
+pub fn editor_copy_published(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("clipboard.editor-copy-published"), true));
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
 /// What the system clipboard's text was when the formats of a Copy or Cut were about to be written
 /// or could not be: a later copy in another app changes it.
 type Held = Option<Vec<u8>>;
 
-/// Makes a flavour off the UI thread; `None` when it can't be made.
-pub(crate) type MakeFlavour = Box<dyn FnOnce() -> Option<Flavour> + Send>;
+/// Reads formats from the same clipboard snapshot on the paste worker.
+pub type DeferredClipboardRead = Box<dyn FnMut(&[&str]) -> Result<Option<Flavor>, ClipboardReadError> + Send>;
+
+/// A format read failure or an invalidated clipboard offer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardReadError {
+    /// A format could not be read.
+    Read(ClipboardError),
+    /// Another clipboard offer replaced the captured offer.
+    OfferChanged,
+}
+
+impl ClipboardReadError {
+    /// Whether another format attempt must stop.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::OfferChanged | Self::Read(ClipboardError::Busy))
+    }
+
+    /// The platform error for callers without a captured-offer interface.
+    pub fn into_platform(self) -> ClipboardError {
+        match self {
+            Self::Read(error) => error,
+            Self::OfferChanged => ClipboardError::Other(Self::OfferChanged.to_string()),
+        }
+    }
+}
+
+impl From<ClipboardError> for ClipboardReadError {
+    fn from(error: ClipboardError) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl From<String> for ClipboardReadError {
+    fn from(message: String) -> Self {
+        Self::Read(ClipboardError::Other(message))
+    }
+}
+
+impl From<&str> for ClipboardReadError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl std::fmt::Display for ClipboardReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(error) => std::fmt::Display::fmt(error, f),
+            Self::OfferChanged => f.write_str("the system clipboard changed. Try pasting again."),
+        }
+    }
+}
+
+/// Takes a snapshot for `mimes`. The sequence of the app's last art copy is supplied when known.
+/// Returns `None` if the clipboard holds that copy or has none of the formats.
+pub type PrepareClipboardRead = Box<dyn Fn(&[&str], Option<u32>) -> Option<DeferredClipboardRead>>;
+
+#[cfg(windows)]
+type ShortcutOffer = std::sync::Arc<dyn Fn(&[&str], Option<u32>) -> Option<DeferredClipboardRead> + Send + Sync>;
+
+#[cfg(windows)]
+type ShortcutOffers = Vec<(u64, ShortcutOffer)>;
+
+/// Saves a shortcut's clipboard offer under the input time the runtime reports in `Fired::time`.
+#[cfg(windows)]
+pub fn remember_shortcut_offer(
+    ctx: &egui::Context,
+    time: f64,
+    offer: impl Fn(&[&str], Option<u32>) -> Option<DeferredClipboardRead> + Send + Sync + 'static,
+) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers"))
+            .push((time.to_bits(), std::sync::Arc::new(offer)));
+    });
+}
+
+/// Clears offers after the app has dispatched the runtime's frame output.
+#[cfg(windows)]
+pub fn clear_shortcut_offers(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers")));
+}
+
+/// Returns the captured offer for a paste key.
+#[cfg(windows)]
+pub(crate) fn shortcut_offer(ctx: &egui::Context, time: f64) -> Option<PrepareClipboardRead> {
+    let offer = ctx.data_mut(|data| {
+        let offers = data.get_temp_mut_or_default::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers"));
+        offers.iter().find(|(at, _)| *at == time.to_bits()).map(|(_, offer)| std::sync::Arc::clone(offer))
+    })?;
+    Some(Box::new(move |mimes, ours| offer(mimes, ours)))
+}
+
+/// Makes a flavor off the UI thread and reports whether the text saved after a failed write changed.
+pub(crate) type MakeFlavour = Box<dyn FnOnce() -> (Result<Option<Flavour>, String>, bool) + Send>;
+
+/// The message Paste shows when the system clipboard read fails.
+pub(crate) const UNREADABLE: &str = "what was copied could not be read";
+
+/// [`UNREADABLE`], with the clipboard's own reason in the log.
+fn unreadable(why: impl std::fmt::Display) -> String {
+    log::debug!("the clipboard's copy can't be read: {why}");
+    UNREADABLE.to_string()
+}
+
+/// Why a paste stops when its read of the system clipboard fails: the busy clipboard's own
+/// message when another app holds it open, else [`UNREADABLE`].
+fn read_failed(e: ClipboardError) -> String {
+    match e {
+        ClipboardError::Busy => e.to_string(),
+        e => unreadable(e),
+    }
+}
+
+/// [`engine_flavour`] for a read of what another app copied: a raw bitmap that can't be made a PNG
+/// can't be read ([`UNREADABLE`]); a type the engine has no name for is nothing to paste.
+fn pasted_flavour(f: Flavor) -> Result<Option<Flavour>, String> {
+    let raw = f.mime == RGBA8;
+    match engine_flavour(f) {
+        None if raw => Err(unreadable("the copied bitmap is cut short")),
+        f => Ok(f),
+    }
+}
 
 /// The text on `cb`; nothing when it holds none or can't be read.
 fn held_text(cb: &mut Clipboard) -> Held {
@@ -125,6 +253,269 @@ fn is_picture_stand_in(f: &Flavour) -> bool {
     f.mime == TEXT && stands_in_for_a_picture(&String::from_utf8_lossy(&f.data))
 }
 
+fn choose_paste_flavour<E>(first: Option<Flavor>, picture: impl FnOnce() -> Result<Option<Flavor>, E>) -> Result<Option<Flavour>, E> {
+    let Some(f) = first.and_then(deferred_flavour) else { return Ok(None) };
+    if is_picture_stand_in(&f)
+        && let Some(p) = picture()?.and_then(deferred_picture)
+    {
+        return Ok(Some(p));
+    }
+    Ok(Some(f))
+}
+
+fn deferred_picture(picture: Flavor) -> Option<Flavour> {
+    deferred_flavour(picture).filter(|p| p.mime != RGBA8 || rgba8_fits(&p.data))
+}
+
+/// Checks saved text, reads art or text in paste order, and reads the bitmap if text stands in for it.
+fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>) -> MakeFlavour {
+    Box::new(move || {
+        let mut forget = false;
+        let flavour = (|| {
+            let mut first_error = None;
+            if let Some(held) = &held {
+                match read(&[TEXT]) {
+                    Ok(now) => {
+                        let now = now.map(|f| f.data);
+                        if &now == held {
+                            return Ok(None);
+                        }
+                        forget = now.is_some();
+                    }
+                    Err(error) if error.is_terminal() => return Err(error.to_string()),
+                    Err(error) => first_error = Some(error),
+                }
+            }
+            let saved_text = held.as_ref().filter(|_| first_error.is_some());
+            let mut check_recovered_text = |f: &Flavor| {
+                let Some(saved) = saved_text.filter(|_| f.mime == TEXT) else { return false };
+                let matches = saved.as_deref() == Some(f.data.as_slice());
+                forget |= !matches;
+                matches
+            };
+            let mut matched_saved_text = false;
+            let at_once = non_bitmap_paste_order();
+            match read(&at_once) {
+                Ok(Some(f)) if check_recovered_text(&f) => matched_saved_text = true,
+                Ok(first) => {
+                    if let Some(f) = first.and_then(engine_flavour).filter(|f| !is_picture_stand_in(f)) {
+                        return Ok(Some(f));
+                    }
+                }
+                Err(error) if error.is_terminal() => return Err(error.to_string()),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+            let selected = read(&PASTE_ORDER).and_then(|first| {
+                if first.as_ref().is_some_and(check_recovered_text) {
+                    matched_saved_text = true;
+                    read(&[BITMAP]).map(|picture| picture.and_then(deferred_picture))
+                } else {
+                    choose_paste_flavour(first, || read(&[BITMAP]))
+                }
+            });
+            match selected {
+                Ok(Some(f)) => Ok(Some(f)),
+                Err(error) if error.is_terminal() => Err(error.to_string()),
+                _ if matched_saved_text && !forget => Ok(None),
+                result => first_error.map_or_else(|| result.map_err(|error| error.to_string()), |error| Err(error.to_string())),
+            }
+        })();
+        (flavour, forget)
+    })
+}
+
+fn non_bitmap_paste_order() -> Vec<&'static str> {
+    PASTE_ORDER.into_iter().filter(|m| !imports_as_image(m)).collect()
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::{
+        BITMAP, ClipboardError, ClipboardReadError, Flavor, Flavour, PASTE_ORDER, PNG, TEXT, channel, defer_system_flavour, non_bitmap_paste_order,
+    };
+
+    fn saved_text_probe(held: Option<&str>, responses: Vec<Result<Option<Flavor>, ClipboardReadError>>) -> (Result<Option<Flavour>, String>, bool) {
+        let expected_count = responses.len();
+        let mut responses = responses.into_iter().enumerate();
+        let (called, calls) = channel();
+        let read = Box::new(move |mimes: &[&str]| {
+            let (call, response) = responses.next().expect("unexpected clipboard read");
+            assert_eq!(mimes, [&[TEXT][..], &non_bitmap_paste_order(), &PASTE_ORDER, &[BITMAP]][call]);
+            called.send(()).unwrap();
+            response
+        });
+        let result = defer_system_flavour(read, Some(held.map(|text| text.as_bytes().to_vec())))();
+        assert_eq!(calls.try_iter().count(), expected_count, "clipboard read count");
+        result
+    }
+
+    #[test]
+    fn saved_text_probe_reports_its_error_when_no_later_format_reads() {
+        for later in [[Ok(None), Ok(None)], [Err("SVG read failed".into()), Err("PNG read failed".into())]] {
+            let (result, forget) = saved_text_probe(Some("old text"), [Err("TEXT read failed".into())].into_iter().chain(later).collect());
+            assert_eq!(result.unwrap_err(), "TEXT read failed");
+            assert!(!forget);
+        }
+    }
+
+    #[test]
+    fn saved_text_probe_stops_on_terminal_errors_at_each_stage() {
+        for error in [ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
+            for (earlier, expected_forget) in [
+                (vec![], false),
+                (vec![Err("TEXT read failed".into())], false),
+                (vec![Err("TEXT read failed".into()), Err("SVG read failed".into())], false),
+                (vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(Flavor::text("https://example.test/picture.png")))], true),
+            ] {
+                let (result, forget) = saved_text_probe(Some("old text"), earlier.into_iter().chain([Err(error.clone())]).collect());
+                assert_eq!(result.unwrap_err(), error.to_string());
+                assert_eq!(forget, expected_forget);
+            }
+        }
+    }
+
+    #[test]
+    fn saved_text_probe_matching_the_failed_copy_uses_the_internal_clipboard() {
+        let (result, forget) = saved_text_probe(Some("old text"), vec![Ok(Some(Flavor::text("old text")))]);
+        assert!(result.unwrap().is_none());
+        assert!(!forget);
+    }
+
+    #[test]
+    fn recovered_saved_text_in_the_non_bitmap_read_uses_the_internal_copy() {
+        let held = "old text";
+        let (result, forget) = saved_text_probe(Some(held), vec![Err("TEXT read failed".into()), Ok(Some(Flavor::text(held))), Ok(None)]);
+        assert!(result.unwrap().is_none());
+        assert!(!forget);
+    }
+
+    #[test]
+    fn recovered_saved_text_in_the_non_bitmap_read_still_allows_a_png() {
+        let held = "old text";
+        let png = Flavor::new(PNG, crate::tests::sysclip::blue_png());
+        let (result, forget) = saved_text_probe(Some(held), vec![Err("TEXT read failed".into()), Ok(Some(Flavor::text(held))), Ok(Some(png))]);
+        assert_eq!(result.unwrap().unwrap().mime, PNG);
+        assert!(!forget);
+    }
+
+    #[test]
+    fn recovered_saved_text_in_the_full_read_uses_the_internal_copy() {
+        for held in ["old text", "https://example.test/picture.png"] {
+            for bitmap in [Ok(None), Err("PNG read failed".into())] {
+                let (result, forget) =
+                    saved_text_probe(Some(held), vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(Flavor::text(held))), bitmap]);
+                assert!(result.unwrap().is_none(), "the saved text must use the internal copy");
+                assert!(!forget);
+            }
+        }
+    }
+
+    #[test]
+    fn recovered_saved_picture_address_in_the_full_read_still_allows_a_png() {
+        let held = "https://example.test/picture.png";
+        let png = Flavor::new(PNG, crate::tests::sysclip::blue_png());
+        let (result, forget) =
+            saved_text_probe(Some(held), vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(Flavor::text(held))), Ok(Some(png))]);
+        assert_eq!(result.unwrap().unwrap().mime, PNG);
+        assert!(!forget);
+    }
+
+    #[test]
+    fn recovered_saved_text_preserves_terminal_errors() {
+        let held = "https://example.test/picture.png";
+        for error in [ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
+            for earlier in [
+                vec![Err("TEXT read failed".into()), Ok(Some(Flavor::text(held)))],
+                vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(Flavor::text(held)))],
+            ] {
+                let (result, forget) = saved_text_probe(Some(held), earlier.into_iter().chain([Err(error.clone())]).collect());
+                assert_eq!(result.unwrap_err(), error.to_string());
+                assert!(!forget);
+            }
+        }
+    }
+
+    #[test]
+    fn recovered_different_text_clears_the_failed_copy_with_or_without_saved_text() {
+        let outcomes = [Some("old text"), None].map(|held| {
+            let changed = || Ok(Some(Flavor::text("different text")));
+            let (non_bitmap, forget_non_bitmap) = saved_text_probe(held, vec![Err("TEXT read failed".into()), changed()]);
+            let (full, forget_full) = saved_text_probe(held, vec![Err("TEXT read failed".into()), Ok(None), changed()]);
+            for result in [non_bitmap, full] {
+                let text = result.unwrap().unwrap();
+                assert_eq!(text.mime, TEXT);
+                assert_eq!(text.data, b"different text");
+            }
+            (forget_non_bitmap, forget_full)
+        });
+        assert_eq!(outcomes, [(true, true); 2], "(non-bitmap, full) with saved text and with no saved text");
+    }
+
+    #[test]
+    fn recovered_different_text_clears_the_failed_copy_even_when_a_picture_is_chosen() {
+        let address = Flavor::text("https://example.test/picture.png");
+        let png = Flavor::new(PNG, crate::tests::sysclip::blue_png());
+        let (result, forget) = saved_text_probe(Some("old text"), vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(address)), Ok(Some(png))]);
+        assert_eq!(result.unwrap().unwrap().mime, PNG);
+        assert!(forget);
+    }
+
+    #[test]
+    fn preflight_failure_allows_a_readable_bitmap() {
+        let mut calls = 0;
+        let read = Box::new(move |mimes: &[&str]| {
+            calls += 1;
+            if calls == 1 {
+                assert!(!mimes.contains(&BITMAP));
+                return Err("SVG read failed".into());
+            }
+            assert!(mimes.contains(&BITMAP));
+            Ok(Some(Flavor { mime: PNG.into(), data: crate::tests::sysclip::blue_png() }))
+        });
+        let (result, forget) = defer_system_flavour(read, None)();
+        assert!(!forget);
+        assert_eq!(result.unwrap().unwrap().mime, PNG);
+    }
+
+    #[test]
+    fn preflight_failure_is_reported_when_no_format_reads() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for full_request_fails in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let attempts = Arc::clone(&calls);
+            let read = Box::new(move |_: &[&str]| {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err("SVG read failed".into())
+                } else if full_request_fails {
+                    Err("PNG read failed".into())
+                } else {
+                    Ok(None)
+                }
+            });
+            assert_eq!(defer_system_flavour(read, None)().0.unwrap_err(), "SVG read failed");
+            assert!(calls.load(Ordering::Relaxed) > 1);
+        }
+    }
+
+    #[test]
+    fn preflight_busy_and_offer_invalidation_stop_format_attempts() {
+        for error in [ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
+            let expected = error.to_string();
+            let mut called = false;
+            let read = Box::new(move |_: &[&str]| {
+                assert!(!called, "terminal errors must not try another format");
+                called = true;
+                Err(error.clone())
+            });
+            assert_eq!(defer_system_flavour(read, None)().0.unwrap_err(), expected);
+        }
+    }
+}
+
 /// The Copy or Cut whose formats go to the system clipboard ([`VectorcraftApp::publish_clipboard`]).
 #[derive(Default)]
 pub(crate) struct Publishing {
@@ -134,6 +525,8 @@ pub(crate) struct Publishing {
     latest: Arc<AtomicU64>,
     /// The latest one's formats wait to be written.
     pending: bool,
+    /// The clipboard sequence of the last art copy published by the app.
+    written_sequence: Option<u32>,
     /// The latest one's formats could not be written: what the system clipboard's text was when the
     /// write failed, and the text of those formats, if they have text.
     unwritten: Option<(Held, Option<String>)>,
@@ -201,6 +594,13 @@ impl Publishing {
         }
         false
     }
+
+    /// Clears a failed write if the paste that read changed text followed the latest copy.
+    pub(crate) fn forget_unwritten(&mut self, copied: u64) {
+        if self.latest() == copied {
+            self.unwritten = None;
+        }
+    }
 }
 
 /// The status bar's line after a Copy (or with `cut`, a Cut) whose formats have `n` notes, the
@@ -232,6 +632,16 @@ pub(crate) fn show_copy_notes(app: &mut VectorcraftApp, cut: bool, notes: Vec<St
 /// Does a flavour of type `mime` load with `clipboard.importImage` ([`import_command`])?
 pub(crate) fn imports_as_image(mime: &str) -> bool {
     ![TEXT, SVG, PDF, AI, EPS, EMF, DXF, DWG, HPGL].contains(&mime)
+}
+
+/// What a read of the system clipboard gave, for a read whose other failures read as nothing. A
+/// busy clipboard (another app holds it open) is the paste's error instead: what another app
+/// copied may be newer than the internal clipboard.
+fn unless_busy<T>(read: Result<Option<T>, ClipboardError>) -> Result<Option<T>, String> {
+    match read {
+        Err(e @ ClipboardError::Busy) => Err(e.to_string()),
+        read => Ok(read.ok().flatten()),
+    }
 }
 
 /// The command (and its params) that loads `f` into the internal clipboard, centred on `center`.
@@ -329,7 +739,7 @@ impl VectorcraftApp {
         // An SVG that would name a linked image's file outside the read roots of the automation
         // that asked for the Copy is left out (decided now: the formats are made later).
         let svg = self.session.prefs.copy_as_svg && !self.session.clipboard_svg_refused();
-        let (clip, pdf) = (self.session.clipboard.clone(), self.session.prefs.copy_as_pdf);
+        let (clip, pdf, emf) = (self.session.clipboard.clone(), self.session.prefs.copy_as_pdf, self.session.clipboard_metafile);
         let latest = self.clipboard_publishing.latest.clone();
         let n = latest.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.clipboard_publishing.pending = true;
@@ -341,7 +751,7 @@ impl VectorcraftApp {
         let work = move |_: Writer| {
             // These formats are not made when a later Copy or Cut, or a copy through egui, dropped them.
             if latest.load(Ordering::SeqCst) == n {
-                let (formats, warnings) = clip.flavours_with_warnings(svg, pdf);
+                let (formats, warnings) = clip.flavours_with_warnings(svg, pdf, emf);
                 // The receiver is gone only when the job was dropped unapplied.
                 let _ = tx.send((formats.into_iter().map(platform_flavor).collect::<Vec<_>>(), warnings));
             }
@@ -359,8 +769,8 @@ impl VectorcraftApp {
                 Err(e) => app.ui.status = format!("Couldn't copy to the system clipboard: {e}"),
                 // Input injected by automation never replaces what the user copied: nothing was copied.
                 Ok((Written::Fenced, _)) => {}
-                // The PNG's and PDF's notes (an image that couldn't be decoded, type in the
-                // fallback font), unless another message has replaced the Copy or Cut's since.
+                // The PNG's, PDF's and EMF's notes (an image that couldn't be decoded, type in the
+                // fallback font or as outlines), unless another message has replaced the Copy or Cut's since.
                 Ok((Written::Written, warnings)) => {
                     if app.clipboard_publishing.shows_status(&app.ui) {
                         show_copy_notes(app, cut, warnings);
@@ -388,7 +798,12 @@ impl VectorcraftApp {
         // Nothing copied elsewhere since the Copy or Cut.
         let current = *before == before_write;
         let e = match cb.write(formats) {
-            Ok(written) => return Ok(written),
+            Ok(written) => {
+                if written == Written::Written {
+                    self.clipboard_publishing.written_sequence = self.services.clipboard_written_sequence.and_then(|sequence| sequence());
+                }
+                return Ok(written);
+            }
             Err(e) => e,
         };
         let held = held_text(cb);
@@ -421,12 +836,17 @@ impl VectorcraftApp {
         publishing.pending = false;
         publishing.unwritten = None;
         if self.clipboard.readable_any_time() {
-            if let Err(e) = self.clipboard.write(&[]) {
-                self.ui.status = format!("Couldn't copy to the system clipboard: {e}");
+            match self.clipboard.write(&[]) {
+                Ok(Written::Written) => publishing.written_sequence = None,
+                Ok(_) => {}
+                Err(e) => self.ui.status = format!("Couldn't copy to the system clipboard: {e}"),
             }
-        } else if self.session.prefs.copy_as_svg {
-            // As for a Copy of art: there is nothing to tell if this fails.
-            let _ = self.clipboard.write_text("");
+        } else {
+            publishing.written_sequence = None;
+            if self.session.prefs.copy_as_svg {
+                // As for a Copy of art: there is nothing to tell if this fails.
+                let _ = self.clipboard.write_text("");
+            }
         }
     }
 
@@ -442,6 +862,7 @@ impl VectorcraftApp {
             if let Ok(Written::Written) = self.clipboard.write_text(&text) {
                 // Text copied here is not the art in the internal clipboard: a paste takes it as another app's copy.
                 self.clipboard.forget_ours();
+                self.clipboard_publishing.written_sequence = None;
             }
         }
         // Without a host clipboard, what was copied goes out through egui.
@@ -457,7 +878,16 @@ impl VectorcraftApp {
     /// dropped, and the system clipboard keeps that copy.
     pub(crate) fn drop_formats_after_egui_copy(&mut self, ctx: &egui::Context) {
         let copied = ctx.output(|o| o.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_))));
+        self.drop_formats_after_direct_editor_copy(ctx);
         if copied {
+            self.drop_unwritten_formats();
+        }
+    }
+
+    /// Consume direct publications before background results or a subsequent paste can use
+    /// an earlier copy. A child viewport may publish after the main window's end of frame.
+    pub(crate) fn drop_formats_after_direct_editor_copy(&mut self, ctx: &egui::Context) {
+        if ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique("clipboard.editor-copy-published"))).unwrap_or(false) {
             self.drop_unwritten_formats();
         }
     }
@@ -480,6 +910,7 @@ impl VectorcraftApp {
     /// text for pastes their text, while the system clipboard still holds them. On the canvas the app does not wait
     /// for them: Paste takes the internal clipboard ([`Self::adopt_system_clipboard`]).
     pub(crate) fn write_formats_before_text_input(&mut self, ctx: &egui::Context) {
+        self.drop_formats_after_direct_editor_copy(ctx);
         if !self.pastes_into_text(ctx) {
             return;
         }
@@ -566,33 +997,46 @@ impl VectorcraftApp {
         self.adopt_system_clipboard_or_defer(false).map(drop)
     }
 
-    /// [`Self::adopt_system_clipboard`]. With `defer`, what the system clipboard holds is not loaded
-    /// here: the work that makes its flavour comes back (a bitmap's decoding and the wait for the
-    /// app that copied it run in it, [`Clipboard::read_later`]; text that names the picture is the
-    /// flavour when the picture can't be made), and the internal clipboard is left as it is.
+    /// [`Self::adopt_system_clipboard`]. With `defer`, a Windows clipboard read runs on the paste
+    /// worker. Other hosts can read art and text here and leave bitmap decoding to the worker
+    /// ([`Clipboard::try_read_later`]). If a system read fails, Paste reports the error and inserts nothing.
     pub(crate) fn adopt_system_clipboard_or_defer(&mut self, defer: bool) -> Result<Option<MakeFlavour>, String> {
         let pasted = self.clipboard_in.take();
         let center = self.view().map(|v| [v.center.x, v.center.y]);
         let (cmd, params) = match pasted {
-            Some(f) if defer && imports_as_image(f.mime) => return Ok(Some(Box::new(move || Some(f)))),
+            Some(f) if defer && imports_as_image(f.mime) => return Ok(Some(Box::new(move || (Ok(Some(f)), false)))),
             // A picture or file the host read from the paste.
             Some(f) if f.mime != TEXT => import_command(&f, center),
             _ if self.clipboard.readable_any_time() => {
                 // After a Copy or Cut whose formats could not be written, with nothing copied
                 // since, what the clipboard still holds is older than the internal clipboard.
                 let publishing = &mut self.clipboard_publishing;
-                if publishing.pending || publishing.holds_unwritten(&mut self.clipboard) || self.clipboard.holds_ours() {
+                if publishing.pending {
+                    return Ok(None);
+                }
+                if defer && let Some(prepare) = &self.services.clipboard_read_later {
+                    let read = prepare(&PASTE_ORDER, publishing.written_sequence);
+                    return Ok(read.map(|read| defer_system_flavour(read, publishing.unwritten.as_ref().map(|(held, _)| held.clone()))));
+                }
+                if publishing.holds_unwritten(&mut self.clipboard) || self.clipboard.holds_ours() {
                     return Ok(None);
                 }
                 // Art and text load at once, so a paste that waits behind another takes them as it was given; only a
                 // picture is read off the UI thread.
                 let read = if defer {
-                    let at_once: Vec<&str> = PASTE_ORDER.into_iter().filter(|m| !imports_as_image(m)).collect();
-                    self.clipboard.read(&at_once).ok().flatten().and_then(engine_flavour).filter(|f| !is_picture_stand_in(f))
+                    let at_once = non_bitmap_paste_order();
+                    let now = unless_busy(self.clipboard.read(&at_once)).map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?;
+                    now.and_then(engine_flavour).filter(|f| !is_picture_stand_in(f))
                 } else {
-                    self.read_system_flavour()
+                    self.read_system_flavour().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?
                 };
-                let Some(f) = read else { return Ok(if defer { self.read_system_flavour_later() } else { None }) };
+                let Some(f) = read else {
+                    return if defer {
+                        self.read_system_flavour_later().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))
+                    } else {
+                        Ok(None)
+                    };
+                };
                 import_command(&f, center)
             }
             // The host's text only: SVG markup is art, other text is left alone.
@@ -613,38 +1057,46 @@ impl VectorcraftApp {
     }
 
     /// The first of the paste order the system clipboard holds, a picture in place of text that only
-    /// names it ([`stands_in_for_a_picture`]).
-    fn read_system_flavour(&mut self) -> Option<Flavour> {
-        let f = self.clipboard.read(&PASTE_ORDER).ok().flatten().and_then(engine_flavour)?;
+    /// names it ([`stands_in_for_a_picture`]). An error when what another app copied can't be read
+    /// ([`read_failed`]), or when the clipboard is busy for the picture ([`unless_busy`]).
+    fn read_system_flavour(&mut self) -> Result<Option<Flavour>, String> {
+        let Some(f) = self.clipboard.read(&PASTE_ORDER).map_err(read_failed)? else { return Ok(None) };
+        let Some(f) = pasted_flavour(f)? else { return Ok(None) };
         if !is_picture_stand_in(&f) {
-            return Some(f);
+            return Ok(Some(f));
         }
         // The text, when the picture can't be read.
-        Some(self.clipboard.read(&[BITMAP]).ok().flatten().and_then(engine_flavour).unwrap_or(f))
+        Ok(Some(unless_busy(self.clipboard.read(&[BITMAP]))?.and_then(engine_flavour).unwrap_or(f)))
     }
 
-    /// [`Self::read_system_flavour`] as the work that finishes the read off the UI thread. Only this
-    /// thread may ask the clipboard, so the picture that text standing in for it gives way to is asked
-    /// for now, and the work picks between the two.
-    fn read_system_flavour_later(&mut self) -> Option<MakeFlavour> {
-        let first = self.clipboard.read_later(&PASTE_ORDER).ok().flatten()?;
-        let picture = self
-            .clipboard
-            .read_text()
-            .ok()
-            .flatten()
-            .filter(|t| stands_in_for_a_picture(t))
-            .and_then(|_| self.clipboard.read_later(&[BITMAP]).ok().flatten());
-        Some(Box::new(move || {
-            let f = deferred_flavour(first()?)?;
-            match picture {
-                // A raw bitmap cut short gives way to the text, as a picture that can't be read does.
-                Some(picture) if is_picture_stand_in(&f) => {
-                    picture().and_then(deferred_flavour).filter(|p| p.mime != RGBA8 || rgba8_fits(&p.data)).or(Some(f))
+    /// Returns work that finishes [`Self::read_system_flavour`] off the UI thread. The UI thread asks
+    /// for both the first flavor and any picture that replaces text standing in for it. A failed
+    /// first request returns an error ([`read_failed`]) here or from the work. A busy picture
+    /// request fails the paste only when the deferred first read yields a picture stand-in or no
+    /// usable flavor.
+    fn read_system_flavour_later(&mut self) -> Result<Option<MakeFlavour>, String> {
+        let Some(first) = self.clipboard.try_read_later(&PASTE_ORDER).map_err(read_failed)? else { return Ok(None) };
+        // The UI thread asks for the picture if the text read finds a picture stand-in or is busy.
+        // The deferred work reports a busy picture request if the first read yields a picture stand-in or no usable flavor.
+        let (picture, picture_busy) = match self.clipboard.read_text().map(|text| text.filter(|t| stands_in_for_a_picture(t))) {
+            Ok(Some(_)) | Err(ClipboardError::Busy) => match self.clipboard.try_read_later(&[BITMAP]) {
+                Ok(picture) => (picture, false),
+                Err(ClipboardError::Busy) => (None, true),
+                Err(_) => (None, false),
+            },
+            _ => (None, false),
+        };
+        Ok(Some(Box::new(move || {
+            let result = first().map_err(read_failed).and_then(|first| {
+                if picture_busy && first.is_none() {
+                    return Err(ClipboardError::Busy.to_string());
                 }
-                _ => Some(f),
-            }
-        }))
+                choose_paste_flavour(first, || {
+                    if picture_busy { Err(ClipboardError::Busy.to_string()) } else { Ok(picture.and_then(|read| read().ok().flatten())) }
+                })
+            });
+            (result, false)
+        })))
     }
 
     /// Before a paste whose flavour was made off the UI thread ([`crate::placing::adopt_for_paste`]):

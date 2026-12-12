@@ -50,6 +50,7 @@ impl Session {
             docs: vec![],
             active: None,
             prefs: Prefs::default(),
+            unit_overrides: crate::units::UnitOverrides::default(),
             caps_lock: false,
             artboard_deletion_guard: None,
             paint: PaintDefaults::default(),
@@ -57,6 +58,7 @@ impl Session {
             clipboard: Clipboard::default(),
             copies: 0,
             clipboard_copied: false,
+            clipboard_metafile: false,
             journal: Journal::default(),
             history_budget: crate::default_history_budget(),
             histories_seen: None,
@@ -395,6 +397,81 @@ impl Session {
         });
     }
 
+    /// Lays out again the type of each open document measured before the fonts last changed
+    /// (Refresh Font List, in this session or another of the process) → whether some document
+    /// still waits, so the app looks again. As [`Session::poll_language_packs`], it is a change
+    /// that is not an edit: no undo step, and a saved document stays saved. Only what measuring
+    /// changes is replaced: a document whose type measures as it did stays the same document, and
+    /// only threads with a frame that changed flow again and only area type on a layer that
+    /// changed takes new wrap shapes, as after an edit. A document with an interaction open (a
+    /// drag, a dialog's preview, typing) waits until it ends, and every document waits while a
+    /// command, a script, a plug-in call or a tool's gesture is under way. A state that comes back
+    /// later (Undo, Redo, a canceled preview, leaving symbol editing) is measured once it is
+    /// current. The app calls it as its frames go by, and every command calls it before it runs
+    /// and once it has run ([`Session::execute`]). The active tool hears of type that changed
+    /// (the Type tool's caret follows the text that flowed).
+    pub fn poll_fonts(&mut self) -> bool {
+        let (measured, waits) = self.poll_fonts_quietly();
+        if measured {
+            self.notify_text_tool("text.relayout");
+            self.after_command(None);
+        }
+        waits
+    }
+
+    /// [`Session::poll_fonts`] without telling the active tool → (whether the type of some
+    /// document changed, whether some document still waits).
+    pub(crate) fn poll_fonts_quietly(&mut self) -> (bool, bool) {
+        let now = cmd::fonts::generation();
+        if self.docs.iter().all(|st| st.doc.type_measured.get() == now) {
+            return (false, false);
+        }
+        if self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy() {
+            return (false, true);
+        }
+        self.measure_type_in_fonts_now(true)
+    }
+
+    /// Measure the type of each open document measured before the fonts last changed, in the
+    /// fonts now; with `wait_for_interactions`, not that of a document with an interaction open →
+    /// (whether the type of some document changed, whether some document waits). Refresh Font
+    /// List measures every document at once, the one a command's interaction holds (a step of
+    /// `command.batch`) included: only the document on show is measured, and the one the
+    /// interaction goes back to is measured once it comes back.
+    pub(crate) fn measure_type_in_fonts_now(&mut self, wait_for_interactions: bool) -> (bool, bool) {
+        let (mut measured, mut waits) = (false, false);
+        for index in 0..self.docs.len() {
+            // Read before measuring: a change made meanwhile is measured by the next call.
+            let now = cmd::fonts::generation();
+            let Some(st) = self.docs.get(index) else { continue };
+            if st.doc.type_measured.get() == now {
+                continue;
+            }
+            if wait_for_interactions && st.interaction.is_some() {
+                waits = true;
+                continue;
+            }
+            // A document in the back is measured in its own composite fonts, lent for the
+            // measuring, as `measure_back_document` does.
+            let back_fonts = (self.active != Some(index)).then(|| st.doc.composite_fonts.clone());
+            let lent = back_fonts.as_ref().map(|fonts| vectorcraft_text::FontDb::global().lend_document_composite_fonts(fonts));
+            let Some(st) = self.docs.get_mut(index) else { continue };
+            let kept = st.doc.clone();
+            // A panic (a bug) leaves the document as it was, counted as measured so that it is not
+            // tried again until the fonts next change.
+            match crate::guard::catch_panic(|| measure_document(st, now)) {
+                Ok(changed) => measured |= changed,
+                Err(_) => {
+                    st.doc = kept;
+                    st.doc.type_measured.set(now);
+                    st.revision += 1;
+                }
+            }
+            drop(lent);
+        }
+        (measured, waits)
+    }
+
     /// Register the composite fonts of open document `index`, which is in front, and measure its
     /// type not measured yet and its type set in a font of a name that a composite font of an open
     /// document or of the font database has, or had before: that type may have been laid out in
@@ -624,6 +701,130 @@ impl Session {
 /// Whether some of type `t` is set in a font named (in any case) one of `names`, lowercased.
 fn sets_in_any(t: &TextObject, names: &HashSet<String>) -> bool {
     !names.is_empty() && t.runs.iter().any(|r| names.contains(&r.style.font_family.to_lowercase()))
+}
+
+/// Measure the type of `st`'s document in the fonts now ([`Session::poll_fonts`]) → whether it
+/// changed. Only the type whose measuring differs is replaced, with the nodes on the way to it;
+/// when none differs, the document is left as it is, marked measured.
+fn measure_document(st: &mut DocState, now: u64) -> bool {
+    let mut trees = vec![];
+    for (i, tree) in text_trees(&st.doc).enumerate() {
+        let mut tree = tree.clone();
+        if remeasure_tree(&mut tree) {
+            trees.push((i, tree));
+        }
+    }
+    // Cancel in pattern editing mode puts back the pattern's art from before editing.
+    let mut original = vec![];
+    for (i, art) in st.doc.pattern_edit.iter().filter_map(|e| e.original.as_ref()).flat_map(|p| p.art.iter()).enumerate() {
+        let mut art = art.clone();
+        if remeasure_tree(&mut art) {
+            original.push((i, art));
+        }
+    }
+    // The canvas redraws type in the fonts now either way: a face may draw differently in the
+    // same measurements.
+    st.revision += 1;
+    if trees.is_empty() && original.is_empty() {
+        st.doc.type_measured.set(now);
+        return false;
+    }
+    st.change_unsaved(|doc| {
+        let before = doc.clone();
+        let d = Arc::make_mut(doc);
+        let mut trees = trees.into_iter().peekable();
+        for (i, tree) in text_trees_mut(d).enumerate() {
+            if let Some((_, measured)) = trees.next_if(|(j, _)| *j == i) {
+                *tree = measured;
+            }
+        }
+        if let Some(p) = d.pattern_edit.as_mut().and_then(|e| e.original.as_mut()) {
+            for (i, art) in original {
+                if let Some(slot) = p.art.get_mut(i) {
+                    *slot = art;
+                }
+            }
+        }
+        // Inline graphics take their size from their symbols' art, measured above.
+        d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+        // As after an edit: area type follows its wrap objects, threads with a frame that changed
+        // flow again, and the symbol or opacity mask being edited takes what its editing layer
+        // has now.
+        cmd::textwrap::refresh(&before, d);
+        if !d.text_threads.is_empty() {
+            cmd::threads::reflow(&before, d);
+        }
+        // Measuring is not an edit of the symbol: leaving with no edit still takes the entering
+        // step back.
+        let edited = d.symbol_edit.as_ref().map(|e| e.changed);
+        let symbol_art = |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
+        let old_art = symbol_art(d);
+        if d.symbol_edit.is_some()
+            && let Err(e) = cmd::symboledit::sync(&before, d)
+        {
+            log::warn!("the symbol being edited keeps its type as measured before: {e}");
+        }
+        // When that changes the symbol (its area type took new wrap shapes), its inline graphics
+        // follow it and the threads they are in flow again, as after an edit.
+        if let (Some(old), Some(new)) = (&old_art, &symbol_art(d))
+            && !Arc::ptr_eq(old, new)
+        {
+            let synced = d.clone();
+            d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+            if !d.text_threads.is_empty() {
+                cmd::threads::reflow(&synced, d);
+            }
+        }
+        if let (Some(e), Some(edited)) = (d.symbol_edit.as_mut(), edited) {
+            e.changed = edited;
+        }
+        if d.mask_edit.is_some() {
+            cmd::maskedit::sync(d);
+        }
+        d.type_measured.set(now);
+    });
+    true
+}
+
+/// Measure the type in tree `n` (opacity mask art included) in the fonts now → whether any of it
+/// measured differently. Only that type and the nodes on the way to it are copied.
+fn remeasure_tree(n: &mut Arc<Node>) -> bool {
+    let mut changed = false;
+    if let NodeKind::Text(t) = &n.kind {
+        let mut measured = (**t).clone();
+        cmd::typecmd::refresh_bounds_for_first_frame(&mut measured);
+        if measured != **t {
+            if let NodeKind::Text(t) = &mut Arc::make_mut(n).kind {
+                **t = measured;
+            }
+            changed = true;
+        }
+    }
+    if let Some(mask) = n.extras().mask.as_deref() {
+        let mut art = mask.art.clone();
+        if remeasure_tree(&mut art) {
+            if let Some(m) = Arc::make_mut(n).extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+                m.art = art;
+            }
+            changed = true;
+        }
+    }
+    let mut children = vec![];
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        let mut c = c.clone();
+        if remeasure_tree(&mut c) {
+            children.push((i, c));
+        }
+    }
+    if !children.is_empty() {
+        if let Some(ch) = Arc::make_mut(n).children_mut() {
+            for (i, c) in children {
+                ch[i] = c;
+            }
+        }
+        changed = true;
+    }
+    changed
 }
 
 /// The trees of `doc` that hold type: its layers, symbol definitions, graph designs and pattern

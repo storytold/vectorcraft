@@ -882,6 +882,57 @@ fn save_changes_answered_by_a_save_dialog_keeps_the_front_document() {
     assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]), "A is in front again");
 }
 
+/// A modified document read from `path`, marked converted (an older native file) or recovered.
+fn converted_or_recovered(app: &mut VectorcraftApp, path: &str, recovered: bool) {
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    st.path = Some(path.into());
+    st.format = "vectorcraft";
+    st.converted = !recovered;
+    st.recovered = recovered;
+}
+
+/// File › Save on a converted or recovered document asks where to save, suggesting its name in its
+/// folder, writes the answer and leaves the document saved there; the file it was read from is
+/// not written (#11305).
+#[test]
+fn save_of_a_converted_or_recovered_document_asks_where_to_save() {
+    for recovered in [false, true] {
+        let mut app = app();
+        let picker = scripted(&mut app);
+        converted_or_recovered(&mut app, "/art/poster.vectorcraft", recovered);
+        asks(&mut app, "file.save");
+        let request = picker.requests().pop().expect("a Save panel");
+        assert_eq!(request.kind, PickKind::Save);
+        assert_eq!(request.file_name.as_deref(), Some("poster.vectorcraft"), "recovered: {recovered}");
+        assert_eq!(request.directory, Some(PathBuf::from("/art")), "recovered: {recovered}");
+        picker.answer_saved("/art/poster 2.vectorcraft", None);
+        settle(&mut app);
+        assert_eq!(picker.written(), ["/art/poster 2.vectorcraft"], "recovered: {recovered}: {}", app.ui.status);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.path.as_deref(), Some("/art/poster 2.vectorcraft"));
+        assert!(!st.is_dirty() && !st.converted && !st.recovered, "recovered: {recovered}");
+    }
+}
+
+/// Closing a modified converted document: Save Changes' Save asks where to save, and the document
+/// closes once the answer is written (#11305).
+#[test]
+fn save_changes_on_a_converted_document_asks_where_to_save() {
+    let mut app = app();
+    let picker = scripted_sheets(&mut app, false);
+    converted_or_recovered(&mut app, "/art/poster.vectorcraft", false);
+    app.run("file.close", json!({"index": 0})).unwrap();
+    let id = top(&app);
+    answer_dialog(&mut app, id, &[], true);
+    assert_eq!(picker.requests().iter().map(|r| r.kind).collect::<Vec<_>>(), [PickKind::Save], "{}", app.ui.status);
+    picker.answer_saved("/art/poster 2.vectorcraft", None);
+    settle(&mut app);
+    assert_eq!(picker.written(), ["/art/poster 2.vectorcraft"], "{}", app.ui.status);
+    assert!(app.session.documents().is_empty(), "the document closed once it was saved");
+}
+
 /// One whole frame of the app (its logic and its window, then the close path the desktop host runs); `close` presses
 /// the window's close button.
 fn app_frame(ctx: &egui::Context, app: &mut VectorcraftApp, close: bool) -> Vec<egui::ViewportCommand> {
@@ -960,7 +1011,7 @@ fn missing_fonts_says_why_the_folder_picked_wasnt_searched() {
     let picker = scripted(&mut app);
     app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
     app.services.write = None;
-    let root = std::fs::canonicalize(vectorcraft_testkit::temp_dir("missing-fonts-refused")).unwrap();
+    let root = vectorcraft_engine::cmd::findfiles::real_path(vectorcraft_testkit::temp_dir("missing-fonts-refused")).unwrap();
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     app.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "Findme Sans 3"})).unwrap();
     let doc = root.join("doc.vectorcraft");

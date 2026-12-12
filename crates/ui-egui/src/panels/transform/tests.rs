@@ -263,12 +263,12 @@ fn star_corner_app() -> VectorcraftApp {
     app
 }
 
-/// A Corner select in a column of number fields is one number cell wide, as the Corner Radius field of its column
-/// is: a live rectangle's linked Corner and a live polygon's Corner, in the Transform panel and the Properties panel's
-/// Transform section, and the Corner of a path's Direct-Selected corners in the Properties panel. Each still opens,
-/// and Enter sets the kind highlighted in its list on the corner it reads.
+/// A Corner select in a column of number fields is at least as wide as the Corner Radius field of its column: a live
+/// rectangle's linked Corner and a live polygon's Corner, in the Transform panel and the Properties panel's Transform
+/// section, and the Corner of a path's Direct-Selected corners in the Properties panel. Each still opens, and Enter
+/// sets the kind highlighted in its list on the corner it reads.
 #[test]
-fn corner_selects_are_as_wide_as_the_corner_radius_field() {
+fn corner_selects_are_at_least_as_wide_as_the_corner_radius_field() {
     use craft::ui::contract::Role;
     use craft_geom::shapes::CornerKind;
     use egui::{Key, Modifiers};
@@ -290,7 +290,7 @@ fn corner_selects_are_as_wide_as_the_corner_radius_field() {
         let select = p.rect_role("Corner", Role::COMBO_BOX);
         let field = p.rect_role("Corner Radius", Role::SPIN_BUTTON);
         assert!(
-            (select.width() - field.width()).abs() < 0.5,
+            select.width() >= field.width() - 0.5,
             "{case}: the Corner select is {} wide, the Corner Radius field {}",
             select.width(),
             field.width()
@@ -304,6 +304,54 @@ fn corner_selects_are_as_wide_as_the_corner_radius_field() {
         assert_eq!(kind(&p), CornerKind::ALL[1], "{case}: Enter sets the highlighted kind");
         assert_eq!(undo_depth(&p.app()), undo + 1, "{case}: the kind is one undo step");
     }
+}
+
+/// Each Corner select paints the name of every corner kind whole, in English and in German: a live rectangle's linked
+/// Corner and a live polygon's Corner, in the Transform panel and the Properties panel's Transform section, and the
+/// Corner of a path's Direct-Selected corners in the Properties panel.
+#[test]
+fn corner_selects_paint_every_kind_whole() {
+    use crate::i18n::LangExt as _;
+    use craft::ui::contract::Role;
+    use craft_geom::shapes::CornerKind;
+    use egui::{Key, Modifiers};
+    use vectorcraft_doc::LiveCorners;
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    /// A case's name, the app it starts from, the panel it draws and the corner whose kind it reads.
+    type Case = (&'static str, fn() -> VectorcraftApp, Draw, usize);
+    let transform = show as Draw;
+    let properties = crate::panels::properties::transform_section as Draw;
+    let cases: [Case; 5] = [
+        ("Transform panel, linked rectangle", linked_rectangle_app, transform, 0),
+        ("Properties panel, linked rectangle", linked_rectangle_app, properties, 0),
+        ("Transform panel, polygon", || polygon_app(6), transform, 0),
+        ("Properties panel, polygon", || polygon_app(6), properties, 0),
+        ("Properties panel, Direct-Selected corner", star_corner_app, crate::panels::properties::show, 2),
+    ];
+    let mut cut = Vec::new();
+    for code in ["en", "de"] {
+        let Some(lang) = crate::i18n::Lang::from_code(code) else { panic!("no {code} catalog") };
+        crate::i18n::set_current(lang);
+        let name = crate::i18n::t("Corner");
+        for (case, app, draw, corner) in cases {
+            let mut p = Panel::new(app(), draw);
+            let kind = |p: &Panel| LiveCorners::of(&first_selected(&p.app()).unwrap()).unwrap().kind(corner);
+            for (at, want) in CornerKind::ALL.iter().enumerate() {
+                if at > 0 {
+                    p.click_role(name, Role::COMBO_BOX);
+                    p.key(Key::ArrowDown, Modifiers::NONE);
+                    p.key(Key::Enter, Modifiers::NONE);
+                }
+                assert_eq!(kind(&p), *want, "{case}, {code}");
+                let label = crate::i18n::t(crate::dialogs::corners::kind_label(*want));
+                if p.elided(label) {
+                    cut.push(format!("{case}, {code}: {label:?} in a select {} wide", p.rect_role(name, Role::COMBO_BOX).width()));
+                }
+            }
+        }
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert!(cut.is_empty(), "cut short: {cut:#?}");
 }
 
 /// A corner kind set with no live rectangle selected leaves the selected polygon, the document and
@@ -747,7 +795,7 @@ fn the_menu_choice_also_applies_to_rotation_and_shear() {
 
 /// Use Registration Point for Symbol: with one symbol instance selected, the panel and the Control
 /// bar show and set X and Y at its symbol's registration point (here the top-left one) instead of
-/// the reference point (the center).
+/// the reference point (the center), and the locator takes no pick of its own.
 #[test]
 fn use_registration_point_for_symbol_measures_an_instance_from_its_registration_point() {
     for draw in [show as fn(&mut VectorcraftApp, &mut Ui), bar] {
@@ -763,6 +811,10 @@ fn use_registration_point_for_symbol_measures_an_instance_from_its_registration_
         assert_eq!(checked(&p.app(), "ui.transform.registrationPoint"), Some(true));
         p.frame();
         assert_eq!((p.value("X position"), p.value("Y position")), (Some(pt(100.0)), Some(pt(50.0))), "the top-left");
+        // The locator takes no pick while the registration point decides the reference.
+        let chosen = p.app().ui.transform_panel.reference_point;
+        p.click("Bottom right");
+        assert_eq!(p.app().ui.transform_panel.reference_point, chosen, "the locator kept its choice");
         p.type_into("X position", "30");
         assert_eq!(p.app().selection_box().unwrap().rect, Rect::new(30.0, 50.0, 110.0, 90.0));
         // Any other selection: the reference point.
@@ -1729,4 +1781,56 @@ fn the_rotate_field_shows_the_boxs_angle_in_another_document_at_the_same_revisio
     p.frame();
     let shown = degrees(&p, "Rotate").unwrap();
     assert!((shown - 45.0).abs() < 1e-6, "the field shows the second document's box at 45°, not 77: {shown}");
+}
+
+/// #11356: X, Y, W and H show a length with the document unit's decimals, three in points and four in millimeters, in
+/// the panel, the Control bar and the Artboard tool's fields; a typed change of 0.001 mm resizes the selection.
+#[test]
+fn length_fields_show_the_document_units_decimals() {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100.1234})).unwrap();
+    let mut p = panel(app);
+    assert_eq!(p.value("Height"), Some("100.123 pt".to_owned()), "points show three decimals");
+    p.app().run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    p.frame();
+    assert_eq!(p.value("Width"), Some("35.2778 mm".to_owned()), "millimeters show four decimals");
+    p.type_into("Width", "35.2788");
+    let width = p.app().selection_box().unwrap().rect.width();
+    assert!((width - 35.2788 * 72.0 / 25.4).abs() < 1e-6, "a 0.001 mm change resizes the selection: {width}");
+
+    let mut app = new_app();
+    app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
+    let mut p = Panel::new(app, bar);
+    p.room(egui::vec2(1600.0, 200.0));
+    assert_eq!(p.value("Width"), Some("35.2778 mm".to_owned()), "the Control bar");
+
+    let mut app = new_app();
+    app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    let p = panel(app);
+    assert_eq!(p.value("Width"), Some("105.8333 mm".to_owned()), "the Artboard tool's fields");
+}
+
+/// #11696: in a document measured in pixels, a W or H typed with a fraction of a pixel sizes a rectangle exactly, in the
+/// panel and the Control bar, with View › Snap to Pixel off and on: Snap to Pixel moves only what the pointer draws or
+/// drags.
+#[test]
+fn a_typed_fraction_of_a_pixel_sizes_a_rectangle_with_snap_to_pixel_off_or_on() {
+    for snap in [false, true] {
+        for in_bar in [false, true] {
+            let mut app = new_app();
+            app.run("document.setUnits", json!({"units": "Pixels"})).unwrap();
+            app.ui.view.snap_to_pixel = snap;
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap();
+            let mut p = if in_bar { Panel::new(app, bar) } else { panel(app) };
+            p.room(egui::vec2(1600.0, 400.0));
+            p.type_into("Width", "0.5");
+            p.type_into("Height", "0.6 px");
+            let size = p.app().selection_box().unwrap().rect.size();
+            let at = format!("Snap to Pixel {snap}, Control bar {in_bar}");
+            assert!((size.width - 0.5).abs() < 1e-9 && (size.height - 0.6).abs() < 1e-9, "{at}: {size:?}");
+            assert_eq!((p.value("Width"), p.value("Height")), (Some("0.5 px".to_owned()), Some("0.6 px".to_owned())), "{at}");
+        }
+    }
 }

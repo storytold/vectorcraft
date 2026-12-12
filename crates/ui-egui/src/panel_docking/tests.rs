@@ -20,6 +20,8 @@ struct Harness {
     /// The node with key focus in the last frame's accessibility update.
     focus: Option<egui::accesskit::NodeId>,
     shapes: Vec<egui::epaint::ClippedShape>,
+    /// The window each frame is drawn in.
+    screen: Rect,
 }
 
 impl Harness {
@@ -29,14 +31,14 @@ impl Harness {
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         let ctx = crate::testing::ui_context();
         ctx.enable_accesskit();
-        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new() };
+        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new(), screen: SCREEN };
         h.frames(3);
         h
     }
 
     fn frame(&mut self, events: Vec<Event>) {
         self.time += 0.05;
-        let input = egui::RawInput { time: Some(self.time), events, screen_rect: Some(SCREEN), ..Default::default() };
+        let input = egui::RawInput { time: Some(self.time), events, screen_rect: Some(self.screen), ..Default::default() };
         self.run(input);
     }
 
@@ -94,6 +96,39 @@ impl Harness {
         self.frame(vec![Event::PointerMoved(at), button(at, true)]);
         self.frame(vec![button(at, false)]);
         self.frame(vec![]);
+    }
+
+    /// Click `at` the way [`Self::click`] does, and discard the first pass of the release frame.
+    /// That is the pass the Stroke link click is handled in, and the release is not replayed.
+    /// The harness keeps the rerun pass's output, so a check right after reads that frame.
+    fn click_in_discarded_pass(&mut self, at: Pos2) -> usize {
+        let flag = egui::Id::unique("panel_docking_discard_next_pass");
+        let hook = egui::Id::unique("panel_docking_discard_hook");
+        if !self.ctx.data(|d| d.get_temp::<bool>(hook).unwrap_or(false)) {
+            self.ctx.data_mut(|d| d.insert_temp(hook, true));
+            self.ctx.on_begin_pass(
+                "panel docking test discard",
+                std::sync::Arc::new(move |ui: &mut egui::Ui| {
+                    let ctx = ui.ctx();
+                    let armed = ctx.data(|d| d.get_temp::<bool>(flag).unwrap_or(false));
+                    if armed && ctx.current_pass_index() == 0 {
+                        ctx.request_discard("stroke link click");
+                        ctx.data_mut(|d| d.insert_temp(flag, false));
+                    }
+                }),
+            );
+        }
+        self.frame(vec![Event::PointerMoved(at), button(at, true)]);
+        self.ctx.data_mut(|d| d.insert_temp(flag, true));
+        self.time += 0.05;
+        let input = egui::RawInput { time: Some(self.time), events: vec![button(at, false)], screen_rect: Some(SCREEN), ..Default::default() };
+        let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
+        let passes = out.platform_output.num_completed_passes;
+        let update = out.platform_output.accesskit_update;
+        self.focus = update.as_ref().map(|update| update.focus);
+        self.nodes = update.map_or_else(Vec::new, |update| update.nodes);
+        self.shapes = out.shapes;
+        passes
     }
 
     fn press(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
@@ -222,6 +257,38 @@ fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column()
     let before = count(&h);
     h.drag(canvas.center(), canvas.center() + vec2(60.0, 40.0));
     assert_eq!(count(&h), before + 1);
+}
+
+/// In a window too short for every icon, the icon column scrolls: the Variables icon at its foot comes into the
+/// window and opens its panel.
+#[test]
+fn the_icon_column_scrolls_its_last_icon_into_a_short_window() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(960.0, 600.0));
+    h.frames(3);
+    // An icon clipped away keeps an accessibility node with an empty rectangle.
+    let hidden = h.icon("variables");
+    assert!(hidden.is_none_or(|icon| icon.height() <= 0.0), "the Variables icon starts out of sight: {hidden:?}");
+    let first = h.icon("color").expect("the icon column is drawn");
+    let wheel = Event::MouseWheel {
+        unit: craft::egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -200.0),
+        phase: craft::egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: craft::egui::MouseWheelSource::Unknown,
+    };
+    h.frame(vec![Event::PointerMoved(first.center())]);
+    for _ in 0..12 {
+        h.frame(vec![wheel.clone()]);
+    }
+    h.frames(3);
+    let variables = h.icon("variables").expect("the Variables icon is drawn after scrolling");
+    assert!(
+        variables.height() >= first.height() - 1.0 && h.screen.contains_rect(variables),
+        "scrolling brings the whole Variables icon into the window: {variables:?}"
+    );
+    h.click(variables.center());
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("variables"), "the scrolled icon opens its panel");
 }
 
 /// The floating window holding `panel`, by its panels.
@@ -729,6 +796,49 @@ fn window_menu_panels_without_a_place_open_in_their_icon_group_or_float() {
     assert!(h.tab("openType").is_some());
 }
 
+/// The rect and the clip rect of the first text painted in the last frame that `matches`.
+fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Rect)> {
+    crate::tests_labels::painted_shapes(&h.shapes).into_iter().find_map(|(shape, transform, clip)| match shape {
+        egui::Shape::Text(t) if matches(t.galley.text()) => Some((transform * t.galley.rect.translate(t.pos.to_vec2()), clip)),
+        _ => None,
+    })
+}
+
+/// The Tabs, Character, Paragraph and Links flyouts are tall enough for their empty states. In German, whose messages
+/// wrap onto more lines than the English ones, at the default flyout width and at a narrow one, every line of the
+/// message shows inside the flyout, and the Links message ends above the Link Information section.
+#[test]
+fn an_empty_state_flyout_shows_its_whole_message() {
+    for width in [None, Some(259.0)] {
+        for (panel, needle) in [("tabs", "Tabstopps"), ("character", "Zeichenattribute"), ("paragraph", "Absatzattribute"), ("links", "Platzieren")] {
+            let mut h = Harness::new();
+            h.app.session.prefs.interface_language = "de".into();
+            let mut layout = h.layout();
+            for p in ["tabs", "links"] {
+                let _ = layout.apply(Action::close(p.into()));
+            }
+            let columns = end_dock_mut(&mut layout).expect("the end dock");
+            let column = columns.iter_mut().find(|c| c.iconic).expect("the icon column");
+            for p in ["tabs", "links"] {
+                column.groups.push(Group::new(vec![p.to_string()], 0));
+            }
+            for group in &mut column.groups {
+                group.flyout_width = width;
+            }
+            h.set_layout(layout);
+            h.frames(3);
+            h.app.ui.open_panel = Some(panel.to_string());
+            h.frames(8);
+            let (message, clip) = painted_text(&h, |text| text.contains(needle)).unwrap_or_else(|| panic!("{panel}: the message is painted"));
+            assert!(message.bottom() <= clip.bottom() + 0.5, "{panel} at {width:?}: the message {message:?} is cut off at {clip:?}");
+            if panel == "links" {
+                let (info, _) = painted_text(&h, |text| text == "Verknüpfungsinformationen").expect("the Link Information heading is painted");
+                assert!(message.bottom() <= info.top(), "links at {width:?}: the message {message:?} runs into the heading {info:?}");
+            }
+        }
+    }
+}
+
 /// The tab in front of the docked group that holds `panel`.
 fn front_of_group(layout: &Layout<String>, panel: &str) -> Option<String> {
     dock_columns(layout).into_iter().flat_map(|c| &c.groups).find(|g| g.panels.iter().any(|p| p == panel)).and_then(|g| g.active_panel()).cloned()
@@ -786,6 +896,43 @@ fn independently_reopened_tab_is_not_restored_by_the_group_key() {
     assert_eq!(group_of(&h.layout(), &"layers".into()), ["properties", "layers"]);
     assert!(!h.layout().contains(&"libraries".to_string()));
     assert!(showing(&h.app.ui, "layers"));
+}
+
+#[test]
+fn new_window_panel_cascade_keeps_the_baseline_size_constraints() {
+    let mut h = Harness::new();
+    let mut space = command_space(&h.app);
+    space.area = Rect::from_min_size(pos2(100.0, 80.0), vec2(240.0, 300.0));
+    h.app.dock_rt.space = Some(space);
+    h.app.run("window.panel", json!({"panel": "separations", "toggle": true})).unwrap();
+    assert!(floating_window(&h.layout(), "separations").is_some());
+
+    let space = command_space(&h.app);
+    let preferred = space.size_of(&DragUnit::Panel("imageTrace".to_owned()), None);
+    assert!(preferred.x > space.area.width() && preferred.y > space.area.height());
+    let baseline = space.place(preferred);
+    h.app.run("window.panel", json!({"panel": "imageTrace", "toggle": true})).unwrap();
+    let trace = floating_window(&h.layout(), "imageTrace").unwrap().rect;
+    assert_eq!(trace.size(), baseline.size(), "cascading keeps the size constrained by the original placement");
+    assert!(space.area.contains_rect(trace), "the new window stays inside the float area: {trace:?} in {:?}", space.area);
+}
+
+#[test]
+fn new_window_panels_cascade_and_reopened_panels_keep_their_positions() {
+    let mut h = Harness::new();
+    let show = |h: &mut Harness, panel: &str| {
+        h.app.run("window.panel", json!({"panel": panel, "toggle": true})).unwrap();
+        floating_window(&h.layout(), panel).unwrap().rect
+    };
+    let trace = show(&mut h, "imageTrace");
+    let preview = show(&mut h, "separations");
+    assert!(!preview.contains(trace.min), "the second panel must leave the first title bar visible: {trace:?} under {preview:?}");
+
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 180, "y": 100})).unwrap();
+    let moved = floating_window(&h.layout(), "imageTrace").unwrap().rect;
+    assert_ne!(moved.min, trace.min);
+    h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+    assert_eq!(show(&mut h, "imageTrace"), moved, "reopening a placed panel restores its chosen position");
 }
 
 #[test]
@@ -1188,6 +1335,28 @@ impl Harness {
         self.focused_node().is_some_and(|node| node.role() == Role::Tab && !node.label().is_some_and(|l| l.starts_with("Untitled")))
             || self.focused_node().is_some_and(|node| node.role() == Role::TabList && node.label() == Some("Panels"))
     }
+
+    /// A point on the empty part of the body of the group whose tab strip is `strip`: halfway between the lowest
+    /// control the body shows and the body's bottom edge, where a press reaches the group and no control.
+    fn empty_body_point(&self, strip: Rect) -> Pos2 {
+        use egui::accesskit::Role;
+        let bounds =
+            |node: &egui::accesskit::Node| node.bounds().map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)));
+        let under_strip = |r: &Rect| r.top() >= strip.bottom() - 0.5 && r.left() < strip.right() && r.right() > strip.left();
+        let groups: Vec<Rect> =
+            self.nodes.iter().filter(|(_, n)| n.role() == Role::Group).filter_map(|(_, n)| bounds(n)).filter(under_strip).collect();
+        let top = groups.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+        let body = groups.iter().filter(|r| r.top() - top < 0.5).copied().max_by(|a, b| a.height().total_cmp(&b.height())).expect("the group's body");
+        let lowest = self
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| bounds(n))
+            .filter(|r| body.contains_rect(*r) && r.height() < body.height() - 1.0)
+            .map(|r| r.bottom())
+            .fold(body.top(), f32::max);
+        assert!(lowest < body.bottom() - 1.0, "the group's body has room under its controls: {body:?}, lowest control ends at {lowest}");
+        pos2(body.center().x, (lowest + body.bottom()) / 2.0)
+    }
 }
 
 /// The tabs of a docked group that does not fit them are reached from the keyboard through the strip's More tabs menu:
@@ -1218,7 +1387,7 @@ fn the_overflow_menu_of_a_docked_group_is_reached_and_used_from_the_keyboard() {
 
     // A press inside the group gives its strip key focus; Shift+Tab leaves the strip and Tab comes back to it.
     let strip = h.named("Panels", Role::TabList).expect("the group's tab strip");
-    h.click(pos2(strip.center().x, strip.bottom() + 25.0));
+    h.click(h.empty_body_point(strip));
     assert!(h.strip_has_focus(), "a press in the group focuses its strip: {:?}", h.focused_node().map(|n| (n.role(), n.label())));
     h.press(Key::Tab, Modifiers::SHIFT);
     assert!(!h.strip_has_focus(), "Shift+Tab moves the focus off the strip");
@@ -1276,7 +1445,7 @@ fn a_panel_picked_from_more_tabs_takes_the_strips_keyboard_focus() {
     let focused_tab = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::Tab).and_then(|node| node.label()).map(str::to_owned);
     let menu_focus = |h: &Harness| h.focused_node().filter(|node| node.role() == Role::MenuItem).and_then(|node| node.label()).map(str::to_owned);
     let strip = h.named("Panels", Role::TabList).expect("the group's tab strip");
-    h.click(pos2(strip.center().x, strip.bottom() + 25.0));
+    h.click(h.empty_body_point(strip));
     assert!(h.strip_has_focus(), "a press in the group focuses its strip");
 
     h.press(Key::ArrowDown, Modifiers::ALT);
@@ -1314,7 +1483,7 @@ fn a_panel_picked_from_more_tabs_takes_the_strips_keyboard_focus() {
 fn a_key_a_panel_control_takes_rebuilds_the_menus() {
     let mut h = Harness::new();
     let strip = h.named("Panels", egui::accesskit::Role::TabList).expect("a group's tab strip");
-    h.click(pos2(strip.center().x, strip.bottom() + 25.0));
+    h.click(h.empty_body_point(strip));
     assert!(h.strip_has_focus(), "a press in the group focuses its strip");
     let before = h.app.menus.rebuilds;
     h.press(egui::Key::F20, egui::Modifiers::NONE);
@@ -1450,4 +1619,33 @@ fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
     h.frames(2);
     assert!(!popover_open(&h), "a press away closes the popover");
     assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
+}
+
+/// A Stroke link click in a pass egui discards still opens Stroke Options. The click is not
+/// replayed, so the rerun reads the open state saved on the discarded pass; the save runs on
+/// every pass. A closed popover's body still runs through its exit fade, so the last check is
+/// made a second later, after any fade has ended.
+#[test]
+fn a_discarded_stroke_link_click_opens_stroke_options() {
+    for (control_bar, label) in [(true, "Stroke:"), (false, "Stroke")] {
+        let mut h = Harness::new();
+        h.app.ui.control_bar = control_bar;
+        h.app.run("shape.line", json!({"x1": 50, "y1": 50, "x2": 200, "y2": 120})).unwrap();
+        h.app.select_tool("selection");
+        h.frames(3);
+        let link = h
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Link && n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("{label} link is shown"));
+        let pos = pos2(((link.x0 + link.x1) / 2.0) as f32, ((link.y0 + link.y1) / 2.0) as f32);
+        let has_stroke_options = |h: &Harness| h.nodes.iter().any(|(_, n)| n.label() == Some("Stroke Options"));
+        let passes = h.click_in_discarded_pass(pos);
+        assert!(passes > 1, "{label}: the click's pass was discarded and run again");
+        assert!(has_stroke_options(&h), "{label}: Stroke Options opens after the discarded click");
+        h.time += 1.0;
+        h.frames(2);
+        assert!(has_stroke_options(&h), "{label}: Stroke Options is still open once any exit fade has ended");
+    }
 }

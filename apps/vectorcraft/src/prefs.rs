@@ -98,6 +98,7 @@ pub(crate) fn load_prefs(app: &mut VectorcraftApp, store: &SharedSettings<AppSet
     let ui = store.lock().get().ui.clone();
     app.ui = ui.sanitized();
     vectorcraft_ui_egui::prefs_dialog::restore(app);
+    vectorcraft_ui_egui::workspaces::sync_units(app);
 }
 
 /// How often [`save_tick`] samples the UI state for changes.
@@ -216,6 +217,60 @@ mod tests {
         let back = saved(dir.path());
         assert_eq!(back.ui.action_set.as_deref(), Some("C"));
         assert_eq!(set_names(&back), ["Z", "A", "B", "C"]);
+    }
+
+    /// The engine preferences as the saved file holds them.
+    fn saved_prefs(dir: &Path) -> vectorcraft_engine::Prefs {
+        serde_json::from_value(saved(dir).ui.engine_prefs).unwrap()
+    }
+
+    /// Save for Web's settings, whose unset sizes and artboard are nulls in JSON, are saved and
+    /// read back, and the preferences save after them (#11310).
+    #[test]
+    fn save_for_web_settings_are_saved() {
+        let dir = temp();
+        let mut window = Window::open(dir.path());
+        let web = vectorcraft_engine::cmd::webexport::WebSettings { quality: 42, ..Default::default() };
+        window.app.session.prefs.web_export_settings = Some(web.clone());
+        window.save();
+        assert_eq!(saved_prefs(dir.path()).web_export_settings, Some(web));
+    }
+
+    /// A null inside a saved value leaves its key out of the file, and an array holding one leaves
+    /// the array out, so it reads as its default; a non-finite number, a null in JSON, too (#11310).
+    #[test]
+    fn nulls_inside_saved_values_leave_their_keys_out() {
+        let dir = temp();
+        let mut window = Window::open(dir.path());
+        let pen = serde_json::json!({"gone": null, "kept": 2, "list": [1, null], "inner": {"gone": null, "kept": true}});
+        window.app.session.prefs.tool_settings.insert("pen".into(), pen.as_object().unwrap().clone());
+        window.app.session.prefs.keyboard_increment = f64::NAN;
+        window.app.ui.svg_options = serde_json::json!({"gone": null, "kept": "a", "rows": [{"gone": null}]});
+        window.save();
+        let prefs = saved_prefs(dir.path());
+        assert_eq!(serde_json::Value::Object(prefs.tool_settings["pen"].clone()), serde_json::json!({"kept": 2, "inner": {"kept": true}}));
+        assert_eq!(prefs.keyboard_increment, vectorcraft_engine::Prefs::default().keyboard_increment);
+        assert_eq!(saved(dir.path()).ui.svg_options, serde_json::json!({"kept": "a", "rows": [{}]}));
+    }
+
+    /// An action step without params, or with nulls among them, is saved and reads back as it was
+    /// (#11310).
+    #[test]
+    fn action_steps_with_nulls_are_saved() {
+        use craft::automation::actions::{Action, ActionStep};
+        let dir = temp();
+        let mut window = Window::open(dir.path());
+        window.set_sets(&["Set"]);
+        let with_nulls = serde_json::json!({"design": null, "angles": [null, 45]});
+        let steps = vec![ActionStep::new("view.zoomIn", serde_json::Value::Null), ActionStep::new("graph.marker", with_nulls.clone())];
+        let mut action = Action::new("Nulls", steps);
+        action.set = Some("Set".to_string());
+        window.app.ui.actions.push(action).unwrap();
+        window.save();
+        let back = saved(dir.path());
+        let action = back.ui.actions.action(0).unwrap();
+        assert_eq!(action.steps[0].params, serde_json::Value::Null);
+        assert_eq!(action.steps[1].params, with_nulls);
     }
 
     /// A window saved through the store at 640 × 480 points.

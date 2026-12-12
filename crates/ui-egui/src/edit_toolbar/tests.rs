@@ -391,7 +391,7 @@ fn the_commands_add_move_remove_and_reset_tools() {
     assert_eq!(slots(&app).last().unwrap(), &["artboard"]);
     // Before the first slot, moved out of its group.
     app.run("toolbar.addTool", json!({"tool": "magicWand", "slot": 0})).unwrap();
-    assert_eq!(&slots(&app)[..3], [&["magicWand"][..], &["selection"], &["directSelection", "groupSelection"]]);
+    assert_eq!(&slots(&app)[..3], [&["magicWand"][..], &["selection"], &["directSelection", "groupSelection", "selectByPath"]]);
     assert_eq!(slots(&app)[3], ["lasso", "enclosingLasso", "polygonalLasso"]);
     // After a slot, and into a group (last), moved out of the Rectangle group.
     app.run("toolbar.addTool", json!({"tool": "slice", "slot": 1, "place": "after"})).unwrap();
@@ -761,6 +761,54 @@ fn mine_button(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, name: &
     on_mine(app, ctx, time).into_iter().find(|(n, ..)| n.trim() == name).map(|(_, r, off)| (r, off))
 }
 
+/// Whether the button inside the toolbar called Mine whose name is `name` is pressed, by the toggled or selected state
+/// it reports, as a whole app frame at `time` draws it; the names of the toolbar's nodes when no such button is drawn
+/// or it reports neither state.
+fn mine_pressed(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, name: &str) -> Result<bool, Vec<String>> {
+    frame(app, ctx, time, vec![]);
+    let input = RawInput { time: Some(time + 0.05), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)), ..Default::default() };
+    let out = crate::testing::app_frame(app, ctx, input);
+    let nodes: Vec<_> = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default().into_iter().map(|(_, n)| n).collect();
+    let rect = |n: &egui::accesskit::Node| n.bounds().map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)));
+    let bar = nodes.iter().filter(|n| n.label() == Some("Mine")).filter_map(rect).max_by(|a, b| a.area().total_cmp(&b.area()));
+    let inside: Vec<_> =
+        nodes.iter().filter(|n| n.label() != Some("Mine") && bar.zip(rect(n)).is_some_and(|(bar, r)| bar.contains(r.center()))).collect();
+    inside
+        .iter()
+        .find(|n| n.role() == egui::accesskit::Role::Button && n.label() == Some(name))
+        .and_then(|n| match (n.toggled(), n.is_selected()) {
+            (None, None) => None,
+            (toggled, selected) => Some(toggled == Some(egui::accesskit::Toggled::True) || selected == Some(true)),
+        })
+        .ok_or_else(|| inside.iter().filter_map(|n| n.label().map(str::to_string)).collect())
+}
+
+/// A Show or Hide command's button on a toolbar made with New Toolbar, with its icon or a label of its own, is pressed
+/// while its view shows and not while it is hidden.
+#[test]
+fn a_show_or_hide_button_is_pressed_while_its_view_shows() {
+    let mut app = app();
+    let ctx = ctx();
+    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    app.run("toolbar.addCommand", json!({"command": "view.rulers", "toolbar": "Mine"})).unwrap();
+    // Properties' own Rulers button is left out, so only the toolbar's button shows the rulers' state.
+    if crate::panel_docking::visible(&app, "properties") {
+        app.run("window.panel.close", json!({"panel": "properties"})).unwrap();
+    }
+    assert!(!crate::panel_docking::visible(&app, "properties"));
+    app.ui.view.rulers = true;
+    // The button is named after the command's catalog label in both states.
+    assert_eq!(mine_pressed(&mut app, &ctx, 0.0, "Show Rulers"), Ok(true), "pressed while the rulers show");
+    app.run("view.rulers", json!({})).unwrap();
+    assert_eq!(mine_pressed(&mut app, &ctx, 1.0, "Show Rulers"), Ok(false), "not pressed while they are hidden");
+    // A button with a label of its own shows the label in place of the icon, and the same state.
+    app.run("toolbar.renameCommand", json!({"command": "view.rulers", "toolbar": "Mine", "label": "Rul"})).unwrap();
+    let renamed = "Rul, View › Rulers › Show Rulers";
+    assert_eq!(mine_pressed(&mut app, &ctx, 2.0, renamed), Ok(false), "a renamed button is not pressed while they are hidden");
+    app.run("view.rulers", json!({})).unwrap();
+    assert_eq!(mine_pressed(&mut app, &ctx, 3.0, renamed), Ok(true), "a renamed button is pressed while they show");
+}
+
 /// A command button shows its command's label, without the ellipsis, and a click runs what the
 /// command's menu item runs. While that item would be dimmed, the button is dimmed too and a click
 /// runs nothing.
@@ -840,6 +888,9 @@ fn the_add_tool_menu_adds_and_removes_commands() {
     app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
     app.run("toolbar.addCommand", json!({"command": "object.group", "toolbar": "Mine"})).unwrap();
     let id = crate::custom_toolbars::find(&app.ui, "Mine").unwrap().id;
+    // A pass that draws only the palette's text, before the menu opens: a menu left out of a pass opens again without
+    // its submenu, and the pointer resting on the submenu's row does not open it a second time.
+    let clean_up = in_pass(&mut app, &ctx, |app, ui| crate::palette::button_text(app, ui, "object.path.cleanUp")).expect("Clean Up's result").name;
     // The menu's items called `name`, top first: inside the menu, the Add Tool… node larger than the + button.
     let items = |nodes: &Nodes, name: &str| -> Vec<Rect> {
         let menu = named(nodes, ADD).into_iter().max_by(|a, b| a.area().total_cmp(&b.area())).expect("the menu is open");
@@ -861,8 +912,7 @@ fn the_add_tool_menu_adds_and_removes_commands() {
     let row = items(&nodes, "Add Command");
     assert_eq!(row.len(), 1, "the Add Command row");
     let nodes = click(&mut app, &ctx, 1.0, row[0].center());
-    let name = in_pass(&mut app, &ctx, |app, ui| crate::palette::button_text(app, ui, "object.path.cleanUp")).expect("Clean Up's result").name;
-    let at = named(&nodes, &name).first().copied().unwrap_or_else(|| panic!("{name} is listed"));
+    let at = named(&nodes, &clean_up).first().copied().unwrap_or_else(|| panic!("{clean_up} is listed"));
     click(&mut app, &ctx, 2.0, at.center());
     assert_eq!(mine_commands(&app), ["object.group", "object.path.cleanUp"], "added at the end");
     let pen = in_pass(&mut app, &ctx, |app, ui| crate::palette::command_matches(app, ui, "pen", 30));

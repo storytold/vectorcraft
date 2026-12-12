@@ -27,6 +27,11 @@ pub struct NodeExtras {
     /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
     /// the placed gradients in it with the outlines.
     pub type_outlines: bool,
+    /// A group of type converted to outlines ([`Self::type_outlines`]) that shares its id with
+    /// live type, as generated art can make it: Outline view draws it hollow while the glyph
+    /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
+    /// it draws; documents do not save it.
+    pub converted_type: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
     pub pixelated: bool,
@@ -98,6 +103,12 @@ pub struct NodeExtras {
     /// (top left, top right, bottom right, bottom left in pixel space) stand on the page when they
     /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
     pub image_quad: Option<Box<[Point; 4]>>,
+    /// A CMYK image whose inks show through the CMYK ICC profile its file embeds instead of the
+    /// working CMYK profile: a CMYK TIFF opened as a document while Color Settings' CMYK policy is
+    /// Preserve Embedded Profiles. Its inks and profile are kept as the file has them; separations
+    /// and exports of its inks are unchanged. Unset, and for an image without a usable embedded
+    /// profile, its inks show through the working CMYK profile.
+    pub embedded_profile: bool,
     /// Generated art object: the generator plug-in and parameters its group's children were drawn
     /// with (`plugin.generate`); its ordinary group children hold its art ([`crate::generated`]).
     pub generated: Option<Box<crate::generated::GeneratedArt>>,
@@ -112,6 +123,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     series_index: None,
     graph_design_art: false,
     type_outlines: false,
+    converted_type: false,
     pixelated: false,
     shaper: None,
     graphic_style: None,
@@ -135,6 +147,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     warp_piece: false,
     clip_pieces: false,
     image_quad: None,
+    embedded_profile: false,
     generated: None,
 };
 

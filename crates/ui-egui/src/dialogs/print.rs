@@ -39,6 +39,7 @@ use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
 use craft_geom::Rect as DRect;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
+use vectorcraft_engine::cmd::print::PAPER;
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PrintArtboards, PrintImage, PrintLayers, PrintOverprints, PrintScaling,
@@ -46,6 +47,7 @@ use vectorcraft_pdf::{
 };
 
 use super::form;
+use crate::panels::separations::intent_label;
 use crate::print::{Paper, Papers};
 use crate::{VectorcraftApp, graphics};
 
@@ -55,7 +57,9 @@ pub(crate) const SECTIONS: [&str; 7] = ["General", "Marks and Bleed", "Output", 
 static DEFAULTS: LazyLock<Value> = LazyLock::new(|| serde_json::to_value(PrintSettings::default()).unwrap_or_default());
 
 /// The rows of every section: the keys `form::fields_of` and `form::json_of` map by.
-static KEYS: LazyLock<Vec<Param>> = LazyLock::new(|| sections(&Lists::default()).into_iter().flat_map(|s| s.params).collect());
+static KEYS: LazyLock<Vec<Param>> = LazyLock::new(|| {
+    sections(&Lists::default(), LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0)).into_iter().flat_map(|s| s.params).collect()
+});
 
 /// Set when the Print Tiling tool placed the pages (`tileOrigin`): the placement is ignored.
 const PLACED: &str = "tileOrigin.placed";
@@ -127,8 +131,9 @@ struct Open {
 /// The document (uid, revision) and the settings a cached preview belongs to.
 type Stamp = (String, (u64, u64));
 
-/// The document (uid, revision), layers, area and size a picture of the art was made for.
-type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32);
+/// The document (uid, revision), layers, area and size a picture of the art was made for, and for a plate its ink with
+/// the output and color settings, as JSON.
+type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>);
 
 /// What the pump took from the dialog this pass.
 struct Drained {
@@ -276,13 +281,27 @@ fn printer_of(destination: &Destination) -> String {
 /// Open the Print dialog on the document's print settings and the system's default printer.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
-    // The settings saved with the document, every field filled in (defaults if never set up).
-    let saved: PrintSettings = st.doc.print_setup.clone().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    // The settings saved with the document, every field filled in (if never set up: the defaults on the paper printed
+    // or kept last).
+    let saved: PrintSettings = match &st.doc.print_setup {
+        Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
+        None => last_paper(&app.session.prefs.last_print_paper),
+    };
     // The saved preset these settings are, if any (else [Default], shown as [Custom] if they differ).
     let preset = app.session.prefs.print_presets.iter().find(|p| p.settings == saved).map_or(DEFAULT_PRESET, |p| p.name.as_str()).to_string();
     let fields = fields_of(&saved)?;
     let document = st.uid;
     start(app, PrintMode::Print, Some(document), fields, preset, Default::default())
+}
+
+/// The default print settings on the paper `print.setup` kept last (`kept`); the defaults alone when it is empty or
+/// no longer reads (an older or edited preferences file).
+fn last_paper(kept: &Map<String, Value>) -> PrintSettings {
+    let mut v = serde_json::to_value(PrintSettings::default()).unwrap_or_default();
+    if let Some(fields) = v.as_object_mut() {
+        fields.extend(kept.iter().filter(|(k, _)| PAPER.contains(&k.as_str())).map(|(k, x)| (k.clone(), x.clone())));
+    }
+    serde_json::from_value::<PrintSettings>(v).ok().filter(|set| set.check().is_ok()).unwrap_or_default()
 }
 
 /// Open the preset editor on the saved preset `name`, or on a new preset starting from `preset`
@@ -343,7 +362,7 @@ fn start(
     let media = fields.text("media").map(str::to_string).unwrap_or_default();
     let lists = Lists::of(app, &papers, &media);
     let media: Vec<String> = lists.media.iter().map(|(i, _)| i.clone()).collect();
-    let mut hosted = HostedPrint::new(state, fields, sections(&lists))
+    let mut hosted = HostedPrint::new(state, fields, sections(&lists, crate::canvas::rulers::general_lengths(app)))
         .mode(mode)
         .layout(PrintLayout::Sections)
         .driver(driver)
@@ -667,7 +686,8 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     if papers_changed || (!media.is_empty() && !open.media.contains(&media)) {
         let lists = Lists::of(app, &open.papers.1, &media);
         open.media = lists.media.iter().map(|(i, _)| i.clone()).collect();
-        on(dialogs, |p| p.set_sections(sections(&lists)));
+        let units = crate::canvas::rulers::general_lengths(app);
+        on(dialogs, |p| p.set_sections(sections(&lists, units)));
         ctx.request_repaint();
     }
     // One of the printer's papers: Width and Height hold its size, which is what prints.
@@ -934,7 +954,12 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     let at = |x: f64, y: f64| egui::pos2((a * x + c * y + e) as f32, (b * x + d * y + f) as f32);
     let image = egui::Rect::from_points(&[at(area.x0, area.y0), at(area.x1, area.y0), at(area.x1, area.y1), at(area.x0, area.y1)]);
     let layers = serde_json::from_value::<PrintLayers>(settings["printLayers"].clone()).unwrap_or(PrintLayers::VisiblePrintable);
-    let texture = art_texture(app, open, layers, area)?;
+    // A separation's sheet shows its ink's plate, separated with the settings the preview was made for.
+    let plate = match sheet["ink"].as_str() {
+        Some(ink) => Some((serde_json::from_value::<PrintSettings>(pv["settings"].clone()).ok()?, ink)),
+        None => None,
+    };
+    let texture = art_texture(app, open, layers, area, plate)?;
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
         sheet["copies"].as_array().map(|a| a.iter().filter_map(rect_of).map(|r| egui_rect(&r)).collect()).unwrap_or_default();
@@ -1003,23 +1028,58 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// The art of `area` as it prints (only the layers that print); kept until the document, the layers or the area change.
-fn art_texture(app: &mut VectorcraftApp, open: &mut Open, layers: PrintLayers, area: DRect) -> Option<egui::TextureHandle> {
+/// The art of `area` as it prints ([`art_image`]); kept until the document, the layers, the area or the plate change.
+fn art_texture(
+    app: &mut VectorcraftApp,
+    open: &mut Open,
+    layers: PrintLayers,
+    area: DRect,
+    plate: Option<(PrintSettings, &str)>,
+) -> Option<egui::TextureHandle> {
     let st = app.session.active()?;
-    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32);
+    // A plate also changes with the output and color settings it is separated with.
+    let separated = match &plate {
+        Some((set, ink)) => Some(serde_json::to_string(&(ink, &set.output, &set.color)).ok()?),
+        None => None,
+    };
+    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated);
     if let Some((k, tex)) = &open.art
         && *k == key
     {
         return Some(tex.clone());
     }
-    // The artboards' background colors print behind the art.
-    let mut doc = st.doc.with_artboard_fills(0..st.doc.artboards.len()).unwrap_or_else(|| (*st.doc).clone());
-    vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
-    let image = graphics::region_image(&doc, area, ART_PX as u32);
+    let image = art_image(&st.doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)));
     let ctx = app.ui_ctx.clone()?;
     let tex = ctx.load_texture("print-preview-art", image, egui::TextureOptions::LINEAR);
     open.art = Some((key, tex.clone()));
     Some(tex)
+}
+
+/// The picture of `area` of `doc` as a sheet prints it: the layers that print, with the artboards' background colors
+/// behind them. With `plate` (the job's settings and an ink), the picture is that ink's plate, in the gray of its
+/// coverage.
+pub(super) fn art_image(
+    doc: &vectorcraft_doc::Document,
+    layers: PrintLayers,
+    area: DRect,
+    plate: Option<(&PrintSettings, &str)>,
+) -> egui::ColorImage {
+    let mut doc = doc.with_artboard_fills(0..doc.artboards.len()).unwrap_or_else(|| doc.clone());
+    vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
+    if let Some((set, ink)) = plate {
+        // Printing renders raster effects before applying print settings and separating inks.
+        doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
+        doc = vectorcraft_pdf::plate_document(&doc, set, ink);
+    }
+    graphics::region_image_overprints(&doc, area, ART_PX as u32, plate.is_some())
+}
+
+/// The ink of the plate the open dialog's preview picture shows; none for composite art.
+#[cfg(test)]
+pub(super) fn shown_plate(app: &VectorcraftApp) -> Option<String> {
+    let (key, _) = app.print_dialog.open.as_ref()?.art.as_ref()?;
+    let separated: Value = serde_json::from_str(key.5.as_ref()?).ok()?;
+    separated[0].as_str().map(str::to_string)
 }
 
 // ---------- sections ----------
@@ -1037,10 +1097,9 @@ fn note(key: &str, text: &'static str) -> Param {
     Param::read_only_text(key, "", text).full_width()
 }
 
-/// A length in points, shown in the document's unit.
-fn length(key: &str, label: &'static str) -> Param {
-    // PLAN: the shown unit is the document's general unit; the framework's env supplies it once `Param::length` is written (wg.W21).
-    Param::number(key, label, 0.0, 1.0, 2).length(LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0))
+/// A length stored in points and shown in `units` (the document's General unit).
+fn length(key: &str, label: &'static str, units: LengthUnits) -> Param {
+    Param::number(key, label, 0.0, 1.0, 2).length(units)
 }
 
 /// The ids of the scalings that tile (`tiles`), or that don't.
@@ -1068,8 +1127,8 @@ fn shown(key: &'static str, label: &'static str) -> Param {
     Param::custom(key, "", move |ui, fields, _| SelectableText::new(label, fields.text(key).unwrap_or_default()).multiline().show(ui))
 }
 
-/// The sections of the dialog, with the rows of each.
-fn sections(lists: &Lists) -> Vec<PrintSection> {
+/// The sections of the dialog, with the rows of each; its lengths show in `units`.
+fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
     let tiles = scaling_ids(true);
     let flat = scaling_ids(false);
     let separations = OutputMode::Separations.id();
@@ -1094,8 +1153,8 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         flag("skipBlank", tl!("Skip Blank Artboards")).enabled_when_in("artboards", [PrintArtboards::All.id(), PrintArtboards::Range.id()]),
         Param::section(tl!("Media")),
         Param::new("media", tl!("Size:"), ParamKind::choice(media.into_iter().map(|(i, l)| (i, l.into())).collect(), None)),
-        length("width", tl!("Width:")).enabled_when("media", "custom"),
-        length("height", tl!("Height:")).enabled_when("media", "custom"),
+        length("width", tl!("Width:"), units).enabled_when("media", "custom"),
+        length("height", tl!("Height:"), units).enabled_when("media", "custom"),
         Param::section(tl!("Orientation")),
         flag("autoRotate", tl!("Auto-Rotate (turn the paper to each artboard)")),
         pick::<Orientation>("orientation", tl!("Orientation:")).enabled_when("autoRotate", false),
@@ -1114,11 +1173,11 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
             out.response
         })
         .enabled_when_in("scaling", flat.clone()),
-        length("placement.x", "X:").enabled_when_in("scaling", flat.clone()),
-        length("placement.y", "Y:").enabled_when_in("scaling", flat.clone()),
+        length("placement.x", "X:", units).enabled_when_in("scaling", flat.clone()),
+        length("placement.y", "Y:", units).enabled_when_in("scaling", flat.clone()),
         flag(PLACED, tl!("The Print Tiling tool placed the pages (uncheck to place them with the placement again)")).visible_when(PLACED, true),
-        length("tileOrigin.x", "X:").visible_when(PLACED, true),
-        length("tileOrigin.y", "Y:").visible_when(PLACED, true),
+        length("tileOrigin.x", "X:", units).visible_when(PLACED, true),
+        length("tileOrigin.y", "Y:", units).visible_when(PLACED, true),
         pick::<PrintScaling>("scaling", tl!("Scaling:")),
         Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
             let mut parts = [Mixed::Same(fields.number("scale.width")), Mixed::Same(fields.number("scale.height"))];
@@ -1164,13 +1223,13 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
             Ok(())
         })
         .enabled_when_in("scaling", scaling_on),
-        length("overlap", tl!("Overlap:")).enabled_when_in("scaling", tiles.clone()),
+        length("overlap", tl!("Overlap:"), units).enabled_when_in("scaling", tiles.clone()),
         Param::new("tileRange", tl!("Tile Range:"), ParamKind::text("")).enabled_when_in("scaling", tiles.clone()),
         note("tilesNote", tl!("Tiles are numbered across, then down; leave the range empty for every tile.")).visible_when_in("scaling", tiles),
-        flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat),
-        length("gutter", tl!("Gutter:")).enabled_when("copiesPerSheet", true),
+        flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat.iter().copied()),
+        length("gutter", tl!("Gutter:"), units).enabled_when_in("scaling", flat).enabled_when("copiesPerSheet", true),
     ];
-    let marks = marks_and_bleed();
+    let marks = marks_and_bleed(units);
     let output = vec![
         pick::<OutputMode>("output.mode", tl!("Mode:")),
         pick::<Emulsion>("output.emulsion", tl!("Emulsion:")),
@@ -1194,7 +1253,7 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         std::iter::once((String::new(), tl!(SAME_AS_SOURCE).into())).chain(lists.profiles.iter().map(|p| (p.clone(), p.clone().into()))).collect();
     let intents = Intent::ALL
         .iter()
-        .map(|i| (serde_json::to_value(i).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), tl!(i.label()).into()))
+        .map(|i| (serde_json::to_value(i).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), intent_label(*i).into()))
         .collect();
     let color = vec![
         Param::new("color.profile", tl!("Printer profile:"), ParamKind::choice(profiles, None)),
@@ -1209,7 +1268,7 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         .collect();
     let advanced = vec![
         Param::section(tl!("Printer")),
-        length("margin", tl!("Unprintable margin:")),
+        length("margin", tl!("Unprintable margin:"), units),
         note("marginNote", tl!("The edge of the paper the printer can't reach: the art goes inside it, and the preview shows it dashed.")),
         flag("advanced.printAsBitmap", tl!("Print as Bitmap")).enabled_when_in("output.mode", composite.clone()),
         Param::number("advanced.bitmapResolution", tl!("Resolution:"), 0.0, 1.0, 0)
@@ -1242,8 +1301,8 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         .collect()
 }
 
-/// The Marks and Bleed rows: no link between the bleed sides.
-fn marks_and_bleed() -> Vec<Param> {
+/// The Marks and Bleed rows, their lengths shown in `units`: no link between the bleed sides.
+fn marks_and_bleed(units: LengthUnits) -> Vec<Param> {
     // PLAN: the marks' option rows follow the Save PDF dialog's `marks_and_bleeds` (export-w17 deletes it): the kinds, the weights and the bleed.
     let weights: Vec<(String, _)> = [0.125, 0.25, 0.5, 0.75, 1.0].iter().map(|w| (w.to_string(), format!("{w} pt").into())).collect();
     vec![
@@ -1254,13 +1313,13 @@ fn marks_and_bleed() -> Vec<Param> {
         flag("marks.pageInfo", tl!("Page Information")),
         pick::<vectorcraft_pdf::MarkKind>("marks.kind", tl!("Printer's Marks Type:")),
         Param::new("marks.weight", tl!("Trim Mark Weight:"), ParamKind::choice(weights, None)),
-        length("marks.offset", tl!("Offset:")),
+        length("marks.offset", tl!("Offset:"), units),
         Param::section(tl!("Bleeds")),
         flag("bleed.useDocument", tl!("Use document bleed settings")),
-        length("bleed.top", tl!("Top:")).enabled_when("bleed.useDocument", false),
-        length("bleed.bottom", tl!("Bottom:")).enabled_when("bleed.useDocument", false),
-        length("bleed.left", tl!("Left:")).enabled_when("bleed.useDocument", false),
-        length("bleed.right", tl!("Right:")).enabled_when("bleed.useDocument", false),
+        length("bleed.top", tl!("Top:"), units).enabled_when("bleed.useDocument", false),
+        length("bleed.bottom", tl!("Bottom:"), units).enabled_when("bleed.useDocument", false),
+        length("bleed.left", tl!("Left:"), units).enabled_when("bleed.useDocument", false),
+        length("bleed.right", tl!("Right:"), units).enabled_when("bleed.useDocument", false),
     ]
 }
 
@@ -1412,11 +1471,11 @@ pub(super) fn option_label(option: &str) -> String {
     std::iter::once(SECTIONS.get(section).copied().unwrap_or_default().to_string()).chain(keys).collect::<Vec<_>>().join(" › ")
 }
 
-/// Changed options (`{option, value}`) with their choices as the dialog names them
-/// (`tileFull` → "Tile Full Pages").
+/// Changed options (`{option, value}`) with their choices as the dialog names them, in the UI
+/// language (`tileFull` → "Tile Full Pages").
 pub(super) fn labelled(changed: &mut [Value]) {
     fn label<T: Choice>(id: &str) -> Option<&'static str> {
-        T::IDS.iter().position(|i| *i == id).and_then(|i| T::LABELS.get(i)).copied()
+        T::IDS.iter().position(|i| *i == id).and_then(|i| T::LABELS.get(i)).map(|l| tl!(*l))
     }
     for c in changed {
         let Some(id) = c["value"].as_str() else { continue };
@@ -1433,7 +1492,7 @@ pub(super) fn labelled(changed: &mut [Value]) {
             "output.image" => label::<PrintImage>(id),
             "graphics.fonts" => label::<FontDownload>(id),
             "advanced.overprints" => label::<PrintOverprints>(id),
-            "color.intent" => serde_json::from_value::<Intent>(c["value"].clone()).ok().map(|i| i.label()),
+            "color.intent" => serde_json::from_value::<Intent>(c["value"].clone()).ok().map(intent_label),
             _ => None,
         };
         if let Some(l) = named {
@@ -1483,4 +1542,42 @@ fn summary_texts(pv: &Result<Value, String>, settings: &Value, has_doc: bool) ->
         Err(_) => String::new(),
     };
     [pages, options, warnings]
+}
+
+#[cfg(test)]
+mod plate_cache_tests {
+    use super::*;
+    use crate::Services;
+    use vectorcraft_engine::Session;
+
+    #[test]
+    fn plate_texture_cache_tracks_ink_settings_and_composite_and_handles_missing_state() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let area = DRect::new(0.0, 0.0, 100.0, 100.0);
+        let mut set = PrintSettings::default();
+        set.output.mode = OutputMode::Separations;
+        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).unwrap().id();
+        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).unwrap().id();
+        assert_eq!(cyan, same, "an unchanged plate reuses its texture");
+        let magenta = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        assert_ne!(cyan, magenta, "changing ink redraws the plate");
+        set.color.preserve_numbers = !set.color.preserve_numbers;
+        let color = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        assert_ne!(magenta, color, "changing color settings redraws the plate");
+        set.output.overprint_black = true;
+        let output = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        assert_ne!(color, output, "changing output settings redraws the plate");
+        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None).unwrap().id();
+        assert_ne!(output, composite, "composite art cannot reuse a plate");
+        app.ui_ctx = None;
+        assert!(
+            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).is_none(),
+            "no context cannot upload a new plate"
+        );
+        app.session = Session::new();
+        assert!(art_texture(&mut app, &mut open, set.print_layers, area, None).is_none(), "no document cannot reuse stale art");
+    }
 }

@@ -11,7 +11,11 @@
 //! carries it as the image's opacity mask ([`has_mask`]). A DeviceN image of process plates only
 //! keeps them the same way, as a CMYK image ([`process_devicen`]). An image of one ink (a
 //! Separation, or a DeviceN of one colorant) keeps it: its tints are read as a grayscale image
-//! ([`tint_gray`]) that the ink colorizes. Every other image is read as RGB by the interpreter.
+//! ([`tint_gray`]) that the ink colorizes. A gray or RGB JPEG is kept as it is ([`plain_jpeg`]),
+//! an ICC-based one carrying its color space's profile, and its mask, if any, becomes its opacity
+//! mask. A decoded DeviceGray image ([`device_gray`]) is read by the
+//! interpreter and kept as a grayscale image while its levels stay neutral ([`neutral_levels`]).
+//! Every other image is read as RGB by the interpreter.
 
 use craft::pdf::syntax::object::stream::{ImageColorSpace, ImageDecodeParams};
 use craft::pdf::syntax::object::{Array, Dict, Name, Stream};
@@ -27,6 +31,13 @@ pub(crate) const UNREAD: &str = "CMYK images whose samples couldn't be read in C
 
 /// The Decode array of a JPEG kept as it is.
 const INVERTED: [(f32, f32); 4] = [(1.0, 0.0); 4];
+
+/// Do the decoded samples of an image of `n` pixels, `components` a pixel at `bpc` bits, fit in
+/// [`vectorcraft_doc::MAX_RASTER_ALLOC`]? Checked before the samples are decoded.
+fn samples_fit(n: u64, components: usize, bpc: u8) -> bool {
+    let per_pixel = components as u64 * u64::from(bpc).div_ceil(8);
+    n.checked_mul(per_pixel).is_some_and(|bytes| bytes <= vectorcraft_doc::MAX_RASTER_ALLOC)
+}
 
 /// `key`, or its inline-image abbreviation `short` when `d` doesn't have it.
 fn key<'k>(d: &Dict<'_>, key: &'k [u8], short: &'k [u8]) -> &'k [u8] {
@@ -62,12 +73,84 @@ fn icc_profile(d: &Dict<'_>) -> Option<Vec<u8>> {
 
 /// The four-component CMYK profile stream `s` holds, when an image can be tagged with it.
 fn cmyk_profile(s: &Stream<'_>) -> Option<Vec<u8>> {
-    if s.dict().get::<u8>(b"N") != Some(4) {
+    profile_of(s, 4, *b"CMYK")
+}
+
+/// The profile of `n` components and color space `space` that stream `s` holds, when an image
+/// can be tagged with it ([`valid_icc`], at most [`MAX_ICC`] bytes).
+fn profile_of(s: &Stream<'_>, n: u8, space: [u8; 4]) -> Option<Vec<u8>> {
+    if s.dict().get::<u8>(b"N") != Some(n) {
         return None;
     }
     // One byte over the limit, so a longer profile reads as too long rather than cut short.
     let icc = s.decoded_within(MAX_ICC + 1).ok()?;
-    valid_icc(&icc, *b"CMYK").then(|| icc.into_owned())
+    valid_icc(&icc, space).then(|| icc.into_owned())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_JPEG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The JPEG image `st` holds, kept as it is, when its samples are the gray or RGB colors it
+/// paints: one `DCTDecode` filter, no Decode array, no `ColorTransform` decode parameter, no soft
+/// mask with `Matte`, and a color space of DeviceGray, DeviceRGB, or `ICCBased` with one or three
+/// components and a gray or RGB profile an image can be tagged with, whose component count the
+/// JPEG's frame has. An ICC-based image's JPEG carries the space's profile in place of its own.
+/// DeviceGray and DeviceRGB images retain their embedded JPEG profile, with or without a mask.
+/// Export applies `SourceProfiles` to both: Keep retains supported, valid profiles, Remove strips profile
+/// segments, and Untag omits the profile from the PDF color space while preserving JPEG segments.
+/// `None` for any other image, CalGray and CalRGB ones included, which the interpreter decodes
+/// with their calibration. The caller adds its mask, if any ([`has_mask`]).
+pub(crate) fn plain_jpeg(st: &Stream<'_>) -> Option<ImageBlob> {
+    #[cfg(test)]
+    TEST_JPEG_READS.update(|n| n + 1);
+    let d = st.dict();
+    if !matches!(st.filters().as_slice(), [Filter::DctDecode]) || d.contains_key(key(d, b"Decode", b"D")) {
+        return None;
+    }
+    // A soft mask with Matte holds colors premultiplied by its matte color, which only the
+    // decoded image undoes.
+    if d.get::<Stream<'_>>(b"SMask").is_some_and(|m| m.dict().contains_key(b"Matte")) {
+        return None;
+    }
+    // A ColorTransform parameter says how the samples are coded, which a JPEG file on its own
+    // doesn't say the same way, so only the decoder applies it.
+    let parms = key(d, b"DecodeParms", b"DP");
+    if d.get::<Array<'_>>(parms).is_some() || d.get::<Dict<'_>>(parms).is_some_and(|p| p.contains_key(b"ColorTransform")) {
+        return None;
+    }
+    let cs = key(d, b"ColorSpace", b"CS");
+    let (n, icc) = if let Some(name) = d.get::<Name<'_>>(cs) {
+        match name.as_ref() {
+            b"DeviceGray" | b"G" => (1, None),
+            b"DeviceRGB" | b"RGB" => (3, None),
+            _ => return None,
+        }
+    } else {
+        let a = d.get::<Array<'_>>(cs)?;
+        let mut it = a.flex_iter();
+        match it.next::<Name<'_>>()?.as_ref() {
+            b"ICCBased" => {
+                let s = it.next::<Stream<'_>>()?;
+                match s.dict().get::<u8>(b"N")? {
+                    1 => (1, Some(profile_of(&s, 1, *b"GRAY")?)),
+                    3 => (3, Some(profile_of(&s, 3, *b"RGB ")?)),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    };
+    let raw = st.raw_data();
+    if jpeg_components(&raw) != Some(n) {
+        return None;
+    }
+    let bytes = match icc {
+        Some(icc) => jpeg_with_icc(&raw, &icc)?,
+        None => raw.into_owned(),
+    };
+    Some(ImageBlob::new("image/jpeg", bytes))
 }
 
 /// The CMYK profile of the catalog's PDF/X output intent (`/S /GTS_PDFX` with a four-component
@@ -85,6 +168,22 @@ const MAX_INTENTS: usize = 16;
 /// Is the image's color space DeviceCMYK (or its inline abbreviation)?
 fn device_cmyk(d: &Dict<'_>) -> bool {
     d.get::<Name<'_>>(key(d, b"ColorSpace", b"CS")).is_some_and(|n| matches!(n.as_ref(), b"DeviceCMYK" | b"CMYK"))
+}
+
+/// Is the image's color space DeviceGray (or its inline abbreviation)?
+pub(crate) fn device_gray(st: &Stream<'_>) -> bool {
+    let d = st.dict();
+    d.get::<Name<'_>>(key(d, b"ColorSpace", b"CS")).is_some_and(|n| matches!(n.as_ref(), b"DeviceGray" | b"G"))
+}
+
+/// The gray levels of RGB samples `rgb` when every pixel is a neutral gray (red, green and blue
+/// equal); `None` at the first pixel that is not, and when `rgb` ends with an incomplete pixel.
+pub(crate) fn neutral_levels(rgb: &[u8]) -> Option<Vec<u8>> {
+    let (px, rest) = rgb.as_chunks::<3>();
+    if !rest.is_empty() {
+        return None;
+    }
+    px.iter().map(|&[r, g, b]| (r == g && g == b).then_some(r)).collect()
 }
 
 /// Each component's Decode range (`[0 1]` each when the array is missing or malformed).
@@ -135,7 +234,7 @@ pub(crate) fn cmyk(st: &Stream<'_>, width: u32, height: u32, intent: Option<&[u8
         return Err(UNREAD);
     }
     let n = width as u64 * height as u64;
-    if n == 0 || n > MAX_CMYK_PIXELS {
+    if n == 0 || n > MAX_CMYK_PIXELS || !samples_fit(n, 4, bpc) {
         return Err(UNREAD);
     }
     let size = usize::from(bpc / 8);
@@ -198,10 +297,10 @@ fn process_devicen(st: &Stream<'_>, width: u32, height: u32) -> Result<Option<Im
         return Err(UNREAD);
     }
     let n = u64::from(width) * u64::from(height);
-    if n == 0 || n > MAX_CMYK_PIXELS {
+    let comps = plates.len();
+    if n == 0 || n > MAX_CMYK_PIXELS || !samples_fit(n, comps, bpc) {
         return Err(UNREAD);
     }
-    let comps = plates.len();
     let ranges: Vec<(f32, f32)> = match d.get::<Array<'_>>(key(d, b"Decode", b"D")).map(|a| a.iter::<f32>().collect::<Vec<_>>()) {
         Some(v) if v.len() == 2 * comps && v.iter().all(|x| x.is_finite()) => v.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect(),
         _ => vec![(0.0, 1.0); comps],
@@ -294,4 +393,30 @@ pub(crate) fn tint_gray(st: &Stream<'_>, width: u32, height: u32) -> Result<Vec<
 pub(crate) fn has_mask(st: &Stream<'_>) -> bool {
     let d = st.dict();
     d.contains_key(b"SMask") || d.contains_key(b"Mask") || d.get::<u8>(b"SMaskInData").is_some_and(|v| v != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{neutral_levels, samples_fit};
+    use vectorcraft_doc::MAX_RASTER_ALLOC;
+    use vectorcraft_doc::cmyk::MAX_CMYK_PIXELS;
+
+    /// Every 8-bit CMYK image within the CMYK pixel limit is decoded; 16-bit samples and DeviceN
+    /// colorants past the allocation allowance are not.
+    #[test]
+    fn samples_past_the_allocation_allowance_are_not_decoded() {
+        assert!(samples_fit(MAX_CMYK_PIXELS, 4, 8));
+        assert!(!samples_fit(MAX_CMYK_PIXELS, 4, 16), "16-bit samples take twice as much");
+        assert!(samples_fit(MAX_RASTER_ALLOC / 64, 32, 16), "32 colorants of 2 bytes");
+        assert!(!samples_fit(MAX_RASTER_ALLOC / 64 + 1, 32, 16));
+        assert!(!samples_fit(u64::MAX, 4, 8), "an overflowing size");
+    }
+
+    #[test]
+    fn neutral_levels_take_gray_pixels_only() {
+        assert_eq!(neutral_levels(&[0, 0, 0, 128, 128, 128]), Some(vec![0, 128]));
+        assert_eq!(neutral_levels(&[0, 0, 0, 128, 127, 128]), None, "a tinted pixel");
+        assert_eq!(neutral_levels(&[42, 42, 42, 255]), None, "an incomplete pixel");
+        assert_eq!(neutral_levels(&[]), Some(vec![]));
+    }
 }

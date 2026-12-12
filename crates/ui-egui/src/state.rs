@@ -536,6 +536,14 @@ pub struct UiState {
     pub strips_hidden_with: std::collections::BTreeMap<String, Vec<String>>,
     /// The saved workspaces, the current one and the changes made in each since it was saved.
     pub workspaces: crate::workspaces::Workspaces,
+    /// Identity of the current workspace opening in this window. Replaced on transitions,
+    /// including New Workspace; held dialogs detect leaving and returning between frames.
+    #[serde(skip)]
+    pub(crate) workspace_transition: std::sync::Arc<()>,
+    /// The units the current workspace uses in place of Preferences ▸ Units (Window ▸ Workspace ▸
+    /// Workspace Options…); the session reads them ([`crate::workspaces::sync_units`]).
+    #[serde(skip_serializing_if = "vectorcraft_engine::units::UnitOverrides::is_empty")]
+    pub workspace_units: vectorcraft_engine::units::UnitOverrides,
     /// The panel fields of files from before the shared dock: read once to build
     /// [`Self::dock_workspace`] ([`crate::layout_migration::migrate_ui`]), never written.
     #[serde(flatten)]
@@ -756,6 +764,11 @@ pub struct UiState {
     /// The Replace Font request behind the status bar's warning ([`ReplaceFontWarning`]). Not saved.
     #[serde(skip)]
     pub replace_font_warning: Option<ReplaceFontWarning>,
+    /// The last Use Profile Defaults warning or error and its [`Self::status_sets`] value. A successful retry clears
+    /// the message if the status bar still shows it.
+    /// Not saved.
+    #[serde(skip)]
+    pub profile_defaults_warning: Option<(String, u64)>,
     /// The warning a live control's last preview put in the status bar ([`crate::panels::live_run`]):
     /// the command previewed, [`Self::status_sets`] after the warning was shown, and its text. A later
     /// preview of the same command without a warning clears it while the status line still holds it.
@@ -846,6 +859,9 @@ pub struct UiState {
     /// Recording in progress: (set index, action name, journal length when recording started).
     #[serde(skip)]
     pub recording: Option<(usize, String, usize)>,
+    /// The identity assigned to the most recently started recording.
+    #[serde(skip)]
+    pub recording_id: u64,
     /// The name of the action the recording in progress records into, the one New Action made or
     /// the one selected when Begin Recording started it: Stop gives it the recorded steps. None
     /// when Stop adds a new action, as after Begin Recording with no action selected.
@@ -1333,8 +1349,9 @@ pub struct CustomToolbar {
     #[serde(default, skip_serializing)]
     pub floating: Vec<FloatingFlyout>,
     /// Its command buttons, after its tools: Command Palette result ids (a command's id, or
-    /// `plugin:`, `effect:` or `panel:` and an id). A command that is gone, such as an uninstalled
-    /// plug-in's, is kept and shows as unavailable until it comes back.
+    /// `plugin:`, `effect:` or `panel:` and an id) and ids of menu bar items
+    /// (`custom_toolbars::items`). A command that is gone, such as an uninstalled plug-in's, is kept
+    /// and shows as unavailable until it comes back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
     /// The labels given to its command buttons with Rename Button…, keyed by the command's id. A
@@ -1520,6 +1537,8 @@ impl Default for UiState {
             tools_last_used: Default::default(),
             strips_hidden_with: Default::default(),
             workspaces: Default::default(),
+            workspace_transition: Default::default(),
+            workspace_units: Default::default(),
             legacy: LegacyDock::default(),
             open_panel: None,
             transient_panel: None,
@@ -1584,6 +1603,7 @@ impl Default for UiState {
             script_print_failure_notes: Vec::new(),
             script_print_receipt: None,
             replace_font_warning: None,
+            profile_defaults_warning: None,
             live_warning: None,
             last_find: None,
             find_action: None,
@@ -1607,6 +1627,7 @@ impl Default for UiState {
             actions_panel: Default::default(),
             script_console_selection: Selection::default(),
             recording: None,
+            recording_id: 0,
             recording_into: None,
             recording_at: None,
             recording_base: None,

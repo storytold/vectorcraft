@@ -23,6 +23,9 @@ const MAX_NEST: u32 = 8;
 const MAX_TILES: usize = 250_000;
 /// Most pixels along a side of a gradient's image (its colours are smooth).
 const MAX_GRADIENT_PX: f64 = 512.0;
+/// Most pixels of gradient images written in all (about 256 MB of RGBA). One gradient's image is
+/// at most [`MAX_GRADIENT_PX`] a side, but the images of every gradient are held until the walk ends.
+const MAX_GRADIENT_PIXELS: usize = 64_000_000;
 /// Opacity at or above this is written as opaque.
 const OPAQUE: f32 = 0.998;
 
@@ -35,6 +38,7 @@ const DISTORTED_IMAGES: &str = "images changed by Perspective Distort or Free Di
 const FLAT_GRADIENTS: &str = "gradients are written as one colour, the average of their stops";
 const FLAT_PATTERNS: &str = "pattern fills are written as one colour";
 const TOO_MANY_TILES: &str = "pattern fills past 250,000 tiles in all are written as one colour";
+const TOO_MANY_GRADIENT_PIXELS: &str = "gradients past 64,000,000 pixels in all are written as one color";
 const TEXT_OUTLINES: &str = "type is written as outlines: it can't be searched, selected or read aloud as text";
 const PATTERN_TILES: &str = "pattern fills are written as their tiles, one shape each";
 const PATTERN_SHAPES: &str = "pattern fills are written as their tiles, one shape for each part of the tile";
@@ -138,6 +142,8 @@ pub(crate) struct Scene<'a> {
     nest: u32,
     /// Pattern tiles left to write ([`MAX_TILES`]).
     tiles_left: usize,
+    /// Pixels of gradient images left to write ([`MAX_GRADIENT_PIXELS`]).
+    gradient_px_left: usize,
     /// Pattern tiles being written that may be merged: their parts aren't left out off the page,
     /// so each tile draws the same parts (the fill's clip still trims them).
     whole_tiles: bool,
@@ -160,9 +166,17 @@ impl<'a> Scene<'a> {
             opacity: 1.0,
             nest: 0,
             tiles_left: MAX_TILES,
+            gradient_px_left: MAX_GRADIENT_PIXELS,
             whole_tiles: false,
             crop: None,
         }
+    }
+
+    /// The scene with `px` pixels of gradient images to write in place of [`MAX_GRADIENT_PIXELS`].
+    #[cfg(test)]
+    pub fn with_gradient_pixels(mut self, px: usize) -> Self {
+        self.gradient_px_left = px;
+        self
     }
 
     /// The operations (clipped to the region when the format clips) and the warnings.
@@ -331,7 +345,7 @@ impl<'a> Scene<'a> {
             self.warn(MASKS);
         }
         let raster = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| raster(i.effects())) {
+        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::draws_effects(n, i) && raster(i.effects())) {
             self.warn(RASTER_FX);
         }
     }
@@ -367,7 +381,12 @@ impl<'a> Scene<'a> {
     fn fill(&mut self, bp: &BezPath, rule: FillRule, paint: &Paint, opacity: f32, bounds: Rect) {
         match paint {
             Paint::None => {}
-            Paint::Gradient(g) if self.clips => self.gradient(bp, rule, g, opacity, bounds),
+            Paint::Gradient(g) if self.clips => {
+                if !self.gradient(bp, rule, g, opacity, bounds) {
+                    self.warn(TOO_MANY_GRADIENT_PIXELS);
+                    self.flat_fill(bp, rule, paint, opacity);
+                }
+            }
             Paint::Pattern { pattern, xf } if self.clips && self.nest < MAX_NEST && self.tiles_left > 0 && self.doc.pattern(pattern).is_some() => {
                 let area = bp.bounding_box().intersect(self.region);
                 let tiles = self.doc.pattern(pattern).map(|def| def.instances_in(*xf, area)).unwrap_or_default();
@@ -386,7 +405,7 @@ impl<'a> Scene<'a> {
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
                 let mut chunks = Vec::new();
-                let (whole, left) = (self.whole_tiles, self.tiles_left);
+                let (whole, left, gradient_px, warned) = (self.whole_tiles, self.tiles_left, self.gradient_px_left, self.warnings.len());
                 self.whole_tiles = per_tile.is_some();
                 for (i, t) in tiles.iter().enumerate() {
                     if per_tile.is_some_and(|k| k > 0 && i % k == 0) {
@@ -401,8 +420,11 @@ impl<'a> Scene<'a> {
                     if let Some(&first) = chunks.first() {
                         self.ops.truncate(first);
                     }
-                    // Patterns inside the tiles take from the budget once.
+                    // Patterns and gradients inside the tiles take from their budgets once, and
+                    // only the second pass reports what it wrote.
                     self.tiles_left = left;
+                    self.gradient_px_left = gradient_px;
+                    self.warnings.truncate(warned);
                     tiles.iter().for_each(|t| self.node(t, true));
                 }
                 self.nest -= 1;
@@ -445,18 +467,25 @@ impl<'a> Scene<'a> {
     }
 
     /// A gradient fill: an image of its colours over the shape's box, clipped to the shape,
-    /// sampled at the document's raster effects resolution.
-    fn gradient(&mut self, bp: &BezPath, rule: FillRule, g: &GradientPaint, opacity: f32, bounds: Rect) {
+    /// sampled at the document's raster effects resolution. `false` (nothing written) once the
+    /// gradients' images would pass [`MAX_GRADIENT_PIXELS`] in all; from then on every gradient is.
+    fn gradient(&mut self, bp: &BezPath, rule: FillRule, g: &GradientPaint, opacity: f32, bounds: Rect) -> bool {
         let area = bp.bounding_box().intersect(self.region);
         let long = area.width().max(area.height());
         if !(long > 1e-9 && long.is_finite()) {
-            return;
+            return true;
         }
         let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_GRADIENT_PX / long);
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
         let (cols, rows) = (along(area.width()), along(area.height()));
+        let px = usize::from(cols) * usize::from(rows);
+        if px > self.gradient_px_left {
+            self.gradient_px_left = 0;
+            return false;
+        }
+        self.gradient_px_left -= px;
         let pixels: Vec<u8> = if g.gradient.kind == GradientKind::Freeform {
-            let Some(b) = painted_box(bounds) else { return };
+            let Some(b) = painted_box(bounds) else { return true };
             let field = g.freeform_on(b).model_field(spread_scale(b));
             field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
         } else {
@@ -480,6 +509,7 @@ impl<'a> Scene<'a> {
         self.ops.push(Op::Clip { path: bp.clone(), rule });
         self.ops.push(Op::Image { image: Arc::new(image), xf, opacity: (self.opacity * opacity).clamp(0.0, 1.0) });
         self.ops.push(Op::Unclip);
+        true
     }
 
     fn stroke(&mut self, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect) {
@@ -546,8 +576,13 @@ impl<'a> Scene<'a> {
     /// has none or can't be decoded.
     fn decoded(&mut self, im: &ImageObject) -> Option<Arc<Image>> {
         let key = im.key.as_str();
-        if let Some(i) = self.images.get(key) {
-            return i.clone();
+        if let Some(i) = self.images.get(key).cloned() {
+            // Warnings can be cut back after an image was decoded (a pattern's tiles written
+            // again), so a cached failure reports itself again.
+            if i.is_none() {
+                self.warn(UNDECODED);
+            }
+            return i;
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
         let img = blob

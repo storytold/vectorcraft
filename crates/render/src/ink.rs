@@ -3,23 +3,26 @@
 //! In a CMYK document blend modes and opacity composite inks, not screen colours: Multiply of cyan
 //! over magenta prints both inks (blue, C100 M100 through the CMYK profile), where screen RGB would
 //! give the product of the two display colours. The renderer composites additive values, so a CMYK
-//! document that shows transparency is drawn twice, once per ink plane
+//! document is drawn twice, once per ink plane
 //! ([`vectorcraft_color::blend::cmyk_planes`]): every colour painted as its complemented C, M and
 //! Y ([`Ink::Cmy`]), then as its complemented K, a grey ([`Ink::K`]). Blend modes, opacity,
 //! groups, knockouts and effects composite the planes exactly as they composite RGB, which is CMYK
 //! blending. [`compose`] reads each pixel's inks back and shows them through the working CMYK
 //! profile (a cached 4-D lookup table). Opacity masks keep taking their luminance from screen
 //! colours; RGB colours and placed images are separated into the working CMYK space first.
+//! Rich Black adds a coverage pass for eligible vector black. Image pixels paint no eligibility,
+//! so identical inks from a placed image keep their profile color, including under transparency.
 //!
-//! RGB documents, and CMYK documents without transparency, draw screen colours ([`Ink::Display`]).
-//! A proof that preserves the colors' numbers draws each screen colour as the proof shows it
-//! ([`Ink::Proofed`]); a CMYK document that blends in CMYK keeps its ink planes, and [`compose`]
-//! shows their inks through the proof.
+//! A CMYK document is drawn by ink planes whether or not it shows transparency, so unrelated art
+//! cannot switch a color between screen rendering and ink composition. RGB documents, and CMYK documents
+//! in Outline view or Separations Preview, draw screen colours ([`Ink::Display`]). A proof that
+//! preserves the colors' numbers draws each screen colour as the proof shows it ([`Ink::Proofed`]);
+//! a CMYK document keeps its ink planes, and [`compose`] shows their inks through the proof.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use vectorcraft_color::blend::{cmyk_planes, planes_cmyk};
 use vectorcraft_color::cms::{self, Cms, CmykLut, ProofLut, lab};
@@ -45,6 +48,8 @@ pub(crate) enum Ink {
     K,
     /// Screen colours, with pure CMYK black as RGB black ([`RenderOptions::rich_black`]).
     RichBlack,
+    /// Complemented coverage of eligible vector black; images paint white with their alpha.
+    BlackCoverage,
     /// Source-color adjustment before the display/ink conversion. Float bits keep cache keys exact.
     Darkened(InkSpace, u32, bool),
     /// Screen colours as a proof that preserves the colors' numbers shows them
@@ -59,6 +64,8 @@ pub(crate) enum InkSpace {
     Cmy,
     K,
     RichBlack,
+    /// Complemented coverage of eligible vector black; images paint white with their alpha.
+    BlackCoverage,
     Proofed(u32),
 }
 
@@ -130,6 +137,7 @@ impl Ink {
             Self::Darkened(InkSpace::Cmy, _, _) => Self::Cmy,
             Self::Darkened(InkSpace::K, _, _) => Self::K,
             Self::Darkened(InkSpace::RichBlack, _, _) => Self::RichBlack,
+            Self::Darkened(InkSpace::BlackCoverage, _, _) => Self::BlackCoverage,
             Self::Darkened(InkSpace::Proofed(n), _, _) => Self::Proofed(n),
             other => other,
         }
@@ -140,6 +148,7 @@ impl Ink {
             Self::Cmy => 1,
             Self::K => 2,
             Self::RichBlack => 3,
+            Self::BlackCoverage => 4,
             _ => 0,
         }
     }
@@ -171,6 +180,7 @@ impl Ink {
             Self::Cmy => InkSpace::Cmy,
             Self::K => InkSpace::K,
             Self::RichBlack => InkSpace::RichBlack,
+            Self::BlackCoverage => InkSpace::BlackCoverage,
             Self::Proofed(n) => InkSpace::Proofed(n),
             _ => InkSpace::Display,
         };
@@ -226,6 +236,13 @@ impl Ink {
         }
         match (self, *c) {
             (Ink::RichBlack, Color::Cmyk { c, m, y, k }) if is_pure_black([c, m, y, k]) => [0.0; 3],
+            (Ink::BlackCoverage, _) => {
+                if is_pure_black(inks(c)) {
+                    [0.0; 3]
+                } else {
+                    [1.0; 3]
+                }
+            }
             (Ink::Display | Ink::RichBlack, _) => c.to_rgb(),
             (Ink::Proofed(n), _) => proofed_rgb(n, c),
             _ => self.plane(inks(c)),
@@ -255,6 +272,7 @@ impl Ink {
 
     pub(crate) fn fixed8(self, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
         match self.base() {
+            Ink::BlackCoverage => [255, 255, 255, a],
             Ink::Display | Ink::RichBlack | Ink::Proofed(_) => [r, g, b, a],
             _ => {
                 let lab = lab::srgb_to_lab([r, g, b].map(|v| v as f32 / 255.0));
@@ -279,29 +297,10 @@ fn is_pure_black([c, m, y, k]: [f32; 4]) -> bool {
 }
 
 impl Renderer {
-    /// Whether `doc` is drawn by ink planes: a CMYK document that shows transparency, unless drawn
-    /// in Outline view or Separations Preview (which paints plates).
-    pub(crate) fn blends_in_cmyk(&mut self, doc: &Document, opts: &RenderOptions) -> bool {
-        doc.color_mode == ColorMode::Cmyk
-            && !opts.outline
-            && opts.proof.as_ref().is_none_or(|p| p.separations.is_none())
-            && self.shows_transparency(doc)
-    }
-
-    /// Whether `doc`'s layers, symbol art or pattern art show transparency
-    /// ([`vectorcraft_doc::Node::shows_transparency`]). The answer is kept with that art (see
-    /// [`Self::transparency`]) and found again only when the document holds other art.
-    fn shows_transparency(&mut self, doc: &Document) -> bool {
-        let art = || doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
-        if let Some((held, shows)) = &self.transparency
-            && held.len() == art().count()
-            && held.iter().zip(art()).all(|(h, a)| std::ptr::eq(h.as_ptr(), Arc::as_ptr(a)))
-        {
-            return *shows;
-        }
-        let shows = art().any(|a| a.shows_transparency());
-        self.transparency = Some((art().map(Arc::downgrade).collect(), shows));
-        shows
+    /// Whether `doc` is drawn by ink planes: a CMYK document, with or without transparency, unless
+    /// drawn in Outline view or Separations Preview (which paints plates).
+    pub(crate) fn blends_in_cmyk(doc: &Document, opts: &RenderOptions) -> bool {
+        doc.color_mode == ColorMode::Cmyk && !opts.outline && opts.proof.as_ref().is_none_or(|p| p.separations.is_none())
     }
 }
 
@@ -425,30 +424,51 @@ fn proofed_lut(proof: &vectorcraft_color::cms::ProofSetup) -> Arc<InkLut> {
 /// [`compose`] puts at least this many pixels in each band but the last.
 const BAND_PIXELS: usize = 1 << 16;
 
+/// Proofs preserve their device's black instead of substituting vector black.
+pub(crate) fn needs_black_coverage(opts: &RenderOptions) -> bool {
+    opts.rich_black && crate::proof::preserving(opts).is_none()
+}
+
+/// The coverage pass paints complemented eligibility, with the same alpha and compositing as
+/// the artwork: black for vector paints with pure black ink, white for other paints and all image pixels.
+pub(crate) fn black_coverage(pixels: &[u8]) -> Vec<u8> {
+    pixels.as_chunks::<4>().0.iter().map(|p| p[3].saturating_sub(p[0])).collect()
+}
+
 /// The picture of a CMYK document from its ink planes (premultiplied RGBA8 drawn with
 /// [`Ink::Cmy`] and [`Ink::K`]): each pixel's inks shown through the working CMYK profile (pure
-/// black as RGB black with [`RenderOptions::rich_black`]). Where only the `background` of `opts`
+/// vector black as RGB black with [`RenderOptions::rich_black`]). Where only the `background` of `opts`
 /// shows it keeps its exact screen colour. The pixels are split into bands of one size (the last can
 /// be smaller): `threads` of them, or one per [`BAND_PIXELS`] pixels in the frame when that makes
 /// fewer, and at least one. This thread composes the first band, and a thread of its own composes
 /// each other band (this thread does when that one can't start). Returns the picture and the number
 /// of threads that composed it.
-pub(crate) fn compose(cmy: &[u8], k: &[u8], opts: &RenderOptions, threads: u16) -> (Vec<u8>, usize) {
+pub(crate) fn compose(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, threads: u16) -> (Vec<u8>, usize) {
     // With a proof that preserves the numbers, the inks show as the proof's device shows them,
     // and the background as it shows white paper.
     let lut = match crate::proof::preserving(opts) {
         Some(p) => proofed_lut(p),
         None => cached(&DISPLAY, InkLut::build).0,
     };
-    let bg = opts.background.map(|b| (Ink::Cmy.fixed8(b), Ink::K.fixed8(b), crate::proof::under_art(opts, b)));
+    // Match the premultiplied bytes written beneath an empty pixel on each plane.
+    let premultiplied = |rgba| {
+        let mut pixel = [0; 4];
+        crate::renderer::over_background(&mut pixel, rgba);
+        pixel
+    };
+    let bg = opts
+        .background
+        .map(|b| (premultiplied(Ink::Cmy.fixed8(b)), premultiplied(Ink::K.fixed8(b)), premultiplied(crate::proof::under_art(opts, b))));
     let mut out = vec![0; cmy.len().min(k.len()) / 4 * 4];
     let pixels = out.len() / 4;
     let bands = (pixels / BAND_PIXELS).clamp(1, usize::from(threads).max(1));
     // A proof shows its device's black, not Appearance of Black's rich black.
-    let rich_black = opts.rich_black && crate::proof::preserving(opts).is_none();
-    let band = |o: &mut [u8], p: &[u8], q: &[u8]| compose_band(o, p, q, &lut, bg, rich_black);
+    let rich_black = needs_black_coverage(opts);
+    let band = |o: &mut [u8], p: &[u8], q: &[u8], offset: usize| {
+        compose_band(o, p, q, &lut, bg, if rich_black { rich.get(offset..).unwrap_or_default() } else { &[] });
+    };
     if bands == 1 {
-        band(&mut out, cmy, k);
+        band(&mut out, cmy, k, 0);
         return (out, 1);
     }
     let size = pixels.div_ceil(bands).max(1) * 4;
@@ -458,20 +478,20 @@ pub(crate) fn compose(cmy: &[u8], k: &[u8], opts: &RenderOptions, threads: u16) 
         let first = parts.next();
         let mut used = 1;
         for (i, ((o, p), q)) in parts {
-            match std::thread::Builder::new().spawn_scoped(s, move || band(o, p, q)) {
+            match std::thread::Builder::new().spawn_scoped(s, move || band(o, p, q, i * size / 4)) {
                 Ok(_) => used += 1,
                 Err(_) => unstarted.push(i),
             }
         }
         if let Some((_, ((o, p), q))) = first {
-            band(o, p, q);
+            band(o, p, q, 0);
         }
         used
     });
     for at in unstarted.into_iter().map(|i| i * size) {
         let end = (at + size).min(out.len());
         if let (Some(o), Some(p), Some(q)) = (out.get_mut(at..end), cmy.get(at..end), k.get(at..end)) {
-            band(o, p, q);
+            band(o, p, q, at / 4);
         }
     }
     (out, used)
@@ -479,20 +499,22 @@ pub(crate) fn compose(cmy: &[u8], k: &[u8], opts: &RenderOptions, threads: u16) 
 
 /// [`compose`] for one band: the pixels of `cmy` and `k` into `out`. `bg` is the background as
 /// the [`Ink::Cmy`] and [`Ink::K`] planes paint it, and its screen color.
-fn compose_band(out: &mut [u8], cmy: &[u8], k: &[u8], lut: &InkLut, bg: Option<([u8; 4], [u8; 4], [u8; 4])>, rich_black: bool) {
+fn compose_band(out: &mut [u8], cmy: &[u8], k: &[u8], lut: &InkLut, bg: Option<([u8; 4], [u8; 4], [u8; 4])>, rich: &[u8]) {
     // Runs of one colour convert once.
-    let mut last: Option<([u8; 8], [u8; 4])> = None;
-    for ((o, p), q) in out.as_chunks_mut::<4>().0.iter_mut().zip(cmy.as_chunks::<4>().0).zip(k.as_chunks::<4>().0) {
-        let key = [p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]];
+    let mut last: Option<([u8; 9], [u8; 4])> = None;
+    for (i, ((o, p), q)) in out.as_chunks_mut::<4>().0.iter_mut().zip(cmy.as_chunks::<4>().0).zip(k.as_chunks::<4>().0).enumerate() {
+        let cover = rich.get(i).copied().unwrap_or(0);
+        let key = [p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3], cover];
         *o = match (&last, &bg) {
             _ if p[3] == 0 => [0; 4],
             (Some((k0, v)), _) if *k0 == key => *v,
-            (_, Some((bc, bk, b))) if p == bc && q == bk => *b,
+            (_, Some((bc, bk, b))) if cover == 0 && p == bc && q == bk => *b,
             _ => {
                 let un = |v: u8, a: u8| if a == 0 { 1.0 } else { (v as f32 / a as f32).min(1.0) };
                 let a = p[3];
                 let inks = planes_cmyk([un(p[0], a), un(p[1], a), un(p[2], a)], un(q[0], q[3]));
-                let rgb = if rich_black && is_pure_black(inks) { [0.0; 3] } else { lut.apply(inks) };
+                let rgb = lut.apply(inks);
+                let rgb = if is_pure_black(inks) && a > 0 { rgb.map(|v| v * (1.0 - f32::from(cover.min(a)) / f32::from(a))) } else { rgb };
                 let pm = |v: f32| (v.clamp(0.0, 1.0) * a as f32).round() as u8;
                 let v = [pm(rgb[0]), pm(rgb[1]), pm(rgb[2]), a];
                 last = Some((key, v));
@@ -540,6 +562,155 @@ fn inks_pixmap(inks: &Inks, lut: &InkLut) -> Option<Pixmap> {
 /// The working CMYK profile's display table (what CMYK images show through) and its generation.
 pub(crate) fn display_lut() -> (Arc<InkLut>, u64) {
     cached(&DISPLAY, InkLut::build)
+}
+
+/// An image's content key and the key of the CMYK profile it embeds
+/// ([`vectorcraft_doc::links::hash_bytes`] and length; none when it embeds none).
+type EmbeddedProfile = (Arc<str>, Option<Arc<str>>);
+
+/// What [`source_profile`] found in images, the newest last.
+static EMBEDDED: Mutex<Vec<EmbeddedProfile>> = Mutex::new(Vec::new());
+
+/// How many images [`EMBEDDED`] remembers.
+const KEPT_EMBEDDED: usize = 256;
+
+/// A source conversion retained by image keys, independently of table residency.
+/// Equality and hashing use its unique generation; the registry shares it for a profile and CMS.
+pub(crate) struct SourceProfile {
+    active: Arc<Cms>,
+    profile: Arc<str>,
+    own: Cms,
+    generation: u64,
+}
+
+impl std::fmt::Debug for SourceProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SourceProfile").field(&self.generation).finish()
+    }
+}
+
+impl PartialEq for SourceProfile {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation
+    }
+}
+impl Eq for SourceProfile {}
+impl std::hash::Hash for SourceProfile {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.generation, state);
+    }
+}
+
+/// Weak entries do not keep profiles alive after their image keys have gone.
+static SOURCES: Mutex<Vec<Weak<SourceProfile>>> = Mutex::new(Vec::new());
+/// Failed conversions are bounded too, and do not keep inactive color settings alive.
+#[derive(Default)]
+struct FailedSources(Vec<(Weak<Cms>, Arc<str>)>);
+
+impl FailedSources {
+    fn contains(&self, active: &Arc<Cms>, profile: &Arc<str>) -> bool {
+        let active = Arc::downgrade(active);
+        self.0.iter().any(|(c, p)| c.ptr_eq(&active) && p == profile)
+    }
+
+    fn insert(&mut self, active: &Arc<Cms>, profile: Arc<str>) {
+        self.0.retain(|(c, _)| c.strong_count() != 0);
+        if self.contains(active, &profile) {
+            return;
+        }
+        if self.0.len() >= KEPT_EMBEDDED {
+            self.0.remove(0);
+        }
+        self.0.push((Arc::downgrade(active), profile));
+    }
+}
+
+static FAILED_SOURCES: Mutex<FailedSources> = Mutex::new(FailedSources(Vec::new()));
+
+#[cfg(test)]
+thread_local! {
+    static SOURCE_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Only the most recent sampled tables are retained; keys retain the conversion, not the table.
+static SOURCE: Mutex<Vec<(u64, Arc<InkLut>)>> = Mutex::new(Vec::new());
+
+impl SourceProfile {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn table(&self) -> Arc<InkLut> {
+        let find = |kept: &[(u64, Arc<InkLut>)]| kept.iter().find(|(g, _)| *g == self.generation).map(|(_, t)| t.clone());
+        if let Some(t) = find(&SOURCE.lock().unwrap_or_else(|e| e.into_inner())) {
+            return t;
+        }
+        let made = Arc::new(InkLut::build(&self.own));
+        let mut kept = SOURCE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = find(&kept) {
+            return t;
+        }
+        if kept.len() >= KEPT_TABLES {
+            kept.remove(0);
+        }
+        kept.push((self.generation, made.clone()));
+        made
+    }
+}
+
+/// Select the embedded conversion once per profile and active CMS. Image keys keep its identity
+/// alive across table evictions. Merely looking up retained pixels does not sample a table.
+/// Missing or unusable profiles use the working conversion instead.
+pub(crate) fn source_profile(blob: &ImageBlob, content: &Arc<str>) -> Option<Arc<SourceProfile>> {
+    let known = EMBEDDED.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(c, _)| c == content).map(|(_, p)| p.clone());
+    let (profile, icc) = match known {
+        Some(profile) => (profile?, None),
+        None => {
+            // Read outside the lock.
+            let icc = blob.cmyk_icc_profile();
+            let profile: Option<Arc<str>> = icc.as_ref().map(|b| format!("{}:{}", vectorcraft_doc::links::hash_bytes(b), b.len()).into());
+            let mut kept = EMBEDDED.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.len() >= KEPT_EMBEDDED {
+                kept.remove(0);
+            }
+            kept.push((content.clone(), profile.clone()));
+            drop(kept);
+            (profile?, icc)
+        }
+    };
+    let active = cms::active();
+    let find = |kept: &[Weak<SourceProfile>]| kept.iter().filter_map(Weak::upgrade).find(|s| Arc::ptr_eq(&s.active, &active) && s.profile == profile);
+    if let Some(s) = find(&SOURCES.lock().unwrap_or_else(|e| e.into_inner())) {
+        return Some(s);
+    }
+    if FAILED_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).contains(&active, &profile) {
+        return None;
+    }
+    // Parse outside the registry lock. Sampling is deferred until pixels need conversion.
+    let icc = icc.or_else(|| blob.cmyk_icc_profile())?;
+    #[cfg(test)]
+    SOURCE_VALIDATIONS.with(|count| count.set(count.get() + 1));
+    let own = match active.with_cmyk_icc(&icc) {
+        Ok(own) => own,
+        Err(_) => {
+            FAILED_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).insert(&active, profile);
+            return None;
+        }
+    };
+    let mut kept = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = find(&kept) {
+        return Some(s);
+    }
+    kept.retain(|s| s.strong_count() != 0);
+    let source = Arc::new(SourceProfile { active, profile, own, generation: GENERATION.fetch_add(1, Ordering::Relaxed) + 1 });
+    kept.push(Arc::downgrade(&source));
+    Some(source)
+}
+
+/// Recover the exact conversion retained by the key, even after its table was evicted or the
+/// active CMS changed. Working-profile images continue to use the working display table.
+fn shown_lut(key: &ImageKey) -> Arc<InkLut> {
+    key.source.as_ref().map_or_else(|| display_lut().0, |s| s.table())
 }
 
 /// The pixels of CMYK image `blob`: its inks shown through `lut`. `None` for other images.
@@ -602,7 +773,8 @@ fn darkened_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, amount: f32, blob:
     let display = matches!(base, Ink::Display | Ink::RichBlack | Ink::Proofed(_));
     let raw_cmyk = key_inks(key, blob).filter(|i| (i.width, i.height) == (u32::from(pm.width()), u32::from(pm.height())));
     let sep = (!display).then(separation);
-    let shown = (display && raw_cmyk.is_some()).then(display_lut);
+    // Through the table the pixels were shown with: the image's own profile's, or the working one.
+    let shown = (display && raw_cmyk.is_some()).then(|| shown_lut(key));
     let mut out = Pixmap::new(pm.width(), pm.height());
     for (i, (o, p)) in out.data_mut().iter_mut().zip(pm.data()).enumerate() {
         if p.a == 0 {
@@ -616,7 +788,7 @@ fn darkened_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, amount: f32, blob:
             inks[3] = (inks[3] + amount).min(1.0);
             if base == Ink::RichBlack && is_pure_black(inks) {
                 [0.0; 3]
-            } else if let Some((lut, _)) = &shown {
+            } else if let Some(lut) = &shown {
                 lut.apply(inks)
             } else {
                 base.plane(inks)
@@ -635,6 +807,22 @@ fn darkened_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, amount: f32, blob:
 /// Image pixels `pm` (cached as `key`, from `blob` when it is a document's image as it is) as
 /// painted with `ink`, cached with the images, and their key.
 pub(crate) fn ink_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, blob: Option<&ImageBlob>, touch: bool) -> (ImageKey, Arc<Pixmap>) {
+    if ink.base() == Ink::BlackCoverage {
+        let want = ink_key(key, ink);
+        let hit = {
+            let mut store = images::store();
+            if touch { store.get(&want) } else { store.peek(&want) }
+        };
+        if let Some(pixels) = hit {
+            return (want, pixels);
+        }
+        let mut pixels = Pixmap::new(pm.width(), pm.height());
+        for (out, source) in pixels.data_mut().iter_mut().zip(pm.data()) {
+            *out = PremulRgba8 { r: source.a, g: source.a, b: source.a, a: source.a };
+        }
+        let pixels = images::store().insert(want.clone(), Arc::new(pixels));
+        return (want, pixels);
+    }
     if let Some(amount) = ink.darkness() {
         return darkened_image(key, pm, ink, amount, blob, touch);
     }
@@ -686,6 +874,250 @@ pub(crate) fn ink_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, blob: Option
 mod tests {
     use super::*;
 
+    fn tagged_image(icc: Option<&[u8]>) -> Result<ImageBlob, String> {
+        use crate::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+        let data = [0, 255, 0, 0].repeat(16 * 16);
+        let image = Image { width: 16, height: 16, data: &data, photometric: Photometric::Separated, samples: 4, bits: 8, alpha: false };
+        let bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc })?;
+        Ok(ImageBlob::new("image/tiff", bytes))
+    }
+
+    #[test]
+    fn embedded_profile_eviction_keeps_pixels_and_mips() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        cms::with_active(active, || {
+            let mut icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec();
+            let mut retained = Vec::new();
+            // Distinct profile IDs, identical transforms. More profiles than the table cache holds.
+            for id in 0..=KEPT_TABLES {
+                icc[84] = id as u8;
+                let blob = tagged_image(Some(&icc)).unwrap();
+                let (key, pm) = crate::blobs::blob_pixmap_with(&blob, true, false).unwrap();
+                let (mip, half) = crate::blobs::image_mip(key.clone(), pm.clone(), craft_geom::Affine::scale(4.0));
+                assert!(mip.mip > 0);
+                retained.push((blob, key, pm, mip, half));
+            }
+            assert_eq!(retained.len(), KEPT_TABLES + 1);
+            for (blob, key, pm, mip, half) in &retained {
+                SOURCE.lock().unwrap().retain(|(g, _)| *g != key.luts.0);
+                let again = crate::blobs::blob_key_with(blob, true).0;
+                assert_eq!(&again, key, "table eviction must not change pixel identity");
+                assert!(Arc::ptr_eq(&crate::blobs::lookup(&again, false).unwrap(), pm));
+                let again_mip = ImageKey { mip: mip.mip, ..again };
+                assert!(Arc::ptr_eq(&crate::blobs::lookup(&again_mip, false).unwrap(), half));
+                assert_ne!(crate::blobs::blob_key_with(blob, false).0, *key);
+                assert!(!SOURCE.lock().unwrap().iter().any(|(g, _)| *g == key.luts.0), "key lookup must not rebuild an evicted table");
+                let mut doc = Document::new(16.0, 16.0);
+                doc.images.insert("img".into(), blob.clone());
+                let image = vectorcraft_doc::ImageObject {
+                    key: "img".into(),
+                    width: 16,
+                    height: 16,
+                    xf: craft_geom::Affine::IDENTITY,
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                let mut node = vectorcraft_doc::Node::new(doc.alloc_id(), vectorcraft_doc::NodeKind::Image(Box::new(image)));
+                node.extras_mut().embedded_profile = true;
+                doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+                let opts = RenderOptions { image_mips: true, ..Default::default() };
+                let expected = Renderer::new().render(&doc, 4, 4, craft_geom::Affine::scale(0.25), &opts).pixels;
+                let kept = RenderOptions { kept_images_only: true, ..opts };
+                let drawn = Renderer::new().render(&doc, 4, 4, craft_geom::Affine::scale(0.25), &kept).pixels;
+                assert_eq!(drawn, expected, "retained mips must draw instead of pending boxes");
+                assert!(!SOURCE.lock().unwrap().iter().any(|(g, _)| *g == key.luts.0), "retained rendering must not resample the table");
+            }
+            let (blob, key, _, _, _) = &retained[0];
+            let changed = Arc::new(Cms::new(&cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() }).unwrap());
+            cms::with_active(changed, || assert_ne!(crate::blobs::blob_key_with(blob, true).0, *key));
+        });
+    }
+
+    #[test]
+    fn embedded_profile_darkening_recovers_an_evicted_table() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        cms::with_active(active, || {
+            let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+            let blob = tagged_image(Some(&icc)).unwrap();
+            let (key, pm) = crate::blobs::blob_pixmap_with(&blob, true, false).unwrap();
+            // Deterministically evict this conversion between key selection and darkening.
+            SOURCE.lock().unwrap().retain(|(g, _)| *g != key.luts.0);
+            let changed = Arc::new(Cms::new(&cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() }).unwrap());
+            cms::with_active(changed, || {
+                let (_, dark) = ink_image(&key, &pm, Ink::Display.darkened(0.25), Some(&blob), false);
+                let want = cms::active().with_cmyk_icc(&icc).unwrap().cmyk_to_srgb([0.0, 1.0, 0.0, 0.25], false).map(q);
+                let got = dark.data()[0];
+                for (g, w) in [got.r, got.g, got.b].into_iter().zip(want) {
+                    assert!(g.abs_diff(w) <= 3, "embedded conversion lost: {g} vs {w}");
+                }
+                let (_, warm) = ink_image(&key, &pm, Ink::Display.darkened(0.25), Some(&blob), false);
+                assert!(Arc::ptr_eq(&dark, &warm));
+                let (working_key, working) = crate::blobs::blob_pixmap_with(&blob, false, false).unwrap();
+                let (_, working_dark) = ink_image(&working_key, &working, Ink::Display.darkened(0.25), Some(&blob), false);
+                assert_ne!(dark.data(), working_dark.data());
+            });
+        });
+    }
+
+    #[test]
+    fn embedded_profile_registry_shares_live_conversions_without_retaining_them() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        cms::with_active(active, || {
+            let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+            let blob = tagged_image(Some(&icc)).unwrap();
+            let content = images::blob_id(&blob).content;
+            let source = source_profile(&blob, &content).unwrap();
+            let duplicate_blob = tagged_image(Some(&icc)).unwrap();
+            let duplicate = source_profile(&duplicate_blob, &images::blob_id(&duplicate_blob).content).unwrap();
+            assert!(Arc::ptr_eq(&source, &duplicate));
+            let other_icc = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+            let other_blob = tagged_image(Some(&other_icc)).unwrap();
+            let other = source_profile(&other_blob, &images::blob_id(&other_blob).content).unwrap();
+            assert_ne!(source.generation, other.generation, "different profiles must not share conversion identity");
+            let magenta = [0.0, 1.0, 0.0, 0.0];
+            assert_ne!(source.own.cmyk_to_srgb(magenta, false), other.own.cmyk_to_srgb(magenta, false));
+            let generation = source.generation;
+            let weak = Arc::downgrade(&source);
+            let _table = source.table();
+            drop(duplicate);
+            drop(source);
+            assert!(weak.upgrade().is_none(), "neither registry nor sampled tables retain conversions");
+            let recreated = source_profile(&blob, &content).unwrap();
+            assert_ne!(recreated.generation, generation, "an expired conversion cannot reuse unrelated pixel keys");
+        });
+    }
+
+    fn unusable_profile() -> Vec<u8> {
+        let mut broken = vec![0u8; 400];
+        broken[..4].copy_from_slice(&400u32.to_be_bytes());
+        broken[12..16].copy_from_slice(b"prtr");
+        broken[16..20].copy_from_slice(b"CMYK");
+        broken[20..24].copy_from_slice(b"Lab ");
+        broken[36..40].copy_from_slice(b"acsp");
+        broken
+    }
+
+    #[test]
+    fn embedded_profile_failure_skips_revalidation_for_cached_pixels() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        let blob = tagged_image(Some(&unusable_profile())).unwrap();
+        cms::with_active(active, || {
+            SOURCE_VALIDATIONS.with(|count| count.set(0));
+            let (key, pixels) = crate::blobs::blob_pixmap_with(&blob, true, false).unwrap();
+            assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 1);
+            for image in [&blob, &tagged_image(Some(&unusable_profile())).unwrap()] {
+                let again = crate::blobs::blob_key_with(image, true).0;
+                assert_eq!(again, key);
+                assert!(Arc::ptr_eq(&crate::blobs::lookup(&again, false).unwrap(), &pixels));
+            }
+            assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 1, "cached fallback pixels must not revalidate their failed profile");
+            let other = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+            cms::with_active(other, || {
+                assert!(crate::blobs::blob_key_with(&blob, true).0.source.is_none());
+            });
+            assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 2, "a different CMS must validate independently");
+            crate::blobs::blob_key_with(&blob, true);
+            assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 2, "returning to the original CMS must reuse its failure");
+            let mut different = unusable_profile();
+            different[84] = 1;
+            let different = tagged_image(Some(&different)).unwrap();
+            assert!(crate::blobs::blob_key_with(&different, true).0.source.is_none());
+            assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 3, "a different profile must validate independently");
+            crate::blobs::blob_key_with(&blob, true);
+            assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 3);
+        });
+    }
+
+    #[test]
+    fn embedded_profile_failures_are_bounded_and_release_settings() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        let weak = Arc::downgrade(&active);
+        let mut failed = FailedSources::default();
+        let first: Arc<str> = "first".into();
+        failed.insert(&active, first.clone());
+        for _ in 0..KEPT_EMBEDDED {
+            failed.insert(&active, first.clone());
+        }
+        assert_eq!(failed.0.len(), 1, "duplicate failures must not evict other profiles");
+        for i in 0..KEPT_EMBEDDED {
+            failed.insert(&active, i.to_string().into());
+        }
+        assert!(!failed.contains(&active, &first), "the oldest failure must be evicted");
+        assert!(failed.0.len() <= KEPT_EMBEDDED);
+        assert!(failed.contains(&active, &Arc::from((KEPT_EMBEDDED - 1).to_string())));
+        drop(active);
+        assert!(weak.upgrade().is_none(), "negative results must not retain color settings");
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        failed.insert(&active, first);
+        assert_eq!(failed.0.len(), 1, "expired settings must be pruned");
+    }
+
+    #[test]
+    fn embedded_profile_missing_or_unusable_uses_working_pixels() {
+        let broken = unusable_profile();
+        let malformed = tagged_image(Some(&broken)).unwrap();
+        assert_eq!(malformed.cmyk_icc_profile().as_deref(), Some(broken.as_slice()));
+        for icc in [None, Some(broken.as_slice())] {
+            let blob = tagged_image(icc).unwrap();
+            let (selected, pixels) = crate::blobs::blob_pixmap_with(&blob, true, false).unwrap();
+            let (working, expected) = crate::blobs::blob_pixmap_with(&blob, false, false).unwrap();
+            assert_eq!(selected, working);
+            assert!(selected.source.is_none());
+            assert!(Arc::ptr_eq(&pixels, &expected));
+        }
+    }
+
+    /// Equal plane values do not make eligible vector ink part of the screen background.
+    #[test]
+    fn background_shortcut_keeps_vector_black_coverage() {
+        let cmy = [255; 4];
+        let k = [0, 0, 0, 255];
+        let background = [40, 40, 40, 255];
+        let lut = InkLut::build(&cms::active());
+        let mut out = vec![0; 12];
+        compose_band(&mut out, &cmy.repeat(3), &k.repeat(3), &lut, Some((cmy, k, background)), &[0, 255, 0]);
+        assert_eq!(&out[..4], &background, "screen background stays exact");
+        assert_eq!(&out[4..8], &[0, 0, 0, 255], "vector ink still gets rich black");
+        assert_eq!(&out[8..], &background, "the next background pixel keeps its own source");
+    }
+
+    #[test]
+    fn image_black_eligibility_preserves_alpha_without_claiming_vector_coverage() {
+        let key = ImageKey {
+            content: Arc::from("image-black-eligibility"),
+            adjust: None,
+            grey: false,
+            tint: None,
+            ink: Ink::Display,
+            source: None,
+            luts: (0, 0),
+            plates: 0,
+            mip: 0,
+            tile: None,
+            stack: 0,
+        };
+        let source = Arc::new(Pixmap::from_parts(
+            vec![PremulRgba8 { r: 200, g: 80, b: 40, a: 255 }, PremulRgba8 { r: 100, g: 40, b: 20, a: 128 }, PremulRgba8 { r: 0, g: 0, b: 0, a: 0 }],
+            3,
+            1,
+        ));
+        for ink in [Ink::BlackCoverage, Ink::BlackCoverage.darkened(1.0)] {
+            let (cold_key, cold) = ink_image(&key, &source, ink, None, false);
+            let (warm_key, warm) = ink_image(&key, &source, ink, None, true);
+            assert_eq!(cold_key, warm_key);
+            assert!(Arc::ptr_eq(&cold, &warm), "cached eligibility is reused");
+            for (pixel, original) in cold.data().iter().zip(source.data()) {
+                assert_eq!(pixel.a, original.a, "image alpha survives");
+                assert_eq!([pixel.r, pixel.g, pixel.b], [original.a; 3], "an image never contributes eligible vector black");
+            }
+            let coverage = black_coverage(cold.data_as_u8_slice());
+            assert_eq!(coverage.len(), source.data().len(), "one coverage value per source pixel");
+            assert!(coverage.iter().all(|v| *v == 0));
+        }
+        assert_ne!(source.data()[0].r, source.data()[0].a, "the original pixels stay colored");
+    }
+
     #[test]
     fn darkness_image_cache_keeps_amount_and_coverage() {
         let key = ImageKey {
@@ -694,10 +1126,12 @@ mod tests {
             grey: false,
             tint: None,
             ink: Ink::Display,
+            source: None,
             luts: (0, 0),
             plates: 0,
             mip: 0,
             tile: None,
+            stack: 0,
         };
         let pm =
             Arc::new(Pixmap::from_parts(vec![PremulRgba8 { r: 204, g: 102, b: 51, a: 255 }, PremulRgba8 { r: 102, g: 51, b: 26, a: 128 }], 2, 1));
@@ -727,10 +1161,12 @@ mod tests {
             grey: false,
             tint: None,
             ink: Ink::Display,
+            source: None,
             luts: (0, 0),
             plates: 0,
             mip: 0,
             tile: None,
+            stack: 0,
         };
         let pm = Arc::new(Pixmap::from_parts(vec![PremulRgba8 { r: 204, g: 102, b: 51, a: 255 }], 1, 1));
         let (k, p) = ink_image(&key, &pm, dark, None, false);
@@ -741,6 +1177,7 @@ mod tests {
         let want = cms::active().proof_srgb([0.0; 3], &proof).map(|v| (v * 255.0).round() as i32);
         let px = shown.data()[0];
         let got = [px.r, px.g, px.b].map(i32::from);
+        // test-lint: allow all-unguarded both sides are three-element arrays
         assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 2), "{got:?} vs {want:?}");
     }
 

@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 // PLAN: crates/ui-egui/Cargo.toml needs craft-platform with its `clipboard` feature (hub-w1).
-use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor};
+use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, TryLaterRead};
 
 /// How many different command ids [`Beacon::recent_commands`] keeps.
 pub const RECENT_COMMANDS: usize = 8;
@@ -407,6 +407,11 @@ impl ClipboardBackend for Marked {
         self.0.read_later(mimes, limit)
     }
 
+    fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        let _mark = BEACON.activity(Activity::ClipboardRead);
+        self.0.try_read_later(mimes, limit)
+    }
+
     fn readable_any_time(&self) -> bool {
         self.0.readable_any_time()
     }
@@ -655,6 +660,10 @@ mod tests {
                 self.see();
                 Ok(None)
             }
+            fn try_read_later(&mut self, _: &[&str], _: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+                self.see();
+                Ok(Some(Box::new(|| Err(ClipboardError::Other("busy".into())))))
+            }
         }
         let seen = Seen::default();
         let mut m = Marked(Box::new(Probe(seen.clone())));
@@ -664,11 +673,15 @@ mod tests {
         let _ = m.read_files(0);
         let _ = m.has(&[]);
         let _ = m.read_later(&[], 0);
+        // The backend's own work comes back, and its error with it.
+        let work = m.try_read_later(&[], 0).ok().flatten().map(|work| work().is_err());
+        assert_eq!(work, Some(true), "the backend's work is passed on");
         assert_eq!(BEACON.sample().activity, Activity::None);
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
                 Activity::ClipboardWrite,
+                Activity::ClipboardRead,
                 Activity::ClipboardRead,
                 Activity::ClipboardRead,
                 Activity::ClipboardRead,

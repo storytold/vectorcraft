@@ -608,6 +608,7 @@ fn edit_original_opens_image_and_document_files_only() {
         "Art.SVG",
         "scan.dib",
         "photo.PDD",
+        "photo.JFIF",
         "run.exe",
         "run.bat",
         "photo.png.lnk",
@@ -623,7 +624,7 @@ fn edit_original_opens_image_and_document_files_only() {
     }
     let ok = |f: &str| super::links::openable_original(&dir.0.join(f).to_string_lossy()).is_ok();
     assert!(ok("photo.png") && ok("Art.SVG"));
-    assert!(ok("scan.dib") && ok("photo.PDD"), "BMP and Photoshop files by their other names");
+    assert!(ok("scan.dib") && ok("photo.PDD") && ok("photo.JFIF"), "BMP, Photoshop and JPEG files by their other names");
     // A format's id is not one of its extensions.
     for f in [
         "run.exe",
@@ -782,7 +783,7 @@ fn properties_shows_the_selected_image_and_its_link_actions() {
 
 #[test]
 fn replace_image_uses_browser_picker_bytes_and_fits_them_in_one_undo_step() {
-    use crate::tests::picks::{poll, scripted};
+    use crate::tests::picks::{poll, scripted_browser};
     use craft_geom::Rect;
     use vectorcraft_doc::{NodeId, NodeKind};
 
@@ -791,7 +792,7 @@ fn replace_image_uses_browser_picker_bytes_and_fits_them_in_one_undo_step() {
     let before = app.session.doc().unwrap().doc.clone();
     let undo = app.session.doc().unwrap().history.undo.len();
     let journal = app.session.journal.len();
-    let picker = scripted(&mut app);
+    let picker = scripted_browser(&mut app);
     let ctx = app.ui_ctx.clone().unwrap();
     let bytes = png(10, 20);
 
@@ -891,6 +892,107 @@ fn several_mixed_images_offer_embed_and_unembed() {
     };
     for (surface, h) in image_surfaces(app) {
         assert!(h.shows("Embed") && h.shows("Unembed…"), "{surface}");
+    }
+}
+
+/// A new document with a one-page PDF file `flyer.pdf` (in `dir`) placed linked, and the placed
+/// document's id.
+fn placed_pdf(dir: &Folder) -> (VectorcraftApp, u64) {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let path = dir.file("flyer.pdf", &pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 100 50 re f")], None));
+    let id = app.run("file.place", json!({"path": path, "at": [50, 50], "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    (app, id)
+}
+
+/// Whether object `id` is a placed document.
+fn is_placed_document(app: &VectorcraftApp, id: u64) -> bool {
+    let st = app.session.active().unwrap();
+    matches!(st.doc.node(vectorcraft_doc::NodeId(id)).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::PlacedDocument(_)))
+}
+
+/// With one placed PDF page selected, both surfaces show its file name with Embed and Edit
+/// Original; Embed turns it into editable art in one undo step, and the status names a linked
+/// file and says how to edit the clip group it is in.
+#[test]
+fn a_placed_document_offers_embed_and_edit_original() {
+    let dir = Folder::new("placed-document");
+    let app = || {
+        let (mut app, id) = placed_pdf(&dir);
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app
+    };
+    for (surface, mut h) in image_surfaces(app) {
+        let id = selected(&h.app())[0];
+        assert!(is_placed_document(&h.app(), id), "{surface}: placed as a linked document");
+        assert!(h.shows("flyer.pdf") && h.shows("Embed") && h.shows("Edit Original"), "{surface}");
+        let undo = h.app().session.doc().unwrap().history.undo.len();
+        h.click("Embed");
+        let mut app = h.app();
+        assert!(!is_placed_document(&app, id), "{surface}: the page is editable art");
+        assert!(app.ui.status.starts_with("Embedded 1 linked file; placed art is in a clip group"), "{surface}: {}", app.ui.status);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{surface}: in one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(is_placed_document(&app, id), "{surface}: one undo places it linked again");
+    }
+}
+
+#[test]
+fn placed_document_replace_is_available_only_with_desktop_paths() {
+    let dir = Folder::new("placed-document-replace-capability");
+    for browser in [false, true] {
+        for (surface, mut h) in image_surfaces(|| {
+            let (mut app, _) = placed_pdf(&dir);
+            if browser {
+                app.services.download = Some(Box::new(|_, _| Ok(())));
+                crate::tests::picks::scripted_browser(&mut app);
+            } else {
+                crate::tests::picks::scripted(&mut app);
+            }
+            app
+        }) {
+            assert!(h.shows("Embed"), "{surface}: embedding remains available");
+            if surface == "Control bar" {
+                h.click("flyer.pdf");
+            }
+            assert_eq!(h.shows("Replace…"), !browser, "{surface}: browser={browser}");
+        }
+    }
+}
+
+#[test]
+fn placed_document_page_details_use_the_current_language() {
+    let german = crate::i18n::Lang::from_code("de").unwrap();
+    let original = crate::i18n::current();
+    crate::i18n::set_current(german);
+    let (_, details) = crate::place::placed_summary(&json!({"fileName": "flyer.pdf", "format": "PDF", "page": 2}));
+    crate::i18n::set_current(original);
+    let page = crate::i18n::tr(german, "Page");
+    assert_ne!(page, "Page");
+    assert!(details.contains(page), "{details}");
+}
+
+/// With a placed document and a linked image selected, both surfaces offer Embed, which embeds
+/// both.
+#[test]
+fn embed_takes_a_placed_document_with_a_linked_image() {
+    let dir = Folder::new("placed-document-and-image");
+    let ids = RefCell::new(vec![]);
+    let app = || {
+        let (mut app, document) = placed_pdf(&dir);
+        let png = dir.file("linked.png", &png(30, 20));
+        let image = app.run("file.place", json!({"path": png, "at": [250, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [document, image]})).unwrap();
+        ids.borrow_mut().push((document, image));
+        app
+    };
+    for (n, (surface, mut h)) in image_surfaces(app).into_iter().enumerate() {
+        let (document, image) = ids.borrow()[n];
+        h.click("Embed");
+        let mut app = h.app();
+        assert!(!is_placed_document(&app, document), "{surface}: the placed document is embedded");
+        assert!(is_embedded(&mut app, image), "{surface}: the linked image is embedded");
     }
 }
 

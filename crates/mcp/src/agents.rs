@@ -1,7 +1,8 @@
-//! Agents in the open window: the CLI's side of the ArtCraft Launcher's switch.
+//! Agents in the open window: the CLI's side of the person's consent.
 //!
-//! While the launcher's *Settings › AI agents* switch names VectorCraft (behind the suite's `AI-MCP`
-//! flag), the desktop app serves its control channel on loopback and publishes where in its
+//! While agents may use VectorCraft (“Let AI agents use this window” in Preferences › AI
+//! Integrations, or with the suite's `AI-MCP` flag the launcher's *Settings › AI agents* switch
+//! naming VectorCraft; [`allowed_now`]), the desktop app serves its control channel on loopback and publishes where in its
 //! settings folder (`craft::automation::agents::AgentLink`, `vectorcraft_ui_egui::agents`). Plain
 //! `vectorcraft-cli mcp` reads that file on every tool call ([`LiveBackend`], over the shared
 //! `craft::automation::agents::Live`), so an MCP client's configuration holds no port and no token,
@@ -41,13 +42,14 @@ pub const APP_EXE: &str = "vectorcraft";
 /// The method the `agent_folders` tool calls: the folders this session's file commands may use.
 pub const FOLDERS_METHOD: &str = "agent.folders";
 /// What a tool that needs the window says in a session without one.
-pub const NEEDS_WINDOW: &str = "needs the open VectorCraft window: open VectorCraft with AI agents on (ArtCraft Launcher › Settings › AI agents) and run `vectorcraft-cli mcp` without --headless";
+pub const NEEDS_WINDOW: &str = "needs the open VectorCraft window: open VectorCraft, let agents use it (Let AI agents use this window in Preferences › AI Integrations, or with the suite's AI-MCP flag the ArtCraft Launcher's Settings › AI agents switch) and run `vectorcraft-cli mcp` without --headless or automation roots";
 
 /// Whether the person lets agents use VectorCraft now: with the suite's `AI-MCP` flag, the
-/// launcher's switch. VectorCraft had no agent consent of its own before the switch, so without
-/// the flag agents get a session without a window.
-pub fn allowed_now() -> bool {
-    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), false)
+/// launcher's switch; without it, VectorCraft's own consent, “Let AI agents use this window” in Preferences › AI
+/// Integrations (`connect_agents`, as the window reads it). Allow Agent Control off still refuses
+/// them either way.
+pub fn allowed_now(connect_agents: bool) -> bool {
+    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), connect_agents)
 }
 
 /// The automation roots for `folders`: what a session with these folders may open and save. A kind
@@ -230,6 +232,9 @@ type SharedHeadless = Rc<RefCell<Headless>>;
 /// Makes each new headless session (the CLI attaches the user's stores) from its automation roots.
 pub type HeadlessMaker = Box<dyn Fn(Option<Arc<AutomationRoots>>) -> Headless + Send + Sync>;
 
+/// Reads the agent settings and “Let AI agents use this window” saved in a settings folder, both from one read.
+pub type ReadAgents = fn(&Path) -> (AgentSettings, bool);
+
 /// What plain `vectorcraft-cli mcp` needs to find the window.
 pub struct LiveConfig {
     /// The app's settings folder: connection file, token file and agent settings.
@@ -244,8 +249,12 @@ pub struct LiveConfig {
     /// Starts the app; `None` when this install can't.
     pub launch: Option<shared::LaunchFn>,
     pub launch_timeout: Duration,
-    /// Whether agents may use the app now ([`allowed_now`]); tests replace it.
-    pub allowed: fn() -> bool,
+    /// Reads the agent settings and “Let AI agents use this window” (VectorCraft's own consent
+    /// without the `AI-MCP` flag) saved in the settings folder, both from one read, so a save in
+    /// between can't mix them; `None` reads the settings with `read_settings` and the consent as off.
+    pub read_agents: Option<ReadAgents>,
+    /// Whether agents may use the app now, given “Let AI agents use this window” ([`allowed_now`]); tests replace it.
+    pub allowed: fn(bool) -> bool,
     /// The default agent folder for an empty folder setting; tests replace it.
     pub default_folder: Option<PathBuf>,
     /// Makes each new headless session.
@@ -264,6 +273,7 @@ impl LiveConfig {
             write_root: None,
             launch: None,
             launch_timeout: shared::LAUNCH_TIMEOUT,
+            read_agents: None,
             allowed: allowed_now,
             default_folder: craft::control::agents::default_folder(APP_NAME),
             headless: Box::new(|roots| Headless::with_document().with_automation_roots(roots)),
@@ -283,14 +293,29 @@ pub struct LiveBackend {
 
 impl LiveBackend {
     pub fn new(cfg: LiveConfig) -> Self {
-        let LiveConfig { config_dir, read_settings, when_closed, read_roots, write_root, launch, launch_timeout, allowed, default_folder, headless } =
-            cfg;
+        let LiveConfig {
+            config_dir,
+            read_settings,
+            when_closed,
+            read_roots,
+            write_root,
+            launch,
+            launch_timeout,
+            read_agents,
+            allowed,
+            default_folder,
+            headless,
+        } = cfg;
         // The router's own decision on the last lookup (it asks for consent, then makes the
         // headless session, under one lock), so the session's file access follows that decision.
         let agents_in = Arc::new(AtomicBool::new(false));
         let decided = Arc::clone(&agents_in);
         let consent = move |dir: &Path| {
-            let consent = Consent::new(allowed(), read_settings(dir));
+            let (settings, connect_agents) = match read_agents {
+                Some(read) => read(dir),
+                None => (read_settings(dir), false),
+            };
+            let consent = Consent::new(allowed(connect_agents), settings);
             decided.store(consent.allowed && consent.settings.allow_agent_control, Ordering::SeqCst);
             consent
         };
@@ -351,7 +376,7 @@ impl Backend for LiveBackend {
     }
 
     fn describe(&self) -> String {
-        "the open VectorCraft window while AI agents may use it (ArtCraft Launcher › Settings › AI agents), otherwise a session without a window"
+        "the open VectorCraft window while AI agents may use it (Let AI agents use this window in Preferences › AI Integrations, or with the AI-MCP flag ArtCraft Launcher › Settings › AI agents), otherwise a session without a window"
             .into()
     }
 }

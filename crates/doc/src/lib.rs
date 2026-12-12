@@ -178,7 +178,7 @@ pub use guides::{GridPrefs, Guide, RulerMode};
 #[cfg(test)]
 use limits::MAX_NEXT_ID;
 pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
-pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit};
+pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
 pub use stored_art::{StoredPlace, StoredRoot};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
 
@@ -370,6 +370,11 @@ pub struct Document {
     /// Never saved.
     #[serde(skip)]
     pub retired_artboard_id: RetiredArtboardId,
+    /// When the document's type was last measured as a whole, in the fonts available then
+    /// ([`TypeMeasured`]). Copies of the document carry it, the undo history's included. Never
+    /// saved.
+    #[serde(skip)]
+    pub type_measured: TypeMeasured,
     /// The id of the artboard an imported file names as its active one (a `.ai` file's
     /// `CropAreaActive`): the document opens with that artboard active. A `.ai` save or export
     /// names it as the file's active artboard. `None`: the first. Native files do not keep it.
@@ -384,6 +389,11 @@ pub struct Document {
     /// is set, so documents without any pay nothing for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dimensions: bool,
+    /// The SVG this document was opened from gave its root `width` in points (`216pt`): while
+    /// the document is in Points, an SVG export without `units` writes its size in `pt`, not as
+    /// bare numbers a browser reads as pixels (#11605). Native files keep it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub svg_size_in_points: bool,
     /// Where each node is in the tree, for lookups by id ([`id_index`]): a cache, never saved.
     #[serde(skip)]
     index: id_index::IdIndex,

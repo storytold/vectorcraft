@@ -17,8 +17,22 @@ impl Renderer {
         let mut screen = bp.clone();
         screen.apply_affine(f.view);
         ctx.set_stroke(kurbo::Stroke::new(self.hairline));
-        ctx.set_paint(f.ink.fixed(rgba));
+        ctx.set_paint(f.editor_paint(rgba));
         ctx.stroke_path(&screen);
+    }
+
+    /// Path `bp` in Outline view: its black hairline, over its area filled black when it is a
+    /// glyph of live type ([`Self::outline_type`]).
+    pub(crate) fn outline_shape(&mut self, ctx: &mut RenderContext, f: &Frame, bp: &BezPath, rule: FillRule) {
+        if self.outline_type {
+            let mut screen = bp.clone();
+            screen.apply_affine(f.view);
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.set_paint(f.editor_paint([0, 0, 0, 255]));
+            ctx.set_fill_rule(fill_rule(rule));
+            ctx.fill_path(&screen);
+        }
+        self.hairline(ctx, f, bp, [0, 0, 0, 255]);
     }
 
     pub(super) fn draw_shape(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, rule: FillRule) {
@@ -29,7 +43,7 @@ impl Renderer {
             return self.draw_shape_fx(ctx, f, n, bp, rule);
         }
         if f.opts.outline {
-            self.hairline(ctx, f, bp, [0, 0, 0, 255]);
+            self.outline_shape(ctx, f, bp, rule);
             return;
         }
         // Bounds only matter to gradients and patterns (their geometry is relative to the object).
@@ -320,12 +334,12 @@ impl Renderer {
         if let Some((g, run)) = chars {
             let key = (self.stroke_owner(Arc::as_ptr(g) as usize), run, width.to_bits(), slot);
             if let Some((kept, outline)) = self.char_strokes.get(&key, self.stamp)
-                && Arc::ptr_eq(kept, g)
+                && std::ptr::eq(kept.as_ptr(), Arc::as_ptr(g))
             {
                 return Some(outline.clone());
             }
             let outline = expand();
-            self.char_strokes.insert(key, (g.clone(), outline.clone()), lru::path_bytes(&outline), self.stamp);
+            self.char_strokes.insert(key, (Arc::downgrade(g), outline.clone()), lru::path_bytes(&outline), self.stamp);
             return Some(outline);
         }
         let node = self.cur.clone().filter(|n| owns_stroke(n, st))?;

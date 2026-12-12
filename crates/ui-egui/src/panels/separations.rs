@@ -1,5 +1,5 @@
 //! Separations Preview panel: process plates C/M/Y/K plus spot plates with eye toggles (one visible
-//! plate renders as grayscale ink coverage; Alt-click an eye to show only that plate, and Alt-click
+//! plate renders in grayscale or in its ink color; Alt-click an eye to show only that plate, and Alt-click
 //! the eye of the plate shown alone to show every plate), and the
 //! colour-management controls behind Edit → Color Settings… / Assign Profile… and View → Proof
 //! Setup (working spaces, color management policies, intent, black-point compensation, proof
@@ -18,6 +18,7 @@ use craft::ui::contract::{
     ToggleColumn, TooltipSpec, clicked,
 };
 use craft::ui::display::Text;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize, ToggleCell};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
@@ -65,8 +66,8 @@ fn check(ui: &mut Ui, label: &'static str, on: bool, enabled: bool) -> Option<bo
     Checkbox::new(Bind::given(on)).label(label).enabled(enabled).id_salt(label).show(ui).value().copied()
 }
 
-/// A select named `name` (shown before it when `caption`) over `items` of `(value, shown name)`; the
-/// value the user chose this pass, not one only highlighted.
+/// A select named `name` over `items` of `(value, shown name)`, in a field labelled `name` when `caption`, so the
+/// select starts at its group's label column; the value the user chose this pass, not one only highlighted.
 fn pick<T: Clone + PartialEq + Send + Sync + 'static>(
     ui: &mut Ui,
     name: &str,
@@ -78,13 +79,15 @@ fn pick<T: Clone + PartialEq + Send + Sync + 'static>(
     let entries: Vec<Entry<T>> = items.into_iter().map(|(value, label)| Entry::new(value, label)).collect();
     let label = Label::from(name.to_owned());
     let mut picked = None;
-    Row::new().show(ui, |ui, _| {
-        if caption {
-            Text::new(label.clone()).show(ui);
-        }
+    let mut select = |ui: &mut Ui| {
         picked =
             Select::new(label.clone(), Bind::given(current.clone()), &entries).enabled(enabled).id_salt(name).show(ui).events.committed().cloned();
-    });
+    };
+    if caption {
+        Field::new(label.clone()).id_salt(("pick", name)).show(ui, |ui, _| select(ui));
+    } else {
+        Row::new().show(ui, |ui, _| select(ui));
+    }
     picked
 }
 
@@ -136,6 +139,9 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         Notice::new(Tone::Neutral, tl!("No document open.")).show(ui);
         return;
     };
+    if let Some(gray) = check(ui, tl!("Show Single Plates in Black"), !v.color_single_plate, on) {
+        act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray}));
+    }
     let plates = proof::plates(&doc);
     let visible = |n: &str| v.separations.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
     let mut rows = vec![PlateRow { shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
@@ -232,15 +238,21 @@ pub(crate) fn profile_entries(kind: ProfileKind, extra: Option<&str>) -> Vec<(St
 
 /// The Color Settings section's rows: the RGB and CMYK working spaces, intent, black point
 /// compensation, the RGB and CMYK color management policies, the Ask boxes of Profile Mismatches and
-/// Missing Profiles, Load Profile… and Gamut Check, and the profile the active document is assigned.
+/// Missing Profiles, Load Profile… and Gamut Check, and the profile the active document is assigned. The labelled
+/// menus share one label column, so they start at one x.
 fn settings_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
+    FieldGroup::new(tl!("Color Settings")).show(ui, |ui, _| settings_fields(app, ui));
+}
+
+/// The rows of [`settings_rows`].
+fn settings_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     let st = cms::working_settings();
     for (key, name, kind, current) in [("rgb", tl!("RGB:"), ProfileKind::Rgb, &st.rgb), ("cmyk", tl!("CMYK:"), ProfileKind::Cmyk, &st.cmyk)] {
         if let Some(n) = pick(ui, name, true, true, current.clone(), profile_entries(kind, None)) {
             act(app, "edit.colorSettings", json!({ key: n }));
         }
     }
-    let intents = Intent::ALL.iter().enumerate().map(|(i, x)| (i, x.label().to_string())).collect();
+    let intents = Intent::ALL.iter().enumerate().map(|(i, x)| (i, intent_label(*x).to_string())).collect();
     let current = Intent::ALL.iter().position(|i| i.id() == st.intent.id()).unwrap_or_default();
     if let Some(i) = pick(ui, tl!("Intent:"), true, true, current, intents)
         && let Some(intent) = Intent::ALL.get(i)
@@ -412,6 +424,16 @@ fn policy_label(p: Policy) -> &'static str {
     }
 }
 
+/// The name of rendering intent `i` in the UI language.
+pub(crate) fn intent_label(i: Intent) -> &'static str {
+    match i {
+        Intent::Perceptual => tl!("Perceptual"),
+        Intent::RelativeColorimetric => tl!("Relative Colorimetric"),
+        Intent::Saturation => tl!("Saturation"),
+        Intent::AbsoluteColorimetric => tl!("Absolute Colorimetric"),
+    }
+}
+
 /// The status bar's line after Gamut Check finds `n` colors outside the CMYK gamut.
 pub(crate) fn gamut_check_status(n: usize) -> String {
     if n == 0 {
@@ -555,6 +577,45 @@ mod tests {
         panel.secondary_click("Menu Test Ink (spot)");
         panel.click_menu_item("Show All Plates");
         assert_eq!(visible(), all);
+    }
+
+    /// The Intent menu shows the working intent's name in the interface language.
+    #[test]
+    fn intent_menu_names_the_intent_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        // The interface language is process-wide.
+        if !crate::testing::in_own_process("panels::separations::tests::intent_menu_names_the_intent_in_the_interface_language") {
+            return;
+        }
+        let intent = cms::working_settings().intent;
+        crate::i18n::set_current(crate::i18n::Lang::from_code("cs").expect("cs registered"));
+        let shown = intent_label(intent);
+        assert_ne!(shown, intent.label(), "the catalog names the intent");
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let panel = Panel::new(app, settings_rows);
+        let (czech, english) = (panel.shows_value(shown), panel.shows_value(intent.label()));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert!(czech && !english, "the menu shows {shown:?}");
+    }
+
+    /// The Color Settings menus share one label column: RGB, CMYK, Intent and the two policies start at one x whatever
+    /// the length of their own labels.
+    #[test]
+    fn color_settings_menus_start_at_one_left_edge() {
+        use craft::ui::contract::Role;
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let panel = Panel::new(app, settings_rows);
+        let lefts: Vec<(&str, f32)> = ["RGB:", "CMYK:", "Intent:", "RGB Policy:", "CMYK Policy:"]
+            .into_iter()
+            .map(|name| (name, panel.rect_role(name, Role::COMBO_BOX).left()))
+            .collect();
+        let (first, x) = lefts[0];
+        for (name, left) in &lefts {
+            assert!((left - x).abs() < 0.5, "{name} starts at x {left}, {first} at x {x}");
+        }
     }
 
     #[test]

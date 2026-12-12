@@ -1,7 +1,7 @@
 use craft::layers::ui::thumbs::{LayerThumb, LayerThumbKind}; // PLAN: assumed path of craft-layers' thumbnail key
 use craft::ui::primitives::textures::{LoadFailure, LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft_geom::PathData;
-use vectorcraft_doc::{NodeKind, TextKind};
+use vectorcraft_doc::{ColorMode, NodeKind, TextKind};
 
 use super::model::RowId; // PLAN: assumed document-panels-w7's `RowId::{Node(NodeId), Guide(usize), Spine(NodeId)}`
 use super::{Arc, Document, Node, NodeId};
@@ -47,16 +47,29 @@ pub(crate) fn retain_open(ctx: &egui::Context, uids: &[u64]) {
     link_thumbnails(ctx).retain(ctx, |key| uids.contains(&key.uid));
 }
 
-/// The version of `node`'s picture: the node's identity, since an unchanged node keeps its `Arc`
-/// allocation and an edited one gets another.
-fn node_revision(node: &Arc<Node>, request: &ThumbRequest) -> Revision {
-    Revision::of(&(Arc::as_ptr(node) as usize, request.side))
+/// The version of `node`'s picture in `doc`: the node's identity, since an unchanged node keeps its
+/// `Arc` allocation and an edited one gets another, the paper it is drawn on, and whether `doc` is a
+/// CMYK document, whose nodes are drawn through ink planes.
+fn node_revision(doc: &Document, node: &Arc<Node>, request: &ThumbRequest, paper: Option<[u8; 4]>) -> Revision {
+    Revision::of(&(Arc::as_ptr(node) as usize, request.side, paper, doc.color_mode == ColorMode::Cmyk))
+}
+
+/// White paper, which the Layers panel's thumbnails show art on, as the Symbols panel's do.
+const PAPER: [u8; 4] = [255, 255, 255, 255];
+
+/// What document `st`'s Layers panel thumbnails show art on: white paper, or nothing (`None`, so the
+/// panel's checkerboard shows through) while the canvas shows the transparency grid.
+pub(crate) fn layer_paper(st: &vectorcraft_engine::DocState) -> Option<[u8; 4]> {
+    (!crate::canvas::shows_transparency_grid(st)).then_some(PAPER)
 }
 
 /// Where the Layers panel's thumbnails come from: the rows of document `doc`.
 pub(crate) struct LayerThumbs<'a> {
     /// The document the rows are of.
     pub doc: &'a Arc<Document>,
+    /// The solid straight-alpha color under each thumbnail's art ([`layer_paper`]), or `None` for
+    /// transparent pixels.
+    pub paper: Option<[u8; 4]>,
 }
 
 // PLAN: the sheet's `tree` field is left out: `RowId` already says which rows have no picture (guides and spines).
@@ -75,14 +88,14 @@ impl LayerThumbs<'_> {
 
 impl ThumbSource<LayerThumb<RowId>> for LayerThumbs<'_> {
     fn revision(&self, key: &LayerThumb<RowId>, request: &ThumbRequest) -> Revision {
-        self.node(key).map_or_else(Revision::default, |n| node_revision(&n, request))
+        self.node(key).map_or_else(Revision::default, |n| node_revision(self.doc, &n, request, self.paper))
     }
 
     fn render(&self, key: &LayerThumb<RowId>, request: &ThumbRequest) -> ThumbRender {
         match self.node(key) {
             Some(n) => {
                 let light = light_row(&n, None, self.doc);
-                render(n, self.doc.clone(), request, light)
+                render(n, self.doc.clone(), request, light, self.paper)
             }
             None => ThumbRender::Blank,
         }
@@ -105,14 +118,14 @@ impl<'a, F: Fn(NodeId) -> Option<Arc<Node>>> NodeThumbs<'a, F> {
 
 impl<F: Fn(NodeId) -> Option<Arc<Node>>> ThumbSource<NodeThumb> for NodeThumbs<'_, F> {
     fn revision(&self, key: &NodeThumb, request: &ThumbRequest) -> Revision {
-        (self.lookup)(key.node).map_or_else(Revision::default, |n| node_revision(&n, request))
+        (self.lookup)(key.node).map_or_else(Revision::default, |n| node_revision(self.doc, &n, request, None))
     }
 
     fn render(&self, key: &NodeThumb, request: &ThumbRequest) -> ThumbRender {
         match (self.lookup)(key.node) {
             Some(n) => {
                 let light = light_row(&n, None, self.doc);
-                render(n, self.doc.clone(), request, light)
+                render(n, self.doc.clone(), request, light, None)
             }
             None => ThumbRender::Blank,
         }
@@ -120,14 +133,15 @@ impl<F: Fn(NodeId) -> Option<Arc<Node>>> ThumbSource<NodeThumb> for NodeThumbs<'
 }
 
 /// The thumbnail of `node` (of `doc`) for `request`: made here and now when `light`, else as a job
-/// for a lane that stops when cancelled. A node that draws nothing is `Blank`.
-pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest, light: bool) -> ThumbRender {
+/// for a lane that stops when cancelled, over solid color `paper` when given. A node that draws
+/// nothing is `Blank`.
+pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest, light: bool, paper: Option<[u8; 4]>) -> ThumbRender {
     let side = request.side;
     if light {
         thread_local! {
             static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
         }
-        return match RENDERER.with(|r| render_thumb(&mut r.borrow_mut(), &doc, &node, side)) {
+        return match RENDERER.with(|r| render_thumb(&mut r.borrow_mut(), &doc, &node, side, paper)) {
             Some(img) => ThumbRender::Ready(crate::canvas::color_image_owned(img)),
             None => ThumbRender::Blank,
         };
@@ -137,7 +151,7 @@ pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let img = render_thumb(&mut vectorcraft_render::Renderer::new(), &doc, &node, side);
+        let img = render_thumb(&mut vectorcraft_render::Renderer::new(), &doc, &node, side, paper);
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
@@ -308,9 +322,16 @@ fn light_row(n: &Node, quick: Option<bool>, doc: &Document) -> bool {
     }
 }
 
-/// The thumbnail of `n` (`px` pixels square) as `r` renders it, on the UI thread or a lane.
-fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, n: &Node, px: u32) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
-    r.render_node_thumbnail_words_with(doc, n, px, None, &thumb_options())
+/// The thumbnail of `n` (`px` pixels square, over solid color `paper` when given) as `r` renders
+/// it, on the UI thread or a lane.
+fn render_thumb(
+    r: &mut vectorcraft_render::Renderer,
+    doc: &Document,
+    n: &Node,
+    px: u32,
+    paper: Option<[u8; 4]>,
+) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
+    r.render_node_thumbnail_words_with(doc, n, px, paper, &thumb_options())
 }
 
 #[cfg(test)]
@@ -589,7 +610,7 @@ mod tests {
 
     /// `n` of `doc` as `render` answers for a 24-point cell, weighed as a row not drawn before.
     fn rendered(doc: &Arc<Document>, n: &Arc<Node>, request: &ThumbRequest) -> ThumbRender {
-        render(n.clone(), doc.clone(), request, light_row(n, None, doc))
+        render(n.clone(), doc.clone(), request, light_row(n, None, doc), None)
     }
 
     /// `render` gives a heavy node as a job, whose pixels are those `render_thumb` makes here.
@@ -597,7 +618,7 @@ mod tests {
         let request = ThumbRequest::for_cell(24.0, 1.0);
         let ThumbRender::Later(job) = rendered(doc, n, &request) else { panic!("a heavy node is made on a lane") };
         let Ok(LoadedPicture::Image(there)) = job(&Cancel::new()) else { panic!("the job draws the node") };
-        let here = render_thumb(&mut vectorcraft_render::Renderer::new(), doc, n, request.side).expect("this thread draws the node");
+        let here = render_thumb(&mut vectorcraft_render::Renderer::new(), doc, n, request.side, None).expect("this thread draws the node");
         let here = crate::canvas::color_image_owned(here);
         assert!(here.pixels.iter().any(|p| p.a() > 0), "the thumbnail shows the art");
         assert_eq!((there.size, &there.pixels), (here.size, &here.pixels), "the same pixels");
@@ -655,5 +676,47 @@ mod tests {
         crate::canvas::clear_handed_over();
         let Ok(LoadedPicture::Image(there)) = job(&Cancel::new()) else { panic!("the job draws the node") };
         crate::canvas::assert_handed_over(&there, "a thumbnail made on a lane");
+    }
+
+    /// A document put in CMYK draws its rows through ink planes: a row whose object is unchanged (a
+    /// Gray fill keeps its color) is drawn again, in the Layers and Links panels.
+    #[test]
+    fn rows_are_drawn_again_when_the_document_color_mode_changes() {
+        let request = ThumbRequest::for_cell(24.0, 1.0);
+        let (rgb, n) = doc_with(|id| rect(id.0));
+        let mut edited = (*rgb).clone();
+        edited.color_mode = ColorMode::Cmyk;
+        let cmyk = Arc::new(edited);
+        assert!(Arc::ptr_eq(&n, &node_arc(&cmyk, n.id).unwrap()), "the row's object is unchanged");
+        let row = LayerThumb::pixels(RowId::Node(n.id), craft::layers::ui::thumbs::ThumbContents::LayerBounds);
+        let layers = |doc: &Arc<Document>| LayerThumbs { doc, paper: None }.revision(&row, &request);
+        let link = |doc: &Arc<Document>| NodeThumbs::new(doc, |id| node_arc(doc, id)).revision(&NodeThumb { uid: 1, node: n.id }, &request);
+        assert_ne!(layers(&rgb), layers(&cmyk), "the Layers row");
+        assert_ne!(link(&rgb), link(&cmyk), "the Links row");
+    }
+
+    /// The thumbnail `source` makes at once for row `key`.
+    fn made_now(source: &LayerThumbs<'_>, key: &LayerThumb<RowId>, request: &ThumbRequest) -> egui::ColorImage {
+        let ThumbRender::Ready(img) = source.render(key, request) else { panic!("a small object's thumbnail is made at once") };
+        img
+    }
+
+    #[test]
+    fn layer_thumbnails_show_art_on_white_paper_unless_the_canvas_shows_the_transparency_grid() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 200, "height": 200})).unwrap();
+        // A thin black line down the middle: the thumbnail's corners are outside its art.
+        let (doc, n) = doc_with(|id| path(id.0, 3));
+        let key = LayerThumb::pixels(RowId::Node(n.id), craft::layers::ui::thumbs::ThumbContents::LayerBounds);
+        let request = ThumbRequest::for_cell(24.0, 1.0);
+        let hidden = LayerThumbs { doc: &doc, paper: layer_paper(app.session.active().unwrap()) };
+        let img = made_now(&hidden, &key, &request);
+        assert_eq!(img.pixels[0], egui::Color32::WHITE, "with the grid hidden, white paper fills the corner");
+        assert!(img.pixels.iter().any(|p| p.r() < 128), "and the line draws over it");
+        app.run("view.transparencyGrid", serde_json::json!({})).unwrap();
+        let shown = LayerThumbs { doc: &doc, paper: layer_paper(app.session.active().unwrap()) };
+        let img = made_now(&shown, &key, &request);
+        assert_eq!(img.pixels[0].a(), 0, "with the grid shown, the corner is transparent and the checkerboard shows through");
+        assert_ne!(hidden.revision(&key, &request), shown.revision(&key, &request), "showing the grid draws the thumbnails again");
     }
 }

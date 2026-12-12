@@ -276,6 +276,29 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
     );
 }
 
+/// With the framework's comfortable gaps between items on a line and between stacked rows, the panel's format rows
+/// and its Save As Preset name field stay inside the panel, and the name typed there saves the preset.
+#[test]
+fn save_as_preset_stays_in_the_panel_with_the_comfortable_gaps() {
+    use crate::tests::panel_harness::ROOM;
+    use craft::ui::contract::Role;
+    crate::theme::with_comfortable_gaps(|| {
+        let (mut app, _, [a, _]) = app(true);
+        app.run("assets.add", json!({"ids": [a]})).unwrap();
+        let mut p = panel(app);
+        apply_preset(&p, "Logo Package");
+        let applied = settings(&p);
+        run(&p, "ui.assetExport.savePresetAs", json!({}));
+        p.frame();
+        let name = p.rect_role("Name:", Role::TEXT_INPUT);
+        assert!(name.right() <= ROOM.x, "the name field {name:?} runs past the panel");
+        let format = p.rect_role("Format", Role::COMBO_BOX);
+        assert!(format.right() <= ROOM.x, "the first format row's Format {format:?} runs past the panel");
+        save_preset_as(&mut p, "Mine");
+        assert_eq!(saved_preset(&p, "Mine")["formats"], applied["formats"]);
+    });
+}
+
 #[test]
 fn the_panel_saves_mobile_preset_without_subfolders() {
     let (mut app, _, [a, _]) = app(true);
@@ -1170,7 +1193,28 @@ fn an_assets_tile_image_holds_the_rendered_words_without_a_copy() {
         crate::canvas::clear_handed_over();
         let image = thumb_image(&mut r, doc, &art, 40).expect("the squares draw");
         assert_eq!(image.size, [40, 40], "{what}: the tile's size");
-        assert!(image.pixels.iter().any(|p| p.a() > 0), "{what}: the tile shows the art");
+        // The fixture's squares are white, on the tile's white paper.
+        assert_eq!(image.pixels.iter().filter(|p| **p != egui::Color32::WHITE).count(), 0, "{what}: the tile shows the art on its paper");
         crate::canvas::assert_handed_over(&image, what);
     }
+}
+
+/// A translucent Gray object's tile in a CMYK document shows the color the page shows on white
+/// paper, and the paper around it stays white.
+#[test]
+fn a_cmyk_assets_tile_shows_translucent_art_as_the_page_does() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, Document, Node};
+    let mut doc = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(5.0, 5.0, 15.0, 15.0));
+    let mut n = Node::path(doc.alloc_id(), shape, Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0));
+    n.opacity = 0.5;
+    let (id, layer) = (n.id, doc.layers[0].id);
+    doc.insert(Some(layer), 0, n).unwrap();
+    let page = vectorcraft_render::Renderer::new().render_region(&doc, doc.artboards[0].rect, 1.0, true).pixel(10, 10);
+    let image = thumb_image(&mut vectorcraft_render::Renderer::new(), &doc, &[doc.node(id).unwrap()], 40).expect("the square draws");
+    let got = image.pixels[20 * 40 + 20].to_array();
+    let off = (0..4).map(|i| got[i].abs_diff(page[i])).max();
+    assert!(off <= Some(1), "{got:?} vs the page's {page:?}");
+    assert_eq!(image.pixels[0], egui::Color32::WHITE, "the paper around the art");
 }

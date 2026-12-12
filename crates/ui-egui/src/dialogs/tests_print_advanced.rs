@@ -38,3 +38,23 @@ fn advanced_options_label_and_save_with_the_document() {
     assert_eq!(saved["color"]["profile"], vectorcraft_color::cms::GENERIC_CMYK);
     assert_eq!(saved["tileOrigin"]["placed"], true);
 }
+
+/// The Summary names a changed rendering intent and other changed choices in the interface
+/// language.
+#[test]
+fn the_summary_names_changed_choices_in_the_interface_language() {
+    use crate::i18n::LangExt as _;
+    // The interface language is process-wide.
+    if !crate::testing::in_own_process("dialogs::tests_print_advanced::the_summary_names_changed_choices_in_the_interface_language") {
+        return;
+    }
+    let cs = crate::i18n::Lang::from_code("cs").expect("cs registered");
+    let mut changed = vec![json!({"option": "color.intent", "value": "perceptual"}), json!({"option": "scaling", "value": "tileFull"})];
+    crate::i18n::set_current(cs);
+    super::print::labelled(&mut changed);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    for (c, english) in changed.iter().zip(["Perceptual", "Tile Full Pages"]) {
+        assert_ne!(crate::i18n::tr(cs, english), english, "the catalog names {english:?}");
+        assert_eq!(c["value"], crate::i18n::tr(cs, english), "{c}");
+    }
+}

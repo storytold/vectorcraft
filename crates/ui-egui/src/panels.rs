@@ -68,10 +68,10 @@ use craft::keymap::CommandRef;
 use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
-use craft::ui::choice::{Radio, RadioGroup, SwatchSpacing, SwatchTable};
+use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchRows, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, PopupKind, Props as _, Show as _, ShowContainer as _,
-    Sizing, SpaceAction, Trigger,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, PopupKind, Props as _, Show as _, ShowCollection as _,
+    ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
@@ -182,15 +182,15 @@ pub(crate) fn corner_radius_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node)
 }
 
 /// The Corner select of a live rectangle whose corners share one radius field: the kind of all
-/// four corners, also while some of them are Direct-Selected, blank when they differ. It is one
-/// number cell wide, as the Corner Radius field above it is. A pick sets it on every corner of each
+/// four corners, also while some of them are Direct-Selected, blank when they differ. It is as
+/// wide as its widest kind, so each kind's name shows whole. A pick sets it on every corner of each
 /// selected live rectangle ([`set_rectangle_kinds`]).
 fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     let Some(lc) = LiveCorners::of(n) else { return };
     let entries = corner_entries();
     let current = lc.style(&lc.all()).1.map_or(Mixed::Mixed, Mixed::Same);
     let picked = Field::new(tl!("Corner"))
-        .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(current), &entries).number_cell().show(ui).events.committed().copied())
+        .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(current), &entries).sizing(Sizing::Content).show(ui).events.committed().copied())
         .inner
         .flatten();
     if let Some(kind) = picked {
@@ -1034,16 +1034,25 @@ pub(crate) fn active_paint(app: &VectorcraftApp) -> Paint {
     if app.session.fill_active { f } else { s }
 }
 
-/// The Fill/Stroke proxy: fill and stroke wells (the stroke a ring), the active one in front, with
+/// The Fill and Stroke wells of a proxy, for this proxy and the Color panel's pair: a color, a
+/// gradient or None drawn as itself, a pattern as the well's plain fill (no texture is supplied), "?"
+/// when the selected objects' paints differ, and the stroke as a ring.
+pub(crate) fn proxy_wells(app: &VectorcraftApp, ctx: &egui::Context) -> [PairWell; 2] {
+    let (fill, stroke) = current_paints(app);
+    let mixed = mixed_paints(app, ctx);
+    let well = |label: &'static str, paint: &Paint, mixed: bool| {
+        PairWell::paint(label, if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) })
+    };
+    [well(tl!("Fill"), &fill, mixed.0), well(tl!("Stroke"), &stroke, mixed.1).ring(true)]
+}
+
+/// The Fill/Stroke proxy: fill and stroke wells ([`proxy_wells`]), the active one in front, with
 /// the Swap and Default buttons. Its clicks run commands ([`proxy_events`]); a paint dropped on a
 /// well that is not "?" paints that proxy.
 pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (fill, stroke) = current_paints(app);
     let mixed = mixed_paints(app, ui.ctx());
-    let well = |label: &'static str, paint: &Paint, mixed: bool| {
-        PairWell::paint(label, if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) })
-    };
-    let wells = [well(tl!("Fill"), &fill, mixed.0), well(tl!("Stroke"), &stroke, mixed.1).ring(true)];
+    let wells = proxy_wells(app, ui.ctx());
     let active = if app.session.fill_active { Well::Primary } else { Well::Secondary };
     let current = app.session.active().map(|st| (st.uid, st.reverts));
     let out = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
@@ -1157,13 +1166,20 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
         .show(ui);
     let chip = out.edit.response.id;
     if let Some(mods) = out.clicked {
-        app.run("paint.toggleActive", json!({ "fill": !stroke })).ok();
         let view = match (mods.shift, gradient) {
             (true, _) => ChipView::Mixer,
             (false, true) => ChipView::Gradient,
             (false, false) => ChipView::Swatches,
         };
-        app.ui.paint_popover = Some(PaintPopover { chip, view });
+        // A click that asks for the panel this chip's open popover already shows closes it (#11338); a click asking
+        // for another panel, or on the other chip, switches to that one.
+        let wanted = PaintPopover { chip, view };
+        if app.ui.paint_popover == Some(wanted) {
+            app.ui.paint_popover = None;
+        } else {
+            app.run("paint.toggleActive", json!({ "fill": !stroke })).ok();
+            app.ui.paint_popover = Some(wanted);
+        }
     }
     let mut open = app.ui.paint_popover.is_some_and(|p| p.chip == chip);
     if !open {
@@ -1238,18 +1254,24 @@ pub(crate) fn command_warning(answer: &Value) -> Option<&str> {
 /// Run `cmd` live: while dragging, preview on top of an interaction snapshot; on release, commit
 /// it as one undo step. Falls back to a plain run when no document is open.
 pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) {
+    let _ = try_live_run(app, label, cmd, params, phase);
+}
+
+pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) -> Result<(), String> {
     // The canvas press that took the field's focus committed this gesture already (`committed_preview`).
     if phase == Live::Released && std::mem::take(&mut app.canvas.committed_preview) {
-        return;
+        return Ok(());
     }
-    if app.begin_interaction(label).is_ok() {
+    let setup = app.begin_interaction(label);
+    if setup.is_ok() {
         // As the scrub's undo step was, the gesture's previews stay in their document when another becomes active.
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
         }
-        match app.session.preview(cmd, &params) {
+        let edit = app.session.preview(cmd, &params).map_err(|e| e.to_string());
+        match &edit {
             Ok(answer) => {
-                let warning = command_warning(&answer);
+                let warning = command_warning(answer);
                 let shown = app.ui.live_warning.take();
                 if let Some(warning) = warning {
                     app.status(warning.to_string());
@@ -1264,16 +1286,18 @@ pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params:
                     }
                 }
             }
-            Err(e) => app.ui.status = e.to_string(),
+            Err(e) => app.ui.status.clone_from(e),
         }
-        if phase == Live::Released
-            && let Err(e) = app.session.commit_interaction()
-        {
-            app.ui.status = e.to_string();
+        let commit = if phase == Live::Released { app.session.commit_interaction().map_err(|e| e.to_string()) } else { Ok(()) };
+        if let Err(e) = &commit {
+            app.ui.status.clone_from(e);
         }
         app.sync_views();
+        edit.map(drop).and(commit)
     } else if phase == Live::Released {
-        app.run(cmd, params).ok();
+        app.run(cmd, params).map(drop)
+    } else {
+        setup
     }
 }
 
@@ -1330,16 +1354,17 @@ pub(crate) fn label_or_name(s: &str, built_in: bool) -> &str {
 /// The Session's recent colors (which every paint command feeds) as a wrapping row of swatch cells named
 /// "Recent Colors", at the cell size of the panel's swatch grid, `per_row` cells to a row where the caller takes its
 /// width from its content (a popover) and as many as the width holds otherwise; returns the one clicked, for the caller
-/// to apply. A cell drags its color as a solid paint, which the Swatches panel makes a swatch of.
+/// to apply. A secondary click must press and release the same cell. A cell is named by its color's values in the
+/// color's own model ([`libraries::own_value`]), also in its tooltip, and drags its color as a solid paint, which the
+/// Swatches panel makes a swatch of.
 pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<usize>) -> Option<Color> {
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
-    let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(c.to_hex()), srgba(c))).collect();
+    let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(libraries::own_value(c)), srgba(c))).collect();
     let dragged = stored.clone();
     // The row holds no selection between frames, so every click is a pick.
     let mut current = Selection::default();
     let mut table = SwatchTable::new(tl!("Recent Colors"), &cells)
         .spacing(SwatchSpacing::Spaced)
-        .tips(true)
         .activate(ActivateOn::Click)
         .space(SpaceAction::ActivateLead)
         .selection(Bind::bound(&mut current))
@@ -1347,11 +1372,49 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<u
     if let Some(n) = per_row {
         table = table.per_row(n);
     }
-    let out = table.show_all(ui);
-    // A secondary click selects a cell without activating it, and picks it too.
-    let secondary =
-        || ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary) || i.pointer.button_released(egui::PointerButton::Secondary));
-    let picked = out.open.or_else(|| out.selected.filter(|_| secondary()));
+    // Use the table's actual cell rects, including wrapping and clipping, to match secondary presses and releases.
+    let clip = ui.clip_rect();
+    let mut hits = vec![None; stored.len()];
+    let out = table.show_items(ui, &SwatchRows::new(&cells), &mut |at, cx| {
+        // The drawing pass replaces any rect a measuring pass wrote for this cell.
+        if let Some(hit) = hits.get_mut(*at) {
+            *hit = Some(cx.rect.intersect(clip));
+        }
+        let (name, color) = &cells[*at];
+        Swatch::new(name.clone(), *color).cell().tooltip(name.clone())
+    });
+    let mut picked = out.open;
+    // A table context request checks the press against the table rather than the cell. Remember the cell's index and
+    // original color, so a list changed while the button is down cannot pick a replacement color at the same index.
+    // Recent colors are shared, but a press belongs to the document that was active when it began.
+    let document = app.session.active().map(|st| st.uid);
+    let press_id = ui.scope_id().with(("recent-colors", "secondary-press"));
+    // Measuring passes share the row's ID and input; leave the remembered press for the drawing pass.
+    if !ui.is_sizing_pass() {
+        let mut pressed_on = ui.ctx().data(|d| d.get_temp::<Option<(Option<u64>, usize, Color)>>(press_id)).flatten();
+        for event in ui.input(|i| i.events.clone()) {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, .. } => {
+                    let on_layer = out.response.enabled() && ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
+                    let cell = hits
+                        .iter()
+                        .position(|r| on_layer && r.is_some_and(|r| r.contains(pos)))
+                        .and_then(|at| stored.get(at).map(|c| (document, at, *c)));
+                    if pressed {
+                        pressed_on = cell;
+                    } else if let Some((pressed_document, at, color)) = pressed_on.take()
+                        && cell == Some((pressed_document, at, color))
+                        && out.context == Some(at)
+                    {
+                        picked = picked.or(Some(at));
+                    }
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) => pressed_on = None,
+                _ => {}
+            }
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(press_id, pressed_on));
+    }
     // The stored color of the cell clicked, in its own model: colors in two models can draw alike.
     picked.and_then(|i| stored.get(i).copied())
 }
@@ -1733,6 +1796,8 @@ mod tests_panel_spacing;
 mod tests_plugin_panel;
 #[cfg(test)]
 mod tests_script_console;
+#[cfg(test)]
+mod tests_selected_text;
 #[cfg(test)]
 mod tests_stroke;
 #[cfg(test)]
