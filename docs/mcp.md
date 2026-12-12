@@ -9559,9 +9559,8 @@ object either way. Expanded colors keep the color model their stops share, excep
 canvas draws as ink planes: there a linear, radial, conic or diamond gradient whose expanded stops (including
 generated midpoint colors) are not all CMYK or all gray, or that a method other than Classic mixes, has its curve
 expanded into stops and separated into C, M, Y and K through the document's own profiles (the working spaces where
-none is assigned), and Expand stores
-the mixes of those inks as CMYK, as the canvas mixes them. Freeform points that share CMYK, Gray, RGB or Lab mix in
-that model to color the mesh points, in either document mode. When the models differ, an RGB document mixes the
+none is assigned). Expand stores the mixes of those inks as CMYK, as the canvas mixes them. Freeform points
+that share CMYK, Gray, RGB or Lab mix in that model to color the mesh points, in either document mode. When the models differ, an RGB document mixes the
 colors in display RGB and stores them in the working RGB space, and a CMYK document separates each point into
 C, M, Y and K through its own profiles and mixes the inks. `fill` also
 expands pattern fills: each

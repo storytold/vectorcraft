@@ -377,7 +377,8 @@ impl GradientStop {
 /// The colour and opacity at `t` between stops `a` and `b`, through `a`'s midpoint (`u` = midpoint
 /// maps to `v` = ½), mixed by `mix`.
 fn between(a: &GradientStop, b: &GradientStop, t: f32, mix: &impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
-    let span = (b.offset - a.offset).max(1e-6);
+    let span = b.offset - a.offset;
+    let span = if span > 0.0 { span } else { 1e-6 };
     let u = (t - a.offset) / span;
     let m = a.midpoint.clamp(0.01, 0.99);
     let v = if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) };
@@ -864,11 +865,11 @@ impl Gradient {
         // gradient meet), the piece starts with the color after the step; sampling gives the one
         // before it.
         let first = match expanded.iter().rev().find(|(t, ..)| *t == from) {
-            Some(&(_, color, opacity)) if d > 1e-6 => GradientStop { opacity, ..GradientStop::new(0.0, color) },
+            Some(&(_, color, opacity)) if d > 0.0 => GradientStop { opacity, ..GradientStop::new(0.0, color) },
             _ => stop(0.0, from),
         };
         let mut stops = vec![first];
-        if d > 1e-6 {
+        if d > 0.0 {
             stops.extend(
                 expanded
                     .into_iter()
@@ -951,7 +952,8 @@ pub fn midpoint_pos(stops: &[GradientStop], i: usize) -> Option<f32> {
 /// Inverse of [`midpoint_pos`]: the relative midpoint for an absolute position.
 pub fn midpoint_from_pos(stops: &[GradientStop], i: usize, pos: f32) -> Option<f32> {
     let (a, b) = (stops.get(i)?, stops.get(i + 1)?);
-    let span = (b.offset - a.offset).max(1e-6);
+    let span = b.offset - a.offset;
+    let span = if span > 0.0 { span } else { 1e-6 };
     Some(((pos - a.offset) / span).clamp(0.13, 0.87))
 }
 
@@ -1538,7 +1540,7 @@ impl<const N: usize> Ramp<N> {
         for w in self.stops.windows(2) {
             let ((a, ca), (b, cb)) = (w[0], w[1]);
             if t <= b {
-                let u = if b - a > 1e-9 { (t - a) / (b - a) } else { 1.0 };
+                let u = if b > a { (t - a) / (b - a) } else { 1.0 };
                 return std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u);
             }
         }
