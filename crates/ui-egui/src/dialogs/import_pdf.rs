@@ -12,9 +12,13 @@
 //! over its size limit), `cropTo` (when opening, it starts on `trim` for a file with editing data,
 //! else `crop`; OK names the box only when it differs from the box it started on, so a file with
 //! the starting box opens as it does without the dialog), `textAs` (`text` | `outlines`; it starts
-//! from the `pdfTextAs` preference for a PDF (`__pdf`; Editable for a `.ai` or `.ait` file), or from the `textAs` a place
-//! gives (`__textAsGiven`), and OK keeps a PDF's choice there; a linked place shows the file's own
-//! text, so placing linked leaves it as it is, and Outlines clears Import PDF Pages as Links) and
+//! from the `pdfTextAs` preference for a PDF (`__pdf`; Editable for a `.ai` or `.ait` file and for a
+//! PDF that carries an editor's copy of its art or a VectorCraft document, known once the file is
+//! unlocked), or from the `textAs` a place gives (`__textAsGiven`), or, for a PDF, from the
+//! `textAsDefault` a place gives, and OK keeps a PDF's choice there only when it was
+//! picked in the dialog or set with `ui.dialog.set` (`__textAsPicked`); a linked place shows the
+//! file's own text, so placing linked leaves it as it is, and Outlines clears Import PDF Pages as
+//! Links) and
 //! `password`. `__locked` is set until the password is accepted: OK then unlocks the file, and with
 //! `__passwordOnly` (Place with Show Import Options off) places its first page at once. `__place`
 //! keeps the other `file.place` params (Link, Template, `at`…). The dialog owns the file's bytes.
@@ -165,6 +169,9 @@ struct State {
     password_only: bool,
     linkable: bool,
     text_as_given: bool,
+    /// The Text choice was picked in the dialog or set with `ui.dialog.set`: OK keeps it in the
+    /// `pdfTextAs` preference.
+    text_as_picked: bool,
 }
 
 impl State {
@@ -227,6 +234,15 @@ impl State {
         let opened = vectorcraft_pdf::open_pdf(&self.file.bytes, self.password().as_deref()).map_err(|e| e.to_string())?;
         self.locked = false;
         self.page_count = opened.page_count();
+        // Unlocked, a PDF that carries an editor's copy of its art or a VectorCraft document is told
+        // apart: the PDF Text preference does not apply to it, so a choice the preference started
+        // goes back to Editable.
+        if self.pdf && fileio::carries_copy(&opened) {
+            self.pdf = false;
+            if !self.text_as_given && !self.text_as_picked {
+                self.text_as = TextAs::Text;
+            }
+        }
         if self.place.is_none() {
             let start_crop = opening_crop(Some(&opened));
             if self.crop == self.start_crop {
@@ -260,6 +276,7 @@ impl State {
             "__passwordOnly": self.password_only,
             "__linkable": self.linkable,
             "__textAsGiven": self.text_as_given,
+            "__textAsPicked": self.text_as_picked,
         });
         if let Some(path) = &self.path {
             fields["path"] = json!(path);
@@ -295,7 +312,10 @@ impl State {
                 if !TextAs::IDS.iter().any(|i| i.eq_ignore_ascii_case(id)) {
                     return Err("textAs is not a text choice".into());
                 }
-                self.text_as = text_as_of(id);
+                // A pick that changes the choice, as the dropdown counts one.
+                let picked = text_as_of(id);
+                self.text_as_picked |= picked != self.text_as;
+                self.text_as = picked;
             }
             "password" => self.password = text()?.to_string(),
             // As production's fields took it; OK checks the file against the caller's roots.
@@ -481,7 +501,11 @@ fn pages_body(ui: &mut egui::Ui, s: &mut State, preview: Option<&(Revision, Arc<
             Field::new(tl!("Crop To")).show(ui, |ui, _| Select::new(tl!("Crop To"), Bind::bound(&mut s.crop), &crops).show(ui));
             let linked = s.places_linked();
             let texts = [Entry::new(TextAs::Text, tl!("Editable")), Entry::new(TextAs::Outlines, tl!("Outlines"))];
+            let was = s.text_as;
             Field::new(tl!("Text")).show(ui, |ui, _| Select::new(tl!("Text"), Bind::bound(&mut s.text_as), &texts).enabled(!linked).show(ui));
+            if s.text_as != was {
+                s.text_as_picked = true;
+            }
             // Outlines alone dims the box too.
             let open = s.place.is_none();
             if linked || (open && s.text_as == TextAs::Outlines && s.file_can_link()) {
@@ -554,6 +578,11 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         return false;
     }
     let crop = if place.is_none() { opening_crop(opened.as_ref().ok()) } else { CropTo::default() };
+    // The PDF Text preference is for PDFs that carry neither an editor's copy of their art nor a
+    // VectorCraft document: a `.ai` or `.ait` file, and such a PDF, start from Editable, as they open
+    // or are placed without the dialog. An encrypted file is told apart once it is unlocked
+    // ([`State::unlock`]).
+    let pdf = format == "pdf" && !opened.as_ref().is_ok_and(fileio::carries_copy);
     let (pages, locked) = match opened.map(|o| o.page_count()) {
         Ok(count) if count > 1 => (count, false),
         Err(PdfError::NeedsPassword) => (0, true),
@@ -572,15 +601,14 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         link_pages: None,
         crop,
         start_crop: crop,
-        // The PDF Text preference is for PDFs: a `.ai` or `.ait` file starts from Editable, as it
-        // opens or is placed without the dialog.
-        text_as: if format == "pdf" { preferred_text_as(app) } else { TextAs::Text },
-        pdf: format == "pdf",
+        text_as: if pdf { preferred_text_as(app) } else { TextAs::Text },
+        pdf,
         password: String::new(),
         locked,
         password_only: password_only && place.is_some(),
         linkable: fileio::pages_can_link(name, bytes),
         text_as_given: false,
+        text_as_picked: false,
     };
     if let Some(p) = place {
         // A `textAs` the place gives starts the Text choice; one that isn't a choice stays with
@@ -589,6 +617,15 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         if let Some(id) = given {
             state.text_as = text_as_of(id);
             state.text_as_given = true;
+        }
+        // Without `textAs`, a `textAsDefault` the place gives starts the choice for a PDF in place
+        // of the preference, as `file.place` reads it.
+        let default = p.get("textAsDefault").and_then(Value::as_str).filter(|id| TextAs::IDS.iter().any(|i| i.eq_ignore_ascii_case(id)));
+        if given.is_none()
+            && state.pdf
+            && let Some(id) = default
+        {
+            state.text_as = text_as_of(id);
         }
         let taken: &[&str] = if given.is_some() { &["page", "crop", "password", "textAs"] } else { &["page", "crop", "password"] };
         let mut rest = other_place_params(p, taken);
@@ -638,6 +675,12 @@ pub fn offer_place_password(app: &mut VectorcraftApp, p: &Value) -> bool {
     offer_with(app, &name, &bytes, path, Some(p), true)
 }
 
+/// Do the params `p` give `textAs` or `textAsDefault` (null counts as not given)? A value given,
+/// valid or not, goes to the command as it is.
+fn gives_text_choice(p: &Value) -> bool {
+    ["textAs", "textAsDefault"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+}
+
 /// The `textAs` choice `id` (any case); anything else is editable text.
 fn text_as_of(id: &str) -> TextAs {
     TextAs::ALL.iter().zip(TextAs::IDS).find(|(_, i)| i.eq_ignore_ascii_case(id)).map(|(t, _)| *t).unwrap_or_default()
@@ -649,55 +692,34 @@ pub(crate) fn preferred_text_as(app: &VectorcraftApp) -> TextAs {
     text_as_of(&app.session.prefs.pdf_text_as)
 }
 
-/// The `document.open` options `p` for the file `name` holding `bytes`, with the `pdfTextAs`
-/// preference as its `textAs` when it is a PDF opened as Outlines and `p` has no `textAs`. A `.ai`
-/// or `.ait` file opens as it says: Outlines would open it from its PDF content, without its
-/// editing data. So does an open with `linkPages`, which refuses Outlines: a linked page shows the
-/// file's own text.
-pub(crate) fn with_preferred_text_as(app: &VectorcraftApp, name: &str, bytes: &[u8], mut p: Value) -> Value {
-    let given = p.get("textAs").is_some_and(|v| !v.is_null());
-    let linked = p.get("linkPages").and_then(Value::as_bool) == Some(true);
+/// The `document.open` options `p` with the `pdfTextAs` preference as their `textAsDefault` when it
+/// is Outlines and `p` gives neither `textAs` nor `textAsDefault`. `document.open` decides as it
+/// reads the file whether it applies ([`fileio::LoadOptions::text_as_for`]): a PDF without an
+/// editor's copy of its art or a VectorCraft document whose pages don't open as links. Options that
+/// aren't an object are left for `document.open` to refuse.
+pub(crate) fn with_preferred_text_as(app: &VectorcraftApp, mut p: Value) -> Value {
     let options = p.is_object() || p.is_null();
-    if given || linked || !options || preferred_text_as(app) == TextAs::Text || fileio::detect(name, bytes).map(|f| f.id) != Some("pdf") {
+    if gives_text_choice(&p) || !options || preferred_text_as(app) == TextAs::Text {
         return p;
     }
     if !p.is_object() {
         p = json!({});
     }
-    p["textAs"] = json!(TextAs::Outlines.id());
+    p["textAsDefault"] = json!(TextAs::Outlines.id());
     p
 }
 
-/// The `file.place` params `p` of a PDF placed embedded (Link off, from bytes or with a password),
-/// by the user or as a command, get the `pdfTextAs` preference as their `textAs` when it is Outlines and they have no
-/// `textAs`. Bytes are a PDF by their content ([`places_pdf`]). A linked page shows the file's own
-/// text, and a `.ai` or `.ait` file is placed as it says. An empty `password` is none, so a place
-/// from a path with Link on and an empty `password` stays linked.
+/// The `file.place` params `p`, placed by the user or as a command, get the `pdfTextAs` preference
+/// as their `textAsDefault` when it is Outlines and they give neither `textAs` nor `textAsDefault`.
+/// `file.place` decides as it reads the file whether it applies: a PDF (by its content) placed
+/// embedded that carries no editor's copy of its art or VectorCraft document. A linked page shows
+/// the file's own text and stays linked.
 pub(crate) fn place_with_preferred_text_as(app: &VectorcraftApp, p: &mut Value) {
-    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-    let path = p.get("path").and_then(Value::as_str);
-    let name = path.or_else(|| p.get("name").and_then(Value::as_str)).unwrap_or_default();
-    let linked = path.is_some() && p.get("link").and_then(Value::as_bool) != Some(false) && !gives_password(p);
-    if given("textAs") || linked || preferred_text_as(app) == TextAs::Text || !places_pdf(p, path, name) {
+    if gives_text_choice(p) || preferred_text_as(app) == TextAs::Text {
         return;
     }
     if let Some(o) = p.as_object_mut() {
-        o.insert("textAs".into(), json!(TextAs::Outlines.id()));
-    }
-}
-
-/// Do the `file.place` params `p` place a PDF (not a `.ai` or `.ait` file, which is PDF inside):
-/// a `path` by its extension, as [`place_source`] picks one, and `dataBase64` by its content, as
-/// `file.place` reads it ([`fileio::detect`]: bytes that start with `%PDF`), so bytes without a
-/// `name` or with another extension count too. Only the first bytes are decoded.
-fn places_pdf(p: &Value, path: Option<&str>, name: &str) -> bool {
-    let ext = fileio::extension(name);
-    match (path, p.get("dataBase64").and_then(Value::as_str)) {
-        (None, Some(b64)) => {
-            let head: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).take(8).collect();
-            !matches!(ext.as_str(), "ai" | "ait") && vectorcraft_format::base64_decode(&head).is_some_and(|b| b.starts_with(b"%PDF"))
-        }
-        _ => ext == "pdf",
+        o.insert("textAsDefault".into(), json!(TextAs::Outlines.id()));
     }
 }
 
@@ -710,8 +732,13 @@ fn keep_text_as(app: &mut VectorcraftApp, text_as: TextAs) {
     }
 }
 
-/// OK: open the pages or place the page the held values name.
+/// OK: open the pages or place the page the held values name. Opening keeps the Text choice only
+/// after the document opens, including any profile question and remaining background read.
 fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
+    // Asked only for the password, the dialog showed no Text choice to keep; the choice for a `.ai`
+    // or `.ait` file, or a PDF with an editor's copy of its art, is not kept for PDFs, and neither
+    // is one the user didn't pick (a place's `textAs`, or the preference it started from).
+    let keeps = !s.places_linked() && !s.password_only && s.pdf && s.text_as_picked;
     let r = if let Some(place) = &s.place {
         let mut p = with_file(place, s.path.as_deref(), &s.name, &s.file);
         // Asked only for the password: a `page` and `crop` given with the file stand.
@@ -747,18 +774,21 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if s.links_on() {
             p["linkPages"] = json!(true);
         }
+        let text_as = s.text_as;
+        let then = move |app: &mut VectorcraftApp| {
+            if keeps {
+                keep_text_as(app, text_as);
+            }
+        };
         if crate::opening::available()
             && let Some(path) = s.path.as_deref()
         {
-            crate::opening::start_with(app, path, s.file.bytes.clone(), p);
-            Ok(())
-        } else {
-            io::open_document(app, &s.name, &s.file.bytes, s.path.clone(), &p).map(|_| ())
+            crate::opening::start_then(app, path, s.file.bytes.clone(), p, then);
+            return Ok(());
         }
+        return io::open_document_then(app, &s.name, &s.file.bytes, s.path.clone(), &p, Some(Box::new(then))).map(|_| ());
     };
-    // Asked only for the password, the dialog showed no Text choice to keep; the choice for a `.ai`
-    // or `.ait` file is not kept for PDFs.
-    if r.is_ok() && !s.places_linked() && !s.password_only && s.pdf {
+    if r.is_ok() && keeps {
         keep_text_as(app, s.text_as);
     }
     r

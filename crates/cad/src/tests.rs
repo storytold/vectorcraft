@@ -88,6 +88,12 @@ fn opts(d: &Document) -> DxfOptions {
     DxfOptions { region: d.artboards[0].rect, unit: Unit::Points, ..DxfOptions::default() }
 }
 
+/// The warnings of `out` but the note that points have no unit code, which every export in
+/// [`opts`] carries.
+fn art_warnings(out: &DxfOutput) -> Vec<&str> {
+    out.warnings.iter().map(String::as_str).filter(|w| !w.contains("no unit code for points")).collect()
+}
+
 /// A red-filled rectangle with a black 1 pt stroke, and an unfilled blue 2 pt ellipse.
 fn shapes_doc() -> Document {
     doc_with(|d| {
@@ -825,6 +831,80 @@ fn units_scale_coordinates_and_set_insunits() {
     assert!(export(&d, &DxfOptions { scale: f64::NAN, ..opts(&d) }).is_err());
 }
 
+/// R14 and earlier have no `$INSUNITS`: a drawing in inches says that its unit is lost, and reads
+/// back in millimeters unless the unit is set on import.
+#[test]
+fn versions_before_2000_say_that_the_unit_is_not_recorded() {
+    let d = shapes_doc();
+    let notes = |o: &DxfOutput| o.warnings.iter().filter(|w| w.contains("records no drawing unit")).count();
+    let unit_note = |o: &DxfOutput| notes(o) > 0;
+    let inches = |version, scale| export(&d, &DxfOptions { version, unit: Unit::Inches, scale, ..opts(&d) }).unwrap();
+    for version in [DxfVersion::R12, DxfVersion::R13, DxfVersion::R14] {
+        for unit in [Unit::Inches, Unit::Millimeters] {
+            let out = export(&d, &DxfOptions { version, unit, ..opts(&d) }).unwrap();
+            assert_eq!(notes(&out), 1, "{version:?} {unit:?}: {:?}", out.warnings);
+        }
+    }
+    let r14 = inches(DxfVersion::R14, 1.0);
+    assert_eq!(header(&pairs(&r14.bytes), "$INSUNITS"), None);
+    // 2000 records the unit; a scaled drawing is unitless in every version; points have no code
+    // and get their own note (`units_without_an_insunits_code_say_so_and_name_the_unit_they_open_in`).
+    assert!(!unit_note(&inches(DxfVersion::R2000, 1.0)));
+    assert!(!unit_note(&inches(DxfVersion::R14, 10.0)));
+    let points = export(&d, &DxfOptions { version: DxfVersion::R14, ..opts(&d) }).unwrap();
+    assert!(!unit_note(&points));
+    // Read back without a unit, the 170 pt wide art is 170 / 72 mm wide, not 170 / 72 in.
+    let back = import(&r14.bytes, &ImportOptions::default()).unwrap();
+    let ids: Vec<_> = back.document.layers.iter().flat_map(|l| l.children().unwrap().iter().map(|n| n.id)).collect();
+    let w = back.document.bounds_of(&ids, false).unwrap().width();
+    assert!((w - 170.0 / 25.4).abs() < 1e-3, "{w}");
+}
+
+/// A 1:1 DXF or DWG in a unit `$INSUNITS` names opens again at the art's size. Points, picas,
+/// pixels, Q and Ha have no code: the drawing is unitless, the export says so, and the note names
+/// the unit VectorCraft reads it in, which is the size it opens at.
+#[test]
+fn units_without_an_insunits_code_say_so_and_name_the_unit_they_open_in() {
+    dwg::allow_in_process();
+    let d = shapes_doc();
+    let width = |bytes: &[u8]| {
+        let back = import(bytes, &ImportOptions::default()).unwrap();
+        let ids: Vec<_> = back.document.layers.iter().flat_map(|l| l.children().unwrap().iter().map(|n| n.id)).collect();
+        back.document.bounds_of(&ids, false).unwrap().width()
+    };
+    let notes = |o: &DxfOutput| o.warnings.iter().filter(|w| w.contains("no unit code")).cloned().collect::<Vec<_>>();
+    let original = width(&export(&d, &DxfOptions { unit: Unit::Millimeters, ..opts(&d) }).unwrap().bytes);
+    // R14 has no `$MEASUREMENT`; the units it can't record either have their own note
+    // (`versions_before_2000_say_that_the_unit_is_not_recorded`).
+    for version in [DxfVersion::R14, DxfVersion::R2018] {
+        for unit in Unit::EAST_ASIAN {
+            if insunits_code(unit).is_some() && !version.r2000() {
+                continue;
+            }
+            let out = export(&d, &DxfOptions { version, unit, ..opts(&d) }).unwrap();
+            let notes = notes(&out);
+            let opened = if insunits_code(unit).is_some() {
+                assert!(notes.is_empty(), "{version:?} {unit:?}: {notes:?}");
+                unit
+            } else {
+                assert_eq!(notes.len(), 1, "{version:?} {unit:?}: {:?}", out.warnings);
+                if notes[0].contains("VectorCraft assumes inches") { Unit::Inches } else { Unit::Millimeters }
+            };
+            let want = original * opened.points() / unit.points();
+            let mut files = vec![("DXF", out.bytes.clone())];
+            if version.r2000() {
+                files.push(("DWG", dwg::from_dxf(&out.bytes, version).unwrap().0));
+            }
+            for (format, bytes) in files {
+                let got = width(&bytes);
+                assert!((got - want).abs() < 1e-5 * want, "{format} {version:?} in {unit:?} opens {got} pt wide, the note says {want}");
+            }
+        }
+    }
+    // A scaled drawing is unitless by design and has no such note.
+    assert!(notes(&export(&d, &DxfOptions { scale: 10.0, ..opts(&d) }).unwrap()).is_empty());
+}
+
 #[test]
 fn the_cnc_preset_writes_version_2000_in_millimeters_with_type_as_paths_and_strokes_as_lines() {
     let mut d = text_doc("Cut", 20.0);
@@ -894,7 +974,7 @@ fn fills_without_hatches_keep_their_outlines() {
     let d = shapes_doc();
     let out = export(&d, &DxfOptions { include_hatches: false, ..opts(&d) }).unwrap();
     assert_eq!(kinds(&out), ["LWPOLYLINE", "LWPOLYLINE", "CIRCLE"], "the fill's outline, the stroke, the circle");
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(art_warnings(&out).is_empty(), "{:?}", out.warnings);
     assert_eq!(out.setting_notes, [HATCHES_OFF]);
     let e = entities(&out);
     assert_eq!((get(&e[0], 70), get(&e[0], 370)), (Some("1"), None), "the closed outline, without a lineweight");
@@ -931,7 +1011,7 @@ fn fills_without_hatches_keep_their_outlines() {
     // Nothing filled: no note.
     let lines = doc_with(|d| vec![path(d, shapes::ellipse(Rect::new(120.0, 20.0, 180.0, 80.0)), Paint::None, Paint::solid(Color::BLACK), 1.0)]);
     let none = export(&lines, &DxfOptions { include_hatches: false, ..opts(&lines) }).unwrap();
-    assert!(none.warnings.is_empty() && none.setting_notes.is_empty());
+    assert!(art_warnings(&none).is_empty() && none.setting_notes.is_empty());
     // R12 has no hatches anyway: the same outlines, and its own note alone.
     let r12 = |include_hatches| export(&d, &DxfOptions { version: DxfVersion::R12, include_hatches, ..opts(&d) }).unwrap();
     let (off, on) = (r12(false), r12(true));
@@ -972,7 +1052,7 @@ fn images_can_be_left_out_with_their_files() {
     let p = pairs(&out.bytes);
     assert!(!section(&p, "OBJECTS").iter().any(|o| matches!(kind(o), "IMAGEDEF" | "IMAGEDEF_REACTOR" | "RASTERVARIABLES")));
     assert!(!section(&p, "CLASSES").iter().any(|o| get(o, 1) == Some("IMAGE")));
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(art_warnings(&out).is_empty(), "{:?}", out.warnings);
     assert_eq!(out.setting_notes, [IMAGES_OFF]);
     // An image that can't be decoded is not read when images are left out.
     let mut broken = d.clone();
@@ -981,12 +1061,27 @@ fn images_can_be_left_out_with_their_files() {
         ImageBlob { mime: "image/png".into(), bytes: Arc::new(b"not a png".to_vec()), proxy: None, file_font: Default::default() },
     );
     let left_out = export(&broken, &DxfOptions { include_images: false, ..opts(&broken) }).unwrap();
-    assert!(left_out.warnings.is_empty(), "{:?}", left_out.warnings);
+    assert!(art_warnings(&left_out).is_empty(), "{:?}", left_out.warnings);
     assert_eq!(left_out.setting_notes, [IMAGES_OFF]);
     assert!(export(&broken, &opts(&broken)).unwrap().warnings.iter().any(|w| w.contains("couldn't be decoded")));
     // R12 has no images anyway: its own note alone.
     let r12 = export(&d, &DxfOptions { version: DxfVersion::R12, include_images: false, ..opts(&d) }).unwrap();
     assert!(r12.warnings.iter().any(|w| w.contains("no images")) && r12.setting_notes.is_empty());
+}
+
+/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
+/// without one.
+#[test]
+fn a_hidden_fills_raster_effect_gives_no_warning() {
+    for visible in [true, false] {
+        let mut d = shapes_doc();
+        let id = d.layers[0].children().unwrap()[0].id;
+        let fill = d.node_mut(id).unwrap().appearance.fill_mut().unwrap();
+        fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        fill.visible = visible;
+        let out = export(&d, &opts(&d)).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
+    }
 }
 
 /// DXF does not clip, so an image changed by Perspective Distort is written as one image at the
@@ -1107,7 +1202,7 @@ fn alter_paths_writes_strokes_as_filled_outlines() {
     d.insert(Some(layer), usize::MAX, arc).unwrap();
     let out = export(&d, &DxfOptions { alter_paths: true, ..opts(&d) }).unwrap();
     assert_eq!(kinds(&out), [&fill[..], &["LWPOLYLINE", "CIRCLE", "ARC"]].concat());
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(art_warnings(&out).is_empty(), "{:?}", out.warnings);
     // R12 polylines carry any width, so its strokes stay lines too.
     let r12 = export(&d, &DxfOptions { alter_paths: true, version: DxfVersion::R12, ..opts(&d) }).unwrap();
     assert!(!kinds(&r12).iter().any(|k| k == "HATCH"));
@@ -1122,7 +1217,7 @@ fn alter_paths_writes_strokes_as_filled_outlines() {
     let wide = doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 60.0)), Paint::None, Paint::solid(Color::BLACK), 8.0)]);
     let out = export(&wide, &DxfOptions { alter_paths: true, ..opts(&wide) }).unwrap();
     assert_eq!(kinds(&out), rect_stroke);
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(art_warnings(&out).is_empty(), "{:?}", out.warnings);
     let lines = export(&wide, &opts(&wide)).unwrap();
     assert_eq!(kinds(&lines), ["LWPOLYLINE"]);
     assert!(lines.warnings.iter().any(|w| w.contains("2.11 mm")));
@@ -1144,7 +1239,7 @@ fn alter_paths_writes_strokes_as_filled_outlines() {
     // With Maximize Editability, Alter Paths outlines that stroke and keeps the circle a line.
     let altered = export(&d, &DxfOptions { preserve: Preserve::Editability, alter_paths: true, ..opts(&d) }).unwrap();
     assert_eq!(kinds(&altered), [&fill[..], &rect_stroke, &["CIRCLE"]].concat());
-    assert!(altered.warnings.is_empty(), "{:?}", altered.warnings);
+    assert!(art_warnings(&altered).is_empty(), "{:?}", altered.warnings);
 }
 
 #[test]
@@ -1430,7 +1525,7 @@ fn images_without_pixels_are_left_out_with_one_note() {
     d.images.insert("raster-2".into(), ImageBlob { mime: "image/png".into(), bytes: Arc::new(vec![]), proxy: None, file_font: Default::default() });
     let out = export(&d, &opts(&d)).unwrap();
     assert!(entities(&out).is_empty() && out.images.is_empty());
-    assert_eq!(out.warnings, ["an image has no pixels and was left out"]);
+    assert_eq!(art_warnings(&out), ["an image has no pixels and was left out"]);
 }
 
 #[test]

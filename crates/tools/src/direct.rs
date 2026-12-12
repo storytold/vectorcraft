@@ -576,6 +576,11 @@ fn editable_path(n: &Node) -> Option<Cow<'_, PathData>> {
     }
 }
 
+/// Whether Direct Selection takes the anchors of `n`: a path, area type or type on a path.
+fn edits_anchors_of(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. }) || is_area_type(n) || is_path_type(n)
+}
+
 /// The editable objects `f` accepts, topmost first.
 fn anchor_owners(cx: &ToolContext, f: fn(&Node) -> bool) -> Vec<NodeId> {
     let mut v = vec![];
@@ -628,7 +633,7 @@ fn line_end_leave(cx: &ToolContext, grab: Point) -> Option<Leave> {
 /// [`hovered_anchor`] marks it. In normal viewmode, an opaque fill in front occludes unselected
 /// objects behind it (#3405).
 fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, Point)> {
-    let mut owners = anchor_owners(cx, |n| matches!(n.kind, NodeKind::Path { .. }) || is_area_type(n) || is_path_type(n));
+    let mut owners = picked_anchor_owners(cx);
     // The members of a selected group count as selected.
     let selected = in_selection_all(cx);
     owners.sort_by_key(|id| !selected.contains(id));
@@ -847,9 +852,6 @@ pub(crate) fn type_path_overlays(cx: &ToolContext) -> Vec<Overlay> {
     out
 }
 
-/// The end of a shown direction handle ([`handle_anchors`]) nearest to `p` within `tol`, and
-/// nearer to it than the handle's anchor (a short handle leaves its anchor to be picked): (path,
-/// subpath, anchor, is_out).
 /// A press at `p` on a corner widget centered at `widget` whose corner is not picked goes to a
 /// direction handle end within point tolerance, or to an anchor no farther from `p` than the
 /// widget's center, instead; so do the cursor and a double-click (#1232).
@@ -857,7 +859,25 @@ fn yields_to_point(cx: &ToolContext, p: Point, widget: Point) -> bool {
     hit_handle(cx, p, cx.point_tol()).is_some() || hit_anchor(cx, p, cx.point_tol().min(widget.distance(p))).is_some()
 }
 
+/// The end of a shown direction handle ([`handle_anchors`]) nearest to `p` within `tol`, and
+/// nearer to it than the handle's anchor (a short handle leaves its anchor to be picked): (path,
+/// subpath, anchor, is_out). The canvas paints the anchors of the selected objects over the
+/// handle ends, so an end with one of those anchors that [`hit_anchor`] picks no farther from
+/// `p` is left to the anchor; a press nearer to the end than to that anchor still takes the end.
 pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, bool)> {
+    hit_handle_over(cx, p, tol, || picked_anchor_owners(cx))
+}
+
+/// The objects whose anchors [`hit_anchor`] picks, topmost first: the editable paths, area type
+/// frames and type on a path within isolation mode's scope.
+fn picked_anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
+    anchor_owners(cx, edits_anchors_of)
+}
+
+/// [`hit_handle`] for a tool whose anchor hit takes the anchors of the objects `owners` lists:
+/// only the anchors of those among the selected objects (members of a selected group included)
+/// leave a handle end to the anchor. `owners` runs only when a handle end is within reach.
+pub(crate) fn hit_handle_over(cx: &ToolContext, p: Point, tol: f64, owners: impl FnOnce() -> Vec<NodeId>) -> Option<(NodeId, usize, usize, bool)> {
     let mut best: Option<((NodeId, usize, usize, bool), f64)> = None;
     for (id, si, ai, a) in handle_anchors(cx) {
         for (out, has, h) in [(true, a.has_out(), a.h_out), (false, a.has_in(), a.h_in)] {
@@ -867,7 +887,18 @@ pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId
             }
         }
     }
-    best.map(|b| b.0)
+    let (handle, d) = best?;
+    (!selected_anchor_within(cx, p, d, owners())).then_some(handle)
+}
+
+/// Whether an anchor of one of `owners` that is selected (a member of a selected group included)
+/// lies no farther than `d` from `p`.
+fn selected_anchor_within(cx: &ToolContext, p: Point, d: f64, owners: Vec<NodeId>) -> bool {
+    let selected = in_selection_all(cx);
+    owners
+        .into_iter()
+        .filter(|id| selected.contains(id))
+        .any(|id| cx.doc.node(id).and_then(editable_path).is_some_and(|pd| pd.anchors().any(|(.., a)| a.p.distance(p) <= d)))
 }
 
 fn anchors_json(v: &[AnchorRef]) -> Value {
@@ -954,7 +985,7 @@ fn next_group(cx: &ToolContext, ancestry: &[NodeId]) -> Option<NodeId> {
 /// Is `id` selected as an object: itself, or inside a selected group or other selected object? A
 /// press on a member of a selected group keeps the group selected, and a drag moves the group
 /// whole, as for a path that is itself selected.
-fn in_selection(cx: &ToolContext, id: NodeId) -> bool {
+pub(crate) fn in_selection(cx: &ToolContext, id: NodeId) -> bool {
     !cx.selection.objects.is_empty()
         && (cx.selection.contains(id) || cx.doc.ancestry(id).is_some_and(|a| a.iter().any(|x| cx.selection.contains(*x))))
 }
@@ -2314,6 +2345,10 @@ impl DirectSelectionTool {
         // their meshes selected whole; with Shift a mesh is toggled only when it gains its first
         // picked point or loses its last one.
         let mut meshed: Vec<NodeId> = vec![];
+        // With Shift, the objects inside a selected group that gain their first picked point:
+        // toggling one would take it out of the group's selection, so each is added instead.
+        let mut joined: Vec<NodeId> = vec![];
+        let joins = |id: NodeId, any: bool| toggle && any && !cx.selection.contains(id) && in_selection(cx, id);
         if !self.group {
             let mut inside: Vec<(NodeId, usize)> = vec![];
             walk_pickable(cx.doc, cx.isolation, |n| {
@@ -2325,7 +2360,9 @@ impl DirectSelectionTool {
             });
             for (id, any) in self.mesh.marquee(&inside, toggle) {
                 meshed.push(id);
-                if !toggle || cx.selection.contains(id) != any {
+                if joins(id, any) {
+                    joined.push(id);
+                } else if !toggle || cx.selection.contains(id) != any {
                     sel.push((id, vec![]));
                 }
             }
@@ -2368,7 +2405,9 @@ impl DirectSelectionTool {
             }
             // With Shift the type is toggled only when it gains its first selected frame
             // anchor or loses its last one.
-            if !toggle || cx.selection.contains(*id) != any {
+            if joins(*id, any) {
+                joined.push(*id);
+            } else if !toggle || cx.selection.contains(*id) != any {
                 sel.push((*id, vec![]));
             }
         }
@@ -2381,6 +2420,7 @@ impl DirectSelectionTool {
             }
         }
         sel.retain(|(id, _)| editable(*id));
+        joined.retain(|id| editable(*id));
         // Direct Selection: a segment the marquee crosses with neither of its anchors inside it is
         // selected, as a click on it selects it (#4654).
         let mut crossed: Vec<(NodeId, Vec<AnchorRef>)> = vec![];
@@ -2400,11 +2440,13 @@ impl DirectSelectionTool {
         self.frame = marked;
         let items: Vec<Value> = sel.iter().map(|(id, v)| json!({"id": id.0, "anchors": anchors_json(v)})).collect();
         let art = Action::Exec("select.anchorsMany".into(), json!({"items": items, "mode": if toggle { "toggle" } else { "set" }}));
+        let joined: Vec<Value> = joined.iter().map(|id| json!({"id": id.0, "anchors": []})).collect();
+        let join = (!joined.is_empty()).then(|| Action::Exec("select.anchorsMany".into(), json!({"items": joined, "mode": "add"})));
         let mode = if toggle { "toggle" } else { "add" };
         let segments = crossed
             .iter()
             .map(|(id, segs)| Action::Exec("select.segments".into(), json!({"id": id.0, "segments": anchors_json(segs), "mode": mode})));
-        let mut out: Vec<Action> = std::iter::once(art).chain(segments).chain(crate::rulerguide::marquee_select(cx, r, false)).collect();
+        let mut out: Vec<Action> = std::iter::once(art).chain(join).chain(segments).chain(crate::rulerguide::marquee_select(cx, r, false)).collect();
         if !self.frame.is_empty() {
             out.push(Action::Notify(FRAME_PICKED.into()));
         }

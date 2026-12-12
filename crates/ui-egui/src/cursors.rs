@@ -5,7 +5,7 @@
 // PLAN: this file needs the `craft` facade (feature `behavior`) in crates/ui-egui/Cargo.toml (not in this set's Files table).
 
 use craft::behavior as cb;
-use craft::behavior::{CountMark, CursorBadge, CursorIcon, CursorPriority, IconId, PaintedCursor, PointerGlyph};
+use craft::behavior::{CursorBadge, CursorIcon, CursorPriority, IconId, PaintedCursor, PointerGlyph};
 use craft::ui::primitives::AppIcons;
 use egui::Vec2;
 use vectorcraft_tools::Cursor;
@@ -42,6 +42,9 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
         ("cursor-resize-v", include_bytes!("../../../assets/cursors/cursor-resize-v.svg")),
         ("cursor-select-by-path", include_bytes!("../../../assets/cursors/cursor-select-by-path.svg")),
         ("cursor-type-vertical", include_bytes!("../../../assets/cursors/cursor-type-vertical.svg")),
+        ("cursor-width", include_bytes!("../../../assets/cursors/cursor-width.svg")),
+        ("cursor-width-add", include_bytes!("../../../assets/cursors/cursor-width-add.svg")),
+        ("cursor-width-point", include_bytes!("../../../assets/cursors/cursor-width-point.svg")),
     ],
 );
 
@@ -140,9 +143,9 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::RemoveStop => badged(CursorBadge::Subtract),
         Cursor::Slice => marked(Crosshair, "slice"),
         Cursor::SliceSelect => marked(Arrow, "slice"),
-        Cursor::Width => marked(Arrow, "dc-width"),
-        Cursor::WidthAdd => badged(CursorBadge::Count(CountMark::Add)),
-        Cursor::WidthPoint => badged(CursorBadge::Count(CountMark::Move)),
+        Cursor::Width => marked(Arrow, "cursor-width"),
+        Cursor::WidthAdd => marked(Arrow, "cursor-width-add"),
+        Cursor::WidthPoint => marked(Arrow, "cursor-width-point"),
         Cursor::Blend => marked(Crosshair, "square"),
         Cursor::BlendObject => marked(Crosshair, "cursor-mark-square"),
         Cursor::BlendAnchor => marked(Crosshair, "circle"),

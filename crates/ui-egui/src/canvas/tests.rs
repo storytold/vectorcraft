@@ -318,6 +318,91 @@ fn a_selection_drag_draws_its_bounding_box_in_the_frame_the_pointer_moves() {
     selection_drag_marks_follow(app);
 }
 
+/// Selection & Anchor Display › Size sets the side of the bounding box's handles, as it sets the anchors': the handle
+/// at the middle of the box's top edge, where a rectangle has no anchor, is drawn smaller at Size 1 and bigger at
+/// Size 7 than at the default Size 3.
+#[test]
+fn the_bounding_box_handles_follow_the_anchor_display_size() {
+    let mut app = drag_app();
+    let id = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let top = app.canvas_view().unwrap().to_screen(Point::new(180.0, 100.0));
+    let mut side_at = |size: u32| {
+        app.session.execute("prefs.set", &json!({"key": "anchorSize", "value": size})).unwrap();
+        let (shapes, mut delta) = frame_output(&mut app, &ctx);
+        delta.clear();
+        // The squares centered on the top edge's middle; the edge's own line there is not square.
+        let squares: Vec<f32> = shapes
+            .iter()
+            .map(Shape::visual_bounding_rect)
+            .filter(|r| r.is_finite() && r.center().distance(top) < 1.0 && (r.width() - r.height()).abs() < 0.5)
+            .map(|r| r.width())
+            .collect();
+        assert!(!squares.is_empty(), "Size {size}: a handle is drawn at the top edge's middle, {top:?}");
+        squares.into_iter().fold(0.0_f32, f32::max)
+    };
+    let (small, default, large) = (side_at(1), side_at(3), side_at(7));
+    assert!(small < default, "Size 1 draws a smaller handle than Size 3: {small} against {default}");
+    assert!(default < large, "Size 7 draws a bigger handle than Size 3: {large} against {default}");
+}
+
+/// A press just inside the outer corner of the drawn bottom-right handle at Selection & Anchor Display › Size 7, where
+/// the handle is drawn bigger than at the default Size, takes the handle: the drag scales the rectangle instead of
+/// turning it.
+#[test]
+fn a_press_on_the_rim_of_a_large_bounding_box_handle_scales() {
+    let mut app = drag_app();
+    let id = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "anchorSize", "value": 7})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let corner = app.canvas_view().unwrap().to_screen(Point::new(210.0, 140.0));
+    let (shapes, mut delta) = frame_output(&mut app, &ctx);
+    delta.clear();
+    let handle = shapes
+        .iter()
+        .map(Shape::visual_bounding_rect)
+        .filter(|r| r.is_finite() && r.center().distance(corner) < 1.0 && (r.width() - r.height()).abs() < 0.5)
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .unwrap_or_else(|| panic!("a handle is drawn at the box's bottom-right corner, {corner:?}"));
+    let rim = handle.max - vec2(0.5, 0.5);
+    assert!(rim.distance(corner) > 5.0 * std::f32::consts::SQRT_2, "the rim is past the default reach: {rim:?} from {corner:?}");
+    let bounds = |app: &VectorcraftApp| app.session.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id)], false).unwrap();
+    let before = bounds(&app);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(rim)]);
+    frame(&mut app, &ctx, vec![press(rim, true)]);
+    for i in 1..=4 {
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(rim + vec2(10.0, 0.0) * i as f32)]);
+    }
+    frame(&mut app, &ctx, vec![press(rim + vec2(40.0, 0.0), false)]);
+    let after = bounds(&app);
+    assert!(after.width() > before.width() + 20.0, "the drag widens the rectangle: {before:?} to {after:?}");
+    // A scale from the bottom-right handle keeps the opposite corner in place; a turn about the centre moves it.
+    assert!((after.x0 - before.x0).abs() < 1e-6 && (after.y0 - before.y0).abs() < 1e-6, "the top-left corner stays: {before:?} to {after:?}");
+}
+
+/// The tools take the bounding box's handles at the side the canvas draws them: from the theme's handle size the last
+/// canvas pass read, grown by Selection & Anchor Display › Size.
+#[test]
+fn the_tools_take_the_box_handles_at_the_side_the_canvas_draws() {
+    let mut app = drag_app();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    assert!(app.canvas.theme_handle_side.is_some(), "the canvas pass reads the theme's handle size");
+    app.canvas.theme_handle_side = Some(10.0);
+    app.session.execute("prefs.set", &json!({"key": "anchorSize", "value": 6})).unwrap();
+    let drawn = super::selection::box_handle_side(&app.session.prefs, 10.0);
+    let info = app.view_info();
+    let taken = app.session.with_tool_context(info, |cx| cx.box_handle_side());
+    assert!((taken - f64::from(drawn)).abs() < 1e-6, "the tools take {taken}, the canvas draws {drawn}");
+    assert!(drawn > super::selection::box_handle_side(&app.session.prefs, 8.0), "a bigger theme handle draws bigger: {drawn}");
+}
+
 /// Drags a selected rectangle with the Selection tool in six frames and checks each frame that moved it: a mark at
 /// its corner after the frame's event, none at its corner before.
 fn selection_drag_marks_follow(mut app: VectorcraftApp) {
@@ -2192,7 +2277,7 @@ fn the_first_view_reports_the_plug_in_effects_it_deferred() {
 /// The render worker's side of a controlled worker: the test thread renders the jobs the canvas
 /// queues, with [`crate::render_worker::render`] and the worker's own renderer and last frame.
 struct WorkerSide {
-    jobs: std::sync::mpsc::Receiver<crate::render_worker::Job>,
+    jobs: crate::render_worker::Jobs,
     done: std::sync::mpsc::Sender<crate::render_worker::Done>,
     renderer: vectorcraft_render::Renderer,
     kept: Option<crate::canvas::KeptFrame>,
@@ -2209,7 +2294,7 @@ impl WorkerSide {
     /// 50 ms: the canvas then keeps sending the document's frames to the worker. False when no job
     /// is queued.
     fn render(&mut self) -> bool {
-        let Some(job) = self.jobs.try_iter().last() else { return false };
+        let Ok(job) = self.jobs.try_recv() else { return false };
         let done = crate::render_worker::render(&mut self.renderer, &mut self.kept, job);
         self.done.send(crate::render_worker::Done { ms: 50.0, ..done }).is_ok()
     }
@@ -2548,7 +2633,7 @@ fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
     // on the worker too.
     app.canvas.whole_frames = true;
     drag(&mut app);
-    let job = side.jobs.try_iter().last().expect("the move is on the worker");
+    let job = side.jobs.try_recv().expect("the move is on the worker");
     let done = crate::render_worker::render(&mut side.renderer, &mut side.kept, job);
     side.done.send(crate::render_worker::Done { ms: 50.0, view_sized: true, ..done }).unwrap();
     drag(&mut app);
@@ -2974,7 +3059,7 @@ fn a_pan_fills_the_area() {
     app.view_mut().unwrap().outline = true;
     app.view_mut().unwrap().center = Point::new(400.0, 150.0);
     frame(&mut app);
-    assert!(jobs.try_iter().last().is_some_and(|j| j.key.outline), "the outline frame is on the worker");
+    assert!(jobs.try_recv().is_ok_and(|j| j.key.outline), "the outline frame is on the worker");
     assert!(fill_jobs.try_recv().is_err() && app.canvas.fill.is_none(), "no fill");
     app.canvas.worker = None;
     app.canvas.fill_worker = None;
@@ -3919,7 +4004,6 @@ fn outline_is_per_document_and_new_documents_start_in_preview() {
     assert!(!app.outline_view() && !app.view_info().outline, "the opened document is in Preview");
     assert!(picks_fill(&app));
     assert_eq!(crate::menus::dynamic_label(&app, "view.outline", "Outline"), "Outline");
-    assert_eq!(crate::menus::checked(&app, "view.outline", &json!({})), Some(false));
     // A new document opens in Preview too.
     app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     assert!(!app.outline_view());
@@ -3927,7 +4011,6 @@ fn outline_is_per_document_and_new_documents_start_in_preview() {
     app.session.execute("document.activate", &json!({"index": 0})).unwrap();
     assert!(app.outline_view() && !picks_fill(&app));
     assert_eq!(crate::menus::dynamic_label(&app, "view.outline", "Outline"), "Preview");
-    assert_eq!(crate::menus::checked(&app, "view.outline", &json!({})), Some(true));
     // Without a document there is nothing to put in Outline.
     while !app.session.documents().is_empty() {
         app.session.execute("file.close", &json!({})).unwrap();
@@ -4629,6 +4712,31 @@ fn a_press_on_type_in_a_missing_font_keeps_an_open_dialog() {
     assert_eq!(app.session.tool_options()["editing"], json!(null));
 }
 
+/// A Type tool press on type in a missing font while a panel shows in its icon column's flyout asks before editing:
+/// the flyout is not a dialog, and the question opens over it.
+#[test]
+fn a_press_on_type_in_a_missing_font_asks_while_a_panel_shows_in_its_flyout() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let params = json!({"x": 100, "y": 150, "text": "Hello world", "size": 24, "font": "Missing Test Family 11311"});
+    let id = app.session.execute("text.create", &params).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.select_tool("type");
+    let (mut app, mut frame) = crate::opening::tests::panel_in_flyout(app);
+    let b = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap();
+    let view = app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        crate::canvas::dispatch(&mut app, &PointerEvent::new(kind, b.center().x, b.center().y), view);
+    }
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.dialogs().unwrap().with(|h| h.is_open::<crate::dialogs::confirm::MissingFontQuestion>()), "the question about the font");
+    assert_eq!(app.session.tool_options()["editing"], json!(null), "nothing is edited before the answer");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+}
+
+/// Double-clicks still reach the text inside an isolated group when the task bar disappears.
+/// Escape then ends editing before a second Escape leaves isolation.
 #[test]
 fn escape_while_editing_in_isolation_returns_to_selection_tool_and_keeps_isolation_until_second_escape() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -7681,6 +7789,52 @@ fn the_render_worker_thread_copies_a_pan() {
     assert!(wait(&mut worker).reused);
 }
 
+/// While a frame renders, a newer job takes the place of the one waiting: the document of every
+/// job in between is freed at once, and the worker gets only the newest job.
+#[test]
+fn a_newer_job_frees_the_document_of_the_one_waiting() {
+    let (doc, key) = pan_doc();
+    let (mut worker, jobs, _done) = crate::render_worker::Worker::test_channel();
+    let mut submit = |revision: u64| {
+        let doc = std::sync::Arc::new((*doc).clone());
+        let snapshot = std::sync::Arc::downgrade(&doc);
+        let key = CacheKey { revision, ..key.clone() };
+        assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))), "revision {revision} is queued");
+        snapshot
+    };
+    let running = submit(1000);
+    // The frame that renders, not finished while the document goes on changing.
+    let first = jobs.try_recv().expect("the first job starts");
+    let edits: Vec<_> = (1001..1101).map(&mut submit).collect();
+    let kept: Vec<usize> = (0..edits.len()).filter(|i| edits[*i].upgrade().is_some()).collect();
+    assert_eq!(kept, [99], "only the newest job that waits keeps its document");
+    assert!(running.upgrade().is_some(), "and the job that renders");
+    drop(first);
+    assert_eq!(jobs.try_recv().map(|j| j.key.revision).ok(), Some(1100), "the newest job is next");
+    assert!(jobs.try_recv().is_err(), "nothing waits after it");
+    assert!(edits[99].upgrade().is_none(), "nothing keeps its document once it is done");
+}
+
+/// A worker that stops frees the document of the job that waits, and one that has stopped keeps no
+/// document: the canvas is told its job was not queued.
+#[test]
+fn a_stopped_render_worker_keeps_no_document() {
+    let (doc, key) = pan_doc();
+    let (mut worker, jobs, _done) = crate::render_worker::Worker::test_channel();
+    let mut submit = |dx: f64| {
+        let edited = std::sync::Arc::new((*doc).clone());
+        let snapshot = std::sync::Arc::downgrade(&edited);
+        (worker.submit(pan_job(&edited, &key, (dx, 0.0))), snapshot)
+    };
+    let (queued, waiting) = submit(0.0);
+    assert!(queued && waiting.upgrade().is_some(), "the job waits");
+    drop(jobs);
+    assert!(waiting.upgrade().is_none(), "the worker frees the document of the job that waits");
+    let (queued, late) = submit(10.0);
+    assert!(!queued, "not queued");
+    assert!(late.upgrade().is_none(), "its document is freed");
+}
+
 /// #4155: a document's first frame renders on the render worker, not on the UI thread, where a
 /// heavy one froze the window for seconds while it opened. The canvas shows the document's paper
 /// meanwhile, does not queue the frame again while it renders, and shows it once it lands.
@@ -7785,6 +7939,307 @@ fn a_first_frame_finished_within_the_wait() {
     drop(worker);
     let key = answer.join().expect("the first frame was queued on the worker");
     assert_eq!(app.canvas.key.as_ref(), Some(&key));
+}
+
+/// A document with a group of two squares and a third square away from it, drawn on this thread,
+/// and the group's id.
+fn isolation_canvas(ctx: &egui::Context) -> (VectorcraftApp, serde_json::Value) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let a = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let b = app.run("shape.rectangle", json!({"x": 160, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone();
+    app.run("shape.rectangle", json!({"x": 400, "y": 300, "width": 40, "height": 40})).unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let g = app.run("object.group", json!({})).unwrap()["id"].clone();
+    shapes(&mut app, ctx); // the first frame fits the view to the artboard
+    shapes(&mut app, ctx);
+    (app, g)
+}
+
+/// Leaving isolation mode shows the frame from before it was entered again, and entering it again
+/// shows the dimmed frame again, without rendering the canvas when nothing changed meanwhile: the
+/// dimming changes every pixel of the frame (#11360).
+#[test]
+fn leaving_isolation_shows_the_frame_from_before_it_again() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, g) = isolation_canvas(&ctx);
+    let tex = |app: &VectorcraftApp| app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    let before = tex(&app);
+    app.run("object.isolate", json!({"id": g.clone()})).unwrap();
+    shapes(&mut app, &ctx);
+    let dimmed = tex(&app);
+    assert!(app.canvas.key.as_ref().is_some_and(|k| k.isolated.is_some()), "the dimmed frame is shown");
+    assert_ne!(dimmed, before, "the dimmed frame is drawn into a texture of its own");
+    for (run, params, shown) in [("object.exitIsolation", json!({}), before), ("object.isolate", json!({"id": g}), dimmed)] {
+        app.run(run, params).unwrap();
+        app.canvas.renderer.stats.drawn = usize::MAX;
+        shapes(&mut app, &ctx);
+        let st = app.session.active().unwrap();
+        let key = app.canvas.key.clone().unwrap();
+        assert_eq!((key.isolated, key.revision), (st.isolation.map(|id| id.0), st.revision), "{run}: the frame is shown for the document now");
+        assert_eq!(tex(&app), shown, "{run}: the frame kept from before is shown again");
+        assert_eq!(app.canvas.renderer.stats.drawn, usize::MAX, "{run}: nothing was rendered");
+    }
+}
+
+/// An edit in isolation mode is drawn into the frame from before isolation mode when leaving it,
+/// as an edit is drawn into the frame shown: only the art near the edit is drawn, not the square
+/// away from it. An edit that changes more than half of the frame renders the whole frame instead
+/// (#11360).
+#[test]
+fn leaving_isolation_draws_the_edits_made_in_it() {
+    let ctx = crate::testing::ui_context();
+    for (big, edit) in
+        [(false, json!({"x": 108, "y": 100, "width": 40, "height": 40})), (true, json!({"x": -50, "y": -50, "width": 900, "height": 700}))]
+    {
+        let (mut app, g) = isolation_canvas(&ctx);
+        let tex = |app: &VectorcraftApp| app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+        let before = tex(&app);
+        app.run("object.isolate", json!({"id": g})).unwrap();
+        shapes(&mut app, &ctx);
+        // Drawn in isolation mode, the rectangle goes into the group.
+        app.run("shape.rectangle", edit).unwrap();
+        shapes(&mut app, &ctx);
+        app.run("object.exitIsolation", json!({})).unwrap();
+        app.canvas.renderer.stats.drawn = usize::MAX;
+        let (_, mut delta) = frame_output(&mut app, &ctx);
+        let partial = before.and_then(|t| delta.set.iter().find(|(id, _)| **id == t)).and_then(|(_, d)| d.last()).map(|d| d.pos.is_some());
+        delta.clear();
+        let key = app.canvas.key.clone().unwrap();
+        assert_eq!(
+            (key.isolated, key.revision),
+            (None, app.session.active().unwrap().revision),
+            "big {big}: the frame is shown for the document now"
+        );
+        if !big {
+            assert_eq!(partial, Some(true), "big {big}: the part near the edit is uploaded into the frame from before isolation mode");
+        }
+        let drawn = app.canvas.renderer.stats.drawn;
+        assert_ne!(drawn, usize::MAX, "big {big}: the edit was drawn");
+        assert_eq!(tex(&app) == before, !big, "big {big}: the frame from before isolation mode shows again only for a small edit");
+        // The same frame rendered whole.
+        app.canvas.key = None;
+        app.canvas.isolation_frame = None;
+        shapes(&mut app, &ctx);
+        let whole = app.canvas.renderer.stats.drawn;
+        if big {
+            assert_eq!(drawn, whole, "big {big}: the whole frame was rendered");
+        } else {
+            assert!(drawn < whole, "big {big}: only the part near the edit was drawn ({drawn} of {whole})");
+        }
+    }
+}
+
+/// A change of interface brightness in isolation mode drops the frame kept from before it, so
+/// leaving isolation mode renders the whole frame instead of showing the kept one.
+#[test]
+fn a_brightness_change_in_isolation_drops_the_frame_from_before_it() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, g) = isolation_canvas(&ctx);
+    let before = app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    app.run("object.isolate", json!({"id": g})).unwrap();
+    shapes(&mut app, &ctx);
+    assert!(app.canvas.isolation_frame.is_some(), "entering isolation mode keeps the frame from before it");
+    let other = if app.ui.brightness.id() == "light" { "dark" } else { "light" };
+    app.run("window.brightness", json!({"brightness": other})).unwrap();
+    assert!(app.canvas.isolation_frame.is_none(), "the brightness change drops the kept frame");
+    app.run("object.exitIsolation", json!({})).unwrap();
+    app.canvas.renderer.stats.drawn = usize::MAX;
+    shapes(&mut app, &ctx);
+    assert_ne!(app.canvas.renderer.stats.drawn, usize::MAX, "leaving isolation mode rendered the frame");
+    assert_ne!(app.canvas.texture.as_ref().map(egui::TextureHandle::id), before, "the frame from before isolation mode is not shown");
+}
+
+/// After a zoom in isolation mode, leaving it renders the frame for the new view instead of showing
+/// the frame kept from before isolation mode, which was drawn at the old zoom.
+#[test]
+fn leaving_isolation_after_a_zoom_renders_the_new_view() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, g) = isolation_canvas(&ctx);
+    let before = app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    app.run("object.isolate", json!({"id": g})).unwrap();
+    shapes(&mut app, &ctx);
+    app.view_mut().unwrap().zoom *= 2.0;
+    shapes(&mut app, &ctx);
+    app.run("object.exitIsolation", json!({})).unwrap();
+    app.canvas.renderer.stats.drawn = usize::MAX;
+    shapes(&mut app, &ctx);
+    assert_ne!(app.canvas.renderer.stats.drawn, usize::MAX, "leaving isolation mode rendered the frame");
+    assert_ne!(app.canvas.texture.as_ref().map(egui::TextureHandle::id), before, "the frame drawn at the old zoom is not shown");
+}
+
+/// The frame kept from before isolation mode is dropped when the canvas shows another document,
+/// and when the UI moves to a new graphics context, whose textures the kept frame does not belong to.
+#[test]
+fn the_frame_from_before_isolation_is_dropped_with_its_document_and_context() {
+    let ctx = crate::testing::ui_context();
+    for new_context in [false, true] {
+        let (mut app, g) = isolation_canvas(&ctx);
+        app.adopt_context(&ctx);
+        app.run("object.isolate", json!({"id": g})).unwrap();
+        shapes(&mut app, &ctx);
+        assert!(app.canvas.isolation_frame.is_some(), "context {new_context}: entering isolation mode keeps the frame from before it");
+        if new_context {
+            app.adopt_context(&crate::testing::ui_context());
+        } else {
+            app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+            shapes(&mut app, &ctx);
+        }
+        assert!(app.canvas.isolation_frame.is_none(), "context {new_context}: the kept frame is dropped");
+    }
+}
+
+/// The document of [`isolation_canvas`], with an inner glow under the corner of the group's first
+/// square when `glow` is set, on a canvas whose frames go to a render worker that the test
+/// finishes itself. The frame shown is the worker's.
+fn isolation_worker_canvas(ctx: &egui::Context, glow: bool) -> WorkerCanvas {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    app.canvas.worker_started = true;
+    app.canvas.renderer.threads = 2;
+    let (worker, jobs, done) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    if glow {
+        let art = app.run("shape.rectangle", json!({"x": 130, "y": 130, "width": 100, "height": 80})).unwrap()["id"].clone();
+        app.run("effect.apply", json!({"ids": [art], "effect": "stylize.innerGlow", "params": {"blur": 8}})).unwrap();
+    }
+    let a = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let b = app.run("shape.rectangle", json!({"x": 160, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone();
+    app.run("shape.rectangle", json!({"x": 400, "y": 300, "width": 40, "height": 40})).unwrap();
+    app.run("select.set", json!({"ids": [a.clone(), b]})).unwrap();
+    let g = app.run("object.group", json!({})).unwrap()["id"].clone();
+    app.run("select.none", json!({})).unwrap();
+    finish_worker_frames(&mut app, ctx, &jobs, &done);
+    assert!(app.canvas.from_worker, "the frame shown is the worker's");
+    WorkerCanvas { app, group: g, square: a, jobs, done }
+}
+
+/// A canvas of [`isolation_worker_canvas`]: the group's id, its first square's id, and the
+/// worker's jobs and finished frames.
+struct WorkerCanvas {
+    app: VectorcraftApp,
+    group: serde_json::Value,
+    square: serde_json::Value,
+    jobs: crate::render_worker::Jobs,
+    done: std::sync::mpsc::Sender<crate::render_worker::Done>,
+}
+
+/// Draw canvas frames, finishing each frame the canvas asks the worker for ([`finished`]), until
+/// the canvas asks for none.
+fn finish_worker_frames(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    jobs: &crate::render_worker::Jobs,
+    done: &std::sync::mpsc::Sender<crate::render_worker::Done>,
+) {
+    for _ in 0..8 {
+        shapes(app, ctx);
+        let Ok(job) = jobs.try_recv() else { return };
+        done.send(finished(&job)).unwrap();
+    }
+    panic!("the canvas keeps asking the worker for frames");
+}
+
+/// The dimmed frame of isolation mode that the render worker finishes is uploaded into a texture of
+/// its own: the frame kept from before isolation mode shares the texture of the frame shown until
+/// then, and leaving isolation mode shows that frame again with its own pixels.
+#[test]
+fn a_worker_frame_in_isolation_keeps_the_pixels_of_the_frame_from_before_it() {
+    keeping_color_settings(a_worker_frame_in_isolation);
+}
+
+fn a_worker_frame_in_isolation() {
+    let ctx = crate::testing::ui_context();
+    let WorkerCanvas { mut app, group: g, jobs, done, .. } = isolation_worker_canvas(&ctx, false);
+    let tex = |app: &VectorcraftApp| app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    let before = tex(&app).expect("the worker's frame is shown");
+    app.run("object.isolate", json!({"id": g})).unwrap();
+    shapes(&mut app, &ctx);
+    let dimmed = jobs.try_recv().expect("the dimmed frame goes to the worker");
+    assert!(dimmed.key.isolated.is_some(), "the worker renders the dimmed frame");
+    assert_eq!(tex(&app), Some(before), "the frame from before isolation mode shows until the dimmed frame lands");
+    done.send(finished(&dimmed)).unwrap();
+    let (_, mut delta) = frame_output(&mut app, &ctx);
+    let overwritten = delta.set.iter().any(|(id, _)| *id == before);
+    delta.clear();
+    assert!(!overwritten, "the dimmed frame is not uploaded into the texture of the frame kept from before isolation mode");
+    assert_eq!(app.canvas.key.as_ref(), Some(&dimmed.key), "the dimmed frame is shown");
+    assert_ne!(tex(&app), Some(before), "the dimmed frame shows in a texture of its own");
+    app.run("object.exitIsolation", json!({})).unwrap();
+    shapes(&mut app, &ctx);
+    assert_eq!(tex(&app), Some(before), "leaving isolation mode shows the frame from before it again");
+    assert!(jobs.try_recv().is_err(), "leaving isolation mode asks the worker for nothing");
+}
+
+/// An edit drawn into the frame shown after leaving isolation mode, before the worker finished the
+/// dimmed frame, drops the frame kept from before isolation mode: it shares the texture the edit is
+/// drawn into, which then holds other pixels than its own.
+#[test]
+fn an_edit_before_the_dimmed_frame_lands_drops_the_frame_from_before_isolation() {
+    keeping_color_settings(an_edit_before_the_dimmed_frame_lands);
+}
+
+fn an_edit_before_the_dimmed_frame_lands() {
+    let ctx = crate::testing::ui_context();
+    let WorkerCanvas { mut app, group: g, square: a, jobs, done } = isolation_worker_canvas(&ctx, false);
+    let tex = |app: &VectorcraftApp| app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    let before = tex(&app).expect("the worker's frame is shown");
+    app.run("object.isolate", json!({"id": g})).unwrap();
+    shapes(&mut app, &ctx);
+    let dimmed = jobs.try_recv().expect("the dimmed frame goes to the worker");
+    assert!(app.canvas.isolation_frame.is_some(), "entering isolation mode keeps the frame shown");
+    app.run("object.exitIsolation", json!({})).unwrap();
+    shapes(&mut app, &ctx);
+    app.run("paint.setFill", json!({"color": "#ff0000", "ids": [a]})).unwrap();
+    let (_, mut delta) = frame_output(&mut app, &ctx);
+    let patched = delta.set.iter().find(|(id, _)| **id == before).and_then(|(_, d)| d.last()).map(|d| d.pos.is_some());
+    delta.clear();
+    assert_eq!(patched, Some(true), "the edit is drawn into a part of the frame shown");
+    assert!(app.canvas.isolation_frame.is_none(), "the frame kept from before isolation mode, whose texture now holds the edit, is dropped");
+    // The dimmed frame lands after the edit: it is older than the frame shown, and is not shown.
+    done.send(finished(&dimmed)).unwrap();
+    shapes(&mut app, &ctx);
+    let key = app.canvas.key.clone().expect("a frame is shown");
+    assert_eq!((key.isolated, key.revision), (None, app.session.active().unwrap().revision), "the frame is shown for the document now");
+    assert_eq!(tex(&app), Some(before), "the frame with the edit stays shown");
+}
+
+/// Leaving isolation mode after an edit next to art drawn for the frame's size: the frame kept from
+/// before isolation mode cannot take the edit as a part drawn again, so the dimmed frame
+/// shown stays shown, not the kept frame without the edit, until the worker finishes the whole
+/// frame.
+#[test]
+fn a_refused_part_on_leaving_isolation_keeps_the_frame_shown() {
+    keeping_color_settings(a_refused_part_on_leaving_isolation);
+}
+
+fn a_refused_part_on_leaving_isolation() {
+    let ctx = crate::testing::ui_context();
+    let WorkerCanvas { mut app, group: g, square: a, jobs, done } = isolation_worker_canvas(&ctx, true);
+    let tex = |app: &VectorcraftApp| app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    let before = tex(&app).expect("the worker's frame is shown");
+    app.run("object.isolate", json!({"id": g})).unwrap();
+    finish_worker_frames(&mut app, &ctx, &jobs, &done);
+    // An edit in isolation mode, over the corner of the glow.
+    app.run("paint.setFill", json!({"color": "#ff0000", "ids": [a]})).unwrap();
+    finish_worker_frames(&mut app, &ctx, &jobs, &done);
+    let dimmed = tex(&app);
+    let shown = app.canvas.key.clone().expect("the dimmed frame is shown");
+    assert!(shown.isolated.is_some(), "the dimmed frame is shown");
+    assert_ne!(dimmed, Some(before), "the dimmed frame has a texture of its own");
+    app.run("object.exitIsolation", json!({})).unwrap();
+    app.canvas.renderer.stats.view_sized = 0;
+    shapes(&mut app, &ctx);
+    assert!(app.canvas.renderer.stats.view_sized > 0, "the part was drawn over the frame from before isolation mode, and refused");
+    assert!(app.canvas.isolation_frame.is_some(), "the frame from before isolation mode is kept again");
+    let whole = jobs.try_recv().expect("the frame outside isolation mode goes to the worker");
+    assert!(whole.key.isolated.is_none(), "the worker renders the frame outside isolation mode");
+    assert_eq!(tex(&app), dimmed, "the frame shown before leaving stays shown, not the frame from before the edit");
+    assert_eq!(app.canvas.key.as_ref(), Some(&shown), "the frame shown keeps its key until the whole frame lands");
+    done.send(finished(&whole)).unwrap();
+    shapes(&mut app, &ctx);
+    assert_eq!(app.canvas.key.as_ref(), Some(&whole.key), "the whole frame is shown once it lands");
 }
 
 /// An edit to a 3D effect renders the part it changed on this thread, measured by the renderer

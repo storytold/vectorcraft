@@ -838,14 +838,17 @@ fn fresh_dir(tag: &str) -> vectorcraft_testkit::TempDir {
 /// name of the same length).
 #[allow(clippy::unwrap_used, reason = "a test helper: a missing built-in profile fails the test")]
 fn icc_named(name: &str) -> Vec<u8> {
-    let builtin = cms::DISPLAY_P3;
-    assert_eq!(builtin.len(), name.len());
+    icc_profile_named(cms::DISPLAY_P3, name).unwrap()
+}
+
+fn icc_profile_named(builtin: &str, name: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    assert!(name.len() <= builtin.len());
     let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
-    let mut bytes = cms::icc_bytes(builtin).unwrap().to_vec();
-    let (from, to) = (utf16(builtin), utf16(name));
-    let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+    let mut bytes = cms::icc_bytes(builtin)?.to_vec();
+    let (from, to) = (utf16(builtin), utf16(&format!("{name:<width$}", width = builtin.len())));
+    let at = bytes.windows(from.len()).position(|w| w == from).ok_or("built-in profile description was not found")?;
     bytes[at..at + to.len()].copy_from_slice(&to);
-    bytes
+    Ok(bytes)
 }
 
 /// Puts the default Color Settings back, unregisters `profile` and deletes `paths` when dropped,
@@ -866,6 +869,46 @@ impl Drop for ColorSettingsReset {
             let _ = std::fs::remove_dir_all(path).or_else(|_| std::fs::remove_file(path));
         }
     }
+}
+
+#[test]
+fn rejecting_an_rgb_replacement_keeps_the_working_cmyk_profile() -> Result<(), Box<dyn std::error::Error>> {
+    rejected_working_profile_replacement("cmyk", cms::GENERIC_CMYK, cms::DISPLAY_P3)
+}
+
+#[test]
+fn rejecting_a_cmyk_replacement_keeps_the_working_rgb_profile() -> Result<(), Box<dyn std::error::Error>> {
+    rejected_working_profile_replacement("rgb", cms::DISPLAY_P3, cms::GENERIC_CMYK)
+}
+
+fn rejected_working_profile_replacement(space: &str, original: &str, replacement: &str) -> Result<(), Box<dyn std::error::Error>> {
+    const NAME: &str = "Keep-ICC";
+    let _g = restored_settings();
+    let _reset = ColorSettingsReset { profile: Some(NAME), paths: vec![] };
+    let dir = vectorcraft_testkit::TempDir::new("keep-working-profile");
+    let store = dir.join("profiles");
+    let path = dir.join("candidate.icc");
+    let mut s = session();
+    s.attach_profile_store(store.clone());
+    let bytes = icc_profile_named(original, NAME)?;
+    std::fs::write(&path, &bytes)?;
+    let params = json!({"path": path});
+    let loaded = s.execute("color.loadProfile", &params)?;
+    assert_eq!(loaded["name"], NAME);
+    assert_eq!(loaded["remembered"].as_bool(), Some(true));
+    s.execute("edit.colorSettings", &json!({space: NAME}))?;
+    let before = cms::working_settings();
+    let saved = std::fs::read_dir(&store)?.next().ok_or("profile store was empty")??.path();
+    let generation = cms::profiles_generation();
+
+    std::fs::write(&path, icc_profile_named(replacement, NAME)?)?;
+    assert!(s.execute("color.loadProfile", &params).is_err());
+    assert_eq!(cms::working_settings(), before);
+    assert!(cms::icc_bytes(NAME)?.as_ref() == bytes, "registered profile changed");
+    assert_eq!(std::fs::metadata(&saved)?.len(), bytes.len() as u64);
+    assert!(std::fs::read(saved)? == bytes, "saved profile changed");
+    assert_eq!(cms::profiles_generation(), generation, "profile caches were invalidated");
+    Ok(())
 }
 
 /// #6335: Edit › Color Settings come back in the next session: the working spaces (a loaded
@@ -1927,4 +1970,159 @@ fn a_converting_paste_into_its_own_document_keeps_its_image_keys() {
         .collect();
     assert_eq!(keys, ["pic"]);
     assert_eq!(doc.images.len(), 1, "no copy of the old blob");
+}
+
+/// A 16 × 16 CMYK TIFF of 100% magenta at 72 ppi, with the ICC profile `icc` when given.
+#[allow(clippy::unwrap_used, reason = "a test helper: a TIFF that can't be written fails the test")]
+fn magenta_cmyk_tiff(icc: Option<&[u8]>) -> Vec<u8> {
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    let inks = [0u8, 255, 0, 0].repeat(16 * 16);
+    let image = Image { width: 16, height: 16, data: &inks, photometric: Photometric::Separated, samples: 4, bits: 8, alpha: false };
+    write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc }).unwrap()
+}
+
+/// The images of the document in front.
+#[allow(clippy::unwrap_used, reason = "a test helper: a session without a document fails the test")]
+fn image_nodes(s: &Session) -> Vec<vectorcraft_doc::Node> {
+    let mut out = Vec::new();
+    s.doc().unwrap().doc.walk(|n| {
+        if matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)) {
+            out.push(n.clone());
+        }
+    });
+    out
+}
+
+/// The color the middle of the 16 × 16 pt document `d` draws in, with `r`.
+fn middle_color(r: &mut Renderer, d: &vectorcraft_doc::Document) -> [i32; 3] {
+    let px = r.render(d, 16, 16, Affine::IDENTITY, &RenderOptions::default()).pixels;
+    let at = (8 * 16 + 8) * 4;
+    [px[at], px[at + 1], px[at + 2]].map(i32::from)
+}
+
+/// `got` is within 3 of `want` in each channel.
+fn near_rgb(got: [i32; 3], want: [i32; 3]) -> bool {
+    got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 3)
+}
+
+/// A CMYK TIFF opened, or made a template of, while the CMYK policy is Preserve Embedded Profiles
+/// shows its inks through the CMYK profile it embeds, as the color settings convert with that
+/// profile, and keeps its bytes, inks and profile; the document is not assigned the profile. The
+/// choice is saved and read back, and copied with the image. The same file opened with Preserve
+/// Numbers, an untagged one, a placed one and one whose profile can't convert show the inks
+/// through the working CMYK profile. Both ways of showing one image's pixels are kept apart, and
+/// a new working CMYK profile changes only the images that show through it.
+#[test]
+fn a_cmyk_tiff_opened_with_preserve_embedded_profiles_shows_its_inks_through_its_profile() {
+    let _g = settings();
+    let dir = fresh_dir("embedded-cmyk-tiff");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![dir.clone()] };
+    std::fs::create_dir_all(&dir).unwrap();
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let (tagged, untagged, unusable, saved) =
+        (dir.join("tagged.tif"), dir.join("untagged.tif"), dir.join("unusable.tif"), dir.join("saved.vectorcraft"));
+    std::fs::write(&tagged, magenta_cmyk_tiff(Some(&icc))).unwrap();
+    std::fs::write(&untagged, magenta_cmyk_tiff(None)).unwrap();
+    // A CMYK profile header with nothing a transform can be read from.
+    let mut broken = vec![0u8; 400];
+    broken[..4].copy_from_slice(&400u32.to_be_bytes());
+    broken[12..16].copy_from_slice(b"prtr");
+    broken[16..20].copy_from_slice(b"CMYK");
+    broken[20..24].copy_from_slice(b"Lab ");
+    broken[36..40].copy_from_slice(b"acsp");
+    std::fs::write(&unusable, magenta_cmyk_tiff(Some(&broken))).unwrap();
+    let magenta = [0.0, 1.0, 0.0, 0.0];
+    let rgb8 = |c: [f32; 3]| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32);
+    let working = cms::working();
+    let (own, plain) = (rgb8(working.with_cmyk_icc(&icc).unwrap().cmyk_to_srgb(magenta, false)), rgb8(working.cmyk_to_srgb(magenta, false)));
+    assert!(own.iter().zip(plain).any(|(a, b)| (a - b).abs() > 10), "the profiles differ: {own:?} vs {plain:?}");
+    let open = |path: &std::path::Path, policy: &str| {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": policy}));
+        let r = exec(&mut s, "document.open", json!({"path": path.to_str().unwrap()}));
+        (r, s)
+    };
+    let embedded = |s: &Session| image_nodes(s).iter().map(|n| n.extras().embedded_profile).collect::<Vec<_>>();
+    let shown = |s: &Session| middle_color(&mut Renderer::new(), &s.doc().unwrap().doc);
+
+    let (_, mut kept) = open(&tagged, "preserveEmbedded");
+    assert_eq!(embedded(&kept), [true]);
+    assert!(near_rgb(shown(&kept), own), "{:?} vs {own:?}", shown(&kept));
+    assert_eq!(doc_profiles(&kept.doc().unwrap().doc), (None, None), "the document is not assigned the profile");
+    {
+        let d = &kept.doc().unwrap().doc;
+        let blob = d.images.values().next().unwrap();
+        assert_eq!(blob.bytes.as_slice(), std::fs::read(&tagged).unwrap().as_slice(), "the file's bytes");
+        assert_eq!(blob.cmyk_icc_profile().as_deref(), Some(&icc[..]));
+        assert!(blob.cmyk().unwrap().data.chunks(4).all(|p| p == [0, 255, 0, 0]), "the inks as they are");
+    }
+
+    for (path, policy) in [(&tagged, "preserveNumbers"), (&tagged, "off"), (&untagged, "preserveEmbedded")] {
+        let (_, s) = open(path, policy);
+        assert_eq!(embedded(&s), [false], "{path:?} {policy}");
+        assert!(near_rgb(shown(&s), plain), "{path:?} {policy}: {:?} vs {plain:?}", shown(&s));
+    }
+    let (r, s) = open(&unusable, "preserveEmbedded");
+    assert_eq!(embedded(&s), [false]);
+    assert!(near_rgb(shown(&s), plain), "{:?} vs {plain:?}", shown(&s));
+    let warned = r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("CMYK profile the image embeds"));
+    assert!(warned, "{r}");
+
+    // Place keeps the working profile.
+    let mut placed = session();
+    exec(&mut placed, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
+    exec(&mut placed, "file.place", json!({"path": tagged.to_str().unwrap()}));
+    assert_eq!(embedded(&placed), [false]);
+
+    // New from Template reads the file as opening does.
+    let mut from_template = session();
+    exec(&mut from_template, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
+    exec(&mut from_template, "file.newFromTemplate", json!({"path": tagged.to_str().unwrap()}));
+    assert_eq!(embedded(&from_template), [true]);
+
+    // Saved and opened again under another policy, and copied and pasted.
+    exec(&mut kept, "file.saveAs", json!({"path": saved.to_str().unwrap()}));
+    let (_, mut reopened) = open(&saved, "preserveNumbers");
+    assert_eq!(embedded(&reopened), [true]);
+    assert!(near_rgb(shown(&reopened), own), "{:?} vs {own:?}", shown(&reopened));
+    assert_eq!(
+        reopened.doc().unwrap().doc.images.values().next().unwrap().bytes.as_slice(),
+        std::fs::read(&tagged).unwrap().as_slice(),
+        "the file's bytes, saved"
+    );
+    let id = image_nodes(&reopened)[0].id;
+    select(&mut reopened, &[id]);
+    exec(&mut reopened, "edit.copy", json!({}));
+    exec(&mut reopened, "edit.paste", json!({}));
+    assert_eq!(embedded(&reopened), [true, true], "copied with the image");
+
+    // One image shown both ways, by renderers that drew the other way first.
+    let flagged = kept.doc().unwrap().doc.as_ref().clone();
+    let mut unflagged = flagged.clone();
+    unflagged.edit_nodes_where(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)), |n| n.extras_mut().embedded_profile = false);
+    let mut r = Renderer::new();
+    assert!(near_rgb(middle_color(&mut r, &flagged), own));
+    assert!(near_rgb(middle_color(&mut r, &unflagged), plain), "{:?} vs {plain:?}", middle_color(&mut r, &unflagged));
+    let mut r = Renderer::new();
+    assert!(near_rgb(middle_color(&mut r, &unflagged), plain));
+    assert!(near_rgb(middle_color(&mut r, &flagged), own), "{:?} vs {own:?}", middle_color(&mut r, &flagged));
+    // Shrunk through the image's mips, made and then kept.
+    let mips = RenderOptions { image_mips: true, ..Default::default() };
+    let quarter = |r: &mut Renderer, d: &vectorcraft_doc::Document| {
+        let px = r.render(d, 4, 4, Affine::scale(0.25), &mips).pixels;
+        let at = (2 * 4 + 2) * 4;
+        [px[at], px[at + 1], px[at + 2]].map(i32::from)
+    };
+    for _ in 0..2 {
+        assert!(near_rgb(quarter(&mut r, &flagged), own), "{:?} vs {own:?}", quarter(&mut r, &flagged));
+        assert!(near_rgb(quarter(&mut r, &unflagged), plain), "{:?} vs {plain:?}", quarter(&mut r, &unflagged));
+    }
+
+    // Another working CMYK profile changes the image shown through it only.
+    cms::set_active(&cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..cms::working_settings() }).unwrap();
+    let other = rgb8(cms::working().cmyk_to_srgb(magenta, false));
+    assert!(other.iter().zip(plain).any(|(a, b)| (a - b).abs() > 3), "the working profiles differ: {other:?} vs {plain:?}");
+    let own_now = rgb8(cms::working().with_cmyk_icc(&icc).unwrap().cmyk_to_srgb(magenta, false));
+    assert!(near_rgb(middle_color(&mut r, &unflagged), other), "{:?} vs {other:?}", middle_color(&mut r, &unflagged));
+    assert!(near_rgb(middle_color(&mut r, &flagged), own_now), "{:?} vs {own_now:?}", middle_color(&mut r, &flagged));
 }

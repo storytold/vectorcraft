@@ -9,10 +9,10 @@ mod family;
 mod gesture;
 
 use craft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
+use craft_pathops as po;
+use craft_pathops::{Cap, Join};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::{Cap, Join};
 
 use crate::{Action, PenPose, Tool, ToolContext};
 
@@ -38,6 +38,9 @@ pub const MIN_FIT_TOLERANCE: f64 = MIN_FIDELITY / 640.0;
 /// Fidelity the tools and their Tool Options take (100 px) at the lowest zoom (3.13 %), about 3195 pt.
 /// A change to either range changes this bound with it.
 pub const MAX_FIT_TOLERANCE: f64 = 100.0 / 0.0313;
+
+/// The coarsest document-space fit for a fixed Eraser cutter, equal to the closest Simplify slider setting.
+pub const ERASER_MAX_FIT_TOLERANCE: f64 = 1.0 / 32.0;
 
 /// The lowest Fidelity (screen pixels) the Smooth tool takes.
 pub const SMOOTH_MIN_FIDELITY: f64 = 0.05;

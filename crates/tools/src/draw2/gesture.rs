@@ -38,12 +38,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, PathSeg, Point, Rect, Vec2, shapes};
+use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_brush::{BristleShape, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_pathops as po;
 
-use super::{FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
+use super::{ERASER_MAX_FIT_TOLERANCE, FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
 use crate::guides::DrawSnap;
 use crate::{Action, Cursor, Mods, Overlay, PenPose, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 use area::{AreaKey, AreaPreview};
@@ -92,9 +92,9 @@ const SMOOTH_SMOOTHNESS: f64 = 50.0;
 /// Eraser takes the 45° step it lies nearest to.
 const ERASER_SHIFT_PX: f64 = 3.0;
 
-/// The `fidelity` (points) the Pencil and the Paintbrush send `path.freehand` for `px` screen pixels
-/// at the current zoom, within the range the command takes
+/// Convert `px` screen pixels to a fit tolerance in points within the freehand fit bounds
 /// ([`super::MIN_FIT_TOLERANCE`]..[`super::MAX_FIT_TOLERANCE`]).
+/// The Eraser caps this further at [`ERASER_MAX_FIT_TOLERANCE`].
 fn fit_tolerance(cx: &ToolContext, px: f64) -> f64 {
     cx.tol(px).clamp(super::MIN_FIT_TOLERANCE, super::MAX_FIT_TOLERANCE)
 }
@@ -1656,9 +1656,10 @@ impl GestureTool {
                     "mergeOnlySelection": self.merge_only_selection
                 }),
             )],
-            "eraser" => vec![Action::Exec(
-                "path.eraseRegion".into(),
-                json!({
+            // The bounded drag preview follows the samples, as for the Blob Brush. The fixed-tip
+            // filled cut can fit its cutter more closely at higher zoom when it commits.
+            "eraser" => {
+                let mut params = json!({
                     "points": self.stroke_json(),
                     "size": self.size,
                     "sizeMode": self.size_mode.id(),
@@ -1669,8 +1670,12 @@ impl GestureTool {
                     "roundness": self.roundness,
                     "roundnessMode": self.roundness_mode.id(),
                     "roundnessVariation": self.roundness_variation
-                }),
-            )],
+                });
+                if self.tip_modes().iter().all(|mode| *mode == Variation::Fixed) {
+                    params["fidelity"] = json!(fit_tolerance(cx, 0.125).min(ERASER_MAX_FIT_TOLERANCE));
+                }
+                vec![Action::Exec("path.eraseRegion".into(), params)]
+            }
             "knife" if pts.len() >= 2 => vec![Action::Exec("path.knife".into(), json!({"points": points_json(pts)}))],
             "smooth" if pts.len() >= 2 && has_selected_smooth_path(cx) => {
                 vec![Action::Exec(

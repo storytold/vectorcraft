@@ -20,8 +20,10 @@ impl Folder {
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
+    /// The path of `name` (a relative path written with `/`) in this folder, with the system's own
+    /// separators, as the engine writes the paths it builds.
     pub(crate) fn file(&self, name: &str) -> String {
-        self.0.join(name).to_string_lossy().into_owned()
+        name.split('/').fold(self.0.clone(), |path, part| path.join(part)).to_string_lossy().into_owned()
     }
 }
 
@@ -83,6 +85,13 @@ pub(crate) fn write(path: &str, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
 }
 
+/// Give the file at `path` a modification time older than the file system's time step, which a
+/// link to it keeps (a link read within that step of the file's time keeps none).
+pub(crate) fn settle(path: impl AsRef<Path>) {
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+}
+
 pub(crate) fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -132,11 +141,53 @@ pub(crate) fn open(s: &mut Session, path: &str) -> Value {
 }
 
 #[test]
+fn placed_document_metadata_does_not_probe_changed_files() {
+    use crate::cmd::fileio::touched;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let dir = Folder::new("placed-document-metadata");
+    let path = dir.file("flyer.pdf");
+    write(&path, &pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 100 50 re f")], None));
+    let mut s = session();
+    let id = s.execute("file.place", &json!({"path": path, "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    write(&path, b"The source PDF changed after it was placed.");
+
+    let reads_source = |seen: &[String]| seen.iter().any(|read| Path::new(read) == Path::new(&path));
+    for params in [json!({"id": id}), json!({"id": id, "metadataOnly": false})] {
+        let (checked, seen) = touched(|| s.execute("links.info", &params).unwrap());
+        assert_eq!(checked["status"], "modified");
+        assert!(reads_source(&seen), "normal Link Info reads the changed source: {seen:?}");
+    }
+
+    for params in [json!({"id": id, "metadataOnly": true}), json!({"metadataOnly": true})] {
+        let (info, seen) = touched(|| s.execute("links.info", &params).unwrap());
+        assert!(!reads_source(&seen), "stored metadata must not read the changed source: {seen:?}");
+        assert_eq!(info["id"], id);
+        assert_eq!((info["fileName"].as_str(), info["format"].as_str()), (Some("flyer.pdf"), Some("PDF")));
+        assert_eq!(info["page"], 1);
+        for field in ["status", "path", "link", "location", "fileSize", "modified", "created"] {
+            assert!(info.get(field).is_none(), "{field}: {info}");
+        }
+    }
+    for value in [Value::Null, json!(0), json!("true"), json!([]), json!({})] {
+        let (result, seen) = touched(|| s.execute("links.info", &json!({"id": id, "metadataOnly": value})));
+        assert!(result.is_err());
+        assert!(!reads_source(&seen), "an invalid flag must not read the source: {seen:?}");
+    }
+    let image = dir.file("picture.png");
+    write(&image, &png(8, 8, RED));
+    let image = place(&mut s, &image);
+    assert!(s.execute("links.info", &json!({"id": image.0, "metadataOnly": true})).is_err());
+}
+
+#[test]
 fn a_placed_link_records_the_file_and_the_document_saves_only_a_preview() {
     let dir = Folder::new("record");
     let pic = dir.file("art/photo.png");
     let bytes = png(600, 300, RED);
     write(&pic, &bytes);
+    settle(&pic);
     let mut s = session();
     let id = place(&mut s, &pic);
     let im = image(&s, id);
@@ -1453,6 +1504,47 @@ fn a_missing_link_renders_its_preview_and_relinks() {
     assert!(s.execute("links.relink", &json!({"ids": [id.0]})).is_err(), "path or folder");
 }
 
+/// Crop Image and its trim refuse a linked image that shows its preview: the image, its pixels,
+/// its link and the history stay as they were, and it can be cropped again once its file is back.
+#[test]
+fn crop_and_trim_refuse_a_linked_image_that_shows_its_preview() {
+    let dir = Folder::new("crop-missing");
+    let pic = dir.file("photo.png");
+    // Clear but for a block in the middle, so the trim has something to cut.
+    let full = image::RgbaImage::from_fn(600, 300, |x, y| {
+        let [r, g, b] = RED;
+        if (200..400).contains(&x) && (100..200).contains(&y) { image::Rgba([r, g, b, 255]) } else { image::Rgba([0; 4]) }
+    });
+    let mut bytes = vec![];
+    full.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    write(&pic, &bytes);
+    let mut s = session();
+    let id = place(&mut s, &pic);
+    let doc_path = dir.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+    std::fs::remove_file(&pic).unwrap();
+    open(&mut s, &doc_path);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let before = image(&s, id);
+    assert!(s.doc().unwrap().doc.images[&before.key].is_proxy(), "the preview stands in");
+    let pixels = s.doc().unwrap().doc.images.clone();
+    let b = bounds(&s, id);
+    let half = json!([b.x0, b.y0, b.width() / 2.0, b.height()]);
+    for p in [json!({"rect": half}), json!({"rect": [b.x0 + 0.3, b.y0 + 0.3, 50, 50], "ppi": 36}), json!({"trim": true})] {
+        let e = s.execute("object.cropImage", &p).unwrap_err().to_string();
+        assert!(e.contains("the linked image shows its preview"), "{p}: {e}");
+        assert_eq!((image(&s, id), bounds(&s, id)), (before.clone(), b), "{p}");
+        assert!(s.doc().unwrap().doc.images == pixels, "{p}: the pixels");
+        assert!(s.doc().unwrap().history.undo.is_empty(), "{p}: no undo step");
+    }
+    // The file is back: opened again, the image is trimmed to the block it holds.
+    write(&pic, &bytes);
+    open(&mut s, &doc_path);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("object.cropImage", &json!({"trim": true})).unwrap();
+    assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(200), Some(100)), "{r}");
+}
+
 /// The path of the file image `id` links to.
 fn link_path(s: &Session, id: NodeId) -> String {
     image(s, id).link.map(|l| l.path).unwrap_or_default()
@@ -2233,6 +2325,7 @@ fn links_of_an_imported_file_are_found_by_their_relative_folder() {
 
     let bytes = png(600, 300, RED);
     write(&pic, &bytes);
+    settle(&pic);
     let r = open(&mut s, &native);
     assert_eq!(&r["missingLinks"], &json!([]), "the native copy finds the file: {r}");
     let r = open(&mut s, &doc_path);

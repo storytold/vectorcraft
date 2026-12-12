@@ -66,6 +66,7 @@ mod emptytype;
 mod envelope;
 mod envelope_distort;
 mod envelope_edit;
+mod escape_during_drag;
 pub(super) mod expand;
 mod expand_symbols;
 mod eyedropper;
@@ -1357,10 +1358,14 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
     for (id, p) in calls {
         assert_eq!(s.execute(id, &p).unwrap(), json!({"ids": [a.0]}), "{id} {p}");
         assert_eq!(history(&s), before, "{id} {p}");
-        // The journal adds the frame a scale acted in, so a replay acts in the same one.
+        // The journal adds the frame a scale acted in and the point a live shape turned about, so a
+        // replay acts in the same one.
         let mut recorded = p;
         if id == "object.scale" {
             recorded["basis"] = json!("box");
+        }
+        if id == "object.rotate" {
+            recorded["pivot"] = json!("shape");
         }
         assert_eq!(s.journal.last().unwrap(), &(id.to_string(), recorded));
     }

@@ -460,11 +460,21 @@ fn blend_make_undo_is_one_step() {
 #[test]
 fn blend_replace_spine_follows_path() {
     let mut s = session();
-    let (_, _, g) = blend(&mut s, json!({"steps": 5}));
+    s.execute("object.blend.createSpine", &json!({"mode":"never"})).unwrap();
+    let (key, _, g) = blend(&mut s, json!({"steps": 5}));
+    let enabled = crate::find_command("object.blend.replaceSpine").unwrap().enabled;
+    let can_reverse = crate::find_command("object.blend.reverseSpine").unwrap().enabled;
+    sel(&mut s, &[g]);
+    assert!(enabled(&s).is_err(), "Replace Spine requires a separate path");
+    assert!(can_reverse(&s).is_err(), "Reverse Spine requires an existing spine");
+    sel(&mut s, &[g, key]);
+    assert!(enabled(&s).is_err(), "a key in the blend cannot be used as its replacement spine");
     // Half circle of radius 100 around (200, 300).
     let arc = id_of(&s.execute("path.create", &json!({"d": "M100 300 C100 245 145 200 200 200 C255 200 300 245 300 300"})).unwrap());
     sel(&mut s, &[g, arc]);
+    assert!(enabled(&s).is_ok(), "a separate selected path is available as a spine");
     s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    assert!(can_reverse(&s).is_ok(), "Reverse Spine is available after adding a spine");
     assert!(s.doc().unwrap().doc.node(arc).is_none(), "the path is consumed");
     let st = steps_of(&s, g);
     assert_eq!(st.len(), 7);

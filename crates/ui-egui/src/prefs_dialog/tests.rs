@@ -218,7 +218,7 @@ fn artboard_shadows_are_on_for_old_preferences_and_the_dialog_persists_off() {
 #[test]
 fn saved_scheme_accent_and_canvas_color_show_from_the_first_frame() {
     let mut app = app();
-    for (key, value) in [("uiColorScheme", "classic"), ("uiAccent", "pink"), ("canvasColor", "white")] {
+    for (key, value) in [("uiColorScheme", "modern"), ("uiAccent", "pink"), ("canvasColor", "white")] {
         app.run("prefs.set", json!({"key": key, "value": value})).unwrap();
     }
     let ctx = crate::testing::ui_context();
@@ -227,12 +227,34 @@ fn saved_scheme_accent_and_canvas_color_show_from_the_first_frame() {
         out.textures_delta.clear();
         let shown = crate::theme::root_theme(&app.session.prefs);
         assert_ne!(shown.0, crate::theme::root_theme(&Prefs::default()).0, "the saved scheme");
-        // Classic keeps its own accent whatever accent is saved, as production's Classic tokens did.
-        let classic = Prefs { ui_color_scheme: "classic".into(), ui_brightness: app.session.prefs.ui_brightness.clone(), ..Prefs::default() };
-        let want = crate::theme::root_theme(&classic);
-        assert!(shown.0 == want.0 && shown.2 == want.2, "the saved accent");
+        // Modern seeds the theme with the saved accent; its default accent, Coral, is in its theme files.
+        let coral = Prefs { ui_color_scheme: "modern".into(), ui_brightness: app.session.prefs.ui_brightness.clone(), ..Prefs::default() };
+        let modern = crate::theme::root_theme(&coral);
+        assert!(shown.0 == modern.0 && shown.2.is_some() && shown.2 != modern.2, "the saved accent");
         assert_eq!(canvas_color(&app.session.prefs.canvas_color), Some(egui::Color32::WHITE));
     }
+}
+
+/// #11351: a new install and a preferences file without a Color Scheme start with Classic, a file
+/// that saved Modern keeps it, and a value this version does not know draws Classic.
+#[test]
+fn classic_is_the_default_scheme_and_a_saved_modern_is_kept() {
+    use crate::theme::{Scheme, root_theme};
+    let scheme = |a: &VectorcraftApp| Scheme::parse(&a.session.prefs.ui_color_scheme);
+    let fresh = app();
+    assert_eq!(scheme(&fresh), Some(Scheme::Classic), "a new install");
+    let restored = |saved: Value| {
+        let mut a = app();
+        a.ui.engine_prefs = saved;
+        restore(&mut a);
+        a
+    };
+    assert_eq!(scheme(&restored(json!({"gridlineEvery": 50}))), Some(Scheme::Classic), "a file without a Color Scheme");
+    let modern = restored(json!({"uiColorScheme": "modern"}));
+    assert_eq!(scheme(&modern), Some(Scheme::Modern), "a saved Modern");
+    assert_ne!(root_theme(&modern.session.prefs).0, root_theme(&fresh.session.prefs).0, "Modern draws its own theme");
+    let unknown = restored(json!({"uiColorScheme": "sepia"}));
+    assert_eq!(root_theme(&unknown.session.prefs).0, root_theme(&fresh.session.prefs).0, "an unknown scheme");
 }
 
 /// A Render Threads change made after the preferences were applied restarts the canvas renderer at
@@ -402,6 +424,35 @@ fn reset_preferences_keeps_an_edit_of_general_units() {
     confirm(&mut c).unwrap();
     assert_eq!(c.session.prefs.units_general, Prefs::default().units_general, "the saved unit is reset");
     assert_eq!(c.session.active().unwrap().doc.units.key(), Prefs::default().units_general, "the document's units stay");
+}
+
+/// A General unit chosen in Preferences still sets the document's units, with one undo step, when another page is
+/// reset before Apply or OK.
+#[test]
+fn a_reset_of_another_page_keeps_a_general_units_edit() {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    for apply in [true, false] {
+        let mut a = app();
+        a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        a.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        let undo = a.session.active().unwrap().history.undo.len();
+        open(&mut a, Some("Units"));
+        set_field(&mut a, "unitsGeneral", json!("inches")).unwrap();
+        let mut w = a.prefs.take().expect("Preferences is open");
+        let mut m = model::Live { app: &mut a, w: &mut w };
+        m.reset_page("Type");
+        if apply {
+            m.apply().unwrap();
+        }
+        a.prefs = Some(w);
+        if !apply {
+            confirm(&mut a).unwrap();
+        }
+        let st = a.session.active().unwrap();
+        assert_eq!(st.doc.units, vectorcraft_doc::Unit::Inches, "apply: {apply}");
+        assert_eq!(st.history.undo.len(), undo + 1, "one undo step, apply: {apply}");
+        assert_eq!(a.session.prefs.units_general, "inches");
+    }
 }
 
 /// Smart Guides, Snap to Grid and Enable Contextual Task Bar, the UI-only rows.

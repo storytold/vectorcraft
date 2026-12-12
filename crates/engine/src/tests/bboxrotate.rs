@@ -1241,3 +1241,99 @@ fn a_shape_being_drawn_reports_whether_a_preview_is_applied() {
         assert!(!s.interaction_unapplied(), "{what}: no interaction after the release");
     }
 }
+
+/// #11385: `object.rotate` with no origin turns a single live triangle about the point it was drawn
+/// about, so its centre point (Attributes panel › Show Center) stays put through the turn. An
+/// `origin` still names the point to turn about.
+#[test]
+fn rotating_a_live_triangle_keeps_its_centre_point_in_place() {
+    let mut s = session();
+    let id = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 200, "radius": 60, "sides": 3})).unwrap());
+    sel(&mut s, &[id]);
+    let centre = |s: &Session| {
+        let st = s.doc().unwrap();
+        st.doc.node(id).unwrap().center_point_with(&st.doc.symbol_boxes()).unwrap()
+    };
+    let drawn_about = Point::new(300.0, 200.0);
+    assert!(centre(&s).distance(drawn_about) < 1e-9, "{:?}", centre(&s));
+    s.execute("object.rotate", &json!({"angle": 37})).unwrap();
+    assert!(centre(&s).distance(drawn_about) < 1e-9, "after 37°: {:?}", centre(&s));
+    // The journal names the pivot, so a replay turns about the same point.
+    let (cmd, recorded) = s.journal.last().unwrap().clone();
+    assert_eq!(recorded["pivot"], "shape");
+    s.replay(&cmd, &recorded).unwrap();
+    assert!(centre(&s).distance(drawn_about) < 1e-9, "a replay of it: {:?}", centre(&s));
+    s.execute("object.rotate", &json!({"angle": 90, "origin": [0, 0]})).unwrap();
+    assert!(centre(&s).distance(Point::new(200.0, -300.0)) < 1e-9, "about the origin given: {:?}", centre(&s));
+    assert!(s.execute("object.rotate", &json!({"angle": 10, "pivot": "middle"})).is_err(), "an unknown pivot");
+}
+
+/// #11385: a rotation recorded on a selection that has no shape center (two objects) still notes
+/// `pivot: "shape"`, so the step played later on a single live triangle turns it about its center
+/// point and not about its box. With an `origin` given, no pivot is noted.
+#[test]
+fn a_rotate_recorded_on_two_objects_plays_on_a_live_triangle_about_its_centre() {
+    let mut s = session();
+    let a = id_of(&s.execute("shape.polygon", &json!({"cx": 100, "cy": 100, "radius": 40, "sides": 3})).unwrap());
+    let b = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 100, "radius": 40, "sides": 3})).unwrap());
+    sel(&mut s, &[a, b]);
+    s.execute("object.rotate", &json!({"angle": 37})).unwrap();
+    let (cmd, recorded) = s.journal.last().unwrap().clone();
+    assert_eq!(recorded["pivot"], "shape", "{recorded}");
+    let t = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 400, "radius": 60, "sides": 3})).unwrap());
+    sel(&mut s, &[t]);
+    s.replay(&cmd, &recorded).unwrap();
+    let centre = s.doc().unwrap().doc.node(t).unwrap().live_shape().unwrap().center().unwrap();
+    assert!(centre.distance(Point::new(300.0, 400.0)) < 1e-9, "{centre:?}");
+    s.execute("object.rotate", &json!({"angle": 10, "origin": [0, 0]})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("pivot").is_none(), "{:?}", s.journal.last());
+}
+
+/// A malformed `origin` is an error for Rotate, Scale, Reflect and Shear and changes nothing; it is
+/// not read as an omitted one. A null `origin` gives the default point.
+#[test]
+fn a_malformed_origin_is_an_error() {
+    let mut s = session();
+    let id = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 200, "radius": 60, "sides": 3})).unwrap());
+    sel(&mut s, &[id]);
+    let before = s.doc().unwrap().doc.clone();
+    for (cmd, mut p) in [
+        ("object.rotate", json!({"angle": 30})),
+        ("object.scale", json!({"sx": 50})),
+        ("object.reflect", json!({"axis": "vertical"})),
+        ("object.shear", json!({"angle": 20})),
+    ] {
+        for origin in [json!([0]), json!([10, 20, 30]), json!("centre"), json!({"x": 0, "y": 0})] {
+            p["origin"] = origin;
+            assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
+            assert_eq!(s.doc().unwrap().doc, before, "{cmd} {p}");
+        }
+    }
+    s.execute("object.rotate", &json!({"angle": 30, "origin": null})).unwrap();
+    let centre = s.doc().unwrap().doc.node(id).unwrap().live_shape().unwrap().center().unwrap();
+    assert!(centre.distance(Point::new(300.0, 200.0)) < 1e-9, "a null origin: {centre:?}");
+}
+
+/// #11385: `pivot: "box"`, and a saved `object.rotate` step without `pivot` (recorded before it),
+/// turn a live triangle about its bounding box's center, as before.
+#[test]
+fn a_box_pivot_and_an_old_saved_rotate_turn_a_live_triangle_about_its_box() {
+    let turned = |run: &dyn Fn(&mut Session)| {
+        let mut s = session();
+        let id = id_of(&s.execute("shape.polygon", &json!({"cx": 300, "cy": 200, "radius": 60, "sides": 3})).unwrap());
+        sel(&mut s, &[id]);
+        run(&mut s);
+        s.doc().unwrap().doc.node(id).unwrap().live_shape().unwrap().center().unwrap()
+    };
+    // The box's center is (300, 185); turning 90° counter-clockwise about it takes (300, 200) to
+    // (315, 185).
+    let about_box = Point::new(315.0, 185.0);
+    let boxed = turned(&|s| {
+        s.execute("object.rotate", &json!({"angle": 90, "pivot": "box"})).unwrap();
+    });
+    assert!(boxed.distance(about_box) < 1e-9, "{boxed:?}");
+    let replayed = turned(&|s| {
+        s.replay("object.rotate", &json!({"angle": 90})).unwrap();
+    });
+    assert!(replayed.distance(about_box) < 1e-9, "{replayed:?}");
+}

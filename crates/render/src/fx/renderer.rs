@@ -1,4 +1,4 @@
-use super::bounds::{cull_bounds, dotted, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
+use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, ItemGeom, Kept, KeptImage, Made, Reads, Shadow, ShadowEntry};
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
@@ -467,6 +467,8 @@ impl Renderer {
         let bounds = rasterize_bounds(f.symbols, n, &rfx);
         // Under Rasterize the content reaches as far as its fills' and strokes' raster effects paint.
         let reach = bounds.map_or(reach, |b| reach.union(b));
+        // Object filters also cover paint moved or spread by fill and stroke effects.
+        let reach = if rfx.is_empty() { reach } else { drawn_bounds(f.symbols, n).map_or(reach, |b| reach.union(b)) };
         // One of several placements of a path's Rasterize image ([`Self::draw_staged`]).
         let placement = self.fx_placement.take();
         let (slot, kept) = placement.as_ref().map_or((0, None), |(slot, kept)| (*slot, Some(&**kept)));
@@ -823,6 +825,9 @@ impl Renderer {
     /// Draw `art`, the art [`Self::fx_art`] made for `a`. Type art that `fx_arts` keeps for `a` is
     /// drawn as `fx_owner`, so [`Self::draw_text`] takes its glyph geometry from `texts`.
     fn draw_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, art: &Arc<Node>) {
+        if f.opts.shadows_only {
+            return;
+        }
         let kept =
             matches!(art.kind, NodeKind::Text(_)) && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, art));
         if !kept {
@@ -985,6 +990,11 @@ impl Renderer {
                 return;
             }
         }
+        // Shadows alone: the silhouettes they are cast by still draw everything.
+        let shadows_only = f.opts.shadows_only.then_some(f);
+        let opts = shadows_only.map(|f| crate::RenderOptions { shadows_only: false, ..f.opts.clone() });
+        let whole = opts.as_ref().map(|opts| Frame { opts, ..*f });
+        let f = whole.as_ref().unwrap_or(f);
         let reach = content.reach;
         // The `Arc` drawn: the caller's, or the node `draw_arc` is drawing.
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
@@ -1038,6 +1048,10 @@ impl Renderer {
                 None => self.draw_shadow_filter(ctx, f, fx, reach, paint),
             }
         }
+        if let Some(f) = shadows_only {
+            // Then those that the content paints below its art.
+            return paint(self, ctx, f);
+        }
         // The content itself (blurred / feathered / filtered), on its pixels: a filter layer's blur
         // works on a coarser grid tied to the canvas, so the blurred art shifted by up to a pixel
         // and looked blocky as the view moved by parts of a pixel (#755).
@@ -1053,22 +1067,26 @@ impl Renderer {
         let pixels = matches!(content.node.kind, NodeKind::Image(_));
         for fx in rfx {
             let RasterFx::InnerGlow { mode, opacity, blur, color, center } = fx else { continue };
+            if *opacity == 0.0 {
+                continue;
+            }
             let filter = shadow_filter(0.0, 0.0, *blur, pcolor(f.ink, color));
-            if pixels {
-                self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, Some((*mode, *opacity)), |r, c, fr, comp| {
-                    if let Some((m, o)) = comp {
-                        c.set_transform(Affine::IDENTITY);
-                        c.push_layer(None, Some(blend_mode(m)), Some(o), None, None);
-                    }
-                    c.set_transform(fr.view);
-                    c.set_fill_rule(fill_rule(rule));
-                    c.push_clip_layer(g);
-                    c.push_layer(None, None, None, None, Some(filter));
+            // Composite against the destination outside the isolated, full-resolution clip.
+            // Only the source filter goes offscreen: reducing the destination outline can erase
+            // a tiny but painted shape when a large blur forces a coarse raster (#8587).
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.push_layer(None, Some(blend_mode(*mode)), Some(*opacity), None, None);
+            ctx.set_transform(f.view);
+            ctx.set_fill_rule(fill_rule(rule));
+            ctx.push_clip_layer(g);
+            self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, None, |r, c, fr, _| {
+                c.set_transform(fr.view);
+                c.push_layer(None, None, None, None, Some(filter));
+                c.set_paint(peniko::Color::BLACK);
+                if pixels {
                     if !*center {
                         // Everything around the visible pixels, so the glow bleeds in from their edges.
                         let pad = blur * 2.0 + 4.0 * fr.px;
-                        c.set_transform(fr.view);
-                        c.set_paint(peniko::Color::BLACK);
                         c.fill_rect(&g.bounding_box().inflate(pad, pad));
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                     }
@@ -1077,31 +1095,7 @@ impl Renderer {
                     if !*center {
                         c.pop_layer();
                     }
-                    c.pop_layer();
-                    // Only where the image shows, as much as it shows.
-                    c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestIn)), None, None, None);
-                    paint(r, c, fr);
-                    c.pop_layer();
-                    c.pop_layer();
-                    if comp.is_some() {
-                        c.pop_layer();
-                    }
-                });
-                continue;
-            }
-            self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, Some((*mode, *opacity)), |_, c, fr, comp| {
-                // The blend layer goes outside the clip: a clip layer is isolated, so a blend
-                // inside it would mix with nothing instead of the content below.
-                if let Some((m, o)) = comp {
-                    c.set_transform(Affine::IDENTITY);
-                    c.push_layer(None, Some(blend_mode(m)), Some(o), None, None);
-                }
-                c.set_transform(fr.view);
-                c.set_fill_rule(fill_rule(rule));
-                c.push_clip_layer(g);
-                c.push_layer(None, None, None, None, Some(filter));
-                c.set_paint(peniko::Color::BLACK);
-                if *center {
+                } else if *center {
                     c.set_fill_rule(fill_rule(rule));
                     c.fill_path(g);
                 } else {
@@ -1113,11 +1107,17 @@ impl Renderer {
                     c.fill_path(&inv);
                 }
                 c.pop_layer();
-                c.pop_layer();
-                if comp.is_some() {
-                    c.pop_layer();
-                }
             });
+            if pixels {
+                // Mask only this isolated glow, never the base image or the canvas. The image's
+                // alpha is painted again on the destination grid, even when the source was coarse.
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestIn)), None, None, None);
+                self.inside_layer(|r| paint(r, ctx, f));
+                ctx.pop_layer();
+            }
+            ctx.pop_layer();
+            ctx.pop_layer();
         }
     }
 }

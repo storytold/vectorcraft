@@ -187,6 +187,8 @@ impl Live<'_> {
             "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
             "appTitleBar" => APP_TITLE_BAR_SHOWN,
             "linuxDisplayServer" => cfg!(target_os = "linux"),
+            // The macOS menu bar is the system's, and Alt (Option) does not reach it.
+            "altSelectsMenuBar" => !cfg!(target_os = "macos"),
             "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),
             // Only where the session keeps script grants: not without a settings folder, and not on the web.
             script_access::KEY => self.w.script_access.is_some(),
@@ -511,6 +513,8 @@ impl PreferencesModel for Live<'_> {
     }
 
     fn nested(&mut self, ui: &mut egui::Ui) {
+        // Called each pass from the window's body, so `ui` is in the window's viewport.
+        self.w.viewport = Some(ui.ctx().viewport_id());
         self.w.nested.run(ui);
         self.take_answers();
     }
@@ -522,9 +526,9 @@ impl PreferencesModel for Live<'_> {
 
 impl PreferencesDraft for Live<'_> {
     /// A row set in the window counts even when it shows the value it opened with: a reset of a row a command changed
-    /// while the window is open is still applied.
+    /// while the window is open is still applied. The Edit Original app, kept outside the draft, counts too.
     fn differs(&self) -> bool {
-        self.w.draft != self.w.opened || !self.w.touched.is_empty()
+        self.w.draft != self.w.opened || !self.w.touched.is_empty() || crate::original_editor::changed(self.app)
     }
 
     fn apply(&mut self) -> Result<(), String> {

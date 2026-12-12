@@ -45,6 +45,7 @@ impl VectorcraftApp {
         self.finish_captures(finished);
         let settle = settle_ms(ctx.global_style().animation_time);
         let mut handled = 0usize;
+        let mut waiting_for_first_draw = false;
         while let Some(req) = self.deferred_control.take().or_else(|| self.channel.as_mut().and_then(ControlChannel::next_request)) {
             // A request held past its deadline is answered as one still queued then.
             if req.deadline.is_some_and(|deadline| self.instant() >= deadline) {
@@ -67,11 +68,17 @@ impl VectorcraftApp {
                 self.deferred_control = Some(req);
                 break;
             }
-            let roots = self.automation_roots.clone();
-            self.ui.answering_control = true;
+            // Opening a window and capturing it may be queued together, before its first UI pass records
+            // its viewport. Keep queue order and let it draw; the deadline above still bounds the wait.
+            if req.method == "ui.screenshot" && matches!(self.with_control_origin(|app| control::screenshot_viewport(app, &req.params)), Ok(Ok(None)))
+            {
+                waiting_for_first_draw = true;
+                self.deferred_control = Some(req);
+                ctx.request_repaint();
+                break;
+            }
             // Guarded per request: a panic must not stop the requests behind it.
-            let answer = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| control::handle(self, ctx, &req)));
-            self.ui.answering_control = false;
+            let answer = self.with_control_origin(|app| control::handle(app, ctx, &req));
             handled += 1;
             let reply = match answer {
                 Ok(reply) => reply,
@@ -87,10 +94,11 @@ impl VectorcraftApp {
         // A request above may have closed a dialog whose held OK a confirm waits on.
         self.poll_held();
         // A capture is issued only after passes settle it, and an idle window runs none; a hidden
-        // one runs only this logic unless asked to paint. Its readback finishes only in a later frame,
+        // one runs only this logic unless asked to paint. Newly opened targets also need a UI pass
+        // to record their viewport before admission. Its readback finishes only in a later frame,
         // so frames keep coming until it is answered, as production's did. The app answers a held OK
         // only in a pass that pumps the dialogs, so frames also keep coming while a confirm waits on one.
-        if self.channel.as_ref().is_some_and(|channel| channel.captures.any_pending()) || !self.held_confirms.is_empty() {
+        if waiting_for_first_draw || self.channel.as_ref().is_some_and(|channel| channel.captures.any_pending()) || !self.held_confirms.is_empty() {
             if self.viewport_hidden(ctx) {
                 host.paint_while_hidden();
             }
@@ -125,6 +133,15 @@ impl VectorcraftApp {
         }
     }
 
+    /// Runs a control request or its deferred action within the configured automation roots.
+    pub(crate) fn with_control_origin<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
+        let roots = self.automation_roots.clone();
+        let answering_control = std::mem::replace(&mut self.ui.answering_control, true);
+        let answer = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| run(self)));
+        self.ui.answering_control = answering_control;
+        answer
+    }
+
     /// Hands the reply to `req` to the control channel ([`ControlChannel::settle_at`]). The app holds the reply of a
     /// confirm that waits for its answer to a dialog's held OK ([`craft::automation::Reply::AfterHeldOk`],
     /// [`control::HeldConfirm`]), and [`Self::poll_held`] sends it.
@@ -139,8 +156,8 @@ impl VectorcraftApp {
         let held_set = self.held_set.take();
         let before = std::mem::take(&mut self.held_before);
         let Some(channel) = self.channel.as_mut() else { return };
-        if matches!(reply, craft::automation::Reply::AfterHeldOk { .. }) {
-            self.held_confirms.push(control::HeldConfirm::hold(&mut req, held_set, before));
+        if let craft::automation::Reply::AfterHeldOk { dialog, open, .. } = &reply {
+            self.held_confirms.push(control::HeldConfirm::hold(&mut req, (*dialog, *open), held_set, before));
         }
         channel.settle_at(req, reply, document, settle, now);
     }

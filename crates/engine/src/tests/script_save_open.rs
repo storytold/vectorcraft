@@ -174,7 +174,7 @@ fn folder(name: &str) -> Workspace {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    Workspace(std::fs::canonicalize(&base).unwrap())
+    Workspace(crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap()))
 }
 
 /// A test that fails leaves no folder behind, also when it made a file in it read-only.
@@ -2287,7 +2287,8 @@ fn full_name_and_path_leave_out_a_file_outside_the_read_roots() {
     let base = folder("fullnameroots");
     let mut s = session(&base);
     data_folder(&mut s, &base);
-    let file = base.join("outside/hidden.svg");
+    // `fsName` uses the system's own separators, so each name is joined separately.
+    let file = base.join("outside").join("hidden.svg");
     s.execute("file.new", &json!({})).unwrap();
     s.execute("document.save", &json!({"path": file.to_string_lossy()})).unwrap();
     let query = "var d = app.activeDocument; vc.log([d.fullName.name, d.fullName.fsName, d.path === '' ? '' : d.path.fsName]);";
