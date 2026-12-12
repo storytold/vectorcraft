@@ -11572,7 +11572,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   before. Off, the handles of a moved anchor move with it and the other handles stay where they are.
 - `reshapeKeepsHandleAngles` (Selection & Anchor Display › Keep Handle Angles When Reshaping Segments, off by default): the default of
   the `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved segment dragged
-  with Direct Selection, the Anchor Point tool or the Pen with Alt). On, both of the segment's handles keep their
+  with Direct Selection, the Anchor Point tool or the Pen with Alt). Direct Selection and the Anchor Point tool
+  also reshape a selected blend's spine; the Pen with Alt adds an anchor there instead. On, both of the segment's handles keep their
   directions and only change length, so that the point at `t` follows the pointer; a retracted handle points from its
   anchor to the other handle's end. A handle that keeps pointing its way leaves a smooth anchor smooth; one pushed
   through its anchor makes the anchor a corner, so the segment beside it stays as it is. The lengths are a damped
