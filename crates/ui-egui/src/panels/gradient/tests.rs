@@ -180,6 +180,121 @@ fn gradient_fill_uses_the_last_ramp_for_a_mixed_selection() {
     }
 }
 
+/// A placed radial ramp followed by a solid fill, selected in either order.
+fn mixed_gradient_app(gradient_first: bool) -> (VectorcraftApp, [u64; 2]) {
+    let mut app = app(json!({ "gradient": {
+        "kind": "radial", "start": [100, 100], "end": [200, 100], "aspect": 50,
+        "stops": [{ "offset": 0, "color": "#ad173d" }, { "offset": 1, "color": "#0048bd" }]
+    } }));
+    let first = app.session.active().unwrap().selection.objects[0].0;
+    let second = app.run("shape.rectangle", json!({ "x": 220, "y": 100, "width": 40, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({ "color": "#20965f" })).unwrap();
+    // Distinguish the remembered ramp from the first object's ramp.
+    app.session.last_gradient.gradient.stops[0].color = Color::rgb8(230, 173, 2);
+    let ids = if gradient_first { [first, second] } else { [second, first] };
+    app.run("select.set", json!({ "ids": ids })).unwrap();
+    (app, ids)
+}
+
+#[test]
+fn mixed_gradient_controls_apply_the_last_ramp_in_either_selection_order() {
+    for gradient_first in [false, true] {
+        for control in ["Gradient Fill", "Linear Gradient", "Radial Gradient", "slider", "Angle", "Aspect Ratio"] {
+            let (app, ids) = mixed_gradient_app(gradient_first);
+            let expected = app.session.last_gradient.gradient.stops.clone();
+            let mut rig = Rig::new(app);
+            match control {
+                "slider" => {
+                    let first = rig.at("Color stop 1 of 2");
+                    let last = rig.at("Color stop 2 of 2");
+                    rig.drag(last, last - (last - first) * 0.25);
+                }
+                "Angle" => rig.type_into(control, "65"),
+                "Aspect Ratio" => rig.type_into(control, "75"),
+                _ => rig.click(control),
+            }
+            for id in ids {
+                rig.app().run("select.set", json!({ "ids": [id] })).unwrap();
+                let ramp = current(&rig.app()).expect("each mixed fill becomes a gradient");
+                assert_eq!(ramp.gradient.stops, expected, "{control}, gradient first: {gradient_first}");
+                assert_eq!(ramp.gradient.kind, if control == "Linear Gradient" { GradientKind::Linear } else { GradientKind::Radial });
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_gradient_fields_show_the_fitted_ramp_before_and_after_application() {
+    for gradient_first in [false, true] {
+        for control in ["Gradient Fill", "Radial Gradient", "Angle"] {
+            let (app, ids) = mixed_gradient_app(gradient_first);
+            assert!(app.session.last_gradient.geom.is_some(), "the remembered ramp has placement to discard");
+            let mut rig = Rig::new(app);
+            let aspect = rig.number("Aspect Ratio");
+            assert_eq!(aspect, Some(100.0), "the draft fits each object without the remembered aspect");
+            if control == "Angle" {
+                rig.type_into(control, "65");
+            } else {
+                rig.click(control);
+            }
+            for id in ids {
+                rig.app().run("select.set", json!({ "ids": [id] })).unwrap();
+                rig.fixture.settle();
+                assert_eq!(rig.number("Aspect Ratio"), aspect, "application agrees with the preview");
+            }
+        }
+    }
+}
+
+#[test]
+fn uniform_gradient_keeps_its_placement_and_thumbnail_activation_is_a_noop() {
+    let mut rig = Rig::new(app(json!({ "gradient": {
+        "kind": "radial", "start": [100, 100], "end": [200, 100], "aspect": 50
+    } })));
+    let before = active_paint(&rig.app());
+    let undo = rig.app().session.doc().unwrap().history.undo.len();
+    assert_eq!(rig.number("Aspect Ratio"), Some(50.0));
+    rig.click("Gradient Fill");
+    assert_eq!(active_paint(&rig.app()), before);
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn canceling_a_mixed_gradient_angle_preview_restores_both_fills() {
+    let (app, ids) = mixed_gradient_app(true);
+    let mut rig = Rig::new(app);
+    let undo = rig.app().session.doc().unwrap().history.undo.len();
+    let at = rig.at("Angle");
+    rig.fixture.drag_hold_at(at, vec2(25.0, 0.0));
+    assert_eq!(current(&rig.app()).unwrap().gradient.stops[0].color, Color::rgb8(230, 173, 2));
+    rig.fixture.key(Key::Escape, Modifiers::NONE).release_at(at + vec2(25.0, 0.0)).settle();
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+    rig.app().run("select.set", json!({ "ids": [ids[0]] })).unwrap();
+    assert_eq!(current(&rig.app()).unwrap().gradient.stops[0].color, Color::rgb8(173, 23, 61));
+    rig.app().run("select.set", json!({ "ids": [ids[1]] })).unwrap();
+    assert_eq!(active_paint(&rig.app()), Paint::solid(Color::rgb8(32, 150, 95)));
+}
+
+#[test]
+fn successive_draft_placement_previews_keep_the_ramp_and_fail_without_changing_the_fill() {
+    let mut app = app(json!({ "color": "#20965f" }));
+    let original = active_paint(&app);
+    let draft = app.session.gradient_from_fill_color(&original).unwrap();
+    edit_placement(&mut app, "angle", 20.0, Live::Dragging, Some(&draft));
+    edit_placement(&mut app, "angle", 45.0, Live::Dragging, None);
+    let shown = current(&app).unwrap();
+    assert_eq!(shown.gradient.stops, draft.gradient.stops);
+    assert_eq!(shown.angle, 45.0);
+    edit_placement(&mut app, "angle", 65.0, Live::Released, None);
+    assert_eq!(current(&app).unwrap().gradient.stops, draft.gradient.stops);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(active_paint(&app), original, "the entire draft scrub is one undo step");
+    // A linear ramp cannot take a negative aspect. A failed draft leaves the original paint intact.
+    edit_placement(&mut app, "aspect", -75.0, Live::Released, Some(&draft));
+    assert_eq!(active_paint(&app), original);
+    assert!(!app.ui.status.is_empty(), "the failed draft reports its error");
+}
+
 #[test]
 fn the_seeded_gradient_stop_keeps_the_solid_fills_spot_ink_and_tint() {
     let mut app = app(json!({ "color": "#20965f" }));

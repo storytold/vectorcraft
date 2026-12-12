@@ -586,9 +586,10 @@ where
 }
 
 /// The Type row: Linear, Radial, Conic, Diamond and Freeform for the paint behind the active
-/// proxy (one of them lit when it is a gradient). The Gradient panel's and the Properties panel's.
+/// proxy (one of them lit when the paint is a uniform gradient). The Gradient panel's and the
+/// Properties panel's.
 pub(crate) fn type_row(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let kind = current(app).map(|g| g.gradient.kind);
+    let kind = if fill_draft(app, ui.ctx()).is_some() { None } else { current(app).map(|g| g.gradient.kind) };
     let entries = icon_entries([
         (GradientKind::Linear, "dc-grad-linear", tl!("Linear Gradient")),
         (GradientKind::Radial, "dc-grad-radial", tl!("Radial Gradient")),
@@ -600,19 +601,16 @@ pub(crate) fn type_row(app: &mut VectorcraftApp, ui: &mut Ui) {
         Text::new(tl!("Type:")).shade(Shade::Muted).show(ui);
         let pick = Segmented::new(tl!("Type"), lit(kind), &entries).show(ui);
         if let Some(k) = pick.events.committed() {
-            let mut params = json!({"kind": k.label().to_lowercase()});
-            if kind.is_none() && *k != GradientKind::Freeform {
-                let stops = match fill_draft(app, ui.ctx()) {
-                    Some(FillDraft::Solid(ramp)) => Some(stops_json(&ramp.gradient.stops)),
-                    Some(FillDraft::Mixed) => Some(stops_json(&app.session.last_gradient.gradient.stops)),
-                    None => None,
-                };
-                if let Some(stops) = stops {
-                    params["stops"] = stops;
-                    params["keepModel"] = json!(true);
-                }
+            if kind.is_none()
+                && *k != GradientKind::Freeform
+                && let Some(draft) = fill_draft(app, ui.ctx())
+            {
+                let mut ramp = draft.ramp(app);
+                ramp.gradient.kind = *k;
+                live_run(app, "Gradient", "paint.setFill", super::swatch_paint_params(&Paint::Gradient(Box::new(ramp))), Live::Released);
+            } else {
+                edit(app, json!({"kind": k.label().to_lowercase()}), Live::Released);
             }
-            edit(app, params, Live::Released);
         }
     });
 }
@@ -668,6 +666,16 @@ fn current(app: &VectorcraftApp) -> Option<GradientPaint> {
 enum FillDraft {
     Solid(GradientPaint),
     Mixed,
+}
+
+impl FillDraft {
+    fn ramp(self, app: &VectorcraftApp) -> GradientPaint {
+        match self {
+            Self::Solid(ramp) => ramp,
+            // Applying the last gradient fits it to each object, discarding its old placement.
+            Self::Mixed => GradientPaint { geom: None, freeform: None, ..app.session.last_gradient.clone() },
+        }
+    }
 }
 
 fn fill_draft(app: &VectorcraftApp, ctx: &egui::Context) -> Option<FillDraft> {
@@ -853,15 +861,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The panel's rows, top to bottom. Hide Options leaves the thumbnail, the proxy and the slider;
 /// a freeform gradient shows its section in place of the angle, aspect and slider.
 fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let gp = current(app);
-    let is_grad = gp.is_some();
-    let draft = if is_grad { None } else { fill_draft(app, ui.ctx()) };
+    let draft = fill_draft(app, ui.ctx());
     let has_draft = draft.is_some();
-    let g = gp.unwrap_or_else(|| match draft {
-        Some(FillDraft::Solid(ramp)) => ramp,
-        Some(FillDraft::Mixed) => app.session.last_gradient.clone(),
-        None => GradientPaint::new(Gradient::default()),
-    });
+    let gp = if has_draft { None } else { current(app) };
+    let is_grad = gp.is_some();
+    let g = gp.unwrap_or_else(|| draft.map_or_else(|| GradientPaint::new(Gradient::default()), |draft| draft.ramp(app)));
     let kind = g.gradient.kind;
     let hidden = part_hidden(app, HIDE_OPTIONS);
     // Header: the thumbnail and its swatch menu, the type buttons and Edit Gradient.
@@ -1026,26 +1030,16 @@ fn aspect_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed
 /// from the first edit even after the preview itself is displayed as a gradient.
 fn edit_placement(app: &mut VectorcraftApp, key: &str, value: f64, phase: Live, draft: Option<&GradientPaint>) {
     let preview = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.as_ref());
-    let mut params = if let Some((_, params)) =
-        preview.filter(|(command, params)| command == "paint.editGradient" && params.get(key).is_some() && params.get("stops").is_some())
-    {
-        params.clone()
-    } else if let Some(draft) = draft {
-        json!({
-            "kind": draft.gradient.kind.label().to_lowercase(),
-            "stops": stops_json(&draft.gradient.stops),
-            "angle": draft.angle,
-            "method": draft.gradient.method.id(),
-            "spread": draft.gradient.spread.label().to_lowercase(),
-            "repeats": draft.gradient.repeat_count(),
-            "dither": draft.gradient.dither,
-            "keepModel": true,
-        })
+    let params = preview
+        .filter(|(command, params)| command == "paint.setFill" && params.get("gradient").is_some_and(|g| g.get(key).is_some()))
+        .map(|(_, params)| params.clone())
+        .or_else(|| draft.map(|ramp| super::swatch_paint_params(&Paint::Gradient(Box::new(ramp.clone())))));
+    if let Some(mut params) = params {
+        params["gradient"][key] = json!(value);
+        live_run(app, "Gradient", "paint.setFill", params, phase);
     } else {
-        json!({})
-    };
-    params[key] = json!(value);
-    edit(app, params, phase);
+        edit(app, json!({key: value}), phase);
+    }
 }
 
 /// The Method menu: how a linear or radial gradient mixes the colours between its stops, Classic
