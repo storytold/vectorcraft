@@ -62,21 +62,9 @@ impl FontDb {
     fn new(catalog: Catalog) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         catalog.set_confined_dirs(confined_font_dirs());
-        let mut faces = Vec::new();
-        for data in bundled_fonts() {
-            for (i, spec) in enumerate_faces(data) {
-                if let Some(f) = make_face(FontBytes::Static(data), i, spec, None) {
-                    faces.push(Arc::new(f));
-                }
-            }
-            // The catalog reads the bytes in place, so font pickers list the bundled faces without a
-            // second copy of them in memory.
-            if let Err(e) = catalog.add_static(data, Source::Bundled) {
-                log::warn!("a bundled font is not in the font catalog: {e}");
-            }
-        }
         Self {
-            faces: RwLock::new(faces),
+            faces: RwLock::new(Vec::new()),
+            bundled: std::sync::OnceLock::new(),
             outlines: Mutex::new(HashMap::new()),
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
@@ -141,11 +129,37 @@ impl FontDb {
     /// It holds the bundled fonts as [`Source::Bundled`] faces, read from the binary in place, so
     /// font pickers list them.
     pub fn catalog(&self) -> &Arc<Catalog> {
+        self.load_bundled();
         &self.catalog
     }
 
     pub(super) fn read_faces(&self) -> std::sync::RwLockReadGuard<'_, Vec<Arc<FontFace>>> {
+        self.load_bundled();
         self.faces.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn write_faces(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Arc<FontFace>>> {
+        self.load_bundled();
+        self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Set up the bundled faces only when something reads or changes the font lists.
+    fn load_bundled(&self) {
+        self.bundled.get_or_init(|| {
+            let mut faces = Vec::new();
+            for data in bundled_fonts() {
+                for (i, spec) in enumerate_faces(data) {
+                    if let Some(f) = make_face(FontBytes::Static(data), i, spec, None) {
+                        faces.push(Arc::new(f));
+                    }
+                }
+                // The catalog reads the same bytes from the binary for its font pickers.
+                if let Err(e) = self.catalog.add_static(data, Source::Bundled) {
+                    log::warn!("a bundled font is not in the font catalog: {e}");
+                }
+            }
+            *self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner) = faces;
+        });
     }
 
     /// Fonts were added or the catalog changed: cached family lists and [`FontDb::canonical`]'s
@@ -360,7 +374,7 @@ impl FontDb {
         }
         #[cfg(any(test, feature = "test-fonts"))]
         let _change = (!made.is_empty()).then(crate::test_fonts::font_change);
-        let mut faces = self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut faces = self.write_faces();
         let before = faces.len();
         for f in made {
             // Another thread may have added the same face meanwhile.
@@ -391,7 +405,7 @@ impl FontDb {
     pub fn scan_in_background(&'static self) {
         // A failed spawn leaves the scan to the first lookup that needs it.
         #[cfg(not(target_arch = "wasm32"))]
-        self.catalog.scan_in_background();
+        self.catalog().scan_in_background();
     }
 
     /// Scan the font folders again (fonts installed or removed since), cataloging the faces
@@ -424,7 +438,7 @@ impl FontDb {
         // be read, once it can: loaded again, they carry the file's stamp.
         let mut stamps: HashMap<PathBuf, Option<FileStamp>> = HashMap::new();
         let mut dropped = std::collections::HashSet::new();
-        self.faces.write().unwrap_or_else(|e| e.into_inner()).retain(|f| {
+        self.write_faces().retain(|f| {
             let keep =
                 f.path.as_ref().is_none_or(|p| installed.contains(p) && *stamps.entry(p.clone()).or_insert_with(|| file_stamp(p)) == f.file_stamp);
             if !keep {
