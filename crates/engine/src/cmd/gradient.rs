@@ -252,6 +252,7 @@ impl Session {
         doc: u64,
         marks: GradientMarks,
         paints: Option<(&vectorcraft_tools::PaintDefaults, &vectorcraft_tools::PaintDefaults)>,
+        restore_row: bool,
     ) {
         let paint_restored = paints.is_some();
         let kept = match paints {
@@ -259,13 +260,14 @@ impl Session {
             None => self.gradient_marks(),
         };
         self.put_gradient_marks(kept);
-        self.apply_restored_gradient_marks(doc, marks, paint_restored);
+        self.apply_restored_gradient_marks(doc, marks, paint_restored, restore_row);
     }
 
     /// Apply a document's saved marks after invalidating current marks whose default paints changed. When a step
     /// keeps both a mark on art and a default-paint mark of one kind, the one on the gradient behind the active proxy
-    /// is put back, else the one on art.
-    pub(crate) fn apply_restored_gradient_marks(&mut self, doc: u64, marks: GradientMarks, paint_restored: bool) {
+    /// is put back, else the one on art. `restore_row` lets marks select their row only when history
+    /// did not supply an explicit row snapshot.
+    pub(crate) fn apply_restored_gradient_marks(&mut self, doc: u64, marks: GradientMarks, paint_restored: bool, restore_row: bool) {
         let ours = |m: &Option<(usize, StopOwner)>| m.is_some_and(|(_, o)| o.restored_with(doc, paint_restored));
         // Marks selected on an Appearance row other than the top one put that row back as the active item when the step
         // restores the selection they were made with, no row is active, every restored mark was made on that row and
@@ -304,6 +306,7 @@ impl Session {
         let item = restored.first().and_then(|o| o.item).filter(|i| restored.iter().all(|o| on_selection(o) && o.item == Some(*i)));
         let restored_default = item.is_some_and(|i| defaults.iter().any(|d| d.item != Some(i)));
         if let Some(item) = item
+            && restore_row
             && !kept_default
             && !restored_default
             && self.appearance_item().is_none()
@@ -326,6 +329,11 @@ impl Session {
             pick(self.freeform_point, marks.point, point_d),
         );
         self.put_gradient_marks(GradientMarks::new(stop, mid, point));
+        // Undo, Redo and group cancellation restore an authoritative selection, including
+        // deselection. A later dropped press must keep it rather than a stale point index.
+        if let Some(point) = &mut self.press_point {
+            *point = self.freeform_point;
+        }
     }
 
     /// The Gradient panel's selected midpoint diamond, the one after stop `i`, while the gradient it was selected on
@@ -355,6 +363,8 @@ pub struct StopOwner {
     /// The object whose paint the active proxy shows: a Live Paint group without faces (or edges)
     /// first in the selection shows the next object's.
     source: Option<NodeId>,
+    /// The paint row on `source` (`None`: topmost), independently of the panel's raw row.
+    source_item: Option<usize>,
     part: bool,
     fill: bool,
     item: Option<usize>,
@@ -365,10 +375,12 @@ pub struct StopOwner {
 impl StopOwner {
     pub(crate) fn of(s: &Session) -> Self {
         let st = s.active();
+        let source = s.proxy_source(!s.fill_active).map(|(n, item)| (n.id, item));
         Self {
             doc: st.map(|d| d.uid),
             object: st.and_then(|d| d.selection.objects.first().copied()),
-            source: s.proxy_source(!s.fill_active).map(|(n, _)| n.id),
+            source: source.map(|(id, _)| id),
+            source_item: source.and_then(|(_, item)| item),
             part: st.is_some_and(|d| d.selection.symbol_part.is_some()),
             fill: s.fill_active,
             item: s.appearance_item(),
@@ -379,6 +391,13 @@ impl StopOwner {
     /// The tool whose gradient the stop is on; None for the selection's paint.
     pub(crate) fn painter(&self) -> Option<&'static str> {
         self.painter
+    }
+
+    /// Point count on this mark's paint, even when another proxy or object is active.
+    pub(crate) fn freeform_point_count(self, s: &Session) -> Option<usize> {
+        let st = s.docs.iter().find(|st| Some(st.uid) == self.doc)?;
+        let n = st.doc.node(self.source?)?;
+        Some(n.proxy_freeform(!self.fill, self.source_item)?.0.points.len())
     }
 
     /// Whether Undo or Redo in document `doc` puts back the gradient this stop is on: the gradient of an object in

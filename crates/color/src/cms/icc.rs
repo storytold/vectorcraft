@@ -94,6 +94,11 @@ fn text(t: &Option<ProfileText>) -> Option<String> {
 }
 
 impl IccProfile {
+    /// The identity of this immutable parsed profile, independent of its registry name.
+    pub(super) fn cache_id(&self) -> u64 {
+        self.id
+    }
+
     pub fn from_profile(name: Option<String>, profile: ColorProfile) -> Result<Self, CmsError> {
         let kind = match profile.color_space {
             DataColorSpace::Rgb => ProfileKind::Rgb,

@@ -424,7 +424,7 @@ impl Renderer {
     }
 
     /// Start a frame: cache entries used from now on are marked with its stamp.
-    fn begin_frame(&mut self) {
+    pub(crate) fn begin_frame(&mut self) {
         self.stamp += 1;
         self.measuring = false;
         self.inline_depth = 0;
@@ -663,21 +663,42 @@ impl Renderer {
 
     /// [`Self::render_node`] with `opts` (e.g. [`RenderOptions::mark_undecoded_images`]).
     pub fn render_node_with(&mut self, doc: &Document, n: &Arc<Node>, w: u16, h: u16, view: Affine, opts: &RenderOptions) -> Option<Rendered> {
-        self.node(doc, n, w, h, view, opts)
+        self.node(doc, n, (w, h), view, opts, false)
     }
 
     /// [`Self::render_node`] with the pixels in words of four bytes, as [`Self::render_words`]
     /// returns them.
     pub fn render_node_words(&mut self, doc: &Document, n: &Arc<Node>, w: u16, h: u16, view: Affine) -> Option<Rendered<Vec<u32>>> {
-        self.node(doc, n, w, h, view, &RenderOptions::default())
+        self.node(doc, n, (w, h), view, &RenderOptions::default(), false)
     }
 
-    fn node<P: FramePixels>(&mut self, doc: &Document, n: &Arc<Node>, w: u16, h: u16, view: Affine, opts: &RenderOptions) -> Option<Rendered<P>> {
+    /// A placed bitmap uses display ink while effects retain the source document's color mode.
+    pub(crate) fn render_placed_node(
+        &mut self,
+        doc: &Document,
+        n: &Arc<Node>,
+        w: u16,
+        h: u16,
+        view: Affine,
+        opts: &RenderOptions,
+    ) -> Option<Rendered> {
+        self.node(doc, n, (w, h), view, opts, true)
+    }
+
+    fn node<P: FramePixels>(
+        &mut self,
+        doc: &Document,
+        n: &Arc<Node>,
+        (w, h): (u16, u16),
+        view: Affine,
+        opts: &RenderOptions,
+        display: bool,
+    ) -> Option<Rendered<P>> {
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
         self.check_symbols(doc);
         let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, w as f64, h as f64));
-        let pixels = self.node_pixels(doc, n, (w, h), view, visible, opts, false, 1, None);
+        let pixels = self.node_pixels(doc, n, (w, h), view, visible, opts, false, 1, None, display);
         Some(Rendered { width: w as u32, height: h as u32, pixels })
     }
 
@@ -691,7 +712,8 @@ impl Renderer {
     /// each ink plane before their inks are shown, as the page's background does
     /// ([`Self::draw_frame`]), so translucent art over it shows the page's colors on that
     /// background; without one, translucent art is shown on no paper. `cell` is as in
-    /// [`Self::render_as`].
+    /// [`Self::render_as`]. `display` forces display ink for placed bitmaps without changing the
+    /// document mode seen by their effects.
     #[allow(clippy::too_many_arguments)]
     fn node_pixels<P: FramePixels>(
         &mut self,
@@ -704,8 +726,9 @@ impl Renderer {
         forced: bool,
         cell: u32,
         background: Option<[u8; 4]>,
+        display: bool,
     ) -> P {
-        let inks = Self::blends_in_cmyk(doc, opts);
+        let inks = !display && Self::blends_in_cmyk(doc, opts);
         if opts.supersample
             && opts.anti_alias == AntiAlias::Art
             && let Some(k) = supersample_factor(u32::from(w), u32::from(h))
@@ -717,7 +740,8 @@ impl Renderer {
             // Ink planes take the background before their inks are shown; screen colors take it
             // after the averaging.
             let under = if inks { background } else { None };
-            let big: Vec<u8> = self.node_pixels(doc, n, (bw as u16, bh as u16), Affine::scale(f64::from(k)) * view, visible, &hard, forced, k, under);
+            let big: Vec<u8> =
+                self.node_pixels(doc, n, (bw as u16, bh as u16), Affine::scale(f64::from(k)) * view, visible, &hard, forced, k, under, display);
             self.hairline = hairline;
             let mut pixels = P::blank(usize::from(w) * usize::from(h));
             downsample(&big, bw as usize, k as usize, pixels.bytes_mut());
@@ -729,7 +753,7 @@ impl Renderer {
             return pixels;
         }
         // All ink and coverage passes share one frame lifetime in `node_pass`.
-        let mut pixels: P = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, if inks { background } else { None });
+        let mut pixels: P = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, if inks { background } else { None }, display);
         if inks {
             return pixels;
         }
@@ -753,6 +777,7 @@ impl Renderer {
         forced: bool,
         cell: u32,
         background: Option<[u8; 4]>,
+        display: bool,
     ) -> P {
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
         let mut ctx = single_threaded_context(w, h);
@@ -803,7 +828,7 @@ impl Renderer {
             }
             Vec::<u8>::finish(r, &mut ctx)
         };
-        let pixels = if Self::blends_in_cmyk(doc, opts) {
+        let pixels = if !display && Self::blends_in_cmyk(doc, opts) {
             let mut cmy = draw(self, Ink::Cmy);
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
             let mut k = draw(self, Ink::K);
@@ -815,7 +840,7 @@ impl Renderer {
             let shown = RenderOptions { background, ..opts.clone() };
             P::from_bytes(ink::compose(&cmy, &k, &rich, &shown, 0).0)
         } else {
-            let frame = Frame { ink: if opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
+            let frame = Frame { ink: if !display && opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
             if forced {
                 self.draw_forced_arc(&mut ctx, &frame, n);
             } else {
@@ -893,7 +918,7 @@ impl Renderer {
         // A 1-pixel margin on each side, unless the thumbnail is too small to keep one.
         let s = (w as f64 - 2.0).max(1.0) / b.width().max(b.height()).max(1e-6);
         let view = Affine::translate((w as f64 / 2.0, w as f64 / 2.0)) * Affine::scale(s) * Affine::translate(-b.center().to_vec2());
-        let pixels: P = self.node_pixels(doc, &Arc::new(n.clone()), (w, w), view, b.inflate(1.0, 1.0), opts, true, 1, background);
+        let pixels: P = self.node_pixels(doc, &Arc::new(n.clone()), (w, w), view, b.inflate(1.0, 1.0), opts, true, 1, background, false);
         Some(Rendered { width: w as u32, height: w as u32, pixels })
     }
 }
