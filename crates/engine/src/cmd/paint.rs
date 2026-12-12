@@ -670,11 +670,18 @@ impl DocState {
     /// (`points`, see [`Session::fill_mesh_points`]): a mesh among them counts with the colors of
     /// its picked points instead of its fill.
     fn proxy_mixed_with(&self, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -> (bool, bool) {
-        self.paints_differ(item, points, same_in_proxy)
+        self.paints_differ(item, points, None, same_in_proxy)
     }
 
-    /// [`DocState::proxy_mixed_with`], with `same` telling which paints do not differ.
-    fn paints_differ(&self, item: Option<usize>, points: &[(NodeId, Vec<usize>)], same: fn(&Paint, &Paint) -> bool) -> (bool, bool) {
+    /// [`DocState::proxy_mixed_with`], comparing against `shown` when given, else the first target.
+    /// `same` tells which paints do not differ.
+    fn paints_differ(
+        &self,
+        item: Option<usize>,
+        points: &[(NodeId, Vec<usize>)],
+        shown: Option<&(Paint, Paint)>,
+        same: fn(&Paint, &Paint) -> bool,
+    ) -> (bool, bool) {
         if self.selection.is_empty() {
             return (false, false);
         }
@@ -712,7 +719,8 @@ impl DocState {
                 c if c.is_empty() => vec![proxy_paint(n, stroke, item)],
                 c => c.into_iter().map(Paint::solid).collect(),
             });
-            let Some(p0) = paints.next() else { return false };
+            let first = shown.map(|(fill, line)| if stroke { line.clone() } else { fill.clone() }).or_else(|| paints.next());
+            let Some(p0) = first else { return false };
             paints.any(|p| !same(&p0, &p))
         };
         (differ(false), differ(true))
@@ -800,7 +808,7 @@ impl Session {
         if st.selection.symbol_part.is_some() {
             return st.selected_symbol_part().is_some_and(|n| runs_share_paint(&n, stroke));
         }
-        let (fills, strokes) = st.paints_differ(self.appearance_item(), &self.fill_mesh_points(), |a, b| a == b);
+        let (fills, strokes) = st.paints_differ(self.appearance_item(), &self.fill_mesh_points(), Some(&self.proxy_paints()), |a, b| a == b);
         if if stroke { strokes } else { fills } {
             return false;
         }

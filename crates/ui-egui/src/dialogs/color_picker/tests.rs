@@ -495,7 +495,7 @@ fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
     }
 }
 
-/// The fill (or stroke) of the first selected object.
+/// The paint shown by the fill (or stroke) proxy.
 fn paint_of(app: &VectorcraftApp, stroke: bool) -> Paint {
     let (fill, line) = crate::panels::current_paints(app);
     if stroke { line } else { fill }
@@ -636,6 +636,44 @@ fn unchanged_picker_ok_links_an_object_of_the_same_color_to_the_swatch() {
     }
 }
 
+/// An empty group can put the defaults behind the proxy while later objects remain paint targets.
+/// Both paint kinds assign a differing complete paint and skip an edit once every target matches.
+/// Uses two fresh documents and dialog confirmation passes to check assignment and undo history.
+#[test]
+fn unchanged_picker_ok_compares_targets_with_the_shown_default() {
+    for stroke in [false, true] {
+        let (mut app, ctx) = app_with_ink(true);
+        let rect = app.session.doc().unwrap().selection.objects[0];
+        app.run(set_cmd(stroke), json!({"color": "#ff0000"})).unwrap();
+        let group = app
+            .session
+            .edit("Empty group", |doc, _| {
+                let id = doc.alloc_id();
+                doc.insert(doc.default_layer(), 0, vectorcraft_doc::Node::group(id, vec![]))?;
+                Ok(id)
+            })
+            .unwrap();
+        app.run("select.set", json!({"ids": [group.0, rect.0]})).unwrap();
+        app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40, "defaultsOnly": true})).unwrap();
+        let paint = paint_of(&app, stroke);
+        assert_eq!(app.session.proxy_source_id(stroke), None);
+        assert!(!app.session.proxy_shows_all(stroke));
+        let before = undo_len(&app);
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        ok(&mut app, &ctx);
+        assert_eq!(app.session.doc().unwrap().doc.node(rect).unwrap().appearance.paint_at(None, !stroke), Some(&paint));
+        assert_eq!(undo_len(&app), before + 1);
+        assert!(app.session.proxy_shows_all(stroke));
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        ok(&mut app, &ctx);
+        assert_eq!(undo_len(&app), before + 1, "matching targets add no undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_ne!(app.session.doc().unwrap().doc.node(rect).unwrap().appearance.paint_at(None, !stroke), Some(&paint));
+    }
+}
+
 /// Synthetic two-run type in a dynamic symbol. The runs look alike but may differ in link or tint.
 fn symbol_type_picker(stroke: bool, second_tint: Option<f32>) -> (VectorcraftApp, egui::Context, vectorcraft_doc::NodeId) {
     use vectorcraft_doc::{NodeId, NodeKind};
@@ -731,6 +769,25 @@ fn unchanged_picker_ok_follows_a_swatch_edited_meanwhile() {
     assert_eq!(paint_of(&app, false), edited);
     assert_eq!(undo_len(&app), before);
     assert_eq!(app.ui.color_guide_base, edited.color());
+}
+
+/// A deleted swatch cannot be reapplied by an unchanged OK; its visible color becomes an unlinked base.
+/// Uses a fresh document and dialog confirmation to delete the swatch between opening and OK.
+#[test]
+fn unchanged_picker_ok_keeps_the_color_after_its_swatch_is_deleted() {
+    let (mut app, ctx) = app_with_ink(true);
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+    let color = paint_of(&app, false).color();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    app.run("swatch.delete", json!({"name": "Ink"})).unwrap();
+    ok(&mut app, &ctx);
+    let paint = paint_of(&app, false);
+    assert_eq!(paint.color(), color);
+    assert!(matches!(paint, Paint::Solid { swatch: None, .. }));
+    assert_eq!(app.ui.color_guide_base, color);
+    assert!(app.ui.color_guide_spot.is_none());
+    assert!(app.color_dialogs.pickers.is_empty(), "the missing swatch does not leave a failed confirmation open");
 }
 
 #[test]
