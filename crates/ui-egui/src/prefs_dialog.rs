@@ -161,16 +161,17 @@ impl PrefsWindow {
         self.sync_strings();
     }
 
-    /// Sets every key of `keys` to its default; Units ▸ General among them is then the reset value.
+    /// Sets every key of `keys` to its default; Units ▸ General among them is then the reset value. A reset that
+    /// leaves out Units ▸ General keeps a unit chosen in the window, so OK still sets the document's units.
     fn reset_keys<'k>(&mut self, keys: impl IntoIterator<Item = &'k str>) {
         let defaults = Prefs::default().to_json();
         for key in keys {
             if let Some(v) = defaults.get(key) {
                 self.set_row(key, v);
+                if key == "unitsGeneral" {
+                    self.reset_units = v.as_str().map(str::to_string);
+                }
             }
-        }
-        if self.draft.get::<String>("unitsGeneral").is_some() {
-            self.reset_units = self.draft.get::<String>("unitsGeneral");
         }
         self.sync_strings();
     }
@@ -307,6 +308,26 @@ pub(crate) fn is_open(app: &VectorcraftApp) -> bool {
 #[cfg(test)]
 pub(crate) fn page(app: &VectorcraftApp) -> Option<&str> {
     app.prefs.as_ref().map(|w| w.state.selected.as_str())
+}
+
+/// Whether Apply is enabled: the window holds a change it has not applied.
+#[cfg(test)]
+pub(crate) fn can_apply(app: &mut VectorcraftApp) -> bool {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let Some(mut w) = app.prefs.take() else { return false };
+    let differs = Live { app: &mut *app, w: &mut w }.differs();
+    app.prefs = Some(w);
+    differs
+}
+
+/// Apply: applies the window's changes and keeps it open.
+#[cfg(test)]
+pub(crate) fn apply(app: &mut VectorcraftApp) -> Result<(), String> {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let Some(mut w) = app.prefs.take() else { return Err("no dialog open".into()) };
+    let r = Live { app: &mut *app, w: &mut w }.apply();
+    app.prefs = Some(w);
+    r
 }
 
 /// The language the draft chooses, so a change shows before OK; `None` while the window is closed.
