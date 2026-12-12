@@ -248,10 +248,12 @@ fn scissors_cuts_the_path_under_another_paths_anchor() {
         let other_before = path(&session, other);
         let undo_before = session.doc().unwrap().history.undo.len();
 
-        session.pointer(&PointerEvent::new(PointerKind::Move, junction.x, junction.y), view).unwrap();
+        // The pointer is off the junction; Smart Guides snap it there.
+        let raw = Point::new(150.8, 300.9);
+        session.pointer(&PointerEvent::new(PointerKind::Move, raw.x, raw.y), view).unwrap();
         let markers = review_8655_session_markers(&session.overlays(view));
         for kind in [PointerKind::Down, PointerKind::Up] {
-            session.pointer(&PointerEvent::new(kind, junction.x, junction.y), view).unwrap();
+            session.pointer(&PointerEvent::new(kind, raw.x, raw.y), view).unwrap();
         }
 
         let case = format!("{other_d}, line selected: {select_line}");
@@ -266,6 +268,38 @@ fn scissors_cuts_the_path_under_another_paths_anchor() {
         assert_eq!(markers.len(), 1, "{case}: the hover marks the cut");
         assert!(markers[0].distance(junction) < 1e-6, "{case}");
     }
+}
+
+/// A snap to the end of a lone open line, which cannot be cut, gives way to the pointer's own
+/// position when a path there can be cut: the hover marks that cut and the click makes it.
+#[test]
+fn scissors_snap_to_an_uncuttable_end_gives_way_to_a_cut_at_the_pointer() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width":800,"height":600})).unwrap();
+    let line = NodeId(session.execute("shape.line", &json!({"x1":100,"y1":300,"x2":200,"y2":300})).unwrap()["id"].as_u64().unwrap());
+    let stub = NodeId(session.execute("shape.line", &json!({"x1":150,"y1":250,"x2":150,"y2":298})).unwrap()["id"].as_u64().unwrap());
+    session.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+    let view = ViewInfo::default();
+    session.select_tool("scissors", view).unwrap();
+    let stub_before = path(&session, stub);
+    let undo_before = session.doc().unwrap().history.undo.len();
+
+    // The stub's end is nearer the pointer than the line, so Smart Guides snap to it.
+    let raw = Point::new(150.0, 298.6);
+    session.pointer(&PointerEvent::new(PointerKind::Move, raw.x, raw.y), view).unwrap();
+    let markers = review_8655_session_markers(&session.overlays(view));
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        session.pointer(&PointerEvent::new(kind, raw.x, raw.y), view).unwrap();
+    }
+
+    let cut = Point::new(150.0, 300.0);
+    assert_eq!(path(&session, stub), stub_before, "the stub is not cut");
+    let left = path(&session, line);
+    assert_eq!(left.subpaths[0].anchors.len(), 2);
+    assert!(left.subpaths[0].anchors[1].p.distance(cut) < 1e-6, "the line is cut under the pointer");
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo_before + 1);
+    assert_eq!(markers.len(), 1, "the hover marks the cut");
+    assert!(markers[0].distance(cut) < 1e-6);
 }
 
 fn review_8655_session_markers(overlays: &[Overlay]) -> Vec<Point> {
