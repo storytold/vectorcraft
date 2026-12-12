@@ -175,9 +175,9 @@ pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar
     out.events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w))
 }
 
-/// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). On macOS, whose window drag takes the
-/// press event, the move starts on the press. Elsewhere it starts after the pointer passes a click's reach, so a click
-/// starts no system move.
+/// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). A tracked macOS move starts on the
+/// press. Elsewhere, Windows included, it starts after the pointer passes a click's reach, and a click on the room
+/// does not start a move.
 fn move_by_empty_room(ui: &Ui, strip: &egui::Response, on_tab: bool) {
     let key = strip.id.with("vectorcraft.movesWindow");
     let (pressed, down, dragging) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging()));

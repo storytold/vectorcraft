@@ -1305,10 +1305,21 @@ fn polygon_path(pts: &[Point]) -> PathData {
     PathData::single(craft_geom::SubPath::new(pts.iter().map(|p| Anchor::corner(*p)).collect(), true))
 }
 
+/// Pixels cut from an image as its file stores them: gray or RGB, at 8 or 16 bits a sample.
+struct Cut {
+    px: image::DynamicImage,
+    /// The ICC profile the image's file embeds.
+    icc: Option<Vec<u8>>,
+    /// The resolution the image's file declares.
+    ppi: Option<(f64, f64)>,
+    /// Maps the cut pixels into the document.
+    xf: Affine,
+}
+
 /// The part of an image under `r` (in document space) copied out of its pixels, with its placement. `None` when
 /// the image can't be cut that way (turned or skewed, CMYK, pixels that can't be read, or `r` not on the pixel
 /// grid), so the caller draws it instead.
-fn crop_pixels(doc: &vectorcraft_doc::Document, im: &ImageObject, r: Rect) -> Option<(image::RgbaImage, Affine)> {
+fn crop_pixels(doc: &vectorcraft_doc::Document, im: &ImageObject, r: Rect) -> Option<Cut> {
     let blob = doc.images.get(&im.key)?;
     let [a, b, c, d, _, _] = im.xf.as_coeffs();
     if blob.is_cmyk() || b.abs() > 1e-9 || c.abs() > 1e-9 || a.abs() < 1e-9 || d.abs() < 1e-9 {
@@ -1322,8 +1333,8 @@ fn crop_pixels(doc: &vectorcraft_doc::Document, im: &ImageObject, r: Rect) -> Op
     if ![p0.x, p0.y, p1.x, p1.y].into_iter().all(on_grid) {
         return None;
     }
-    let px = decode_rgba("object.cropImage", blob).ok()?;
-    let (w, h) = px.dimensions();
+    let (px, icc) = decode_stored("object.cropImage", blob).ok()?;
+    let (w, h) = (px.width(), px.height());
     if w == 0 || h == 0 || (w, h) != (im.width, im.height) {
         return None;
     }
@@ -1333,8 +1344,25 @@ fn crop_pixels(doc: &vectorcraft_doc::Document, im: &ImageObject, r: Rect) -> Op
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    let cut = image::imageops::crop_imm(&px, x0, y0, x1 - x0, y1 - y0).to_image();
-    Some((cut, im.xf * Affine::translate((f64::from(x0), f64::from(y0)))))
+    Some(Cut {
+        px: px.crop_imm(x0, y0, x1 - x0, y1 - y0),
+        icc,
+        ppi: fileio::ppi::resolution(&blob.bytes),
+        xf: im.xf * Affine::translate((f64::from(x0), f64::from(y0))),
+    })
+}
+
+/// `img`, resampled from pixels of color type `color`, as 8-bit gray when those were gray, with
+/// their alpha channel if they had one.
+fn as_gray_if(img: image::RgbaImage, color: image::ColorType) -> image::DynamicImage {
+    use image::DynamicImage as D;
+    let (w, h) = img.dimensions();
+    let gray = match (color.has_color(), color.has_alpha()) {
+        (true, _) => None,
+        (false, false) => image::GrayImage::from_raw(w, h, img.pixels().map(|p| p[0]).collect()).map(D::ImageLuma8),
+        (false, true) => image::GrayAlphaImage::from_raw(w, h, img.pixels().flat_map(|p| [p[0], p[3]]).collect()).map(D::ImageLumaA8),
+    };
+    gray.unwrap_or(D::ImageRgba8(img))
 }
 
 /// Crop Image's `ppi`: the resolution asked for, in pixels per point, and whether it keeps the image's pixels as
@@ -1486,18 +1514,15 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A plain, axis-aligned raster is cut straight from its pixels, so nothing is resampled unless a
     // resolution is asked for.
-    if let Some((cut, xf)) = crop_pixels(&st.doc, im, r) {
-        let (cut, xf) = match target {
-            Some(t) => {
-                let (cw, ch) = cut.dimensions();
-                let (w, h) = ((r.width() * t).round().max(1.0) as u32, (r.height() * t).round().max(1.0) as u32);
-                let resized = resize_premultiplied(&cut, w, h)?;
-                (resized, xf * Affine::scale_non_uniform(f64::from(cw) / f64::from(w), f64::from(ch) / f64::from(h)))
-            }
-            None => (cut, xf),
-        };
-        let (cw, ch) = cut.dimensions();
-        put_pixels(s, id, encode_png(&cut)?, cw, ch, xf)?;
+    if let Some(mut cut) = crop_pixels(&st.doc, im, r) {
+        if let Some(t) = target {
+            let (cw, ch, color) = (cut.px.width(), cut.px.height(), cut.px.color());
+            let (w, h) = ((r.width() * t).round().max(1.0) as u32, (r.height() * t).round().max(1.0) as u32);
+            let resized = resize_premultiplied(&cut.px.into_rgba8(), w, h)?;
+            let xf = cut.xf * Affine::scale_non_uniform(f64::from(cw) / f64::from(w), f64::from(ch) / f64::from(h));
+            cut = Cut { px: as_gray_if(resized, color), icc: cut.icc, ppi: None, xf };
+        }
+        let (cw, ch) = put_pixels(s, id, cut)?;
         return Ok(json!({ "id": id.0, "width": cw, "height": ch }));
     }
     // A drawn crop is made at a resolution asked for even when it is the image's own: the box of a
@@ -1521,9 +1546,12 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
     bare.blend = Default::default();
     bare.appearance = Appearance::default().into();
     bare.visible = true;
-    // The image's own pixels are cut, not the masked ones a color mask shows: the mask is made
-    // again for the cut pixels after the edit.
+    // The image's own pixels are cut, not the masked or colorized ones it shows: the object keeps
+    // its opacity mask and its colorize paint, and a color mask is made again for the cut pixels
+    // after the edit.
     if let Some(e) = bare.extras_if_any() {
+        e.mask = None;
+        e.colorize = None;
         e.color_mask = None;
     }
     let (dw, dh) = ((r.width() * scale).round().max(1.0), (r.height() * scale).round().max(1.0));
@@ -1571,27 +1599,37 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// The image's pixels as RGBA, held to the allowance opening a raster has.
-fn decode_rgba(c: &str, blob: &vectorcraft_doc::ImageBlob) -> Result<image::RgbaImage> {
+/// The image's pixels as its file stores them, with the ICC profile it embeds, held to the
+/// allowance opening a raster has.
+fn decode_stored(c: &str, blob: &vectorcraft_doc::ImageBlob) -> Result<vectorcraft_doc::decode::DecodedImage> {
     // Print rasters run to gigabytes decoded: the same allowance opening them has.
     // The image's size as RGBA, read from its header, is held to that allowance before anything
     // is decoded (#1717).
-    let header = vectorcraft_doc::header_size(&blob.bytes);
-    if let Some((w, h)) = header
-        && u64::from(w) * u64::from(h) > crate::cmd::fileio::MAX_RASTER_ALLOC / 4
+    if let Some((w, h)) = vectorcraft_doc::header_size(&blob.bytes)
+        && u64::from(w) * u64::from(h) > fileio::MAX_RASTER_ALLOC / 4
     {
         return Err(bad(c, format!("an image of {w} × {h} pixels is too large to draw")));
     }
-    let mut opts = craft_image_codecs::DecodeOptions::default();
-    opts.limits.max_pixels = crate::cmd::fileio::MAX_RASTER_ALLOC / 4;
-    opts.limits.max_alloc = crate::cmd::fileio::MAX_RASTER_ALLOC;
-    let img = craft_image_codecs::decode_with(&blob.bytes, &opts).map_err(|e| match e {
-        // Within the allowance from its header: a file that can't hold the pixels it declares.
-        craft_image_codecs::CodecError::LimitExceeded(_) if header.is_none() => bad(c, "the image is too large to draw"),
-        _ => bad(c, format!("the image's pixels can't be read: {e}")),
-    })?;
-    let (w, h) = img.dimensions();
-    image::RgbaImage::from_raw(w, h, img.to_rgba8()).ok_or_else(|| bad(c, "the image's pixels can't be read"))
+    match vectorcraft_doc::decode::decode_within(&blob.bytes, fileio::MAX_RASTER_ALLOC) {
+        Ok(Some(decoded)) => Ok(decoded),
+        Ok(None) => Err(bad(c, "the image is too large to draw")),
+        Err(e) => Err(bad(c, format!("the image's pixels can't be read: {e}"))),
+    }
+}
+
+/// The box of `img`'s pixels that aren't fully transparent by their last sample, their alpha:
+/// left, top, right and bottom, the right and bottom past its last pixels. `None` when every pixel
+/// is.
+fn opaque_box<P: image::Pixel>(img: &image::ImageBuffer<P, Vec<P::Subpixel>>) -> Option<(u32, u32, u32, u32)> {
+    use image::Primitive as _;
+    let mut found = None;
+    for (x, y, p) in img.enumerate_pixels() {
+        if p.channels().last().is_some_and(|a| *a > P::Subpixel::DEFAULT_MIN_VALUE) {
+            let (x0, y0, x1, y1) = found.unwrap_or((x, y, x, y));
+            found = Some((x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1)));
+        }
+    }
+    found
 }
 
 /// Crop Image's trim: the image cut to the box of its pixels that aren't fully transparent, the
@@ -1604,44 +1642,46 @@ fn trim_image(s: &mut Session, id: NodeId, im: ImageObject) -> Result<Value> {
     if blob.is_cmyk() {
         return Ok(json!({ "id": id.0, "width": im.width, "height": im.height, "trimmed": false }));
     }
-    let px = decode_rgba(C, blob)?;
-    let (w, h) = px.dimensions();
-    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
-    for (x, y, p) in px.enumerate_pixels() {
-        if p[3] > 0 {
-            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
-        }
-    }
-    if x1 <= x0 || y1 <= y0 {
-        return Err(bad(C, "the image is fully transparent"));
-    }
+    let (px, icc) = decode_stored(C, blob)?;
+    let (w, h) = (px.width(), px.height());
+    let opaque = match &px {
+        image::DynamicImage::ImageLumaA8(img) => opaque_box(img),
+        image::DynamicImage::ImageLumaA16(img) => opaque_box(img),
+        image::DynamicImage::ImageRgba8(img) => opaque_box(img),
+        image::DynamicImage::ImageRgba16(img) => opaque_box(img),
+        // The other layouts have no alpha.
+        _ => Some((0, 0, w, h)),
+    };
+    let (x0, y0, x1, y1) = opaque.ok_or_else(|| bad(C, "the image is fully transparent"))?;
     if (x0, y0, x1, y1) == (0, 0, w, h) {
         // Already trimmed: not an error, so a script can trim every image it opens.
         return Ok(json!({ "id": id.0, "width": w, "height": h, "trimmed": false }));
     }
-    let cut = image::imageops::crop_imm(&px, x0, y0, x1 - x0, y1 - y0).to_image();
-    let (cw, ch) = (x1 - x0, y1 - y0);
-    let raw =
-        craft_image_codecs::Image::from_raw(cw, ch, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, cut.into_raw())
-            .map_err(|e| bad(C, e.to_string()))?;
-    let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-        .map_err(|e| bad(C, e.to_string()))?;
-    put_pixels(s, id, png, cw, ch, im.xf * Affine::translate((f64::from(x0), f64::from(y0))))?;
+    let cut = Cut {
+        px: px.crop_imm(x0, y0, x1 - x0, y1 - y0),
+        icc,
+        ppi: fileio::ppi::resolution(&blob.bytes),
+        xf: im.xf * Affine::translate((f64::from(x0), f64::from(y0))),
+    };
+    let (cw, ch) = put_pixels(s, id, cut)?;
     Ok(json!({ "id": id.0, "width": cw, "height": ch, "trimmed": true }))
 }
 
-/// Crop Image's edit for a cut made from the image's own pixels: `png` (`w` × `h` px) takes the
-/// image's place, mapped into the document by `xf`.
-fn put_pixels(s: &mut Session, id: NodeId, png: Vec<u8>, w: u32, h: u32, xf: Affine) -> Result<()> {
+/// Crop Image's edit for a cut made from the image's own pixels: the cut takes the image's place,
+/// as a PNG of its samples with a compatible ICC profile. Returns its size in pixels.
+fn put_pixels(s: &mut Session, id: NodeId, cut: Cut) -> Result<(u32, u32)> {
+    let Cut { px, icc, ppi, xf } = cut;
+    let png = fileio::samples_png(px, icc, ppi)?;
+    let (width, height) = (png.width, png.height);
     s.edit("Crop Image", |d, _| {
         let key = unique_key(d, "crop");
-        d.images.insert(key.clone(), vectorcraft_doc::ImageBlob::new("image/png", png));
+        d.images.insert(key.clone(), png.blob);
         if let Some(n) = d.node_mut(id) {
-            n.kind = NodeKind::Image(Box::new(ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None }));
+            n.kind = NodeKind::Image(Box::new(ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None }));
         }
         Ok(())
     })?;
-    Ok(())
+    Ok((width, height))
 }
 
 /// The Control bar's Mask for an image: a clip group of the image and a clipping path on its

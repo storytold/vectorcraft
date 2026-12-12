@@ -1193,7 +1193,28 @@ fn an_assets_tile_image_holds_the_rendered_words_without_a_copy() {
         crate::canvas::clear_handed_over();
         let image = thumb_image(&mut r, doc, &art, 40).expect("the squares draw");
         assert_eq!(image.size, [40, 40], "{what}: the tile's size");
-        assert!(image.pixels.iter().any(|p| p.a() > 0), "{what}: the tile shows the art");
+        // The fixture's squares are white, on the tile's white paper.
+        assert_eq!(image.pixels.iter().filter(|p| **p != egui::Color32::WHITE).count(), 0, "{what}: the tile shows the art on its paper");
         crate::canvas::assert_handed_over(&image, what);
     }
+}
+
+/// A translucent Gray object's tile in a CMYK document shows the color the page shows on white
+/// paper, and the paper around it stays white.
+#[test]
+fn a_cmyk_assets_tile_shows_translucent_art_as_the_page_does() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, Document, Node};
+    let mut doc = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(5.0, 5.0, 15.0, 15.0));
+    let mut n = Node::path(doc.alloc_id(), shape, Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0));
+    n.opacity = 0.5;
+    let (id, layer) = (n.id, doc.layers[0].id);
+    doc.insert(Some(layer), 0, n).unwrap();
+    let page = vectorcraft_render::Renderer::new().render_region(&doc, doc.artboards[0].rect, 1.0, true).pixel(10, 10);
+    let image = thumb_image(&mut vectorcraft_render::Renderer::new(), &doc, &[doc.node(id).unwrap()], 40).expect("the square draws");
+    let got = image.pixels[20 * 40 + 20].to_array();
+    let off = (0..4).map(|i| got[i].abs_diff(page[i])).max();
+    assert!(off <= Some(1), "{got:?} vs the page's {page:?}");
+    assert_eq!(image.pixels[0], egui::Color32::WHITE, "the paper around the art");
 }

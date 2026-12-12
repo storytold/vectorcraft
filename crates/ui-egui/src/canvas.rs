@@ -477,17 +477,33 @@ fn show_body(
         }
         selection_widgets::show(app, ui, space, win, kind);
         out.edited = compass(app, ui, space).or_else(|| scroll_bars(app, ui, space));
+        let mut task_bar_visible = false;
         if app.ui.screen_mode < 3 {
             let strip = crate::dialogs::simplify_slider::showing(app) || crate::dialogs::smooth_slider::showing(app);
             // The bars give way to a drag, not to a click.
             let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.is_decidedly_dragging());
             let task_bar = (app.ui.task_bar && !revolve_editing(app) && !strip && !dragging).then(|| task_bar::task_bar(app, ui, space)).flatten();
+            task_bar_visible = task_bar.is_some();
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);
             contour_bar::contour_bar(app, ui, space);
             // After the task bar, which the row of character alternates keeps clear of.
             alternates_bar::alternates_bar(app, ui, space, task_bar);
             crate::free_transform::show(app, ui, space);
-            crate::dialogs::dimension::floating(app, ui, space.view.rect);
+            let area = clear_of_scroll_bars(app, ui, space.view.rect);
+            if area.is_positive() {
+                crate::dialogs::dimension::floating(app, ui, area);
+            }
+        }
+        let bar_visibility = ui.scope_id().with("task-bar-visible");
+        let was_visible = ui.data_mut(|data| {
+            let previous = data.get_temp::<bool>(bar_visibility).unwrap_or(false);
+            data.insert_temp(bar_visibility, task_bar_visible);
+            previous
+        });
+        // Only the loaded Place cursor needs the old bar's hit area cleared in this frame. An extra pass during
+        // selection gestures can interrupt the held-back presses that complete a double-click.
+        if was_visible && !task_bar_visible && app.session.tool_id() == "place" {
+            ui.ctx().request_discard("canvas task bar hidden");
         }
         let editing = app.session.tool_wants_text();
         let editor = crate::type_editing::show(app, ui);
@@ -577,11 +593,17 @@ fn compass(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<Can
 }
 
 /// `rect` without the strips the scroll bars take, in the screen modes that show them ([`scroll_bars`]).
-fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
+pub(crate) fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
     if app.ui.screen_mode >= 2 {
         return rect;
     }
     CanvasScrollbars::clear_of(ui, rect, false, ShownBars::Both)
+}
+
+/// Where the canvas's floating bars may go: `rect` clear of the scroll bars ([`clear_of_scroll_bars`]) and a section
+/// gap in from each edge.
+fn bar_area(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
+    clear_of_scroll_bars(app, ui, rect).shrink(Env::of(ui).tokens.space.gap.section)
 }
 
 /// The scroll bars along the right and bottom edges (Normal and Full Screen with Menu Bar): the view
