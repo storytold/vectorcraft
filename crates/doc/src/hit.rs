@@ -2812,6 +2812,8 @@ pub fn touched_by_path(doc: &Document, points: &[Point], opt: PathTouchOptions) 
     )
 }
 
+type ProbeRegions = Rc<Vec<(BezPath, FillRule)>>;
+
 /// What a marquee or drag path probes: an axis-aligned rectangle ([`Probe::Rect`]), or a list of
 /// line segments clipped to the active clipping regions ([`Probe::Path`]). Rectangles under a
 /// mask retain its filled constraints ([`Probe::ClippedRect`]) until testing individual objects.
@@ -2821,7 +2823,7 @@ enum Probe {
     /// A rectangular area retaining every clipping constraint, each a union of filled shapes.
     ClippedRect {
         rect: Rect,
-        parts: Vec<Vec<(BezPath, FillRule)>>,
+        parts: Rc<Vec<ProbeRegions>>,
         /// Query boundary clipped once, shared across objects and clones of this probe.
         boundary: Rc<OnceCell<Option<Probe>>>,
     },
@@ -2875,7 +2877,7 @@ impl Probe {
                 #[cfg(test)]
                 tests::MARQUEE_BOUNDARY_BUILDS.set(tests::MARQUEE_BOUNDARY_BUILDS.get() + 1);
                 let mut edges = rect.to_path(0.1);
-                for (bp, _) in parts.iter().flatten() {
+                for (bp, _) in parts.iter().flat_map(|part| part.iter()) {
                     edges.extend(close_open_subpaths(bp).elements().iter().copied());
                 }
                 constrained_segments(&edges, *rect, parts)
@@ -3911,7 +3913,7 @@ fn probe_in_clip(clip: &Node, probe: &Probe, outline: bool) -> Option<Probe> {
 }
 
 /// The flattened edges of `bp` inside the rectangle and every clipping constraint.
-fn constrained_segments(bp: &BezPath, rect: Rect, parts: &[Vec<(BezPath, FillRule)>]) -> Option<Probe> {
+fn constrained_segments(bp: &BezPath, rect: Rect, parts: &[ProbeRegions]) -> Option<Probe> {
     let mut cut = BezPath::new();
     push_cut(&mut cut, bp, rect);
     let segs: Vec<_> = cut.segments().map(|s| (s.start(), s.end())).collect();
@@ -3937,9 +3939,9 @@ fn probe_in_regions(regions: &[(BezPath, FillRule)], probe: &Probe) -> Option<Pr
             let bounds = regions.iter().map(|(bp, _)| bp.bounding_box()).reduce(|a, b| a.union(b))?;
             let mut parts = match probe {
                 Probe::ClippedRect { parts, .. } => parts.clone(),
-                _ => vec![],
+                _ => Rc::new(vec![]),
             };
-            parts.push(regions.to_vec());
+            Rc::make_mut(&mut parts).push(Rc::new(regions.to_vec()));
             Some(Probe::ClippedRect { rect: r.intersect(bounds), parts, boundary: Rc::new(OnceCell::new()) })
         }
         Probe::Path { segs, bounds } => clip_probe_to_regions(segs, *bounds, regions),

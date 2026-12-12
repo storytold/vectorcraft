@@ -214,7 +214,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Clipping Mask"],
             Some("Cmd+7"),
-            "{ids?: [id…] (selected first; default: the selection)} the topmost selected object (a path, compound path, text, or plain group of those, which loses its paint) clips the others: compound holes, even-odd fills and glyph outlines clip as drawn, and a group clips where all of its visible members overlap. Paint given to the clipping path later (paint commands with its id) shows: its fill behind the clipped art, its stroke over it → {id} of the clip group",
+            "{ids?: [id…] (selected first; default: the selection)} the topmost selected object (a path, compound path, text, or plain group of those; paths, compound paths and text lose their paint, and a group keeps its own appearance while its members lose their paint) clips the others: compound holes, even-odd fills and glyph outlines clip as drawn, and a group clips where all of its visible members overlap. Paint given to a path, compound path or text clipping path later (paint commands with its id) shows: its fill behind the clipped art, its stroke over it → {id} of the clip group",
             has_multi,
             clip_make
         ),
@@ -223,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Clipping Mask"],
             Some("Cmd+Alt+7"),
-            "{ids?: [id…] (selected first; default: the selection)} a selected clip group made by Make is taken apart: its members take its place and become the selection, the clipping path on top of the art it clipped. Other clip groups (made another way, or hidden or with transparency settings, an appearance, an opacity mask or another setting such as a text wrap of their own) become plain groups. The clipping path keeps the paint it has (none unless painted after Make)",
+            "{ids?: [id…] (selected first; default: the selection)} a selected clip group made by Make is taken apart: its members take its place and are selected along with any unrelated selected objects, the clipping path on top of the art it clipped. Other clip groups (made another way, or hidden or with transparency settings, an appearance, an opacity mask or another setting such as a text wrap of their own) become plain groups. The clipping path keeps its current paint: paths, compound paths and text have none unless painted after Make, while a group may retain its own appearance from before Make",
             has_selection,
             clip_release
         ),

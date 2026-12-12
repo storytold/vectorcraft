@@ -258,9 +258,6 @@ fn as_clipping_group(g: &mut Node) -> Result<()> {
 pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
     let Some(n) = d.node_mut(id).filter(|n| n.clips()) else { return };
     n.set_clips(false);
-    if n.extras().clip_wrapper {
-        n.extras_mut().clip_wrapper = false;
-    }
     let clip = n.children().and_then(|c| c.first()).map(|c| c.id);
     let Some(c) = clip.and_then(|c| d.node_mut(c)) else { return };
     if let NodeKind::Path { clipping, .. } = &mut c.kind {

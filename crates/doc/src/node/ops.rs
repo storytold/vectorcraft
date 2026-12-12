@@ -1064,6 +1064,15 @@ impl Node {
     pub fn set_clips(&mut self, on: bool) {
         if let NodeKind::Group { clip, .. } | NodeKind::Layer { clip, .. } = &mut self.kind {
             *clip = on;
+            // Keep kind-specific marks consistent with native-file deserialization.
+            let overlap = !on && matches!(self.kind, NodeKind::Group { .. });
+            let wrapper = on && matches!(self.kind, NodeKind::Group { .. });
+            if self.extras().clip_intersect && !overlap {
+                self.extras_mut().clip_intersect = false;
+            }
+            if self.extras().clip_wrapper && !wrapper {
+                self.extras_mut().clip_wrapper = false;
+            }
         }
     }
 

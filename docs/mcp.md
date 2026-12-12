@@ -5645,7 +5645,7 @@ rulers back in the General unit from the ruler origin; they stay shown. It retur
 
 `object.clippingMask.make` clips the selected objects by the topmost one, which may be a path, a compound
 path, a text object or a plain group of paths, compound paths and text objects. A path, compound path or text
-object loses its paint; a group's members lose their paint. A group made a clipping mask this way clips to
+object loses its paint; a group's members lose their paint, while the group keeps its own appearance. A group made a clipping mask this way clips to
 where all of its visible members overlap: two members that do not overlap clip everything away. Compound
 holes, even-odd fills, glyph outlines, that overlap and the union of the members of a group in a clip group
 made another way (an imported SVG clip path, for example) clip alike on screen, in raster export and in SVG
@@ -5653,14 +5653,15 @@ and PDF. Hit testing follows the common region between visible group members. Te
 outline view and when no evaluated clipping region is needed.
 
 `object.clippingMask.release` on a clip group made by `object.clippingMask.make` takes the group apart: its members
-take its place and become the selection, and the clipping path goes back on top of the art it clipped, with whatever
+take its place and are selected along with any unrelated selected objects, and the clipping path goes back on top of the art it clipped, with whatever
 paint it has, as one undo step. A clip group made another way (opened from a file saved before this behavior, or
 imported), or one that is hidden or has transparency settings (opacity, blend mode, Isolate Blending, Knockout Group),
 an appearance, an opacity mask or another setting of its own (a text wrap, for example), becomes a plain group
 instead, with the clipping path kept as its bottom member.
 
-A clipping path can be painted after Make (`paint.setFill`, `paint.setStroke`, `stroke.set` with its `ids`): its fill
-paints behind the clipped art and its stroke over it, not clipped, on screen and in SVG and PDF.
+A path, compound path or text object used as the clipping path can be painted after Make (`paint.setFill`,
+`paint.setStroke`, `stroke.set` with its `ids`): its fill paints behind the clipped art and its stroke over it,
+not clipped, on screen and in SVG and PDF.
 
 ```json
 {"name":"run_command","arguments":{"command":"select.set","params":{"ids":[12,15]}}}
