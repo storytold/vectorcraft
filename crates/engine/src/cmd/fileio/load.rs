@@ -37,6 +37,8 @@ pub struct Loaded {
     pub text_as: vectorcraft_pdf::TextAs,
     /// Whether the native source declared a PDF; other formats carry no native save preference.
     pub native_pdf_compatible: Option<bool>,
+    /// A native EPS was explicitly saved with an editing copy for other applications.
+    pub(crate) native_editable_eps: bool,
 }
 
 impl Loaded {
@@ -483,7 +485,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         }
         "svg" | "svgz" => {
             let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
-            let editing = vectorcraft_svg::editing(&text).map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
+            let editing = vectorcraft_svg::editing(&text);
+            let size_in_points = editing.as_ref().is_some_and(|e| e.size_in_points);
+            let editing = editing.map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
             // Relative links are found in the SVG's folder (when it has a path, or `name` is one).
             let file = opts.path.as_deref().map(absolute_path);
             let folder = std::path::Path::new(file.as_deref().unwrap_or(name))
@@ -491,7 +495,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|f| f.to_string_lossy())
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
-            restore_or_import(editing, || open_svg(&text, folder.as_deref()))?
+            let (mut doc, warnings, restored) = restore_or_import(editing, || open_svg(&text, folder.as_deref()))?;
+            // A point-sized root also establishes provenance for older embedded documents.
+            // Responsive roots have no size, so retain the provenance the document carries.
+            doc.svg_size_in_points |= size_in_points;
+            (doc, warnings, restored)
         }
         "pdf" | "ai" | "ait" => {
             // The file is read and checked once, for the document it carries, its pages, the
@@ -721,7 +729,20 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     warnings.extend(doc.images.values().filter_map(|b| size_note(&b.bytes)));
     // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
-    Ok(Loaded { doc, format, warnings, restored, converted, preview_only, editing_data, editor_copy, text_as, native_pdf_compatible })
+    let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
+    Ok(Loaded {
+        doc,
+        format,
+        warnings,
+        restored,
+        converted,
+        preview_only,
+        editing_data,
+        editor_copy,
+        text_as,
+        native_pdf_compatible,
+        native_editable_eps,
+    })
 }
 
 /// Import SVG text, reading the files its images link to (relative links from `folder`, the SVG's
@@ -830,6 +851,9 @@ struct Rest {
 fn apply_policies(loaded: &mut Loaded) -> bool {
     let (notes, changed) = crate::cmd::colormgmt::apply_open_policies(&mut loaded.doc);
     loaded.warnings.extend(notes);
+    let policy = vectorcraft_color::cms::working_settings().cmyk_policy;
+    let notes = show_embedded_cmyk_profiles(loaded.format.id, policy, &mut loaded.doc);
+    loaded.warnings.extend(notes);
     changed
 }
 
@@ -869,6 +893,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         editor_copy: false,
         text_as: opts.text_as,
         native_pdf_compatible: None,
+        native_editable_eps: false,
     })
 }
 
@@ -1014,6 +1039,8 @@ impl ReadFile {
         self.answered = answered;
         self.loaded.warnings.extend(notes);
         self.policy_changed = changed;
+        let notes = show_embedded_cmyk_profiles(self.loaded.format.id, working.cmyk_policy, &mut self.loaded.doc);
+        self.loaded.warnings.extend(notes);
         if let Some(mode) = rest.color_mode.filter(|m| *m != self.loaded.doc.color_mode) {
             let doc = &mut self.loaded.doc;
             let grays = self.opts.grays;
@@ -1024,6 +1051,35 @@ impl ReadFile {
         self.links_left = Some((rest.update_links, rest.low_res_proxy_eps));
         Ok(())
     }
+}
+
+/// When `d` was read from a file of format `format` that is a TIFF and Color Settings' CMYK policy
+/// is `policy` Preserve Embedded Profiles (File › Open and File › New from Template): its CMYK
+/// images set to show their inks through the CMYK profile their file embeds
+/// ([`vectorcraft_doc::NodeExtras::embedded_profile`]); their inks and profile stay as the file
+/// has them, and the document is not assigned the profile. An image whose embedded profile can't
+/// convert keeps showing its inks through the working CMYK profile, with a note saying so → the
+/// notes. Other formats and policies are left as they are.
+fn show_embedded_cmyk_profiles(format: &str, policy: vectorcraft_color::cms::Policy, d: &mut Document) -> Vec<String> {
+    if format != "tiff" || policy != vectorcraft_color::cms::Policy::PreserveEmbedded {
+        return Vec::new();
+    }
+    let working = vectorcraft_color::cms::working();
+    let mut notes = Vec::new();
+    let mut keys = std::collections::HashSet::new();
+    for (key, blob) in &d.images {
+        let Some(icc) = blob.cmyk_icc_profile() else { continue };
+        match working.with_cmyk_icc(&icc) {
+            Ok(_) => {
+                keys.insert(key.clone());
+            }
+            Err(e) => notes.push(format!("the CMYK profile the image embeds can't be used ({e}), so its inks show through the working CMYK profile")),
+        }
+    }
+    if !keys.is_empty() {
+        d.edit_nodes_where(|n| matches!(&n.kind, NodeKind::Image(im) if keys.contains(&im.key)), |n| n.extras_mut().embedded_profile = true);
+    }
+    notes
 }
 
 /// The PDF `name` (`bytes`, read from `path`) opened with `linkPages`: its pages as placed documents
@@ -1043,6 +1099,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         editor_copy: false,
         text_as: opts.text_as,
         native_pdf_compatible: None,
+        native_editable_eps: false,
     })
 }
 
@@ -1086,8 +1143,9 @@ fn open_loaded(
     as_template: bool,
     policy_changed: bool,
 ) -> Result<Value> {
-    let Loaded { mut doc, format, warnings, restored, converted, native_pdf_compatible, editing_data, editor_copy, text_as, .. } =
-        loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    let Loaded {
+        mut doc, format, warnings, restored, converted, native_pdf_compatible, native_editable_eps, editing_data, editor_copy, text_as, ..
+    } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     // EPS now has an ordinary Save path. Its preview, partial-program and damaged-editing
     // fallbacks must ask before overwriting the richer source they could not fully read. Every
     // warning of a `.cdr` drawing or a `.cmx` file names content the import left out or changed.
@@ -1136,6 +1194,9 @@ fn open_loaded(
     }
     if saves_back {
         st.format = format.id;
+        if native_editable_eps {
+            st.save_options.insert("editableEps".into(), json!(true));
+        }
         // An SVG that reopened as the full document saves as one again: Save keeps Preserve
         // Editing, as it would after a save of this session (#3867).
         if restored && matches!(format.id, "svg" | "svgz") {
@@ -1427,8 +1488,13 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
         D::ImageLuma16(_) | D::ImageLumaA16(_) | D::ImageRgb16(_) | D::ImageRgba16(_) => img,
         other => D::ImageRgba8(other.into_rgba8()),
     };
+    samples_png(img, icc, shown_ppi)
+}
+
+/// [`as_png`] of `img`, leaving out an ICC profile `icc` its PNG can't carry ([`png_takes_icc`]).
+pub(crate) fn samples_png(img: image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
     let icc = icc.filter(|icc| png_takes_icc(&img, icc));
-    as_png(img, icc, shown_ppi)
+    as_png(img, icc, ppi)
 }
 
 /// Can a PNG of `img`'s samples carry ICC profile `icc`? Its color space must be the samples':

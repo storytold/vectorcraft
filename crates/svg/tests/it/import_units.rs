@@ -131,6 +131,59 @@ fn absolute_lengths_in_a_pixel_document_keep_their_size() {
     assert!(close(n.appearance.stroke_width(), 2.0));
 }
 
+/// A document opened from an SVG sized in points exports its size in points again, so a browser
+/// does not show it at 75 % (#11605). A document in points that no file sized writes bare numbers.
+#[test]
+fn a_point_sized_svg_exports_in_points_again() {
+    let src =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="216pt" height="172.8pt" viewBox="0 0 216 172.8"><rect width="10" height="10"/></svg>"#;
+    let d = import(src).unwrap();
+    assert_eq!((d.units, d.svg_size_in_points), (Unit::Points, true));
+    let out = export(&d, &ExportOptions::default());
+    assert!(out.contains(r#"width="216pt" height="172.8pt""#), "{out}");
+    let again = import(&out).unwrap();
+    assert_eq!(again.units, Unit::Points);
+    assert!(close_rect(again.artboards[0].rect, d.artboards[0].rect), "{:?}", again.artboards[0].rect);
+    // An explicit unit still wins over the file's.
+    let px = export(&d, &ExportOptions { units: Some(SizeUnit::Px), ..ExportOptions::default() });
+    assert!(px.contains(r#"width="216" height="172.8""#), "{px}");
+    // Switched to Pixels it writes bare numbers.
+    let mut pixels = d.clone();
+    pixels.units = Unit::Pixels;
+    let out = export(&pixels, &ExportOptions::default());
+    assert!(out.contains(r#"width="216" height="172.8""#), "{out}");
+    // Switched to Inches it writes inches, not points.
+    let mut inches = d.clone();
+    inches.units = Unit::Inches;
+    let out = export(&inches, &ExportOptions::default());
+    assert!(out.contains(r#"width="3in" height="2.4in""#), "{out}");
+
+    // The root width decides: a point height alone does not, a point width with a bare height does.
+    let d = import(r#"<svg xmlns="http://www.w3.org/2000/svg" width="216" height="100pt"/>"#).unwrap();
+    assert!(!d.svg_size_in_points);
+    assert!(!export(&d, &ExportOptions::default()).contains(r#"pt""#));
+    let d = import(r#"<svg xmlns="http://www.w3.org/2000/svg" width="216pt" height="100"/>"#).unwrap();
+    assert!(d.svg_size_in_points);
+    let out = export(&d, &ExportOptions::default());
+    assert!(out.contains(r#"width="216pt""#) && out.contains(r#"pt" viewBox"#), "{out}");
+
+    let mut fresh = Document::new(216.0, 172.8);
+    fresh.units = Unit::Points;
+    let out = export(&fresh, &ExportOptions::default());
+    assert!(out.contains(r#"width="216" height="172.8""#), "{out}");
+    for w in ["216", "216px"] {
+        let d = import(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="100"/>"#)).unwrap();
+        assert!(!d.svg_size_in_points, "{w}");
+        assert!(export(&d, &ExportOptions::default()).contains(r#"width="216" height="100""#), "{w}");
+    }
+    // A millimeter SVG switched to Points was not sized in points: bare numbers.
+    let mut mm = import(r#"<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="30mm"/>"#).unwrap();
+    assert!(!mm.svg_size_in_points);
+    mm.units = Unit::Points;
+    let out = export(&mm, &ExportOptions::default());
+    assert!(!out.contains(r#"pt""#) && !out.contains(r#"mm""#), "{out}");
+}
+
 #[test]
 fn export_physical_units_writes_unit_suffixes() {
     // Millimeters (#864 / G11: avoid 75% scale in external tools like LightBurn, LaserGRBL, Inkscape)
