@@ -5769,17 +5769,23 @@ fn scope_restoration_cleans_up_tentative_paints() {
             if ending == "failed preview" {
                 assert!(s.preview("paint.setFill", &json!({"color": "invalid", "defaultsOnly": true})).is_err());
             }
+            let identity = Arc::downgrade(&s.doc().unwrap().interaction.as_ref().unwrap().selection);
             s.end_undo_scope(scope, ending != "accept");
             if ending == "accept" {
                 assert!(s.in_interaction(), "accepting the scope leaves the preview open");
+                assert!(!s.doc().unwrap().was_canceled(&identity), "accepting records no cancellation");
                 assert_ne!(s.paint.fill, paint.fill, "accepting keeps its tentative paint");
             } else {
                 assert!(!s.in_interaction(), "canceling the scope discards its obsolete preview");
+                let state = s.doc().unwrap();
+                assert!(state.was_canceled(&identity), "scope rollback records the discarded preview's cancellation");
+                assert_eq!(state.canceled_paints(&identity), Some((&paint.fill, &paint.stroke)), "the record retains the starting paints");
                 assert_eq!(s.doc().unwrap().doc, original, "the scope baseline stays restored");
                 assert_eq!(s.paint.fill, paint.fill, "scope cancellation restores the tentative fill");
                 assert!(s.pending_paint.is_none(), "a discarded preview leaves no paint waiting to be remembered");
             }
             s.cancel_interaction().unwrap();
+            assert!(s.doc().unwrap().was_canceled(&identity), "the final cancel keeps the cancellation identity");
             assert_eq!(s.paint.fill, paint.fill, "a late cancel keeps the original fill");
             if joined {
                 s.end_undo_group(false);

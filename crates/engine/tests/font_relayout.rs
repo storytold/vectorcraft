@@ -157,9 +157,12 @@ fn refreshing_fonts_is_independent_of_preview_edits() {
         s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
         let id = point_type(&mut s, 40.0, family);
         s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let original = text(&s, id);
+        let fallback = width(&original);
         let steps = s.doc().unwrap().history.undo.len();
         s.begin_interaction("Move").unwrap();
         s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        assert_ne!(text(&s, id).xf, original.xf, "the preview moves the text");
         install(&mut s, family);
         if ending == "failure" {
             assert!(s.preview("object.move", &json!({"dx": "invalid"})).is_err());
@@ -168,7 +171,9 @@ fn refreshing_fonts_is_independent_of_preview_edits() {
             s.cancel_interaction().unwrap();
         }
         s.poll_fonts();
-        assert!(measured_now(&text(&s, id)), "the restored art uses the refreshed fonts");
+        let restored = text(&s, id);
+        assert_eq!(restored.xf, original.xf, "both endings restore the original position");
+        assert!(measured_now(&restored) && width(&restored) > fallback, "the restored art uses the wider refreshed font");
         assert_eq!(s.doc().unwrap().history.undo.len(), steps, "refreshing fonts adds no artwork undo step");
         assert!(s.journal.since(0).iter().any(|(id, _)| id == "text.rescanFonts"), "refreshing fonts survives discarded preview edits");
     }

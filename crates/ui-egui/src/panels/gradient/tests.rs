@@ -1193,72 +1193,102 @@ fn a_removed_ramp_gesture_keeps_selection_on_the_gradient_it_began_on() {
     assert_eq!(app.session.selected_stop(), Some(1), "the fill keeps its previous selection");
 }
 
-/// Removing a ramp preserves an explicit stop selection across another pointer update.
+/// Ending a ramp preserves an explicit stop selection across another pointer update.
 #[test]
 fn a_removed_ramp_gesture_preserves_a_newer_stop_selection() {
-    let button =
-        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
-    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-    let before = fill(&app).gradient.stops;
-    let mut rig = Rig::new(app);
-    let from = rig.at("Color stop 2 of 4");
-    let span = rig.at("Color stop 3 of 4").x - from.x;
-    rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
-    rig.fixture.frame(vec![button(from, true)]);
-    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 0.5, 0.0))]);
-    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.5, 0.0))]);
-    let mut app = rig.app();
-    let shown = fill(&app).gradient.stops;
-    assert_eq!(shown[2].color, before[1].color, "the dragged stop moves past its neighbor");
-    let id = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection").id;
-    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
-    let before_update = fill(&app).gradient.stops;
-    drop(app);
-    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.6, 0.0))]);
-    let mut app = rig.app();
-    let shown = fill(&app).gradient.stops;
-    assert_ne!(shown, before_update, "the later pointer update writes another stop preview");
+    for release in [false, true] {
+        let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        };
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fill(&app).gradient.stops;
+        let mut rig = Rig::new(app);
+        let from = rig.at("Color stop 2 of 4");
+        let span = rig.at("Color stop 3 of 4").x - from.x;
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+        rig.fixture.frame(vec![button(from, true)]);
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 0.5, 0.0))]);
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.5, 0.0))]);
+        let mut app = rig.app();
+        let shown = fill(&app).gradient.stops;
+        assert_eq!(shown[2].color, before[1].color, "the dragged stop moves past its neighbor");
+        let id = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection").id;
+        app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+        let before_update = fill(&app).gradient.stops;
+        drop(app);
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.6, 0.0))]);
+        let mut app = rig.app();
+        let shown = fill(&app).gradient.stops;
+        assert_ne!(shown, before_update, "the later pointer update writes another stop preview");
 
-    crate::edits::end_removed(&mut app, &[id]);
+        assert_eq!(app.session.shown_stop(), Some(0), "the temporary marker does not replace the newer selection");
 
-    assert!(!app.session.in_interaction(), "removal commits the ramp preview");
-    assert_eq!(fill(&app).gradient.stops, shown, "removal keeps the moved stops");
-    assert_eq!(app.session.selected_stop(), Some(0), "the explicit selection stays");
+        if release {
+            drop(app);
+            rig.fixture.frame(vec![button(from + vec2(span * 1.6, 0.0), false)]);
+        } else {
+            crate::edits::end_removed(&mut app, &[id]);
+            drop(app);
+        }
+        let app = rig.app();
+
+        assert!(!app.session.in_interaction(), "ending the ramp commits its preview");
+        assert_eq!(fill(&app).gradient.stops, shown, "ending the ramp keeps the moved stops");
+        assert_eq!(app.session.selected_stop(), Some(0), "the explicit selection stays");
+    }
 }
 
-/// Reselecting the stored index during a ramp drag keeps its neighbor selected across another update and removal.
+/// Reselecting the stored index during a ramp drag keeps its neighbor selected through another update and either ending.
 #[test]
 fn a_removed_ramp_gesture_preserves_a_newer_selection_of_the_same_index() {
-    let button =
-        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
-    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-    let before = fill(&app).gradient.stops;
-    let mut rig = Rig::new(app);
-    let from = rig.at("Color stop 2 of 4");
-    let span = rig.at("Color stop 3 of 4").x - from.x;
-    rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
-    rig.fixture.frame(vec![button(from, true)]);
-    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 0.5, 0.0))]);
-    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.5, 0.0))]);
-    let mut app = rig.app();
-    let shown = fill(&app).gradient.stops;
-    assert_eq!(shown[2].color, before[1].color, "the dragged stop moves past its neighbor");
-    assert_eq!(app.session.selected_stop(), Some(1), "the stored selection waits for the ramp to end");
-    let id = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection").id;
-    assert!(app.session.in_interaction(), "the ramp preview is open before selecting the neighbor");
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-    drop(app);
-    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.6, 0.0))]);
-    let mut app = rig.app();
-    let shown = fill(&app).gradient.stops;
+    for release in [false, true] {
+        let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        };
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fill(&app).gradient.stops;
+        let mut rig = Rig::new(app);
+        let from = rig.at("Color stop 2 of 4");
+        let span = rig.at("Color stop 3 of 4").x - from.x;
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+        rig.fixture.frame(vec![button(from, true)]);
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 0.5, 0.0))]);
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.5, 0.0))]);
+        let mut app = rig.app();
+        let shown = fill(&app).gradient.stops;
+        assert_eq!(shown[2].color, before[1].color, "the dragged stop moves past its neighbor");
+        assert_eq!(app.session.selected_stop(), Some(1), "the stored selection waits for the ramp to end");
+        let id = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection").id;
+        assert!(app.session.in_interaction(), "the ramp preview is open before selecting the neighbor");
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        drop(app);
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.6, 0.0))]);
+        let mut app = rig.app();
+        let shown = fill(&app).gradient.stops;
 
-    crate::edits::end_removed(&mut app, &[id]);
+        assert_eq!(app.session.shown_stop(), Some(1), "the temporary marker does not replace the newer selection");
 
-    assert!(!app.session.in_interaction(), "removal commits the ramp preview");
-    assert_eq!(fill(&app).gradient.stops, shown, "removal keeps the moved stops");
-    assert_eq!(app.session.selected_stop(), Some(1), "the explicitly selected neighbor stays selected");
+        if release {
+            drop(app);
+            rig.fixture.frame(vec![button(from + vec2(span * 1.6, 0.0), false)]);
+        } else {
+            crate::edits::end_removed(&mut app, &[id]);
+            drop(app);
+        }
+        let app = rig.app();
+
+        assert!(!app.session.in_interaction(), "ending the ramp commits its preview");
+        assert_eq!(fill(&app).gradient.stops, shown, "ending the ramp keeps the moved stops");
+        assert_eq!(app.session.selected_stop(), Some(1), "the explicitly selected neighbor stays selected");
+    }
 }
 
 /// A midpoint selection command run during a ramp drag counts as a newer selection, even one that leaves the selected
@@ -3748,6 +3778,38 @@ fn the_color_panel_and_the_gradient_tool_follow_a_location_scrub_past_a_neighbor
     assert_eq!(rig.app().session.selected_stop(), Some(2), "the moved stop is selected after the release");
 }
 
+/// Idle ramp frames preserve a held Location scrub's temporary selection across further updates and both endings.
+#[test]
+fn a_location_scrub_keeps_moving_past_a_neighbor_across_idle_ramp_frames() {
+    for cancel in [false, true] {
+        let mut rig = rig_with_stop(&four_stops(), 1);
+        let original = fill(&rig.app()).gradient.stops;
+        let at = rig.at("Location");
+        rig.fixture.drag_hold_at(at, vec2(40.0, 0.0));
+        for distance in [45.0, 50.0] {
+            rig.fixture.frame(vec![]);
+            assert_eq!(rig.app().session.selected_stop(), Some(1), "idle ramp rendering keeps the starting selection until release");
+            let before = fill(&rig.app()).gradient.stops[2].offset;
+            rig.fixture.frame(vec![egui::Event::PointerMoved(at + vec2(distance, 0.0))]);
+            let app = rig.app();
+            let stops = fill(&app).gradient.stops;
+            assert_eq!(stops[2].color.to_hex(), "#808080", "the scrub keeps moving the same stop");
+            assert!(stops[2].offset > before, "the held Location scrub keeps responding after crossing its neighbor");
+            assert_eq!(app.session.shown_stop(), Some(2), "other panels follow the moved stop");
+        }
+        if cancel {
+            rig.fixture.key(Key::Escape, Modifiers::NONE).settle();
+            assert_eq!(fill(&rig.app()).gradient.stops, original, "Escape restores the original gradient");
+            assert_eq!(rig.app().session.selected_stop(), Some(1), "Escape restores the original stop selection");
+        } else {
+            rig.fixture.release_at(at + vec2(50.0, 0.0)).settle();
+            assert!(fill(&rig.app()).gradient.stops[2].offset > original[2].offset, "release keeps the moved stop");
+            assert_eq!(rig.app().session.selected_stop(), Some(2), "release selects the moved stop");
+        }
+        assert!(!rig.app().session.in_interaction(), "both endings close the Location preview");
+    }
+}
+
 /// A Location gesture canceled after its preview moved the stop past its neighbor leaves the Color panel and the
 /// Gradient tool on the stop at its original index again.
 #[test]
@@ -4025,6 +4087,152 @@ fn a_replacement_location_scrub_leaves_a_continued_preview_open() {
             assert_eq!(fill(&app).gradient, shown, "the continuing edit can still commit");
             end_lost_location_scrub(&mut app);
             assert_eq!(app.session.selected_stop(), Some(2), "committing selects the moved stop");
+        }
+    }
+}
+
+/// Retained Location tracking settles through the normal app sync while the Gradient panel stays closed.
+#[test]
+fn a_removed_location_scrub_settles_without_drawing_its_panel() {
+    for ending in ["commit", "cancel", "failed preview"] {
+        for newer in [None, Some(0), Some(1)] {
+            let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+            app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+            apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+            let stops = fill(&app).gradient.stops;
+            app.session.preview("paint.editGradient", &json!({"angle": 45.0, "stops": stops_json(&stops)})).unwrap();
+            crate::edits::end_removed(&mut app, &[GestureId::default()]);
+            app.sync_views();
+            assert!(app.session.in_interaction(), "sync leaves the continuing preview open");
+            assert_eq!(app.session.selected_stop(), Some(1), "stored selection waits for the preview to end");
+            if let Some(index) = newer {
+                app.run("gradient.selectStop", json!({"index": index})).unwrap();
+            }
+            match ending {
+                "commit" => app.session.commit_interaction().unwrap(),
+                "cancel" => app.session.cancel_interaction().unwrap(),
+                _ => {
+                    assert!(app.session.preview("paint.editGradient", &json!({"angle": "invalid"})).is_err());
+                    app.session.commit_interaction().unwrap();
+                }
+            }
+            app.sync_views();
+            let expected = newer.unwrap_or(if ending == "commit" { 2 } else { 1 });
+            assert_eq!(app.session.selected_stop(), Some(expected), "{ending}: settlement preserves newer selections and rollback");
+            assert!(
+                matches!(crate::panels::color::target_now(&app), crate::panels::color::Target::Stop { index, .. } if index == expected),
+                "the Color panel immediately targets the settled stop"
+            );
+        }
+    }
+}
+
+/// Scope rollback of a tool-paint preview remembers cancellation even after a replacement Location gesture writes.
+#[test]
+fn a_replacement_tool_paint_location_scrub_keeps_selection_after_scope_rollback() {
+    for joined in [false, true] {
+        for ending in ["cancel", "accept", "failed preview"] {
+            let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+            app.select_tool("shapeBuilder");
+            app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+            app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+            if joined {
+                app.session.begin_undo_group();
+            }
+            let scope = app.session.begin_undo_scope().unwrap();
+            app.run("object.move", json!({"dx": 10, "dy": 0})).unwrap();
+            let original = current(&app).unwrap().gradient.stops;
+            apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+            let id = GestureId::new(1);
+            let mut events = EditEvents::new();
+            events.push(EditEvent::begin(id, Mixed::Same(Some(80.0)), "Location".into(), None));
+            events.push(EditEvent::update(id, Some(90.0)));
+            apply_location(&mut app, &events, true);
+            assert_ne!(current(&app).unwrap().gradient.stops, original, "the replacement changes the tool's stops");
+            if ending == "failed preview" {
+                assert!(app.session.preview("paint.editGradient", &json!({"angle": "invalid"})).is_err());
+            }
+            app.session.end_undo_scope(scope, ending != "accept");
+            if ending == "accept" {
+                assert!(app.session.in_interaction(), "accepting leaves the preview open");
+                assert_ne!(current(&app).unwrap().gradient.stops, original, "accepting keeps the tentative stops");
+                app.session.cancel_interaction().unwrap();
+            }
+            assert_eq!(app.session.selected_stop(), Some(1), "joined={joined}, {ending}: rollback preserves the starting stop");
+            crate::edits::end_removed(&mut app, &[GestureId::default(), id]);
+            app.sync_views();
+            assert_eq!(current(&app).unwrap().gradient.stops, original, "rollback restores the tool paints");
+            assert_eq!(app.session.selected_stop(), Some(1), "removing the replacement preserves the restored stop");
+            if joined {
+                app.session.end_undo_group(false);
+            }
+        }
+    }
+}
+
+/// The temporary ramp marker is refreshed on updates and idle passes without changing stored selection.
+#[test]
+fn the_color_panel_follows_an_open_ramp_drag() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    for ending in ["release", "commit", "cancel", "continued preview", "failed preview"] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let mut rig = Rig::new(app);
+        let from = rig.at("Color stop 2 of 4");
+        let span = rig.at("Color stop 3 of 4").x - from.x;
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+        rig.fixture.frame(vec![button(from, true)]);
+        for distance in [0.5, 1.5, 1.6] {
+            rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * distance, 0.0))]);
+            rig.fixture.frame(vec![]);
+            let app = rig.app();
+            let Some(StopRef::Color(marker)) = app.ui.gradient_panel.ramp.as_ref().and_then(|r| r.selected) else {
+                panic!("the ramp marks a color stop");
+            };
+            assert_eq!(app.session.selected_stop(), Some(1), "the stored selection waits for release");
+            assert_eq!(app.session.shown_stop(), Some(marker), "the preview shows the current ramp marker");
+            assert!(
+                matches!(crate::panels::color::target_now(&app), crate::panels::color::Target::Stop { index, .. } if index == marker),
+                "the Color panel targets the ramp marker"
+            );
+        }
+        if ending == "release" {
+            rig.fixture.frame(vec![button(from + vec2(span * 1.6, 0.0), false)]);
+            assert!(!rig.app().session.in_interaction(), "release ends the preview");
+            assert_eq!(rig.app().session.selected_stop(), Some(2), "release stores the temporary marker");
+            continue;
+        }
+        let mut app = rig.app();
+        match ending {
+            "commit" => {
+                let id = app.ui.gradient_panel.ramp.as_ref().unwrap().id;
+                crate::edits::end_removed(&mut app, &[id]);
+                assert_eq!(app.session.shown_stop(), Some(2), "commit settles the moved stop");
+            }
+            "cancel" => {
+                app.session.cancel_interaction().unwrap();
+                assert_eq!(app.session.shown_stop(), Some(1), "cancel restores the original stop");
+            }
+            "continued preview" => {
+                let stops = fill(&app).gradient.stops;
+                app.session.preview("paint.editGradient", &json!({"angle": 45.0, "stops": stops_json(&stops)})).unwrap();
+                assert!(app.session.preview_stop(Some(0)));
+                drop(app);
+                rig.fixture.frame(vec![]);
+                let app = rig.app();
+                assert!(app.session.in_interaction(), "the continuing preview stays open");
+                assert_eq!(app.session.shown_stop(), Some(0), "the continuing edit keeps its temporary marker");
+            }
+            _ => {
+                assert!(app.session.preview("paint.editGradient", &json!({"angle": "invalid"})).is_err());
+                drop(app);
+                rig.fixture.frame(vec![]);
+                let mut app = rig.app();
+                assert_ne!(app.session.shown_stop(), Some(2), "a failed preview does not republish the old ramp marker");
+                app.session.commit_interaction().unwrap();
+                assert_eq!(app.session.shown_stop(), Some(1), "failure restores the original stop");
+            }
         }
     }
 }

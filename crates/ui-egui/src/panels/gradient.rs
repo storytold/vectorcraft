@@ -154,8 +154,6 @@ pub(crate) fn end_removed_ramp(app: &mut VectorcraftApp, removed: &[GestureId]) 
         app.ui.gradient_panel.begun = None;
         app.ui.gradient_panel.previewed = None;
         if ramp.committed_on_removal
-            && app.session.gradient_owner() == ramp.owner
-            && ramp.selection_watch.count() == ramp.selections
             && let Some(g) = current(app)
         {
             let selected = match ramp.selected {
@@ -168,30 +166,34 @@ pub(crate) fn end_removed_ramp(app: &mut VectorcraftApp, removed: &[GestureId]) 
                     .map(StopRef::Color),
                 _ => None,
             };
-            // A pending stop or midpoint settles only while its selection slot and write count stay unchanged and the
-            // other slot is unchanged on the ramp's gradient.
-            let unchanged = match selected {
-                Some(StopRef::Color(_)) => {
-                    let mark = app.session.selected_midpoint_mark();
-                    app.session.gradient_stop_writes() == ramp.stop_writes
-                        && app.session.selected_stop_mark() == ramp.stop_mark
-                        && (mark == ramp.mid_mark
-                            || (mark.is_none_or(|(_, owner)| owner != ramp.owner) && ramp.mid_mark.is_none_or(|(_, owner)| owner != ramp.owner)))
-                }
-                Some(StopRef::Midpoint(..)) => {
-                    let mark = app.session.selected_stop_mark();
-                    app.session.gradient_midpoint_writes() == ramp.midpoint_writes
-                        && app.session.selected_midpoint_mark() == ramp.mid_mark
-                        && (mark == ramp.stop_mark
-                            || (mark.is_none_or(|(_, owner)| owner != ramp.owner) && ramp.stop_mark.is_none_or(|(_, owner)| owner != ramp.owner)))
-                }
-                _ => true,
-            };
-            if unchanged {
+            if ramp_selection_unchanged(app, &ramp, selected) {
                 select_ramp_stop(app, selected);
             }
         }
     }
+}
+
+/// A pending ramp selection can replace only the unchanged selection it began with on the same gradient.
+fn ramp_selection_unchanged(app: &VectorcraftApp, ramp: &RampGesture, selected: Option<StopRef>) -> bool {
+    app.session.gradient_owner() == ramp.owner
+        && ramp.selection_watch.count() == ramp.selections
+        && match selected {
+            Some(StopRef::Color(_)) => {
+                let mark = app.session.selected_midpoint_mark();
+                app.session.gradient_stop_writes() == ramp.stop_writes
+                    && app.session.selected_stop_mark() == ramp.stop_mark
+                    && (mark == ramp.mid_mark
+                        || (mark.is_none_or(|(_, owner)| owner != ramp.owner) && ramp.mid_mark.is_none_or(|(_, owner)| owner != ramp.owner)))
+            }
+            Some(StopRef::Midpoint(..)) => {
+                let mark = app.session.selected_stop_mark();
+                app.session.gradient_midpoint_writes() == ramp.midpoint_writes
+                    && app.session.selected_midpoint_mark() == ramp.mid_mark
+                    && (mark == ramp.stop_mark
+                        || (mark.is_none_or(|(_, owner)| owner != ramp.owner) && ramp.stop_mark.is_none_or(|(_, owner)| owner != ramp.owner)))
+            }
+            _ => true,
+        }
 }
 
 /// Selects the stop or midpoint `selected` names, as the ramp shows it; `None` leaves the selection unchanged.
@@ -407,6 +409,15 @@ fn select_location_scrub_stop(app: &mut VectorcraftApp) {
 /// Returns true when the selection was cleared.
 fn settle_lost_location_scrub(app: &mut VectorcraftApp, stops: &[GradientStop]) -> bool {
     let Some(s) = scrub_of(app).filter(|s| s.interaction.is_some() && !owns_location_interaction(s, app)) else { return false };
+    let s = s.clone();
+    if let Some(tracked) = app.ui.gradient_panel.location_scrub.as_mut() {
+        tracked.retired = true;
+    }
+    settle_ended_location_stop(app, stops, &s)
+}
+
+/// Settle a captured gesture after retiring its tracking, so selection commands cannot settle it recursively.
+fn settle_ended_location_stop(app: &mut VectorcraftApp, stops: &[GradientStop], s: &LocationScrub) -> bool {
     let Some(interaction) = &s.interaction else { return false };
     if app.session.active().is_none() {
         return false;
@@ -545,6 +556,31 @@ fn end_stale_location_scrub(app: &mut VectorcraftApp, event: &EditEvent<Option<f
         }
     }
     true
+}
+
+/// Settle ended joined Location previews before any panel reads the selection, even with this panel closed.
+/// Open previews remain owned by their edit; this path never ends an interaction.
+pub(crate) fn settle_ended_location_scrub(app: &mut VectorcraftApp) {
+    settle_location_restore(app);
+    if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| !s.opened) {
+        retire_selected_location_scrub(app);
+    }
+    let ended = app
+        .ui
+        .gradient_panel
+        .location_scrub
+        .as_ref()
+        .is_some_and(|s| !s.opened && !s.retired && s.interaction.is_some() && !owns_location_interaction(s, app));
+    if ended {
+        let tracked = scrub_of(app).cloned();
+        if let Some(s) = app.ui.gradient_panel.location_scrub.as_mut() {
+            s.retired = true;
+        }
+        if let Some(s) = tracked {
+            let stops = current(app).map(|g| g.gradient.stops).unwrap_or_default();
+            settle_ended_location_stop(app, &stops, &s);
+        }
+    }
 }
 
 /// Retires tracking when the Location gesture has written a preview and that interaction is no longer open, selecting
@@ -1779,6 +1815,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         set_stops_keeping_models(app, &app_stops(&g.gradient, &base, s), None, phase);
         app.ui.gradient_panel.previewed = (phase == Live::Dragging).then(|| s.clone());
     });
+    let selection_allowed = app.ui.gradient_panel.ramp.as_ref().is_none_or(|ramp| ramp_selection_unchanged(app, ramp, out.selected));
     if matches!(events.last(), Some(EditEvent::Commit { .. } | EditEvent::Cancel { .. } | EditEvent::Set { .. })) {
         app.ui.gradient_panel.begun = None;
         app.ui.gradient_panel.previewed = None;
@@ -1786,7 +1823,13 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     }
     // A selection made mid-gesture lands with the gesture's commit, as the stops do. A pass
     // without an edit event can still report the held marker; defer it while the ramp is open.
-    if out.selected != selected && ((events.is_empty() && app.ui.gradient_panel.ramp.is_none()) || events.committed().is_some()) {
+    // Reconcile a temporary marker with stored selection only on commit: an idle ramp can be
+    // showing a Location scrub's temporary stop, whose starting selection must stay unchanged.
+    if selection_allowed
+        && (out.selected != selected
+            || (events.committed().is_some() && matches!(out.selected, Some(StopRef::Color(i)) if app.session.selected_stop() != Some(i))))
+        && ((events.is_empty() && app.ui.gradient_panel.ramp.is_none()) || events.committed().is_some())
+    {
         select_ramp_stop(app, out.selected);
     }
     if app
@@ -1802,6 +1845,15 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         // Selection baselines belong to Begin. Later pointer updates must not adopt a selection
         // made by another caller, even when the ramp's stop snapshot changes again.
         ramp.stops = g.gradient.stops;
+    }
+    // Refresh the temporary marker against the current stops on every pass, including passes without events.
+    // Selection commands end this choice for the rest of the gesture.
+    if let Some(ramp) = app.ui.gradient_panel.ramp.as_ref()
+        && ramp_selection_unchanged(app, ramp, out.selected)
+        && crate::edits::removed_preview_may_commit(app, ramp.id)
+        && let Some(StopRef::Color(i)) = out.selected
+    {
+        app.session.preview_stop(Some(i));
     }
     if let Some(request) = &out.color_requested {
         // Without `color_popover` the editor opens no color popover of its own, so the stop popover is the only one.

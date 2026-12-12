@@ -139,10 +139,12 @@ impl Session {
                     restored_item = Some(scope_item.clone().unwrap_or(item));
                 }
                 kept = kept.without_art_in(st.uid);
+                let canceled_paint = st.interaction.as_ref().and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
                 if let Some(m) = e.gradient_marks {
-                    marks.push((st.uid, m, g.paint, e.color_mode_paints.is_some()));
+                    // Restoring tentative defaults also restores their saved stop and midpoint marks.
+                    marks.push((st.uid, m, g.paint, canceled_paint.is_some() || e.color_mode_paints.is_some()));
                 }
-                if let Some(paint) = st.interaction.as_ref().and_then(|it| it.canceled_paint(tool_paints, new_art_basic)) {
+                if let Some(paint) = canceled_paint {
                     self.paint = paint;
                     paints_restored = true;
                 }
@@ -153,7 +155,7 @@ impl Session {
                 let undone = std::mem::replace(&mut st.doc, e.doc);
                 // The restored document no longer belongs to the open preview's snapshot.
                 // Discard it so a later update, cancel or commit cannot resurrect the canceled group.
-                if st.interaction.take().is_some() {
+                if st.discard_interaction().is_some() {
                     self.pending_paint = None;
                 }
                 st.selection = Arc::unwrap_or_clone(e.selection);
@@ -343,7 +345,7 @@ impl Session {
         }
         let undone = std::mem::replace(&mut st.doc, doc);
         // A joined scope restores its own baseline, just as a canceled group does.
-        let interaction = st.interaction.take();
+        let interaction = st.discard_interaction();
         let discarded_preview = interaction.is_some();
         let canceled_paint = interaction.and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
         st.selection = selection;
