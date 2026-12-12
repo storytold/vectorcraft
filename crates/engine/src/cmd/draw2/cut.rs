@@ -3,6 +3,7 @@ use super::common::{
     has_painted_stroke, ids_json, path_mut, path_of, points_param, poly_bounds, pressure_region, ranged, replace_cut_pieces, samples_param,
     sibling_with, size_profile, target_paths, usize_opt,
 };
+use super::freehand::fit_freehand;
 use super::{
     Anchor, AnchorKind, Beside, BezPath, BoolOp, Cap, Document, EngineError, FillRule, Join, NodeId, NodeKind, Paint, ParamCurve, PathData, Point,
     Rect, Result, Session, SubPath, Value, Vec2, bad, eraser_area, eraser_tip, f64_or, fill_contains, json, number_or, object_param, po,
@@ -10,10 +11,13 @@ use super::{
 use kurbo::{CubicBez, Line, PathSeg};
 use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::StrokeLayer;
-use vectorcraft_tools::draw2::{ERASER_MAX_FIT_TOLERANCE, MIN_BRUSH_SIZE, MIN_FIT_TOLERANCE};
+use vectorcraft_tools::draw2::{MAX_FIT_TOLERANCE, MIN_BRUSH_SIZE, MIN_FIT_TOLERANCE};
 
 /// Longer sweeps keep the sampled cutter and avoid doing an additional whole-gesture fit.
 const MAX_ERASER_FIT_SAMPLES: usize = 1024;
+
+/// The maximum number of distance checks across a fitted spine before keeping the sampled cutter.
+const MAX_ERASER_SPINE_CHECKS: u32 = 65_536;
 
 /// Split a filled path into connected pieces (each outer contour with its holes).
 pub(in super::super) fn components(pd: &PathData) -> Vec<PathData> {
@@ -365,7 +369,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     let fidelity = p
         .get("fidelity")
         .filter(|v| !v.is_null())
-        .map(|_| ranged(p, "fidelity", MIN_FIT_TOLERANCE, (MIN_FIT_TOLERANCE, ERASER_MAX_FIT_TOLERANCE), C))
+        .map(|_| ranged(p, "fidelity", MIN_FIT_TOLERANCE, (MIN_FIT_TOLERANCE, MAX_FIT_TOLERANCE), C))
         .transpose()?;
     if let Some(rect) = p.get("rect").filter(|v| !v.is_null()) {
         if p.get("points").is_some_and(|v| !v.is_null()) {
@@ -411,29 +415,26 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let reach = pressure.as_ref().map_or(r, |(_, v)| (size + v) / 2.0);
     let mut target_area = poly_bounds(&pts, reach);
+    let sampled_region = pressed.clone().unwrap_or_else(|| eraser_area(&pts, size, angle, roundness));
     let fitted = fidelity
         .filter(|_| vary.iter().all(|(mode, variation)| *mode == Variation::Fixed || *variation == 0.0))
-        .and_then(|tol| fit_eraser_spine(&pts, tol.min(short / 64.0), squash))
-        .map(|spine| po::outline_stroke(&spine, size, Cap::Round, Join::Round, 4.0))
-        .filter(|cutter| !cutter.is_empty())
-        .map(|cutter| cutter.transformed(stretch));
+        // A drag fitted much farther off than a narrow tip is wide would erase beside the drag.
+        .and_then(|tol| fit_eraser_spine(&pts, tol.min(short / 4.0)))
+        .map(|spine| po::outline_stroke(&spine.transformed(squash), size, Cap::Round, Join::Round, 4.0).transformed(stretch))
+        // The fitted cutter is taken when it has fewer anchors and the same number of outlines, including holes.
+        .filter(|cutter| cutter.subpaths.len() == sampled_region.subpaths.len() && cutter.anchor_count() < sampled_region.anchor_count() / 2);
     // A fitted path can curve outside its samples' bounds.
     if let Some(bounds) = fitted.as_ref().and_then(PathData::control_bounds) {
         target_area = target_area.union(bounds);
     }
-    let sampled_region = pressed.clone().unwrap_or_else(|| eraser_area(&pts, size, angle, roundness));
-    let outline = pressed.map(|pd| pd.to_bezpath());
+    // Open paths end on the edge that filled areas are cut along.
+    let outline = pressed.as_ref().or(fitted.as_ref()).map(PathData::to_bezpath);
+    let region = fitted.unwrap_or(sampled_region);
     let under = |q: Point| match &outline {
         Some(bp) => fill_contains(bp, FillRule::NonZero, q),
         None => dist_to_polyline(&round, squash * q) <= r,
     };
-    let tolerance = edge_tolerance(short / 2.0);
-    let edges = match &outline {
-        Some(bp) => outline_edges(bp, tolerance),
-        // Open paths use the sampled gesture's predicate, so their crossings must use it too.
-        None => outline_edges(&sampled_region.to_bezpath(), tolerance),
-    };
-    let region = fitted.unwrap_or(sampled_region);
+    let edges = outline_edges(&outline.clone().unwrap_or_else(|| region.to_bezpath()), edge_tolerance(short / 2.0));
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, pd, rule) in fill_targets(&st.doc, &st.selection, target_area, true)? {
         if erase_as_area(&st.doc, id, &pd) {
@@ -449,42 +450,100 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     apply_plan(s, "Eraser", plan)
 }
 
-/// A compact cutter spine for a smooth forward sweep. Sharp turns and loops stay sampled.
-fn fit_eraser_spine(pts: &[Point], fidelity: f64, squash: craft_geom::Affine) -> Option<PathData> {
+/// The smooth path an Eraser drag through `pts` follows, at most 1.5 times `fidelity` pt from it. Half of `fidelity`
+/// goes to [`steadied`] and half to the fit. Where a curve through the points bows out farther between two of them (a
+/// quick drag around a bend), the path is fitted to the straight steps instead. Returns None when that path leaves
+/// the drag too, the check budget runs out, or the drag has under 3 samples or over [`MAX_ERASER_FIT_SAMPLES`].
+fn fit_eraser_spine(pts: &[Point], fidelity: f64) -> Option<PathData> {
     if !(3..=MAX_ERASER_FIT_SAMPLES).contains(&pts.len()) {
         return None;
     }
-    let [first, .., last] = pts else {
-        return None;
-    };
-    let axis = squash * *last - squash * *first;
-    // A forward-only sweep in the circular tip's space avoids fitting paths that loop back.
-    if pts.windows(2).any(|w| (squash * w[1] - squash * w[0]).dot(axis) <= 0.0) {
-        return None;
+    let half = fidelity / 2.0;
+    let steady = steadied(pts, STEADY_WINDOW * fidelity, half);
+    let follows = |spine: &PathData| eraser_spine_follows_drag(pts, spine, fidelity);
+    let curved = PathData::single(fit_freehand(&steady, half, false));
+    if follows(&curved) {
+        return Some(curved);
     }
-    let corner = 30_f64.to_radians().cos();
-    let sharp_turn = |w: &[Point]| {
-        let (a, b) = (w[1] - w[0], w[2] - w[1]);
-        a.dot(b) < a.hypot() * b.hypot() * corner
-    };
-    if pts.windows(3).any(sharp_turn) {
-        return None;
-    }
-    let sampled = PathData::single(SubPath::polyline(pts, false));
-    let fitted = po::simplify(&sampled, fidelity);
-    // A stroke with no substantial reduction keeps its sampled geometry.
-    if fitted.anchor_count() >= sampled.anchor_count() / 2 {
-        return None;
-    }
-    let fitted = fitted.transformed(squash);
-    // Ordered projections of all controls keep the fitted curve moving forward too.
-    let forward = fitted.subpaths.iter().all(|sp| {
-        (0..sp.segment_count()).all(|i| {
+    Some(po::simplify(&PathData::single(SubPath::polyline(&steady, false)), half)).filter(follows)
+}
+
+/// Whether no point of the spine is farther than 1.5 times `fidelity` from the drag. Points between checks are within
+/// half a fidelity of a checked point that is within reach. Returns false if the check count is not finite or the
+/// shared budget runs out. Search from two steps before the last match and wrap once through every step before
+/// refusing a point, keeping the full distance check's result even where the drag doubles back. Two-point slices
+/// keep zero-length steps as points, as in [`dist_to_polyline`].
+fn eraser_spine_follows_drag(pts: &[Point], spine: &PathData, fidelity: f64) -> bool {
+    let reach = fidelity * (1.0 + 1e-9);
+    let steps = pts.len().saturating_sub(1);
+    let mut last: usize = 0;
+    let mut remaining = MAX_ERASER_SPINE_CHECKS;
+    for sp in &spine.subpaths {
+        for i in 0..sp.segment_count() {
             let c = sp.segment(i);
-            (c.p3 - c.p0).dot(axis) > 0.0 && [c.p1 - c.p0, c.p2 - c.p1, c.p3 - c.p2].iter().all(|step| step.dot(axis) >= 0.0)
+            let polygon_length = c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3);
+            // Three times the polygon length bounds the speed, since it bounds three times the longest side.
+            let wanted = (3.0 * polygon_length / fidelity).ceil();
+            if !wanted.is_finite() {
+                return false;
+            }
+            let intervals = wanted.max(8.0);
+            if intervals >= f64::from(remaining) {
+                return false;
+            }
+            let mut k = 0_u32;
+            while f64::from(k) <= intervals {
+                remaining -= 1;
+                let q = c.eval(f64::from(k) / intervals);
+                let start = last.saturating_sub(2);
+                let matched = (start..steps).chain(0..start).find(|&step| dist_to_polyline(&pts[step..step + 2], q) <= reach);
+                let Some(step) = matched else {
+                    return false;
+                };
+                last = step;
+                k += 1;
+            }
+        }
+    }
+    true
+}
+
+/// How far along an Eraser drag its samples are averaged, as the standard deviation of their weights in its fidelity.
+/// The tool sends one screen pixel: 4 of them average out the steps of a pointer that reports whole pixels.
+const STEADY_WINDOW: f64 = 4.0;
+
+/// The points of a drag, each moved by at most `most` toward the mean of the drag around it, weighted by distance along
+/// the drag with the standard deviation `sigma`. Both ends stay where they are. A pointer reports whole pixels, so the
+/// raw points zigzag about the line the hand drew, and a path fitted through them needs an anchor for nearly each.
+fn steadied(pts: &[Point], sigma: f64, most: f64) -> Vec<Point> {
+    let mut along = Vec::with_capacity(pts.len());
+    let mut total = 0.0;
+    for (i, p) in pts.iter().enumerate() {
+        total += if i == 0 { 0.0 } else { p.distance(pts[i - 1]) };
+        along.push(total);
+    }
+    let mean_at = |i: usize| {
+        // Symmetric about the point, so that the window does not pull the line in toward an end.
+        let reach = (3.0 * sigma).min(along[i]).min(total - along[i]);
+        let from = along.partition_point(|d| *d < along[i] - reach);
+        let to = along.partition_point(|d| *d <= along[i] + reach);
+        let (mut sum, mut weights) = (Vec2::ZERO, 0.0);
+        for j in from..to {
+            // Each sample stands for the half steps on either side of it.
+            let share = along.get(j + 1).unwrap_or(&along[j]) - along[j.saturating_sub(1)];
+            let weight = share * (-((along[j] - along[i]) / sigma).powi(2) / 2.0).exp();
+            sum += (pts[j] - pts[i]) * weight;
+            weights += weight;
+        }
+        if weights > 0.0 { sum / weights } else { Vec2::ZERO }
+    };
+    pts.iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let by = mean_at(i);
+            *p + if by.hypot() > most { by * (most / by.hypot()) } else { by }
         })
-    });
-    forward.then_some(fitted)
+        .collect()
 }
 
 /// Whether the target is erased as filled area rather than as an open outline.

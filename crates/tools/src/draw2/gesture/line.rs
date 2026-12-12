@@ -1,5 +1,5 @@
-//! The line a drag shows while it is dragged where it does not show the area its tip covers (a
-//! round Eraser tip, the Knife, the Pencil with Live preview off, a smoothing drag), kept in
+//! The line a drag shows while it is dragged where it does not show the outline of the area its tip
+//! covers (the band of a round Eraser tip, the Knife, the Pencil with Live preview off, a smoothing drag), kept in
 //! pieces that later calls return again unchanged.
 //!
 //! A drag of more than [`PIECE_SEGMENTS`] segments is cut into pieces of that many segments. A

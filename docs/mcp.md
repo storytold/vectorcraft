@@ -10155,6 +10155,12 @@ The command refuses another mode, and a variation below 0 or past its range, and
 the Eraser's tip outline at the pointer takes the angle, roundness and size the pen gives while it erases, and the
 outline of the area a drag covers takes, at each step, the tip the pen's readings give halfway along it. A Random
 value shows as the value itself there, since the release draws it.
+`fidelity` (points, 0.000015625 to about 3195) cuts along a smooth path that follows the points to within about that
+distance, at most a quarter of the tip's short axis, so the cut has few anchors. It applies to a drag of 3 to 1,024
+points with a fixed tip, and only where the smooth cut leaves less than half the anchors in the swept area. The smooth
+swept area must have as many separate outlines (its edge and its holes) as the swept area of the points. Artwork thinner
+than the fidelity next to the cut's edge can come out differently. Otherwise, or left out, the cut runs along the points
+as given. The Eraser sends one screen pixel. These are VectorCraft's own rules.
 `tool.setOption {tool: "eraser"}` takes the same keys, with `sizeVariation` from 0 to 1000.
 
 `path.blob` (the Blob Brush) takes `sizeMode` with `sizeVariation` (points, 0 to 1000), as the Size menu of Blob Brush

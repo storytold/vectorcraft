@@ -976,7 +976,7 @@ impl Component for AnchorMarks<'_> {
             Some(kept) => Arc::clone(&kept.mesh),
             None => {
                 let shapes = shapes();
-                let mesh = Arc::new(tessellate(shapes, &key));
+                let mesh = Arc::new(tessellate(shapes, key.pixels_per_point, key.options, key.clip));
                 *kept = Some(KeptMesh { key, mesh: Arc::clone(&mesh), moved: [0.0; 2] });
                 mesh
             }
@@ -997,11 +997,11 @@ impl Component for AnchorMarks<'_> {
 
 /// `shapes` as one mesh, tessellated as the frame would tessellate them, except that a small filled circle is a
 /// polygon rather than a disc from the font atlas, so a later change to the atlas cannot leave the mesh wrong.
-fn tessellate(shapes: Vec<Shape>, key: &MeshKey) -> egui::Mesh {
+pub(super) fn tessellate(shapes: Vec<Shape>, pixels_per_point: f32, options: egui::epaint::TessellationOptions, clip: Rect) -> egui::Mesh {
     #[cfg(test)]
     tests::MESHES_BUILT.with(|built| built.set(built.get() + 1));
-    let mut tessellator = egui::epaint::Tessellator::new(key.pixels_per_point, key.options, [1, 1], Vec::new());
-    tessellator.set_clip_rect(key.clip);
+    let mut tessellator = egui::epaint::Tessellator::new(pixels_per_point, options, [1, 1], Vec::new());
+    tessellator.set_clip_rect(clip);
     let mut mesh = egui::Mesh::default();
     for shape in shapes {
         tessellator.tessellate_shape(shape, &mut mesh);
