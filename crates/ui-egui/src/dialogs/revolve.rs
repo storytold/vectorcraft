@@ -130,6 +130,13 @@ fn set_value(fields: &mut DialogFields, key: &str, value: &Value) {
     }
 }
 
+/// Store scalar settings in the form their rows and dependent controls read, even from another page.
+/// Structured custom values keep their JSON form for engine validation; null restores the default.
+fn set_dialog_field(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    set_value(fields, key, &value);
+    Ok(())
+}
+
 /// A select over `titles`: the index chosen this pass, not one only highlighted. `at` is the shown entry (none shows a
 /// placeholder).
 fn pick(ui: &mut egui::Ui, label: &str, titles: &[String], at: Option<usize>, default: Option<usize>) -> Option<usize> {
@@ -175,12 +182,7 @@ fn set_from_tabs(fields: &mut DialogFields, key: &str, value: Value) -> Result<(
     if default.is_some_and(|d| d.is_boolean()) && !value.is_boolean() && !clears {
         return Err(FieldRefusal::Rejects(&value).message(key));
     }
-    if value.is_null() {
-        fields.remove(key);
-    } else {
-        fields.set(key, FieldValue::Json(value));
-    }
-    Ok(())
+    set_dialog_field(fields, key, value)
 }
 
 /// The built-in choices of `effect`'s `key`, as a choice row's options.
@@ -345,6 +347,7 @@ fn bevel_heading() -> Param {
         shown.output.response
     })
     .companions(keys)
+    .on_set(set_dialog_field)
     .full_width()
 }
 
@@ -428,6 +431,7 @@ pub(crate) fn bevel_row(data: &Data, effect: &str, place: Place) -> Param {
         row.output
     })
     .companions([BEVEL_NAME, BEVEL_PROFILE, "__editBevels"])
+    .on_set(set_dialog_field)
 }
 
 /// Extrude & Bevel's bevel settings (every parameter named `bevel…`) with their defaults.

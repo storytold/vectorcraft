@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
+use craft_image_codecs::PngCompression;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
@@ -237,7 +238,7 @@ pub(crate) enum Holds<'a> {
 /// effects settings add room around it and finish its pixels.
 /// `None` when it paints nothing, when the area it covers overflows `f64` or the scale is not
 /// positive, or when its PNG can't be encoded.
-pub(crate) fn effect_image(out: &mut Document, whole: &Node, holds: Holds, scale: f64) -> Option<Node> {
+pub(crate) fn effect_image(out: &mut Document, whole: &Node, holds: Holds, scale: f64, compression: PngCompression) -> Option<Node> {
     let (region, scale) = effect_region(out, whole, scale)?;
     let look = out.raster_effects.clone();
     // Anti-alias off: hard edges (the effects themselves stay smooth).
@@ -254,8 +255,10 @@ pub(crate) fn effect_image(out: &mut Document, whole: &Node, holds: Holds, scale
     }
     // Document Raster Effects Settings: colour model, background.
     look.finish_pixels(&mut img.pixels);
+    // Limit fast compression to small effect images, where it shortens the whole PDF save.
+    let compression = if compression == PngCompression::Fast && img.pixels.len() > 16 * 1024 { PngCompression::Default } else { compression };
     // Can't encode: keep the object as it is (vector, effects ignored) rather than fail the export.
-    let png = img.to_png().ok()?;
+    let png = img.to_png_with(compression).ok()?;
     let id = out.alloc_id();
     let mut key = format!("raster-effect-{}", id.0);
     while out.images.contains_key(&key) {
@@ -338,7 +341,7 @@ fn effect_mode(e: &Effect) -> Option<BlendMode> {
 /// The images of the shadows and outer glows of `n`, one per blend mode they use (in the order
 /// the modes first come), each composited with its mode: rendered alone, over nothing, they can't
 /// blend with the art below the object, so the image does.
-fn below_images(d: &mut Document, n: &Node) -> Option<Vec<Node>> {
+fn below_images(d: &mut Document, n: &Node, compression: PngCompression) -> Option<Vec<Node>> {
     let mut modes: Vec<BlendMode> = vec![];
     for mode in raster_fx(n).iter().filter_map(RasterFx::mode) {
         if !modes.contains(&mode) {
@@ -346,7 +349,7 @@ fn below_images(d: &mut Document, n: &Node) -> Option<Vec<Node>> {
         }
     }
     if modes.len() < 2 {
-        let mut image = raster_image(d, n, true, false)?;
+        let mut image = raster_image_with_compression(d, n, true, false, compression)?;
         image.blend = modes.first().copied().unwrap_or_default();
         return Some(vec![image]);
     }
@@ -355,7 +358,7 @@ fn below_images(d: &mut Document, n: &Node) -> Option<Vec<Node>> {
         .map(|mode| {
             let mut only = n.clone();
             retain_effects(&mut only, false, &|e| effect_mode(e).is_none_or(|m| m == mode));
-            let mut image = raster_image(d, &only, true, false)?;
+            let mut image = raster_image_with_compression(d, &only, true, false, compression)?;
             image.blend = mode;
             Some(image)
         })
@@ -369,20 +372,24 @@ fn below_images(d: &mut Document, n: &Node) -> Option<Vec<Node>> {
 /// shadows and outer glows) the image holds just them; with `members` too, a group's or layer's
 /// image leaves out its members' raster effects (they get images of their own).
 pub(crate) fn raster_image(d: &mut Document, n: &Node, below: bool, members: bool) -> Option<Node> {
+    raster_image_with_compression(d, n, below, members, PngCompression::default())
+}
+
+fn raster_image_with_compression(d: &mut Document, n: &Node, below: bool, members: bool, compression: PngCompression) -> Option<Node> {
     if !below && let Some(image) = rasterize_effect_image(d, n) {
         return Some(image);
     }
     let whole = effect_art(n, below, members);
     let scale = image_scale(d, n);
     if !below {
-        return effect_image(d, &whole, Holds::Everything, scale);
+        return effect_image(d, &whole, Holds::Everything, scale, compression);
     }
     if vectorcraft_render::casts_alone(&whole, split_at(&whole)) {
-        return effect_image(d, &whole, Holds::Shadows, scale);
+        return effect_image(d, &whole, Holds::Shadows, scale, compression);
     }
     let mut bare = whole.clone();
     strip_raster(&mut bare, false);
-    effect_image(d, &whole, Holds::Around(&bare), scale)
+    effect_image(d, &whole, Holds::Around(&bare), scale, compression)
 }
 
 /// The art [`raster_image`] renders the raster effects of `n` from with `below` and `members`:
@@ -746,7 +753,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     let mut v = n.clone();
     strip_raster(&mut v, false);
     let mut m = if below {
-        let images = below_images(out, n)?;
+        let images = below_images(out, n, report.png_compression)?;
         for image in &images {
             report.record(n, image);
         }
@@ -757,7 +764,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         }
         m
     } else {
-        let image = raster_image(out, n, false, false)?;
+        let image = raster_image_with_compression(out, n, false, false, report.png_compression)?;
         report.record(n, &image);
         replace_with_image(v, image)
     };
@@ -792,7 +799,7 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
             v.kind = NodeKind::Group { children: vec![], clip: false };
             return Some(v);
         }
-        let image = raster_image(out, n, false, false)?;
+        let image = raster_image_with_compression(out, n, false, false, report.png_compression)?;
         // The placements share one image: its resolution is the first one's.
         let first = match &image.kind {
             NodeKind::Group { children, clip: false } => children.first().map_or(&image, |c| &**c),
@@ -958,6 +965,8 @@ pub fn export_pdf_with_report(
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
     let mut report = FlattenReport::new(Which::All, doc);
+    // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
+    report.png_compression = PngCompression::Fast;
     let flat = flatten(doc, &mut report);
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
