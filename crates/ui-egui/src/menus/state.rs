@@ -1,5 +1,5 @@
 use super::run::{normalize_panel, toolbar_double, toolbar_panel};
-use super::slots::{perspective_grid, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
+use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
 use craft::keymap::{Chord, CommandRef};
@@ -177,9 +177,9 @@ fn east_asian_hidden(app: &VectorcraftApp, id: &str) -> bool {
 }
 
 /// How the menus show item `id` (params `p`) now: (enabled, checked: `Some` for an item that is on
-/// or off), or `None` while they leave it out: an empty slot ([`hidden_when_disabled`]), an item
-/// another stands in for ([`swapped_out`]) or an East Asian item with those options hidden
-/// ([`east_asian_hidden`]), or a disabled type conversion.
+/// or off), or `None` while they leave it out: an empty slot ([`hidden_when_disabled`]), a Recent
+/// Fonts slot past the fonts listed, an item another stands in for ([`swapped_out`]) or an East
+/// Asian item with those options hidden ([`east_asian_hidden`]), or a disabled type conversion.
 pub fn shown_state(app: &VectorcraftApp, id: &str, p: &Value) -> Option<(bool, Option<bool>)> {
     shown_state_with(app, id, p, &mut |id| why_off(app, id))
 }
@@ -204,7 +204,9 @@ pub(crate) fn shown_state_with(
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
     // Keep conversion labels in the catalog while leaving unavailable rows out of the Type menu.
     let hide_disabled = hidden_when_disabled(id) || matches!(id, "type.convertToAreaType" | "type.convertToPointType");
-    if (!en && hide_disabled) || swapped_out(id, why_off) || east_asian_hidden(app, id) {
+    // A Recent Fonts slot past the fonts listed is left out; a listed font stays, dimmed, while no document is open.
+    let unused_font_slot = id.starts_with("type.recentFont") && recent_font_slot(app, id).is_none();
+    if (!en && hide_disabled) || unused_font_slot || swapped_out(id, why_off) || east_asian_hidden(app, id) {
         return None;
     }
     Some((en, checked(app, id, p)))
