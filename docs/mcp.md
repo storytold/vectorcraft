@@ -14734,7 +14734,10 @@ table) used instead of the reduction's own, at most `colors` entries with the tr
 lacks is not made again. Its colors in `transparent` all become the transparent entry and take one of the `colors`
 slots together (with transparent pixels they share those pixels' slot; when no pixel is transparent and no pixel takes
 one of them, that slot goes to its next color), and the preview's `mappedToTransparent` lists each of them a pixel
-took; its other colors fill the remaining slots, its shifted colors first, then its locked ones, then the rest in order. The dialog's Delete Color sets it to the table's colors on the first deletion. Both lists hold
+took; its other colors fill the remaining slots, its shifted colors first, then its locked ones, then the rest in order.
+With `dither` on, a pixel whose nearest table color (measured without dither) is one in `transparent` becomes
+transparent without taking or passing on dither error, so the opaque pixels around it keep the colors they would have
+without it. This applies to a fixed palette and to the reduction's own table. The dialog's Delete Color sets it to the table's colors on the first deletion. Both lists hold
 at most 256 colors, and `#rrggbbaa` is refused. A `reduction` change without `colorTable` in the same params clears
 both lists. JPEG and PNG-24 have no color table and do not read them. Presets and `webExport.settings` keep them. In
 the dialog a click selects one color, Shift-click selects the colors between it and the last one clicked, and
