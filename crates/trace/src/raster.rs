@@ -110,6 +110,11 @@ pub fn fit_size(w: u32, h: u32, max: u64) -> (u32, u32) {
     (nw, nh)
 }
 
+#[cfg(test)]
+thread_local! {
+    static BOX_SCRATCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The `w × h` RGBA8 `rgba` reduced to `nw × nh` (at most `w × h`): each pixel covers a block of
 /// whole source pixels, and every source pixel falls in exactly one block. A pixel's alpha is the
 /// mean of its block's alphas, and its color is the block's colors weighted by their alpha, so a
@@ -121,37 +126,46 @@ pub(crate) fn box_reduced(rgba: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<
         let start = at(i);
         start..at(i + 1).max(start + 1)
     };
-    let cols: Vec<_> = (0..nw).map(|x| span(x, nw, w)).collect();
     let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
-    // Per output column: the alpha-weighted color sums, the alpha sum and the plain color sums.
-    let mut sums = vec![[0u64; 7]; cols.len()];
+    // Per output column: alpha-weighted colors, alpha, and plain colors. Bound the column
+    // scratch even for a very wide one-row image, and compute spans as each chunk needs them.
+    const COLUMNS: usize = 1024;
+    let mut sums = vec![[0u64; 7]; (nw as usize).min(COLUMNS)];
+    #[cfg(test)]
+    BOX_SCRATCH_BYTES.with(|n| n.set(sums.capacity() * std::mem::size_of::<[u64; 7]>()));
     let row_len = w as usize * 4;
     for ty in 0..nh {
         let rows = span(ty, nh, h);
-        sums.fill([0; 7]);
-        for y in rows.clone() {
-            let Some(row) = rgba.get(y * row_len..(y + 1) * row_len) else { break };
-            for (s, c) in sums.iter_mut().zip(&cols) {
-                let px = row.get(c.start * 4..c.end * 4).unwrap_or_default();
-                for &[r, g, b, a] in px.as_chunks::<4>().0 {
-                    let a64 = u64::from(a);
-                    s[0] += u64::from(r) * a64;
-                    s[1] += u64::from(g) * a64;
-                    s[2] += u64::from(b) * a64;
-                    s[3] += a64;
-                    s[4] += u64::from(r);
-                    s[5] += u64::from(g);
-                    s[6] += u64::from(b);
+        for start in (0..nw as usize).step_by(COLUMNS) {
+            let len = sums.len().min(nw as usize - start);
+            let sums = &mut sums[..len];
+            sums.fill([0; 7]);
+            for y in rows.clone() {
+                let Some(row) = rgba.get(y * row_len..(y + 1) * row_len) else { break };
+                for (dx, s) in sums.iter_mut().enumerate() {
+                    let c = span((start + dx) as u32, nw, w);
+                    let px = row.get(c.start * 4..c.end * 4).unwrap_or_default();
+                    for &[r, g, b, a] in px.as_chunks::<4>().0 {
+                        let a64 = u64::from(a);
+                        s[0] += u64::from(r) * a64;
+                        s[1] += u64::from(g) * a64;
+                        s[2] += u64::from(b) * a64;
+                        s[3] += a64;
+                        s[4] += u64::from(r);
+                        s[5] += u64::from(g);
+                        s[6] += u64::from(b);
+                    }
                 }
             }
-        }
-        for (s, c) in sums.iter().zip(&cols) {
-            let count = (rows.len() * c.len()).max(1) as u64;
-            let mean = |v: u64, n: u64| u8::try_from((v + n / 2) / n).unwrap_or(u8::MAX);
-            if s[3] == 0 {
-                out.extend_from_slice(&[mean(s[4], count), mean(s[5], count), mean(s[6], count), 0]);
-            } else {
-                out.extend_from_slice(&[mean(s[0], s[3]), mean(s[1], s[3]), mean(s[2], s[3]), mean(s[3], count)]);
+            for (dx, s) in sums.iter().enumerate() {
+                let c = span((start + dx) as u32, nw, w);
+                let count = (rows.len() * c.len()).max(1) as u64;
+                let mean = |v: u64, n: u64| u8::try_from((v + n / 2) / n).unwrap_or(u8::MAX);
+                if s[3] == 0 {
+                    out.extend_from_slice(&[mean(s[4], count), mean(s[5], count), mean(s[6], count), 0]);
+                } else {
+                    out.extend_from_slice(&[mean(s[0], s[3]), mean(s[1], s[3]), mean(s[2], s[3]), mean(s[3], count)]);
+                }
             }
         }
     }
@@ -310,5 +324,23 @@ impl Raster {
             Some(&[r, g, b, a]) => [r, g, b, a],
             _ => [0; 4],
         }
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn wide_box_reduction_bounds_scratch_and_keeps_transparency() {
+        let (nw, nh) = (4097, 3);
+        let pixel = |x: u32, y: u32| [(x % 251) as u8, (y * 31) as u8, 17, if x.is_multiple_of(3) { 0 } else { 128 }];
+        let source: Vec<_> = (0..nh * 2).flat_map(|y| (0..nw * 2).flat_map(move |x| pixel(x / 2, y / 2))).collect();
+        let expected: Vec<_> = (0..nh).flat_map(|y| (0..nw).flat_map(move |x| pixel(x, y))).collect();
+        let reduced = box_reduced(&source, nw * 2, nh * 2, nw, nh);
+        assert_eq!(reduced, expected, "all blocks keep their colors, alpha and row order across chunks");
+        assert!(BOX_SCRATCH_BYTES.with(std::cell::Cell::get) <= 64 * 1024, "scratch is bounded across wide rows");
+        assert!(box_reduced(&[], 0, 0, 0, 0).is_empty());
+        assert_eq!(box_reduced(&[], 4, 2, 2, 1), [0; 8], "missing source rows leave transparent output");
     }
 }

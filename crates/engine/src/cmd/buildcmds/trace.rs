@@ -137,12 +137,15 @@ impl Session {
         let NodeKind::Image(image) = &node.kind else { return None };
         let blob = d.images.get(&image.key)?;
         let object = (image.width, image.height);
+        let [r, g, b, a] = blob.sample_object(pixel.x, pixel.y, object, 1)?;
+        if a == 0 {
+            return None;
+        }
         if let Some(inks) = blob.sample_cmyk_object(pixel.x, pixel.y, object, 1) {
             let source = CmykSource::new(d, node, blob, false);
             return Some(source.sample_shown(inks));
         }
-        let [r, g, b, a] = blob.sample_object(pixel.x, pixel.y, object, 1)?;
-        (a != 0).then_some([r, g, b])
+        Some([r, g, b])
     }
 
     /// A number that grows each time the saved tracing presets change: saved, renamed or deleted
@@ -877,10 +880,16 @@ struct CmykSource {
 impl CmykSource {
     /// An image's CMYK trace settings, shared by tracing and Ignore Color sampling.
     fn new(d: &Document, node: &Node, blob: &ImageBlob, keep_inks: bool) -> Self {
+        Self::with_cms(node, blob, keep_inks, || crate::cmd::colormgmt::doc_cms(d))
+    }
+
+    /// Capture the profile revision before resolving a transform, so a replacement during
+    /// resolution makes this snapshot stale at handoff and in the sampler cache.
+    fn with_cms(node: &Node, blob: &ImageBlob, keep_inks: bool, resolve: impl FnOnce() -> Arc<Cms>) -> Self {
         Self {
             blob: blob.clone(),
-            cms: crate::cmd::colormgmt::doc_cms(d),
             profiles_generation: vectorcraft_color::cms::profiles_generation(),
+            cms: resolve(),
             embedded: node.extras().embedded_profile,
             keep_inks,
         }
@@ -1001,7 +1010,7 @@ struct ShownRaster {
 /// with `count`, how many source pixels hold each ink amount, up to `cap` distinct amounts.
 /// Above it the counts are discarded and traced colors use document conversion. Runs of one
 /// ink amount convert once. Polls `steps` every 256 pixels and stops when it refuses more work.
-/// Reduction also allocates column ranges and one output row's color sums; images that fit skip them.
+/// Reduction keeps at most 1024 columns of color sums, independent of image width; images that fit skip them.
 fn shown_raster(
     inks: &Inks,
     shown: &ShownInks,
@@ -1051,31 +1060,37 @@ fn shown_raster(
     } else {
         // The same whole-pixel spans as box_reduced: every source pixel belongs to one output pixel.
         let boundary = |i: u32, n: u32, of: u32| (u64::from(i) * u64::from(of) / u64::from(n)) as usize;
-        let cols: Vec<_> = (0..width).map(|x| boundary(x, width, inks.width)..boundary(x + 1, width, inks.width)).collect();
-        let mut sums = vec![[0u64; 3]; width as usize];
+        const COLUMNS: usize = 1024;
+        let mut sums = vec![[0u64; 3]; (width as usize).min(COLUMNS)];
         #[cfg(test)]
-        SHOWN_SCRATCH_BYTES.with(|n| {
-            n.set(n.get().max(cols.capacity() * std::mem::size_of::<std::ops::Range<usize>>() + sums.capacity() * std::mem::size_of::<[u64; 3]>()));
-        });
+        SHOWN_SCRATCH_BYTES.with(|n| n.set(n.get().max(sums.capacity() * std::mem::size_of::<[u64; 3]>())));
         let mut i = 0usize;
         for ty in 0..height {
             let rows = boundary(ty, height, inks.height)..boundary(ty + 1, height, inks.height);
-            sums.fill([0; 3]);
-            for _ in rows.clone() {
-                for (sum, col) in sums.iter_mut().zip(&cols) {
-                    for _ in col.clone() {
-                        let rgb = convert(i, pixels[i])?;
-                        i += 1;
-                        for (s, v) in sum.iter_mut().zip(rgb) {
-                            *s += u64::from(v);
+            for start in (0..width as usize).step_by(COLUMNS) {
+                let len = sums.len().min(width as usize - start);
+                let sums = &mut sums[..len];
+                sums.fill([0; 3]);
+                for sy in rows.clone() {
+                    for (dx, sum) in sums.iter_mut().enumerate() {
+                        let tx = (start + dx) as u32;
+                        let cols = boundary(tx, width, inks.width)..boundary(tx + 1, width, inks.width);
+                        for sx in cols {
+                            let rgb = convert(i, pixels[sy * inks.width as usize + sx])?;
+                            i += 1;
+                            for (s, v) in sum.iter_mut().zip(rgb) {
+                                *s += u64::from(v);
+                            }
                         }
                     }
                 }
-            }
-            for (sum, col) in sums.iter().zip(&cols) {
-                let n = (rows.len() * col.len()) as u64;
-                let rgb = sum.map(|v| ((v + n / 2) / n) as u8);
-                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                for (dx, sum) in sums.iter().enumerate() {
+                    let tx = (start + dx) as u32;
+                    let cols = boundary(tx + 1, width, inks.width) - boundary(tx, width, inks.width);
+                    let n = (rows.len() * cols) as u64;
+                    let rgb = sum.map(|v| ((v + n / 2) / n) as u8);
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
             }
         }
     }
@@ -2398,6 +2413,80 @@ mod cmyk_tests {
         ignored_sample(true);
     }
 
+    /// Synthetic six-channel TIFF: four inks, an unused sample, then named alpha.
+    #[test]
+    fn ignore_samples_reject_transparent_cmyk_pixels() {
+        struct CmykExtraAlpha;
+        impl tiff::encoder::colortype::ColorType for CmykExtraAlpha {
+            type Inner = u8;
+            const TIFF_VALUE: tiff::tags::PhotometricInterpretation = tiff::tags::PhotometricInterpretation::CMYK;
+            const BITS_PER_SAMPLE: &'static [u16] = &[8; 6];
+            const SAMPLE_FORMAT: &'static [tiff::tags::SampleFormat] = &[tiff::tags::SampleFormat::Uint; 6];
+            fn horizontal_predict(row: &[u8], result: &mut Vec<u8>) {
+                result.extend_from_slice(row);
+            }
+        }
+        let mut file = std::io::Cursor::new(Vec::new());
+        {
+            let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
+            let mut image = encoder.new_image::<CmykExtraAlpha>(3, 1).unwrap();
+            image.encoder().write_tag(tiff::tags::Tag::ExtraSamples, &[0u16, 2][..]).unwrap();
+            image.write_data(&[255, 0, 0, 0, 9, 0, 255, 0, 0, 0, 9, 128, 255, 0, 0, 0, 9, 255]).unwrap();
+        }
+        let blob = ImageBlob::new("image/tiff", file.into_inner());
+        assert!(blob.cmyk().is_some(), "the fixture exercises ink sampling");
+        let mut s = session(true);
+        let id = place(&mut s, blob, 3, 1);
+        assert_eq!(s.trace_ignore_sample(id, Point::new(0.0, 0.0)), None);
+        let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc)).rgb8([255, 0, 0, 0]);
+        for x in [1.0, 2.0] {
+            assert_eq!(s.trace_ignore_sample(id, Point::new(x, 0.0)), Some(shown));
+        }
+        assert_eq!(s.trace_ignore_sample(id, Point::new(3.0, 0.0)), None);
+    }
+
+    #[test]
+    fn profile_replacement_preserves_parent_registry_generation() {
+        let before = vectorcraft_color::cms::profiles_generation();
+        profile_replacement_during_trace_snapshot_invalidates_its_transform();
+        assert_eq!(vectorcraft_color::cms::profiles_generation(), before, "the replacement test must leave the parent registry unchanged");
+    }
+
+    #[test]
+    fn profile_replacement_during_trace_snapshot_invalidates_its_transform() {
+        // Registry replacements change the generation observed by every trace in this process.
+        if !crate::tests::in_own_process("cmd::buildcmds::trace::cmyk_tests::profile_replacement_during_trace_snapshot_invalidates_its_transform") {
+            return;
+        }
+        use vectorcraft_color::cms;
+        let mut s = session(true);
+        let id = place(&mut s, three_inks(), 40, 20);
+        let d = &s.doc().unwrap().doc;
+        let node = d.node(id).unwrap();
+        let blob = d.images.get("img1").unwrap();
+        let name = "Trace snapshot replacement test";
+        let first = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+        let second = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        cms::register_icc(&first, Some(name.into())).unwrap();
+        let settings = cms::ColorSettings { cmyk: name.into(), ..cms::ColorSettings::default() };
+        let resolve = || Arc::new(Cms::new(&settings).unwrap());
+        let stable = CmykSource::with_cms(node, blob, false, resolve);
+        assert_eq!(stable, CmykSource::with_cms(node, blob, false, resolve));
+        let raced = CmykSource::with_cms(node, blob, false, || {
+            let old = resolve();
+            cms::register_icc(&second, Some(name.into())).unwrap();
+            old
+        });
+        let current = CmykSource::with_cms(node, blob, false, resolve);
+        let ink = [0.8, 0.2, 0.1, 0.0];
+        assert_ne!(raced.cms.cmyk_display_lab(ink), current.cms.cmyk_display_lab(ink));
+        assert_ne!(raced, current, "a stale transform cannot match current inputs or the sampler cache");
+        SAMPLED_INKS.with(|kept| *kept.borrow_mut() = None);
+        assert_ne!(raced.sample_shown([204, 51, 26, 0]), current.sample_shown([204, 51, 26, 0]), "the sampler also rejects the stale table");
+        assert_ne!(stable, current, "a completed replacement also invalidates old inputs");
+        assert!(cms::unregister_icc(name));
+    }
+
     /// A coordinate that is not a number has no sample, though the pixel readers would take it as 0.
     #[test]
     fn ignore_samples_need_finite_coordinates() {
@@ -2936,6 +3025,28 @@ mod cmyk_tests {
                 assert!(SHOWN_SCRATCH_BYTES.with(std::cell::Cell::get) > 0, "reduction allocates downsampling scratch");
             }
         }
+    }
+
+    #[test]
+    fn fitted_shown_raster_bounds_wide_row_scratch_and_cancels() {
+        let s = session(true);
+        let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
+        let inks = Inks::new(16_385, 2, (0..32_770u32).flat_map(|i| [i as u8, (i / 17) as u8, 0, 0]).collect()).unwrap();
+        let full = shown_raster(&inks, &shown, true, MAX_MATCH_INKS, u64::MAX, &|_, _| true).unwrap();
+        SHOWN_SCRATCH_BYTES.with(|n| n.set(0));
+        let fitted = shown_raster(&inks, &shown, true, MAX_MATCH_INKS, 16_384, &|_, _| true).unwrap();
+        assert_eq!(fitted.raster, tr::Raster::fitted(&full.raster, 16_384));
+        assert_eq!(fitted.counts, full.counts);
+        assert!(SHOWN_SCRATCH_BYTES.with(std::cell::Cell::get) <= 32 * 1024, "scratch stays bounded across wide rows");
+        let calls = std::cell::Cell::new(0);
+        let before = SHOWN_PIXELS.with(std::cell::Cell::get);
+        let result = shown_raster(&inks, &shown, true, MAX_MATCH_INKS, 16_384, &|_, _| {
+            calls.set(calls.get() + 1);
+            calls.get() < 2
+        });
+        assert!(matches!(result, Err(EngineError::Cancelled)));
+        let converted = SHOWN_PIXELS.with(std::cell::Cell::get) - before;
+        assert!(converted > 0 && converted < inks.data.len() / 4);
     }
 
     /// CMYK sources over the decoder's source limit fail before decoding inks or building the shown RGBA raster.
