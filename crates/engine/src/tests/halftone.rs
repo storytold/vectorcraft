@@ -171,10 +171,17 @@ fn halftone_takes_hybrid_screening_and_refuses_bad_values() {
     assert!(hybrid.subpaths.len() < am.subpaths.len(), "{} dots for {}", hybrid.subpaths.len(), am.subpaths.len());
     for bad in [
         json!({"screening": "fm"}),
+        json!({"screening": "fm", "minDot": null}),
         json!({"screening": 1}),
+        json!({"screening": true}),
         json!({"screening": "hybrid", "minDot": 0.5}),
         json!({"screening": "hybrid", "minDot": 21}),
         json!({"minDot": "10"}),
+        json!({"minDot": true}),
+        json!({"minDot": []}),
+        json!({"minDot": {}}),
+        json!({"screening": []}),
+        json!({"screening": {}}),
         json!({"minDot": 21}),
         json!({"screening": "am", "minDot": 0.5}),
     ] {
@@ -189,6 +196,29 @@ fn halftone_takes_hybrid_screening_and_refuses_bad_values() {
         assert!(s.execute("effect.setParams", &json!({"index": 0, "params": bad})).is_err(), "{bad}");
         assert_eq!(s.doc().unwrap().doc, applied, "{bad} changed the effect");
         assert_eq!(node(&s, id).appearance.effects[0].params["screening"], json!("hybrid"));
+    }
+}
+
+/// Null screening values use their defaults when applying and editing a live effect.
+#[test]
+fn halftone_effect_null_screening_uses_defaults() {
+    use vectorcraft_render::effects::addons::halftone::{Halftone, Screening};
+    for params in
+        [json!({"screening": "hybrid", "minDot": null}), json!({"screening": null, "minDot": null}), json!({"screening": null, "minDot": 12})]
+    {
+        let mut s = session();
+        let id = red_rect(&mut s);
+        s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": params})).unwrap();
+        let screening = |s: &Session| Halftone::of(&node(s, id)).unwrap().screening;
+        let expected = if params["screening"] == "hybrid" { Screening::Hybrid { min_dot: 0.1 } } else { Screening::Am };
+        assert_eq!(screening(&s), expected, "apply {params}");
+        s.execute("effect.setParams", &json!({"index": 0, "params": {"screening": "hybrid", "minDot": 20}})).unwrap();
+        s.execute("effect.setParams", &json!({"index": 0, "params": params})).unwrap();
+        assert_eq!(screening(&s), expected, "setParams {params}");
+        // Other numeric fields still reject null before any edit.
+        let before = s.doc().unwrap().doc.clone();
+        assert!(s.execute("effect.setParams", &json!({"index": 0, "params": {"frequency": null}})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
     }
 }
 

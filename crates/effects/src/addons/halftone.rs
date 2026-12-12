@@ -3,7 +3,8 @@
 //! Halftone, which builds its paths with the same screens ([`Halftone::layers`]).
 //!
 //! The art is sampled from pixels ([`Samples`], drawn by the renderer) once per halftone cell on a
-//! grid turned by the screen angle; each cell gets a shape whose area follows the tone there. Mono
+//! grid turned by the screen angle. AM sizes each cell's shape by its tone; Hybrid keeps the
+//! smallest dots and holes in a share of cells and corners ([`Screening`]). Mono
 //! screens follow lightness in one colour (or, with `fromArt`, each dot takes the art's colour under
 //! it); CMYK screens follow the art's ink amounts (as CMYK output separates it), one screen per ink at
 //! the classic angles, multiplied over each other. The dots can be clipped to the art's outline as
@@ -33,7 +34,7 @@ pub const HALFTONE: &str = "addon.color.halftone";
 pub const MAX_CELLS: f64 = 100_000.0;
 /// Most pixels the tone is sampled from.
 pub const MAX_SAMPLE_PIXELS: f64 = 16.0e6;
-/// Cells lighter than this get no dot.
+/// AM cells lighter than this get no dot; Hybrid snaps highlights before this cutoff.
 const MIN_TONE: f64 = 0.01;
 /// Levels per channel the art's colours are rounded to with `fromArt` (one path per colour).
 const COLOR_LEVELS: f64 = 15.0;
@@ -85,7 +86,7 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
         id: HALFTONE,
         label: "Vector Halftone…",
         menu: &["Effect", "Color Effects"],
-        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that flatten into diamonds from 39% and meet corner to corner at 50%, then light holes, diamonds at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides, leaving curved holes on the corners that shrink to points; at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the cells around it are at full tone too), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline), screening: \"am\"|\"hybrid\" (am: every cell's dot sized by its tone; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; effect.apply and effect.setParams refuse an unknown screening), minDot: percent of the cell 1..20 (10; the smallest dot or hole hybrid screening draws)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
+        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; with AM screening at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that flatten into diamonds from 39% and meet corner to corner at 50%, then light holes, diamonds at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides, leaving curved holes on the corners that shrink to points; at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the cells around it are at full tone too), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline), screening: \"am\"|\"hybrid\" (am: every cell's dot sized by its tone; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; effect.apply and effect.setParams refuse an unknown screening), minDot: percent of the cell 1..20 (10; the smallest dot or hole hybrid screening draws)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
         defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true, "screening": "am", "minDot": MIN_DOT_DEFAULT}),
         raster: false,
         lengths: Lengths::default(),
@@ -244,8 +245,8 @@ const CORNER_STEPS: [(i64, i64); 4] = [(1, 1), (0, 1), (0, 0), (1, 0)];
 /// cells around a corner agree. Shapes with holes on the corners take the new corner tones. A
 /// [`DotShape::cell_kind`] cell darker than 1 − `min`, or with a corner darker than that, is
 /// drawn by quarters instead ([`HybridCell::Quarters`]): each quarter takes its corner's new tone
-/// where the corner is darker than 1 − `min`, else the cell's tone up to 1 − `min`, so every
-/// cell around a corner draws the same part of its hole.
+/// where the corner is darker than 1 − `min`, else the cell's original tone, so every
+/// cell around a snapped corner draws the same part of its hole.
 fn hybrid_tones(shape: DotShape, t: f64, corners: [f64; 4], min: f64, (i, j): (i64, i64), screen: usize) -> HybridCell {
     let light = 1.0 - min;
     let snap = |k: usize, c: f64| {
@@ -258,7 +259,7 @@ fn hybrid_tones(shape: DotShape, t: f64, corners: [f64; 4], min: f64, (i, j): (i
     if let Some(kind) = shape.cell_kind()
         && (t > light || corners.iter().any(|c| *c > light))
     {
-        return HybridCell::Quarters(kind, std::array::from_fn(|k| if corners[k] > light { snap(k, corners[k]) } else { t.min(light) }));
+        return HybridCell::Quarters(kind, std::array::from_fn(|k| if corners[k] > light { snap(k, corners[k]) } else { t }));
     }
     let t = if t > 0.0 && t < min { if hybrid_threshold(i, j, screen, 0.0) < t / min { min } else { 0.0 } } else { t };
     let corners = if shape.holes_on_corners() { std::array::from_fn(|k| snap(k, corners[k])) } else { corners };
@@ -2217,6 +2218,29 @@ mod tests {
                 let coverage = dark_in(&dots, HYBRID_WINDOW) / HYBRID_WINDOW.area();
                 assert!(coverage > 0.0 && (coverage - sampled(tone)).abs() < 0.006, "{shape:?} at {tone}: {coverage}");
             }
+        }
+    }
+
+    /// Alternating dark and middle-tone cells have corners below the shadow threshold.
+    /// Their unsnapped quarters must retain the cell tone for every clipped-dot shape.
+    #[test]
+    fn hybrid_unsnapped_quarters_preserve_mixed_tone_coverage() {
+        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond] {
+            let h = Halftone { screening: Screening::Hybrid { min_dot: 0.2 }, ..hybrid_screen(shape) };
+            let cell = h.cell();
+            let (region, scale) = h.plan(HYBRID_ART).unwrap();
+            let (w, height) = ((region.width() * scale).round() as usize, (region.height() * scale).round() as usize);
+            let mut px = vec![255u8; w * height * 4];
+            for (k, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = region.x0 + ((k % w) as f64 + 0.5) / scale;
+                let tone: f64 = if (x / cell).floor().rem_euclid(2.0) == 0.0 { 0.988 } else { 0.502 };
+                p[..3].fill(((1.0 - tone) * 255.0).round() as u8);
+            }
+            let samples = Samples::new(px, (w, height), region, scale, true, false).unwrap();
+            let (layers, _) = h.layers(&samples, HYBRID_ART, None);
+            let coverage = dark_in(&layers[0].0, HYBRID_WINDOW) / HYBRID_WINDOW.area();
+            let expected = (sampled(0.988) + sampled(0.502)) / 2.0;
+            assert!((coverage - expected).abs() < 0.006, "{shape:?}: {coverage}, expected {expected}");
         }
     }
 
