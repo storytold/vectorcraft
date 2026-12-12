@@ -1680,3 +1680,98 @@ fn for_takes_only_the_three_categories() {
         assert!(e.contains("`for` must be one of normalText, largeText, graphics"), "{e}");
     }
 }
+
+/// Effective ancestor rows belong to one instance and cannot be restored after filtering.
+#[test]
+fn contrast_override_ancestor_rows_follow_contents() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    let mut s = black_square();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let inst = vectorcraft_doc::NodeId(
+        s.execute("symbol.new", &json!({"name": "Override", "ids": [group], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap(),
+    );
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(inst).unwrap().extras_mut().symbol_overrides =
+        vec![SymbolOverride { path: vec![], fill: Some(red), ..Default::default() }];
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![0] });
+    let before = s.active().unwrap().doc.clone();
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "{e}");
+    assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok());
+    let art = &mut Arc::make_mut(&mut s.active_mut().unwrap().doc).symbols.iter_mut().find(|v| v.name == "Override").unwrap().art;
+    // Later art away from the sample forces row filtering during the coverage read.
+    let mut later = art.children().unwrap()[0].as_ref().clone();
+    later.id = vectorcraft_doc::NodeId(u64::MAX - 1);
+    later.transform(craft_geom::Affine::translate((300.0, 0.0)), false);
+    Arc::make_mut(art).children_mut().unwrap().push(Arc::new(later));
+    // The override inserts a new fill below Contents, ahead of this unpainted stroke.
+    // Coverage must filter the inserted row too, without the renderer adding it back.
+    Arc::make_mut(art).appearance.set_stroke(vectorcraft_color::Paint::None);
+    Arc::make_mut(art).appearance.set_contents_at(1);
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ff0000", "the effective row below Contents is the background");
+    assert_eq!(s.active().unwrap().doc.node(inst).unwrap().extras().symbol_overrides, before.node(inst).unwrap().extras().symbol_overrides);
+}
+
+/// Hidden neutral subgroups must be excluded before knockout expansion, in both reads.
+#[test]
+fn contrast_knockout_excludes_earlier_subgroups() {
+    let mut s = black_square();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let earlier = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let selected = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let later = s.execute("shape.rectangle", &json!({"x": 170, "y": 170, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    let later_group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [earlier, selected, later_group]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("transparency.set", &json!({"knockout": "on"})).unwrap();
+    s.execute("select.set", &json!({"ids": [selected]})).unwrap();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ff0000", "earlier paint remains behind the selection");
+    s.execute("select.set", &json!({"ids": [later]})).unwrap();
+    s.execute("object.setBounds", &json!({"x": 90, "y": 90, "width": 20, "height": 20})).unwrap();
+    s.execute("select.set", &json!({"ids": [selected]})).unwrap();
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "visible later subgroup: {e}");
+}
+
+/// Both private reads retain the fixed bands and natural size of sliced symbols.
+#[test]
+fn contrast_private_symbols_keep_slice_placement() {
+    for (later_x, size_case) in [(55, 0), (60, 0), (55, 1), (60, 1), (55, 2), (60, 2)] {
+        let mut s = session();
+        let mut ids = vec![];
+        for (x, width, color) in [(50, 100, "#ff0000"), (60, 2, "#000000"), (later_x, 2, "#ffffff")] {
+            ids.push(s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": width, "height": 100})).unwrap()["id"].as_u64().unwrap());
+            s.execute("paint.setFill", &json!({"color": color})).unwrap();
+            s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        }
+        let inst = vectorcraft_doc::NodeId(
+            s.execute("symbol.new", &json!({"name": "Sliced", "ids": ids, "type": "dynamic", "nineSlice": true})).unwrap()["id"].as_u64().unwrap(),
+        );
+        s.execute("object.setBounds", &json!({"x": 50, "y": 50, "width": 200, "height": 100, "reference": 0})).unwrap();
+        // Missing or invalid source sizes use the default, even with stale private-name metadata.
+        let doc = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+        let sizes = doc.unknown.get_mut(vectorcraft_doc::SYMBOL_SIZES).unwrap().as_object_mut().unwrap();
+        sizes.insert("Sliced 2".into(), json!([1000, 1000]));
+        match size_case {
+            1 => {
+                sizes.remove("Sliced");
+            }
+            2 => {
+                sizes.insert("Sliced".into(), json!([-1, 100]));
+            }
+            _ => {}
+        }
+        s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![1] });
+        s.fill_active = true;
+        if later_x == 60 {
+            let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+            assert!(e.contains("art above the selection"), "fixed-band overlap: {e}");
+        } else {
+            let r = s.execute("color.contrast", &json!({})).unwrap();
+            assert_eq!(r["against"], "#ff0000", "the separate fixed-band object stays away");
+        }
+    }
+}

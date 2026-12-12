@@ -966,7 +966,18 @@ impl Renderer {
             return;
         }
         let backdrop = self.backdrop.take();
-        for c in Node::knockout_elements(children) {
+        // Apply frame exclusions before neutral containers disappear during flattening.
+        fn elements<'a>(f: &Frame, children: &'a [Arc<Node>], out: &mut Vec<&'a Arc<Node>>) {
+            for c in children.iter().filter(|c| !crate::node_checks::left_out(f.opts, f.doc, c)) {
+                match c.children() {
+                    Some(ch) if c.passes_knockout_through() => elements(f, ch, out),
+                    _ => out.push(c),
+                }
+            }
+        }
+        let mut visible = Vec::with_capacity(children.len());
+        elements(f, children, &mut visible);
+        for c in visible {
             if self.skipped(f, c) {
                 continue;
             }

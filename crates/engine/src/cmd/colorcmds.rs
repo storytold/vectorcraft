@@ -1939,8 +1939,7 @@ fn color_below(
         }
     }
     for path in &stack.art_clip_strokes {
-        let sp = picked.ok_or_else(lost)?.0;
-        hide_art_kind(copy.as_mut().ok_or_else(lost)?, symbol, sp.instance, path, true).ok_or_else(lost)?;
+        hide_art_kind(copy.as_mut().ok_or_else(lost)?, symbol, path, true).ok_or_else(lost)?;
     }
     for &(id, row) in &stack.rows_above {
         if let Some(n) = copy.as_mut().and_then(|d| d.node_mut(id)) {
@@ -1950,20 +1949,14 @@ fn color_below(
     for (path, row) in &stack.art_rows_above {
         hide_row(art_mut(copy.as_mut(), symbol, path).ok_or_else(lost)?, *row);
     }
-    // The levels around the one read draw what is inside them as it is. An instance's override of
-    // an object of its art's opacity or blend mode is dropped with it.
+    // The levels around the one read draw what is inside them as it is. Instance overrides
+    // have already been applied to the private art, so these edits cannot be overridden.
     let plain = |n: &mut Node| {
         n.opacity = 1.0;
         n.blend = BlendMode::Normal;
     };
     let plain_art = |copy: &mut Option<Document>, path: &[u32]| -> std::result::Result<(), String> {
         plain(art_mut(copy.as_mut(), symbol, path).ok_or_else(lost)?);
-        let sp = picked.ok_or_else(lost)?.0;
-        if let Some(e) = copy.as_mut().and_then(|d| d.node_mut(sp.instance)).and_then(Node::extras_if_any) {
-            for o in e.symbol_overrides.iter_mut().filter(|o| o.path == path) {
-                (o.opacity, o.blend) = (None, None);
-            }
-        }
         Ok(())
     };
     for p in full {
@@ -2131,8 +2124,10 @@ impl Stack {
         }
         if let Some(sp) = picked
             && let Some(art) = inst_art(doc, sp.instance)
+            && let Some(inst) = doc.node(sp.instance)
         {
-            let mut n: &Node = art;
+            let effective = vectorcraft_doc::symbol_overrides::dynamic_art(art, inst);
+            let mut n: &Node = &effective;
             for (k, &at) in sp.path.iter().enumerate() {
                 let Some(children) = n.children() else { break };
                 for row in 0..n.appearance.items.len() {
@@ -2222,34 +2217,10 @@ fn hide_clip_paint(n: &mut Node, stroke: bool, pieces: bool) {
     }
 }
 
-/// Hides one kind of clipping paint in the symbol copy and clears overrides of that paint on
-/// the clipping path and its pieces in the instance copy.
-fn hide_art_kind(doc: &mut Document, symbol: Option<usize>, instance: NodeId, path: &[u32], stroke: bool) -> Option<()> {
-    let n = art_mut(Some(doc), symbol, path)?;
-    let pieces = n.extras().clip_pieces.then(|| n.clone());
-    hide_kind(n, stroke);
-    if let Some(e) = doc.node_mut(instance)?.extras_if_any() {
-        for o in &mut e.symbol_overrides {
-            let Some(rest) = o.path.strip_prefix(path) else { continue };
-            if rest.is_empty() || pieces.as_ref().is_some_and(|n| clip_piece_at(n, rest)) {
-                if stroke {
-                    o.stroke = None;
-                } else {
-                    o.fill = None;
-                }
-            }
-        }
-    }
+/// Hides one kind of clipping paint after the instance's overrides have been applied to its copy.
+fn hide_art_kind(doc: &mut Document, symbol: Option<usize>, path: &[u32], stroke: bool) -> Option<()> {
+    hide_kind(art_mut(Some(doc), symbol, path)?, stroke);
     Some(())
-}
-
-/// Checks whether a path through plain groups names a piece of a grouped clipping path.
-fn clip_piece_at(n: &Node, path: &[u32]) -> bool {
-    let piece = path.iter().try_fold(n, |n, &i| match &n.kind {
-        NodeKind::Group { children, clip: false } => children.get(usize::try_from(i).ok()?).map(Arc::as_ref),
-        _ => None,
-    });
-    piece.is_some()
 }
 
 /// Whether art the renderer draws over the selection ([`Stack`]) draws at the point [`color_below`]
@@ -2286,7 +2257,7 @@ fn covered(s: &Session, renderer: &mut vectorcraft_render::Renderer, rich_black:
                 hide_art_node(Some(doc), symbol, path, &mut hidden).ok_or_else(lost)?;
             }
             for path in &stack.art_clip_strokes {
-                hide_art_kind(doc, symbol, sp.instance, path, false).ok_or_else(lost)?;
+                hide_art_kind(doc, symbol, path, false).ok_or_else(lost)?;
             }
             for (path, row) in &stack.art_rows_below {
                 hide_row(art_mut(Some(doc), symbol, path).ok_or_else(lost)?, *row);
@@ -2356,13 +2327,24 @@ fn art_mut<'a>(doc: Option<&'a mut Document>, symbol: Option<usize>, path: &[u32
 }
 
 /// Makes the symbol instance `inst` of `doc` draw a copy of its symbol, so that a change to the copy
-/// leaves other instances as they are. Returns the copy's index in the document's symbols.
+/// leaves other instances as they are. Applies its overrides once before rows are filtered, and
+/// preserves its slice placement settings. Returns the copy's index in the document's symbols.
 fn own_symbol(doc: &mut Document, inst: NodeId) -> Option<usize> {
     let NodeKind::SymbolInstance { symbol, .. } = &doc.node(inst)?.kind else { return None };
     let mut sym = doc.symbols.iter().find(|s| s.name == *symbol)?.clone();
+    let source = sym.name.clone();
+    let overrides = &doc.node(inst)?.extras().symbol_overrides;
+    vectorcraft_doc::symbol_overrides::apply(Arc::make_mut(&mut sym.art), overrides);
     sym.name = unique_name(&sym.name, |name| doc.symbols.iter().any(|s| s.name == name));
     let name = sym.name.clone();
+    doc.set_symbol_nine_slice(&name, doc.symbol_nine_slice(&source));
+    let natural = doc.symbol_natural_xf(&source).as_coeffs();
+    let side = 2.0 * vectorcraft_doc::SYMBOL_HALF;
+    super::brushsym::set_natural_size(doc, &name, Some((natural[0] * side, natural[3] * side)));
     doc.symbols.push(sym);
+    if let Some(e) = doc.node_mut(inst)?.extras_if_any() {
+        e.symbol_overrides.clear();
+    }
     if let NodeKind::SymbolInstance { symbol, .. } = &mut doc.node_mut(inst)?.kind {
         *symbol = name;
     }
