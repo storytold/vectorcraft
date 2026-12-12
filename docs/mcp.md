@@ -6367,6 +6367,21 @@ the transformed objects. Locked or hidden guides do not
 transform, nor do guides when `ids` is given or `objects` is false. `object.rotate` with `absolute` and only ruler
 guides selected is an error, as guides have no bounding box angle.
 
+A guide path made this way gets its bounding box turned by the transform as any object's box is, starting from 0°
+for the guide as it stood. After a rotation the box lies along the line at the angle turned, so the Rotate field
+shows that angle and `object.rotate` with `absolute` sets it; a horizontal shear leaves the page's x axis, and so the
+box angle, unchanged. `guideBox: false` on the transform leaves the path's box square to the page instead, and
+Transform Again repeats the value. `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
+`object.transform`, `object.setBounds`, and `object.transformAgain` when it repeats a transform kept as a matrix, note the
+`guideBox` value used in their journal entries, whatever is selected. A saved step without `guideBox`, recorded
+before guide paths' boxes turned, leaves the box square to the page, so a later absolute rotation in the same
+recording turns as it did when recorded.
+
+With only ruler guides selected, the Transform panel and the Properties panel's Transform section show a Rotate
+field at 0°. A committed angle turns the selected guides by that angle about the center of their lines, as
+`object.rotate` does, in one undo step; a whole turn changes nothing, and while another edit is in progress the
+status bar shows "Finish the active edit first." instead.
+
 The Selection, Direct Selection and Group Selection tools pick a guide within the selection tolerance, over the art
 (an anchor on it comes first with Direct Selection), and drag the selected guides: `mods.alt` copies them,
 `mods.shift` snaps the dragged guide to the ruler's ticks, and otherwise it snaps to whole pixels, the grid or, with
@@ -15321,9 +15336,13 @@ and, with copies per sheet, each copy's artboard on the page (`copies`), plus `t
 sheet, tile, ink and copy); headless it answers `dataBase64`. With `maxPages`, the job is composed only when it
 prints at most that many pages, copies counted; with more, `file.print` composes and writes nothing and answers
 `{pages, format}`. A composite job without `skipBlank` that prints its artboards is counted on the artboards before
-its raster effects are rendered. In the app, `file.print` with no params opens the Print
-dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
-default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
+its raster effects are rendered. With `spoolerCopies`, for a PDF that goes to a print queue, the PDF holds one copy and
+the reply adds the `copies` and `collate` the queue is to make, while `pages` still counts every copy; it is an error
+with a `path` or PostScript. On macOS and Linux, the desktop app prints to an installed printer this way: the print
+queue receives one copy with the number of copies, so the printer counts them. A saved file, a `directPdf` job and
+the browser's print dialog get every copy in the PDF. On Windows, the desktop app puts every copy in the PDF and the print queue receives one copy.
+In the app, `file.print` with no params opens the Print dialog, and with params it prints through the system
+(`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
 `media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
 not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or

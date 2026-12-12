@@ -137,7 +137,8 @@ pub(super) fn corner_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// Ruler guides selected on their own: a Transform section with the X of the vertical ones and
-/// the Y of the horizontal ones, which move them, as the Transform panel shows them (#1597).
+/// the Y of the horizontal ones, which move them, and a Rotate field, which turns them, as the
+/// Transform panel shows them (#1597).
 pub(super) fn guide_sections(app: &mut VectorcraftApp, ui: &mut Ui, guides: (Option<f64>, Option<f64>)) {
     super::section(tl!("Transform")).show(ui, |ui, _| transform::guide_fields(app, ui, guides));
 }
