@@ -603,6 +603,7 @@ pub fn private_data(doc: &Document, o: &AiEditingOptions) -> Result<(PrivateData
         creator_version: CREATOR,
         roundtrip_version: ROUNDTRIP_VERSION,
         roundtrip_stream_type: ROUNDTRIP_STREAM_TYPE,
+        editable_pdf: false,
     };
     Ok((p, out.warnings))
 }

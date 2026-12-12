@@ -903,11 +903,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
         };
         // With the artboards' background colors, as the pages draw them.
         let art = super::export::with_artboard_fills(art, &params, 0..art.artboards.len()).map_err(|e| bad(cmd, e))?;
-        let o = vectorcraft_eps::AiEditingOptions {
-            title: doc.info_title().to_owned(),
-            created: doc.metadata.created.or_else(vectorcraft_doc::metadata::output_time),
-        };
-        let (data, lost) = vectorcraft_eps::ai_private_data(&art, &o).map_err(|e| bad(cmd, e))?;
+        let (data, lost) = super::pdf::editor_data(cmd, &art)?;
         // Placed files that weren't found are written as their previews here too.
         resolved_warnings.extend(lost);
         carries_editing.set(true);
