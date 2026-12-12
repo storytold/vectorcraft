@@ -287,7 +287,7 @@ impl Raster {
         Ok(Self::fitted(&Self { width: w, height: h, rgba }, MAX_PIXELS))
     }
     /// `img` scaled down, aspect kept, to the largest size of at most `max` pixels.
-    pub(crate) fn fitted(img: &Self, max: u64) -> Self {
+    pub fn fitted(img: &Self, max: u64) -> Self {
         let (nw, nh) = fit_size(img.width, img.height, max);
         // Box-filtered: every source pixel counts, so thin lines and anti-aliased edges survive.
         Self { width: nw, height: nh, rgba: box_reduced(&img.rgba, img.width, img.height, nw, nh) }

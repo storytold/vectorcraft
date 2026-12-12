@@ -14,6 +14,8 @@ use super::{
 thread_local! {
     static BOX_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANDIDATE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CMYK_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CMYK_FITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SHOWN_TABLE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SHOWN_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TRACED_SEPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1222,18 +1224,42 @@ fn trace_now(inputs: &TraceInputs, params: &tr::TraceParams, steps: &(dyn Fn(u64
 
 /// Trace with at most `cap` distinct source inks retained for matching ([`trace_now`]).
 fn trace_with_ink_cap(inputs: &TraceInputs, params: &tr::TraceParams, cap: usize, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<Traced> {
+    trace_with_limits(inputs, params, cap, tr::MAX_SOURCE_PIXELS, tr::MAX_PIXELS, steps)
+}
+
+/// Trace with CMYK source and fitted pixel limits, as [`tr::Raster::decode_to_fit`] uses for RGB.
+fn trace_with_limits(
+    inputs: &TraceInputs,
+    params: &tr::TraceParams,
+    cap: usize,
+    max_source: u64,
+    max_pixels: u64,
+    steps: &(dyn Fn(u64, u64) -> bool + Sync),
+) -> Result<Traced> {
     #[cfg(test)]
     TRACES_ON_THIS_THREAD.with(|n| n.set(n.get() + 1));
-    // A CMYK image is traced as its inks show on the canvas ([`CmykSource::shown_cms`]). (It has
-    // at most as many pixels as the tracer takes.) Any other image, or a CMYK one whose inks can't
-    // be read, over the tracer's size is traced scaled down (the paths are scaled back). Inks shown
+    // A CMYK image is traced as its inks show on the canvas ([`CmykSource::shown_cms`]), with the
+    // same source and fitted pixel limits as decoded RGB (the paths are scaled back). Inks shown
     // through an embedded profile do not mean the same colors in the document's CMYK, so the
     // traced colors are then converted ([`traced_color`]) rather than kept as the image's inks.
     let shown = if let Some(c) = &inputs.cmyk {
         if !steps(0, 0) {
             return Err(EngineError::Cancelled);
         }
+        if let Some((width, height)) = c.blob.header_size()
+            && u64::from(width) * u64::from(height) > max_source
+        {
+            let e = tr::TraceError::TooLarge { width, height, max: max_source >> 20 };
+            return Err(EngineError::Other(e.to_string()));
+        }
+        #[cfg(test)]
+        CMYK_DECODES.with(|n| n.set(n.get() + 1));
         if let Some(inks) = c.blob.cmyk() {
+            let pixels = u64::from(inks.width) * u64::from(inks.height);
+            if pixels > max_source {
+                let e = tr::TraceError::TooLarge { width: inks.width, height: inks.height, max: max_source >> 20 };
+                return Err(EngineError::Other(e.to_string()));
+            }
             if !steps(0, 0) {
                 return Err(EngineError::Cancelled);
             }
@@ -1241,8 +1267,18 @@ fn trace_with_ink_cap(inputs: &TraceInputs, params: &tr::TraceParams, cap: usize
             let shown = ShownInks::new(&cms);
             // Without gradients, every library-palette paint comes from a swatch, not source inks.
             let count = c.keep_inks && !embedded && (params.palette != tr::Palette::DocumentLibrary || params.gradients);
-            // Only the raster and bounded matching data survive this scope, not the decoded inks.
-            Some((shown_raster(&inks, &shown, count, cap, steps)?, shown))
+            let mut raster = shown_raster(&inks, &shown, count, cap, steps)?;
+            // Matching counts come from all source pixels. Release the decoded inks before fitting.
+            drop(inks);
+            if pixels > max_pixels {
+                if !steps(0, 0) {
+                    return Err(EngineError::Cancelled);
+                }
+                #[cfg(test)]
+                CMYK_FITS.with(|n| n.set(n.get() + 1));
+                raster.raster = tr::Raster::fitted(&raster.raster, max_pixels);
+            }
+            Some((raster, shown))
         } else {
             None
         }
@@ -2611,6 +2647,91 @@ mod cmyk_tests {
             })
             .collect();
         ImageBlob::cmyk_tiff(&Inks::new(40, 20, data).unwrap()).unwrap()
+    }
+
+    /// CMYK fitting bounds the traced raster, retains source inks and reports the reduction when
+    /// Make applies the handed-in trace, with its paths scaled back into the placed image.
+    #[test]
+    fn a_cmyk_trace_fits_the_pixel_limit_and_make_warns_and_places_its_paths() {
+        let mut s = session(true);
+        let id = place(&mut s, three_inks(), 40, 20);
+        let placed = craft_geom::Affine::translate((17.0, 23.0)) * craft_geom::Affine::scale_non_uniform(2.0, 3.0);
+        s.edit("place image", |d, _| {
+            let NodeKind::Image(image) = &mut d.node_mut(id).unwrap().kind else { panic!("the source is an image") };
+            image.xf = placed;
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"params": {
+            "mode": "color", "palette": "limited", "colors": 3, "noise": 1,
+            "method": "overlapping", "shapes": false, "gradients": false, "autoGrouping": false
+        }});
+        let prepared = prepare(&s, "imageTrace.make", &params).unwrap();
+        let full = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 800, 800, &|_, _| true).unwrap();
+        assert_eq!(full.raster, (40, 20), "an image at the fit limit keeps its dimensions");
+        let before = SHOWN_PIXELS.with(std::cell::Cell::get);
+        let traced = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 800, 200, &|_, _| true).unwrap();
+        assert!(u64::from(traced.raster.0) * u64::from(traced.raster.1) <= 200);
+        assert!(traced.raster.0 < 40 && traced.raster.1 < 20);
+        assert_eq!(SHOWN_PIXELS.with(std::cell::Cell::get) - before, 800, "all source pixels supply the ink counts");
+        assert!(!traced.inks.is_empty());
+        assert!(traced.inks.values().all(|ink| [[0, 0, 0, 255], [255, 0, 0, 0], [0, 0, 0, 0]].contains(ink)));
+        assert!(!traced.res.paths.is_empty());
+        let size = traced.raster;
+        let xf = placed * craft_geom::Affine::scale_non_uniform(40.0 / f64::from(size.0), 20.0 / f64::from(size.1));
+        let expected: Vec<_> = traced.res.paths.iter().map(|tp| tp.path.transformed(xf)).collect();
+        traced.hand_in(&mut s);
+        let before = TRACES_ON_THIS_THREAD.with(std::cell::Cell::get);
+        let made = s.execute("imageTrace.make", &params).unwrap();
+        assert_eq!(TRACES_ON_THIS_THREAD.with(std::cell::Cell::get), before, "Make applies the fitted trace");
+        let warning = format!("traced at {} × {} pixels, scaled down from 40 × 20", size.0, size.1);
+        assert!(made["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(&warning)), "{made}");
+        let group = s.doc().unwrap().doc.node(NodeId(made["id"].as_u64().unwrap())).unwrap();
+        let mut paths = vec![];
+        group.walk(&mut |n| {
+            if let NodeKind::Path { path, .. } = &n.kind {
+                paths.push(path.clone());
+            }
+        });
+        assert_eq!(paths.len(), expected.len());
+        assert!(expected.iter().all(|path| paths.contains(path)), "Make scales and places every fitted path");
+    }
+
+    /// CMYK sources over the decoder's source limit fail before decoding inks or building the shown RGBA raster.
+    #[test]
+    fn a_cmyk_trace_over_the_source_pixel_limit_returns_too_large_before_conversion() {
+        let mut s = session(true);
+        place(&mut s, three_inks(), 40, 20);
+        let prepared = prepare(&s, "imageTrace.make", &json!({})).unwrap();
+        let before = SHOWN_PIXELS.with(std::cell::Cell::get);
+        let tables = SHOWN_TABLE_BUILDS.with(std::cell::Cell::get);
+        let decodes = CMYK_DECODES.with(std::cell::Cell::get);
+        let result = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 799, 200, &|_, _| true);
+        let Err(EngineError::Other(message)) = result else { panic!("a CMYK source over the limit must return the decoder's too-large error") };
+        assert_eq!(message, tr::TraceError::TooLarge { width: 40, height: 20, max: 799 >> 20 }.to_string());
+        assert_eq!(SHOWN_PIXELS.with(std::cell::Cell::get), before, "no shown pixels are allocated or converted");
+        assert_eq!(SHOWN_TABLE_BUILDS.with(std::cell::Cell::get), tables, "no display table is needed");
+        assert_eq!(CMYK_DECODES.with(std::cell::Cell::get), decodes, "no inks are decoded");
+    }
+
+    /// Cancellation after converting all source pixels stops before fitting the shown raster.
+    #[test]
+    fn a_cmyk_trace_can_be_cancelled_before_fitting() {
+        let mut s = session(true);
+        place(&mut s, three_inks(), 40, 20);
+        let prepared = prepare(&s, "imageTrace.make", &json!({})).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let before = SHOWN_PIXELS.with(std::cell::Cell::get);
+        let fits = CMYK_FITS.with(std::cell::Cell::get);
+        // Allow the two checks around decoding and the four conversion checks, one per 256 pixels.
+        let allowed = 2 + 800_usize.div_ceil(256);
+        let result = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 800, 200, &|_, _| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < allowed
+        });
+        assert!(matches!(result, Err(EngineError::Cancelled)));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), allowed + 1, "stop at the check before fitting");
+        assert_eq!(SHOWN_PIXELS.with(std::cell::Cell::get) - before, 800, "all source pixels were converted before cancellation");
+        assert_eq!(CMYK_FITS.with(std::cell::Cell::get), fits, "no raster is fitted after cancellation");
     }
 
     #[test]
