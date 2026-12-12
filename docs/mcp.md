@@ -1145,8 +1145,13 @@ or without a new paint, as one undo step. An opacity that no target takes is an 
 undone. A `swatch` that is not a name does not make the request an opacity alone: it is an error without a paint of
 its own. A color for a grayscale or 1-bit image's drawing color creates no fill row, so an opacity given with it goes
 to a fill row the image has. With New Art Has Basic Appearance off, the next shape copies the first selected object's
-appearance after any command, its opacity included. Without a new paint, `objects` counts only the targets that took the opacity. `paint.proxies` answers it as `fillOpacity` and `strokeOpacity`, from the first selected object that has
-that row (a selected path of a compound path answers with its compound path's row, which the commands edit, and a
+appearance after any command, its opacity included (the compound's, when that object is in a compound path or
+compound shape). Objects in a compound take and show paint the same way: the paint commands and `stroke.set` change the fill and stroke
+of the outermost compound path or compound shape around them, and `paint.proxies`, `color.contrast` and the Stroke panel read them, not the paint such an object
+keeps and never draws. A selected group with a stroke row of its own takes `stroke.set`, `stroke.weightUp`,
+`stroke.weightDown` and `stroke.setAdvanced` (without `brush`) on that row, which the Stroke panel shows; with
+`target: "contents"`, `stroke.set` and `stroke.setAdvanced` edit the objects in the group. Without a new paint, `objects` counts only the targets that took the opacity. `paint.proxies` answers it as `fillOpacity` and `strokeOpacity`, from the first selected object that has
+that row (a selected object in a compound answers with the compound's row, which the commands edit, and a
 selected Live Paint group answers with its faces' fills and its edges' strokes). With a layer targeted, it reads the layer's visible, unlocked art, as the commands do. It answers null with nothing selected, for an object selected in a symbol instance, while the Live Paint Bucket paints (it is the active tool, or a Cmd+click or an Eyedropper pick works for it),
 while the Type tool has characters selected, and when only type characters (which have no opacity of their own) or objects without that
 row are selected. Live effects take the same `item` to apply to one fill or

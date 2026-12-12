@@ -132,7 +132,7 @@ use craft_geom::{Affine, Point};
 use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use crate::{EngineError, Result, Session};
 
@@ -840,28 +840,63 @@ pub(crate) fn ok() -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// Does `n` hold the appearance its members are drawn with? A compound path and a compound shape do.
+pub(crate) fn owns_members_appearance(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape()
+}
+
+/// A group or layer that a paint command gives to its contents: any but a compound shape.
+fn stands_for_contents(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape()
+}
+
+/// Returns the object whose appearance draws selected or given object `n`: the outermost compound
+/// path (#3692) or compound shape `n` is in, at any depth, else `n` itself, for every kind of object.
+/// The compound draws everything in it, including a Live Paint group, which draws nothing of its own
+/// there. [`leaf_targets`] changes this object's paint, and the proxies and the Stroke panel show it.
+pub(crate) fn appearance_owner<'a>(d: &'a Document, n: &'a Node) -> &'a Node {
+    let Some(up) = d.ancestry(n.id) else { return n };
+    up.iter().filter_map(|id| d.node(*id)).find(|p| p.id != n.id && owns_members_appearance(p)).unwrap_or(n)
+}
+
 /// Leaves whose appearance a paint command changes: groups and layers expand to their contents,
 /// and compound paths and compound shapes own their members' appearance, so a member stands for
-/// its compound path (#3692) or compound shape, which is listed once.
+/// its compound path or compound shape ([`appearance_owner`]), which is listed once.
 pub(crate) fn leaf_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
-    use vectorcraft_doc::NodeKind;
+    leaf_targets_with_contents(s, ids, false)
+}
+
+/// [`leaf_targets`] of an edit of the contents of `ids` themselves (`target: "contents"`): groups and
+/// layers in a compound expand to their contents too, and only a direct member of a compound path or
+/// compound shape stands for it.
+pub(crate) fn contents_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
+    leaf_targets_with_contents(s, ids, true)
+}
+
+fn leaf_targets_with_contents(s: &Session, ids: &[NodeId], contents: bool) -> Result<Vec<NodeId>> {
     let d = &s.doc()?.doc;
-    let owns = |n: &vectorcraft_doc::Node| matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape();
-    let compound = |id: NodeId| d.parent_of(id).filter(|p| d.node(*p).is_some_and(owns));
     let mut out = vec![];
     for id in ids {
         // A ruler guide has no appearance to paint, given or in a layer.
         let Some(n) = d.node(*id).filter(|n| !n.is_ruler_guide()) else { continue };
-        match &n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => n.walk(&mut |c| {
-                if (!c.is_container() && !c.is_ruler_guide()) || owns(c) {
+        let n = if !contents {
+            appearance_owner(d, n)
+        } else if stands_for_contents(n) {
+            n
+        } else {
+            d.parent_of(n.id).and_then(|p| d.node(p)).filter(|p| owns_members_appearance(p)).unwrap_or(n)
+        };
+        if stands_for_contents(n) {
+            n.walk(&mut |c| {
+                if (!c.is_container() && !c.is_ruler_guide()) || owns_members_appearance(c) {
                     out.push(c.id)
                 }
-            }),
-            _ => out.push(compound(*id).unwrap_or(*id)),
+            });
+        } else {
+            out.push(n.id);
         }
     }
-    let comp: std::collections::HashSet<NodeId> = out.iter().filter(|id| d.node(**id).is_some_and(owns)).copied().collect();
+    let comp: std::collections::HashSet<NodeId> = out.iter().filter(|id| d.node(**id).is_some_and(owns_members_appearance)).copied().collect();
     if !comp.is_empty() {
         // A compound shape's members lie at any depth in it.
         out.retain(|id| !d.ancestry(*id).is_some_and(|up| up.iter().rev().skip(1).any(|a| comp.contains(a))));
@@ -932,6 +967,8 @@ pub(crate) use paint::SelectionPaints;
 pub(crate) use paint::live_paint_covered;
 #[cfg(test)]
 pub(crate) use paint::{PAINTS_READ, WEIGHTS_READ};
+#[cfg(test)]
+pub(crate) use stroke::ENCLOSURE_NODES_READ;
 
 /// A date param in Unix seconds that defaults to the clock: `None` when absent (now, see
 /// [`clock_date`]), `Some(None)` for null (no date), else `Some(Some(seconds))`.
