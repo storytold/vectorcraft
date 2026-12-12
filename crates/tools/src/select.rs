@@ -6,6 +6,7 @@
 //! suspends its snapping until it is let go, while one held since the press does not) and rotate
 //! (outside corners, Shift 45°; Alt down at the release rotates a copy and leaves the original, as
 //! an Alt-drag move does),
+//! shear (outside a straight edge, Alt around the center),
 //! drag a live rectangle's or polygon's corner widget to round its corners (Alt-click cycles their kind,
 //! double-click shows the Transform panel), drag a live ellipse's pie widgets to set its pie angles
 //! (double-click makes it whole again: [`crate::pie`]), double-click a group or an object to enter isolation
@@ -60,6 +61,7 @@ use crate::rulerguide::GuideEdit;
 
 use crate::sidewidget::{self, SideDrag};
 use crate::typewidget;
+use crate::xform::{shear_angle, shear_cursor, shear_for_side};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, Tool, ToolContext, ToolKey, json_ids};
 
 /// Whether a selected container can give way to its members when a member is deselected.
@@ -162,6 +164,11 @@ enum State {
     },
     Rotating {
         center: Point,
+        start: Point,
+    },
+    Shearing {
+        handle: Handle,
+        bx: OrientedBox,
         start: Point,
     },
     Marquee {
@@ -901,6 +908,35 @@ fn box_hit(cx: &ToolContext, b: &OrientedBox, p: Point) -> Option<BoxHit> {
     in_rotate_zone(b.rect, b.to_local(p), cx.tol(reach), cx.tol(ROTATE_ZONE)).map(|_| BoxHit::Rotate)
 }
 
+/// A strip just outside each straight edge. The resize handle and the corner rotation zone
+/// are tested first, so an edge drag never takes their existing targets.
+fn shear_edge(cx: &ToolContext, b: &OrientedBox, p: Point, mods: Mods) -> Option<Handle> {
+    if mods.cmd || mods.ctrl || mods.shift || mods.space || b.rect.is_zero_area() {
+        return None;
+    }
+    let p = b.to_local(p);
+    let r = b.rect;
+    let inside_span = |at, min, max| min < at && at < max;
+    let outside = |distance| distance > cx.tol(5.0) && distance <= cx.tol(12.0);
+    if inside_span(p.x, r.x0, r.x1) {
+        if outside(r.y0 - p.y) {
+            return Some(Handle::Top);
+        }
+        if outside(p.y - r.y1) {
+            return Some(Handle::Bottom);
+        }
+    }
+    if inside_span(p.y, r.y0, r.y1) {
+        if outside(r.x0 - p.x) {
+            return Some(Handle::Left);
+        }
+        if outside(p.x - r.x1) {
+            return Some(Handle::Right);
+        }
+    }
+    None
+}
+
 /// Whether the current selection's bounding-box handle is under `p`, using the same geometry as
 /// the Selection tool's press handling.
 pub fn bbox_handle_at(cx: &ToolContext, p: Point) -> bool {
@@ -1359,7 +1395,7 @@ impl Tool for SelectionTool {
 
     fn transforming(&self) -> bool {
         match &self.state {
-            State::Moving { began: true, .. } | State::Scaling { .. } | State::Rotating { .. } => true,
+            State::Moving { began: true, .. } | State::Scaling { .. } | State::Rotating { .. } | State::Shearing { .. } => true,
             State::Corner(c) => c.adjusting(),
             State::Pie(d) => d.adjusting(),
             State::Sides(d) => d.adjusting(),
@@ -1420,6 +1456,9 @@ impl Tool for SelectionTool {
                 // 2. Ruler guides (over the art, as they are drawn).
                 if let Some(out) = self.guide.press(cx, ev) {
                     self.state = State::Idle;
+                    return out;
+                }
+                if let Some(out) = self.press_shear_edge(cx, ev) {
                     return out;
                 }
                 // 2b. A selected object's centre point (Attributes › Show Center), drawn while it
@@ -1534,6 +1573,20 @@ impl Tool for SelectionTool {
                 }
                 vec![Action::Preview("object.transform".into(), params)]
             }
+            (PointerKind::Drag, State::Shearing { handle, bx, start }) => {
+                self.last_backquote = ev.backquote;
+                self.last_box_alt = m.alt;
+                self.last_box_pos = Some(p);
+                let delta = bx.to_local(p) - start;
+                let a = shear_for_side(bx.rect, handle, delta, m.alt);
+                self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", shear_angle(handle, a))));
+                let mut params = json!({"matrix": matrix_json(bx.conjugate(a)), "copy": false});
+                if ev.backquote {
+                    params["objects"] = json!(false);
+                    params["patterns"] = json!(true);
+                }
+                vec![Action::Preview("object.transform".into(), params)]
+            }
             (PointerKind::Drag, State::Marquee { start, toggle, enclosed, directional_inside, .. }) => {
                 self.state =
                     State::Marquee { start, cur: p, toggle, enclosed, directional_inside: marquee_direction(cx, start, p, directional_inside) };
@@ -1625,26 +1678,7 @@ impl Tool for SelectionTool {
             (PointerKind::Up, State::Moving { began, deselect, key, exclude, .. }) => {
                 self.release_move(cx, ev.backquote, began, deselect, key, exclude)
             }
-            (PointerKind::Up, State::Scaling { .. } | State::Rotating { .. }) => {
-                // Backtick, or for a rotation Alt, pressed or let go after the last drag: the
-                // transform is previewed again at that drag's position with the keys as they are
-                // at the release, so Alt pressed while the pointer stays still still leaves a copy.
-                let alt_changed = matches!(self.state, State::Rotating { .. }) && ev.mods.alt != self.last_box_alt;
-                let mut out = if ev.backquote || self.last_backquote || alt_changed {
-                    self.last_box_pos.map_or_else(Vec::new, |pos| self.pointer(cx, &PointerEvent { kind: PointerKind::Drag, pos, ..*ev }))
-                } else {
-                    vec![]
-                };
-                self.last_backquote = false;
-                self.last_box_alt = false;
-                self.last_box_pos = None;
-                self.state = State::Idle;
-                self.measure = None;
-                self.guides.clear();
-                self.targets = None;
-                out.push(Action::Commit);
-                out
-            }
+            (PointerKind::Up, State::Scaling { .. } | State::Rotating { .. } | State::Shearing { .. }) => self.finish_box_transform(cx, ev),
             (PointerKind::Up, State::Marquee { start, toggle, enclosed, directional_inside, .. }) => {
                 self.state = State::Idle;
                 let r = Rect::from_points(start, p);
@@ -1714,6 +1748,7 @@ impl Tool for SelectionTool {
         match self.state {
             State::Rotating { center, .. } => return Cursor::rotate_about_in_view(center, p, cx.view_angle()),
             State::Scaling { handle, bx, .. } => return handle_cursor(handle, bx.angle - cx.view_angle()),
+            State::Shearing { handle, bx, .. } => return shear_cursor(handle, bx.angle - cx.view_angle()),
             // Alt-dragging leaves a copy behind; otherwise the filled arrow, hollow while the move
             // snaps to a point or a guide.
             State::Moving { began: true, .. } if m.alt => return Cursor::SelectionCopy,
@@ -1768,7 +1803,8 @@ impl Tool for SelectionTool {
         if typewidget::over_widget(cx, p) {
             return Cursor::TypeWidget;
         }
-        if let Some(bx) = shown_box(cx) {
+        let bx = shown_box(cx);
+        if let Some(bx) = bx {
             match box_hit(cx, &bx, p) {
                 Some(BoxHit::Handle(h)) => return handle_cursor(h, bx.angle - cx.view_angle()),
                 Some(BoxHit::Rotate) => return Cursor::rotate_about_in_view(rotate_pivot(cx, &bx), p, cx.view_angle()),
@@ -1777,6 +1813,11 @@ impl Tool for SelectionTool {
         }
         if let Some(c) = self.guide.cursor(cx, p) {
             return c;
+        }
+        if let Some(bx) = bx
+            && let Some(handle) = shear_edge(cx, &bx, p, m)
+        {
+            return shear_cursor(handle, bx.angle - cx.view_angle());
         }
         // A selected object's centre point (Show Center): a press there moves it, where the art
         // may not reach. The box's handles and the ruler guides take a press before it, so they
@@ -1800,6 +1841,38 @@ impl Tool for SelectionTool {
             return Cursor::Arrow;
         }
         Cursor::Arrow
+    }
+}
+
+impl SelectionTool {
+    fn press_shear_edge(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
+        let bx = shown_box(cx)?;
+        let handle = shear_edge(cx, &bx, ev.pos, ev.mods)?;
+        self.last_backquote = false;
+        self.last_box_alt = false;
+        self.last_box_pos = None;
+        self.state = State::Shearing { handle, bx, start: bx.to_local(ev.pos) };
+        Some(vec![Action::Begin("Shear".into())])
+    }
+
+    fn finish_box_transform(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        // Replay the last drag if Backtick or Alt changes at release. Alt copies during rotation
+        // and changes the pivot during shear.
+        let alt_changed = matches!(self.state, State::Rotating { .. } | State::Shearing { .. }) && ev.mods.alt != self.last_box_alt;
+        let mut out = if ev.backquote || self.last_backquote || alt_changed {
+            self.last_box_pos.map_or_else(Vec::new, |pos| self.pointer(cx, &PointerEvent { kind: PointerKind::Drag, pos, ..*ev }))
+        } else {
+            vec![]
+        };
+        self.last_backquote = false;
+        self.last_box_alt = false;
+        self.last_box_pos = None;
+        self.state = State::Idle;
+        self.measure = None;
+        self.guides.clear();
+        self.targets = None;
+        out.push(Action::Commit);
+        out
     }
 }
 

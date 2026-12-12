@@ -8392,3 +8392,55 @@ fn average_skips_locked_descendants_in_group() {
     assert_eq!(path(&s, b), orig_b);
     assert!(all_at(&anchor_points(&s, a), Point::new(50.0, 50.0)), "{:?}", anchor_points(&s, a));
 }
+
+#[test]
+fn selection_edge_drag_shears_and_keeps_the_opposite_edge_fixed() {
+    use vectorcraft_tools::Cursor;
+
+    let mut s = session();
+    let v = view();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+    s.select_tool("selection", v).unwrap();
+    let original = path(&s, id);
+    let undo = undo_steps(&s);
+    let tests = [((160.0, 92.0), (200.0, 92.0), Cursor::ShearH, true), ((308.0, 155.0), (308.0, 195.0), Cursor::ShearV, false)];
+    let none = Mods::default();
+    assert_eq!(s.cursor(Point::new(200.0, 100.0), none, v), Cursor::ResizeV, "the top size handle still resizes");
+    assert!(matches!(s.cursor(Point::new(93.0, 93.0), none, v), Cursor::RotateToward(_)));
+    for (start, end, cursor, horizontal) in tests {
+        assert_eq!(s.cursor(Point::new(start.0, start.1), none, v), cursor);
+        drag(&mut s, "selection", &[start, end], none);
+        let sheared = path(&s, id);
+        for (before, after) in original.subpaths[0].anchors.iter().zip(&sheared.subpaths[0].anchors) {
+            let expected = if horizontal && before.p.y == 100.0 {
+                Point::new(before.p.x + 40.0, before.p.y)
+            } else if !horizontal && before.p.x == 300.0 {
+                Point::new(before.p.x, before.p.y + 40.0)
+            } else {
+                before.p
+            };
+            assert!(after.p.distance(expected) < 1e-6, "expected {expected:?}, got {:?}", after.p);
+        }
+        assert_eq!(undo_steps(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(path(&s, id), original);
+    }
+}
+
+#[test]
+fn selection_edge_drag_uses_the_center_when_alt_is_pressed_at_release() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+    let original = path(&s, id);
+    let undo = undo_steps(&s);
+
+    drag(&mut s, "selection", &[(160.0, 92.0), (200.0, 92.0)], Mods { alt: true, ..Mods::default() });
+    let sheared = path(&s, id);
+    for (before, after) in original.subpaths[0].anchors.iter().zip(&sheared.subpaths[0].anchors) {
+        let offset = if before.p.y == 100.0 { 40.0 } else { -40.0 };
+        assert!(near(after.p, Point::new(before.p.x + offset, before.p.y)), "anchor moved to {:?}", after.p);
+    }
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path(&s, id), original);
+}
