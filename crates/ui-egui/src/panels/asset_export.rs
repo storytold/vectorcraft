@@ -118,15 +118,15 @@ type Look = Vec<usize>;
 type Revision = (u64, u64);
 
 /// Asset `a` of `doc` (document uid and revision `revision`) fitted into `r` on white. Rendered once
-/// per look of its objects (an edited object is a new allocation, so its address is a free change
+/// per size and look of its objects (an edited object is a new allocation, so its address is a free change
 /// detector, as in the Layers panel) and of the document's color mode (a CMYK document's objects
-/// are drawn through ink planes).
+/// are drawn through ink planes), and the active color settings and profile generation.
 pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Document, a: &ExportAsset, r: Rect) {
     thread_local! {
         static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
         /// The addresses of each asset's objects in one document revision (no tree walks per frame).
         static KEYS: RefCell<(Revision, HashMap<u64, Look>)> = RefCell::new(Default::default());
-        static CACHE: crate::graphics::TexCache<HashMap<(Look, u32, bool), egui::TextureHandle>> = crate::graphics::TexCache::default();
+        static CACHE: crate::graphics::TexCache<HashMap<(Look, u32, bool, u64), egui::TextureHandle>> = crate::graphics::TexCache::default();
     }
     painter.rect_filled(r, 0.0, Color32::WHITE);
     if !painter.clip_rect().intersects(r) {
@@ -141,7 +141,7 @@ pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Doc
         k.1.entry(a.id).or_insert_with(|| ids().iter().filter_map(|id| doc.node(*id)).map(|n| std::ptr::from_ref(n) as usize).collect()).clone()
     });
     let px = (r.width() * painter.ctx().pixels_per_point()).round().max(8.0) as u32;
-    let key = (nodes, px, doc.color_mode == ColorMode::Cmyk);
+    let key = (nodes, px, doc.color_mode == ColorMode::Cmyk, super::color_key());
     let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).or_else(|| {
         let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
         let color = RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px))?;

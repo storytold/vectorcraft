@@ -119,8 +119,8 @@ impl ThumbLook {
     }
 }
 
-/// [`look_hashes`] of a document and the `(uid, revision)` they were computed at.
-type Looks = ((u64, u64), Arc<Vec<u64>>);
+/// [`look_hashes`] of a document and the `(uid, revision, color context)` they were computed at.
+type Looks = ((u64, u64, u64), Arc<Vec<u64>>);
 
 /// The Graphic Styles panel's state for the session (`UiState::graphic_styles_panel`).
 #[derive(Clone, Debug, Default)]
@@ -220,10 +220,12 @@ impl<'a> Paints<'a> {
 }
 
 /// The look of `g` hashed: its appearance and transparency, the patterns and brushes it paints
-/// with, and the color mode it is drawn in. A thumbnail is made again only when its look changes.
+/// with, and the color mode, active color settings and profiles it is drawn in. A thumbnail is
+/// made again only when its look changes.
 fn look_hash(paints: Paints, g: &GraphicStyle) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    super::color_key().hash(&mut h);
     serde_json::to_vec(&(&g.appearance, g.opacity, g.blend, g.isolate, g.knockout, paints.mode)).unwrap_or_default().hash(&mut h);
     for it in &g.appearance.items {
         if let Paint::Pattern { pattern, .. } = it.paint()
@@ -238,10 +240,10 @@ fn look_hash(paints: Paints, g: &GraphicStyle) -> u64 {
     h.finish()
 }
 
-/// [`look_hash`] of every style of the active document, computed once per document revision.
+/// [`look_hash`] of every style of the active document, computed once per revision and color context.
 fn look_hashes(panel: &mut GraphicStylesPanel, app: &VectorcraftApp) -> Arc<Vec<u64>> {
     let Some(st) = app.session.active() else { return Arc::default() };
-    let key = (st.uid, st.revision);
+    let key = (st.uid, st.revision, super::color_key());
     match &panel.looks {
         Some((k, looks)) if *k == key => looks.clone(),
         _ => {
@@ -938,15 +940,16 @@ impl LibStyle {
 type LibStyles = Arc<Vec<LibStyle>>;
 
 thread_local! {
-    /// The libraries the library panel showed, with their styles' looks (computed once per library).
-    static SHOWN_LIBS: RefCell<Vec<(Arc<StyleLibrary>, LibStyles)>> = const { RefCell::new(Vec::new()) };
+    /// The libraries the library panel showed, with their styles' looks (computed once per library and color context).
+    static SHOWN_LIBS: RefCell<Vec<(Arc<StyleLibrary>, u64, LibStyles)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `lib`'s styles with their looks.
 fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
     SHOWN_LIBS.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some((_, shown)) = c.iter().find(|(l, _)| Arc::ptr_eq(l, &lib)) {
+        let color = super::color_key();
+        if let Some((_, _, shown)) = c.iter().find(|(l, k, _)| Arc::ptr_eq(l, &lib) && *k == color) {
             return shown.clone();
         }
         let paints = Paints::library(&lib.patterns);
@@ -955,7 +958,7 @@ fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
         if c.len() >= 16 {
             c.remove(0);
         }
-        c.push((lib, shown.clone()));
+        c.push((lib, color, shown.clone()));
         shown
     })
 }
@@ -1268,6 +1271,13 @@ mod tests {
         app.session.execute("graphicStyle.new", &json!({"name": "Red"})).unwrap();
         let i = doc(&app).graphic_style_index("Red").unwrap();
         let (red, first) = (rev(&app, &mut panel, i, Preview::Square), rev(&app, &mut panel, 0, Preview::Square));
+        let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
+        let cms = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
+        vectorcraft_color::cms::with_active(cms, || {
+            let changed = rev(&app, &mut panel, i, Preview::Square);
+            assert_ne!(changed, red, "a profile change refreshes the memoized style look");
+            assert_eq!(changed, rev(&app, &mut panel, i, Preview::Square), "idle frames reuse the style picture");
+        });
         // An unrelated edit keeps the revision; each preview shape has its own.
         app.session.execute("shape.ellipse", &json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap();
         assert_eq!(rev(&app, &mut panel, i, Preview::Square), red);
@@ -1282,6 +1292,25 @@ mod tests {
         let img = render(Paints::of(&d), &d.graphic_styles[i], ThumbLook::of(&app, Preview::Square), 40).unwrap();
         assert_eq!(img.pixels[20 * img.size[0] + 20], Color32::from_rgb(0, 0, 255));
         assert_eq!(img.pixels[2 * img.size[0] + 2], Color32::WHITE);
+    }
+
+    /// Library memoization includes rendering settings and keeps empty libraries empty.
+    #[test]
+    fn library_style_thumbnails_follow_color_settings() {
+        let lib = Arc::new(StyleLibrary {
+            name: "Plain".into(),
+            styles: vec![GraphicStyle::new("Gray", Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0))],
+            patterns: vec![],
+        });
+        let before = shown_library(lib.clone());
+        let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
+        let cms = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
+        vectorcraft_color::cms::with_active(cms, || {
+            let after = shown_library(lib.clone());
+            assert_ne!(before[0].look, after[0].look, "a library's pictures change with its rendering settings");
+            assert!(Arc::ptr_eq(&after, &shown_library(lib)), "idle frames reuse the library looks");
+            assert!(shown_library(Arc::new(StyleLibrary::default())).is_empty(), "an empty library has no stale pictures");
+        });
     }
 
     /// Is `c` the slash's red?

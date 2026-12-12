@@ -503,7 +503,7 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
             let (k, _) = rasterize_as(r, doc, def, at, Ink::K, images, <Vec<u8> as FramePixels>::finish);
             (cmy, k)
         })?;
-        P::from_bytes(crate::ink::compose(&cmy, &k, &opts, 0).0)
+        P::from_bytes(crate::ink::compose(&cmy, &k, &[], &opts, 0).0)
     } else {
         with_tile_renderer(|r| rasterize_as(r, doc, def, at, Ink::Display, images, P::finish))?.0
     };

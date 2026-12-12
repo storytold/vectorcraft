@@ -2222,7 +2222,8 @@ fn a_pattern_swatch_is_drawn_again_when_the_color_mode_changes() {
     let (a, b) = (pattern_key(&rgb, &cms, "Gray", 24).expect("a key"), pattern_key(&cmyk, &cms, "Gray", 24).expect("a key"));
     assert_eq!(a.1, b.1, "both documents hold the same art");
     assert_ne!(a, b, "the swatch is keyed by the color mode");
-    let other = Arc::new(vectorcraft_color::cms::Cms::default());
+    let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
+    let other = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
     assert_ne!(pattern_key(&cmyk, &other, "Gray", 24), Some(b), "the swatch is keyed by the color settings");
     let center = |d: &Document| pattern_image(d, "Gray", 24).expect("the pattern draws").pixels[12 * 24 + 12];
     assert_ne!(center(&rgb), center(&cmyk), "the CMYK swatch shows the black ink's color");

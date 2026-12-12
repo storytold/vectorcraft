@@ -480,6 +480,21 @@ impl Cms {
     pub fn settings(&self) -> &ColorSettings {
         &self.settings
     }
+
+    /// Identities of the resolved RGB and CMYK ICC profiles; a space without an ICC profile has no id.
+    /// A context retains these identities when a registry name is replaced, so caches distinguish
+    /// retained contexts from new ones with the same settings.
+    pub fn resolved_profile_ids(&self) -> (Option<u64>, Option<u64>) {
+        let rgb = match &self.rgb {
+            RgbSpace::Srgb => None,
+            RgbSpace::Icc(p) => Some(p.cache_id()),
+        };
+        let cmyk = match &self.cmyk {
+            CmykSpace::Icc(p) => Some(p.cache_id()),
+            CmykSpace::Generic(_) | CmykSpace::Device => None,
+        };
+        (rgb, cmyk)
+    }
     pub fn rgb_is_srgb(&self) -> bool {
         matches!(self.rgb, RgbSpace::Srgb)
     }

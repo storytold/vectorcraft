@@ -5,13 +5,14 @@
 //! into the document).
 //!
 //! On screen ([`RenderOptions::progressive_placed`]): a placed document can't be edited, so what
-//! it shows is cached as a bitmap per file and zoom step (a power of two, in device pixels per
-//! point), shared by every object showing that file. Images inside it whose pixels can't be
+//! it shows is cached as a bitmap per file, color context and zoom step (a power of two, in device
+//! pixels per point), shared by objects showing that file with the same color settings and profiles. Images inside it whose pixels can't be
 //! decoded are drawn as crossed boxes in the bitmap when the frame marks them
 //! ([`RenderOptions::mark_undecoded_images`]), and the bitmaps with and without marks are kept
 //! apart. A bitmap of a file that draws plug-in effects or type is made again once a plug-in is
 //! installed or removed or the fonts change, and is shown until then. A bitmap not made yet is
-//! made on a background worker while the frame shows another step's bitmap, or a light placeholder;
+//! made on a background worker with the requesting frame's color context, while the frame shows
+//! another step's bitmap in that context, or a light placeholder;
 //! [`generation`] changes when one is ready, [`made_between`] says for which files, and [`busy`]
 //! says whether any is coming, so the screen can draw again where those files show
 //! ([`crate::placed_area`]). Bitmaps drawn since a frame began are not dropped to make room for
@@ -53,8 +54,8 @@ const MIN_STEP: f64 = 1.0 / 64.0;
 /// A bitmap's identity: the file shown (its key), the zoom step's bits, and how its images are
 /// drawn: whether images whose pixels can't be decoded are marked
 /// ([`crate::RenderOptions::mark_undecoded_images`]) and whether images are smoothed
-/// ([`crate::RenderOptions::smooth_images`]).
-type BitmapKey = (String, u64, Images);
+/// ([`crate::RenderOptions::smooth_images`]), plus the color settings and profile generation.
+type BitmapKey = (String, u64, Images, u64);
 
 /// How a bitmap's images are drawn: (marked when undecoded, smoothed).
 type Images = (bool, bool);
@@ -217,7 +218,7 @@ pub(crate) fn scheduled(key: &str) -> usize {
 pub(crate) fn mark_unkept(key: &str, step: f64) {
     for mark in [false, true] {
         for smooth in [false, true] {
-            lock(&UNKEPT).insert((key.to_string(), step.to_bits(), (mark, smooth)));
+            lock(&UNKEPT).insert((key.to_string(), step.to_bits(), (mark, smooth), crate::color_settings_key(&vectorcraft_color::cms::active())));
         }
     }
 }
@@ -250,11 +251,11 @@ impl Bitmaps {
     }
 
     /// The bitmap of another step of the same file, with its images drawn the same way, the
-    /// nearest to `step`.
-    fn nearest(&self, key: &str, step: f64, mark: Images) -> Option<(Arc<Pixmap>, f64)> {
+    /// nearest to `step`, drawn with the same color settings and profiles.
+    fn nearest(&self, key: &str, step: f64, mark: Images, colors: u64) -> Option<(Arc<Pixmap>, f64)> {
         self.map
             .iter()
-            .filter(|((k, _, m), _)| k == key && *m == mark)
+            .filter(|((k, _, m, c), _)| k == key && *m == mark && *c == colors)
             .min_by(|a, b| (a.1.step / step).log2().abs().total_cmp(&(b.1.step / step).log2().abs()))
             .map(|(_, b)| (b.pm.clone(), b.step))
     }
@@ -323,6 +324,8 @@ struct Job {
     keep: u64,
     /// The scheduler's file-access scope, which the worker runs the job in.
     scope: Option<Scoped>,
+    /// The color context the requesting frame used to key this bitmap.
+    cms: Arc<vectorcraft_color::cms::Cms>,
 }
 
 /// Device pixels per point of `object`'s box its preview `bytes` have.
@@ -444,7 +447,8 @@ pub(crate) fn enter_layer(n: &Node) -> Option<InMode> {
 }
 
 /// Render `art` of a placed document's file (`doc`, its resources) into `w`×`h` transparent
-/// pixels through `view`, the placed documents inside it one level deeper.
+/// display-color pixels through `view`, matching exact placement in a display frame, with the
+/// placed documents inside it one level deeper.
 pub fn render_inside(r: &mut Renderer, doc: &vectorcraft_doc::Document, art: &Arc<Node>, w: u16, h: u16, view: Affine) -> Option<crate::Rendered> {
     render_inside_marked(r, doc, art, w, h, view, (false, true))
 }
@@ -465,7 +469,9 @@ fn render_inside_marked(
     // The file's own composite fonts, and none of a document drawn on this thread meanwhile.
     let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
     let opts = crate::RenderOptions { mark_undecoded_images, smooth_images, ..Default::default() };
-    r.render_node_with(doc, art, w, h, view, &opts)
+    // Cached placements are used only in display frames. Keep the source document's mode for
+    // effects, and use the display ink inherited by an exact placement in that frame.
+    r.render_placed_node(doc, art, w, h, view, &opts)
 }
 
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point of its box: from its
@@ -527,6 +533,7 @@ fn pixels(v: f64) -> u16 {
 /// to four makes in all.
 fn run(r: &mut Renderer, mut job: Job) {
     let scope = job.scope.take();
+    let cms = job.cms.clone();
     let mut body = || {
         for attempt in 0..4 {
             let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs());
@@ -561,10 +568,10 @@ fn run(r: &mut Renderer, mut job: Job) {
             break;
         }
     };
-    match scope {
+    vectorcraft_color::cms::with_active(cms, || match scope {
         Some(scoped) => scoped(&mut body),
         None => body(),
-    }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -649,9 +656,10 @@ fn run_here(job: Job) {
 /// does where no worker starts, inside `scope`.
 #[cfg(test)]
 pub(crate) fn make_here(object: &PlacedDocument, blob: ImageBlob, step: f64, scope: Scoped) {
-    let key = (object.key.clone(), step.to_bits(), (false, true));
+    let cms = vectorcraft_color::cms::active();
+    let key = (object.key.clone(), step.to_bits(), (false, true), crate::color_settings_key(&cms));
     lock(&PENDING).insert(key.clone());
-    run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope) });
+    run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope), cms });
 }
 
 /// Could a bitmap of file `key` not be made?
@@ -812,7 +820,9 @@ impl Renderer {
         }
         let Some(blob) = f.doc.images.get(&p.key).cloned() else { return true };
         let images = (f.opts.mark_undecoded_images, f.opts.smooth_images);
-        let key = (p.key.clone(), step.to_bits(), images);
+        let cms = vectorcraft_color::cms::active();
+        let colors = crate::color_settings_key(&cms);
+        let key = (p.key.clone(), step.to_bits(), images, colors);
         // Not kept past [`MAX_BYTES`]: drawn exactly.
         if lock(&UNKEPT).contains(&key) {
             return false;
@@ -822,7 +832,7 @@ impl Renderer {
             // The clock when this frame first drew a placed document's bitmap.
             let keep = *self.placed_frame.get_or_insert(b.clock);
             let found = b.get(&key);
-            let nearest = if found.is_none() { b.nearest(&p.key, step, images) } else { None };
+            let nearest = if found.is_none() { b.nearest(&p.key, step, images, colors) } else { None };
             (found, nearest, keep)
         };
         // A bitmap drawn with plug-ins or fonts that have changed since is made again, and shown
@@ -836,10 +846,10 @@ impl Renderer {
             // It can't be made: the one made before, another step's, or the placeholder.
             _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|n| n.0)),
             _ => {
-                schedule(Job { key, object: p.clone(), blob, step, keep, scope: SCOPE_CAPTURE.get().map(|capture| capture()) });
+                schedule(Job { key, object: p.clone(), blob, step, keep, scope: SCOPE_CAPTURE.get().map(|capture| capture()), cms });
                 // Made here and now (no threads), or meanwhile the one made before or another step's.
                 let mut b = lock(&BITMAPS);
-                let made_now = b.get(&(p.key.clone(), step.to_bits(), images)).filter(|(_, inputs)| inputs.current()).map(|(pm, _)| pm);
+                let made_now = b.get(&(p.key.clone(), step.to_bits(), images, colors)).filter(|(_, inputs)| inputs.current()).map(|(pm, _)| pm);
                 made_now.or(found).or(nearest.map(|n| n.0))
             }
         };
@@ -896,7 +906,7 @@ mod tests {
         let mut b = Bitmaps::default();
         // 400 bytes each: a budget of 1,000 bytes and at most 2,000.
         let limits = (1000, 2000);
-        let key = |name: &str| (name.to_string(), 1f64.to_bits(), (false, true));
+        let key = |name: &str| (name.to_string(), 1f64.to_bits(), (false, true), 0);
         let pm = || (Pixmap::new(10, 10), Inputs::default());
         for name in ["a", "b", "c"] {
             assert!(b.insert(key(name), pm(), 1.0, 0, limits));
@@ -906,7 +916,7 @@ mod tests {
         let frame = b.clock;
         assert!(b.get(&key("a")).is_some());
         assert!(b.insert(key("d"), pm(), 1.0, frame, limits));
-        let mut kept: Vec<&str> = b.map.keys().map(|(name, _, _)| name.as_str()).collect();
+        let mut kept: Vec<&str> = b.map.keys().map(|(name, _, _, _)| name.as_str()).collect();
         kept.sort_unstable();
         assert_eq!((kept, b.bytes), (vec!["a", "d"], 800), "b and c, not drawn since, are dropped");
         for name in ["e", "f", "g"] {
@@ -918,17 +928,22 @@ mod tests {
     }
 
     /// While a bitmap is made, another step's bitmap stands in only when it has the same marks on
-    /// undecoded images and the same image smoothing.
+    /// undecoded images, image smoothing and color context.
     #[test]
     fn a_stand_in_bitmap_has_the_same_marks() {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
-        assert!(b.insert(("a".into(), 1f64.to_bits(), (false, true)), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
-        assert!(b.insert(("a".into(), 4f64.to_bits(), (true, true)), (Pixmap::new(40, 40), Inputs::default()), 4.0, 0, limits));
-        assert_eq!(b.nearest("a", 2.0, (false, true)).map(|n| n.1), Some(1.0));
-        assert_eq!(b.nearest("a", 2.0, (true, true)).map(|n| n.1), Some(4.0));
-        assert!(b.nearest("b", 2.0, (false, true)).is_none());
-        assert!(b.nearest("a", 2.0, (false, false)).is_none(), "smoothed bitmaps don't stand in for hard-edged ones");
+        assert!(b.insert(("a".into(), 1f64.to_bits(), (false, true), 0), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
+        assert!(b.insert(("a".into(), 4f64.to_bits(), (true, true), 0), (Pixmap::new(40, 40), Inputs::default()), 4.0, 0, limits));
+        assert_eq!(b.nearest("a", 2.0, (false, true), 0).map(|n| n.1), Some(1.0));
+        assert_eq!(b.nearest("a", 2.0, (true, true), 0).map(|n| n.1), Some(4.0));
+        assert!(b.nearest("b", 2.0, (false, true), 0).is_none());
+        assert!(b.nearest("a", 2.0, (false, false), 0).is_none(), "smoothed bitmaps don't stand in for hard-edged ones");
+        let other = ("a".into(), 4f64.to_bits(), (false, true), 1);
+        assert!(b.insert(other.clone(), (Pixmap::new(40, 40), Inputs::default()), 4.0, 0, limits));
+        let own = b.get(&other).unwrap().0;
+        assert!(Arc::ptr_eq(&own, &b.nearest("a", 2.0, (false, true), 1).unwrap().0), "the matching context supplies the stand-in");
+        assert!(b.nearest("a", 2.0, (false, true), 2).is_none(), "another color context cannot supply a stand-in");
     }
 
     /// A bitmap drawn from the file whose fonts changed stays when the file cannot be read, and
@@ -938,7 +953,7 @@ mod tests {
     fn an_unread_file_keeps_its_bitmap_but_a_preview_used_on_purpose_replaces_it() {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
-        let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, true));
+        let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, true), 0);
         assert!(b.keep_drawn(&k, (7, 9)).is_none(), "there is no bitmap to keep");
         let then = 8;
         let out_of_date = Inputs { fonts: Some(then), ..Inputs::default() };
