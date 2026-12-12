@@ -318,6 +318,48 @@ fn scissors_crossing() -> (vectorcraft_doc::Document, NodeId, Selection) {
     (d, rect, selected)
 }
 
+#[test]
+fn scissors_uses_a_foreign_endpoint_to_cut_a_selected_path_at_the_joint() {
+    let joint = Point::new(150.0, 100.0);
+    let raw = Point::new(150.5, 100.25);
+    let paint = paint();
+    for (y, own_anchor) in [(100.0, false), (102.0, false), (100.0, true)] {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let layer = d.layers[0].id;
+        let selected = d.alloc_id();
+        let external = d.alloc_id();
+        let mut points = vec![Point::new(100.0, y), Point::new(200.0, y)];
+        if own_anchor {
+            points.insert(1, joint);
+        }
+        let selected_path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+        let external_path = craft_geom::shapes::line(joint, Point::new(150.0, 50.0));
+        d.insert(Some(layer), 0, vectorcraft_doc::Node::path(selected, selected_path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        d.insert(Some(layer), 1, vectorcraft_doc::Node::path(external, external_path, vectorcraft_doc::Appearance::default_art())).unwrap();
+
+        let mut selection = Selection::default();
+        selection.set([selected]);
+        let context =
+            ToolContext { smart_guides: true, snap_to_point: true, snap_to_pixel: false, snap_to_grid: false, ..cx(&d, &selection, &paint) };
+        let mut tool = AnchorTool::new("scissors");
+        assert!(tool.pointer(&context, &PointerEvent::new(PointerKind::Move, raw.x, raw.y)).is_empty());
+        assert_eq!(scissors_labels(&tool, &context), [("anchor".to_owned(), joint)]);
+        let markers = review_8655_markers(&tool, &context);
+        let actions = tool.pointer(&context, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
+        let [Action::Exec(_, args)] = &actions[..] else { panic!("expected one split: {actions:?}") };
+        if y == joint.y {
+            assert_eq!(markers.len(), 1, "the selected path has a cut at the snapped point");
+            assert!(markers[0].distance(joint) < 1e-6);
+            assert!(scissors_cut_at(&d, selected, &actions).distance(joint) < 1e-6);
+            assert_eq!(args.get("anchor").and_then(|n| n.as_u64()), own_anchor.then_some(1));
+        } else {
+            assert!(markers.is_empty(), "the selected path is only nearby");
+            assert_eq!(args["anchor"], 0);
+            assert_eq!(scissors_cut_at(&d, external, &actions), joint);
+        }
+    }
+}
+
 fn scissors_cut_at(d: &vectorcraft_doc::Document, id: NodeId, actions: &[Action]) -> Point {
     let [Action::Exec(command, args)] = actions else { panic!("expected one split: {actions:?}") };
     assert_eq!(command, "path.split");
