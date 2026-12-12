@@ -965,7 +965,8 @@ fn texture_axis(basis: Affine, v: Vec2) -> Vec2 {
     let [a, b, c, d, _, _] = basis.as_coeffs();
     let u = Vec2::new(a * v.x + c * v.y, b * v.x + d * v.y);
     let u = if u.is_finite() {
-        u / u.x.abs().max(u.y.abs())
+        let scale = u.x.abs().max(u.y.abs());
+        Vec2::new(u.x / scale, u.y / scale)
     } else {
         let scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs());
         Vec2::new((a / scale) * v.x + (c / scale) * v.y, (b / scale) * v.x + (d / scale) * v.y)

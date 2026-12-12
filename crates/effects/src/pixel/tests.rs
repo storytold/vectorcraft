@@ -1693,6 +1693,11 @@ fn texture_axis_normalizes_extreme_frames_and_falls_back_for_invalid_axes() {
     let mapped = texture_axis(narrow, brushstrokes::RIGHT);
     assert!(mapped.x.abs() < 1e-12 && mapped.y < 0.0);
     assert!((mapped.hypot() - 1.0).abs() < 1e-12);
+    let subnormal = Affine::new([1e308, -3e-309, 1e308, 3e-309, 0.0, 0.0]);
+    assert!(valid_texture_basis(&json!([1e308, -3e-309, 1e308, 3e-309])).is_some());
+    let mapped = texture_axis(subnormal, brushstrokes::RIGHT);
+    assert!(mapped.x.abs() < 1e-12 && mapped.y < 0.0);
+    assert!((mapped.hypot() - 1.0).abs() < 1e-12);
     let collapsed = Affine::new([1.0, 0.0, -1.0, 0.0, 0.0, 0.0]);
     assert_eq!(texture_axis(collapsed, brushstrokes::LEFT), brushstrokes::LEFT);
 }
