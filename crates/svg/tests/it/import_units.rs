@@ -1,9 +1,9 @@
-//! SVG import units: physical lengths keep their printed size, pixels and user units map 1:1 to
-//! points, and the document's units follow the file's.
+//! SVG units: physical lengths keep their printed size. Legacy maps pixels and user units to
+//! points 1:1 for nonphysical roots; Standard uses 0.75 points per pixel. Ruler units follow the file.
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, Node, NodeKind, Unit};
-use vectorcraft_svg::{ExportOptions, SizeUnit, export, import};
+use vectorcraft_svg::{ExportOptions, ImportOptions, ImportSizing, SizeUnit, export, import, import_finding_with_sizing};
 
 fn art(d: &Document) -> Vec<&Node> {
     let mut v = Vec::new();
@@ -129,6 +129,60 @@ fn absolute_lengths_in_a_pixel_document_keep_their_size() {
     let n = art(&d)[0];
     assert!(close_rect(n.geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 72.0, 720.0 / 25.4)), "{:?}", n.geometric_bounds());
     assert!(close(n.appearance.stroke_width(), 2.0));
+}
+
+fn standard(svg: &str) -> Document {
+    import_finding_with_sizing(svg, &ImportOptions::default(), &Default::default(), ImportSizing::Standard).unwrap().0
+}
+
+#[test]
+fn standard_sizing_aligns_mixed_widths_and_keeps_legacy_import_available() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100">
+        <rect x="10" y="5" width="96" height="10" stroke="black" stroke-width="2px"/>
+        <rect x="10" y="20" width="1in" height="10" stroke="black" stroke-width="2pt"/>
+        <rect x="10" y="35" width="72pt" height="10"/>
+        <rect x="10" y="50" width="25.4mm" height="10"/>
+        <text x="10" y="80" font-size="12pt">Points</text>
+        <text x="10" y="95" font-size="16px">Pixels</text>
+        </svg>"#;
+    let legacy = import(svg).unwrap();
+    assert!(close_rect(legacy.artboards[0].rect, Rect::new(0.0, 0.0, 200.0, 100.0)));
+    let old = art(&legacy);
+    for (node, width) in old.iter().zip([96.0, 72.0, 72.0, 72.0]) {
+        let bounds = node.geometric_bounds().unwrap();
+        assert!(close(bounds.width(), width), "{bounds:?}");
+    }
+    assert!(close(text_sizes(&legacy)[1], 16.0));
+
+    let doc = standard(svg);
+    assert!(close_rect(doc.artboards[0].rect, Rect::new(0.0, 0.0, 150.0, 75.0)));
+    let nodes = art(&doc);
+    for (node, top) in nodes.iter().zip([3.75, 15.0, 26.25, 37.5]) {
+        let bounds = node.geometric_bounds().unwrap();
+        assert!(close_rect(bounds, Rect::new(7.5, top, 79.5, top + 7.5)), "{bounds:?}");
+    }
+    assert!(close(nodes[0].appearance.stroke_width(), 1.5));
+    assert!(close(nodes[1].appearance.stroke_width(), 2.0));
+    let sizes = text_sizes(&doc);
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes.iter().all(|&size| close(size, 12.0)), "{sizes:?}");
+}
+
+#[test]
+fn standard_sizing_scales_a_responsive_viewport_once_and_keeps_physical_roots() {
+    let responsive = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="10 20 96 48">
+        <rect x="10" y="20" width="96" height="48"/></svg>"#;
+    let doc = standard(responsive);
+    let expected = Rect::new(0.0, 0.0, 72.0, 36.0);
+    assert!(close_rect(doc.artboards[0].rect, expected));
+    assert!(close_rect(art(&doc)[0].geometric_bounds().unwrap(), expected));
+
+    let physical = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2in" height="1in">
+        <rect x="0.25in" y="0.25in" width="48" height="36pt"/></svg>"#;
+    for doc in [import(physical).unwrap(), standard(physical)] {
+        assert!(close_rect(doc.artboards[0].rect, Rect::new(0.0, 0.0, 144.0, 72.0)));
+        assert!(close_rect(art(&doc)[0].geometric_bounds().unwrap(), Rect::new(18.0, 18.0, 54.0, 54.0)));
+    }
 }
 
 /// A document opened from an SVG sized in points exports its size in points again, so a browser
@@ -364,5 +418,26 @@ fn every_physical_document_unit_exports_its_printed_size() {
         assert!((width - 7200.0).abs() < 0.01, "{unit:?}: {width} pt in {s}");
         let back = import(&s).unwrap();
         assert!(close_rect(back.artboards[0].rect, d.artboards[0].rect), "{unit:?}: {:?}", back.artboards[0].rect);
+    }
+}
+
+/// Explicit Document uses the same native dimensions as omission, including pixel rulers.
+#[test]
+fn explicit_document_export_units_follow_native_units() {
+    for unit in [Unit::Pixels, Unit::Points, Unit::Millimeters, Unit::Picas] {
+        let mut doc = Document::new(72.0, 36.0);
+        doc.units = unit;
+        let opts: ExportOptions = serde_json::from_value(serde_json::json!({"units": "document"})).unwrap();
+        let svg = export(&doc, &opts);
+        assert_eq!(svg, export(&doc, &ExportOptions::default()));
+        let back = import(&svg).unwrap();
+        assert!(close_rect(back.artboards[0].rect, doc.artboards[0].rect), "{unit:?}: {svg}");
+        let opts: ExportOptions = serde_json::from_value(serde_json::json!({"units": "document", "responsive": true})).unwrap();
+        let svg = export(&doc, &opts);
+        let root = svg.split_once("<svg ").unwrap().1.split_once('>').unwrap().0;
+        assert!(!root.contains("width=") && !root.contains("height="), "{root}");
+    }
+    for invalid in [serde_json::Value::Null, serde_json::json!(false), serde_json::json!("invalid")] {
+        assert!(serde_json::from_value::<ExportOptions>(serde_json::json!({"units": invalid})).is_err());
     }
 }

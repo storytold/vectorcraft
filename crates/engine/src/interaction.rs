@@ -163,7 +163,7 @@ pub enum LastTransform {
 }
 
 /// This holds the copies that a transform or a perspective edit with `copy` made of an
-/// interaction's snapshot ([`cmd::object::apply_transform`]; `persp_edit` and `plane_move` in
+/// interaction's snapshot ([`cmd::object::preview_copies`]; `persp_edit` and `plane_move` in
 /// `cmd::distortcmds`). A later transform or perspective edit with `copy` of the same objects,
 /// while the document is still that snapshot, starts from `doc` and transforms only the copies.
 #[derive(Debug)]

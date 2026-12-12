@@ -668,7 +668,7 @@ fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
         .into_iter()
         .chain(app.background.jobs.iter().filter(|j| !j.label.is_empty() && !j.cancelled()).map(|j| j.label.as_str()))
         .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
-        .chain(app.placing.pending.iter().map(|p| p.label.as_str()))
+        .chain(app.placing.pending.iter().map(|p| p.busy_label()))
         .collect()
 }
 

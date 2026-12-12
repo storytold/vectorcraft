@@ -257,6 +257,18 @@ pub(crate) fn capture_series_top_paints(doc: &mut Document, edited: &[(NodeId, b
         if !*fill && *bands.entry((r.graph, r.index)).or_insert_with(drawn) {
             continue;
         }
+        // The graph draws its marks along its own axes and then turns them with it, so a gradient is kept as it stands
+        // on the mark along those axes.
+        let to_frame = doc.node(r.graph).map_or(craft_geom::Affine::IDENTITY, super::edit::own_frame);
+        let framed;
+        let node = if to_frame == craft_geom::Affine::IDENTITY {
+            node
+        } else {
+            let mut n = node.clone();
+            n.transform(to_frame, false);
+            framed = n;
+            &framed
+        };
         let (paint, width) = shown_paint(node, *fill);
         let width = (!*fill).then_some(width);
         captures.push((r.graph, r.index, *fill, paint, width, paint_box(node, width)));

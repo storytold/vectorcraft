@@ -1357,9 +1357,12 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
     for (id, p) in calls {
         assert_eq!(s.execute(id, &p).unwrap(), json!({"ids": [a.0]}), "{id} {p}");
         assert_eq!(history(&s), before, "{id} {p}");
-        // The journal adds the frame a scale acted in and the point a live shape turned about, so a
-        // replay acts in the same one.
+        // The journal adds the scale frame, the rotation pivot and the guide box default for every
+        // transform except Move and Nudge, so replaying on another selection keeps those options.
         let mut recorded = p;
+        if !matches!(id, "object.move" | "object.nudge") {
+            recorded["guideBox"] = json!(true);
+        }
         if id == "object.scale" {
             recorded["basis"] = json!("box");
         }

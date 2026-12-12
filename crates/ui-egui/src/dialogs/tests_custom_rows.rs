@@ -29,6 +29,42 @@ fn set(app: &VectorcraftApp, key: &str, value: Value) {
     .unwrap();
 }
 
+/// The label of a slider row with captions under its ends lines up with the number field after the slider, not with the
+/// captions: Flatten Transparency's balance and Pucker & Bloat's amount.
+#[test]
+fn a_captioned_sliders_row_label_lines_up_with_its_number() {
+    use craft::ui::testing::{Fixture, Room};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let rows = [
+        ("ui.flattenTransparencyDialog", json!({}), "Raster/Vector Balance", "Rasters"),
+        ("effect.dialog", json!({"effect": "distort.puckerBloat"}), "Amount", "Pucker"),
+    ];
+    for (command, params, name, caption) in rows {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 120, "height": 80})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let app = Rc::new(RefCell::new(app));
+        let shown = Rc::clone(&app);
+        let mut fixture = Fixture::new(move |ui| crate::tests::picks::dialogs(&mut shown.borrow_mut(), ui));
+        fixture.in_room(Room::Window);
+        app.borrow_mut().ui_ctx = Some(fixture.ctx().clone());
+        app.borrow_mut().run(command, params).unwrap();
+        fixture.settle();
+
+        let texts = fixture.texts();
+        let find = |text: &str| texts.iter().find(|t| t.text.trim_end_matches(':') == text).unwrap_or_else(|| panic!("{text} in {texts:?}"));
+        let (label, caption) = (find(name), find(caption));
+        assert!(label.rect.center().y < caption.rect.top(), "{command}: the label {label:?} lies above the caption {caption:?}");
+        let number = texts
+            .iter()
+            .find(|t| t.text.starts_with(|c: char| c.is_ascii_digit()) && t.rect.y_range().intersects(label.rect.y_range()))
+            .unwrap_or_else(|| panic!("{command}: a number beside {label:?} in {texts:?}"));
+        assert!((label.baseline - number.baseline).abs() <= 1.0, "{command}: the label {label:?} shares the baseline of {number:?}");
+    }
+}
+
 /// Opens the options of raster format `id` for an export.
 fn raster_options(app: &mut VectorcraftApp, id: &str) {
     let f = FORMATS.iter().find(|f| f.id == id).expect("a raster format");

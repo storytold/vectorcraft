@@ -226,6 +226,48 @@ fn map_art_maps_a_symbol_onto_a_surface_of_extrude_and_bevel_classic() {
     assert!(params.get("__mapArt").is_none() && params.get("__mapSurface").is_none(), "the dialog's own state stays out of the effect");
 }
 
+/// On the Lighting page the selected light's rows line up with the page's own rows: Intensity's slider starts where
+/// Ambient Light's does, in the 3D effects and in the classic ones.
+#[test]
+fn the_light_settings_start_at_the_lighting_pages_controls() {
+    use craft::ui::contract::Role;
+    use craft::ui::dialog::StackDialog as _;
+
+    use super::super::three_d;
+    use crate::tests::panel_harness::Panel;
+
+    fn whole_frame(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        app.tick(ui.ctx());
+        app.ui(ui);
+    }
+    fn settle(panel: &mut Panel) {
+        for _ in 0..6 {
+            panel.frame();
+        }
+    }
+
+    for effect_name in [EXTRUDE, CLASSIC_EXTRUDE] {
+        let mut panel = Panel::new(with_symbol("M50 50L150 50L150 150L50 150Z"), whole_frame);
+        panel.room(vec2(1440.0, 900.0));
+        settle(&mut panel);
+        if let Err(e) = effect::open(&mut panel.app(), &json!({"effect": effect_name, "item": null})) {
+            panic!("{effect_name}: the dialog did not open: {e}");
+        }
+        settle(&mut panel);
+        let ctx = panel.ctx().clone();
+        let page = three_d::with_fields(&mut panel.app(), |d| d.set_json_field(&ctx, "__page", json!("lighting")));
+        assert!(matches!(page, Some(Ok(()))), "{effect_name}: {page:?}");
+        if effect_name == CLASSIC_EXTRUDE {
+            let surface = three_d::with_fields(&mut panel.app(), |d| d.set_json_field(&ctx, "surface", json!("plastic")));
+            assert!(matches!(surface, Some(Ok(()))), "{effect_name}: {surface:?}");
+        }
+        settle(&mut panel);
+        let intensity = panel.rect_role("Intensity", Role::SLIDER);
+        let ambient = panel.rect_role("Ambient Light", Role::SLIDER);
+        assert!((intensity.left() - ambient.left()).abs() <= 0.5, "{effect_name}: Intensity at {intensity:?}, Ambient Light at {ambient:?}");
+    }
+}
+
 /// Map Art's Symbol: a symbol highlighted with the arrow keys maps nothing and leaves the drawing as it was, Escape
 /// closes the list with the dialog open and nothing changed, and Enter maps the symbol.
 #[test]

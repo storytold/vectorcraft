@@ -620,6 +620,189 @@ fn selected_guides_show_their_position() {
     assert_eq!(selected_guides(&p.app()), None);
 }
 
+/// With only ruler guides selected, the Transform panel and the Properties panel show a Rotate field at 0°. A typed
+/// 30 turns the guide in one undo step into a selected guide path, whose Rotate field then shows 30°; a typed 0 there
+/// turns it back upright.
+#[test]
+fn a_selected_guide_turns_to_a_typed_angle() {
+    for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": false, "pos": 45})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        assert!(p.enabled("Rotate"), "{name}: a guide that can be edited can be turned");
+        assert_eq!(degrees(&p, "Rotate"), Some(0.0), "{name}: a ruler guide stands at 0°");
+        let depth = undo_depth(&p.app());
+        p.type_into("Rotate", "360");
+        assert_eq!(selected_guides(&p.app()), Some((None, Some(45.0))), "{name}: a whole turn leaves the selected guide in place");
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides().len(), 1, "{name}: the guide stays a ruler guide");
+        assert_eq!(undo_depth(&p.app()), depth, "{name}: a whole turn adds no undo step");
+        p.type_into("Rotate", "30");
+        assert_eq!(undo_depth(&p.app()), depth + 1, "{name}: one undo step");
+        let path = {
+            let app = p.app();
+            let st = app.session.active().unwrap();
+            assert!(st.doc.ruler_guides().is_empty() && st.selection.guides.is_empty(), "{name}: the guide is a path now");
+            let [path] = st.selection.objects[..] else { panic!("{name}: the guide path is selected") };
+            assert!(matches!(st.doc.node(path).unwrap().kind, NodeKind::Path { guide: true, .. }), "{name}: a guide path");
+            path
+        };
+        p.frame();
+        let shown = degrees(&p, "Rotate").unwrap();
+        assert!((shown - 30.0).abs() < 0.01, "{name}: the guide path's Rotate field shows the turn: {shown}");
+        p.type_into("Rotate", "0");
+        let app = p.app();
+        let st = app.session.active().unwrap();
+        let b = st.doc.node(path).unwrap().geometric_bounds().unwrap();
+        assert!(b.height().abs() < 1e-6 && b.width() > 0.0, "{name}: typing 0 turns the guide upright again: {b:?}");
+    }
+    // Transform Pattern Only leaves guides as they are, so the field is off; Transform Both turns them again.
+    let mut app = new_app();
+    app.run("guide.add", json!({"vertical": true, "pos": 60})).unwrap();
+    app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    app.run("ui.transform.patternOnly", json!({})).unwrap();
+    let mut p = panel(app);
+    assert!(p.shows("Rotate") && !p.enabled("Rotate"), "Transform Pattern Only turns no guide");
+    p.app().run("ui.transform.both", json!({})).unwrap();
+    p.frame();
+    assert!(p.enabled("Rotate"), "Transform Both turns the guides");
+}
+
+/// Two Rotate increments in one frame turn a ruler guide to the final angle in one undo step.
+#[test]
+fn a_selected_guide_uses_the_final_angle_in_one_frame() {
+    use craft::ui::contract::Role;
+    use egui::{Event, Key, Modifiers};
+    let mut app = new_app();
+    app.run("guide.add", json!({"vertical": false, "pos": 45})).unwrap();
+    app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    let mut p = panel(app);
+    p.click_role("Rotate", Role::SPIN_BUTTON);
+    let depth = undo_depth(&p.app());
+    p.frame_with(
+        [true, false, true, false]
+            .into_iter()
+            .map(|pressed| Event::Key { key: Key::ArrowUp, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE })
+            .collect(),
+    );
+    let app = p.app();
+    let st = app.session.active().unwrap();
+    assert!(st.doc.ruler_guides().is_empty() && st.selection.guides.is_empty(), "the guide is a path now");
+    let [path] = st.selection.objects[..] else { panic!("the guide path is selected") };
+    assert!(matches!(st.doc.node(path).unwrap().kind, NodeKind::Path { guide: true, .. }), "a guide path");
+    let angle = st.doc.node(path).unwrap().bbox_angle;
+    assert!((angle - 2.0).abs() < 0.01, "the guide path's box angle is 2°: {angle}");
+    assert_eq!(undo_depth(&app), depth + 1, "one undo step for both increments");
+}
+
+/// Escape in a guide Rotate field drops its typed angle and leaves another interaction's preview running.
+#[test]
+fn canceling_a_guide_rotate_edit_keeps_another_preview_running() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": true, "pos": 100})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        let depth = undo_depth(&p.app());
+        p.click_role("Rotate", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("30");
+        p.app().begin_interaction("Rotate").unwrap();
+        p.app().session.preview("guide.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        let position = selected_guides(&p.app());
+        assert_ne!(position, Some((Some(100.0), None)), "{name}: the other interaction moves the guide");
+        assert!(p.app().session.in_interaction(), "{name}: the other interaction is running");
+        p.key(Key::Escape, Modifiers::NONE);
+        assert!(p.app().session.in_interaction(), "{name}: Escape leaves the other interaction running");
+        assert_eq!(selected_guides(&p.app()), position, "{name}: Escape preserves the other preview");
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides().len(), 1, "{name}: the guide stays a ruler guide");
+        assert_eq!(undo_depth(&p.app()), depth, "{name}: Escape adds no undo step");
+        assert_eq!(degrees(&p, "Rotate"), Some(0.0), "{name}: Escape drops the typed angle");
+    }
+}
+
+/// Enter in a guide Rotate field refuses its typed angle while another interaction is previewing.
+#[test]
+fn committing_a_guide_rotate_edit_keeps_another_preview_running() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": true, "pos": 100})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        let depth = undo_depth(&p.app());
+        p.click_role("Rotate", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("30");
+        p.app().begin_interaction("Rotate").unwrap();
+        p.app().session.preview("guide.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        let position = selected_guides(&p.app());
+        assert_ne!(position, Some((Some(100.0), None)), "{name}: the other interaction moves the guide");
+        p.key(Key::Enter, Modifiers::NONE);
+        assert!(p.app().session.in_interaction(), "{name}: Enter leaves the other interaction running");
+        assert_eq!(selected_guides(&p.app()), position, "{name}: Enter preserves the other preview");
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides().len(), 1, "{name}: the guide stays a ruler guide");
+        assert_eq!(undo_depth(&p.app()), depth, "{name}: Enter adds no undo step");
+        assert_eq!(p.app().ui.status, "Finish the active edit first.", "{name}: Enter shows the refusal");
+    }
+}
+
+/// A guide Rotate edit applies only to the guides selected when the edit begins.
+#[test]
+fn a_selection_change_during_a_guide_rotate_edit_drops_the_value() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": false, "pos": 45})).unwrap();
+        app.run("guide.add", json!({"vertical": true, "pos": 100})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        let depth = undo_depth(&p.app());
+        p.click_role("Rotate", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("30");
+        p.app().run("guide.select", json!({"indexes": [1]})).unwrap();
+        p.frame();
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides().len(), 2, "{name}: neither guide becomes a path");
+        assert_eq!(undo_depth(&p.app()), depth, "{name}: the dropped value adds no undo step");
+    }
+}
+
+/// Undo and Redo drop an unfinished guide Rotate value even when the same guide is selected again.
+#[test]
+fn a_history_restore_during_a_guide_rotate_edit_drops_the_value() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": false, "pos": 45})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        let depth = undo_depth(&p.app());
+        let position = selected_guides(&p.app());
+        let guides = p.app().session.active().unwrap().selection.guides.clone();
+        let restores = p.app().session.active().unwrap().history_restores;
+        p.click_role("Rotate", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("30");
+        p.app().run("edit.undo", json!({})).unwrap();
+        p.app().run("edit.redo", json!({})).unwrap();
+        assert!(p.app().session.active().unwrap().history_restores > restores, "{name}: history restores the document");
+        assert_eq!(p.app().session.active().unwrap().selection.guides, guides, "{name}: the same guide is selected again");
+        p.frame();
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides().len(), 1, "{name}: the guide stays a ruler guide");
+        assert_eq!(selected_guides(&p.app()), position, "{name}: the guide keeps its position");
+        assert_eq!(undo_depth(&p.app()), depth, "{name}: the dropped value adds no undo step");
+        assert_eq!(degrees(&p, "Rotate"), Some(0.0), "{name}: history drops the typed angle");
+    }
+}
+
 /// #1824: with an anchor selected with Direct Selection the panel shows that anchor's position,
 /// and a new X moves it alone.
 #[test]
@@ -1592,7 +1775,9 @@ fn a_selection_change_during_a_rotate_preview_ends_its_gesture() {
         let existing_path = if case == "a and an existing guide path" {
             app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
             app.run("guide.select", json!({"indexes": [1]})).unwrap();
-            app.run("object.rotate", json!({"angle": 30})).unwrap();
+            // At another angle than the 30° typed below: the guide path's box turns with it, and a selection whose box
+            // measured the typed angle would show no change.
+            app.run("object.rotate", json!({"angle": 45})).unwrap();
             Some(app.session.active().unwrap().selection.objects[0].0)
         } else {
             None

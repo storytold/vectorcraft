@@ -358,6 +358,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("pdfImportEmbeddedFonts", "Uses a PDF's embedded glyphs for imported text when its font is missing; off, it uses the fallback font."),
     (
+        "svgImportStandardSizing",
+        "Uses 96 SVG pixels per inch. Pixel-sized and unitless artwork opens at 75% of its legacy size when neither root dimension is physical.",
+    ),
+    (
         "smoothBitmaps",
         "Smooths images unless Pixel Preview draws its own pixel raster and uses the setting below. \
          When off, image pixels have hard edges.",

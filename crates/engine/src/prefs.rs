@@ -320,6 +320,8 @@ pub struct Prefs {
     /// machine lacks is drawn in the file's own glyphs (on by default); off, it is set in the
     /// fallback font with the missing-font warning (#4568).
     pub pdf_import_embedded_fonts: bool,
+    /// File Handling › Use standard sizing when opening SVG files.
+    pub svg_import_standard_sizing: bool,
     /// File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview: smooths images
     /// (except images marked pixelated, such as envelope images made with Anti-Alias off) while Pixel Preview draws its own pixel raster (the view zoomed above one screen pixel per
     /// document pixel and the region within the largest texture side); otherwise
@@ -582,6 +584,18 @@ impl Prefs {
         out
     }
 
+    /// Supplies missing file import preferences while keeping explicit command params.
+    pub fn with_open_import_choices(&self, p: &serde_json::Value) -> serde_json::Value {
+        let mut out = self.with_pdf_font_choice(p);
+        if self.svg_import_standard_sizing && out.get("svgSizing").is_none_or(serde_json::Value::is_null) {
+            if !out.is_object() {
+                out = serde_json::json!({});
+            }
+            out["svgSizing"] = serde_json::json!("standard");
+        }
+        out
+    }
+
     /// The Hold Shortcut Delay in seconds, inside its range. A restored settings file is not
     /// checked against the range, so a value outside it is brought inside, and one that is not a
     /// number gives the default.
@@ -738,6 +752,7 @@ impl Default for Prefs {
             recent_files_count: 20,
             low_res_proxy_eps: false,
             pdf_import_embedded_fonts: true,
+            svg_import_standard_sizing: false,
             anti_aliased_bitmaps: false,
             smooth_bitmaps: true,
             update_links: s("askWhenModified"),
