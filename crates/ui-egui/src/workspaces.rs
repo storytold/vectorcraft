@@ -8,6 +8,10 @@
 //! workspace as saved. New Workspace… with the name of a user workspace saves the current layout
 //! as it.
 //!
+//! A workspace may also set its own Stroke and Type units (Workspace Options…),
+//! used in place of Preferences ▸ Units while it is current: type sizes can show in millimeters in
+//! one workspace and in points in another.
+//!
 //! Every `key` below is a workspace name (any case) or its id.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +26,7 @@ use craft::ui::pickers::SelectLook;
 use craft::ui::rails::LastUsed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vectorcraft_engine::units::{Measure, UnitOverrides};
 
 use crate::VectorcraftApp;
 use crate::layout_migration::Outcome;
@@ -73,6 +78,11 @@ pub struct WorkspaceRecord {
     /// The toolbars made with New Toolbar in this workspace (built-in workspaces: none).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub toolbars: Vec<CustomToolbar>,
+    /// The Stroke and Type units used in place of Preferences ▸ Units while the
+    /// workspace is current (Workspace Options…; built-in workspaces, and workspaces saved without
+    /// this field: none, so every unit follows Preferences).
+    #[serde(skip_serializing_if = "UnitOverrides::is_empty")]
+    pub units: UnitOverrides,
 }
 
 impl Default for WorkspaceRecord {
@@ -94,6 +104,7 @@ impl Default for WorkspaceRecord {
             open_panel: None,
             tools_last_used: LastUsed::default(),
             toolbars: Vec::new(),
+            units: UnitOverrides::default(),
         }
     }
 }
@@ -247,7 +258,6 @@ pub fn builtins() -> Vec<Builtin> {
         w(ESSENTIALS, &[], &|_| {}),
         w("Essentials Classic", &["color"], &|x| {
             x.control_bar = true;
-            x.rulers = true;
             x.toolbar_advanced = true;
             x.task_bar = false;
             x.open_panel = Some("color".into());
@@ -403,10 +413,17 @@ pub fn record(ui: &UiState) -> WorkspaceRecord {
         open_panel: ui.open_panel.clone(),
         tools_last_used: ui.tools_last_used.clone(),
         toolbars: ui.custom_toolbars.clone(),
+        units: ui.workspace_units,
     }
 }
 
-/// Apply a record's flags (brightness, prefs, shortcuts and the panel layout untouched).
+/// Hand the session the current workspace's units ([`UiState::workspace_units`]), which it uses in
+/// place of Preferences ▸ Units. Run after each change of workspace and once per frame.
+pub fn sync_units(app: &mut VectorcraftApp) {
+    app.session.unit_overrides = app.ui.workspace_units;
+}
+
+/// Apply a record's flags and units (brightness, prefs, shortcuts and the panel layout untouched).
 fn apply_record(ui: &mut UiState, w: &WorkspaceRecord) {
     ui.control_bar = w.control_bar;
     ui.control_bar_bottom = w.control_bar_bottom;
@@ -429,6 +446,7 @@ fn apply_record(ui: &mut UiState, w: &WorkspaceRecord) {
     ui.open_panel = w.open_panel.clone();
     ui.tools_last_used = w.tools_last_used.clone();
     ui.custom_toolbars = w.toolbars.clone();
+    ui.workspace_units = w.units;
     crate::custom_toolbars::sanitize(&mut ui.custom_toolbars);
     // The drawer edits a toolbar of the workspace left: it closes.
     if ui.drawer_toolbar.take().is_some() {
@@ -462,10 +480,14 @@ pub fn switch(app: &mut VectorcraftApp, key: &str) -> Result<String, String> {
     ui.workspaces.remember(&current, left);
     // Keeps the live layout under the old id and replaces it with the target's.
     ui.workspaces.set.select(&id, Arc::make_mut(&mut ui.dock_workspace)).map_err(|e| refusal(e, key))?;
+    if id != current {
+        ui.workspace_transition = Arc::new(());
+    }
     let w = ui.workspaces.edited.get(&id).cloned().unwrap_or_else(|| saved_record(&ui.workspaces, &id));
     apply_record(ui, &w);
     crate::panel_docking::reconcile(&mut ui.dock_workspace);
     close_stale_flyout(ui);
+    sync_units(app);
     crate::panel_docking::show_panels(app);
     Ok(name)
 }
@@ -492,23 +514,59 @@ pub fn reset(app: &mut VectorcraftApp) -> String {
     ui.custom_toolbars = toolbars;
     crate::panel_docking::reconcile(&mut ui.dock_workspace);
     close_stale_flyout(ui);
+    sync_units(app);
     crate::panel_docking::show_panels(app);
     current_name(&app.ui).to_string()
 }
 
-/// Keep the toolbars made with New Toolbar in the current workspace's changes, and nothing else of
-/// its layout that its changes do not already hold.
-fn keep_toolbars(ui: &mut UiState) {
+/// Set the current workspace's units from `p` (`stroke`, `type`: a unit name, or null to follow
+/// Preferences ▸ Units; a key left out keeps its unit). A user workspace also saves
+/// them, so Reset keeps them; in a built-in workspace they are a change that Reset drops. An
+/// unknown key, a value that is not a string or null, or a unit the preference does not offer is
+/// an error, and nothing changes.
+pub fn set_units(app: &mut VectorcraftApp, p: &Value) -> Result<UnitOverrides, String> {
+    let Some(fields) = p.as_object() else { return Err("params must be an object".into()) };
+    let mut units = app.ui.workspace_units;
+    for (key, value) in fields {
+        let m = match key.as_str() {
+            "stroke" => Measure::Stroke,
+            "type" => Measure::Type,
+            _ => return Err(format!("unknown key `{key}` (one of stroke, type)")),
+        };
+        let name = match value {
+            Value::Null => None,
+            Value::String(s) => Some(s.as_str()),
+            _ => return Err(format!("`{key}` must be a unit name or null")),
+        };
+        units.set(m, name).map_err(|e| format!("`{key}`: {e}"))?;
+    }
+    if units == app.ui.workspace_units {
+        return Ok(units);
+    }
+    app.ui.workspace_units = units;
+    let id = app.ui.workspaces.set.current.clone();
+    if let Some(saved) = app.ui.workspaces.records.get_mut(&id) {
+        saved.units = units;
+    }
+    sync_units(app);
+    Ok(units)
+}
+
+/// Keep the toolbars made with New Toolbar and the live units in the current workspace's changes,
+/// and nothing else that its changes do not already hold.
+fn keep_toolbars_and_units(ui: &mut UiState) {
     let id = ui.workspaces.set.current.clone();
     let toolbars = ui.custom_toolbars.clone();
+    let units = ui.workspace_units;
     let w = &mut ui.workspaces;
     if let Some(left) = w.edited.get_mut(&id) {
         left.toolbars = toolbars;
+        left.units = units;
         return;
     }
     let saved = saved_record(w, &id);
-    if saved.toolbars != toolbars {
-        w.remember(&id, WorkspaceRecord { toolbars, ..saved });
+    if saved.toolbars != toolbars || saved.units != units {
+        w.remember(&id, WorkspaceRecord { toolbars, units, ..saved });
     }
 }
 
@@ -516,14 +574,18 @@ fn keep_toolbars(ui: &mut UiState) {
 pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
     let (name, existing) =
         ui.workspaces.set.check_name(name).map(|(n, e)| (n.to_owned(), e.map(str::to_owned))).map_err(|e| refusal(e, name.trim()))?;
-    // The workspace left keeps the toolbars made in it, which the one saved starts with a copy of.
+    // The workspace left keeps its toolbars and units, which the one saved starts with a copy of.
     if existing.as_deref() != Some(ui.workspaces.set.current.as_str()) {
-        keep_toolbars(ui);
+        keep_toolbars_and_units(ui);
     }
     let record = record(ui);
     let chrome = chrome_of(&record);
     let layout = DockWorkspace::clone(&ui.dock_workspace);
+    let previous = ui.workspaces.set.current.clone();
     let id = ui.workspaces.set.save(&name, layout, chrome, WorkspaceKeeps::NONE).map_err(|e| refusal(e, &name))?;
+    if id != previous {
+        ui.workspace_transition = Arc::new(());
+    }
     ui.workspaces.forget(&id);
     ui.workspaces.records.insert(id, record);
     Ok(())
@@ -570,6 +632,7 @@ pub fn menu_items(saved: &[String]) -> Vec<crate::menus::Node> {
     v.push(c("Reset Essentials", "window.workspace.reset"));
     v.push(c("New Workspace…", "window.workspace.new"));
     v.push(c("Manage Workspaces…", "window.workspace.manage"));
+    v.push(c("Workspace Options…", "window.workspace.options"));
     v
 }
 
@@ -703,9 +766,18 @@ pub fn run_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resu
             open_manage(app);
             Ok(Value::Null)
         }
+        "window.workspace.options" => {
+            crate::dialogs::workspace_options::open(app).map(|_| json!({ "dialog": crate::dialogs::workspace_options::KIND }))
+        }
+        "window.workspace.setUnits" => set_units(app, p).map(|units| json!({"workspace": current_name(&app.ui), "units": units})),
         "window.workspace.delete" => delete(&mut app.ui, &s("name").unwrap_or_default()).map(|_| Value::Null),
         "window.workspace.rename" => rename(&mut app.ui, &s("name").unwrap_or_default(), &s("to").unwrap_or_default()).map(|_| Value::Null),
-        "window.workspace.list" => Ok(json!({"current": current_name(&app.ui), "workspaces": names(&app.ui), "custom": listed(&app.ui)})),
+        "window.workspace.list" => Ok(json!({
+            "current": current_name(&app.ui),
+            "units": app.ui.workspace_units,
+            "workspaces": names(&app.ui),
+            "custom": listed(&app.ui),
+        })),
         _ => return None,
     };
     Some(r)
@@ -738,14 +810,37 @@ mod tests {
         let mut app = app();
         app.ui.brightness = crate::theme::Brightness::Light;
         switch(&mut app, "Essentials Classic").unwrap();
-        assert!(app.ui.control_bar && app.ui.view.rulers && app.ui.toolbar_advanced);
+        assert!(app.ui.control_bar && app.ui.toolbar_advanced);
         assert!(front(&app.ui, "color"));
         assert_eq!(app.ui.open_panel.as_deref(), Some("color"));
         assert_eq!(current_name(&app.ui), "Essentials Classic");
         switch(&mut app, "essentials").unwrap();
-        assert!(!app.ui.control_bar && !app.ui.view.rulers);
+        assert!(!app.ui.control_bar && !app.ui.view.rulers && !app.ui.toolbar_advanced);
         assert_eq!(app.ui.open_panel, None);
         assert_eq!(app.ui.brightness, crate::theme::Brightness::Light);
+    }
+
+    /// Switching from another workspace to Essentials Classic hides the rulers when Essentials Classic has no
+    /// remembered state.
+    /// The test switches from Layout, which shows them, so the change is visible. Rulers turned on
+    /// in Essentials Classic stay on when it is left and switched back to. Reset hides them again
+    /// and forgets how it was left.
+    #[test]
+    fn essentials_classic_hides_the_rulers_when_first_switched_to_and_reset() {
+        let mut app = app();
+        switch(&mut app, "Layout").unwrap();
+        assert!(app.ui.view.rulers, "Layout shows the rulers");
+        switch(&mut app, "Essentials Classic").unwrap();
+        assert!(!app.ui.view.rulers, "a fresh Essentials Classic hides the rulers");
+        app.ui.view.rulers = true;
+        switch(&mut app, ESSENTIALS).unwrap();
+        assert!(!app.ui.view.rulers, "Essentials hides the rulers");
+        switch(&mut app, "Essentials Classic").unwrap();
+        assert!(app.ui.view.rulers, "Essentials Classic comes back with the rulers it was left with");
+        reset(&mut app);
+        assert_eq!(current_name(&app.ui), "Essentials Classic");
+        assert!(!app.ui.view.rulers, "Reset Essentials Classic hides the rulers again");
+        assert!(!app.ui.workspaces.edited.contains_key(&id_of(&app.ui, "Essentials Classic")), "Reset forgets how it was left");
     }
 
     /// A built-in workspace shows the panel it is for, from its collapsed column too: the second
@@ -1062,5 +1157,227 @@ mod tests {
         prefs["workspaces"]["records"][id.as_str()]["taskBarHiddenActions"] = json!("fill");
         let read: UiState = serde_json::from_value(prefs).unwrap();
         assert!(read.workspaces.records[&id].task_bar_hidden_actions.is_empty(), "a value that is not a list shows every action");
+    }
+
+    fn units(app: &VectorcraftApp) -> UnitOverrides {
+        app.ui.workspace_units
+    }
+
+    fn mm_type() -> UnitOverrides {
+        UnitOverrides { type_size: Some(vectorcraft_doc::Unit::Millimeters), ..UnitOverrides::default() }
+    }
+
+    /// A user workspace saves its units: switching away follows Preferences again, switching back
+    /// and Reset bring them back, New Workspace starts with a copy, and they are kept in the
+    /// preferences' JSON. A workspace saved without them follows Preferences.
+    #[test]
+    fn a_saved_workspace_keeps_its_units_through_switch_reset_and_a_reload() {
+        let mut app = app();
+        save_as(&mut app.ui, "Metric").unwrap();
+        set_units(&mut app, &json!({"type": "millimeters"})).unwrap();
+        assert_eq!(app.session.type_unit(), vectorcraft_doc::Unit::Millimeters);
+        switch(&mut app, ESSENTIALS).unwrap();
+        assert!(units(&app).is_empty() && app.session.unit_overrides.is_empty(), "Essentials follows Preferences");
+        assert_eq!(app.session.type_unit(), vectorcraft_doc::Unit::Points);
+        switch(&mut app, "Metric").unwrap();
+        assert_eq!(app.session.unit_overrides, mm_type());
+        reset(&mut app);
+        assert_eq!(units(&app), mm_type(), "Reset keeps the units a user workspace saved");
+        save_as(&mut app.ui, "Metric copy").unwrap();
+        assert_eq!(app.ui.workspaces.records[&id_of(&app.ui, "Metric copy")].units, mm_type(), "New Workspace starts with a copy");
+        let id = id_of(&app.ui, "Metric");
+        let json = serde_json::to_value(&app.ui).unwrap();
+        assert_eq!(json["workspaces"]["records"][id.as_str()]["units"], json!({"type": "millimeters"}));
+        let back: UiState = serde_json::from_value(json).unwrap();
+        assert_eq!(back.workspaces.records[&id].units, mm_type());
+        let mut old = serde_json::to_value(&back.workspaces.records[&id]).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("units").is_some());
+        let old: WorkspaceRecord = serde_json::from_value(old).unwrap();
+        assert!(old.units.is_empty(), "a workspace saved without units follows Preferences");
+    }
+
+    /// New Workspace copies the units and leaves them with the workspace it was made from.
+    #[test]
+    fn new_workspace_leaves_the_units_with_the_workspace_it_was_made_from() {
+        let mut app = app();
+        set_units(&mut app, &json!({"type": "millimeters"})).unwrap();
+        save_as(&mut app.ui, "Copy").unwrap();
+        switch(&mut app, ESSENTIALS).unwrap();
+        assert_eq!(app.ui.workspace_units, mm_type());
+        assert_eq!(app.session.unit_overrides, mm_type());
+        switch(&mut app, "Copy").unwrap();
+        assert_eq!(app.ui.workspace_units, mm_type());
+        assert_eq!(app.session.unit_overrides, mm_type());
+    }
+
+    /// Units set in a built-in workspace are a change to it: kept across a switch away and back,
+    /// dropped by Reset, which leaves the built-in's (none).
+    #[test]
+    fn reset_drops_units_set_in_a_built_in_workspace() {
+        let mut app = app();
+        switch(&mut app, "Typography").unwrap();
+        set_units(&mut app, &json!({"type": "millimeters", "stroke": "Inches"})).unwrap();
+        assert!(app.ui.workspaces.records.is_empty(), "a built-in saves nothing");
+        switch(&mut app, ESSENTIALS).unwrap();
+        switch(&mut app, "Typography").unwrap();
+        assert_eq!(units(&app).stroke, Some(vectorcraft_doc::Unit::Inches), "as it was left");
+        reset(&mut app);
+        assert!(units(&app).is_empty() && app.session.unit_overrides.is_empty(), "{:?}", units(&app));
+    }
+
+    /// Null follows Preferences again, a key left out keeps its unit, and a bad request changes
+    /// nothing, even when an earlier key in it was good.
+    #[test]
+    fn set_units_refuses_bad_requests_and_changes_nothing() {
+        let mut app = app();
+        set_units(&mut app, &json!({"type": "millimeters", "stroke": "picas"})).unwrap();
+        let before = units(&app);
+        for bad in [
+            json!({"stroke": "inches", "general": "points"}),
+            json!({"stroke": "inches", "asianType": "q"}),
+            json!({"stroke": "inches", "type": "q"}),
+            json!({"stroke": "furlongs"}),
+            json!({"stroke": 3}),
+            json!([]),
+        ] {
+            assert!(set_units(&mut app, &bad).is_err(), "{bad}");
+            assert_eq!((units(&app), app.session.unit_overrides), (before, before), "{bad}");
+        }
+        set_units(&mut app, &json!({"type": null})).unwrap();
+        assert_eq!(units(&app).type_size, None);
+        assert_eq!(units(&app).stroke, Some(vectorcraft_doc::Unit::Picas), "a key left out keeps its unit");
+        let listed = app.run("window.workspace.list", json!({})).unwrap();
+        assert_eq!(listed["units"], json!({"stroke": "picas"}));
+    }
+
+    /// Workspace Options shows the current units, and OK sets the ones picked; Follow Preferences
+    /// clears one.
+    #[test]
+    fn workspace_options_shows_and_sets_the_current_workspaces_units() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        let mut app = app();
+        set_units(&mut app, &json!({"stroke": "picas"})).unwrap();
+        let mut panel = Panel::new(app, dialogs);
+        panel.app().run("window.workspace.options", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(panel.value_role("Stroke", Role::COMBO_BOX).as_deref(), Some("Picas"));
+        assert_eq!(panel.value_role("Type", Role::COMBO_BOX).as_deref(), Some("Follow Preferences"));
+        panel.click_role("Type", Role::COMBO_BOX);
+        panel.click("Millimeters");
+        panel.click_role("Stroke", Role::COMBO_BOX);
+        panel.click("Follow Preferences");
+        panel.click("OK");
+        assert_eq!(units(&panel.app()), mm_type());
+    }
+
+    /// OK in Workspace Options sets nothing once another workspace has become current, and the
+    /// dialog stays open; without a window the command is an error.
+    #[test]
+    fn workspace_options_does_not_set_another_workspaces_units() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        assert!(app().run("window.workspace.options", json!({})).is_err(), "no window");
+        let mut panel = Panel::new(app(), dialogs);
+        panel.app().run("window.workspace.options", json!({})).unwrap();
+        panel.frame();
+        panel.click_role("Type", Role::COMBO_BOX);
+        panel.click("Millimeters");
+        panel.app().run("window.workspace", json!({"name": "Painting"})).unwrap();
+        panel.frame();
+        panel.click("OK");
+        assert!(units(&panel.app()).is_empty(), "{:?}", units(&panel.app()));
+        assert!(panel.value_role("Type", Role::COMBO_BOX).is_some(), "the dialog stays open");
+        panel.app().run("window.workspace", json!({"name": ESSENTIALS})).unwrap();
+        assert!(units(&panel.app()).is_empty(), "Essentials was not changed either");
+    }
+
+    /// OK sets only changed rows, preserving units updated by automation while the dialog is open.
+    #[test]
+    fn workspace_options_sets_only_the_rows_changed() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        let mut panel = Panel::new(app(), dialogs);
+        panel.app().run("window.workspace.options", json!({})).unwrap();
+        panel.frame();
+        panel.click_role("Type", Role::COMBO_BOX);
+        panel.click("Millimeters");
+        panel.app().run("window.workspace.setUnits", json!({"stroke": "inches"})).unwrap();
+        panel.frame();
+        panel.click("OK");
+        assert_eq!(
+            units(&panel.app()),
+            UnitOverrides { stroke: Some(vectorcraft_doc::Unit::Inches), type_size: Some(vectorcraft_doc::Unit::Millimeters) }
+        );
+    }
+
+    /// Switching away and back before the next frame cannot revive an old opening, including
+    /// when New Workspace made the other workspace current. Canceling and reopening starts fresh.
+    #[test]
+    fn workspace_options_stays_invalid_after_returning_to_its_workspace() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        for (command, name) in [("window.workspace", "Painting"), ("window.workspace.new", "Copy")] {
+            let mut app = app();
+            save_as(&mut app.ui, "Custom").unwrap();
+            let mut panel = Panel::new(app, dialogs);
+            panel.app().run("window.workspace.options", json!({})).unwrap();
+            panel.frame();
+            panel.click_role("Type", Role::COMBO_BOX);
+            panel.click("Millimeters");
+            panel.app().run(command, json!({"name": name})).unwrap();
+            panel.app().run(command, json!({"name": "Custom"})).unwrap();
+            panel.click("OK");
+            assert!(units(&panel.app()).is_empty(), "{command} must invalidate the old opening");
+            assert!(panel.value_role("Type", Role::COMBO_BOX).is_some(), "the refused dialog stays open");
+            panel.click("Cancel");
+            panel.app().run("window.workspace.options", json!({})).unwrap();
+            panel.frame();
+            panel.click_role("Type", Role::COMBO_BOX);
+            panel.click("Millimeters");
+            panel.click("OK");
+            assert_eq!(units(&panel.app()), mm_type(), "a fresh opening can be confirmed");
+        }
+    }
+
+    /// Failed transitions and selecting or saving the current workspace leave the opening valid.
+    #[test]
+    fn workspace_options_accepts_without_a_successful_transition() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        let mut app = app();
+        save_as(&mut app.ui, "Custom").unwrap();
+        let mut panel = Panel::new(app, dialogs);
+        panel.app().run("window.workspace.options", json!({})).unwrap();
+        panel.frame();
+        panel.click_role("Type", Role::COMBO_BOX);
+        panel.click("Millimeters");
+        assert!(panel.app().run("window.workspace", json!({"name": "Missing"})).is_err());
+        assert!(panel.app().run("window.workspace.new", json!({"name": ""})).is_err());
+        panel.app().run("window.workspace", json!({"name": "Custom"})).unwrap();
+        panel.app().run("window.workspace.new", json!({"name": "Custom"})).unwrap();
+        panel.click("OK");
+        assert_eq!(units(&panel.app()), mm_type());
+        let closed = panel.app().dialogs().unwrap().with(|host| host.open_serial(dialog_id(crate::dialogs::workspace_options::KIND)).is_none());
+        assert!(closed, "the accepted dialog closes");
+    }
+
+    /// Reloading preferences cannot revive a dialog invalidated by a workspace round trip.
+    #[test]
+    fn workspace_options_stays_invalid_after_interface_state_is_reloaded() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        let mut panel = Panel::new(app(), dialogs);
+        panel.app().run("window.workspace.options", json!({})).unwrap();
+        panel.frame();
+        panel.click_role("Type", Role::COMBO_BOX);
+        panel.click("Millimeters");
+        panel.app().run("window.workspace", json!({"name": "Painting"})).unwrap();
+        panel.app().run("window.workspace", json!({"name": ESSENTIALS})).unwrap();
+        let saved = serde_json::to_value(&panel.app().ui).unwrap();
+        panel.app().ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
+        panel.click("OK");
+        assert!(units(&panel.app()).is_empty(), "reloading must not validate the old opening");
+        assert!(panel.value_role("Type", Role::COMBO_BOX).is_some(), "the refused dialog stays open");
     }
 }

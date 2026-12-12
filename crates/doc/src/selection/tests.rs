@@ -132,6 +132,16 @@ fn expand_to_selects_a_member_in_place_of_its_selected_group() {
         assert!(!s.expand_to(&d, target), "{target:?}");
         assert_eq!(s, before);
     }
+    // Several at once: each selected group gives way to its own objects, in its own place, and an
+    // object inside nothing selected or a Shaper Group's original shape is left alone.
+    let mut several = Selection::default();
+    several.set([k, x, g, shaper]);
+    assert!(several.expand_to_each(&d, [b, e, x, shown, o1]));
+    assert_eq!(several.objects, [shown, last, x, e, dd, b, c, shaper]);
+    let before = several.clone();
+    assert!(!several.expand_to_each(&d, [b, x, o1]));
+    assert!(!several.expand_to_each(&d, []));
+    assert_eq!(several, before);
 }
 
 /// A selection with every field set: objects 1 to 6 with 3 listed twice, anchors, segments, a key,
