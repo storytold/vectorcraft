@@ -3054,6 +3054,32 @@ fn the_control_bar_leaves_members_out_in_its_priority_order() {
     left_first(&mut bar, "a rectangle", x, "Opacity:");
 }
 
+/// At every width the Control bar shows a shape tool's number fields on its one line, each label beside its box, or
+/// leaves them out: none wraps onto a second line that the bar cuts off.
+#[test]
+fn the_shape_fields_stay_on_the_control_bar_s_one_line() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let mut bar = control_shown(app);
+    let mut wrapped = Vec::new();
+    for (tool, caption) in
+        [("polygon", "Random"), ("star", "Random"), ("spiral", "Inner Radius"), ("rectangle", "End"), ("ellipse", "End"), ("box3d", "Angle")]
+    {
+        bar.app().select_tool(tool);
+        for width in (400..=2000).step_by(8) {
+            bar.room(egui::vec2(width as f32, 300.0)).settle();
+            let texts = bar.texts();
+            let Some(line) = texts.first().map(|text| text.bounds.center().y) else { continue };
+            // A second line would lie at least half a control below the first.
+            let off = texts.iter().filter(|text| (text.bounds.center().y - line).abs() > 4.0);
+            wrapped.extend(off.map(|text| format!("{tool} at {width}: {:?} at {:?}, the line at {line}", text.text, text.bounds)));
+        }
+        assert!(bar.find(caption).is_some(), "a wide bar shows {caption} with the {tool} tool: {:?}", bar.names());
+    }
+    assert!(wrapped.is_empty(), "{wrapped:#?}");
+}
+
 /// With one stroked path selected, the X, Y, W and H fields leave the Control bar after the path's width profile,
 /// Recolor Artwork and Opacity: every width that shows one of those shows the fields too.
 #[test]
