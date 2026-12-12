@@ -998,6 +998,7 @@ impl LibraryKind for GraphicStyleLibraries {
     /// Styles need room to show their effects.
     const VIEW: super::swatches::View = super::swatches::View::LargeThumb;
     type Lib = LibStyles;
+    type Items = Vec<LibStyle>;
     type Item = LibStyle;
     type Thumbs = ThumbLook;
 
@@ -1018,7 +1019,10 @@ impl LibraryKind for GraphicStyleLibraries {
         Arc::ptr_eq(a, b)
     }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibStyle>> {
-        lib.iter().map(|s| Row { name: &s.style().name, item: Some(s) }).collect()
+        lib.iter().enumerate().map(|(index, s)| Row { name: &s.style().name, item: Some((s, library_panel::ItemIndex::Flat(index))) }).collect()
+    }
+    fn item_at(items: &Self::Items, index: library_panel::ItemIndex) -> Option<&Self::Item> {
+        index.in_flat(items)
     }
     /// A built-in library's style in the UI language; a User Defined or loaded library's style as
     /// it is named.
@@ -1033,7 +1037,7 @@ impl LibraryKind for GraphicStyleLibraries {
         row.search_name = Some(name);
         row
     }
-    fn thumbs(app: &VectorcraftApp, _: &LibStyles) -> ThumbLook {
+    fn thumbs(app: &VectorcraftApp, _: &LibStyles, _: &[library_panel::ItemIndex]) -> ThumbLook {
         ThumbLook::of(app, app.ui.graphic_styles_panel.preview)
     }
     /// The style on the Graphic Styles panel's preview shape.

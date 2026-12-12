@@ -108,13 +108,13 @@ fn assert_written(what: &str, d: &Document) {
 
 #[test]
 fn raster_pass_keeps_layers_and_a_previously_generated_image() {
-    use crate::cmd::rasterfx::effect_image;
+    use crate::cmd::rasterfx::{Holds, effect_image};
 
     let mut d = Document::new(200.0, 200.0);
     let art = rect(&mut d, Rect::new(40.0, 40.0, 80.0, 80.0), Color::rgb(1.0, 0.0, 0.0));
     let original_layer = Arc::clone(&d.layers[0]);
-    let first = effect_image(&mut d, &art, None, 1.0).unwrap();
-    let second = effect_image(&mut d, &first, None, 1.0).unwrap();
+    let first = effect_image(&mut d, &art, Holds::Everything, 1.0, Default::default()).unwrap();
+    let second = effect_image(&mut d, &first, Holds::Everything, 1.0, Default::default()).unwrap();
 
     assert_eq!(d.layers.len(), 1);
     assert!(Arc::ptr_eq(&d.layers[0], &original_layer));
@@ -421,4 +421,20 @@ fn pdf_resolution_cap_stays_quiet_when_small_effect_meets_requested_ppi() {
 
     assert!(String::from_utf8_lossy(&r.bytes).contains("/Subtype/Image"));
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+/// Checks that PDF export preserves the shadow on a group fill below its members.
+#[test]
+fn a_groups_fill_below_its_members_keeps_its_shadow_in_pdf() {
+    let mut d = Document::new(100.0, 100.0);
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let a = rect(&mut d, Rect::new(20.0, 20.0, 40.0, 40.0), red);
+    let b = rect(&mut d, Rect::new(50.0, 50.0, 70.0, 70.0), red);
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(a), Arc::new(b)]);
+    g.appearance = Appearance::basic(Paint::solid(Color::rgb(0.2, 0.4, 0.9)), Paint::None, 0.0).into();
+    g.appearance.set_contents_at(1);
+    g.appearance.effects_mut(Some(0)).unwrap().push(shadow());
+    add(&mut d, g);
+
+    assert_written("a group's fill below its members", &d);
 }
