@@ -1818,6 +1818,242 @@ fn every_number_and_length_field_is_named() {
     }
 }
 
+/// What the driver-options service was sent: (printer, driver options).
+type OptionJobs = Rc<RefCell<Vec<(Option<String>, Vec<(String, String)>)>>>;
+
+/// A print service whose printers have driver options, as a CUPS printer's PPD gives them: Office has a paper
+/// tray and a media type, Proofer (the default) only a media type with other choices.
+struct DriverOptions {
+    jobs: OptionJobs,
+    default_proofer: bool,
+    pending: Rc<Cell<bool>>,
+}
+
+impl PrintService for DriverOptions {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Office"), Printer::new("Proofer").is_default(self.default_proofer)]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        self.jobs.borrow_mut().push((job.printer.map(str::to_string), job.options.to_vec()));
+        Ok(format!("Sent to {}", job.printer.unwrap_or("the default printer")))
+    }
+
+    fn printer_options(&mut self, printer: &str) -> Vec<crate::print::PrinterOption> {
+        let option = |key: &str, label: &str, choices: &[(&str, &str)]| crate::print::PrinterOption {
+            key: key.into(),
+            label: label.into(),
+            group: "General".into(),
+            choices: choices.iter().map(|(c, l)| (c.to_string(), l.to_string())).collect(),
+            default: choices[0].0.into(),
+        };
+        match printer {
+            "Office" => vec![
+                option("InputSlot", "Paper Source", &[("Tray1", "Tray 1"), ("Tray2", "Tray 2")]),
+                option("MediaType", "Media Type", &[("Plain", "Plain Paper"), ("Glossy", "Glossy Paper")]),
+            ],
+            "Proofer" => vec![option("MediaType", "Media Type", &[("Plain", "Plain Paper"), ("Matte", "Matte Paper")])],
+            _ => vec![],
+        }
+    }
+
+    fn poll_printer_options(&mut self, printer: &str, _fresh: bool) -> crate::print::PrinterLookup<Vec<crate::print::PrinterOption>> {
+        if self.pending.get() { crate::print::PrinterLookup::Pending } else { crate::print::PrinterLookup::Ready(self.printer_options(printer)) }
+    }
+}
+
+/// An app with one artboard and a rectangle, printing through [`DriverOptions`].
+fn driver_app() -> (VectorcraftApp, OptionJobs) {
+    let jobs = OptionJobs::default();
+    let service = DriverOptions { jobs: jobs.clone(), default_proofer: true, pending: Rc::default() };
+    let services = Services { print: Some(Box::new(service)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    (app, jobs)
+}
+
+#[test]
+fn driver_options_do_not_select_an_arbitrary_printer_if_the_default_is_missing() {
+    let (mut app, jobs) = driver_app();
+    app.services.print = Some(Box::new(DriverOptions { jobs: jobs.clone(), default_proofer: false, pending: Rc::default() }));
+    let listed = app.run("print.printerOptions", json!({})).unwrap();
+    assert_eq!(listed["printer"], Value::Null);
+    let err = app.run("file.print", json!({"printerOptions": {"MediaType": "Glossy"}})).unwrap_err();
+    assert!(err.contains("Choose a printer"), "{err}");
+    assert!(jobs.borrow().is_empty(), "no job goes to the first listed queue");
+    let receipt = app.run("file.print", json!({"printerOptions": {"MediaType": ""}})).unwrap();
+    assert_eq!(receipt["printer"], Value::Null);
+    assert_eq!(&*jobs.borrow(), &[(None, vec![])]);
+}
+
+#[test]
+fn a_pending_options_lookup_never_displays_another_printers_choices() {
+    let (mut app, jobs) = driver_app();
+    let pending = Rc::new(Cell::new(false));
+    app.services.print = Some(Box::new(DriverOptions { jobs, default_proofer: true, pending: pending.clone() }));
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Proofer"));
+    assert!(printer_option_names(&mut app).iter().any(|name| name == "Media Type"));
+    pending.set(true);
+    set(&mut app, "printer", json!("Office"));
+    let names = printer_option_names(&mut app);
+    assert!(names.iter().any(|name| name == "Reading printer options…"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "Media Type"), "{names:?}");
+    pending.set(false);
+    let names = printer_option_names(&mut app);
+    assert!(names.iter().any(|name| name == "Paper Source"), "{names:?}");
+}
+
+/// The names in the accessibility tree of a frame of the Printer Options section.
+fn printer_option_names(app: &mut VectorcraftApp) -> Vec<String> {
+    set(app, "section", json!("Printer Options"));
+    pump(app);
+    pump(app);
+    let ctx = ctx(app);
+    let out = crate::testing::app_frame(app, &ctx, Default::default());
+    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+    nodes.iter().filter_map(|(_, n)| n.label().map(str::to_string)).collect()
+}
+
+#[test]
+fn the_printer_options_section_lists_the_chosen_printers_options_and_prints_with_the_choice() {
+    let (mut app, jobs) = driver_app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    let names = printer_option_names(&mut app);
+    assert!(names.iter().any(|n| n == "Media Type"), "Proofer's media type in {names:?}");
+    assert!(!names.iter().any(|n| n == "Paper Source"), "Proofer has no tray: {names:?}");
+    // Another printer lists its own options.
+    set(&mut app, "printer", json!("Office"));
+    let names = printer_option_names(&mut app);
+    assert!(names.iter().any(|n| n == "Paper Source"), "Office's tray in {names:?}");
+    // The user picks Tray 2 in the list, as a click on the select and then on the choice does.
+    press_control(&mut app, json!({"name": "Paper Source", "role": "ComboBox"}));
+    press(&mut app, "Tray 2");
+    assert_eq!(fields(&app)["printerOptions"]["InputSlot"], "Tray2", "{}", fields(&app));
+    // The other option stays on the printer's own choice.
+    assert!(fields(&app)["printerOptions"].get("MediaType").is_none(), "{}", fields(&app)["printerOptions"]);
+    // Printer Default leaves the tray to the printer again, and Tray 2 is picked back.
+    press_control(&mut app, json!({"name": "Paper Source", "role": "ComboBox"}));
+    press(&mut app, "Printer Default");
+    assert_eq!(fields(&app)["printerOptions"]["InputSlot"], "", "{}", fields(&app));
+    press_control(&mut app, json!({"name": "Paper Source", "role": "ComboBox"}));
+    press(&mut app, "Tray 2");
+    confirm(&mut app);
+    assert!(!is_open(&app), "Print closes the dialog: {}", app.ui.status);
+    let sent = jobs.borrow()[0].clone();
+    assert_eq!(sent.0.as_deref(), Some("Office"));
+    assert!(sent.1.contains(&("InputSlot".to_string(), "Tray2".to_string())), "{:?}", sent.1);
+    // The choice is kept with the document's print settings, and the next Print starts from it.
+    let saved = app.session.active().unwrap().doc.print_setup.clone().unwrap();
+    assert_eq!(saved["printerOptions"]["InputSlot"], "Tray2");
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    assert_eq!(fields(&app)["printerOptions"]["InputSlot"], "Tray2");
+}
+
+#[test]
+fn a_choice_the_new_printer_lacks_is_taken_back_and_one_it_does_not_offer_is_kept() {
+    let (mut app, jobs) = driver_app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Office"));
+    pump(&mut app);
+    set(&mut app, "printerOptions", json!({"InputSlot": "Tray2", "MediaType": "Glossy"}));
+    // Proofer has no Glossy paper and no tray.
+    set(&mut app, "printer", json!("Proofer"));
+    pump(&mut app);
+    pump(&mut app);
+    assert_eq!(fields(&app)["printerOptions"], json!({"InputSlot": "Tray2"}));
+    // A preset chosen for the same printer is checked the same way: Proofer has no Glossy paper.
+    app.run("print.presets.save", json!({"name": "Shiny", "settings": {"printerOptions": {"MediaType": "Glossy"}}})).unwrap();
+    pump(&mut app);
+    set(&mut app, "preset", json!("Shiny"));
+    pump(&mut app);
+    pump(&mut app);
+    assert!(fields(&app)["printerOptions"].get("MediaType").is_none(), "{}", fields(&app)["printerOptions"]);
+    confirm(&mut app);
+    assert_eq!(jobs.borrow()[0].1, [], "Proofer gets no paper it doesn't have");
+}
+
+#[test]
+fn a_saved_choice_the_printer_lacks_does_not_come_back_with_the_saved_settings() {
+    let (mut app, jobs) = driver_app();
+    app.run("print.setup", json!({"settings": {"printerOptions": {"MediaType": "Glossy"}}})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    // Proofer has no Glossy paper: the dialog takes it back, and Print sends no media type.
+    set(&mut app, "printer", json!("Proofer"));
+    pump(&mut app);
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(!is_open(&app), "Print closes the dialog: {}", app.ui.status);
+    assert_eq!(jobs.borrow()[0].1, [], "Proofer gets no paper it doesn't have");
+    let saved = app.session.active().unwrap().doc.print_setup.clone().unwrap();
+    assert_ne!(saved["printerOptions"]["MediaType"], "Glossy", "{saved}");
+    // Options set from outside are keyword → choice.
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    for value in [json!("invalid"), json!({"MediaType": 2})] {
+        assert!(try_set(&mut app, "printerOptions", value.clone()).is_err(), "{value}");
+    }
+    set(&mut app, "printerOptions", json!({"MediaType": "Matte"}));
+    assert_eq!(fields(&app)["printerOptions"], json!({"MediaType": "Matte"}));
+}
+
+#[test]
+fn automation_lists_sends_checks_and_keeps_printer_options() {
+    let (mut app, jobs) = driver_app();
+    let listed = app.run("print.printerOptions", json!({"printer": "Office"})).unwrap();
+    let keys: Vec<&str> = listed["options"].as_array().unwrap().iter().filter_map(|o| o["key"].as_str()).collect();
+    assert_eq!(keys, ["InputSlot", "MediaType"]);
+    assert_eq!(app.run("print.printerOptions", json!({})).unwrap()["printer"], "Proofer", "the default printer");
+    // Sent with the job, from the parameter or the settings.
+    let r = app
+        .run(
+            "file.print",
+            json!({"printer": "Office", "printerOptions": {"InputSlot": "Tray2"}, "settings": {"printerOptions": {"MediaType": "Glossy"}}}),
+        )
+        .unwrap();
+    assert_eq!(r["printerOptions"], json!({"InputSlot": "Tray2", "MediaType": "Glossy"}));
+    let sent = jobs.borrow()[0].1.clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    // A choice the printer doesn't have is refused, naming the ones it has; nothing is sent.
+    let e = app.run("file.print", json!({"printer": "Office", "printerOptions": {"InputSlot": "Tray9"}})).unwrap_err();
+    assert!(e.contains("Tray9") && e.contains("Tray2"), "{e}");
+    assert_eq!(jobs.borrow().len(), 1);
+    // An option the printer doesn't offer is left out and named.
+    let r = app.run("file.print", json!({"printer": "Proofer", "printerOptions": {"InputSlot": "Tray2", "MediaType": "Matte"}})).unwrap();
+    assert_eq!(r["ignoredPrinterOptions"], json!(["InputSlot"]));
+    assert_eq!(jobs.borrow()[1].1, [("MediaType".to_string(), "Matte".to_string())]);
+    assert!(app.ui.status.contains("InputSlot"), "{}", app.ui.status);
+    // An empty choice leaves the option to the printer: one it doesn't offer isn't named as left out.
+    let r = app.run("file.print", json!({"printer": "Proofer", "printerOptions": {"InputSlot": "", "MediaType": "Matte"}})).unwrap();
+    assert!(r.get("ignoredPrinterOptions").is_none(), "{r}");
+    assert_eq!(jobs.borrow()[2].1, [("MediaType".to_string(), "Matte".to_string())]);
+    // Settings given as null are absent, as a missing settings object is.
+    app.run("file.print", json!({"printer": "Office", "settings": null, "printerOptions": {"InputSlot": "Tray2"}})).unwrap();
+    assert_eq!(jobs.borrow()[3].1, [("InputSlot".to_string(), "Tray2".to_string())]);
+    // A preset keeps them.
+    app.run("print.presets.save", json!({"name": "Labels", "settings": {"printerOptions": {"InputSlot": "Tray2"}}})).unwrap();
+    app.run("file.print", json!({"printer": "Office", "preset": "Labels"})).unwrap();
+    assert_eq!(jobs.borrow()[4].1, [("InputSlot".to_string(), "Tray2".to_string())]);
+    // Settings whose printerOptions isn't an object are refused, not replaced or crashed on.
+    for settings in [json!({"printerOptions": "invalid"}), json!("invalid")] {
+        let e = app.run("file.print", json!({"printer": "Office", "settings": settings, "printerOptions": {"InputSlot": "Tray2"}})).unwrap_err();
+        assert!(e.contains("must be an object"), "{e}");
+    }
+    assert_eq!(jobs.borrow().len(), 5, "nothing more was sent");
+    // Without a printer, the job goes to the default printer the options were checked for.
+    let r = app.run("file.print", json!({"printerOptions": {"MediaType": "Matte"}})).unwrap();
+    assert_eq!(r["printer"], "Proofer");
+    assert_eq!(jobs.borrow()[5].0.as_deref(), Some("Proofer"));
+    // A keyword the spooler would read as more than one option is refused.
+    assert!(app.run("print.setup", json!({"settings": {"printerOptions": {"InputSlot=Tray2 -o x": "y"}}})).is_err());
+}
+
 /// Opens the dialog of `command` and checks its params text against the last dialog `ui.inspect` lists: the text says
 /// the dialog's key is null, and names `fields`, each of which the dialog lists.
 fn assert_params_text_matches_ui_inspect(command: &str, fields: &[&str]) {

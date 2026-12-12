@@ -1009,6 +1009,15 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
     // `file.print` counts the pages of the art as it prints and composes the job only when they fit.
     p.insert("maxPages".into(), json!(MAX_SHEETS.saturating_sub(sheets)));
     let printed = on_doc(h, doc.uid, false, |h| unfenced(h, PRINT, || command_kept(h, PRINT, &Value::Object(p))))?;
+    if printed
+        .get("printerOptions")
+        .and_then(Value::as_object)
+        .is_some_and(|options| options.values().any(|value| value.as_str().is_some_and(|choice| !choice.is_empty())))
+    {
+        return Err(HostError::Error(
+            "Scripted printing cannot apply saved printer driver options. Print from the Print dialog or clear those options.".into(),
+        ));
+    }
     let pages = printed.get("pages").and_then(Value::as_u64).unwrap_or(0);
     sheets_fit(sheets, pages)?;
     let pdf = printed

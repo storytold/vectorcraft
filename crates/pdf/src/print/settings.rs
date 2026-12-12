@@ -2,6 +2,8 @@
 //! falls back to its default, the checks that refuse values out of range, and the inks of a
 //! separation ([`PrintInk`]).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::cms::{self, Intent, ProfileKind};
 
@@ -314,6 +316,15 @@ choice! {
     } default Subset
 }
 
+/// The most printer driver options the settings keep ([`PrintSettings::printer_options`]).
+pub const MAX_PRINTER_OPTIONS: usize = 400;
+
+/// Whether `s` can be a printer driver's keyword (a PPD option or choice name): 1–64 visible
+/// ASCII characters without `/`, `:`, `=` or `"`, which the print spooler reads as separators.
+pub fn driver_keyword(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b':' | b'=' | b'"'))
+}
+
 /// File → Print settings (the dialog's sections; what [`vectorcraft_doc::Document::print_setup`]
 /// stores).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -366,6 +377,11 @@ pub struct PrintSettings {
     pub tile_origin: TileOrigin,
     // Advanced.
     pub advanced: PrintAdvanced,
+    /// The printer driver's own job options, by keyword (`InputSlot` → `Tray2`): the paper tray,
+    /// the media type and the other options the printer's driver offers (CUPS: its PPD). They go
+    /// with the job as they are; a choice that is empty leaves the option to the printer.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub printer_options: BTreeMap<String, String>,
 }
 
 impl Default for PrintSettings {
@@ -400,6 +416,7 @@ impl Default for PrintSettings {
             color: PrintColor::default(),
             tile_origin: TileOrigin::default(),
             advanced: PrintAdvanced::default(),
+            printer_options: BTreeMap::new(),
         }
     }
 }
@@ -631,6 +648,17 @@ impl PrintSettings {
         let profile = self.color.profile.trim();
         if !profile.is_empty() && cms::profile(profile).is_none_or(|p| p.kind == ProfileKind::Gray) {
             return Err(PdfError::BadSetting(format!("color.profile: no RGB or CMYK profile is called “{profile}”")));
+        }
+        if self.printer_options.len() > MAX_PRINTER_OPTIONS {
+            return Err(PdfError::BadSetting(format!("printerOptions: at most {MAX_PRINTER_OPTIONS} options")));
+        }
+        for (key, value) in &self.printer_options {
+            if !driver_keyword(key) {
+                return Err(PdfError::BadSetting(format!("printerOptions: `{key}` is not a printer option's keyword (such as InputSlot)")));
+            }
+            if !value.is_empty() && !driver_keyword(value) {
+                return Err(PdfError::BadSetting(format!("printerOptions.{key}: `{value}` is not a choice's keyword (such as Tray2)")));
+            }
         }
         for ink in &self.output.inks {
             if let Some(f) = ink.frequency {

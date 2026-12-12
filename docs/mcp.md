@@ -13961,6 +13961,16 @@ documents every field:
   them all.
 - `marks` and `bleed` as `document.exportPdf` takes them (the bleed is the document's unless `useDocument: false`),
   drawn around the artboard at the paper's scale; the page information adds the tile and the ink with its screen.
+- `printerOptions: {InputSlot: "Tray2", MediaType: "Glossy"}` (none by default): the printer driver's own job options,
+  keyword → choice, such as the paper tray and the media type (#9236). The settings and print presets keep them; the
+  PDF doesn't change, and the desktop app's `file.print` sends them with the job (`lp -o InputSlot=Tray2 -o
+  MediaType=Glossy`). `print.printerOptions {printer?}` lists a printer's options with their choices and the printer's
+  current choice: on macOS and Linux from its PPD and saved defaults; the web lists none, and Windows lists none (the driver's own per-job settings there are #10631). A choice the
+  printer's option doesn't have is an error that names its choices; an option the printer doesn't offer (a preset made
+  for another printer) is left out, and the reply names it in `ignoredPrinterOptions`; `""` leaves an option to the
+  printer. A keyword with a space, `/`, `:`, `=` or `"` is refused. The app's `file.print` also takes
+  `printerOptions` beside `settings`, over the settings' own, for one job. The Print dialog lists the chosen printer's
+  options in its Printer Options section and lists them again when the printer changes.
 - `output: {mode: composite|separations, emulsion: up|down, image: positive|negative, spotsToProcess, overprintBlack,
   inks: [{name, print, frequency, angle, convertToProcess}]}`: separations print one page per ink in the gray of its
   coverage (images too; overprinting fills, strokes and characters don't knock out), Registration on every plate;
