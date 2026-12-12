@@ -471,6 +471,7 @@ impl Writer<'_> {
             let mut diff = run_diff(&base.props, self.char_props(st, base.space));
             diff.extend(direction_props(st));
             attrs.push_str(&self.attrs(&diff));
+            write_run_language(&mut attrs, st);
             let text = xml_text(&seg.text);
             if attrs.is_empty() && fewer {
                 s.push_str(&text);
@@ -632,6 +633,7 @@ impl Writer<'_> {
             let mut diff = run_diff(&base, self.char_props(&run.style, space));
             diff.extend(direction_props(&run.style));
             let mut a = self.attrs(&diff);
+            write_run_language(&mut a, &run.style);
             // The space before the first character (`kerningBefore`) moves it along the path.
             let before = if first == Some(i) { vectorcraft_text::line_start_space(&plain, 0, &run.style, false) } else { 0.0 };
             if before != 0.0 && before.is_finite() {
@@ -704,6 +706,13 @@ fn direction_props(st: &CharStyle) -> Props {
     let Some(d) = st.char_direction else { return Props::new() };
     let direction = if d == vectorcraft_doc::ParaDirection::RightToLeft { "rtl" } else { "ltr" };
     vec![("direction", direction.into()), ("unicode-bidi", "embed".into())]
+}
+
+/// SVG 2 §5.11.3: a run's language is an XML attribute in every SVG styling mode.
+fn write_run_language(attrs: &mut String, st: &CharStyle) {
+    if let Some(language) = &st.language {
+        attrs.push_str(&format!(" xml:lang=\"{}\"", xml_attr_escape(language)));
+    }
 }
 
 /// What the `<tspan>` of a run whose properties are `run` sets over its `<text>`'s `base`: the

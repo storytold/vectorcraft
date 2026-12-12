@@ -253,6 +253,45 @@ fn feature_values_write_their_number() {
     assert!(!tags[1].contains("salt=x") && !tags[0].contains("salt"), "{svg}");
 }
 
+/// Identically styled runs retain their own language, even when SVG export uses fewer spans.
+#[test]
+fn live_text_keeps_run_languages() {
+    let tagged = [("ગુજરાતી ", "gu"), ("हिन्दी ", "hi"), ("English ", "en-GB"), ("other ", "x-unknown")];
+    let mut runs: Vec<_> = tagged.iter().map(|&(text, language)| run(text, CharStyle { language: Some(language.into()), ..style(12.0) })).collect();
+    runs.push(run("default", style(12.0)));
+    let plain: String = runs.iter().map(|r| r.text.as_str()).collect();
+
+    let area = area_doc(runs.clone(), 280.0, Justify::Left);
+    let mut path = BezPath::new();
+    path.move_to((20.0, 100.0));
+    path.line_to((280.0, 100.0));
+    let mut text = TextObject::point(Point::ZERO, "", style(12.0));
+    text.runs = runs;
+    text.kind = TextKind::OnPath { path: PathData::from_bezpath(&path), start: 0.0, end: None };
+    let mut on_path = Document::new(300.0, 200.0);
+    let node = Node::new(on_path.alloc_id(), NodeKind::Text(Box::new(text)));
+    on_path.insert(Some(on_path.layers[0].id), 0, node).unwrap();
+
+    for (doc, on_path) in [(&area, false), (&on_path, true)] {
+        for fewer_tspans in [false, true] {
+            let svg = export(doc, &ExportOptions { fewer_tspans, ..Default::default() });
+            let xml = usvg::roxmltree::Document::parse(&svg).unwrap();
+            let text = xml.descendants().find(|n| n.has_tag_name(if on_path { "textPath" } else { "text" })).unwrap();
+            let mut contents = String::new();
+            let mut languages = Vec::new();
+            for node in text.descendants().filter(|n| n.is_text()) {
+                let value = node.text().unwrap();
+                contents.push_str(value);
+                if let Some(tag) = node.ancestors().find_map(|n| n.attribute(("http://www.w3.org/XML/1998/namespace", "lang"))) {
+                    languages.push((value, tag));
+                }
+            }
+            assert_eq!(contents, plain, "{svg}");
+            assert_eq!(languages, tagged, "{svg}");
+        }
+    }
+}
+
 /// Character Direction: live text writes each run set Left to Right as a bidi embedding
 /// (`direction` and `unicode-bidi`). Type with a run set Right to Left is written as outlines.
 #[test]
