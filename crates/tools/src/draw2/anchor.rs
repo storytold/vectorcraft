@@ -233,11 +233,12 @@ impl AnchorTool {
         cut
     }
 
-    /// The cut path `id` offers at `p`, from every subpath except `excluded`: its nearest anchor
-    /// within `anchor_tol` that can be cut; otherwise each subpath's nearest segment hit within
-    /// `segment_tol` (no segment when `None`), the nearest of those that can be cut. A subpath
-    /// with an anchor within `anchor_tol` that cannot be cut offers no segment. When nothing can
-    /// be cut, the nearest anchor, else the nearest segment hit, so `path.split` reports why.
+    /// The cut path `id` offers at `p`, from every subpath except `excluded`. Each subpath offers
+    /// its nearest anchor within `anchor_tol`, and the nearest of those that can be cut wins;
+    /// otherwise each subpath offers its nearest segment hit within `segment_tol` (no segment when
+    /// `None`), and the nearest of those that can be cut wins. A subpath whose nearest anchor
+    /// cannot be cut offers no segment. When nothing can be cut, the nearest anchor, else the
+    /// nearest segment hit, so `path.split` reports why.
     fn scissors_path_cut(
         cx: &ToolContext,
         id: NodeId,
@@ -251,11 +252,20 @@ impl AnchorTool {
         let path = cx.doc.node(id)?.path_data()?;
         let cuttable = |cut: &ScissorsCut| cut.point(cx).is_some();
         let nearest = |a: &(ScissorsCut, f64), b: &(ScissorsCut, f64)| cuttable(&b.0).cmp(&cuttable(&a.0)).then_with(|| a.1.total_cmp(&b.1));
+        let nearest_anchor = |si: usize, sp: &craft_geom::SubPath| {
+            sp.anchors
+                .iter()
+                .enumerate()
+                .map(|(ai, a)| (ScissorsCut::Anchor { id, si, ai }, a.p.distance(p)))
+                .filter(|(_, d)| *d <= anchor_tol)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+        };
         let anchor = path
-            .anchors()
-            .filter(|(si, _, _)| excluded != Some((id, *si)))
-            .map(|(si, ai, a)| (ScissorsCut::Anchor { id, si, ai }, a.p.distance(p)))
-            .filter(|(_, d)| *d <= anchor_tol)
+            .subpaths
+            .iter()
+            .enumerate()
+            .filter(|(si, _)| excluded != Some((id, *si)))
+            .filter_map(|(si, sp)| nearest_anchor(si, sp))
             .min_by(nearest)
             .map(|(cut, _)| cut);
         if anchor.as_ref().is_some_and(cuttable) {
@@ -267,14 +277,7 @@ impl AnchorTool {
                 .enumerate()
                 // An endpoint hit may pass through to another subpath, but must not
                 // redirect the click to a nearby segment of its own subpath.
-                .filter(|(si, sp)| {
-                    excluded != Some((id, *si))
-                        && !sp
-                            .anchors
-                            .iter()
-                            .enumerate()
-                            .any(|(ai, a)| a.p.distance(p) <= anchor_tol && !cuttable(&ScissorsCut::Anchor { id, si: *si, ai }))
-                })
+                .filter(|(si, sp)| excluded != Some((id, *si)) && !nearest_anchor(*si, sp).is_some_and(|(cut, _)| !cuttable(&cut)))
                 .filter_map(|(si, sp)| {
                     (0..sp.segment_count())
                         .filter_map(|seg| {

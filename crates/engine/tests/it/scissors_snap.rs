@@ -483,6 +483,32 @@ fn scissors_without_snapping_does_not_redirect_an_endpoint_to_its_own_subpath() 
     assert_eq!(session.doc().unwrap().history.redo.len(), redo);
 }
 
+/// An exact open endpoint click must not cut the next anchor on a short segment.
+#[test]
+fn scissors_without_snapping_preserves_an_exact_endpoint_on_a_short_segment() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = NodeId(session.execute("path.create", &json!({"d": "M100 300 L102 300 L150 300"})).unwrap()["id"].as_u64().unwrap());
+    session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_grid: false, snap_to_pixel: false, ..ViewInfo::default() };
+    session.select_tool("scissors", view).unwrap();
+    let document = json!(session.doc().unwrap().doc.as_ref());
+    let selection = session.doc().unwrap().selection.clone();
+    let undo = session.doc().unwrap().history.undo.len();
+    let redo = session.doc().unwrap().history.redo.len();
+
+    session.pointer(&PointerEvent::new(PointerKind::Move, 100.0, 300.0), view).unwrap();
+    assert!(review_8655_session_markers(&session.overlays(view)).is_empty());
+    let error = session.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 300.0), view).unwrap_err();
+    assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
+    session.pointer(&PointerEvent::new(PointerKind::Up, 100.0, 300.0), view).unwrap();
+
+    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document);
+    assert_eq!(session.doc().unwrap().selection, selection);
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(session.doc().unwrap().history.redo.len(), redo);
+}
+
 /// A grid snap just past an open end must not cut a farther segment of the same subpath.
 #[test]
 fn scissors_grid_snap_does_not_redirect_an_endpoint_to_its_own_subpath() {
