@@ -817,6 +817,111 @@ fn the_color_panel_edits_the_selected_stroke_well_without_changing_fill() {
     assert_eq!(paints_hex(&panel.app()), ("#000000".into(), String::new()));
 }
 
+/// A double click in the units cell right of the R field switches the RGB rows between 0 to 255 and percent, as
+/// `ui.colorRgbPercent` does, without changing the paint or recording an undo step. A single click switches nothing.
+#[test]
+fn a_double_click_right_of_r_switches_the_rgb_units() {
+    use crate::tests::panel_harness::Panel;
+    use craft::theme::Tokens;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::env::Env;
+
+    let mut tokens = None;
+    crate::testing::ui_context().run_ui(Default::default(), |ui| tokens = Some(Tokens::clone(Env::of(ui).tokens.tokens()))).textures_delta.clear();
+    let tokens = tokens.expect("the pass ran");
+
+    let mut app = app();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+    app.run("ui.colorPanel", json!({"mode": "rgb", "rgbPercent": false})).unwrap();
+    let paints = paints_hex(&app);
+    let undo = app.session.active().unwrap().history.undo.len();
+    let mut panel = Panel::new(app, show);
+    let range_end = |panel: &Panel| *panel.numeric_role("Red", Role::SPIN_BUTTON).expect("the R field's value and range").range.end();
+    assert!(range_end(&panel) > 100.0, "R counts 0 to 255 to begin with");
+
+    // The units cell follows the R field after the row's tight gap and is a small glyph wide.
+    let field = panel.rect_role("Red", Role::SPIN_BUTTON);
+    let cell = egui::pos2(field.right() + tokens.space.gap.tight + tokens.size.icon.glyph_sm / 2.0, field.center().y);
+
+    panel.click_at(cell);
+    panel.advance(1.0);
+    panel.frame();
+    assert!(!panel.app().ui.color_panel.rgb_percent, "a single click switches nothing");
+
+    panel.double_click_at(cell);
+    assert!(panel.app().ui.color_panel.rgb_percent, "a double click right of R switches the rows to percent");
+    panel.frame();
+    assert!(range_end(&panel) <= 100.0, "R counts percent after the switch");
+    assert_eq!(paints_hex(&panel.app()), paints, "the switch leaves the paints as they were");
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo, "the switch records no undo step");
+
+    panel.advance(1.0);
+    panel.double_click_at(cell);
+    assert!(!panel.app().ui.color_panel.rgb_percent, "a second double click switches back to 0 to 255");
+}
+
+/// Every RGB units button exposes its current units and switches them through keyboard and accessibility actions.
+#[test]
+fn rgb_units_buttons_switch_from_the_keyboard_and_accessibility() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::testing::focus::AccessActionKind;
+
+    let mut app = app();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+    app.run("ui.colorPanel", json!({"mode": "rgb", "rgbPercent": false})).unwrap();
+    let paints = paints_hex(&app);
+    let undo = app.session.active().unwrap().history.undo.len();
+    let mut panel = Panel::new(app, show);
+    for (channel, units) in [("Red", "Red units"), ("Green", "Green units"), ("Blue", "Blue units")] {
+        assert_eq!(panel.value_role(units, Role::BUTTON).as_deref(), Some("0 to 255"));
+        panel.access_role(channel, Role::SPIN_BUTTON, AccessActionKind::Focus);
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        assert!(panel.focused_role(units, Role::BUTTON), "Tab from {channel} reaches its units button");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(panel.app().ui.color_panel.rgb_percent, "Enter switches to percent");
+        for name in ["Red units", "Green units", "Blue units"] {
+            assert_eq!(panel.value_role(name, Role::BUTTON).as_deref(), Some("Percent"));
+        }
+        panel.key(egui::Key::Space, egui::Modifiers::NONE);
+        assert!(!panel.app().ui.color_panel.rgb_percent, "Space switches back");
+        panel.access_role(units, Role::BUTTON, AccessActionKind::Click);
+        assert!(panel.app().ui.color_panel.rgb_percent, "accessibility activation switches to percent");
+        panel.access_role(units, Role::BUTTON, AccessActionKind::Click);
+        assert!(!panel.app().ui.color_panel.rgb_percent, "accessibility activation switches back");
+    }
+    assert_eq!(paints_hex(&panel.app()), paints, "units activation leaves the paints unchanged");
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo, "units activation adds no undo step");
+}
+
+/// A mixed selection has no editable color, so its units buttons reject pointer and accessibility activation.
+#[test]
+fn disabled_rgb_units_buttons_reject_activation() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::testing::focus::AccessActionKind;
+
+    let mut app = app();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    let second = app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("select.all", json!({})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#00ff00", "ids": [second]})).unwrap();
+    app.run("ui.colorPanel", json!({"mode": "rgb", "rgbPercent": false})).unwrap();
+    let mut panel = Panel::new(app, show);
+    for name in ["Red units", "Green units", "Blue units"] {
+        assert!(!panel.enabled_role(name, Role::BUTTON), "{name} is disabled for mixed paints");
+        let cell = panel.rect_role(name, Role::BUTTON).center();
+        panel.advance(1.0);
+        panel.double_click_at(cell);
+        assert!(!panel.app().ui.color_panel.rgb_percent, "disabled pointer activation changes nothing");
+        panel.access_role(name, Role::BUTTON, AccessActionKind::Click);
+        assert!(!panel.app().ui.color_panel.rgb_percent, "disabled accessibility activation changes nothing");
+    }
+}
+
 /// A Color drag of the stop a preview shows moved past its neighbor keeps recoloring that stop on every update,
 /// not the stop at index 0 once the first update changed the previewed stops.
 #[test]
