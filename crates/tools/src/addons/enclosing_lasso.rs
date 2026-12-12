@@ -181,12 +181,10 @@ impl Tool for EnclosingLassoTool {
 }
 
 fn can_deselect(cx: &ToolContext, id: NodeId) -> bool {
-    if cx.selection.contains(id) {
-        return true;
-    }
     let Some(mut around) = cx.doc.ancestry(id) else { return false };
     around.pop();
-    let Some(top) = around.iter().position(|a| cx.selection.contains(*a)) else { return false };
+    // A member selected beside its live ancestor must not open that ancestor either.
+    let Some(top) = around.iter().position(|a| cx.selection.contains(*a)) else { return cx.selection.contains(id) };
     around[top..].iter().all(|a| cx.doc.node(*a).is_some_and(opens_for_deselection))
 }
 

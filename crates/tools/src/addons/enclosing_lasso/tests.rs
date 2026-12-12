@@ -33,6 +33,9 @@ fn enclosing_lasso_selects_only_whole_objects_and_preserves_modifier_rules() {
     s.objects.push(id);
     assert_eq!(gesture(&d, &s, AROUND, alt, None), vec![Action::Exec("select.remove".into(), json!({"ids": [id.0]}))]);
     assert!(gesture(&d, &s, corner, shift, None).is_empty());
+    let missing = NodeId(u64::MAX);
+    s.set([missing]);
+    assert!(!can_deselect(&cx(&d, &s, &paint()), missing), "a stale selection cannot name a deselection target");
 }
 
 #[test]
@@ -201,6 +204,8 @@ fn enclosing_lasso_selects_group_members_but_keeps_compounds_whole() {
     whole.set([outer]);
     let alt = Mods { alt: true, ..Mods::default() };
     assert_eq!(gesture(&d, &whole, AROUND, alt, None), vec![Action::Exec("select.remove".into(), json!({"ids": [a.0]}))]);
+    whole.set([outer, group, a]);
+    assert_eq!(gesture(&d, &whole, AROUND, alt, None), vec![Action::Exec("select.remove".into(), json!({"ids": [a.0]}))]);
     d.node_mut(group).unwrap().name = Some(crate::builder::LIVE_PAINT_NAME.into());
     let mut sources = Node::new(d.alloc_id(), NodeKind::Group { children: vec![], clip: false });
     sources.name = Some(crate::builder::SOURCES_NAME.into());
@@ -209,6 +214,10 @@ fn enclosing_lasso_selects_group_members_but_keeps_compounds_whole() {
     assert!(gesture(&d, &whole, AROUND, alt, None).is_empty());
     whole.set([group]);
     assert!(gesture(&d, &whole, AROUND, alt, None).is_empty());
+    for selected in [vec![group, a], vec![outer, a], vec![outer, group, a]] {
+        whole.set(selected);
+        assert!(gesture(&d, &whole, AROUND, alt, None).is_empty(), "a selected member cannot open a selected live ancestor");
+    }
     whole.set([a]);
     assert_eq!(gesture(&d, &whole, AROUND, alt, None), vec![Action::Exec("select.remove".into(), json!({"ids": [a.0]}))]);
     d.node_mut(group).unwrap().kind = NodeKind::Compound { children, rule: FillRule::NonZero };
