@@ -2216,10 +2216,18 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
     std::fs::create_dir_all(&inside).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     let (text_id, bytes_id) = ("test.engine.script.textname", "test.engine.script.bytesname");
+    let mut links = 0;
     for (id, file, link) in [(text_id, "text.wasm", &b"a.wasm"[..]), (bytes_id, "bytes.wasm", &b"b\xff.wasm"[..])] {
         let src = tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#);
         std::fs::write(outside.join(file), wat::parse_str(src).unwrap()).unwrap();
-        std::os::unix::fs::symlink(outside.join(file), inside.join(std::ffi::OsStr::from_bytes(link))).unwrap();
+        match std::os::unix::fs::symlink(outside.join(file), inside.join(std::ffi::OsStr::from_bytes(link))) {
+            Ok(()) => links += 1,
+            // APFS refuses a name that isn't valid UTF-8 with EILSEQ (92 on macOS), so on macOS only the text name is made.
+            Err(e) if cfg!(target_os = "macos") && std::str::from_utf8(link).is_err() && e.raw_os_error() == Some(92) => {
+                eprintln!("{link:?} not made: {e}")
+            }
+            Err(e) => panic!("{e}"),
+        }
     }
     let gate = ScriptGate {
         read: ScriptScope::of_folder(&inside),
@@ -2236,7 +2244,7 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
     assert_eq!(installed, [false, false], "a script loaded a module from outside its folder: {r:?}");
     let r = r.unwrap();
     assert_eq!(r["loaded"], json!([]), "{r}");
-    assert_eq!(r["failed"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(links), "{r}");
 }
 
 /// A plug-in file a load has opened is checked by its real path in the scope the load began in,
