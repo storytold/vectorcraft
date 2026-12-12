@@ -229,6 +229,8 @@ pub struct ToolContext<'a> {
     /// points (a transform's reference point) land on anchors and ruler guides within
     /// [`Self::snap_tolerance`].
     pub snap_to_point: bool,
+    /// Smart Guides may snap ordinary moves and points to painted stroke contours.
+    pub snap_to_stroke_edges: bool,
     /// View → Snapping → Snap to Tangent: with Smart Guides on, a line drawn
     /// from an anchor lands where it touches a nearby curve, and a Line Segment
     /// drag from one convex curved path to another lands on their common tangent.

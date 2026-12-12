@@ -219,6 +219,7 @@ pub struct Prefs {
     pub distance_guides: bool,
     pub snap_to_last_location: bool,
     pub snapping_tolerance: f64,
+    pub snap_to_stroke_edges: bool,
     pub snap_tangent: bool,
     pub snap_perpendicular: bool,
     // Slices
@@ -693,6 +694,7 @@ impl Default for Prefs {
             distance_guides: true,
             snap_to_last_location: false,
             snapping_tolerance: 4.0,
+            snap_to_stroke_edges: false,
             snap_tangent: true,
             snap_perpendicular: true,
             show_slice_numbers: true,

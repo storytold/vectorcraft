@@ -1,4 +1,5 @@
-use super::snap::{Leave, meeting, seg_direction, touch_params};
+use super::snap::{Leave, meeting, seg_direction, touch_params, visible};
+use super::stroke::StrokeTargets;
 use super::{
     Affine, Arc, BezPath, Document, FontDb, GlyphSnap, GuideStyle, Handle, HashSet, Line, Node, NodeId, NodeKind, OrientedBox, Overlay, ParamCurve,
     ParamCurveNearest, PathSeg, Point, Rect, Ruler, Selection, Shape, SubPath, ToolContext, Vec2, layout_text,
@@ -32,6 +33,7 @@ impl Kind {
 /// Snap targets gathered from the document (excluding the objects being edited).
 #[derive(Default)]
 pub struct Targets {
+    pub(super) stroke_edges: StrokeTargets,
     pub(super) points: Vec<(Point, Kind)>,
     pub(super) xs: Vec<(f64, Point, Kind)>,
     pub(super) ys: Vec<(f64, Point, Kind)>,
@@ -737,6 +739,41 @@ impl Targets {
         (cx.snap_to_point && !cx.smart_guides).then(|| Self::collect(cx.doc, exclude, None).for_snap_to_point(cx))
     }
 
+    pub(crate) fn with_stroke_edges(mut self, cx: &ToolContext, exclude: &[NodeId]) -> Self {
+        if cx.smart_guides && cx.snap_to_stroke_edges && !cx.outline {
+            self.stroke_edges = StrokeTargets::gather(&cx.doc.layers, exclude, visible(cx), |_| true);
+        }
+        self
+    }
+
+    pub(crate) fn snap_stroke_move(
+        &self,
+        held: Point,
+        edges: Rect,
+        ruler_bounds: Option<Rect>,
+        tol: f64,
+        rulers: Option<&Self>,
+    ) -> Option<(Vec2, Vec<Overlay>)> {
+        let (shift, contact, segment) = self.stroke_edges.move_contact(held, edges, tol)?;
+        if let Some(rulers) = rulers {
+            let span = segment.bounding_box();
+            let taken = [span.height() > 1e-6, span.width() > 1e-6];
+            let (adj, mut guides, holds_point) = rulers.snap_moved_to_rulers(held + shift, ruler_bounds.map(|r| r + shift), tol, taken);
+            if adj == Vec2::ZERO || segment.nearest(contact + adj, 1e-6).distance_sq <= 1e-12 {
+                guides.extend(self.label(contact + adj, "stroke edge"));
+                return Some((shift + adj, guides));
+            }
+            // An incumbent ruler that holds the grabbed point can replace the stroke contact.
+            if holds_point {
+                let (ruler_shift, ruler_guides, held_before) = rulers.snap_moved_to_rulers(held, ruler_bounds, tol, [false; 2]);
+                if held_before {
+                    return Some((ruler_shift, ruler_guides));
+                }
+            }
+        }
+        Some((shift, self.label(contact, "stroke edge").into_iter().collect()))
+    }
+
     /// The gridlines (one every `step` from the page's origin, as
     /// [`craft_geom::snap::snap_to_grid`] places them) at and either side of the nearest one
     /// to each of `points`, as lines to line up with.
@@ -790,14 +827,14 @@ impl Targets {
     /// that way into line with the nearest target; else, before lining up, it lands on a
     /// construction guide through it, where a target's line crosses the guide if one does nearby.
     pub fn snap_from(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>) {
-        let (q, guides, _) = self.snap_hit(p, from, tol);
+        let (q, guides, _) = self.snap_hit(p, from, tol, true);
         (q, guides)
     }
 
     /// [`Self::snap_from`], and whether `p` landed on a target (an anchor or center, a crossing,
     /// a segment, a construction guide or a target's line), whether or not its guides show. A
     /// point Shift kept to its angle without lining up with a target landed on none.
-    pub(crate) fn snap_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, bool) {
+    pub(crate) fn snap_hit(&self, p: Point, from: Option<&Leave>, tol: f64, stroke_edges: bool) -> (Point, Vec<Overlay>, bool) {
         if let Some(f) = from
             && let Some(q) = f.constrained(p)
         {
@@ -816,6 +853,12 @@ impl Targets {
             && let Some((q, perpendicular, dir)) = self.touching(f.at, p, tol)
         {
             return (q, self.touch_guides(f.at, q, perpendicular, dir, tol), true);
+        }
+        if stroke_edges
+            && let Some(q) = self.stroke_edges.nearest(p, tol)
+            && from.is_none_or(|f| p.distance(f.at) > 2.0 * tol || q.distance(f.at) >= p.distance(f.at))
+        {
+            return (q, self.label(q, "stroke edge").into_iter().collect(), true);
         }
         if let Some(q) = self.on_segment(p, tol) {
             return (q, self.label(q, Kind::Edge.label()).into_iter().collect(), true);

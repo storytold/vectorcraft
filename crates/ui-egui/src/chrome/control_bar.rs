@@ -201,6 +201,7 @@ pub(super) fn snapping_menu_contents(app: &VectorcraftApp, ui: &mut Ui) -> Optio
         ],
         vec![
             preference(tl!("Alignment Guides"), "alignmentGuides", prefs.alignment_guides),
+            preference(tl!("Snap to Stroke Edges"), "snapToStrokeEdges", prefs.snap_to_stroke_edges),
             preference(tl!("Snap to Tangent"), "snapTangent", prefs.snap_tangent),
             preference(tl!("Snap to Perpendicular"), "snapPerpendicular", prefs.snap_perpendicular),
         ],

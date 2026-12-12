@@ -332,7 +332,10 @@ impl MoveSnap {
         Self {
             bounds: selection_bounds(cx),
             edges: guides.then(|| cx.doc.bounds_of(&cx.selection.objects, false)).flatten(),
-            targets: guides.then(|| for_move(cx, &cx.selection.objects)),
+            targets: guides.then(|| {
+                let targets = for_move(cx, &cx.selection.objects);
+                if cx.snaps_to_pixel(PixelOp::Moving) { targets } else { targets.with_stroke_edges(cx, &cx.selection.objects) }
+            }),
             points: points(&cx.selection.objects),
             copy_targets: guides.then(|| for_move(cx, &[])),
             copy_points: points(&[]),
@@ -393,6 +396,16 @@ impl MoveSnap {
                 d = q - start;
                 guides = ov;
                 taken = [true; 2];
+            } else if cx.snap_to_stroke_edges
+                && cx.smart_guides
+                && !cx.outline
+                && !cx.snap_to_grid
+                && !cx.snaps_to_pixel(PixelOp::Moving)
+                && let Some((shift, ov)) = t.snap_stroke_move(start + d, b + d, self.bounds.map(|r| r + d), cx.snap_tol(), self.rulers.as_ref())
+            {
+                d += shift;
+                guides = ov;
+                on_path = true;
             } else if let Some((q, ov)) = if self.by_edge {
                 t.snap_held_onto_path(start + d, b + d, cx.snap_tol(), self.rulers.as_ref())
             } else {

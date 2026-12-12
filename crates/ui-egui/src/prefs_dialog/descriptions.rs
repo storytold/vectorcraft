@@ -238,6 +238,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "snappingTolerance",
         "How near on screen the pointer or a dragged point must come to art for Smart Guides to snap to it; the distance is the same at every zoom.",
     ),
+    ("snapToStrokeEdges", "Adds visible stroke edges to Smart Guides where the stroke outline can be prepared within the snapping work limit."),
     ("snapTangent", "Snaps the end of a line segment, or a circle drawn from its center, so that it touches a nearby curve."),
     ("snapPerpendicular", "Snaps the end of a line segment so that it meets a nearby straight segment at a right angle."),
     // Slices

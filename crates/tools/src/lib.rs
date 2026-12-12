@@ -695,6 +695,7 @@ pub(crate) mod testutil {
             snap_to_pixel: false,
             pixel_snap: crate::PixelSnap::default(),
             snap_to_point: true,
+            snap_to_stroke_edges: false,
             snap_tangent: true,
             snap_perpendicular: true,
             snap_to_glyph: false,

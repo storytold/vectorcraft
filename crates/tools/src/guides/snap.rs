@@ -130,7 +130,17 @@ impl PointSnap {
 
     /// Snapping for a moved point (an anchor, or the selection held by one).
     pub fn moving(cx: &ToolContext, targets: impl FnOnce() -> Targets) -> Self {
+        Self::moving_without_stroke_edges(cx, targets).with_stroke_edges(cx, &cx.selection.objects)
+    }
+
+    /// Moving-point snaps with the ordinary targets a copy uses.
+    pub(crate) fn moving_without_stroke_edges(cx: &ToolContext, targets: impl FnOnce() -> Targets) -> Self {
         Self::for_op(cx, PixelOp::Moving, targets)
+    }
+
+    pub(crate) fn with_stroke_edges(mut self, cx: &ToolContext, exclude: &[NodeId]) -> Self {
+        self.targets = self.targets.map(|(targets, tol)| (targets.with_stroke_edges(cx, exclude), tol));
+        self
     }
 
     /// Snapping for a dragged handle that scales ([`Self::snap_scale`]).
@@ -188,7 +198,10 @@ impl PointSnap {
             return (keep(craft_geom::snap::snap_point_to_grid(p, cx.grid_step())), vec![]);
         }
         match &self.targets {
-            Some((t, tol)) => t.snap_from(p, from, cx.tol(*tol)),
+            Some((t, tol)) => {
+                let (q, guides, _) = t.snap_hit(p, from, cx.tol(*tol), cx.smart_guides && cx.snap_to_stroke_edges && !cx.outline);
+                (q, guides)
+            }
             None => (keep(p), vec![]),
         }
     }
@@ -368,7 +381,7 @@ struct SnapKey {
     revision: (u64, u64),
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
-    view: [bool; 7],
+    view: [bool; 9],
     /// The Snap to Glyph options while it gives guides.
     snap_to_glyph: Option<GlyphSnap>,
     style: GuideStyle,
@@ -389,6 +402,8 @@ impl SnapKey {
                 cx.guides,
                 cx.snap_tangent,
                 cx.snap_perpendicular,
+                cx.snap_to_stroke_edges,
+                cx.outline,
             ],
             snap_to_glyph: (cx.snap_to_glyph && cx.smart_guides && cx.alignment_guides).then_some(cx.glyph_snap),
             style: GuideStyle::of(cx),
@@ -405,7 +420,7 @@ impl SnapKey {
 pub(crate) struct SnapSettings {
     screen: Option<ScreenFrame>,
     zoom: f64,
-    view: [bool; 7],
+    view: [bool; 9],
     snap_to_glyph: Option<GlyphSnap>,
     alignment_lines: bool,
     tolerances: [f64; 2],
@@ -538,7 +553,7 @@ impl DrawSnap {
     /// off, with no targets, and while pixels or the grid snap instead.
     pub(crate) fn lands_on_target(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> bool {
         let Some((_, PointSnap { targets: Some((t, tol)), op, .. })) = &self.targets else { return false };
-        cx.smart_guides && !cx.snaps_to_pixel(*op) && !cx.snap_to_grid && t.snap_hit(p, from, cx.tol(*tol)).2
+        cx.smart_guides && !cx.snaps_to_pixel(*op) && !cx.snap_to_grid && t.snap_hit(p, from, cx.tol(*tol), cx.snap_to_stroke_edges && !cx.outline).2
     }
 
     /// The guides of the last snap.
@@ -573,6 +588,7 @@ impl DrawSnap {
 
     fn gather(&mut self, cx: &ToolContext, key: SnapKey) {
         let snap = PointSnap::new(cx, || Targets::for_drawing(cx.doc, &key.exclude, visible(cx), key.snap_to_glyph));
+        let snap = snap.with_stroke_edges(cx, &key.exclude);
         self.targets = Some((Some(key), snap));
     }
 

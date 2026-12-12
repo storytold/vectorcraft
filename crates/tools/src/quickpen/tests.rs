@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
 use craft_geom::{ParamCurve, PathData, PathSeg};
-use vectorcraft_doc::Selection;
+use vectorcraft_doc::{Appearance, Selection, StrokeAlign};
 
 fn pt(x: f64, y: f64) -> Point {
     Point::new(x, y)
@@ -220,6 +220,42 @@ fn a_selected_paths_anchors_and_segments_show_the_edit_cursors() {
     s.anchors.insert(id, (0..4).map(|ai| (0, ai)).collect());
     let cx = crate::testutil::cx(&d, &s, &p);
     assert_eq!(t.cursor(&cx, pt(100.0, 100.0), Mods::default()), Cursor::DirectAnchorSelected);
+}
+
+#[test]
+fn an_anchor_drag_snaps_to_a_stationary_stroke_even_if_both_objects_were_selected() {
+    let (mut doc, stationary) = doc_with_rect();
+    let stroke = doc.node_mut(stationary).unwrap().appearance.stroke_mut().unwrap();
+    stroke.width = 10.0;
+    stroke.align = StrokeAlign::Center;
+    let moving = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(300.0, 300.0, 400.0, 400.0));
+    doc.insert(Some(layer), 1, Node::path(moving, path, Appearance::default_art())).unwrap();
+    let paint = paint();
+
+    // At x=95.5 the painted edge is within four points, but the geometric edge at x=100
+    // is outside that tolerance. With stroke-edge snapping disabled, x=98 still snaps to x=100.
+    for (both_selected, snap_to_stroke_edges, x, expected_x) in
+        [(false, true, 95.5, 95.0), (true, true, 95.5, 95.0), (true, false, 95.5, 95.5), (true, false, 98.0, 100.0)]
+    {
+        let mut selection = Selection::default();
+        selection.set([moving]);
+        if both_selected {
+            selection.set([moving, stationary]);
+        }
+        let cx = ToolContext { snapping_tolerance: 4.0, snap_to_stroke_edges, ..cx(&doc, &selection, &paint) };
+        let mut tool = QuickPenTool::default();
+        assert!(tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 300.0, 300.0)).is_empty());
+        let actions = tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, 137.0));
+        assert!(matches!(&actions[0], Action::Exec(c, v) if c == "select.anchors" && v["id"] == moving.0 && v["mode"] == "set"), "{actions:?}");
+        let Action::Preview(command, args) = &actions[2] else { panic!("{actions:?}") };
+        assert_eq!(command, "path.moveAnchors");
+        let actual = pt(300.0 + args["dx"].as_f64().unwrap(), 300.0 + args["dy"].as_f64().unwrap());
+        assert!(actual.distance(pt(expected_x, 137.0)) < 1e-6, "both_selected={both_selected}, stroke edges={snap_to_stroke_edges}: {actual:?}");
+        let up = tool.pointer(&cx, &PointerEvent::new(PointerKind::Up, x, 137.0));
+        assert_eq!(up.last(), Some(&Action::Commit));
+    }
 }
 
 /// The circle `arc_circle` gives is the one `append` draws the arc on, for sharp-corner arcs of

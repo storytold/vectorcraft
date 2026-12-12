@@ -631,6 +631,7 @@ impl Session {
             snap_to_pixel: view.snap_to_pixel && !view.snap_to_grid,
             pixel_snap: self.prefs.pixel_snap,
             snap_to_point: view.snap_to_point,
+            snap_to_stroke_edges: self.prefs.snap_to_stroke_edges,
             snap_tangent: self.prefs.snap_tangent,
             snap_perpendicular: self.prefs.snap_perpendicular,
             snap_to_glyph: view.snap_to_glyph && smart_guides && !view.snap_to_grid,

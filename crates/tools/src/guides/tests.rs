@@ -1248,3 +1248,44 @@ fn snap_to_point_without_smart_guides_shows_no_guides() {
     assert_eq!(snap.hover(&cx(&d, &s, &p), at, &[], None), Point::new(200.0, 200.0));
     assert_eq!(labels(snap.guides()), ["anchor"]);
 }
+
+#[test]
+fn drawn_points_snap_to_rendered_stroke_edges_only_when_enabled() {
+    use vectorcraft_doc::StrokeAlign;
+
+    let (mut doc, path) = doc_with_rect();
+    let (selection, paint) = (Selection::default(), paint());
+    for (align, edges) in [(StrokeAlign::Center, [95.0, 105.0]), (StrokeAlign::Inside, [110.0, 100.0]), (StrokeAlign::Outside, [90.0, 100.0])] {
+        let stroke = doc.node_mut(path).unwrap().appearance.stroke_mut().unwrap();
+        stroke.width = 10.0;
+        stroke.align = align;
+        let mut snap = DrawSnap::default();
+        let p = Point::new(edges[0] + 0.4, 137.0);
+        let off = cx(&doc, &selection, &paint);
+        assert_eq!(snap.hover(&off, p, &[], None), p);
+        let on = ToolContext { snap_to_stroke_edges: true, ..cx(&doc, &selection, &paint) };
+        for edge in edges {
+            let q = snap.press(&on, Point::new(edge + 0.4, p.y), &[], None);
+            assert!(q.distance(Point::new(edge, p.y)) < 1e-6, "{align:?}: {q:?}");
+            assert_eq!(labels(snap.guides()), ["stroke edge"]);
+        }
+        assert_eq!(snap.drag(&off, p, None), p);
+    }
+
+    let line = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    let path = craft_geom::PathData::single(SubPath::polyline(&[Point::new(270.0, 250.0), Point::new(370.0, 250.0)], false));
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    let stroke = appearance.stroke_mut().unwrap();
+    stroke.width = 10.0;
+    stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 3.0, 3.0)] });
+    doc.insert(Some(layer), 1, Node::path(line, path, appearance)).unwrap();
+
+    let on = ToolContext { snap_to_stroke_edges: true, ..cx(&doc, &selection, &paint) };
+    let mut snap = DrawSnap::default();
+    let p = Point::new(320.0, 260.0);
+    let q = snap.hover(&on, p + Vec2::new(0.0, 0.5), &[], None);
+    assert!(q.distance(p) < 0.05, "{q:?}");
+    assert_eq!(labels(snap.guides()), ["stroke edge"]);
+    assert_eq!(doc.node(line).unwrap().appearance.stroke_width(), 10.0);
+}

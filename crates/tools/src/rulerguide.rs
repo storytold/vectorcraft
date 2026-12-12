@@ -262,7 +262,7 @@ pub struct OriginDrag {
 
 impl OriginDrag {
     pub fn new(cx: &ToolContext) -> Self {
-        Self { snap: PointSnap::drawn(cx), guides: vec![] }
+        Self { snap: PointSnap::drawn(cx).with_stroke_edges(cx, &[]), guides: vec![] }
     }
 
     /// Where the origin goes with the pointer at `p` (none off the canvas).
