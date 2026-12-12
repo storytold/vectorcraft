@@ -1467,8 +1467,13 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
         D::ImageLuma16(_) | D::ImageLumaA16(_) | D::ImageRgb16(_) | D::ImageRgba16(_) => img,
         other => D::ImageRgba8(other.into_rgba8()),
     };
+    samples_png(img, icc, shown_ppi)
+}
+
+/// [`as_png`] of `img`, leaving out an ICC profile `icc` its PNG can't carry ([`png_takes_icc`]).
+pub(crate) fn samples_png(img: image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
     let icc = icc.filter(|icc| png_takes_icc(&img, icc));
-    as_png(img, icc, shown_ppi)
+    as_png(img, icc, ppi)
 }
 
 /// Can a PNG of `img`'s samples carry ICC profile `icc`? Its color space must be the samples':
