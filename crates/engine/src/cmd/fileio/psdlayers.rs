@@ -17,6 +17,12 @@
 //! canvas (an RGB, CMYK, Grayscale, Lab or HSB color); type, shape and other fill layers come in as
 //! the pixels the file stores for them.
 //!
+//! In an 8- or 16-bit CMYK file, a layer that comes in alone and whose pixels are opaque keeps its
+//! ink amounts, at the file's depth, as a CMYK image carrying the file's CMYK ICC profile; so does a
+//! solid color fill drawn over the canvas in a CMYK color, at 8 bits. Layers with transparency,
+//! layers of more than [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] pixels, and the images merges make
+//! come in as RGB, their inks converted through the color settings.
+//!
 //! Layers clipped to the layer below them are merged into it as one image (named after them all,
 //! joined with " + "), shown where the layer below has pixels. Layers clipped to an adjustment
 //! layer, or to a fill layer drawn over the whole canvas, show over the whole canvas. A layer in a
@@ -65,8 +71,9 @@
 //! The file is untrusted: every count, length and size is checked before anything is allocated,
 //! groups nest at most [`MAX_DEPTH`] deep (layers deeper than a document may nest merge into the
 //! group around them, with a warning), each layer's pixels, like the canvases one step of a
-//! merge holds together, must fit the memory allowed, and all the pixels decoded and the canvases
-//! the merges make must fit [`TOTAL_DECODED`] times that. A merge being tried may take that much
+//! merge holds together, must fit the memory allowed, and all the pixels decoded, the canvases
+//! the merges make and the copies of the CMYK profile the images kept as inks carry must fit
+//! [`TOTAL_DECODED`] times that. A merge being tried may take that much
 //! past what was read before it. What the merges that aren't made, or that a hidden layer would
 //! need, decoded and made is counted apart, against the same limit.
 
@@ -81,8 +88,8 @@ use vectorcraft_color::blend::{blend_rgb, composite};
 use vectorcraft_color::cms::{Lab, lab::lab_to_srgb};
 use vectorcraft_doc::{Document, ImageObject, LAYER_COLORS, LayerColor, Node, NodeKind, OpacityMask};
 
-use super::load::{RasterImage, as_png};
-use super::psdread::{Header, Reader, byte, header, layer_channel, layer_info, long_key, row_bytes, sample, to_rgb};
+use super::load::{RasterImage, as_png, stored};
+use super::psdread::{Header, Mode, Reader, byte, cmyk_profile, header, layer_channel, layer_info, long_key, row_bytes, sample, to_rgb};
 use crate::cmd::Session;
 use crate::cmd::place::text::mac_roman;
 
@@ -96,12 +103,32 @@ const MAX_CHANNELS: usize = 56;
 /// The fewest bytes a layer record takes.
 const MIN_RECORD: usize = 34;
 const DAMAGED: &str = "the PSD file's layer records are damaged";
+/// Fixed room the TIFF writer's `estimated_size` reserves beside samples, tag payloads and strip
+/// tables for an uncompressed image.
+const TIFF_HEADROOM: u64 = 1 << 20;
+
+/// The inks and their profile held with the TIFF writer's reservation and temporary profile copy:
+/// samples, three profiles in all, 16 bytes per estimated strip of 1 MiB, and fixed headroom.
+/// These images carry no other payloads.
+pub(super) fn ink_tiff_bytes(inks: u64, profile: u64) -> u64 {
+    let tables = (inks / TIFF_HEADROOM + 1).saturating_mul(16);
+    inks.saturating_mul(2).saturating_add(profile.saturating_mul(3)).saturating_add(tables).saturating_add(TIFF_HEADROOM)
+}
 
 #[cfg(test)]
 thread_local! {
     /// The layer lists imports on this thread have walked, and the most a test lets them walk
     /// before the import stops with an error.
     pub(super) static WALKS: Cell<(usize, usize)> = const { Cell::new((0, usize::MAX)) };
+    /// The layer transparency planes imports on this thread have decoded for a layer's own pixels.
+    pub(super) static ALPHA_DECODES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Decode the transparency plane `data` of a layer of `rows` rows of `row` bytes.
+fn alpha_plane(data: &[u8], rows: usize, row: usize, h: &Header<'_>) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    ALPHA_DECODES.set(ALPHA_DECODES.get() + 1);
+    layer_channel(data, rows, row, h.psb, h.depth)
 }
 
 /// The keys of the tagged blocks that make a layer an adjustment layer.
@@ -823,6 +850,8 @@ struct Notes {
     unclipped: usize,
     /// Layers clipped to a fill that isn't drawn.
     clipped_out: usize,
+    /// Opaque CMYK layers read as RGB because their inks need more memory than allowed.
+    rgb_inks: usize,
 }
 
 /// The counts a merge that can't be made gives back.
@@ -856,7 +885,7 @@ fn note(out: &mut Vec<String>, n: usize, (one, many): (&str, &str)) {
 
 /// The layer warnings in English, the form for one layer and the form for more, in the order a
 /// file's warnings list them.
-pub const LAYER_WARNINGS: [(&str, &str); 10] = [
+pub const LAYER_WARNINGS: [(&str, &str); 11] = [
     ("1 type layer came in as pixels: the text isn't editable", "{n} type layers came in as pixels: the text isn't editable"),
     ("1 adjustment layer was not applied", "{n} adjustment layers were not applied"),
     (
@@ -879,6 +908,10 @@ pub const LAYER_WARNINGS: [(&str, &str); 10] = [
         "1 layer clipped to the layer below came in unclipped: the merge needs more memory than allowed",
         "{n} layers clipped to the layer below came in unclipped: the merge needs more memory than allowed",
     ),
+    (
+        "1 CMYK layer came in as RGB: its inks need more memory than allowed",
+        "{n} CMYK layers came in as RGB: their inks need more memory than allowed",
+    ),
 ];
 
 /// The warning for layers merged with the layers below them, `{modes}` the blend modes' names.
@@ -886,7 +919,7 @@ pub const MERGED_WARNING: &str = "layers in blend modes VectorCraft doesn't have
 
 impl Notes {
     fn warnings(self) -> Vec<String> {
-        let [types, adjustments, fills, effects, masks, knockouts, hidden, clipped_out, unmerged, unclipped] = LAYER_WARNINGS;
+        let [types, adjustments, fills, effects, masks, knockouts, hidden, clipped_out, unmerged, unclipped, rgb_inks] = LAYER_WARNINGS;
         let mut out = vec![];
         note(&mut out, self.types, types);
         note(&mut out, self.adjustments + self.unadjusted, adjustments);
@@ -901,6 +934,7 @@ impl Notes {
         }
         note(&mut out, self.unmerged, unmerged);
         note(&mut out, self.unclipped, unclipped);
+        note(&mut out, self.rgb_inks, rgb_inks);
         out
     }
 
@@ -919,6 +953,15 @@ impl Notes {
     }
 }
 
+/// What [`Builder::inks`] makes of a layer.
+enum Inks {
+    /// The layer's ink amounts as a CMYK image, at its place on the canvas.
+    Kept(i64, i64, Box<craft_image_codecs::Image>),
+    /// A layer read as RGBA instead, with its transparency plane when it was decoded to see whether
+    /// it is opaque. The flag says the pixel or memory limit prevented keeping opaque inks.
+    Rgb(Option<Vec<u8>>, bool),
+}
+
 struct Builder<'a, F> {
     h: &'a Header<'a>,
     records: &'a [Record<'a>],
@@ -930,6 +973,8 @@ struct Builder<'a, F> {
     /// Bytes held by the copies of what is below the pass-through groups being merged.
     held: u64,
     cmyk: F,
+    /// The file's CMYK ICC profile, which the images kept as inks carry.
+    icc: Option<&'a [u8]>,
     doc: Document,
     /// Canvas pixels to points.
     to_doc: Affine,
@@ -1044,6 +1089,12 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
 
     /// Record `i`'s pixels as straight RGBA, at their place on the canvas; `None` when it has none.
     fn image(&self, i: usize) -> Result<Option<(i64, i64, RgbaImage)>, String> {
+        self.image_with(i, None)
+    }
+
+    /// [`Self::image`], with `alpha`, the record's transparency plane when it has already been
+    /// decoded, in place of decoding it again.
+    fn image_with(&self, i: usize, alpha: Option<Vec<u8>>) -> Result<Option<(i64, i64, RgbaImage)>, String> {
         let rec = self.record(i)?;
         let h = self.h;
         let max_side = if h.psb { 300_000 } else { 30_000 };
@@ -1082,7 +1133,13 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             }
         };
         let planes = (0..colors as i16).map(plane).collect::<Result<Vec<_>, _>>()?;
-        let alpha = plane(-1)?;
+        let alpha = match alpha {
+            Some(alpha) => Some(alpha),
+            None => match rec.channels.iter().find(|(c, _)| *c == -1) {
+                Some((_, data)) => Some(alpha_plane(data, rows, row, h)?),
+                None => None,
+            },
+        };
         let linear = h.depth == 32;
         let img = RgbaImage::from_fn(w as u32, rows as u32, |x, y| {
             let (x, y) = (x as usize, y as usize);
@@ -1094,6 +1151,102 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         });
         self.painted.set(self.painted.get() + 1);
         Ok(Some((i64::from(rec.bounds.left), i64::from(rec.bounds.top), img)))
+    }
+
+    /// Record `i`'s pixels as their ink amounts, at their place on the canvas, in a CMYK file of 8
+    /// or 16 bits: a layer that stores its four inks and either no transparency or transparency that
+    /// is opaque everywhere, at the file's depth, or a solid color fill drawn over the canvas in a
+    /// CMYK color, at 8 bits. [`Inks::Rgb`] for any other layer, and for one of more than
+    /// [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] pixels or that needs more than the memory allowed:
+    /// [`Self::image_with`] reads those as RGBA.
+    fn inks(&self, i: usize) -> Result<Inks, String> {
+        use craft_image_codecs::{ChannelLayout, Image, SampleType};
+        let rec = self.record(i)?;
+        let h = self.h;
+        if h.mode != Mode::Cmyk || !matches!(h.depth, 8 | 16) {
+            return Ok(Inks::Rgb(None, false));
+        }
+        let too_many = |w: usize, rows: usize| w as u64 * rows as u64 > vectorcraft_doc::cmyk::MAX_CMYK_PIXELS;
+        // The inks with their copy of the profile, the TIFF made from them with another, and the
+        // tag writer's temporary copy, held together.
+        let encoded = |inks: u64| ink_tiff_bytes(inks, self.icc.map_or(0, |p| p.len() as u64));
+        match rec.content {
+            Content::Adjustment(_) => return Ok(Inks::Rgb(None, false)),
+            Content::Solid(Some(paint)) if rec.color_over_canvas() => {
+                let Paint::Cmyk(ink) = paint else { return Ok(Inks::Rgb(None, false)) };
+                let (w, rows) = (h.width as usize, h.height as usize);
+                let bytes = 4 * w as u64 * rows as u64;
+                if w == 0 || rows == 0 {
+                    return Ok(Inks::Rgb(None, false));
+                }
+                if too_many(w, rows) || encoded(bytes) > self.max_alloc {
+                    return Ok(Inks::Rgb(None, true));
+                }
+                self.spend(bytes)?;
+                let data = ink.map(byte).repeat(w * rows);
+                let img = Image::from_raw(h.width, h.height, ChannelLayout::Cmyk, SampleType::U8, data).map_err(|e| e.to_string())?;
+                self.painted.set(self.painted.get() + 1);
+                return Ok(Inks::Kept(0, 0, Box::new(img)));
+            }
+            Content::Pixels | Content::Type | Content::Solid(_) | Content::Fill => {}
+        }
+        if rec.stores_nothing() {
+            return Ok(Inks::Rgb(None, false));
+        }
+        let (w, rows) = rec.bounds.size();
+        let max_side = if h.psb { 300_000 } else { 30_000 };
+        if w > max_side || rows > max_side {
+            return Err(DAMAGED.into());
+        }
+        if w == 0 || rows == 0 {
+            return Ok(Inks::Rgb(None, false));
+        }
+        let sample_bytes = usize::from(h.depth / 8);
+        let row = row_bytes(w, h.depth);
+        let out_len = 4 * w as u64 * rows as u64 * sample_bytes as u64;
+        let find = |id: i16| rec.channels.iter().find(|(c, _)| *c == id).map(|(_, data)| *data);
+        let Some(inked) = (0..4).map(find).collect::<Option<Vec<_>>>() else { return Ok(Inks::Rgb(None, false)) };
+        // The RGBA read must fit too. Check it before reading transparency, including when the
+        // inks alone would be too large, so transparent layers aren't counted as memory fallbacks.
+        self.fits((5 * row as u64 + 4 * w as u64).saturating_mul(rows as u64))?;
+        let alpha = if let Some(data) = find(-1) {
+            let alpha = alpha_plane(data, rows, row, h)?;
+            // Opaque in 8 and 16 bits alike: every byte of every sample is 255. A layer that isn't
+            // hands its decoded transparency on to the RGBA read.
+            if alpha.iter().any(|&b| b != 255) {
+                return Ok(Inks::Rgb(Some(alpha), false));
+            }
+            Some(alpha)
+        } else {
+            None
+        };
+        // The transparency and four ink channels read, and the inks put together; then the inks
+        // and their TIFF.
+        if too_many(w, rows) || (5 * row as u64 * rows as u64).saturating_add(out_len).max(encoded(out_len)) > self.max_alloc {
+            return Ok(Inks::Rgb(alpha, true));
+        }
+        drop(alpha);
+        let planes = inked.into_iter().map(|data| layer_channel(data, rows, row, h.psb, h.depth)).collect::<Result<Vec<_>, _>>()?;
+        self.spend(out_len)?;
+        let mut out = Vec::with_capacity(out_len as usize);
+        for y in 0..rows {
+            for x in 0..w {
+                let at = y * row + x * sample_bytes;
+                for plane in &planes {
+                    // Inks are stored as 1 − amount.
+                    let s = plane.get(at..at + sample_bytes).ok_or(DAMAGED)?;
+                    match *s {
+                        [v] => out.push(255 - v),
+                        [hi, lo] => out.extend((65535 - u16::from_be_bytes([hi, lo])).to_ne_bytes()),
+                        _ => return Err(DAMAGED.into()),
+                    }
+                }
+            }
+        }
+        let sample = if h.depth == 16 { SampleType::U16 } else { SampleType::U8 };
+        let img = Image::from_raw(w as u32, rows as u32, ChannelLayout::Cmyk, sample, out).map_err(|e| e.to_string())?;
+        self.painted.set(self.painted.get() + 1);
+        Ok(Inks::Kept(i64::from(rec.bounds.left), i64::from(rec.bounds.top), Box::new(img)))
     }
 
     /// Record `i`'s layer mask as gray values at their place, with the value outside them; `None`
@@ -2413,7 +2566,27 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
 
     /// `img` at `left`, `top` on the canvas as an image of the document named `name`.
     fn image_node(&mut self, name: &str, left: i64, top: i64, img: RgbaImage) -> Result<Node, String> {
-        let RasterImage { key, blob, width, height, .. } = as_png(img, None, self.ppi).map_err(|e| e.to_string())?;
+        let raster = as_png(img, None, self.ppi).map_err(|e| e.to_string())?;
+        Ok(self.raster_node(name, left, top, raster))
+    }
+
+    /// Inks `img` at `left`, `top` on the canvas as a CMYK image of the document named `name`,
+    /// carrying the file's CMYK ICC profile and resolution.
+    fn ink_node(&mut self, name: &str, left: i64, top: i64, mut img: craft_image_codecs::Image) -> Result<Node, String> {
+        // Each image keeps its own copy of the profile.
+        self.spend(self.icc.map_or(0, |p| p.len() as u64))?;
+        img.icc = self.icc.map(<[u8]>::to_vec);
+        img.meta.dpi = self.ppi.map(|(x, y)| (x as f32, y as f32));
+        let size = img.dimensions();
+        let tiff = craft_image_codecs::encode(&img, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default())
+            .map_err(|e| e.to_string())?;
+        let raster = stored(tiff, "image/tiff", size, self.ppi).map_err(|e| e.to_string())?;
+        Ok(self.raster_node(name, left, top, raster))
+    }
+
+    /// Image `raster` at `left`, `top` on the canvas as an image of the document named `name`.
+    fn raster_node(&mut self, name: &str, left: i64, top: i64, raster: RasterImage) -> Node {
+        let RasterImage { key, blob, width, height, .. } = raster;
         let xf = self.to_doc * Affine::translate((left as f64, top as f64));
         let mut n = Node::new(
             self.doc.alloc_id(),
@@ -2421,7 +2594,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         );
         n.name = Some(name.to_string());
         self.doc.images.insert(key, blob);
-        Ok(n)
+        n
     }
 
     /// Layers of the document for `items`, the layers at `level`, bottom first.
@@ -2448,9 +2621,16 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             return Ok(None);
         }
         let children = match &u.body {
-            Body::Layer(i) => match self.image(*i)? {
-                Some((left, top, img)) => vec![Arc::new(self.image_node(&u.name, left, top, img)?)],
-                None => return Ok(None),
+            Body::Layer(i) => match self.inks(*i)? {
+                Inks::Kept(left, top, img) => vec![Arc::new(self.ink_node(&u.name, left, top, *img)?)],
+                Inks::Rgb(alpha, limited) => match self.image_with(*i, alpha)? {
+                    Some((left, top, img)) => {
+                        // Only final nodes count: merge trials draw through `image`, not `node`.
+                        self.notes.rgb_inks += usize::from(limited);
+                        vec![Arc::new(self.image_node(&u.name, left, top, img)?)]
+                    }
+                    None => return Ok(None),
+                },
             },
             Body::Merged(c) => match c.to_image() {
                 Some((left, top, img)) => vec![Arc::new(self.image_node(&u.name, left, top, img)?)],
@@ -2698,7 +2878,8 @@ fn cover(acc: &mut Option<Canvas>, src: &Canvas, max_alloc: u64, spend: &dyn Fn(
 
 /// PSD or PSB file `bytes` with its layers as layers of the document (see the module
 /// documentation), with warnings for what doesn't come in. `None` when the file has no layers (its
-/// merged image is all of it). CMYK converts through `cmyk` (ink amounts 0..1 → sRGB).
+/// merged image is all of it). CMYK that doesn't keep its inks converts through `cmyk` (ink amounts
+/// 0..1 → sRGB).
 pub(super) fn import(
     bytes: &[u8],
     hidden: bool,
@@ -2726,6 +2907,7 @@ pub(super) fn import(
         max_alloc,
         held: 0,
         cmyk,
+        icc: cmyk_profile(&h),
         doc,
         to_doc: Affine::scale_non_uniform(sx, sy),
         ppi,

@@ -594,6 +594,15 @@ pub(super) fn to_rgb(h: &Header<'_>, v: impl Fn(usize) -> f32, cmyk: &impl Fn([f
     }
 }
 
+/// The ICC profile (image resource 1039) of a document, when it is a profile of CMYK colors of at
+/// most 16 MiB.
+pub(super) fn cmyk_profile<'a>(h: &Header<'a>) -> Option<&'a [u8]> {
+    resources(h.resources, false)
+        .find(|(id, _, _)| *id == 1039)
+        .map(|(_, _, data)| data)
+        .filter(|data| data.len() <= 16 << 20 && vectorcraft_doc::cmyk::icc_color_space(data) == Some(*b"CMYK"))
+}
+
 /// An opaque CMYK composite as its original 8- or 16-bit ink samples. Other modes,
 /// composites with transparency, and images beyond the native CMYK pixel or allocation limit return `None`.
 pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_image_codecs::Image>, String> {
@@ -609,10 +618,7 @@ pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_i
     }
     let sample_bytes = usize::from(h.depth / 8);
     let samples = pixels * 4 * sample_bytes as u64;
-    let icc = resources(h.resources, false)
-        .find(|(id, _, _)| *id == 1039)
-        .map(|(_, _, data)| data)
-        .filter(|data| data.len() <= 16 << 20 && vectorcraft_doc::cmyk::icc_color_space(data) == Some(*b"CMYK"));
+    let icc = cmyk_profile(&h);
     if samples.saturating_mul(2).saturating_add(icc.map_or(0, |p| p.len() as u64)) > max_alloc {
         return Ok(None);
     }
