@@ -73,6 +73,7 @@ mod paint;
 mod panelcmds;
 pub mod params;
 mod path;
+pub use path::can_join_selection;
 pub(crate) mod pathops;
 mod patterncmds;
 pub mod patternlib;

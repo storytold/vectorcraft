@@ -60,7 +60,7 @@ pub use svg_glyph::{SvgGlyphReader, set_svg_glyph_reader};
 
 pub use kept::{KeptLayoutsFrame, LayoutStamp, keep_layout, take_kept_layout};
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
-pub use layout::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_with, scaled};
+pub use layout::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_for_proof, layout_with, scaled};
 pub use shape::{aki_space, drawn_chars, inseparable, kinsoku_set_from, line_start_space, repeat_base, spacing_scale};
 pub use vectorcraft_doc::TextObject;
 
@@ -97,6 +97,8 @@ pub struct LayoutOptions {
     /// Overrides the object's paragraph composer (`None` = use `ParaStyle::composer`).
     pub composer: Option<Composer>,
     pub features: OtFeatures,
+    /// Keep foreground ink links in generated color glyphs for separation previews.
+    pub color_glyph_ink_links: bool,
 }
 
 impl Default for LayoutOptions {
@@ -114,6 +116,7 @@ impl Default for LayoutOptions {
             fit: AreaFit::None,
             composer: None,
             features: OtFeatures::default(),
+            color_glyph_ink_links: false,
         }
     }
 }

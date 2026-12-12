@@ -994,7 +994,7 @@ fn next_group(cx: &ToolContext, ancestry: &[NodeId]) -> Option<NodeId> {
 /// Is `id` selected as an object: itself, or inside a selected group or other selected object? A
 /// press on a member of a selected group keeps the group selected, and a drag moves the group
 /// whole, as for a path that is itself selected.
-fn in_selection(cx: &ToolContext, id: NodeId) -> bool {
+pub(crate) fn in_selection(cx: &ToolContext, id: NodeId) -> bool {
     !cx.selection.objects.is_empty()
         && (cx.selection.contains(id) || cx.doc.ancestry(id).is_some_and(|a| a.iter().any(|x| cx.selection.contains(*x))))
 }
@@ -2371,6 +2371,10 @@ impl DirectSelectionTool {
         // their meshes selected whole; with Shift a mesh is toggled only when it gains its first
         // picked point or loses its last one.
         let mut meshed: Vec<NodeId> = vec![];
+        // With Shift, the objects inside a selected group that gain their first picked point:
+        // toggling one would take it out of the group's selection, so each is added instead.
+        let mut joined: Vec<NodeId> = vec![];
+        let joins = |id: NodeId, any: bool| toggle && any && !cx.selection.contains(id) && in_selection(cx, id);
         if !self.group {
             let mut inside: Vec<(NodeId, usize)> = vec![];
             walk_pickable(cx.doc, cx.isolation, |n| {
@@ -2382,7 +2386,9 @@ impl DirectSelectionTool {
             });
             for (id, any) in self.mesh.marquee(&inside, toggle) {
                 meshed.push(id);
-                if !toggle || cx.selection.contains(id) != any {
+                if joins(id, any) {
+                    joined.push(id);
+                } else if !toggle || cx.selection.contains(id) != any {
                     sel.push((id, vec![]));
                 }
             }
@@ -2425,7 +2431,9 @@ impl DirectSelectionTool {
             }
             // With Shift the type is toggled only when it gains its first selected frame
             // anchor or loses its last one.
-            if !toggle || cx.selection.contains(*id) != any {
+            if joins(*id, any) {
+                joined.push(*id);
+            } else if !toggle || cx.selection.contains(*id) != any {
                 sel.push((*id, vec![]));
             }
         }
@@ -2438,6 +2446,7 @@ impl DirectSelectionTool {
             }
         }
         sel.retain(|(id, _)| editable(*id));
+        joined.retain(|id| editable(*id));
         // Direct Selection: a segment the marquee crosses with neither of its anchors inside it is
         // selected, as a click on it selects it (#4654).
         let mut crossed: Vec<(NodeId, Vec<AnchorRef>)> = vec![];
@@ -2457,11 +2466,13 @@ impl DirectSelectionTool {
         self.frame = marked;
         let items: Vec<Value> = sel.iter().map(|(id, v)| json!({"id": id.0, "anchors": anchors_json(v)})).collect();
         let art = Action::Exec("select.anchorsMany".into(), json!({"items": items, "mode": if toggle { "toggle" } else { "set" }}));
+        let joined: Vec<Value> = joined.iter().map(|id| json!({"id": id.0, "anchors": []})).collect();
+        let join = (!joined.is_empty()).then(|| Action::Exec("select.anchorsMany".into(), json!({"items": joined, "mode": "add"})));
         let mode = if toggle { "toggle" } else { "add" };
         let segments = crossed
             .iter()
             .map(|(id, segs)| Action::Exec("select.segments".into(), json!({"id": id.0, "segments": anchors_json(segs), "mode": mode})));
-        let mut out: Vec<Action> = std::iter::once(art).chain(segments).chain(crate::rulerguide::marquee_select(cx, r, false)).collect();
+        let mut out: Vec<Action> = std::iter::once(art).chain(join).chain(segments).chain(crate::rulerguide::marquee_select(cx, r, false)).collect();
         if !self.frame.is_empty() {
             out.push(Action::Notify(FRAME_PICKED.into()));
         }

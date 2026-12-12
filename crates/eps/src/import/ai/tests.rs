@@ -1659,18 +1659,6 @@ fn the_compound_of_clipping_paths_keeps_their_knockout_shape() {
 fn several_clipping_paths_clip_to_their_intersection() {
     let square = rect_path(0.0, 0.0, 80.0, 80.0);
     let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
-    // (clipping, fill color, bounds) of a clipping group's children, with a nested clipping group's children listed
-    // after it.
-    type Level = Vec<(bool, Option<Color>, Option<Rect>)>;
-    fn levels(children: &[Arc<Node>]) -> Vec<Level> {
-        let mut out = vec![];
-        let mut at = children;
-        loop {
-            out.push(at.iter().map(|c| (matches!(c.kind, NodeKind::Path { clipping: true, .. }), fill(c).color(), c.geometric_bounds())).collect());
-            let Some(NodeKind::Group { children, clip: true }) = at.last().map(|c| &c.kind) else { return out };
-            at = children;
-        }
-    }
     let red = Some(Color::rgb(1.0, 0.0, 0.0));
     let blue = Some(Color::rgb(0.0, 0.0, 1.0));
     // A rectangle as written, in the document's coordinates (y down from the 100 pt high page's top).
@@ -1737,28 +1725,86 @@ fn several_clipping_paths_clip_to_their_intersection() {
     assert_eq!(in_mask.len(), 2, "{in_mask:?}");
     assert_eq!((in_mask[0][0].0, in_mask[0][0].2, in_mask[1][0]), (true, ra, (true, None, rb)));
     assert_eq!(in_mask[1].len(), 2, "{in_mask:?}");
-    // Clipping paths are nested as far as the document's depth limit allows; past it they are refused rather than
-    // merged away, in a clipping group, a layer and an opacity mask's art.
-    let fits = |text: &dyn Fn(usize) -> String| (2..400).take_while(|n| read(stream(&layer(&text(*n))).as_bytes()).is_ok()).last().unwrap();
+}
+
+/// Clipping paths are nested as far as the document's depth limit allows, in a clipping group, a layer and an opacity
+/// mask's art. Past it, eligible plain clipping paths are read as one path for their common area, with a note.
+/// Unsupported clips and output that still exceeds the limit keep the refusal path.
+#[test]
+fn clipping_paths_too_many_to_nest_are_read_as_one() {
+    let square = rect_path(0.0, 0.0, 80.0, 80.0);
+    let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
+    let red = Some(Color::rgb(1.0, 0.0, 0.0));
+    // A rectangle as written, in the document's coordinates (y down from the 100 pt high page's top).
+    let r = |x0, y0, x1, y1| Some(Rect::new(x0, 100.0 - y1, x1, 100.0 - y0));
+    let ra = r(20.0, 20.0, 60.0, 60.0);
+    let combined = |body: &str| {
+        let r = read_ok(&layer(body));
+        let one = r.warnings.iter().any(|w| w.contains("read as one clipping path"));
+        (one, r)
+    };
+    let fits = |text: &dyn Fn(usize) -> String| (2..400).take_while(|n| !combined(&text(*n)).0).last().unwrap();
     let deep = |n: usize, last: &str| format!("0 Ae\nq\n{}{last}{RED}{square}f\nQ\n", format!("{a}h\nW\nn\n").repeat(n));
     // The layer is 1 deep, the clipping group 2, and the art in the innermost of `n` levels `n + 2`.
     let in_group = fits(&|n| deep(n, ""));
     assert_eq!(in_group, vectorcraft_doc::MAX_DEPTH - 2);
-    let r = read_ok(&layer(&deep(in_group, "")));
-    let NodeKind::Group { children, clip: true } = &art(&r.doc)[0].kind else { panic!("{:?}", art(&r.doc)[0].kind) };
-    assert_eq!(levels(children).len(), in_group, "{:?}", r.warnings);
-    assert!(read(stream(&layer(&deep(400, ""))).as_bytes()).unwrap_err().contains("nested too deeply"));
+    let got = read_ok(&layer(&deep(in_group, "")));
+    let NodeKind::Group { children, clip: true } = &art(&got.doc)[0].kind else { panic!("{:?}", art(&got.doc)[0].kind) };
+    assert_eq!(levels(children).len(), in_group, "{:?}", got.warnings);
+    // One more, or far more than the reader nests: one level, clipped to where the paths overlap.
+    let overlap = r(25.0, 25.0, 60.0, 55.0);
+    for n in [in_group / 2 + 1, 200] {
+        let (one, got) = combined(&format!("0 Ae\nq\n{}{RED}{square}f\nQ\n", format!("{a}h\nW\nn\n{b}h\nW\nn\n").repeat(n)));
+        assert!(one, "{n}: {:?}", got.warnings);
+        let NodeKind::Group { children, clip: true } = &art(&got.doc)[0].kind else { panic!("{:?}", art(&got.doc)[0].kind) };
+        assert_eq!(levels(children), [[(true, None, overlap), (false, red, r(0.0, 0.0, 80.0, 80.0))]], "{n}");
+        assert!(got.doc.layers[0].children().unwrap().len() == 1, "{n}");
+    }
     let in_layer = fits(&|n| format!("{}{RED}{square}f\n", format!("{a}h\nW\nn\n").repeat(n)));
     assert_eq!(in_layer, vectorcraft_doc::MAX_DEPTH - 1);
-    let in_mask = fits(&|n| {
-        let art: String = format!("{}1 g\n{square}f\n", format!("{a}h\nW\nn\n").repeat(n)).lines().map(|l| format!("%_{l}\n")).collect();
+    let (one, got) = combined(&format!("{}{RED}{square}f\n", format!("{a}h\nW\nn\n{b}h\nW\nn\n").repeat(in_layer)));
+    let NodeKind::Layer { clip: true, children, .. } = &got.doc.layers[0].kind else { panic!("{:?}", got.doc.layers[0].kind) };
+    assert!(one, "{:?}", got.warnings);
+    assert_eq!(levels(children), [[(true, None, overlap), (false, red, r(0.0, 0.0, 80.0, 80.0))]]);
+    let in_mask_art = |n: usize, paths: &str| {
+        let art: String = format!("{}1 g\n{square}f\n", paths.repeat(n)).lines().map(|l| format!("%_{l}\n")).collect();
         format!("{RED}{square}f\n%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n")
-    });
+    };
+    let in_mask = fits(&|n| in_mask_art(n, &format!("{a}h\nW\nn\n")));
     // The masked object is 2 deep and its mask's art 3.
     assert_eq!(in_mask, vectorcraft_doc::MAX_DEPTH - 3);
-    // A compound clipping path holds its subpaths one level down: as the innermost one, it adds a level.
+    let (one, got) = combined(&in_mask_art(in_mask, &format!("{a}h\nW\nn\n{b}h\nW\nn\n")));
+    assert!(one, "{:?}", got.warnings);
+    let m = art(&got.doc)[0].extras().mask.clone().unwrap();
+    let NodeKind::Group { children, clip: true } = &m.art.kind else { panic!("{:?}", m.art.kind) };
+    assert_eq!((levels(children).len(), levels(children)[0][0]), (1, (true, None, overlap)));
+    // A clipping group too deep for the document even with one clipping path is still refused: the document would
+    // drop that clipping path and show the art unclipped.
+    let pairs = format!("{a}h\nW\nn\n{b}h\nW\nn\n").repeat(150);
+    let in_groups = |n: usize| format!("{}0 Ae\nq\n{pairs}{RED}{square}f\nQ\n{}", "0 Ae\nu\n".repeat(n), "U\n".repeat(n));
+    assert!(combined(&in_groups(vectorcraft_doc::MAX_DEPTH - 4)).0);
+    let refused = read(stream(&layer(&in_groups(vectorcraft_doc::MAX_DEPTH - 2))).as_bytes());
+    assert!(refused.as_ref().err().is_some_and(|e| e.contains("nested too deeply")), "{:?}", refused.map(|r| r.warnings));
+    // A compound clipping path holds its subpaths one level down: as the innermost one, it adds a level, and the
+    // clipping paths become one, where all of them, the compound path's union among them, overlap.
     let compound_last = format!("*u\n{a}h\nW\nn\n{b}h\nW\nn\n*U\n");
-    assert!(read(stream(&layer(&deep(in_group - 1, &compound_last))).as_bytes()).unwrap_err().contains("nested too deeply"));
+    let (one, got) = combined(&deep(in_group - 1, &compound_last));
+    assert!(one, "{:?}", got.warnings);
+    let NodeKind::Group { children, clip: true } = &art(&got.doc)[0].kind else { panic!("{:?}", art(&got.doc)[0].kind) };
+    assert_eq!(levels(children), [[(true, None, ra), (false, red, r(0.0, 0.0, 80.0, 80.0))]]);
+}
+
+/// (clipping, fill color, bounds) of a clipping group's children, with a nested clipping group's children listed
+/// after it.
+type Level = Vec<(bool, Option<Color>, Option<Rect>)>;
+fn levels(children: &[Arc<Node>]) -> Vec<Level> {
+    let mut out = vec![];
+    let mut at = children;
+    loop {
+        out.push(at.iter().map(|c| (matches!(c.kind, NodeKind::Path { clipping: true, .. }), fill(c).color(), c.geometric_bounds())).collect());
+        let Some(NodeKind::Group { children, clip: true }) = at.last().map(|c| &c.kind) else { return out };
+        at = children;
+    }
 }
 
 /// A clipping group's clipping path can sit alone in a group of its own, after the art it clips (`q … u <path> W n U

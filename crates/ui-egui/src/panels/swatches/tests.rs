@@ -1850,6 +1850,22 @@ fn the_active_tint_or_gradient_swatch_is_highlighted_and_a_tint_edits_its_base()
     assert_eq!(dialog_field(&app, KIND, "name"), json!("Ink"), "a tint swatch opens its base's options");
 }
 
+/// Art painted with a pattern highlights that pattern's swatch.
+#[test]
+fn the_active_pattern_swatch_is_highlighted() {
+    let mut app = app();
+    let tile = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.pattern.make", json!({"ids": [tile], "name": "Dots", "width": 20, "height": 20})).unwrap();
+    app.run("object.pattern.done", json!({})).unwrap();
+    let art = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [art]})).unwrap();
+    assert_ne!(active_swatch(&app).as_deref(), Some("Dots"), "before the pattern is applied");
+    app.run("paint.setFill", json!({"swatch": "Dots"})).unwrap();
+    assert_eq!(active_swatch(&app).as_deref(), Some("Dots"));
+    let unknown: Paint = serde_json::from_value(json!({"type": "pattern", "pattern": "Stripes"})).unwrap();
+    assert_eq!(swatch_of(&doc(&app), &unknown), None, "a pattern no swatch holds");
+}
+
 /// Selecting art scrolls the tiles to its swatch, once, and clears the panel's own selection so
 /// that swatch is the one highlighted.
 #[test]

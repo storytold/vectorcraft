@@ -1,7 +1,7 @@
 use craft::layers::ui::thumbs::{LayerThumb, LayerThumbKind}; // PLAN: assumed path of craft-layers' thumbnail key
 use craft::ui::primitives::textures::{LoadFailure, LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft_geom::PathData;
-use vectorcraft_doc::{NodeKind, TextKind};
+use vectorcraft_doc::{ColorMode, NodeKind, TextKind};
 
 use super::model::RowId; // PLAN: assumed document-panels-w7's `RowId::{Node(NodeId), Guide(usize), Spine(NodeId)}`
 use super::{Arc, Document, Node, NodeId};
@@ -47,10 +47,11 @@ pub(crate) fn retain_open(ctx: &egui::Context, uids: &[u64]) {
     link_thumbnails(ctx).retain(ctx, |key| uids.contains(&key.uid));
 }
 
-/// The version of `node`'s picture: the node's identity, since an unchanged node keeps its `Arc`
-/// allocation and an edited one gets another, and the paper it is drawn on.
-fn node_revision(node: &Arc<Node>, request: &ThumbRequest, paper: Option<[u8; 4]>) -> Revision {
-    Revision::of(&(Arc::as_ptr(node) as usize, request.side, paper))
+/// The version of `node`'s picture in `doc`: the node's identity, since an unchanged node keeps its
+/// `Arc` allocation and an edited one gets another, the paper it is drawn on, and whether `doc` is a
+/// CMYK document, whose nodes are drawn through ink planes.
+fn node_revision(doc: &Document, node: &Arc<Node>, request: &ThumbRequest, paper: Option<[u8; 4]>) -> Revision {
+    Revision::of(&(Arc::as_ptr(node) as usize, request.side, paper, doc.color_mode == ColorMode::Cmyk))
 }
 
 /// White paper, which the Layers panel's thumbnails show art on, as the Symbols panel's do.
@@ -87,7 +88,7 @@ impl LayerThumbs<'_> {
 
 impl ThumbSource<LayerThumb<RowId>> for LayerThumbs<'_> {
     fn revision(&self, key: &LayerThumb<RowId>, request: &ThumbRequest) -> Revision {
-        self.node(key).map_or_else(Revision::default, |n| node_revision(&n, request, self.paper))
+        self.node(key).map_or_else(Revision::default, |n| node_revision(self.doc, &n, request, self.paper))
     }
 
     fn render(&self, key: &LayerThumb<RowId>, request: &ThumbRequest) -> ThumbRender {
@@ -117,7 +118,7 @@ impl<'a, F: Fn(NodeId) -> Option<Arc<Node>>> NodeThumbs<'a, F> {
 
 impl<F: Fn(NodeId) -> Option<Arc<Node>>> ThumbSource<NodeThumb> for NodeThumbs<'_, F> {
     fn revision(&self, key: &NodeThumb, request: &ThumbRequest) -> Revision {
-        (self.lookup)(key.node).map_or_else(Revision::default, |n| node_revision(&n, request, None))
+        (self.lookup)(key.node).map_or_else(Revision::default, |n| node_revision(self.doc, &n, request, None))
     }
 
     fn render(&self, key: &NodeThumb, request: &ThumbRequest) -> ThumbRender {
@@ -675,6 +676,23 @@ mod tests {
         crate::canvas::clear_handed_over();
         let Ok(LoadedPicture::Image(there)) = job(&Cancel::new()) else { panic!("the job draws the node") };
         crate::canvas::assert_handed_over(&there, "a thumbnail made on a lane");
+    }
+
+    /// A document put in CMYK draws its rows through ink planes: a row whose object is unchanged (a
+    /// Gray fill keeps its color) is drawn again, in the Layers and Links panels.
+    #[test]
+    fn rows_are_drawn_again_when_the_document_color_mode_changes() {
+        let request = ThumbRequest::for_cell(24.0, 1.0);
+        let (rgb, n) = doc_with(|id| rect(id.0));
+        let mut edited = (*rgb).clone();
+        edited.color_mode = ColorMode::Cmyk;
+        let cmyk = Arc::new(edited);
+        assert!(Arc::ptr_eq(&n, &node_arc(&cmyk, n.id).unwrap()), "the row's object is unchanged");
+        let row = LayerThumb::pixels(RowId::Node(n.id), craft::layers::ui::thumbs::ThumbContents::LayerBounds);
+        let layers = |doc: &Arc<Document>| LayerThumbs { doc, paper: None }.revision(&row, &request);
+        let link = |doc: &Arc<Document>| NodeThumbs::new(doc, |id| node_arc(doc, id)).revision(&NodeThumb { uid: 1, node: n.id }, &request);
+        assert_ne!(layers(&rgb), layers(&cmyk), "the Layers row");
+        assert_ne!(link(&rgb), link(&cmyk), "the Links row");
     }
 
     /// The thumbnail `source` makes at once for row `key`.

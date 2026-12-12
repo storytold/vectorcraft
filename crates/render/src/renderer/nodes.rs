@@ -335,7 +335,7 @@ impl Renderer {
             && let Some(region) = self.clip_of(&m.art)
             && shape_masked_image(a, im, &region.0)
         {
-            self.draw_image_in(ctx, f, &f.doc.shown_image(a, im), Some(&region), images::image_tint(f.doc, a, f.ink), a.extras().pixelated);
+            self.draw_image_in(ctx, f, &f.doc.shown_image(a, im), Some(&region), images::image_tint(f.doc, a, f.ink), a.extras());
             self.stats.drawn += 1;
             return;
         }
@@ -397,8 +397,26 @@ impl Renderer {
         // A proof that preserves the colors' numbers leaves the mask's images as they are, as it
         // leaves its colors: the frame's, or the ink's in a pattern's tile drawn for that proof.
         let preserving = crate::proof::preserving(f.opts).is_some() || crate::ink::proof_of(f.ink).is_some_and(|p| crate::proof::preserves(&p));
-        let plates = if preserving { None } else { f.plates };
-        self.draw_kept_node(&mut mctx, &Frame { mt: false, exact_pans: true, ink: Ink::Display, plates, ..*f }, &m.art);
+        let original = f.unseparated;
+        let symbols = original.map(|doc| doc.symbol_boxes().quick());
+        let opts = original.map(|_| RenderOptions { proof: None, overprint_preview: false, ..f.opts.clone() });
+        let frame = Frame {
+            mt: false,
+            exact_pans: true,
+            ink: Ink::Display,
+            plates: if preserving || original.is_some() { None } else { f.plates },
+            doc: original.unwrap_or(f.doc),
+            symbols: symbols.as_ref().unwrap_or(f.symbols),
+            opts: opts.as_ref().unwrap_or(f.opts),
+            unseparated: None,
+            unseparated_art: None,
+            neutral_editor_marks: false,
+            editor_marks: None,
+            blended_editor_marks: None,
+            editor_probe: None,
+            ..*f
+        };
+        self.draw_kept_node(&mut mctx, &frame, &m.art);
         let incomplete = self.image_left_out.unwrap_or(false)
             || crate::pattern::images_left_out() > pattern_images_left_out
             || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);
@@ -591,7 +609,15 @@ impl Renderer {
         if !outline && (opacity < 1.0 || n.blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
             let blends = self.blends_through(n);
             let bounds = if blends { self.node_bounds(f.symbols, n) } else { None };
-            let comp = Composite { blend: n.blend, opacity, isolated: n.isolate, blends, bounds, ..Default::default() };
+            let comp = Composite {
+                blend: n.blend,
+                editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, n),
+                opacity,
+                isolated: n.isolate,
+                blends,
+                bounds,
+                ..Default::default()
+            };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_content(c, fr, n, knockout));
         } else {
             self.draw_content(ctx, f, n, knockout);
@@ -658,7 +684,7 @@ impl Renderer {
                     {
                         let im = f.doc.shown_image(image, im);
                         self.stacked = self.stack_of(f, image);
-                        self.draw_image_in(ctx, f, &im, Some(&region), images::image_tint(f.doc, image, f.ink), image.extras().pixelated);
+                        self.draw_image_in(ctx, f, &im, Some(&region), images::image_tint(f.doc, image, f.ink), image.extras());
                         self.stats.drawn += 1;
                         return;
                     }
@@ -687,14 +713,15 @@ impl Renderer {
                     // [`MAX_GUIDE_DASHES`] (by its control polygon, which is at least as long) it
                     // is drawn solid.
                     let h = self.hairline;
-                    if dots && polygon_length(&screen) / (4.0 * h) <= MAX_GUIDE_DASHES {
-                        ctx.set_transform(Affine::IDENTITY);
-                        ctx.set_stroke(kurbo::Stroke::new(1.5 * h).with_dashes(0.0, [1.5 * h, 2.5 * h]));
-                        ctx.set_paint(f.ink.fixed([r, g, b, 255]));
-                        ctx.stroke_path(&screen);
+                    let stroke = if dots && polygon_length(&screen) / (4.0 * h) <= MAX_GUIDE_DASHES {
+                        kurbo::Stroke::new(1.5 * h).with_dashes(0.0, [1.5 * h, 2.5 * h])
                     } else {
-                        self.hairline(ctx, f, &bp, [r, g, b, 255]);
-                    }
+                        kurbo::Stroke::new(h)
+                    };
+                    ctx.set_transform(Affine::IDENTITY);
+                    ctx.set_stroke(stroke);
+                    ctx.set_paint(f.editor_paint([r, g, b, 255]));
+                    ctx.stroke_path(&screen);
                 } else {
                     self.draw_shape(ctx, f, n, &bp, *rule);
                 }
@@ -710,7 +737,7 @@ impl Renderer {
             NodeKind::Text(t) => self.draw_text(ctx, f, n, t),
             NodeKind::Image(im) if !n.is_distorted_image() => {
                 self.stacked = self.stack_of(f, n);
-                self.draw_image_in(ctx, f, &f.doc.shown_image(n, im), None, images::image_tint(f.doc, n, f.ink), n.extras().pixelated);
+                self.draw_image_in(ctx, f, &f.doc.shown_image(n, im), None, images::image_tint(f.doc, n, f.ink), n.extras());
                 // Crossed by the node's own link: a color mask's copy of the image has none.
                 self.cross_linked_image(ctx, f, n);
             }
@@ -728,7 +755,12 @@ impl Renderer {
                     };
                     self.symbol_nodes = used;
                     if let Some((art, kept)) = placed {
-                        self.draw_placed_art(ctx, f, &art, kept);
+                        let original = f
+                            .unseparated
+                            .and_then(|doc| doc.symbols.iter().find(|s| s.name == *symbol))
+                            .map(|sym| vectorcraft_doc::symbol_overrides::instance_art(&sym.art, f.unseparated_node(n.id).unwrap_or(n)));
+                        let frame = Frame { unseparated_art: original.as_ref(), ..*f };
+                        self.draw_placed_art(ctx, &frame, &art, kept);
                     }
                 }
             }
