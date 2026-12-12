@@ -46,6 +46,64 @@ pub(in super::super) fn components(pd: &PathData) -> Vec<PathData> {
     groups.into_iter().map(PathData::new).collect()
 }
 
+/// How many even steps in t [`cut_subpath`] samples `c` at, so that neighboring samples are at most
+/// `step` pt apart (at least 24, at most 4096), and whether the most fell short of that.
+fn sample_count(c: CubicBez, step: f64) -> (usize, bool) {
+    const K: usize = 24;
+    const MAX_SAMPLES: usize = 4096;
+    // The curve moves at most 3 times its longest control-polygon edge per unit of t, so with
+    // n samples, neighboring samples are at most 3 · edge / n apart.
+    let edge = (c.p1 - c.p0).hypot().max((c.p2 - c.p1).hypot()).max((c.p3 - c.p2).hypot());
+    let wanted = (3.0 * edge / step).ceil();
+    if wanted.is_finite() && wanted > K as f64 { ((wanted as usize).min(MAX_SAMPLES), wanted > MAX_SAMPLES as f64) } else { (K, false) }
+}
+
+/// The parameters strictly inside `c` where it crosses `edges`, and halfway between neighboring
+/// crossings (and between each end and the crossing next to it), so a stretch of `c` inside the
+/// area the edges outline is sampled however long `c` is.
+fn crossings(c: CubicBez, edges: &[Line]) -> Vec<f64> {
+    let xs = [c.p0.x, c.p1.x, c.p2.x, c.p3.x];
+    let ys = [c.p0.y, c.p1.y, c.p2.y, c.p3.y];
+    let (x0, x1) = (xs.iter().copied().fold(f64::INFINITY, f64::min), xs.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    let (y0, y1) = (ys.iter().copied().fold(f64::INFINITY, f64::min), ys.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    // The curve lies within its control points' bounds, so an edge outside them does not cross it.
+    let mut ts: Vec<f64> = edges
+        .iter()
+        .filter(|e| e.p0.x.min(e.p1.x) <= x1 && e.p0.x.max(e.p1.x) >= x0 && e.p0.y.min(e.p1.y) <= y1 && e.p0.y.max(e.p1.y) >= y0)
+        .flat_map(|e| PathSeg::Cubic(c).intersect_line(*e))
+        .map(|x| x.segment_t)
+        .filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0)
+        .collect();
+    ts.sort_by(f64::total_cmp);
+    let mids: Vec<f64> = [0.0].iter().chain(&ts).zip(ts.iter().chain(&[1.0])).map(|(a, b)| 0.5 * (a + b)).collect();
+    ts.extend(mids);
+    ts
+}
+
+/// How closely [`outline_edges`] follows an area's outline for a cut sampled every `step` pt: a
+/// quarter of the step, from 0.0001 to 0.1 pt.
+fn edge_tolerance(step: f64) -> f64 {
+    (step / 4.0).clamp(1e-4, 0.1)
+}
+
+/// The straight edges of `area`'s outline, flattened to within `tolerance` pt.
+fn outline_edges(area: &BezPath, tolerance: f64) -> Vec<Line> {
+    let (mut edges, mut start, mut last) = (vec![], Point::ZERO, Point::ZERO);
+    kurbo::flatten(area, tolerance, |el| match el {
+        kurbo::PathEl::MoveTo(p) => (start, last) = (p, p),
+        kurbo::PathEl::LineTo(p) => {
+            edges.push(Line::new(last, p));
+            last = p;
+        }
+        kurbo::PathEl::ClosePath => {
+            edges.push(Line::new(last, start));
+            last = start;
+        }
+        _ => {}
+    });
+    edges
+}
+
 /// The pieces of `sp` where `remove(point)` is false. `None` when nothing is removed. Each segment
 /// is sampled at least every `step` pt (and at least 24 times), so a removed stretch at least
 /// `step` long is found, and also at the parameters `extra` gives for it.
@@ -54,18 +112,12 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
     if nseg == 0 {
         return sp.anchors.first().filter(|a| remove(a.p)).map(|_| vec![]);
     }
-    const K: usize = 24;
-    const MAX_SAMPLES: usize = 4096;
     let mut runs: Vec<Vec<(usize, f64, f64)>> = vec![];
     let mut cur: Vec<(usize, f64, f64)> = vec![];
     let mut any = false;
     for i in 0..nseg {
         let c = sp.segment(i);
-        // The curve moves at most 3 times its longest control-polygon edge per unit of t, so with
-        // n samples, neighboring samples are at most 3 · edge / n apart.
-        let edge = (c.p1 - c.p0).hypot().max((c.p2 - c.p1).hypot()).max((c.p3 - c.p2).hypot());
-        let wanted = (3.0 * edge / step).ceil();
-        let samples = if wanted.is_finite() && wanted > K as f64 { (wanted as usize).min(MAX_SAMPLES) } else { K };
+        let (samples, _) = sample_count(c, step);
         let mut ts: Vec<f64> = (1..=samples).map(|k| k as f64 / samples as f64).collect();
         let more = extra(c);
         if !more.is_empty() {
@@ -128,7 +180,13 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
     }
     let out = runs
         .iter()
-        .filter(|r| r.len() > 1 || r[0].2 - r[0].1 > 1e-4)
+        // A piece within one segment is kept when it spans more than 0.0001 of the segment's t, or
+        // when its control polygon is longer than 0.001 pt (a piece of a very long segment).
+        .filter(|r| {
+            let (i, t0, t1) = r[0];
+            let c = sp.segment(i).subsegment(t0..t1);
+            r.len() > 1 || t1 - t0 > 1e-4 || (c.p1 - c.p0).hypot() + (c.p2 - c.p1).hypot() + (c.p3 - c.p2).hypot() > 1e-3
+        })
         .map(|r| {
             let mut anchors: Vec<Anchor> = vec![];
             for &(i, t0, t1) in r {
@@ -155,6 +213,13 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
 /// object (one object per piece when the path had a single subpath), or None if unchanged.
 pub(in super::super) fn erase_outline(pd: &PathData, step: f64, remove: &dyn Fn(Point) -> bool) -> Option<Vec<PathData>> {
     erase_outline_at(pd, step, remove, &|_| vec![])
+}
+
+/// [`erase_outline`] for a `remove` that holds inside the area `edges` outline: a segment too long
+/// to be sampled every `step` pt is also sampled where it crosses the outline and halfway between
+/// those crossings, so a stretch inside the area is found however long the segment is.
+pub(in super::super) fn erase_outline_within(pd: &PathData, step: f64, remove: &dyn Fn(Point) -> bool, edges: &[Line]) -> Option<Vec<PathData>> {
+    erase_outline_at(pd, step, remove, &|c| if sample_count(c, step).1 { crossings(c, edges) } else { vec![] })
 }
 
 /// [`erase_outline`], also sampling each segment at the parameters `extra` gives for it.
@@ -340,6 +405,11 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
         Some(bp) => fill_contains(bp, FillRule::NonZero, q),
         None => dist_to_polyline(&round, squash * q) <= r,
     };
+    let tolerance = edge_tolerance(short / 2.0);
+    let edges = match &outline {
+        Some(bp) => outline_edges(bp, tolerance),
+        None => outline_edges(&region.to_bezpath(), tolerance),
+    };
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, pd, rule) in fill_targets(&st.doc, &st.selection, poly_bounds(&pts, reach), true)? {
         if erase_as_area(&st.doc, id, &pd) {
@@ -348,7 +418,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             plan.push((id, components(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Difference))));
-        } else if let Some(pieces) = erase_outline(&pd, short / 2.0, &under) {
+        } else if let Some(pieces) = erase_outline_within(&pd, short / 2.0, &under, &edges) {
             plan.push((id, pieces));
         }
     }
@@ -409,17 +479,7 @@ fn erase_rect(s: &mut Session, r: Rect) -> Result<Value> {
     // inside the rectangle is found however long the segment is.
     let step = r.width().min(r.height()) / 2.0;
     let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
-    let crossings = |c: CubicBez| {
-        let mut ts: Vec<f64> = (0..4)
-            .flat_map(|k| PathSeg::Cubic(c).intersect_line(Line::new(corners[k], corners[(k + 1) % 4])))
-            .map(|x| x.segment_t)
-            .filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0)
-            .collect();
-        ts.sort_by(f64::total_cmp);
-        let mids: Vec<f64> = [0.0].iter().chain(&ts).zip(ts.iter().chain(&[1.0])).map(|(a, b)| 0.5 * (a + b)).collect();
-        ts.extend(mids);
-        ts
-    };
+    let edges: Vec<Line> = (0..4).map(|k| Line::new(corners[k], corners[(k + 1) % 4])).collect();
     let st = s.doc()?;
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, pd, rule) in fill_targets(&st.doc, &st.selection, r, true)? {
@@ -429,7 +489,7 @@ fn erase_rect(s: &mut Session, r: Rect) -> Result<Value> {
                 continue;
             }
             plan.push((id, components(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Difference))));
-        } else if let Some(pieces) = erase_outline_at(&pd, step, &inside, &crossings) {
+        } else if let Some(pieces) = erase_outline_at(&pd, step, &inside, &|c| crossings(c, &edges)) {
             plan.push((id, pieces));
         }
     }
@@ -521,6 +581,7 @@ fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: [(Vari
         (_, v) => tip[i] - v,
     };
     let short = low(2).max(MIN_BRUSH_SIZE) * low(1).clamp(1.0, 100.0) / 100.0;
+    let edges = outline_edges(&bp, edge_tolerance(short / 2.0));
     let reach = (size + sv) / 2.0;
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, pd, rule) in fill_targets(&st.doc, &st.selection, poly_bounds(&pts, reach), true)? {
@@ -530,7 +591,7 @@ fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: [(Vari
                 continue;
             }
             plan.push((id, components(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Difference))));
-        } else if let Some(pieces) = erase_outline(&pd, short / 2.0, &|q| fill_contains(&bp, FillRule::NonZero, q)) {
+        } else if let Some(pieces) = erase_outline_within(&pd, short / 2.0, &|q| fill_contains(&bp, FillRule::NonZero, q), &edges) {
             plan.push((id, pieces));
         }
     }
@@ -588,10 +649,17 @@ pub(super) fn erase_segments(s: &mut Session, p: &Value) -> Result<Value> {
     let pts = points_param(p, "points", C)?;
     let w = ranged(p, "width", 8.0, PATH_ERASER_WIDTHS, C)?;
     let st = s.doc()?;
+    // The band's outline: the drag stroked at the band's width with round ends.
+    let mut spine = pts.clone();
+    if let [only] = spine[..] {
+        spine.push(only + Vec2::new(0.01, 0.0));
+    }
+    let band = po::outline_stroke(&PathData::single(SubPath::polyline(&spine, false)), w, Cap::Round, Join::Round, 4.0);
+    let edges = outline_edges(&band.to_bezpath(), edge_tolerance(w / 2.0));
     let mut plan = vec![];
     for id in target_paths(&st.doc, &st.selection, poly_bounds(&pts, w)) {
         let (pd, _) = path_of(&st.doc, id)?;
-        if let Some(pieces) = erase_outline(&pd, w / 2.0, &|q| dist_to_polyline(&pts, q) <= w / 2.0) {
+        if let Some(pieces) = erase_outline_within(&pd, w / 2.0, &|q| dist_to_polyline(&pts, q) <= w / 2.0, &edges) {
             plan.push((id, pieces));
         }
     }

@@ -173,6 +173,17 @@ fn rect_cut_keeps_a_long_line_through_a_narrow_rectangle() {
 }
 
 #[test]
+fn rect_cut_keeps_a_very_long_line_through_a_narrow_rectangle() {
+    // A 10000 pt line is sampled at most 4096 times, 2.44 pt apart (at 5000 and 5002.44 near here),
+    // so a 1 pt wide rectangle between two of those points kept nothing of it.
+    let mut s = session();
+    let line = path(&mut s, &[(0.0, 150.0), (10000.0, 150.0)], false);
+    select(&mut s, &[line]);
+    s.execute("path.rectCut", &json!({"rect": [5001, 100, 1, 100]})).unwrap();
+    assert!(near(bounds(&s, line), Rect::new(5001.0, 150.0, 5002.0, 150.0)), "{:?}", bounds(&s, line));
+}
+
+#[test]
 fn mirror_cut_makes_a_symmetric_shape() {
     let mut s = session();
     // A right triangle: mirrored at x = 50 keeping the left, it becomes a house-like pentagon.

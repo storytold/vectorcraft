@@ -2035,6 +2035,28 @@ fn a_narrow_eraser_finds_a_long_line_between_its_samples() {
 }
 
 #[test]
+fn a_narrow_eraser_finds_a_very_long_line_between_its_most_samples() {
+    // A 10000 pt line is sampled at most 4096 times, 2.44 pt apart (at 5000 and 5002.44 near
+    // here), so a 1 pt tip or band across it at 5001.5, from 5001 to 5002, fits between two of them.
+    let erased = |command: &str, p: serde_json::Value| {
+        let mut s = session();
+        line(&mut s, 0.0, 100.0, 10000.0, 100.0);
+        s.execute(command, &p).unwrap();
+        let ps = paths(&s);
+        assert_eq!(ps.len(), 2, "{command} {p}: the line is cut in two");
+        10000.0 - ps.iter().map(|p| p.1.length()).sum::<f64>()
+    };
+    let across = json!([[5001.5, 0], [5001.5, 200]]);
+    let gone = erased("path.eraseRegion", json!({"points": across, "size": 1}));
+    assert!((gone - 1.0).abs() < 0.01, "the fixed tip erased {gone} pt");
+    let gone = erased("path.eraseSegments", json!({"points": across, "width": 1}));
+    assert!((gone - 1.0).abs() < 0.01, "the Path Eraser erased {gone} pt");
+    // A tip whose angle varies is swept as a brush nib; it is round, so it is still 1 pt across.
+    let gone = erased("path.eraseRegion", json!({"points": across, "size": 1, "angleMode": "random", "angleVariation": 30}));
+    assert!((gone - 1.0).abs() < 0.1, "the varied tip erased {gone} pt");
+}
+
+#[test]
 fn path_eraser_splits_selected_path() {
     let mut s = session();
     let id = line(&mut s, 100.0, 100.0, 300.0, 100.0);

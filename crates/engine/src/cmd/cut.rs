@@ -12,7 +12,7 @@ use craft_pathops::BoolOp;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
-use super::draw2::{components, erase_outline, ids_json, replace_with_pieces};
+use super::draw2::{components, erase_outline, erase_outline_within, ids_json, replace_with_pieces};
 use super::edit::selected_roots;
 use super::pathops::{Beside, node_path};
 use super::{CommandSpec, Result, Session, bad, cmd, finite_numbers, has_selection, point_param, str_param};
@@ -263,9 +263,13 @@ fn crop(pd: &PathData, rule: FillRule, rect: Rect) -> Cut {
         return Ok(Some(if r.is_empty() { vec![] } else { vec![r] }));
     }
     let inside = rect.inflate(1e-9, 1e-9);
-    // Sampled at least every half of the rectangle's shorter side, so a line through it is found.
+    // Sampled at least every half of the rectangle's shorter side, and where a segment too long for
+    // that crosses the rectangle's edges, so a line through it is found.
     let step = rect.width().min(rect.height()) / 2.0;
-    let Some(pieces) = erase_outline(pd, step, &|q| !(q.x >= inside.x0 && q.x <= inside.x1 && q.y >= inside.y0 && q.y <= inside.y1)) else {
+    let corners = [rect.origin(), Point::new(rect.x1, rect.y0), Point::new(rect.x1, rect.y1), Point::new(rect.x0, rect.y1)];
+    let edges: Vec<kurbo::Line> = (0..4).map(|k| kurbo::Line::new(corners[k], corners[(k + 1) % 4])).collect();
+    let outside = |q: Point| !(q.x >= inside.x0 && q.x <= inside.x1 && q.y >= inside.y0 && q.y <= inside.y1);
+    let Some(pieces) = erase_outline_within(pd, step, &outside, &edges) else {
         return Ok(None);
     };
     Ok(Some(if pd.subpaths.len() == 1 || pieces.is_empty() {
