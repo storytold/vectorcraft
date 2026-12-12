@@ -298,7 +298,9 @@ pub struct ExportOptions {
     /// the settings when the root reopens in pixels. An artboard export omits guides on other
     /// artboards; an all-art export restores artboard guides as canvas guides when the document
     /// has multiple artboards. Root transforms move the settings with the root user space;
-    /// transformed guides that are diagonal or collapsed are omitted with a warning.
+    /// transformed guides that are diagonal or collapsed are omitted with a warning. Guides
+    /// outside the editable coordinate range are omitted; collapsed or out-of-range page bounds
+    /// are ignored.
     pub preserve_editing: bool,
     /// Write `<metadata>` with the document's title, format and File Info (Dublin Core).
     pub metadata: bool,

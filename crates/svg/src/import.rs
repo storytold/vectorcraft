@@ -227,6 +227,7 @@ pub(crate) fn import_finding(
         foreign: found.foreign,
         sublayers: found.sublayers,
         sublayer_groups: HashSet::new(),
+        guide_layers: HashSet::new(),
         ellipses: found.ellipses,
         screen: k,
         converted_nodes: 1,
@@ -250,7 +251,7 @@ pub(crate) fn import_finding(
     // Root metadata uses the root element's mapping, independently of any child art group.
     let needs_mapping = layers::settings_element(&xml).is_some_and(|s| s.children().any(|n| n.has_tag_name((crate::EDITING_NS, "guide"))))
         || xml.descendants().any(|n| n.has_tag_name((layers::INKSCAPE, "page")));
-    let user = if needs_mapping { Affine::scale(k) * layers::root_mapping(&xml, &tree)? } else { Affine::IDENTITY };
+    let user = if needs_mapping { Affine::scale(k) * layers::root_mapping(&xml, &tree, sizing)? } else { Affine::IDENTITY };
     if let Some(g) = im.wrapper(top) {
         base *= aff(g.transform());
         top = g;
@@ -261,6 +262,12 @@ pub(crate) fn import_finding(
     // The units and guides Preserve Editing kept, in the root's user space (applied once layers
     // exist).
     let settings = saved_settings(&xml, user, &mut im.warnings);
+    // Only retained guides need empty marked destinations. Keep these groups through
+    // conversion so promotion and depth validation see the same layer tree as attachment.
+    if let Some((_, guides)) = &settings {
+        let names: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
+        im.guide_layers = im.sublayers.iter().filter(|id| names.contains(im.name_of(id))).cloned().collect();
+    }
 
     // Top-level `<g id>` elements become layers (as in the reference app), named from their
     // labels (`data-name`…) else their ids; otherwise all art goes into "Layer 1". A clip path on
@@ -361,6 +368,9 @@ pub(crate) fn import_finding(
             return Err(SvgError::TooLarge(im.max_nodes));
         }
         apply_settings(&mut im.doc, settings);
+        // A retained layer can sit at MAX_DEPTH: its newly attached guides add another
+        // level. Merge that branch with the same policy used for imported artwork.
+        im.doc.limit_depth_noting(&mut im.warnings);
     }
     Ok((im.doc, im.warnings, im.found))
 }
@@ -414,6 +424,8 @@ struct Importer {
     sublayers: HashSet<String>,
     /// The groups made of them, made sublayers where they sit in a layer ([`promote_sublayers`]).
     sublayer_groups: HashSet<NodeId>,
+    /// Marked layer elements named by retained settings guides, even when empty.
+    guide_layers: HashSet<String>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
     /// Points per screen pixel (the root's user unit before its `viewBox`): what a non-scaling

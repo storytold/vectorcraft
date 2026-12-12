@@ -352,7 +352,7 @@ impl Importer {
             let children = self.clipped(cp, ts, children, &label)?;
             self.named(id, NodeKind::Group { children, clip: true })?
         } else {
-            if children.is_empty() {
+            if children.is_empty() && !self.guide_layers.contains(g.id()) {
                 return None;
             }
             // An id-less wrapper around a single object (usvg adds these for opacity/transform on
@@ -898,6 +898,7 @@ mod tests {
             foreign: HashMap::new(),
             sublayers: HashSet::new(),
             sublayer_groups: HashSet::new(),
+            guide_layers: HashSet::new(),
             ellipses: HashSet::new(),
             screen: 1.0,
             converted_nodes: 0,

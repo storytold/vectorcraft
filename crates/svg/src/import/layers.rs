@@ -165,7 +165,7 @@ impl RootUnits {
 
 /// Root user units → viewport coordinates, including the root element's own transform.
 /// A transform on a child art group belongs to the artwork, not to root metadata.
-pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree) -> Result<Affine, crate::SvgError> {
+pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree, sizing: ImportSizing) -> Result<Affine, crate::SvgError> {
     #[cfg(test)]
     ROOT_MAPPINGS.set(ROOT_MAPPINGS.get() + 1);
     let root = xml.root_element();
@@ -186,7 +186,7 @@ pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree) -> Resu
     }
     let prefix = probe;
     let probe = format!(r#"{prefix} style="{style}"><rect width="1" height="1"/></svg>"#);
-    let opt = usvg::Options { dpi: RootUnits::of(root).dpi as f32, font_size: DEFAULT_FONT_SIZE as f32, ..usvg::Options::default() };
+    let opt = usvg::Options { dpi: RootUnits::of(root, sizing).dpi as f32, font_size: DEFAULT_FONT_SIZE as f32, ..usvg::Options::default() };
     let resolved = usvg::Tree::from_str(&probe, &opt).map_err(|e| crate::SvgError::Parse(e.to_string()))?;
     fn path_mapping(group: &usvg::Group) -> Option<Affine> {
         group.children().iter().find_map(|node| match node {
@@ -314,9 +314,15 @@ pub(super) fn inkscape_pages(xml: &roxmltree::Document, user: Affine) -> Option<
         .filter_map(|p| {
             let (w, h) = (num(p, "width")?, num(p, "height")?);
             let (x, y) = (num(p, "x").unwrap_or(0.0), num(p, "y").unwrap_or(0.0));
-            // A box too large to add up or to place (1e308 wide) is no page.
+            // Reject collapsed or out-of-range mapped boxes before they can replace the viewport.
             let r = user.transform_rect_bbox(Rect::new(x, y, x + w, y + h));
-            (w > 0.0 && h > 0.0 && r.is_finite()).then_some((p, r))
+            (w > 0.0
+                && h > 0.0
+                && r.is_finite()
+                && r.width() > 0.0
+                && r.height() > 0.0
+                && [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD))
+            .then_some((p, r))
         })
         .take(1000)
         .enumerate()
@@ -345,7 +351,7 @@ pub(super) struct SavedGuide {
     vertical: bool,
     pos: f64,
     artboard: bool,
-    layer: Option<String>,
+    pub(super) layer: Option<String>,
     name: Option<String>,
     hidden: bool,
     locked: bool,
@@ -363,8 +369,8 @@ pub(super) fn settings_element<'a, 'input>(xml: &'a roxmltree::Document<'input>)
 /// The document units and ruler guides that Preserve Editing (`ExportOptions::preserve_editing`)
 /// kept in a `<vectorcraft:settings>` element of `<metadata>`, the guides' positions taken through
 /// `user` (user units → document points). `None` when the file has no such element. Unknown units
-/// read as none, and guides with an unknown orientation or a position that isn't a finite number
-/// are skipped. Root transforms can swap guide axes; diagonal or collapsed guides are skipped
+/// read as none, and guides with an unknown orientation or a non-finite or out-of-range mapped
+/// position are skipped. Root transforms can swap guide axes; diagonal or collapsed guides are skipped
 /// with a warning. Only the first [`MAX_GUIDES`] valid guides are kept, and a warning in `warnings`
 /// says so when more were left out.
 pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: &mut Vec<String>) -> Option<(Option<Unit>, Vec<SavedGuide>)> {
@@ -393,7 +399,7 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
         let p = user * if vertical { craft_geom::Point::new(at, 0.0) } else { craft_geom::Point::new(0.0, at) };
         let vertical = mapped_vertical;
         let pos = if vertical { p.x } else { p.y };
-        pos.is_finite().then_some(Ok((g, vertical, pos)))
+        (pos.is_finite() && pos.abs() <= vectorcraft_doc::MAX_COORD).then_some(Ok((g, vertical, pos)))
     });
     let mut guides = Vec::new();
     let (mut truncated, mut skipped_direction) = (false, false);

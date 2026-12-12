@@ -3,6 +3,7 @@
 //! (#4646), where the art is. All SVG inputs here are synthetic and authored for these tests.
 
 use craft_geom::{Rect, shapes};
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Artboard, Document, Guide, Node, Unit};
 use vectorcraft_svg::{ExportOptions, export, export_full, import};
 
@@ -14,7 +15,11 @@ fn doc() -> Document {
     d.artboards[0].rect = Rect::new(100.0, 50.0, 300.0, 150.0);
     d.artboards.push(Artboard { id: 2, name: "Artboard 2".into(), rect: Rect::new(400.0, 50.0, 500.0, 150.0), ..d.artboards[0].clone() });
     let l = d.layers[0].id;
-    let r = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(110.0, 60.0, 150.0, 90.0)), Appearance::default());
+    let r = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(110.0, 60.0, 150.0, 90.0)),
+        Appearance::basic(Paint::solid(Color::rgb8(0, 0, 0)), Paint::None, 0.0),
+    );
     d.insert(Some(l), usize::MAX, r).unwrap();
     for guide in [
         Guide { layer: Some(l), ..Guide::new(true, 130.0) },
@@ -57,19 +62,32 @@ fn units_and_guides_of_the_art_bounds_keep_every_guide() {
     let guides = back.ruler_guides();
     let at = |vertical: bool| -> Vec<f64> { guides.iter().filter(|g| g.vertical == vertical).map(|g| g.pos).collect() };
     let (v, h) = (at(true), at(false));
-    assert_eq!((v.len(), h.len()), (2, 2), "{guides:?}");
+    assert_eq!(guides.len(), 4, "{guides:?}");
+    assert_eq!(v.len(), h.len(), "both orientations are retained: {guides:?}");
     // The root's size in millimeters is written at the export's precision, as for the art.
+    let mut bounds = None;
+    back.walk(|n| {
+        if n.path_data().is_some() {
+            bounds = n.geometric_bounds();
+        }
+    });
+    let bounds = bounds.unwrap();
+    assert!((v[0] - bounds.x0 - 20.0).abs() < 0.05 && (h[1] - bounds.y0 - 60.0).abs() < 0.05, "{guides:?}, {bounds:?}");
     assert!((v[1] - v[0] - 320.0).abs() < 0.05 && (h[1] - h[0] - 50.0).abs() < 0.05, "{guides:?}");
     assert!(guides.iter().all(|g| g.artboard.is_none()), "two artboards: no artboard of the file is theirs: {guides:?}");
 
     let mut one = doc();
     one.remove(one.ruler_guides().into_iter().find(|g| g.artboard == Some(2)).unwrap().id.unwrap()).unwrap();
     one.artboards.truncate(1);
+    let original = one.ruler_guides().into_iter().find(|g| g.artboard == Some(1)).unwrap().id.unwrap();
+    one.node_mut(original).unwrap().name = Some("Original artboard guide".into());
     let back = import(&export(&one, &opts)).unwrap();
     let guides = back.ruler_guides();
     assert_eq!(guides.len(), 3, "{guides:?}");
     let board = Some(back.artboards[0].id);
-    assert_eq!(guides.iter().filter(|g| g.artboard == board).count(), 1, "{guides:?}");
+    let attached: Vec<_> = guides.iter().filter(|g| g.artboard == board).collect();
+    assert_eq!(attached.len(), 1, "{guides:?}");
+    assert_eq!(attached[0].name.as_deref(), Some("Original artboard guide"));
 }
 
 /// The settings are in the root's user space: a transform on a group that holds the art moves
@@ -458,7 +476,7 @@ fn settings_guide_cap_reports_only_actual_truncation_and_keeps_the_node_budget()
         );
         for i in 0..count {
             // Invalid entries must neither consume the valid-guide allowance nor trigger a warning.
-            svg.push_str(r#"<vc:guide orientation="vertical" position="NaN"/>"#);
+            svg.push_str(r#"<vc:guide orientation="vertical" position="NaN"/><vc:guide orientation="horizontal" position="1e20"/>"#);
             svg.push_str(&format!(r#"<vc:guide orientation="vertical" position="{i}"/>"#));
         }
         svg.push_str(r#"<vc:guide orientation="diagonal" position="1"/></vc:settings></metadata></svg>"#);
@@ -701,5 +719,158 @@ fn root_probe_escapes_font_names() {
         let guides = doc.ruler_guides();
         assert_eq!(guides.iter().map(|g| g.vertical).collect::<Vec<_>>(), [true, false]);
         assert!((guides[0].pos - 32.0).abs() < 1e-4 && (guides[1].pos - 25.0).abs() < 1e-4, "{guides:?}");
+    }
+}
+
+/// Collapsed page rectangles must leave the default usable viewport intact.
+#[test]
+fn collapsed_pages_keep_the_default_artboard() {
+    let outside = 2.0 * vectorcraft_doc::MAX_COORD;
+    let outside_x = format!("translate({outside} 0)");
+    let outside_y = format!("translate(0 -{outside})");
+    for (transform, valid) in [
+        ("scale(0 1)", false),
+        ("scale(1 0)", false),
+        ("scale(0)", false),
+        (outside_x.as_str(), false),
+        (outside_y.as_str(), false),
+        ("translate(1e20 0)", false),
+        ("translate(0 -1e20)", false),
+        ("scale(2 3)", true),
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:i="http://www.inkscape.org/namespaces/inkscape" width="100" height="100" transform="{transform}"><i:page width="10" height="10"/></svg>"#
+        );
+        let doc = import(&svg).unwrap();
+        assert_eq!(doc.artboards.len(), 1);
+        let rect = doc.artboards[0].rect;
+        assert!(rect.width() > 0.0 && rect.height() > 0.0, "{transform}: {rect:?}");
+        assert_eq!(rect.width() < 100.0, valid, "{transform}: {rect:?}");
+    }
+}
+
+/// Validate in document coordinates, after both root transforms and physical sizing.
+#[test]
+fn saved_guides_stay_in_the_editable_canvas() {
+    let limit = vectorcraft_doc::MAX_COORD;
+    let twice = 2.0 * limit;
+    for (transform, expected) in [("", 3), ("translate(100 100)", 2), ("scale(2)", 1), ("scale(0.5)", 4)] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" transform="{transform}"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+<vc:guide orientation="vertical" position="12"/>
+<vc:guide orientation="horizontal" position="-{limit}"/>
+<vc:guide orientation="vertical" position="{limit}"/>
+<vc:guide orientation="vertical" position="{twice}"/>
+<vc:guide orientation="horizontal" position="1e20"/>
+<vc:guide orientation="vertical" position="-1e20"/>
+<vc:guide orientation="vertical" position="NaN"/>
+</vc:settings></metadata></svg>"#
+        );
+        let doc = import(&svg).unwrap();
+        let guides = doc.ruler_guides();
+        assert_eq!(guides.len(), expected, "{transform}: {guides:?}");
+        assert!(guides.iter().all(|g| g.pos.is_finite() && g.pos.abs() <= limit), "{guides:?}");
+    }
+}
+
+/// A plain-art import keeps a guide-only nested layer as its saved guide's destination.
+#[test]
+fn saved_guide_restores_its_empty_sublayer() {
+    let mut doc = Document::new(100.0, 100.0);
+    let parent = doc.layers[0].id;
+    let child = doc.alloc_id();
+    doc.insert(Some(parent), usize::MAX, Node::layer(child, "Guide destination", vectorcraft_doc::LayerColor::Preset(0))).unwrap();
+    doc.add_ruler_guide(&Guide { layer: Some(child), ..Guide::new(true, 12.0) });
+    let back = import(&export(&doc, &on())).unwrap();
+    let guides = back.ruler_guides();
+    assert_eq!(guides.len(), 1);
+    let layer = back.node(guides[0].layer.unwrap()).unwrap();
+    assert_eq!(layer.name.as_deref(), Some("Guide destination"));
+    assert_ne!(layer.id, back.layers[0].id);
+}
+
+/// Geometry probes use the same physical-length conversion as the requested import sizing.
+#[test]
+fn root_probe_uses_the_active_import_sizing() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" style="transform:scale(2);transform-origin:1in 1in">
+<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="120"/><vc:guide orientation="horizontal" position="120"/></vc:settings></metadata><rect x="120" y="120" width="10" height="10"/></svg>"#;
+    for sizing in [vectorcraft_svg::ImportSizing::Legacy, vectorcraft_svg::ImportSizing::Standard] {
+        let (doc, _, _) = vectorcraft_svg::import_finding_with_sizing(svg, &Default::default(), &Default::default(), sizing).unwrap();
+        let mut bounds = None;
+        doc.walk(|n| {
+            if n.path_data().is_some() {
+                bounds = n.geometric_bounds();
+            }
+        });
+        let bounds = bounds.unwrap();
+        let guides = doc.ruler_guides();
+        assert_eq!(guides.len(), 2);
+        for (guide, edge) in guides.iter().zip([bounds.x0, bounds.y0]) {
+            assert!((guide.pos - edge).abs() < 1e-4, "{sizing:?}: {guides:?}, {bounds:?}");
+        }
+    }
+}
+
+/// Empty groups have no destination role unless marked and named by a retained guide.
+#[test]
+fn discarded_guides_do_not_keep_empty_sublayers() {
+    for (marker, position, retained) in [("data-vc-layer=\"sublayer\"", "12", true), ("", "12", false), ("data-vc-layer=\"sublayer\"", "1e20", false)]
+    {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="{position}" layer="Destination"/></vc:settings></metadata><g id="Parent"><rect width="10" height="10"/><g id="Destination" {marker}/><g id="Unused" data-vc-layer="sublayer"/></g></svg>"#
+        );
+        let doc = import(&svg).unwrap();
+        let mut destination = None;
+        doc.walk(|n| {
+            if n.name.as_deref() == Some("Destination") {
+                destination = Some(n.id);
+            }
+            assert_ne!(n.name.as_deref(), Some("Unused"));
+        });
+        assert_eq!(destination.is_some(), retained);
+        if retained {
+            assert_eq!(doc.ruler_guides()[0].layer, destination);
+            assert!(matches!(vectorcraft_svg::import_within(&svg, &Default::default(), 4), Err(vectorcraft_svg::SvgError::TooLarge(4))));
+        }
+    }
+}
+
+/// Retaining a guide destination must not bypass the document's nesting limit.
+#[test]
+fn saved_guide_destination_obeys_depth_validation() {
+    for count in [vectorcraft_doc::MAX_DEPTH - 3, vectorcraft_doc::MAX_DEPTH - 2, vectorcraft_doc::MAX_DEPTH - 1, vectorcraft_doc::MAX_DEPTH + 4] {
+        for painted in [false, true] {
+            let mut svg = String::from(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination" name="Boundary guide" hidden="true" locked="true"/></vc:settings></metadata><g id="Parent">"#,
+            );
+            for i in 0..count {
+                svg.push_str(&format!(r#"<g id="Layer{i}" data-vc-layer="sublayer">"#));
+            }
+            svg.push_str(r#"<g id="Destination" data-vc-layer="sublayer">"#);
+            if painted {
+                svg.push_str(r#"<rect width="10" height="10"/>"#);
+            }
+            svg.push_str(&"</g>".repeat(count + 2));
+            svg.push_str("</svg>");
+            let (doc, warnings) = vectorcraft_svg::import_with_report(&svg).unwrap();
+            assert!(!doc.too_deep(None), "count={count}, painted={painted}");
+            let guides = doc.ruler_guides();
+            assert_eq!(guides.len(), 1);
+            let guide = &guides[0];
+            assert_eq!(guide.name.as_deref(), Some("Boundary guide"));
+            assert!(guide.hidden && guide.locked && guide.vertical);
+            assert!((guide.pos - 12.0).abs() < 1e-6);
+            let layer = doc.node(guide.layer.unwrap()).unwrap();
+            assert!(layer.is_layer());
+            if count + 3 <= vectorcraft_doc::MAX_DEPTH {
+                assert!(warnings.is_empty(), "{warnings:?}");
+                assert_eq!(layer.name.as_deref(), Some("Destination"));
+            } else {
+                assert!(!warnings.is_empty(), "excessive nesting is reported");
+            }
+            let mut paths = 0;
+            doc.walk(|n| paths += usize::from(n.path_data().is_some()));
+            assert_eq!(paths, usize::from(painted), "depth limiting preserves artwork");
+        }
     }
 }

@@ -1562,7 +1562,8 @@ on the default layer). Pixel documents with no retained guides omit the element 
 A single-artboard export omits guides on other artboards; an all-art export keeps them but restores artboard
 guides as canvas guides when the document has multiple artboards. Root transforms apply to settings and page
 bounds; transforms on child art groups do not. Transformed guides that are diagonal or collapsed are omitted
-with a warning. No other option writes this element.
+with a warning. Guides outside the editable coordinate range are omitted, and collapsed or out-of-range page bounds are ignored.
+No other option writes this element.
 
 Saving beyond `save_file` goes through `run_command`: `file.saveAs {path?, format?, options?, svg?}` (the document takes
 on the new file and format; for `format: "ait"`, or a `.ait` path without `format`, it fails with an error that names
