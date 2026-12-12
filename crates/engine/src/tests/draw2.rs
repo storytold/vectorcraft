@@ -5110,6 +5110,82 @@ fn cut_at_anchors_paths_have_their_strokes_centered() {
 }
 
 #[test]
+fn modified_segment_clicks_edit_only_the_target_and_undo_once() {
+    let mut s = session();
+    let v = view();
+    let other = rect(&mut s, 420.0, 210.0, 50.0, 60.0);
+    let id = NodeId(
+        s.execute(
+            "path.create",
+            &json!({"anchors": [
+                {"x": 60, "y": 100, "out": [95, 80]},
+                {"x": 180, "y": 100, "in": [145, 50], "out": [215, 150], "smooth": true},
+                {"x": 300, "y": 100, "in": [265, 150], "out": [335, 50], "smooth": true},
+                {"x": 420, "y": 100, "in": [385, 80]}
+            ]}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("paint.setStroke", &json!({"color": "#143f7d"})).unwrap();
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.select_tool("directSelection", v).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let geometry = path(&s, id).subpaths[0].clone();
+    let undo = undo_steps(&s);
+    let pos = (240.0, 137.5);
+    let event = |kind, mods| PointerEvent::new(kind, pos.0, pos.1).with_mods(mods);
+    let straighten = Mods { alt: true, shift: true, ..Mods::default() };
+    let delete = Mods { alt: true, cmd: true, ..Mods::default() };
+
+    s.pointer(&event(PointerKind::Move, straighten), v).unwrap();
+    assert!(s.overlays(v).iter().any(|overlay| match overlay {
+        vectorcraft_tools::Overlay::Path { path, .. } => path.segments().eq([craft_geom::PathSeg::Cubic(geometry.segment(1))]),
+        _ => false,
+    }));
+    s.pointer(&event(PointerKind::Down, straighten), v).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.pointer(&event(PointerKind::Up, straighten), v).unwrap();
+    let straightened = &path(&s, id).subpaths[0];
+    assert!(straightened.segment_is_line(1));
+    for neighbor in [0, 2] {
+        assert_eq!(straightened.segment(neighbor), geometry.segment(neighbor));
+    }
+    assert_eq!(straightened.anchors[1].kind, geometry.anchors[1].kind);
+    assert_eq!(straightened.anchors[2].kind, geometry.anchors[2].kind);
+    assert_eq!(s.doc().unwrap().selection.objects, [other]);
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    s.pointer(&event(PointerKind::Down, delete), v).unwrap();
+    s.pointer(&event(PointerKind::Up, delete), v).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.doc.node(other).is_some());
+    assert_eq!(st.selection.objects.len(), 2);
+    let surviving: Vec<_> = st.selection.objects.iter().map(|id| path(&s, *id).subpaths[0].segment(0)).collect();
+    assert_eq!(surviving, [geometry.segment(0), geometry.segment(2)]);
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection.objects, [other]);
+
+    for mods in [delete, straighten] {
+        let drag = |kind| PointerEvent::new(kind, pos.0 + 32.0, pos.1).with_mods(mods);
+        s.pointer(&event(PointerKind::Down, mods), v).unwrap();
+        s.pointer(&drag(PointerKind::Drag), v).unwrap();
+        s.pointer(&drag(PointerKind::Up), v).unwrap();
+        assert!(s.doc().unwrap().doc != before, "one qualifying drag event must copy the selected art");
+        assert_eq!(path(&s, id).subpaths[0], geometry, "a drag must not edit the pressed segment");
+        assert_eq!(undo_steps(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+        s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    }
+}
+
+#[test]
 fn direct_segment_delete_keeps_the_other_rectangle_edges_and_one_undo() {
     for initially_selected in [false, true] {
         let mut s = session();

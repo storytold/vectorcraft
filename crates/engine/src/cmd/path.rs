@@ -19,6 +19,15 @@ use crate::EngineError;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
+            "path.editSegment",
+            "Delete or Straighten Segment",
+            [],
+            None,
+            "{id, subpath?: index (0), segment: index, operation: delete|straighten} delete a path's segment and keep the remaining curves, or straighten just that segment without moving either anchor or its other handle. One undo step",
+            has_doc,
+            edit_segment
+        ),
+        cmd!(
             "path.appendAnchor",
             "Add Anchor (Pen)",
             [],
@@ -2161,16 +2170,57 @@ pub(crate) fn delete_anchors(s: &mut Session, p: &Value) -> Result<Value> {
 /// Anchor Points leaves it. Paths with a selected segment are cut there, as without `keep_joined`
 /// (their selected anchors stay in the path), and objects selected whole are deleted, in the same undo step.
 pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: bool) -> Result<Value> {
+    delete_path_parts(s, p, keep_joined, None)
+}
+
+fn edit_segment(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "path.editSegment";
+    let id = super::checked_id(s, p.get("id").unwrap_or(&Value::Null), C)?;
+    let si = index_opt(p, "subpath", C)?.unwrap_or(0);
+    let seg = index_opt(p, "segment", C)?.ok_or_else(|| bad(C, "missing segment"))?;
+    let doc = &s.doc()?.doc;
+    if !doc.is_editable(id) {
+        return Err(bad(C, "the path is locked or hidden"));
+    }
+    let sp = doc
+        .node(id)
+        .filter(|node| matches!(node.kind, NodeKind::Path { .. }))
+        .and_then(|node| node.path_data())
+        .and_then(|path| path.subpaths.get(si))
+        .filter(|sp| seg < sp.segment_count())
+        .ok_or_else(|| bad(C, "no such segment"))?;
+    match str_param(p, "operation") {
+        Some("delete") => delete_path_parts(s, &json!({}), false, Some((id, si, seg))),
+        Some("straighten") => {
+            if sp.segment_is_line(seg) {
+                return ok();
+            }
+            let next = (seg + 1) % sp.anchors.len();
+            s.edit("Straighten Segment", |doc, _| {
+                let sp = &mut path_mut(doc, id)?.subpaths[si];
+                sp.anchors[seg].h_out = sp.anchors[seg].p;
+                sp.anchors[next].h_in = sp.anchors[next].p;
+                Ok(())
+            })?;
+            ok()
+        }
+        _ => Err(bad(C, "operation must be delete or straighten")),
+    }
+}
+
+fn delete_path_parts(s: &mut Session, p: &Value, keep_joined: bool, target: Option<(NodeId, usize, usize)>) -> Result<Value> {
     // `guides: true` (Cut, #3226): the selected ruler guides go in the same undo step.
     let with_guides = switch_or(p, "guides", false, "path.deleteAnchors")?;
     let keep_empty = switch_or(p, "keepEmpty", false, "path.deleteAnchors")?;
     let st = s.doc()?;
-    let sel = st.selection.anchors.clone();
-    let segments = st.selection.segments.clone();
     // Every anchor selected stores the path as an object, with no `anchors` entry. A marquee that
     // also catches part of another path must still delete those whole objects.
-    let whole = st.selection.whole();
-    s.edit("Clear", |d, selection| {
+    let (sel, segments, whole) = if let Some((id, si, seg)) = target {
+        (BTreeMap::from([(id, BTreeSet::new())]), BTreeMap::from([(id, BTreeSet::from([(si, seg)]))]), Vec::new())
+    } else {
+        (st.selection.anchors.clone(), st.selection.segments.clone(), st.selection.whole())
+    };
+    s.edit(if target.is_some() { "Delete Segment" } else { "Clear" }, |d, selection| {
         if with_guides {
             let gone = selection.guides.clone();
             d.retain_guides(selection, |g| !g.id.is_some_and(|id| gone.contains(&id)));
