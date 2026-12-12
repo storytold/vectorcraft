@@ -1786,10 +1786,17 @@ fn run_middles(runs: &[crate::text::TextRun]) -> Vec<f64> {
 
 fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64) {
     o.xf = lerp_affine(x.xf, y.xf, t);
-    if let (crate::text::TextKind::Area { frame: f }, crate::text::TextKind::Area { frame: fx }, crate::text::TextKind::Area { frame: fy }) =
-        (&mut o.kind, &x.kind, &y.kind)
-    {
-        *f = lerp_path(fx, fy, t);
+    let area_frame =
+        if let (crate::text::TextKind::Area { frame: f }, crate::text::TextKind::Area { frame: fx }, crate::text::TextKind::Area { frame: fy }) =
+            (&mut o.kind, &x.kind, &y.kind)
+        {
+            *f = lerp_path(fx, fy, t);
+            true
+        } else {
+            false
+        };
+    if area_frame {
+        o.frame_corners = None;
     }
     let tf = tc as f32;
     let mut resized = false;

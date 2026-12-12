@@ -943,11 +943,24 @@ fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usi
             }
             NodeKind::Path { guide: true, .. } => {}
             _ => {
-                let Some(path) = n.anchor_path() else { continue };
+                let (path, xf) = match &n.kind {
+                    NodeKind::Path { path, .. } => (path, craft_geom::Affine::IDENTITY),
+                    NodeKind::Text(t) if n.extras().perspective.is_none() => match &t.kind {
+                        vectorcraft_doc::TextKind::Area { frame } => (frame, t.xf),
+                        vectorcraft_doc::TextKind::OnPath { path, .. } => (path, t.xf),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                let path_bounds = path.control_bounds().map(|bounds| xf.transform_rect_bbox(bounds));
+                if path_bounds.is_some_and(|bounds| !bounds.inflate(reach, reach).contains(p)) {
+                    continue;
+                }
                 for sp in &path.subpaths {
                     for a in sp.anchors.iter().take(*budget) {
                         *budget -= 1;
-                        let squared = (a.p - p).hypot2();
+                        let at = xf * a.p;
+                        let squared = (at - p).hypot2();
                         if squared.is_nan() || nearest_squared.is_some_and(|nearest| squared >= nearest) {
                             continue;
                         }
@@ -956,7 +969,7 @@ fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usi
                         // distance to preserve the inclusive reach and keep the first anchor on a tie.
                         let distance = squared.sqrt();
                         if distance <= reach && best.is_none_or(|(_, previous)| distance < previous) {
-                            best = Some((a.p, distance));
+                            best = Some((at, distance));
                         }
                     }
                 }

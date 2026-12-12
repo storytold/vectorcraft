@@ -923,6 +923,17 @@ fn corner_items_take_their_documented_keys() {
 }
 
 #[test]
+fn path_tools_corner_commands_reject_area_text_frames() {
+    let mut s = session();
+    let value = s.execute("text.create", &json!({"x": 20, "y": 20, "area": {"width": 160, "height": 80}, "text": "Text"})).unwrap();
+    let id = id_of(&value);
+    let before = s.doc().unwrap().doc.clone();
+    let error = s.execute("addon.pathtools.cornerSet", &json!({"items": [{"id": id.0}], "radius": 8})).unwrap_err();
+    assert!(error.to_string().contains("choose anchors where two sides meet at an angle: only those take a corner"), "{error}");
+    assert_eq!(s.doc().unwrap().doc, before, "a path-tools request must not report a skipped text edit as success");
+}
+
+#[test]
 fn corner_commands_refuse_items_with_ids() {
     let mut s = session();
     let id = square(&mut s);

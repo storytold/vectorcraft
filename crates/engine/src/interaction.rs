@@ -214,6 +214,7 @@ pub(crate) type BatchSteps = (usize, Vec<(usize, Option<usize>)>);
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.
 #[derive(Clone, Debug)]
 pub struct UndoScope {
+    pub(crate) frame_picks: Option<crate::tooling::FrameCornerSnapshot>,
     /// The document ([`DocState::uid`]).
     pub(crate) uid: u64,
     /// The journal's length when the scope began.

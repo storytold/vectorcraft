@@ -10,6 +10,21 @@ use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind
 
 use crate::{EngineError, Prefs, Result, Session};
 
+#[derive(Clone, Debug)]
+pub(crate) struct FrameCornerSnapshot {
+    uid: u64,
+    selection: Selection,
+    picks: Vec<FrameCornerPick>,
+}
+
+#[derive(Clone, Debug)]
+struct FrameCornerPick {
+    id: NodeId,
+    refs: Vec<(usize, usize)>,
+    sources: Vec<Vec<usize>>,
+    node: vectorcraft_doc::Node,
+}
+
 pub(crate) struct FreeformPointPick {
     document: (u64, u64, u64),
     index: usize,
@@ -1573,6 +1588,75 @@ impl Session {
     /// arrives there in (see `Tool::drawing_end`).
     pub fn tool_drawing_end(&mut self, view: ViewInfo) -> Option<(Point, Option<craft_geom::Vec2>)> {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
+    }
+
+    /// Area-frame corner picks held by Direct Selection, for the canvas widget display.
+    pub fn frame_corner_picks(&self) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+        self.active().map_or_else(Vec::new, |st| self.tool.frame_corner_picks(&st.doc, &st.selection, (st.uid, st.revision)))
+    }
+
+    /// Snapshot valid tool-held corner identities before a property command. Tool previews
+    /// manage their own picks and release notifications.
+    pub(crate) fn frame_corner_snapshot(&self) -> Option<FrameCornerSnapshot> {
+        if self.in_tool_actions {
+            return None;
+        }
+        let st = self.active()?;
+        // Outside commands act on a tool gesture's base, not its shown preview. Its saved
+        // references and corner identities must be read in that same document.
+        let (doc, selection, revision) = match st.interaction.as_ref().filter(|it| it.tool && !it.dialog) {
+            Some(it) => (&*it.doc, &*it.selection, (st.uid, it.revision)),
+            None => (&*st.doc, &st.selection, (st.uid, st.revision)),
+        };
+        let picks: Vec<_> = self
+            .tool
+            .frame_corner_picks(doc, selection, revision)
+            .into_iter()
+            .filter_map(|(id, refs)| {
+                let node = doc.node(id)?;
+                let lc = vectorcraft_doc::LiveCorners::of(node)?;
+                Some(FrameCornerPick { id, refs, sources: lc.sources().to_vec(), node: node.clone() })
+            })
+            .collect();
+        (!picks.is_empty()).then(|| FrameCornerSnapshot { uid: st.uid, selection: selection.clone(), picks })
+    }
+
+    /// Restore exact picks only when cancellation restored their original document and geometry.
+    pub(crate) fn restore_cancelled_frame_corner_snapshot(&mut self, saved: FrameCornerSnapshot) {
+        let Some(st) = self.active().filter(|st| st.uid == saved.uid && st.selection == saved.selection) else { return };
+        if saved.picks.iter().any(|pick| st.doc.node(pick.id).is_none_or(|n| *n != pick.node)) {
+            return;
+        }
+        let picks = saved.picks.into_iter().map(|pick| (pick.id, pick.refs)).collect();
+        self.with_tool_cx(self.last_view, |tool, cx| tool.set_frame_corner_picks(cx, picks));
+    }
+
+    pub(crate) fn restore_frame_corner_snapshot(&mut self, saved: FrameCornerSnapshot) {
+        let Some(st) = self.active().filter(|st| st.uid == saved.uid && st.selection == saved.selection) else { return };
+        // A setLiveShape on unrelated art must still invalidate old picks.
+        if !saved.picks.iter().any(|pick| st.doc.node(pick.id).is_some_and(|n| *n != pick.node)) {
+            return;
+        }
+        let picks = saved
+            .picks
+            .into_iter()
+            .filter_map(|pick| {
+                let lc = vectorcraft_doc::LiveCorners::of(st.doc.node(pick.id)?)?;
+                let refs = if lc.sources() == pick.sources {
+                    pick.refs
+                } else {
+                    let sources: std::collections::BTreeSet<_> =
+                        pick.refs.iter().filter_map(|(si, ai)| pick.sources.get(*si)?.get(*ai).copied()).collect();
+                    lc.sources()
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(si, refs)| refs.iter().enumerate().filter(|(_, source)| sources.contains(source)).map(move |(ai, _)| (si, ai)))
+                        .collect()
+                };
+                Some((pick.id, refs))
+            })
+            .collect();
+        self.with_tool_cx(self.last_view, |tool, cx| tool.set_frame_corner_picks(cx, picks));
     }
 
     pub fn overlays(&mut self, view: ViewInfo) -> Vec<Overlay> {

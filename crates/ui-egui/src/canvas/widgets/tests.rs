@@ -326,7 +326,7 @@ fn direct_selection_shows_the_widgets_of_corners_not_picked_hollow() {
     let zoom = app.view_info().zoom;
     let hollow = hollow_corners(&app, app.session.tool_id(), zoom);
     assert_eq!((corner_count(&app), hollow.len()), (2, 8));
-    assert!(hollow.iter().all(|&(_, color)| color == layer(&app, id)));
+    assert!(hollow.iter().all(|&(_, color, _)| color == layer(&app, id)));
     app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
     assert_eq!((corner_count(&app), hollow_corners(&app, app.session.tool_id(), zoom).len()), (10, 0));
 }
@@ -531,4 +531,50 @@ fn a_selected_objects_on_path_group_shows_a_select_move_widget_per_object() {
     app.select_tool("selection");
     app.run("select.set", json!({"ids": [members[0]]})).unwrap();
     assert_eq!(by_filling(&mut app), (0, 0), "an object in the group, not the group");
+}
+
+#[test]
+fn text_frame_widgets_paint_at_the_tools_hit_centers_under_affine_transforms() {
+    for xf in [
+        craft_geom::Affine::scale_non_uniform(4.0, 1.0),
+        craft_geom::Affine::scale_non_uniform(-2.0, 1.0),
+        craft_geom::Affine::new([1.0, 0.3, 0.8, 1.0, 0.0, 0.0]),
+        craft_geom::Affine::rotate(0.6),
+    ] {
+        let mut app = new_app(&[]);
+        let id = make(&mut app, "text.create", json!({"x": 40, "y": 40, "area": {"width": 160, "height": 100}, "text": "Frame"}));
+        app.session.execute("object.setLiveShape", &json!({"id": id, "radius": 20})).unwrap();
+        app.session
+            .edit("Transform fixture", |doc, _| {
+                let NodeKind::Text(t) = &mut doc.node_mut(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("text fixture") };
+                t.xf *= xf;
+                Ok(())
+            })
+            .unwrap();
+        app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        app.select_tool("directSelection");
+        for zoom in [0.5, 1.0, 3.0] {
+            let shown = shown_corners(&app, "directSelection", zoom).unwrap();
+            let expected: Vec<_> = shown.visible_on().collect();
+            let painted = hollow_corners(&app, "directSelection", zoom);
+            assert_eq!(painted.len(), expected.len());
+            assert_eq!(corners(&app, "directSelection", zoom).unwrap().iter().map(|(_, v)| v.len()).sum::<usize>(), 0);
+            for ((_, at, picked), (center, color, dot)) in expected.into_iter().zip(painted) {
+                assert_eq!(center, doc_point(at));
+                assert_eq!(color, layer(&app, id));
+                assert_eq!(dot, picked);
+                let hit = shown.visible_on().find(|(_, p, _)| p.distance(at) < 1e-6);
+                assert!(hit.is_some(), "painted widget matches the shared hit geometry");
+            }
+            let at = shown.visible_on().next().unwrap().1;
+            let view = vectorcraft_engine::ViewInfo { zoom, smart_guides: false, snap_to_point: false, ..Default::default() };
+            for kind in [PointerKind::Down, PointerKind::Up] {
+                app.session.pointer(&PointerEvent::new(kind, at.x, at.y), view).unwrap();
+            }
+            let picks = app.session.frame_corner_picks();
+            let lc = vectorcraft_doc::LiveCorners::of(app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap()).unwrap();
+            assert!(!picks.is_empty(), "a press on the painted center reaches the frame widget");
+            assert!(picks[0].1.iter().all(|(si, ai)| lc.sources()[*si][*ai] == 0), "the painted first widget selects its intended source");
+        }
+    }
 }

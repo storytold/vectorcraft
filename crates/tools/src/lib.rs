@@ -152,6 +152,12 @@ pub trait Tool: Send {
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
         vec![]
     }
+    /// Area-frame anchors selected inside the tool, for the canvas's corner widgets.
+    fn frame_corner_picks(&self, _doc: &Document, _selection: &Selection, _revision: (u64, u64)) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+        vec![]
+    }
+    /// Restore validated frame picks after a corner-property edit made outside a tool gesture.
+    fn set_frame_corner_picks(&mut self, _cx: &ToolContext, _picks: Vec<(NodeId, Vec<(usize, usize)>)>) {}
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
     /// long Blob Brush or Eraser drag, the band of a long smoothing drag outlined again after a
     /// zoom change)? The host then draws again on the next frame, even when the pointer holds still.
@@ -317,6 +323,14 @@ pub trait Tool: Send {
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.
     fn history_moved(&mut self) {}
+    /// The host discarded a gesture because an outside command replaced its anchor topology.
+    /// Forget indices saved for that gesture before another pointer event can reuse them.
+    fn interaction_abandoned(&mut self) {}
+    /// Additional paths whose drawn anchor indices the gesture holds outside the document's
+    /// anchor selection, including text frames and picked direction handles.
+    fn interaction_anchor_paths(&self) -> Vec<NodeId> {
+        vec![]
+    }
     /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
     /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}

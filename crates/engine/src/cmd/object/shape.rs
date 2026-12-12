@@ -106,6 +106,19 @@ fn takes_rounding(live: Option<&LiveShape>) -> bool {
     matches!(live, Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. } | LiveShape::Star { .. } | LiveShape::Path { .. }))
 }
 
+fn ensure_finite_radii(live: &LiveShape) -> Result<()> {
+    let radii: &[f64] = match live {
+        LiveShape::Rectangle { radii, .. } => radii.as_slice(),
+        LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Path { radii, .. } => radii.as_slice(),
+        LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return Ok(()),
+    };
+    if radii.iter().all(|radius| radius.is_finite()) {
+        Ok(())
+    } else {
+        Err(bad("object.setLiveShape", "the converted corner radii must remain finite"))
+    }
+}
+
 /// Live line `l` with Line Length `len` (its first end stays) and then Line Angle `angle` (about
 /// its midpoint; a line whose ends meet has none to turn), or None when neither changes it.
 fn line_edit(l: &LiveShape, len: Option<f64>, angle: Option<f64>) -> Option<LiveShape> {
@@ -333,6 +346,29 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let has_values = |id: &NodeId| {
+        if let Some(n) = st.doc.node(*id).filter(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })))
+        {
+            let Some(c) = LiveCorners::of(n) else { return true };
+            let NodeKind::Text(t) = &n.kind else { return true };
+            let radius_scale = t.xf.determinant().abs().sqrt();
+            let picked = corners_of(*id).unwrap_or_else(|| c.picked(st.selection.anchors.get(id)));
+            return !relative_radii
+                .is_some_and(|on| matches!(&n.kind, NodeKind::Text(t) if t.frame_corners.as_deref().is_some_and(|l| l.radii_relative() != on)))
+                && picked.iter().all(|k| {
+                    *k < c.base.anchor_count()
+                        && radius.is_none_or(|r| {
+                            let r = r.max(0.0) / radius_scale;
+                            if c.radii_relative() {
+                                let max = c.corner(*k).map_or(0.0, |corner| corner.max_radius());
+                                let fraction = if max > 1e-12 { (r / max).clamp(0.0, 1.0) } else { 0.0 };
+                                (c.radius(*k) - fraction).abs() * max.max(1.0) < 1e-9
+                            } else {
+                                (c.radius(*k) - r).abs() < 1e-9
+                            }
+                        })
+                        && kind.is_none_or(|kd| c.kind(*k) == kd)
+                });
+        }
         let Some(NodeKind::Path { path, live, .. }) = st.doc.node(*id).map(|n| &n.kind) else { return true };
         if lines.contains_key(id) {
             return false;
@@ -498,11 +534,52 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         for id in &ids {
+            if let Some(NodeKind::Text(t)) = d.node_mut(*id).filter(|n| n.extras().perspective.is_none()).map(|n| &mut n.kind) {
+                if let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind {
+                    let radius_scale = t.xf.determinant().abs().sqrt();
+                    if !radius_scale.is_finite() || radius_scale <= 1e-12 {
+                        return Err(bad("object.setLiveShape", "the text frame has no usable scale"));
+                    }
+                    let lc = LiveCorners::new(frame, t.frame_corners.as_deref())
+                        .ok_or_else(|| bad("object.setLiveShape", "the text frame has no corners"))?;
+                    let picked = corners_of(*id).unwrap_or_else(|| lc.picked(sel.anchors.get(id)));
+                    if picked.iter().any(|k| *k >= lc.base.anchor_count()) {
+                        return Err(bad("object.setLiveShape", "no such frame corner"));
+                    }
+                    if let Some(on) = relative_radii
+                        && let Some(live) = t.frame_corners.as_deref_mut()
+                    {
+                        convert_radii_relative(live, on);
+                        ensure_finite_radii(live)?;
+                        *frame = live.to_path();
+                    }
+                    let initialize_relative = relative_radii.filter(|_| t.frame_corners.is_none());
+                    if radius.is_none() && kind.is_none() {
+                        crate::cmd::typecmd::refresh_bounds(t);
+                        continue;
+                    }
+                    let local_radius = radius.map(|r| r / radius_scale);
+                    if local_radius.is_some_and(|r| !r.is_finite()) {
+                        return Err(bad("object.setLiveShape", "the radius exceeds the text frame's usable range"));
+                    }
+                    recut(frame, &mut t.frame_corners, sel.anchors.get_mut(id), &picked, local_radius, kind);
+                    if let Some(on) = initialize_relative
+                        && let Some(live) = t.frame_corners.as_deref_mut()
+                    {
+                        convert_radii_relative(live, on);
+                        ensure_finite_radii(live)?;
+                        *frame = live.to_path();
+                    }
+                    crate::cmd::typecmd::refresh_bounds(t);
+                }
+                continue;
+            }
             let Some(NodeKind::Path { path, live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             if let Some(on) = relative_radii
                 && let Some(l) = live.as_deref_mut()
             {
                 convert_radii_relative(l, on);
+                ensure_finite_radii(l)?;
                 *path = l.to_path();
             }
             if radius.is_none() && kind.is_none() {
@@ -525,6 +602,9 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // The snap to the pixel grid moves the patterns of a carried shape when the carry did.
         for id in &ids {
+            if d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)) && n.extras().perspective.is_some()) {
+                continue;
+            }
             let snap = Scaling { patterns: sc.patterns && carried.contains(id), ..Scaling::default() };
             super::pixelgrid::resnap_with(d, *id, snap);
         }
@@ -548,12 +628,22 @@ pub(in crate::cmd) fn recut(
     radius: Option<f64>,
     kind: Option<CornerKind>,
 ) {
-    let before = LiveCorners::new(path, live.as_deref()).map(|c| (partial.as_deref().map(|a| c.corners_of(a)), c.sources().to_vec()));
+    let before = LiveCorners::new(path, live.as_deref()).map(|c| {
+        let selected = partial.as_deref().map(|a| a.iter().filter_map(|(si, ai)| c.sources().get(*si)?.get(*ai).copied()).collect::<BTreeSet<_>>());
+        (selected, c.sources().to_vec())
+    });
     set_corners(path, live, picked, radius, kind);
     if let (Some(anchors), Some((Some(selected), layout))) = (partial, before)
         && let Some(c) = LiveCorners::new(path, live.as_deref())
         && c.sources() != layout
     {
-        *anchors = c.anchors_of(&selected);
+        anchors.clear();
+        for (si, refs) in c.sources().iter().enumerate() {
+            for (ai, source) in refs.iter().enumerate() {
+                if selected.contains(source) {
+                    anchors.insert((si, ai));
+                }
+            }
+        }
     }
 }

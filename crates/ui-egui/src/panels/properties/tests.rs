@@ -3071,3 +3071,36 @@ fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
     panel.app().run("edit.undo", json!({})).unwrap();
     assert!(panel.app().session.active().unwrap().doc == original);
 }
+
+#[test]
+fn tool_held_frame_corner_controls_edit_only_the_picked_corner() {
+    let surfaces: [fn(&mut VectorcraftApp, &mut Ui); 2] = [show, crate::chrome::control_bar];
+    for (index, surface) in surfaces.into_iter().enumerate() {
+        let mut app = new_app();
+        let id = app.run("text.create", json!({"x": 50, "y": 50, "area": {"width": 160, "height": 100}, "text": "Frame"})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.select_tool("directSelection");
+        for kind in [vectorcraft_tools::PointerKind::Down, vectorcraft_tools::PointerKind::Up] {
+            app.session.pointer(&vectorcraft_tools::PointerEvent::new(kind, 50.0, 50.0), vectorcraft_engine::ViewInfo::default()).unwrap();
+        }
+        assert!(app.session.active().unwrap().selection.anchors.is_empty(), "the picks belong to the tool");
+        assert_eq!(picked_corner(&app), 0);
+        let mut panel = Panel::new(app, surface);
+        panel.room(egui::vec2(2400.0, 1600.0)).frame();
+        assert!(panel.shows("Corners"), "frame picks expose the corner controls");
+        for radius in ["8", "0", "12"] {
+            panel.type_into(if index == 0 { "Corner Radius" } else { "Corner Radius:" }, radius);
+            assert_eq!(picked_corner(&panel.app()), 0, "the pick survives each property edit");
+            assert!(panel.shows("Corners"), "controls remain available for the next edit");
+        }
+        panel.click("Corners");
+        panel.click("Chamfer");
+        assert_eq!(picked_corner(&panel.app()), 0, "the pop-up keeps the same corner selected");
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        let lc = vectorcraft_doc::LiveCorners::of(st.doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap()).unwrap();
+        assert!(lc.radius(0) > 0.0);
+        assert_eq!(lc.kind(0), craft_geom::shapes::CornerKind::Chamfer);
+        assert!((1..4).all(|k| lc.radius(k) == 0.0), "other corners stay unchanged");
+    }
+}

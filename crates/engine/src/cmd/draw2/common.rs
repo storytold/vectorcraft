@@ -308,26 +308,65 @@ pub(super) fn path_mut(d: &mut Document, id: NodeId) -> Result<&mut PathData> {
     }
 }
 
-/// Run `f` on the anchors the anchor tools edit on `id` ([`Node::anchor_path`]): a path's, as
-/// [`path_mut`] gives them, or type on a path's path in document space. The type keeps the edited
-/// path and lays out again; an edit that leaves a subpath with fewer than two anchors, or a path
-/// that is not finite or reaches past the canvas, is an error and changes nothing.
-pub(in super::super) fn with_anchor_path<R>(d: &mut Document, id: NodeId, f: impl FnOnce(&mut PathData) -> Result<R>) -> Result<R> {
+/// Edit path or text anchors in document space. Text retains its frame or baseline and reflows.
+/// Each area contour stays closed with at least three anchors; baselines keep at least two.
+pub(in super::super) fn with_anchor_path<R>(
+    d: &mut Document,
+    sel: &mut vectorcraft_doc::Selection,
+    id: NodeId,
+    f: impl FnOnce(&mut PathData) -> Result<R>,
+) -> Result<R> {
     if !matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
         return f(path_mut(d, id)?);
     }
+    let before_corners = d.node(id).and_then(vectorcraft_doc::LiveCorners::of).map(|lc| lc.sources().to_vec());
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
     let mut path = n.anchor_path().map(std::borrow::Cow::into_owned).ok_or_else(|| EngineError::Other(format!("object {id} is not a path")))?;
+    let old_counts: Vec<_> = path.subpaths.iter().map(|sp| sp.anchors.len()).collect();
     let r = f(&mut path)?;
+    let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::NoNode(id)) };
+    let is_area = matches!(t.kind, vectorcraft_doc::TextKind::Area { .. });
+    if is_area {
+        if path.subpaths.iter().enumerate().any(|(i, sp)| {
+            sp.anchors.len() < 3 && (sp.anchors.len() < old_counts.get(i).copied().unwrap_or(3) || old_counts.get(i).copied().unwrap_or(3) >= 3)
+        }) {
+            return Err(EngineError::Other("An area text frame needs at least three anchors per closed contour.".into()));
+        }
+        for sp in &mut path.subpaths {
+            sp.closed = true;
+        }
+    }
     let within = path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
-    if path.subpaths.is_empty() || path.subpaths.iter().any(|sp| sp.anchors.len() < 2) || !within {
+    if !within {
+        let message = if is_area {
+            "An area text frame must stay within the canvas."
+        } else {
+            "type on a path keeps at least two anchors on its path, within the canvas"
+        };
+        return Err(EngineError::Other(format!("{message} (object {id})")));
+    }
+    if !is_area && (path.subpaths.is_empty() || path.subpaths.iter().any(|sp| sp.anchors.len() < 2)) {
         return Err(EngineError::Other(format!("type on a path keeps at least two anchors on its path, within the canvas (object {id})")));
     }
-    let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::NoNode(id)) };
-    if !t.set_type_path(&path) {
+    let mut mapped_sources = None;
+    if !t.set_anchor_path_with_mapping(&path, &mut mapped_sources) {
         return Err(EngineError::Other(format!("the path of object {id} would not be finite")));
     }
     crate::cmd::typecmd::refresh_bounds(t);
+    if is_area
+        && !t
+            .area_frame()
+            .and_then(|p| p.bounds())
+            .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
+    {
+        return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
+    }
+    if let Some(before) = before_corners
+        && let Some(lc) = vectorcraft_doc::LiveCorners::of(n)
+    {
+        let after = mapped_sources.unwrap_or_else(|| lc.sources().to_vec());
+        super::super::path::remap_corner_anchors(sel, id, &before, &after);
+    }
     Ok(r)
 }
 
@@ -352,6 +391,35 @@ pub(super) fn dist_to_polyline(pts: &[Point], q: Point) -> f64 {
             (a + ab * t).distance(q)
         })
         .fold(f64::INFINITY, f64::min)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn area_frame_edit_allows_an_untouched_one_anchor_subpath() {
+        let mut doc = Document::new(500.0, 500.0);
+        let mut frame = craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 220.0, 120.0));
+        frame.subpaths.push(SubPath::new(vec![craft_geom::Anchor::corner(Point::new(300.0, 300.0))], true));
+        let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "Frame", Default::default());
+        text.kind = vectorcraft_doc::TextKind::Area { frame };
+        let id = doc.alloc_id();
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let mut selection = Selection::default();
+
+        with_anchor_path(&mut doc, &mut selection, id, |path| {
+            path.subpaths[0].anchors[0].h_out.x += 1.0;
+            Ok(())
+        })
+        .unwrap();
+
+        let path = doc.node(id).unwrap().anchor_path().unwrap();
+        assert_eq!(path.subpaths.len(), 2);
+        assert_eq!(path.subpaths[1].anchors.len(), 1);
+        assert!(path.subpaths[1].closed);
+    }
 }
 
 pub(super) fn poly_bounds(pts: &[Point], pad: f64) -> Rect {

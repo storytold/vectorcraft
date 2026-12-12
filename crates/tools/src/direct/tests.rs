@@ -2,6 +2,43 @@ use super::*;
 use crate::testutil::*;
 use vectorcraft_doc::Selection;
 
+#[test]
+fn picked_frame_handle_takes_press_cursor_and_double_click_from_an_unpicked_widget() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "Frame", Default::default());
+    let mut frame = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 300.0));
+    let at = Point::new(290.0, 290.0);
+    frame.subpaths[0].anchors[0].h_out = at;
+    t.kind = vectorcraft_doc::TextKind::Area { frame };
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let c = ToolContext { handles_multiple: false, ..cx(&d, &s, &p) };
+    let mut tool = DirectSelectionTool::new(false);
+    tool.frame = BTreeMap::from([(id, [(0, 0)].into())]);
+    tool.frame_revision = c.revision;
+    let widgets = crate::corners::CornerWidgets::for_tool(&c, true).unwrap().with_frame_picks(&d, &tool.frame_anchors(&c));
+    assert!(widgets.visible().any(|p| p.distance(at) < 1e-6));
+    assert_ne!(tool.cursor(&c, at, Mods::default()), Cursor::CornerRadius);
+    let event = PointerEvent::new(PointerKind::Down, at.x, at.y);
+    assert!(!tool.double_click(&c, &event, at).iter().any(|a| matches!(a, Action::Dialog(name, _) if name == "corners")));
+    tool.pointer(&c, &event);
+    assert!(matches!(tool.state, State::Handle { id: picked, ai: 0, out: true, .. } if picked == id));
+}
+
+#[test]
+fn empty_corner_pick_replaces_stale_frame_picks_without_dropping_others() {
+    let a = NodeId(1);
+    let b = NodeId(2);
+    let before = BTreeMap::from([(a, BTreeSet::from([(0, 1)])), (b, BTreeSet::from([(0, 2)]))]);
+    let (frames, emptied) = replace_participating_frame_picks(before, [(a, vec![]), (b, vec![(0, 3)])]);
+    assert_eq!(emptied, [a]);
+    assert_eq!(frames, BTreeMap::from([(b, BTreeSet::from([(0, 3)]))]));
+}
+
 /// Direct Selection and Group Selection grab a selected clipped object (picked in the Layers
 /// panel) where its mask hides it, as on its visible part: a drag moves it. With nothing of it
 /// selected there, a press starts a marquee.
@@ -634,6 +671,9 @@ fn dragging_a_frame_corner_or_edge_reshapes_area_type() {
     // The selected frame's corners show, the one clicked filled.
     assert_eq!(t.overlays(&cx2).iter().filter(|o| matches!(o, Overlay::Anchor { filled: false, .. })).count(), 3);
     assert_eq!(t.overlays(&cx2).iter().filter(|o| matches!(o, Overlay::Anchor { p, filled: true, .. } if *p == Point::new(300.0, 340.0))).count(), 1);
+    t.pending_frame_sources = BTreeMap::from([(text, BTreeSet::from([2]))]);
+    t.press_frame_anchor(&cx2, text, (0, 0), Point::new(300.0, 300.0), false);
+    assert!(t.pending_frame_sources.is_empty(), "a new anchor pick discards a failed nudge's pending remap");
 }
 
 /// The frame anchor squares of the selected area type that `t` draws: (filled, hollow).
@@ -2974,6 +3014,204 @@ fn an_area_frame_corner_over_a_handle_end_takes_the_press_on_it() {
     let press = Point::new(150.6, 150.0);
     assert_eq!(hit_anchor(&c, press, c.point_tol()).map(|(id, ..)| id), Some(text), "the frame corner is within reach");
     assert_eq!(hit_handle(&c, press, c.point_tol()), None, "Direct Selection leaves the handle end to the frame corner");
+}
+
+fn live_area_frame(id: NodeId, rect: Rect) -> vectorcraft_doc::Node {
+    use vectorcraft_doc::{LiveShape, TextKind, TextObject};
+    let live =
+        LiveShape::Path { base: craft_geom::shapes::rectangle(rect), radii: vec![0.0; 4], kinds: vec![Default::default(); 4], radii_relative: false };
+    let mut text = TextObject::point(Point::ZERO, "Area", Default::default());
+    text.kind = TextKind::Area { frame: live.to_path() };
+    text.frame_corners = Some(Box::new(live));
+    vectorcraft_doc::Node::new(id, NodeKind::Text(Box::new(text)))
+}
+
+#[test]
+fn a_frame_corner_set_click_keeps_only_its_picks_and_alt_does_not_set_selection() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let (a, b) = (d.alloc_id(), d.alloc_id());
+    d.insert(Some(l), 0, live_area_frame(a, Rect::new(100.0, 100.0, 200.0, 200.0))).unwrap();
+    d.insert(Some(l), 1, live_area_frame(b, Rect::new(250.0, 100.0, 350.0, 200.0))).unwrap();
+    let mut selection = Selection::default();
+    selection.set([a, b]);
+    let p = paint();
+    let context = cx(&d, &selection, &p);
+    let mut tool = DirectSelectionTool::new(false);
+    tool.pointer(&context, &PointerEvent::new(PointerKind::Down, 110.0, 110.0));
+    tool.pointer(&context, &PointerEvent::new(PointerKind::Up, 110.0, 110.0));
+    assert_eq!(tool.frame.keys().copied().collect::<Vec<_>>(), [a]);
+
+    let rect_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        2,
+        vectorcraft_doc::Node::path(
+            rect_id,
+            craft_geom::shapes::rectangle(Rect::new(250.0, 100.0, 350.0, 200.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    let mut selection = Selection::default();
+    selection.set([a, rect_id]);
+    let context = cx(&d, &selection, &p);
+    let alt = Mods { alt: true, ..Mods::default() };
+    let mut tool = DirectSelectionTool::new(false);
+    tool.pointer(&context, &PointerEvent::new(PointerKind::Down, 110.0, 110.0).with_mods(alt));
+    let actions = tool.pointer(&context, &PointerEvent::new(PointerKind::Up, 110.0, 110.0).with_mods(alt));
+    assert!(!actions.iter().any(|action| matches!(action, Action::Exec(command, _) if command == "select.set")));
+    assert!(actions.iter().any(|action| matches!(action, Action::Exec(command, _) if command == "object.setLiveShape")));
+}
+
+#[test]
+fn materializing_a_frame_cut_keeps_exact_handle_picks_in_preview_and_on_release() {
+    use vectorcraft_doc::{LiveShape, TextKind, TextObject};
+    for picked in [2, 4] {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        let live = LiveShape::Path {
+            base: craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 260.0, 200.0)),
+            radii: vec![20.0; 4],
+            kinds: vec![Default::default(); 4],
+            radii_relative: false,
+        };
+        let mut text = TextObject::point(Point::ZERO, "Area", Default::default());
+        text.kind = TextKind::Area { frame: live.to_path() };
+        text.frame_corners = Some(Box::new(live));
+        let before = text.area_frame().unwrap();
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let mut selection = Selection::default();
+        selection.set([id]);
+        let p = paint();
+        let context = cx(&d, &selection, &p);
+        let mut tool = DirectSelectionTool::new(false);
+        tool.frame = BTreeMap::from([(id, BTreeSet::from([(0, picked)]))]);
+        tool.frame_revision = context.revision;
+        tool.press_handle(&context, &PointerEvent::new(PointerKind::Down, 0.0, 0.0), Point::ZERO, (id, 0, 2, false), BTreeMap::new());
+        let mut preview = d.clone();
+        let NodeKind::Text(t) = &mut preview.node_mut(id).unwrap().kind else { panic!("area fixture") };
+        let target = before.subpaths[0].anchors[2].h_in + Vec2::new(3.0, 7.0);
+        assert!(t.set_area_handle((0, 2), false, target, None, true, false));
+        let context = cx(&preview, &selection, &p);
+        assert_eq!(tool.frame_anchors(&context), vec![(id, vec![(0, picked)])]);
+        assert_eq!(tool.frame_corner_picks(&preview, &selection, context.revision), vec![(id, vec![(0, picked)])]);
+        tool.release_single_handle(&context, id);
+        tool.notify(&context, FRAME_PICKED);
+        assert_eq!(tool.frame.get(&id), Some(&BTreeSet::from([(0, picked)])));
+    }
+}
+
+#[test]
+fn a_frame_handle_edit_remaps_local_picks_after_the_corner_is_uncut() {
+    use vectorcraft_doc::{LiveCorners, LiveShape, TextKind, TextObject};
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let live = LiveShape::Path {
+        base: craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 260.0, 200.0)),
+        radii: vec![20.0; 4],
+        kinds: vec![Default::default(); 4],
+        radii_relative: false,
+    };
+    let mut text = TextObject::point(Point::ZERO, "Area", Default::default());
+    text.kind = TextKind::Area { frame: live.to_path() };
+    text.frame_corners = Some(Box::new(live));
+    d.insert(Some(l), 0, vectorcraft_doc::Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    let mut selection = Selection::default();
+    selection.set([id]);
+    let p = paint();
+    let context = cx(&d, &selection, &p);
+    let mut tool = DirectSelectionTool::new(false);
+    tool.frame = BTreeMap::from([(id, BTreeSet::from([(0, 2)]))]);
+    tool.frame_revision = context.revision;
+    tool.press_handle(&context, &PointerEvent::new(PointerKind::Down, 0.0, 0.0), Point::ZERO, (id, 0, 2, false), BTreeMap::new());
+
+    assert_eq!(tool.frame_anchors(&context), vec![(id, vec![(0, 2)])], "a handle press keeps the exact drawn anchor");
+    tool.release_single_handle(&context, id);
+    tool.notify(&context, FRAME_PICKED);
+    assert_eq!(tool.frame.get(&id), Some(&BTreeSet::from([(0, 2)])), "an undragged handle release keeps the exact pick");
+    tool.press_handle(&context, &PointerEvent::new(PointerKind::Down, 0.0, 0.0), Point::ZERO, (id, 0, 2, false), BTreeMap::new());
+    let corners = tool.pending_frame_sources.clone();
+    tool.state = State::TypeArea { items: vec![(id, vec![(0, 2)])], corners, start: Point::ZERO, began: true };
+    assert_eq!(tool.frame_anchors(&context), vec![(id, vec![(0, 2)])], "unchanged anchor previews keep exact picks");
+    let selected_source = LiveCorners::of(d.node(id).unwrap()).unwrap().sources()[0][2];
+    let node = d.node_mut(id).unwrap();
+    let NodeKind::Text(text) = &mut node.kind else { panic!("area frame fixture") };
+    let LiveShape::Path { radii, .. } = text.frame_corners.as_deref_mut().unwrap() else { panic!("path live shape") };
+    radii[1] = 0.0;
+    let path = text.frame_corners.as_deref().unwrap().to_path();
+    if let TextKind::Area { frame } = &mut text.kind {
+        *frame = path;
+    }
+    let context = cx(&d, &selection, &p);
+    let live = LiveCorners::of(d.node(id).unwrap()).unwrap();
+    let expected: BTreeSet<_> =
+        live.sources()[0].iter().enumerate().filter_map(|(ai, source)| (*source == selected_source).then_some((0, ai))).collect();
+    assert_eq!(tool.frame_anchors(&context), vec![(id, expected.iter().copied().collect())], "anchor previews remap changed topology");
+    assert_eq!(
+        tool.frame_corner_picks(&d, &selection, context.revision),
+        vec![(id, expected.iter().copied().collect())],
+        "exported corner picks follow preview geometry"
+    );
+    assert_eq!(tool.frame.get(&id), Some(&BTreeSet::from([(0, 2)])), "saved picks remain available for cancellation");
+    tool.notify(&context, FRAME_PICKED);
+    assert_eq!(tool.frame.get(&id), Some(&expected));
+}
+
+#[test]
+fn area_handle_preview_and_release_use_original_frame_source_identity() {
+    use vectorcraft_doc::{LiveCorners, LiveShape, TextKind, TextObject};
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let old_live = LiveShape::Path {
+        base: craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 260.0, 200.0)),
+        radii: vec![20.0; 4],
+        kinds: vec![Default::default(); 4],
+        radii_relative: false,
+    };
+    let mut text = TextObject::point(Point::ZERO, "Area", Default::default());
+    text.kind = TextKind::Area { frame: old_live.to_path() };
+    text.frame_corners = Some(Box::new(old_live));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    let mut selection = Selection::default();
+    selection.set([id]);
+    let p = paint();
+    let before = cx(&d, &selection, &p);
+    let old_layout = LiveCorners::of(d.node(id).unwrap()).unwrap().sources().to_vec();
+    let source = old_layout[0][2];
+    assert_eq!(source, 1, "the picked drawn anchor belongs to the second rounded corner");
+    let mut tool = DirectSelectionTool::new(false);
+    tool.frame = BTreeMap::from([(id, [(0, 2)].into())]);
+    tool.frame_revision = before.revision;
+    tool.frame_layouts = BTreeMap::from([(id, old_layout.clone())]);
+    tool.pending_frame_sources = BTreeMap::from([(id, [source].into())]);
+    tool.pending_handle_layout = Some((id, old_layout));
+    let target = Point::new(280.0, 40.0);
+    tool.remember_area_handle_mapping(&before, id, (0, 2), false, target, false, true);
+    tool.state = State::Handle { id, si: 0, ai: 2, out: false, drag: None };
+
+    // Match the edit used by path.setHandle and keep the command's final source map.
+    let mut preview = d.clone();
+    let node = preview.node_mut(id).unwrap();
+    let NodeKind::Text(text) = &mut node.kind else { panic!("area fixture") };
+    let mut mapping = None;
+    assert!(text.set_area_handle_with_mapping((0, 2), (false, target), None, false, true, &mut mapping));
+    text.close_area_frame_with_mapping(&mut mapping);
+    let mapping = mapping.unwrap();
+    assert_eq!(tool.pending_frame_source_mapping.get(&id), Some(&mapping));
+    let expected: BTreeSet<_> =
+        mapping[0].iter().enumerate().filter_map(|(ai, original_source)| (*original_source == source).then_some((0, ai))).collect();
+    assert_eq!(expected.len(), 2);
+    let after = cx(&preview, &selection, &p);
+
+    assert_eq!(tool.frame_anchors(&after), vec![(id, expected.iter().copied().collect())]);
+    assert_eq!(tool.frame_corner_picks(&preview, &selection, after.revision), vec![(id, expected.iter().copied().collect())]);
+    tool.release_single_handle(&after, id);
+    tool.notify(&after, FRAME_PICKED);
+    assert_eq!(tool.frame.get(&id), Some(&expected));
 }
 
 /// A hidden path inside a selected group is not edited, so its anchor over a shown handle's end

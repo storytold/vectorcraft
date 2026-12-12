@@ -73,7 +73,9 @@ impl TextObject {
         if sx <= 1e-12 || sy <= 1e-12 {
             return false;
         }
-        if matches!(self.kind, TextKind::OnPath { .. }) {
+        // A nonuniform bake would turn a stretched live corner into a different circular cut.
+        // Keep that stretch in the transform, as type on a path does for its bracket positions.
+        if matches!(self.kind, TextKind::OnPath { .. }) || (matches!(self.kind, TextKind::Area { .. }) && self.frame_corners.is_some()) {
             scale.horizontal = 1.0;
             sx = sy;
         }
@@ -95,7 +97,21 @@ impl TextObject {
         // `xf` loses, so the frame (and so the line breaks) and the path stay where they were.
         let grow = Affine::scale_non_uniform(sx, sy);
         match &mut self.kind {
-            TextKind::Area { frame } => frame.transform(grow),
+            TextKind::Area { frame } => {
+                if let Some(live) = self.frame_corners.as_deref_mut() {
+                    if let crate::LiveShape::Rectangle { xf, .. } = live {
+                        // Keep a rectangle's existing stretch in its transform while the uniform
+                        // attribute bake is composed into it. `transform` would fold that stretch
+                        // into the rectangle dimensions and change legacy stretched corner arcs.
+                        *xf = grow * *xf;
+                    } else {
+                        live.transform(grow);
+                    }
+                    *frame = live.to_path();
+                } else {
+                    frame.transform(grow);
+                }
+            }
             TextKind::OnPath { path, .. } => path.transform(grow),
             TextKind::Point => {}
         }
@@ -107,6 +123,7 @@ impl TextObject {
 
     pub fn point(origin: Point, text: &str, style: CharStyle) -> Self {
         Self {
+            frame_corners: None,
             vertical: false,
             kind: TextKind::Point,
             xf: Affine::translate(origin.to_vec2()),
@@ -438,16 +455,168 @@ impl TextObject {
     /// other type, a degenerate `xf` or a frame that would not be finite.
     pub fn transform_area(&mut self, a: Affine) -> bool {
         let xf = self.xf;
-        self.reshape_area(|frame, to_text| {
-            frame.transform(to_text * a * xf);
-            true
-        })
+        if !xf.determinant().is_finite() || xf.determinant().abs() < 1e-12 {
+            return false;
+        }
+        self.transform_area_local(xf.inverse() * a * xf)
+    }
+
+    /// Reshape area type's frame by `a` in text-local space. This keeps Auto Height independent
+    /// of the object's transform, which need not be invertible for a local frame resize.
+    pub fn transform_area_local(&mut self, a: Affine) -> bool {
+        if let TextKind::Area { frame } = &self.kind
+            && let Some(live) = &self.frame_corners
+        {
+            let mut next = frame.clone();
+            let mut corners = Some(live.clone());
+            let anchors = frame.anchors().map(|(si, ai, _)| (si, ai)).collect();
+            if crate::edit_corner_anchors(&mut next, &mut corners, &anchors, |base, _| base.transform(a)).is_some()
+                && next.anchors().all(|(_, _, p)| p.p.is_finite() && p.h_in.is_finite() && p.h_out.is_finite())
+            {
+                self.kind = TextKind::Area { frame: next };
+                self.frame_corners = corners;
+                return true;
+            }
+        }
+        if let TextKind::Area { frame } = &self.kind {
+            let (next, corners) = if let Some(live) = &self.frame_corners
+                && let Some(lc) = crate::LiveCorners::new(frame, Some(live.as_ref()))
+            {
+                let mut base = lc.base.transformed(lc.xf);
+                base.transform(a);
+                let count = base.anchor_count();
+                let live = crate::LiveShape::Path {
+                    base,
+                    radii: (0..count).map(|i| lc.radius(i)).collect(),
+                    kinds: (0..count).map(|i| lc.kind(i)).collect(),
+                    radii_relative: lc.radii_relative(),
+                };
+                (live.to_path(), Some(Box::new(live)))
+            } else {
+                let mut next = frame.clone();
+                next.transform(a);
+                (next, None)
+            };
+            if next.anchors().all(|(_, _, p)| p.p.is_finite() && p.h_in.is_finite() && p.h_out.is_finite()) {
+                self.kind = TextKind::Area { frame: next };
+                if corners.is_some() {
+                    self.frame_corners = corners;
+                } else {
+                    self.frame_corners = None;
+                }
+                return true;
+            }
+            return false;
+        }
+        false
     }
     /// Move anchors `refs` (subpath, anchor) of area type's frame by `d` in document space, with
     /// their handles (a Direct Selection drag of a frame corner or edge). False, changing
     /// nothing, when an anchor doesn't exist, or as [`Self::transform_area`].
     pub fn move_area_anchors(&mut self, refs: &[(usize, usize)], d: Vec2) -> bool {
+        if d == Vec2::ZERO {
+            return self.reshape_area(|frame, to_text| move_anchors(frame, to_text, refs, d));
+        }
+        if let TextKind::Area { frame } = &self.kind
+            && let Some(live) = &self.frame_corners
+            && self.xf.determinant().is_finite()
+            && self.xf.determinant().abs() >= 1e-12
+        {
+            if !refs.iter().all(|&(si, ai)| frame.subpaths.get(si).is_some_and(|sp| ai < sp.anchors.len())) {
+                return false;
+            }
+            let mut next = frame.clone();
+            let mut corners = Some(live.clone());
+            let selected = refs.iter().copied().collect();
+            let mut moved = false;
+            if crate::edit_corner_anchors(&mut next, &mut corners, &selected, |base, selected| {
+                let refs: Vec<_> = selected.iter().copied().collect();
+                moved = move_anchors(base, self.xf.inverse(), &refs, d);
+            })
+            .is_some()
+            {
+                if !moved || !next.anchors().all(|(_, _, a)| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()) {
+                    return false;
+                }
+                self.kind = TextKind::Area { frame: next };
+                self.frame_corners = corners;
+                return true;
+            }
+            // A stored but uncut shape (including dormant chamfer kinds) has no drawn cut
+            // anchors for `edit_corner_anchors` to rebuild. Move its mapped base anchors directly
+            // so the live metadata and dormant kinds survive.
+            if let Some(lc) = crate::LiveCorners::new(frame, Some(live.as_ref()))
+                && !lc.is_cut()
+            {
+                let mut base = lc.base.transformed(lc.xf);
+                let mut base_refs = Vec::with_capacity(base.anchor_count());
+                for (bsi, sp) in base.subpaths.iter().enumerate() {
+                    base_refs.extend((0..sp.anchors.len()).map(|bai| (bsi, bai)));
+                }
+                let mut mapped = Vec::with_capacity(refs.len());
+                for &(si, ai) in refs {
+                    let Some(source) = lc.sources().get(si).and_then(|sp| sp.get(ai)).copied() else { return false };
+                    let Some(&source_ref) = base_refs.get(source) else { return false };
+                    mapped.push(source_ref);
+                }
+                if !move_anchors(&mut base, self.xf.inverse(), &mapped, d) {
+                    return false;
+                }
+                let count = base.anchor_count();
+                let next = crate::LiveShape::Path {
+                    base,
+                    radii: (0..count).map(|i| lc.radius(i)).collect(),
+                    kinds: (0..count).map(|i| lc.kind(i)).collect(),
+                    radii_relative: lc.radii_relative(),
+                };
+                let path = next.to_path();
+                if !path.anchors().all(|(_, _, a)| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()) {
+                    return false;
+                }
+                self.kind = TextKind::Area { frame: path };
+                self.frame_corners = Some(Box::new(next));
+                return true;
+            }
+        }
         self.reshape_area(|frame, to_text| move_anchors(frame, to_text, refs, d))
+    }
+    /// Set a drawn handle of an area frame in document space, retaining the other live corners.
+    pub fn set_area_handle(&mut self, anchor: (usize, usize), out: bool, pos: Point, at: Option<Point>, independent: bool, symmetric: bool) -> bool {
+        self.set_area_handle_with_mapping(anchor, (out, pos), at, independent, symmetric, &mut None)
+    }
+
+    /// [`Self::set_area_handle`] with original corner identities for selection remapping.
+    pub fn set_area_handle_with_mapping(
+        &mut self,
+        (si, ai): (usize, usize),
+        (out, pos): (bool, Point),
+        at: Option<Point>,
+        independent: bool,
+        symmetric: bool,
+        mapping: &mut Option<Vec<Vec<usize>>>,
+    ) -> bool {
+        *mapping = None;
+        let xf = self.xf;
+        if let TextKind::Area { frame } = &self.kind
+            && let Some(live) = &self.frame_corners
+            && xf.determinant().is_finite()
+            && xf.determinant().abs() >= 1e-12
+            && crate::LiveCorners::new(frame, Some(live.as_ref())).is_some_and(|lc| lc.is_cut())
+        {
+            let mut next = frame.transformed(xf);
+            let has_opposite = next.subpaths.get(si).is_some_and(|sp| sp.has_segment(ai, !out));
+            let Some(anchor) = next.anchor_mut(si, ai) else { return false };
+            if let Some(at) = at {
+                anchor.translate(at - anchor.p);
+            }
+            anchor.set_handle(out, pos, independent);
+            if symmetric && !independent && has_opposite {
+                let opposite = anchor.p - (pos - anchor.p);
+                if out { anchor.h_in = opposite } else { anchor.h_out = opposite }
+            }
+            return self.replace_anchor_path(&next, mapping);
+        }
+        false
     }
     /// Move anchors `refs` (subpath, anchor) of type on a path's path by `d` in document space,
     /// with their handles (a Direct Selection drag of an anchor); the brackets keep their
@@ -487,15 +656,158 @@ impl TextObject {
                 true
             })
     }
-    /// Replace type on a path's path with `path`, given in document space; the brackets keep their
+    /// Replace a text baseline in document space while preserving its bracket fractions.
+    pub fn set_type_path(&mut self, path: &PathData) -> bool {
+        matches!(self.kind, TextKind::OnPath { .. }) && self.set_anchor_path(path)
+    }
+    /// Replace an area frame or text baseline with `path` in document space. Path type keeps its brackets'
     /// fractions of the path. False, changing nothing, for other type, a degenerate `xf` or a path
     /// that would not be finite.
-    pub fn set_type_path(&mut self, path: &PathData) -> bool {
-        matches!(self.kind, TextKind::OnPath { .. })
-            && self.reshape_local(|frame, to_text| {
-                *frame = path.transformed(to_text);
-                true
-            })
+    pub fn set_anchor_path(&mut self, path: &PathData) -> bool {
+        self.set_anchor_path_with_mapping(path, &mut None)
+    }
+    /// Replace an anchor path, also returning each new drawn anchor's original live-corner
+    /// source when the edit materializes or recuts corners. Callers use this to preserve picks.
+    pub fn set_anchor_path_with_mapping(&mut self, path: &PathData, mapping: &mut Option<Vec<Vec<usize>>>) -> bool {
+        self.replace_anchor_path(path, mapping)
+    }
+
+    fn replace_anchor_path(&mut self, path: &PathData, mapping: &mut Option<Vec<Vec<usize>>>) -> bool {
+        *mapping = None;
+        if let TextKind::Area { frame } = &self.kind
+            && let Some(live) = &self.frame_corners
+            && self.xf.determinant().is_finite()
+            && self.xf.determinant().abs() >= 1e-12
+        {
+            let before = frame.clone();
+            let before_in_document = before.transformed(self.xf);
+            if before_in_document == *path {
+                return true;
+            }
+            let after = path.transformed(self.xf.inverse());
+            let same_shape = before.subpaths.len() == after.subpaths.len()
+                && before.subpaths.iter().zip(&after.subpaths).all(|(a, b)| a.anchors.len() == b.anchors.len());
+            if same_shape && let Some(lc) = crate::LiveCorners::new(&before, Some(live.as_ref())) {
+                let mut base = lc.base.transformed(lc.xf);
+                let base_anchor_count = base.anchor_count();
+                let mut radii: Vec<_> = (0..base_anchor_count).map(|i| lc.radius(i)).collect();
+                let mut kinds: Vec<_> = (0..base_anchor_count).map(|i| lc.kind(i)).collect();
+                let mut sources = lc.sources().to_vec();
+                // Saved live metadata and the drawn contour can come from inconsistent input.
+                // Reject it before using drawn indices to address the source outline.
+                if sources.len() != before.subpaths.len()
+                    || sources
+                        .iter()
+                        .zip(&before.subpaths)
+                        .any(|(refs, sp)| refs.len() != sp.anchors.len() || refs.iter().any(|source| *source >= base_anchor_count))
+                {
+                    return false;
+                }
+                let mut origins: Vec<_> = (0..base_anchor_count).collect();
+                let mut expand = std::collections::BTreeSet::new();
+                for (si, (old, new)) in before_in_document.subpaths.iter().zip(&path.subpaths).enumerate() {
+                    for (ai, (a, b)) in old.anchors.iter().zip(&new.anchors).enumerate() {
+                        if a != b {
+                            expand.insert(sources[si][ai]);
+                        }
+                    }
+                }
+                let neighboring_handles =
+                    LiveCornerEdit { base: &mut base, radii: &mut radii, kinds: &mut kinds, sources: &mut sources, origins: &mut origins }
+                        .materialize_cuts(&before, &lc, expand);
+                // Materialized drawn endpoints already include trimming from their neighboring
+                // live corners. Preserve the adjacent side controls so a recut does not trim them
+                // a second time.
+                let mut base_refs = Vec::with_capacity(base.anchor_count());
+                for (bsi, sp) in base.subpaths.iter().enumerate() {
+                    base_refs.extend((0..sp.anchors.len()).map(|bai| (bsi, bai)));
+                }
+                let mut edited_handles = Vec::new();
+                for (si, ai, out) in neighboring_handles {
+                    if let (Some(&source), Some(drawn)) =
+                        (sources.get(si).and_then(|refs| refs.get(ai)), after.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)))
+                        && let Some(&(bsi, bai)) = base_refs.get(source)
+                    {
+                        edited_handles.push(((bsi, bai), out, if out { drawn.h_out } else { drawn.h_in }));
+                    }
+                }
+                let mut changed = false;
+                for (si, (old_sp, new_sp)) in before.subpaths.iter().zip(&after.subpaths).enumerate() {
+                    if old_sp.closed != new_sp.closed
+                        && let Some(base_sp) = base.subpaths.get_mut(si)
+                    {
+                        base_sp.closed = new_sp.closed;
+                        changed = true;
+                    }
+                    let Some((old_doc_sp, new_doc_sp)) = before_in_document.subpaths.get(si).zip(path.subpaths.get(si)) else { continue };
+                    for (ai, ((old, new), (old_doc, new_doc))) in
+                        old_sp.anchors.iter().zip(&new_sp.anchors).zip(old_doc_sp.anchors.iter().zip(&new_doc_sp.anchors)).enumerate()
+                    {
+                        // Compare in the same space as the supplied edit. Mapping a frame through
+                        // its document transform and back can round unaffected anchors slightly;
+                        // those round-off differences must not clear their live radii.
+                        if old_doc == new_doc {
+                            continue;
+                        }
+                        let Some(source) = sources.get(si).and_then(|s| s.get(ai)).copied() else { continue };
+                        let Some(&(bsi, bai)) = base_refs.get(source) else { continue };
+                        let Some(anchor) = base.anchor_mut(bsi, bai) else { continue };
+                        // A handle on a drawn corner cannot be represented by recutting that same
+                        // corner. Bake only the edited corner into the base; keep every other
+                        // corner's editable radius and kind.
+                        let delta = new.p - old.p;
+                        let mut moved = *anchor;
+                        moved.translate(delta);
+                        let retracts_handles = new.kind == craft_geom::AnchorKind::Corner
+                            && new.h_in == new.p
+                            && new.h_out == new.p
+                            && (new.h_in != old.h_in || new.h_out != old.h_out);
+                        // Every edit targets the drawn endpoint, including a retraction.
+                        moved.p = new.p;
+                        if retracts_handles {
+                            moved.retract();
+                        } else if new.h_in != old.h_in || new.p != old.p {
+                            moved.h_in = new.h_in;
+                            edited_handles.push(((bsi, bai), false, new.h_in));
+                        }
+                        if !retracts_handles && (new.h_out != old.h_out || new.p != old.p) {
+                            moved.h_out = new.h_out;
+                            edited_handles.push(((bsi, bai), true, new.h_out));
+                        }
+                        moved.kind = new.kind;
+                        *anchor = moved;
+                        if let Some(radius) = radii.get_mut(source) {
+                            *radius = 0.0;
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let mut next = crate::LiveShape::Path { base, radii: std::mem::take(&mut radii), kinds, radii_relative: lc.radii_relative() };
+                    if !preserve_live_handles(&mut next, &edited_handles) {
+                        return false;
+                    }
+                    let path = next.to_path();
+                    if !path.anchors().all(|(_, _, a)| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()) {
+                        return false;
+                    }
+                    let Some(corners) = crate::LiveCorners::new(&path, Some(&next)) else { return false };
+                    let mapped = corners.sources().iter().map(|refs| refs.iter().map(|k| origins[*k]).collect()).collect();
+                    let meaningful =
+                        (0..corners.base.anchor_count()).any(|k| corners.radius(k) > 0.0 || corners.kind(k) != craft_geom::shapes::CornerKind::Round);
+                    if let TextKind::Area { frame } = &mut self.kind {
+                        *mapping = Some(mapped);
+                        *frame = path;
+                        self.frame_corners = meaningful.then(|| Box::new(next));
+                        return true;
+                    }
+                }
+            }
+        }
+        self.reshape_local(|frame, to_text| {
+            *frame = path.transformed(to_text);
+            true
+        })
     }
     /// Edit a copy of the area frame with `f` (given the document → text space map) and keep it
     /// when `f` succeeds and the result is finite.
@@ -514,7 +826,10 @@ impl TextObject {
         if !f(&mut next, to_text) || !next.anchors().all(|(_, _, a)| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()) {
             return false;
         }
-        *frame = next;
+        if *frame != next {
+            *frame = next;
+            self.frame_corners = None;
+        }
         true
     }
     /// Scale the character strokes' weights and dashes by `s` (they are drawn in text space, so
@@ -552,6 +867,255 @@ impl TextObject {
             p.keep_spacing_in_range();
         }
     }
+
+    /// Close every area contour, recutting its live base when present. Path text stays open.
+    pub fn close_area_frame(&mut self) {
+        let TextKind::Area { frame } = &mut self.kind else { return };
+        if let Some(live) = self.frame_corners.as_deref_mut() {
+            if let crate::LiveShape::Path { base, .. } = live {
+                for sp in &mut base.subpaths {
+                    sp.closed = true;
+                }
+            }
+            *frame = live.to_path();
+        } else {
+            for sp in &mut frame.subpaths {
+                sp.closed = true;
+            }
+        }
+    }
+
+    /// Close every area contour and update an open-contour source map to the recut layout.
+    /// `mapping` is returned by [`Self::set_area_handle_with_mapping`] and its values remain the
+    /// original corner identities, including both drawn anchors of a newly cut endpoint.
+    pub fn close_area_frame_with_mapping(&mut self, mapping: &mut Option<Vec<Vec<usize>>>) {
+        let origins = mapping.as_ref().and_then(|mapped| {
+            let TextKind::Area { frame } = &self.kind else { return None };
+            let live = self.frame_corners.as_deref()?;
+            let corners = crate::LiveCorners::new(frame, Some(live))?;
+            let mut origins = vec![None; corners.base.anchor_count()];
+            for (drawn, original) in corners.sources().iter().zip(mapped) {
+                for (&source, &identity) in drawn.iter().zip(original) {
+                    if let Some(slot) = origins.get_mut(source) {
+                        *slot = Some(identity);
+                    }
+                }
+            }
+            Some(origins)
+        });
+        self.close_area_frame();
+        if let Some(origins) = origins
+            && let TextKind::Area { frame } = &self.kind
+            && let Some(live) = self.frame_corners.as_deref()
+            && let Some(corners) = crate::LiveCorners::new(frame, Some(live))
+        {
+            *mapping = Some(
+                corners
+                    .sources()
+                    .iter()
+                    .map(|refs| refs.iter().map(|source| origins.get(*source).copied().flatten().unwrap_or(*source)).collect())
+                    .collect(),
+            );
+        }
+    }
+
+    /// A file's drawn frame is authoritative. Keep editable metadata only when it draws that frame.
+    pub fn discard_inconsistent_frame_corners(&mut self) {
+        let Some(live) = self.frame_corners.as_deref() else { return };
+        let matching = if let TextKind::Area { frame } = &self.kind {
+            let generated = live.to_path();
+            let near = |a: Point, b: Point| {
+                [a.x, a.y]
+                    .into_iter()
+                    .zip([b.x, b.y])
+                    .all(|(a, b)| a.is_finite() && b.is_finite() && (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0))
+            };
+            frame.subpaths.len() == generated.subpaths.len()
+                && frame.subpaths.iter().zip(&generated.subpaths).all(|(a, b)| {
+                    a.closed == b.closed
+                        && a.anchors.len() == b.anchors.len()
+                        && a.anchors
+                            .iter()
+                            .zip(&b.anchors)
+                            .all(|(a, b)| a.kind == b.kind && near(a.p, b.p) && near(a.h_in, b.h_in) && near(a.h_out, b.h_out))
+                })
+        } else {
+            false
+        };
+        if !matching {
+            self.frame_corners = None;
+        }
+    }
+}
+
+/// The live shape data updated together while a text-frame cut is materialized.
+struct LiveCornerEdit<'a> {
+    base: &'a mut PathData,
+    radii: &'a mut Vec<f64>,
+    kinds: &'a mut Vec<craft_geom::shapes::CornerKind>,
+    sources: &'a mut [Vec<usize>],
+    origins: &'a mut Vec<usize>,
+}
+
+impl LiveCornerEdit<'_> {
+    /// Materialize edited cuts and return adjacent side handles that a remaining live cut would
+    /// trim again unless their drawn positions are preserved.
+    fn materialize_cuts(
+        &mut self,
+        before: &PathData,
+        lc: &crate::LiveCorners<'_>,
+        expand: std::collections::BTreeSet<usize>,
+    ) -> Vec<(usize, usize, bool)> {
+        let Self { base, radii, kinds, sources, origins } = self;
+        let original_counts: Vec<_> = base.subpaths.iter().map(|sp| sp.anchors.len()).collect();
+        let mut neighboring_handles = Vec::new();
+        // Clearing a cut's radius materializes the whole cut, even if just one of its endpoints
+        // changed. Otherwise the unedited endpoint would disappear.
+        for source in expand.into_iter().rev() {
+            let mut first = 0;
+            for (si, sp) in base.subpaths.iter_mut().enumerate() {
+                if source < first + sp.anchors.len() {
+                    let refs: Vec<_> = sources[si].iter().enumerate().filter_map(|(ai, k)| (*k == source).then_some(ai)).collect();
+                    if refs.len() > 1 {
+                        let local = source - first;
+                        // Keep every drawn endpoint of this cut, in contour order. A cut at the first
+                        // vertex wraps around the contour's start.
+                        let mut refs = refs;
+                        let wraps = refs.first() == Some(&0) && refs.last() == Some(&(before.subpaths[si].anchors.len() - 1));
+                        if wraps {
+                            refs.rotate_right(1);
+                        }
+                        // The first/last materialized endpoints carry the controls of their adjacent
+                        // sides. Preserve sides that are still trimmed by a live neighboring corner.
+                        let original_count = original_counts[si];
+                        let previous = if sp.closed && local == 0 { original_count - 1 } else { local.saturating_sub(1) };
+                        let next = (local + 1) % original_count;
+                        if (sp.closed || local > 0)
+                            && lc.radius(first + previous) > 0.0
+                            && let Some(&ai) = refs.first()
+                        {
+                            neighboring_handles.push((si, ai, false));
+                        }
+                        if (sp.closed || local + 1 < original_count)
+                            && lc.radius(first + next) > 0.0
+                            && let Some(&ai) = refs.last()
+                        {
+                            neighboring_handles.push((si, ai, true));
+                        }
+                        let anchors: Vec<_> = refs.iter().map(|ai| before.subpaths[si].anchors[*ai]).collect();
+                        let extra = anchors.len() - 1;
+                        sp.anchors.splice(local..=local, anchors);
+                        origins.splice(source..=source, vec![origins[source]; extra + 1]);
+                        radii.splice(source..=source, vec![0.0; extra + 1]);
+                        kinds.splice(source..=source, vec![lc.kind(source); extra + 1]);
+                        for from in sources.iter_mut() {
+                            for k in from {
+                                if *k > source {
+                                    *k += extra;
+                                }
+                            }
+                        }
+                        for (offset, ai) in refs.into_iter().enumerate() {
+                            sources[si][ai] = source + offset;
+                        }
+                        if wraps {
+                            // Keep the drawn contour's start at its original endpoint. The other
+                            // endpoint belongs at the end of this subpath.
+                            let len = sp.anchors.len();
+                            sp.anchors.rotate_left(1);
+                            origins[first..first + len].rotate_left(1);
+                            radii[first..first + len].rotate_left(1);
+                            kinds[first..first + len].rotate_left(1);
+                            for k in &mut sources[si] {
+                                *k = first + (*k - first + len - 1) % len;
+                            }
+                        }
+                    }
+                    break;
+                }
+                first += sp.anchors.len();
+            }
+        }
+        neighboring_handles
+    }
+}
+
+/// Keep a handle edit on a formerly cut anchor at the same drawn position when a neighboring
+/// live corner trims the segment. `cut_corners` shortens that cubic segment, scaling the selected
+/// control handle toward the anchor; invert that scaling on the uncut base until the regenerated
+/// frame retains the requested handle.
+fn preserve_live_handles(live: &mut crate::LiveShape, edited_handles: &[((usize, usize), bool, Point)]) -> bool {
+    let mut handles_fit = edited_handles.is_empty();
+    for _ in 0..12 {
+        for &(anchor, out, handle) in edited_handles {
+            if !preserve_live_handle(live, anchor, out, handle) {
+                return false;
+            }
+        }
+        let drawn = live.to_path();
+        let Some(corners) = crate::LiveCorners::new(&drawn, Some(live)) else { return false };
+        handles_fit = edited_handles.iter().all(|&(anchor, out, target)| {
+            corners
+                .drawn_anchor(anchor)
+                .and_then(|(si, ai)| drawn.subpaths.get(si)?.anchors.get(ai))
+                .is_some_and(|a| (if out { a.h_out } else { a.h_in }).distance(target) <= 1e-6)
+        });
+        if handles_fit {
+            break;
+        }
+    }
+    handles_fit
+}
+
+fn preserve_live_handle(live: &mut crate::LiveShape, (si, ai): (usize, usize), out: bool, target: Point) -> bool {
+    let source = match live {
+        crate::LiveShape::Path { base, .. } => {
+            let Some(sp) = base.subpaths.get(si) else { return false };
+            base.subpaths.get(..si).map_or(0, |before| before.iter().map(|sp| sp.anchors.len()).sum::<usize>()) + ai.min(sp.anchors.len())
+        }
+        _ => return false,
+    };
+    for _ in 0..12 {
+        let path = live.to_path();
+        let Some(corners) = crate::LiveCorners::new(&path, Some(live)) else { return false };
+        let Some(drawn_index) = corners.sources().get(si).and_then(|anchors| anchors.iter().position(|&i| i == source)) else { return false };
+        let Some(drawn) = path.subpaths.get(si).and_then(|sp| sp.anchors.get(drawn_index)) else { return false };
+        let actual = if out { drawn.h_out } else { drawn.h_in };
+        if actual.distance(target) <= 1e-8 {
+            return true;
+        }
+        let crate::LiveShape::Path { base, .. } = live else { return false };
+        let Some(anchor) = base.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)) else { return false };
+        let (origin, handle) = (anchor.p, if out { anchor.h_out } else { anchor.h_in });
+        let delta = Vec2::new(handle.x - origin.x, handle.y - origin.y);
+        let denominator = delta.hypot2();
+        if !denominator.is_finite() || denominator <= 1e-18 {
+            return false;
+        }
+        let actual_delta = Vec2::new(actual.x - origin.x, actual.y - origin.y);
+        let fraction = actual_delta.dot(delta) / denominator;
+        if !fraction.is_finite() || fraction <= 1e-9 {
+            return false;
+        }
+        let adjusted = Point::new(origin.x + (target.x - origin.x) / fraction, origin.y + (target.y - origin.y) / fraction);
+        if !adjusted.is_finite() {
+            return false;
+        }
+        let Some(anchor) = base.anchor_mut(si, ai) else { return false };
+        if out {
+            anchor.h_out = adjusted;
+        } else {
+            anchor.h_in = adjusted;
+        }
+    }
+    let path = live.to_path();
+    let Some(corners) = crate::LiveCorners::new(&path, Some(live)) else { return false };
+    corners
+        .sources()
+        .get(si)
+        .and_then(|anchors| anchors.iter().position(|&i| i == source))
+        .and_then(|index| path.subpaths.get(si)?.anchors.get(index))
+        .is_some_and(|anchor| (if out { anchor.h_out } else { anchor.h_in }).distance(target) <= 1e-6)
 }
 
 impl crate::Document {
@@ -564,6 +1128,7 @@ impl crate::Document {
     pub fn keep_type_values_in_range(&mut self) {
         let mut fix = |n: &mut crate::Node| {
             if let crate::NodeKind::Text(t) = &mut n.kind {
+                t.discard_inconsistent_frame_corners();
                 t.keep_type_values_in_range();
             }
         };

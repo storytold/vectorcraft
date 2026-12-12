@@ -46,7 +46,14 @@ impl Document {
             return (0, 0);
         }
         let own = size_of::<Document>() + ALLOC + ARC;
-        let mut w = Walk { docs: [self, other], seen: [None, None], bytes: [own, own], appearances: Default::default() };
+        let mut w = Walk {
+            docs: [self, other],
+            seen: [None, None],
+            bytes: [own, own],
+            appearances: Default::default(),
+            text_chunks: Default::default(),
+            counted_text_chunks: Default::default(),
+        };
         w.list(&self.layers, &other.layers);
         for i in 0..self.symbols.len().max(other.symbols.len()) {
             match (self.symbols.get(i), other.symbols.get(i)) {
@@ -155,6 +162,10 @@ struct Walk<'a> {
     /// For each side, the appearances counted so far (by address): objects that share one (a
     /// graphic style applied to them all) count it once.
     appearances: [HashSet<usize>; 2],
+    /// Anchor chunks held anywhere by the other document, built as soon as a text frame is counted.
+    text_chunks: [Option<HashSet<usize>>; 2],
+    /// Anchor chunks already counted across all text nodes on each side.
+    counted_text_chunks: [HashSet<usize>; 2],
 }
 
 impl Walk<'_> {
@@ -195,9 +206,13 @@ impl Walk<'_> {
             self.alone(1, b);
             return;
         }
-        let [ca, cb] = &mut self.appearances;
-        self.bytes[0] += node_bytes(a, Some(b), ca);
-        self.bytes[1] += node_bytes(b, Some(a), cb);
+        let has_text_frame = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if text_frame_paths(t).next().is_some());
+        if has_text_frame(a) || has_text_frame(b) {
+            self.ensure_text_chunks(0);
+            self.ensure_text_chunks(1);
+        }
+        self.bytes[0] += node_bytes(a, Some(b), &mut self.appearances[0], self.text_chunks[0].as_ref(), &mut self.counted_text_chunks[0]);
+        self.bytes[1] += node_bytes(b, Some(a), &mut self.appearances[1], self.text_chunks[1].as_ref(), &mut self.counted_text_chunks[1]);
         match (a.children(), b.children()) {
             (Some(x), Some(y)) => self.list(x, y),
             (x, y) => {
@@ -220,8 +235,11 @@ impl Walk<'_> {
         if self.other_holds(side, n) {
             return;
         }
+        if matches!(&n.kind, NodeKind::Text(t) if text_frame_paths(t).next().is_some()) && self.text_chunks[side].is_none() {
+            self.ensure_text_chunks(side);
+        }
         if let (Some(b), Some(counted)) = (self.bytes.get_mut(side), self.appearances.get_mut(side)) {
-            *b += node_bytes(n, None, counted);
+            *b += node_bytes(n, None, counted, self.text_chunks[side].as_ref(), &mut self.counted_text_chunks[side]);
         }
         for c in n.children().into_iter().flatten() {
             self.alone(side, c);
@@ -229,6 +247,44 @@ impl Walk<'_> {
         if let Some(m) = &n.extras().mask {
             self.alone(side, &m.art);
         }
+    }
+
+    fn ensure_text_chunks(&mut self, side: usize) {
+        if self.text_chunks[side].is_some() {
+            return;
+        }
+        fn add(n: &Node, chunks: &mut HashSet<usize>) {
+            let mut path_chunks = |path: &PathData| {
+                chunks.extend(path.subpaths.iter().flat_map(|sp| sp.anchors.chunk_allocations().map(|(id, _)| id)));
+            };
+            match &n.kind {
+                NodeKind::Text(t) => {
+                    text_frame_paths(t).for_each(&mut path_chunks);
+                    if let crate::TextKind::OnPath { path, .. } = &t.kind {
+                        path_chunks(path);
+                    }
+                }
+                NodeKind::Path { path, live, .. } => {
+                    path_chunks(path);
+                    if let Some(crate::LiveShape::Path { base, .. }) = live.as_deref() {
+                        path_chunks(base);
+                    }
+                }
+                _ => {}
+            }
+            for c in n.children().into_iter().flatten() {
+                add(c, chunks);
+            }
+            if let Some(mask) = &n.extras().mask {
+                add(&mask.art, chunks);
+            }
+        }
+        let other = self.docs[1 - side];
+        let mut chunks = HashSet::new();
+        for root in other.layers.iter().chain(other.symbols.iter().map(|s| &s.art)).chain(other.patterns.iter().flat_map(|p| &p.art)) {
+            add(root, &mut chunks);
+        }
+        self.text_chunks[side] = Some(chunks);
     }
 
     /// Whether the document across from `side` holds node `n` somewhere.
@@ -266,7 +322,13 @@ impl Walk<'_> {
 /// One node's own heap: the node, and what it owns besides its children and mask art (counted
 /// as nodes of their own). Its appearance counts unless `other`, its other version, shares it, or
 /// another node of the same side shares it and was counted already (its address is in `counted`).
-fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> usize {
+fn node_bytes(
+    n: &Node,
+    other: Option<&Node>,
+    counted: &mut HashSet<usize>,
+    shared_text_chunks: Option<&HashSet<usize>>,
+    counted_text_chunks: &mut HashSet<usize>,
+) -> usize {
     fn boxed<T>(b: &Option<Box<T>>) -> usize {
         b.as_ref().map_or(0, |_| ALLOC + size_of::<T>())
     }
@@ -314,7 +376,7 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         NodeKind::Blend { children, .. } => vec_bytes(children) + ALLOC + size_of::<BlendSpec>(),
         NodeKind::Envelope { content, .. } => vec_bytes(content) + 2 * ALLOC + size_of::<EnvelopeKind>() + size_of::<Affine>(),
         NodeKind::Repeat(r) => vec_bytes(&r.source) + OTHER_KIND,
-        NodeKind::Text(t) => ALLOC + text_bytes(t),
+        NodeKind::Text(t) => ALLOC + text_bytes(t) + text_frame_bytes(t, shared_text_chunks, counted_text_chunks),
         NodeKind::Image(im) => ALLOC + size_of::<ImageObject>() + im.key.capacity(),
         NodeKind::SymbolInstance { symbol, .. } => symbol.capacity(),
         _ => OTHER_KIND,
@@ -326,12 +388,50 @@ fn path_bytes(p: &PathData) -> usize {
     path_bytes_besides(p, None)
 }
 
+fn text_frame_paths(t: &TextObject) -> impl Iterator<Item = &PathData> {
+    let frame = match &t.kind {
+        crate::TextKind::Area { frame } => Some(frame),
+        _ => None,
+    };
+    let base = match t.frame_corners.as_deref() {
+        Some(crate::LiveShape::Path { base, .. }) => Some(base),
+        _ => None,
+    };
+    frame.into_iter().chain(base)
+}
+
+fn text_frame_bytes(t: &TextObject, shared: Option<&HashSet<usize>>, counted: &mut HashSet<usize>) -> usize {
+    // A drawn contour may share anchor chunks with its live base or the other history version.
+    // Its chunks are already indexed in `shared`; count only allocations retained here.
+    let has_frame_paths =
+        matches!(&t.kind, crate::TextKind::Area { .. }) || matches!(t.frame_corners.as_deref(), Some(crate::LiveShape::Path { .. }));
+    let geometry: usize = if has_frame_paths { text_frame_paths(t).map(|p| path_bytes_excluding(p, counted, None, shared)).sum() } else { 0 };
+    geometry
+        + t.frame_corners.as_deref().map_or(0, |live| {
+            ALLOC
+                + size_of::<crate::LiveShape>()
+                + match live {
+                    crate::LiveShape::Path { radii, kinds, .. }
+                    | crate::LiveShape::Polygon { radii, kinds, .. }
+                    | crate::LiveShape::Star { radii, kinds, .. } => vec_bytes(radii) + vec_bytes(kinds),
+                    _ => 0,
+                }
+        })
+}
+
 /// [`path_bytes`] without the anchor chunks that `other` (another version of the path) holds too:
 /// a version made by changing one anchor shares every chunk but the one it changed.
 fn path_bytes_besides(p: &PathData, other: Option<&PathData>) -> usize {
-    let mut shared: Vec<usize> =
+    let mut shared: HashSet<usize> =
         other.map(|o| o.subpaths.iter().flat_map(|s| s.anchors.chunk_allocations()).map(|(id, _)| id).collect()).unwrap_or_default();
-    shared.sort_unstable();
+    path_bytes_counted(p, &mut shared)
+}
+
+fn path_bytes_counted(p: &PathData, counted: &mut HashSet<usize>) -> usize {
+    path_bytes_excluding(p, counted, None, None)
+}
+
+fn path_bytes_excluding(p: &PathData, counted: &mut HashSet<usize>, excluded: Option<&HashSet<usize>>, shared: Option<&HashSet<usize>>) -> usize {
     let chunk = ALLOC + ARC + size_of::<Vec<Anchor>>() + ALLOC;
     let anchors: usize = p
         .subpaths
@@ -341,7 +441,7 @@ fn path_bytes_besides(p: &PathData, other: Option<&PathData>) -> usize {
             let own: usize = s
                 .anchors
                 .chunk_allocations()
-                .filter(|(id, _)| shared.binary_search(id).is_err())
+                .filter(|(id, _)| !excluded.is_some_and(|set| set.contains(id)) && !shared.is_some_and(|set| set.contains(id)) && counted.insert(*id))
                 .map(|(_, capacity)| chunk + capacity * size_of::<Anchor>())
                 .sum();
             if table == 0 { own } else { ALLOC + table + own }
@@ -524,6 +624,163 @@ mod tests {
         });
         let bytes = after.retained_bytes(&before);
         assert!(bytes >= 90_000, "{bytes} bytes for a rectangle with 90,000 bytes of attributes");
+    }
+
+    #[test]
+    fn live_area_corner_geometry_counts_toward_retained_memory() {
+        let before = Document::new(1000.0, 1000.0);
+        let radii = vec![8.0; 1024];
+        let kinds = vec![craft_geom::shapes::CornerKind::Chamfer; 1024];
+        for live in [
+            crate::LiveShape::Path {
+                base: shapes::rectangle(kurbo::Rect::new(0.0, 0.0, 100.0, 50.0)),
+                radii: radii.clone(),
+                kinds: kinds.clone(),
+                radii_relative: false,
+            },
+            crate::LiveShape::Polygon {
+                radius: 100.0,
+                sides: 4,
+                xf: Affine::IDENTITY,
+                radii: radii.clone(),
+                kinds: kinds.clone(),
+                radii_relative: false,
+            },
+            crate::LiveShape::Star { r1: 100.0, r2: 50.0, points: 4, xf: Affine::IDENTITY, radii, kinds, radii_relative: false },
+        ] {
+            let mut after = before.clone();
+            let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "Frame", crate::CharStyle::default());
+            text.kind = crate::TextKind::Area { frame: live.to_path() };
+            text.frame_corners = Some(Box::new(live));
+            let id = after.alloc_id();
+            let layer = after.layers[0].id;
+            after.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+            let bytes = after.retained_bytes(&before);
+            assert!(bytes >= 1024 * (size_of::<f64>() + size_of::<craft_geom::shapes::CornerKind>()), "{bytes} bytes for live area corners");
+        }
+    }
+
+    #[test]
+    fn drawn_area_frame_allocations_are_counted_once_across_history() {
+        let empty = Document::new(1000.0, 1000.0);
+        let mut before = empty.clone();
+        let mut base = shapes::rectangle(kurbo::Rect::new(0.0, 0.0, 100.0, 50.0));
+        base.subpaths[0].anchors = (0..4096).map(|i| Anchor::corner(craft_geom::Point::new(i as f64, 0.0))).collect();
+        let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "Frame", crate::CharStyle::default());
+        text.kind = crate::TextKind::Area { frame: base.clone() };
+        text.frame_corners = Some(Box::new(crate::LiveShape::Path { base: base.clone(), radii: vec![], kinds: vec![], radii_relative: false }));
+        let id = before.alloc_id();
+        let layer = before.layers[0].id;
+        before.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let shared = before.retained_bytes(&empty);
+        let mut after = before.clone();
+        let NodeKind::Text(t) = &mut after.node_mut(id).unwrap().kind else { panic!("area fixture") };
+        // Identical geometry, but independently owned anchor chunks in the drawn contour.
+        let mut drawn = base.clone();
+        drawn.subpaths[0].anchors = base.subpaths[0].anchors.iter().copied().collect();
+        t.kind = crate::TextKind::Area { frame: drawn };
+        let separate = after.retained_bytes(&empty);
+        assert!(separate >= shared + 4096 * size_of::<Anchor>(), "drawn geometry counts independently of live vectors");
+        assert!(shared > 4096 * size_of::<Anchor>() && shared < 2 * 4096 * size_of::<Anchor>(), "shared base/frame chunks count once");
+        assert!(before.retained_bytes(&after) < 8192, "the other version still owns all the old chunks through its base");
+        assert!(after.retained_bytes(&before) >= 4096 * size_of::<Anchor>(), "the newly allocated contour is retained");
+    }
+
+    #[test]
+    fn deleting_a_duplicated_frame_does_not_retain_chunks_held_by_another_id() {
+        let mut original = Document::new(1000.0, 1000.0);
+        let mut base = shapes::rectangle(kurbo::Rect::new(0.0, 0.0, 100.0, 50.0));
+        base.subpaths[0].anchors = (0..4096).map(|i| Anchor::corner(craft_geom::Point::new(i as f64, 0.0))).collect();
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Frame", crate::CharStyle::default());
+        t.kind = crate::TextKind::Area { frame: base.clone() };
+        t.frame_corners = Some(Box::new(crate::LiveShape::Path { base, radii: vec![], kinds: vec![], radii_relative: false }));
+        let id = original.alloc_id();
+        let layer = original.layers[0].id;
+        original.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        for independent in [false, true] {
+            let mut duplicated = original.clone();
+            let mut copy = original.node(id).unwrap().clone();
+            copy.id = duplicated.alloc_id();
+            if independent && let NodeKind::Text(t) = &mut copy.kind {
+                let crate::TextKind::Area { frame } = &mut t.kind else { panic!("area fixture") };
+                frame.subpaths[0].anchors = frame.subpaths[0].anchors.iter().copied().collect();
+            }
+            let copy_id = copy.id;
+            duplicated.insert(Some(layer), usize::MAX, copy).unwrap();
+            let mut removed = duplicated.clone();
+            removed.remove(copy_id).unwrap();
+            let retained = duplicated.retained_bytes(&removed);
+            if independent {
+                assert!(retained >= 4096 * size_of::<Anchor>(), "independent drawn chunks count: {retained}");
+            } else {
+                assert!(retained < 16384, "shared chunks are still held under the original ID: {retained}");
+            }
+            assert_eq!(duplicated.retained_bytes_each(&removed), (retained, removed.retained_bytes(&duplicated)));
+        }
+    }
+
+    #[test]
+    fn deleting_all_copies_counts_their_shared_frame_chunks_once() {
+        let mut duplicated = Document::new(1000.0, 1000.0);
+        let mut base = shapes::rectangle(kurbo::Rect::new(0.0, 0.0, 100.0, 50.0));
+        base.subpaths[0].anchors = (0..4096).map(|i| Anchor::corner(craft_geom::Point::new(i as f64, 0.0))).collect();
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Frame", crate::CharStyle::default());
+        t.kind = crate::TextKind::Area { frame: base };
+        let id = duplicated.alloc_id();
+        let layer = duplicated.layers[0].id;
+        duplicated.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        let mut copy = duplicated.node(id).unwrap().clone();
+        copy.id = duplicated.alloc_id();
+        let copy_id = copy.id;
+        duplicated.insert(Some(layer), usize::MAX, copy).unwrap();
+
+        let mut removed = duplicated.clone();
+        removed.remove(id).unwrap();
+        removed.remove(copy_id).unwrap();
+        let mut single = duplicated.clone();
+        single.remove(copy_id).unwrap();
+
+        let all_copies = duplicated.retained_bytes(&removed);
+        let one_copy = single.retained_bytes(&removed);
+        assert!(all_copies <= one_copy + 8192, "shared chunks were counted for each text node: {all_copies} vs {one_copy}");
+    }
+
+    #[test]
+    fn paired_frame_versions_exclude_chunks_retained_by_a_sibling_frame() {
+        let mut before = Document::new(1000.0, 1000.0);
+        let count = 1024;
+        let anchors = (0..count)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * i as f64 / count as f64;
+                Anchor::corner(craft_geom::Point::new(100.0 * angle.cos(), 100.0 * angle.sin()))
+            })
+            .collect();
+        let base = craft_geom::PathData::single(craft_geom::SubPath::new(anchors, true));
+        let mut radii = vec![0.0; count];
+        radii[1] = 0.5;
+        let live = crate::LiveShape::Path { base, radii, kinds: vec![craft_geom::shapes::CornerKind::Round; count], radii_relative: false };
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Frame", crate::CharStyle::default());
+        t.kind = crate::TextKind::Area { frame: live.to_path() };
+        t.frame_corners = Some(Box::new(live));
+        let id = before.alloc_id();
+        let layer = before.layers[0].id;
+        before.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        let mut copy = before.node(id).unwrap().clone();
+        copy.id = before.alloc_id();
+        before.insert(Some(layer), usize::MAX, copy).unwrap();
+
+        let mut after = before.clone();
+        let NodeKind::Text(t) = &mut after.node_mut(id).unwrap().kind else { panic!("area fixture") };
+        let Some(live) = t.frame_corners.as_deref_mut() else { panic!("live frame") };
+        let crate::LiveShape::Path { radii, .. } = live else { panic!("path frame") };
+        radii[1] = 0.75;
+        let next_frame = live.to_path();
+        if let crate::TextKind::Area { frame } = &mut t.kind {
+            *frame = next_frame;
+        }
+
+        let old_only = before.retained_bytes(&after);
+        assert!(old_only < 16_384, "the sibling frame still owns the old drawn chunks: {old_only}");
     }
 
     #[test]

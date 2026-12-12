@@ -29,6 +29,74 @@ fn rich_doc() -> Document {
     (*fixtures::rich_session().doc().unwrap().doc).clone()
 }
 
+#[test]
+fn native_load_discards_inconsistent_corner_metadata_but_keeps_the_drawn_frame() {
+    use vectorcraft_doc::{LiveShape, TextKind, TextObject};
+    for scale in [1.0, 0.6] {
+        for relative in [false, true] {
+            let mut d = Document::new(1000.0, 1000.0);
+            let shape = LiveShape::Path {
+                base: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0)),
+                radii: vec![if relative { 0.2 } else { 8.0 }; 4],
+                kinds: vec![],
+                radii_relative: relative,
+            };
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "Frame", Default::default());
+            t.xf = Affine::translate((40.0, 40.0)) * Affine::scale(2.0);
+            t.kind = TextKind::Area { frame: shape.to_path() };
+            let drawn = t.area_frame().unwrap();
+            let mut stored = shape.clone();
+            if let LiveShape::Path { base, .. } = &mut stored {
+                base.transform(Affine::scale(scale));
+            }
+            t.frame_corners = Some(Box::new(stored));
+            let id = d.alloc_id();
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+            let loaded = load(&save(&d, false)).unwrap();
+            let NodeKind::Text(t) = &loaded.node(id).unwrap().kind else { panic!("area fixture") };
+            assert_eq!(t.area_frame().unwrap(), drawn, "loading never replaces the authoritative contour");
+            assert_eq!(t.frame_corners.is_some(), scale == 1.0, "matching editable corners survive the load");
+            if scale == 1.0 {
+                assert_eq!(t.frame_corners.as_deref(), Some(&shape));
+            }
+        }
+    }
+}
+
+#[test]
+fn native_roundtrip_keeps_finite_large_radii_and_baked_frame_geometry() {
+    use vectorcraft_doc::{LiveShape, TextKind, TextObject};
+    for radius in [20.0, 1e101] {
+        for bake in [false, true] {
+            let mut d = Document::new(1000.0, 1000.0);
+            let live = LiveShape::Path {
+                base: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 160.0, 100.0)),
+                radii: vec![radius, 0.0, 0.0, 0.0],
+                kinds: vec![],
+                radii_relative: false,
+            };
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "Frame", Default::default());
+            t.kind = TextKind::Area { frame: live.to_path() };
+            t.xf = Affine::translate((40.0, 40.0)) * Affine::scale(0.1);
+            t.frame_corners = Some(Box::new(live));
+            if bake {
+                let mut path = t.area_frame().unwrap();
+                path.subpaths[0].anchors[0].h_out += craft_geom::Vec2::new(3.0, 7.0);
+                assert!(t.set_anchor_path(&path));
+                assert!(t.frame_corners.is_none());
+            }
+            let id = d.alloc_id();
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(t.clone())))).unwrap();
+            let loaded = load(&save(&d, false)).unwrap();
+            let NodeKind::Text(restored) = &loaded.node(id).unwrap().kind else { panic!("text fixture") };
+            assert_eq!(restored.frame_corners, t.frame_corners);
+            assert_eq!(restored.area_frame(), t.area_frame());
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 128, failure_persistence: None, ..ProptestConfig::default() })]
 

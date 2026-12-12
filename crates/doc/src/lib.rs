@@ -104,7 +104,7 @@ pub use appearance::{
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
-pub use corners::{LiveCorners, edit_corner_anchors, insert_corner_anchor, rebase_relative_radii, remove_corner_anchors};
+pub use corners::{LiveCorners, edit_corner_anchors, insert_corner_anchor, rebase_relative_radii, remove_corner_anchors, resolve_stored_radii};
 pub use craft_geom as geom;
 pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
 pub use graph::{

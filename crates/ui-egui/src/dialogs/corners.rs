@@ -15,7 +15,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft_geom::shapes::CornerKind;
 use serde_json::{Value, json};
-use vectorcraft_engine::doc::{LiveCorners, NodeId};
+use vectorcraft_engine::doc::{LiveCorners, NodeId, NodeKind};
 
 use super::host::open_held;
 use crate::VectorcraftApp;
@@ -35,7 +35,10 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             _ => return Err("select one path, or give its `id`".into()),
         },
     };
-    let Some(live) = st.doc.node(id).and_then(LiveCorners::of) else {
+    let Some(node) = st.doc.node(id) else {
+        return Err("Corners edits the corners of a path".into());
+    };
+    let Some(live) = LiveCorners::of(node) else {
         return Err("Corners edits the corners of a path".into());
     };
     let corners: BTreeSet<usize> = match p.get("corners") {
@@ -43,16 +46,30 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             .as_array()
             .and_then(|a| a.iter().map(|k| usize::try_from(k.as_u64()?).ok()).collect())
             .ok_or_else(|| format!("`corners` must be an array of anchor indices, not {v}"))?,
-        None => live.picked(st.selection.partial(id)),
+        None => app
+            .session
+            .frame_corner_picks()
+            .into_iter()
+            .find(|(picked_id, _)| *picked_id == id)
+            .map(|(_, refs)| live.corners_of(&refs.into_iter().collect()))
+            .unwrap_or_else(|| live.picked(st.selection.partial(id))),
     };
     // Every corner given is one of the path's: none is left out of the edit.
     if corners.is_empty() || !corners.iter().all(|k| live.corner(*k).is_some()) {
         return Err("give corners of the path: anchors where its sides meet at an angle".into());
     }
     let (radius, kind) = live.style(&corners);
-    let relative = st.doc.node(id).and_then(|n| n.live_shape()).map(|l| l.radii_relative()).unwrap_or(false);
+    let relative = match &node.kind {
+        NodeKind::Text(t) => t.frame_corners.as_deref().is_some_and(|l| l.radii_relative()),
+        _ => node.live_shape().is_some_and(|l| l.radii_relative()),
+    };
+    let radius_scale = match &node.kind {
+        NodeKind::Text(t) => t.xf.determinant().abs().sqrt(),
+        _ => 1.0,
+    };
     // A relative radius is the first corner's fraction, as a percentage.
-    let radius = radius.and_then(|r| if relative { corners.iter().find_map(|k| live.corner(*k).map(|_| live.radius(*k) * 100.0)) } else { Some(r) });
+    let radius = radius
+        .and_then(|r| if relative { corners.iter().find_map(|k| live.corner(*k).map(|_| live.radius(*k) * 100.0)) } else { Some(r * radius_scale) });
     let mut fields = DialogFields::new();
     fields.set("id", FieldValue::Json(json!(id.0)));
     fields.set("corners", FieldValue::Json(json!(corners)));
@@ -136,9 +153,13 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
     let st = app.session.active().ok_or("no document")?;
     let mut lengths: Vec<(f64, Vec<usize>)> = vec![];
     if let Some(lc) = st.doc.node(id).and_then(LiveCorners::of) {
+        let radius_scale = st.doc.node(id).map_or(1.0, |node| match &node.kind {
+            NodeKind::Text(t) => t.xf.determinant().abs().sqrt(),
+            _ => 1.0,
+        });
         let corners: BTreeSet<usize> = serde_json::from_value(json_field(f, "corners")).unwrap_or_default();
         for k in corners {
-            let len = (r / 100.0).clamp(0.0, 1.0) * lc.corner(k).map(|c| c.max_radius()).unwrap_or(0.0);
+            let len = (r / 100.0).clamp(0.0, 1.0) * lc.corner(k).map(|c| c.max_radius()).unwrap_or(0.0) * radius_scale;
             match lengths.iter_mut().find(|(l, _)| (*l - len).abs() < 1e-9) {
                 Some((_, ks)) => ks.push(k),
                 None => lengths.push((len, vec![k])),

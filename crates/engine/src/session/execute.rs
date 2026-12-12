@@ -89,7 +89,13 @@ impl Session {
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
         self.poll_fonts();
+        let corner_picks = (id == "object.setLiveShape").then(|| self.frame_corner_snapshot()).flatten();
         let r = self.revealing(|s| s.execute_unwatched(id, params));
+        if r.is_ok()
+            && let Some(saved) = corner_picks
+        {
+            self.restore_frame_corner_snapshot(saved);
+        }
         if let Some((uid, selections, summary)) = before
             && let Some(st) = self.document_mut(uid)
             && st.selections == selections

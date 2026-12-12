@@ -533,6 +533,7 @@ impl Session {
         }
         let active = self.active().is_some_and(|d| d.uid == uid);
         let gradient_marks = self.gradient_marks();
+        let frame_ids = self.tool.interaction_anchor_paths();
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if st.interaction.is_some() {
             return;
@@ -576,7 +577,8 @@ impl Session {
         // The drag's anchors and segments are numbered in the paths it began on. When the command
         // changed one of those paths in more than a move, the numbers can name other points, and
         // the drag ends without a step.
-        if renumbered(&it.selection, &it.doc, &st.doc) {
+        if renumbered(&it.selection, &frame_ids, &it.doc, &st.doc) {
+            self.tool.interaction_abandoned();
             self.clear_deferred_overlay_cache();
             return;
         }
@@ -1143,12 +1145,12 @@ fn drag_targets(params: &mut Value, began: &Document, doc: &Document) -> bool {
 /// document a drag began from, in more than a move: its anchors added, removed, put in another
 /// order (Reverse Path Direction) or reshaped, or a subpath opened or closed. A path the command
 /// moved as a whole keeps its numbers.
-fn renumbered(selection: &Selection, began: &Document, doc: &Document) -> bool {
-    fn path(d: &Document, id: vectorcraft_doc::NodeId) -> Option<&[craft_geom::SubPath]> {
-        d.node(id).and_then(|n| n.path_data()).map(|p| p.subpaths.as_slice())
+fn renumbered(selection: &Selection, frames: &[vectorcraft_doc::NodeId], began: &Document, doc: &Document) -> bool {
+    fn path(d: &Document, id: vectorcraft_doc::NodeId) -> Option<std::borrow::Cow<'_, craft_geom::PathData>> {
+        d.node(id).and_then(|n| n.anchor_path())
     }
-    selection.anchors.keys().chain(selection.segments.keys()).any(|&id| match (path(began, id), path(doc, id)) {
-        (Some(was), Some(now)) => !moved_whole(was, now),
+    selection.anchors.keys().chain(selection.segments.keys()).chain(frames).any(|&id| match (path(began, id), path(doc, id)) {
+        (Some(was), Some(now)) => !moved_whole(&was.subpaths, &now.subpaths),
         (was, now) => was.is_some() != now.is_some(),
     })
 }
@@ -1241,7 +1243,15 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
             .iter()
             .filter_map(|id| {
                 let refs = selection.anchors.get(id)?;
-                let path = doc.node(*id)?.path_data()?;
+                let node = doc.node(*id)?;
+                if matches!(&node.kind, vectorcraft_doc::NodeKind::Text(t) if matches!(&t.kind, vectorcraft_doc::TextKind::Area { .. })) {
+                    // Area-frame anchors are not exposed by `Node::path_data`; journal their exact
+                    // references directly so replay does not turn the frame selection into a whole
+                    // object selection or drop it.
+                    every.push(("select.anchors".to_string(), json!({ "id": id.0, "anchors": json_refs(&mut refs.iter()), "mode": "add" })));
+                    return None;
+                }
+                let path = node.path_data()?;
                 let out: Vec<(usize, usize)> = path.anchors().map(|(s, i, _)| (s, i)).filter(|r| !refs.contains(r)).collect();
                 if out.is_empty() {
                     every.push(("select.anchors".to_string(), json!({ "id": id.0, "anchors": json_refs(&mut refs.iter()), "mode": "add" })));

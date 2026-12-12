@@ -455,15 +455,23 @@ pub(crate) fn picked_corners(app: &VectorcraftApp) -> Option<PickedCorners> {
     }
     let st = app.session.active()?;
     let (mut items, mut picked, mut radii, mut kinds, mut relative) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let frames: std::collections::BTreeMap<_, _> = app.session.frame_corner_picks().into_iter().collect();
     for &id in &st.selection.objects {
         let Some(n) = st.doc.node(id) else { continue };
         let Some(lc) = LiveCorners::of(n) else { continue };
-        let corners = st.selection.partial(id).map_or_else(|| lc.all(), |anchors| lc.corners_of(anchors));
+        let corners = frames
+            .get(&id)
+            .map(|refs| lc.corners_of(&refs.iter().copied().collect()))
+            .unwrap_or_else(|| st.selection.partial(id).map_or_else(|| lc.all(), |anchors| lc.corners_of(anchors)));
         if corners.is_empty() {
             continue;
         }
         for &k in &corners {
-            radii.push(corner_length(&lc, k));
+            let scale = match &n.kind {
+                NodeKind::Text(t) => t.xf.determinant().abs().sqrt(),
+                _ => 1.0,
+            };
+            radii.push(corner_length(&lc, k) * scale);
             kinds.push(lc.kind(k));
         }
         relative.push(lc.radii_relative());

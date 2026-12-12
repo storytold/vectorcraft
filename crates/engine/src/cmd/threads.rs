@@ -801,7 +801,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 .filter(|[_, _, w, h]| *w > 0.0 && *h > 0.0)
                 .ok_or_else(|| bad(C, "`rect` must be [x, y, width, height] with a positive size"))?;
             let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, w, h));
-            (NodeId(0), Some(empty_frame(src, style.clone(), TextKind::Area { frame }, craft_geom::Affine::translate((x, y)))))
+            (NodeId(0), Some(empty_frame(src, style.clone(), TextKind::Area { frame }, craft_geom::Affine::translate((x, y)), false)))
         }
         (None, None, Some(v)) => {
             let [x, y] = finite_numbers(v).ok_or_else(|| bad(C, "`at` must be [x, y]"))?;
@@ -812,7 +812,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let b = shape.bounds().map(|b| src.xf.transform_rect_bbox(b)).ok_or_else(|| bad(C, "`from` has an empty frame"))?;
             let xf = craft_geom::Affine::translate((x - b.x0, y - b.y0)) * src.xf;
-            (NodeId(0), Some(empty_frame(src, style.clone(), src.kind.clone(), xf)))
+            (NodeId(0), Some(empty_frame(src, style.clone(), src.kind.clone(), xf, true)))
         }
         _ => return Err(bad(C, "give one of `to`, `rect` or `at`")),
     };
@@ -863,12 +863,15 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// An empty frame of `kind` (area type or type on a path) placed by `xf`, with the type options of
 /// `src`.
-fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKind, xf: craft_geom::Affine) -> TextObject {
+fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKind, xf: craft_geom::Affine, keep_corners: bool) -> TextObject {
     let mut t = src.clone();
     t.runs = vec![TextRun { text: String::new(), style, inline: None }];
     t.set_all_paras(src.para_at(0).clone());
     t.dynamic_text = false;
     t.kind = kind;
+    if !keep_corners {
+        t.frame_corners = None;
+    }
     t.xf = xf;
     refresh_bounds(&mut t);
     t

@@ -111,7 +111,7 @@ fn auto_height_follows_edits_in_the_same_undo_step() {
     let id = area(&mut s, 200.0, 300.0, "One line", json!({"fit": "autoHeight"}));
     let one = frame(&s, id);
     assert!(one.height() < 30.0, "the frame fits one line: {one:?}");
-    assert_eq!((one.x0, one.y0, one.width()), (0.0, 0.0, 200.0), "top and width stay");
+    assert!(one.x0.abs() < 1e-9 && one.y0.abs() < 1e-9 && (one.width() - 200.0).abs() < 1e-9, "top and width stay: {one:?}");
     assert!(!overflows(&s, id));
     let n = undo_len(&s);
     s.execute("text.editRange", &json!({"id": id.0, "start": 8, "insert": format!(" {STORY}")})).unwrap();
@@ -134,6 +134,60 @@ fn auto_height_follows_edits_in_the_same_undo_step() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(frame(&s, id), one, "one undo restores the text and the frame");
     assert_eq!(text(&s, id).plain_text(), "One line");
+}
+
+#[test]
+fn auto_height_keeps_rounded_frame_live_and_fixed_top() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 200.0, 300.0, "One line", json!({"fit": "autoHeight"}));
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 8})).unwrap();
+    let one = frame(&s, id);
+    assert!(one.height() < 30.0, "{one:?}");
+    assert!(one.y0.abs() < 1e-9 && (one.width() - 200.0).abs() < 1e-9, "top and width stay: {one:?}");
+    let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    assert_eq!(live.base.anchor_count(), 4);
+    assert!((0..4).all(|i| live.radius(i) > 0.0));
+
+    s.execute("text.editRange", &json!({"id": id.0, "start": 8, "insert": format!(" {STORY}")})).unwrap();
+    let grown = frame(&s, id);
+    assert!(grown.height() > one.height() * 2.0, "rounded Auto Height grows with its text: {grown:?}");
+    assert!(
+        (grown.y0 - one.y0).abs() < 1e-9 && (grown.width() - one.width()).abs() < 1e-9,
+        "the rounded frame keeps its top and width: {one:?} → {grown:?}"
+    );
+    assert!(!overflows(&s, id));
+    let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    assert!((0..4).all(|i| live.radius(i) > 0.0), "Auto Height keeps the rounded corners live");
+}
+
+#[test]
+fn auto_height_resizes_locally_after_a_nearly_singular_object_transform() {
+    let mut s = session();
+    let id = area(&mut s, 200.0, 300.0, "One line", json!({"fit": "autoHeight"}));
+    let before = frame(&s, id);
+    s.execute("object.transform", &json!({"ids": [id.0], "matrix": [1e-13, 0, 0, 1, 0, 0]})).unwrap();
+    s.execute("text.editRange", &json!({"id": id.0, "start": 8, "insert": format!(" {STORY}")})).unwrap();
+    let after = frame(&s, id);
+    assert!(after.height() > before.height() * 2.0, "Auto Height should resize the local frame: {before:?} → {after:?}");
+    assert!(!overflows(&s, id));
+}
+
+#[test]
+fn auto_height_rejects_rounded_nonrectangular_frames() {
+    let mut s = session();
+    let path = s.execute("shape.polygon", &json!({"cx": 200, "cy": 200, "radius": 120, "sides": 3})).unwrap();
+    let made = s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY, "size": 12, "fit": "autoHeight"})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 8})).unwrap();
+    let auto_height = frame(&s, id);
+
+    let control_path = s.execute("shape.polygon", &json!({"cx": 200, "cy": 200, "radius": 120, "sides": 3})).unwrap();
+    let control =
+        s.execute("text.createInPath", &json!({"path": control_path["id"], "mode": "area", "text": STORY, "size": 12, "fit": "none"})).unwrap();
+    let control_id = NodeId(control["id"].as_u64().unwrap());
+    s.execute("object.setLiveShape", &json!({"id": control_id.0, "radius": 8})).unwrap();
+    assert_eq!(auto_height, frame(&s, control_id), "Auto Height must reject the rectangular probe for a triangle");
 }
 
 #[test]

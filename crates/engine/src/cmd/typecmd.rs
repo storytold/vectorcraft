@@ -400,9 +400,56 @@ fn auto_height_frame(t: &TextObject) -> Option<craft_geom::Rect> {
         return None;
     }
     let b = frame.bounds()?;
-    let area = frame.to_bezpath().area().abs();
     let finite = [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite());
-    (finite && b.height() > 1e-6 && b.width() > 1e-6 && (area - b.area()).abs() <= b.area() * 1e-6).then_some(b)
+    if !finite || b.height() <= 1e-6 || b.width() <= 1e-6 {
+        return None;
+    }
+    let rectangular = if let Some(live) = t.frame_corners.as_deref() {
+        let lc = vectorcraft_doc::LiveCorners::new(frame, Some(live))?;
+        rectangular_outline(&lc.base.transformed(lc.xf))
+    } else {
+        let fit_area = frame.to_bezpath().area().abs();
+        (fit_area - b.area()).abs() <= b.area() * 1e-6
+    };
+    if !rectangular {
+        return None;
+    }
+    Some(b)
+}
+
+fn rectangular_outline(path: &PathData) -> bool {
+    if path.subpaths.len() != 1 {
+        return false;
+    }
+    let sp = &path.subpaths[0];
+    if !sp.closed || sp.anchors.len() < 4 {
+        return false;
+    }
+    let Some(b) = path.bounds() else { return false };
+    if b.width() <= 1e-6 || b.height() <= 1e-6 {
+        return false;
+    }
+    let corners = [
+        craft_geom::Point::new(b.x0, b.y0),
+        craft_geom::Point::new(b.x1, b.y0),
+        craft_geom::Point::new(b.x1, b.y1),
+        craft_geom::Point::new(b.x0, b.y1),
+    ];
+    let tolerance = (b.width().max(b.height()) * 1e-9).max(1e-9);
+    let near = |a: f64, b: f64| (a - b).abs() <= tolerance;
+    let on_edge = |p: craft_geom::Point| {
+        ((near(p.x, b.x0) || near(p.x, b.x1)) && p.y >= b.y0 - tolerance && p.y <= b.y1 + tolerance)
+            || ((near(p.y, b.y0) || near(p.y, b.y1)) && p.x >= b.x0 - tolerance && p.x <= b.x1 + tolerance)
+    };
+    let straight_edges = sp.anchors.iter().enumerate().all(|(i, a)| {
+        let next = &sp.anchors[(i + 1) % sp.anchors.len()];
+        a.h_in == a.p
+            && a.h_out == a.p
+            && on_edge(a.p)
+            && (near(a.p.y, next.p.y) && (near(a.p.y, b.y0) || near(a.p.y, b.y1))
+                || near(a.p.x, next.p.x) && (near(a.p.x, b.x0) || near(a.p.x, b.x1)))
+    });
+    straight_edges && corners.iter().all(|p| sp.anchors.iter().filter(|a| a.p.distance(*p) <= tolerance).count() == 1)
 }
 
 #[cfg(test)]
@@ -431,6 +478,7 @@ fn auto_height(t: &mut TextObject) -> bool {
         if let vectorcraft_doc::TextKind::Area { frame } = &mut probe.kind {
             *frame = PathData::from_bezpath(&craft_geom::Rect::new(b.x0, b.y0, b.x0 + w, b.y0 + h).to_path(0.1));
         }
+        probe.frame_corners = None;
     };
     // Columns: all the text in one column as wide as each of them is surely tall enough.
     let cols = t.area.columns.max(1);
@@ -444,7 +492,23 @@ fn auto_height(t: &mut TextObject) -> bool {
     let Some(bottom) = lay.lines.iter().map(|l| l.baseline + l.descent).filter(|y| y.is_finite()).reduce(f64::max) else { return false };
     // The layout's fit test is `baseline + descent <= bottom + 0.01`: the last line fits exactly.
     let mut h = (bottom + inset - b.y0).clamp(1.0, tall);
-    if cols > 1 {
+    let has_live_corners = t.frame_corners.is_some();
+    if has_live_corners {
+        let fits = |height: f64| {
+            let mut candidate = t.clone();
+            candidate.area.vertical_align = vectorcraft_doc::VerticalAlign::Top;
+            let a = Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, height / b.height()) * Affine::translate((0.0, -b.y0));
+            candidate.transform_area_local(a) && !vectorcraft_text::layout(db, &candidate).overflow
+        };
+        if fits(1.0) {
+            h = 1.0;
+        } else if fits(tall) {
+            h = least_height(1.0, tall, fits).1;
+        } else {
+            return false;
+        }
+    }
+    if cols > 1 && !has_live_corners {
         // The least height (to 0.01 pt) at which the columns hold the text.
         probe.area.columns = cols;
         let fits = |probe: &mut TextObject, h: f64| {
@@ -478,14 +542,15 @@ fn auto_height(t: &mut TextObject) -> bool {
     }
     // Scale the frame about its top edge, keeping its anchors (and their order) as they are.
     let a = Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, h / b.height()) * Affine::translate((0.0, -b.y0));
-    let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind else { return false };
-    let mut next = frame.clone();
-    next.transform(a);
-    if next.bounds().is_none_or(|nb| ![nb.x0, nb.y0, nb.x1, nb.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD)) {
+    let mut next = t.clone();
+    if !next.transform_area_local(a) {
         return false;
     }
-    *frame = next;
-    true
+    let fits = auto_height_frame(&next).is_some_and(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD));
+    if fits {
+        *t = next;
+    }
+    fits
 }
 
 /// The bisection [`auto_height`] runs for text in columns, from `lo` (taken not to fit) and `hi`
@@ -634,7 +699,11 @@ fn scale_text_attributes_enabled(s: &Session) -> std::result::Result<(), String>
     if ids.iter().any(|id| {
         st.doc.node(*id).is_some_and(|n| {
             let NodeKind::Text(t) = &n.kind else { return false };
-            t.style_scale().is_some_and(|sc| (sc.points - 1.0).abs() > 1e-12 || (sc.horizontal - 1.0).abs() > 1e-12)
+            t.style_scale().is_some_and(|sc| {
+                let keeps_horizontal_stretch = matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. })
+                    || (matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }) && t.frame_corners.is_some());
+                (sc.points - 1.0).abs() > 1e-12 || (!keeps_horizontal_stretch && (sc.horizontal - 1.0).abs() > 1e-12)
+            })
         })
     }) {
         Ok(())
@@ -1165,7 +1234,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`TextObject::move_area_anchors`]) and lay its text out again. False, changing nothing, when
 /// `f` fails or the frame would reach past [`crate::MAX_COORD`] (the text flows over its height).
 pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObject) -> bool) -> bool {
-    let before = t.kind.clone();
+    let before = t.clone();
     let within = |t: &TextObject| match &t.kind {
         vectorcraft_doc::TextKind::Area { frame } => {
             frame.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
@@ -1175,7 +1244,7 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
     let height = |t: &TextObject| auto_height_frame(t).map(|b| b.height());
     let was = height(t);
     if !(f(t) && within(t)) {
-        t.kind = before;
+        *t = before;
         return false;
     }
     // Setting the height by hand turns Auto Size off (as in Illustrator); a new width keeps it.
@@ -1185,6 +1254,14 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
         t.area.fit = vectorcraft_doc::AreaFit::None;
     }
     refresh_bounds(t);
+    if !t
+        .area_frame()
+        .and_then(|path| path.bounds())
+        .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
+    {
+        *t = before;
+        return false;
+    }
     true
 }
 
@@ -1218,8 +1295,43 @@ fn size_area(t: &mut TextObject, w: Option<f64>, h: Option<f64>) -> bool {
         return false;
     }
     let o = Affine::translate(b.origin().to_vec2());
-    let a = t.xf * o * Affine::scale_non_uniform(sx, sy) * o.inverse() * t.xf.inverse();
-    reshape_area_with(t, |t| t.transform_area(a))
+    let xf = t.xf;
+    let resize = |sx, sy, offset: Vec2| xf * Affine::translate(offset) * o * Affine::scale_non_uniform(sx, sy) * o.inverse() * xf.inverse();
+    if t.frame_corners.as_deref().is_some_and(|shape| matches!(shape, vectorcraft_doc::LiveShape::Path { .. })) {
+        let original = t.clone();
+        let (mut sx, mut sy) = (sx, sy);
+        let mut offset = Vec2::ZERO;
+        for _ in 0..16 {
+            let mut probe = original.clone();
+            if !probe.transform_area(resize(sx, sy, offset)) {
+                return false;
+            }
+            let Some((actual_w, actual_h, actual)) = area_size(&probe) else { return false };
+            let width_target = w.unwrap_or(cw);
+            let height_target = h.unwrap_or(ch);
+            let width_fits = (actual_w - width_target).abs() <= 1e-7;
+            let height_fits = (actual_h - height_target).abs() <= 1e-7;
+            let origin_fits = actual.origin().distance(b.origin()) <= 1e-7;
+            if width_fits && height_fits && origin_fits {
+                return reshape_area_with(t, |t| t.transform_area(resize(sx, sy, offset)));
+            }
+            offset += b.origin().to_vec2() - actual.origin().to_vec2();
+            if !width_fits {
+                if actual_w <= 1e-9 || !actual_w.is_finite() {
+                    return false;
+                }
+                sx *= width_target / actual_w;
+            }
+            if !height_fits {
+                if actual_h <= 1e-9 || !actual_h.is_finite() {
+                    return false;
+                }
+                sy *= height_target / actual_h;
+            }
+        }
+        return false;
+    }
+    reshape_area_with(t, |t| t.transform_area(resize(sx, sy, Vec2::ZERO)))
 }
 
 /// A fit `p` asks for: the Area Type Options fit, and whether Dynamic Text's Block

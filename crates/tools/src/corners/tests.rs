@@ -14,6 +14,24 @@ fn live_shape(w: f64, h: f64, r: f64, xf: Affine) -> (Document, NodeId) {
     doc_with(live.to_path(), Some(live))
 }
 
+fn live_area_with_relative_corners() -> (Document, NodeId) {
+    let mut d = Document::new(500.0, 500.0);
+    let live = LiveShape::Path {
+        base: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)),
+        radii: vec![0.5; 4],
+        kinds: vec![Default::default(); 4],
+        radii_relative: true,
+    };
+    let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "Frame", vectorcraft_doc::CharStyle::default());
+    text.kind = vectorcraft_doc::TextKind::Area { frame: live.to_path() };
+    text.frame_corners = Some(Box::new(live));
+    text.xf = Affine::scale(2.0);
+    let id = d.alloc_id();
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    (d, id)
+}
+
 /// A document holding one path with its live shape.
 fn doc_with(path: PathData, live: Option<LiveShape>) -> (Document, NodeId) {
     let mut d = Document::new(500.0, 500.0);
@@ -36,6 +54,48 @@ fn selected(id: NodeId) -> Selection {
     let mut s = Selection::default();
     s.add(id);
     s
+}
+
+#[test]
+fn shift_clicking_a_partly_picked_cut_toggles_the_whole_corner_off() {
+    let (d, id) = live_area_with_relative_corners();
+    let s = selected(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let frames = vec![(id, vec![(0, 2)])];
+    let widgets = CornerWidgets::for_tool(&c, true).unwrap().with_frame_picks(&d, &frames);
+    let at = widgets.paths[0].widgets.iter().find(|w| w.corner.index == 1).unwrap().at;
+    let drag = CornerDrag::hit_frames(
+        &c,
+        &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(Mods { shift: true, ..Mods::default() }),
+        true,
+        &frames,
+    )
+    .unwrap();
+    assert!(drag.participating_frame_anchors(&d).iter().find(|(picked, _)| *picked == id).unwrap().1.is_empty());
+}
+
+#[test]
+fn clicking_a_picked_frame_corner_keeps_a_partial_multi_frame_selection() {
+    let (mut d, a) = live_area_with_relative_corners();
+    let b = d.alloc_id();
+    let mut other = d.node(a).unwrap().clone();
+    other.id = b;
+    if let NodeKind::Text(t) = &mut other.kind {
+        t.xf = Affine::translate((250.0, 0.0)) * t.xf;
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, other).unwrap();
+    let mut s = selected(a);
+    s.add(b);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let frames = vec![(a, (0..8).map(|i| (0, i)).collect()), (b, vec![(0, 0)])];
+    let widgets = CornerWidgets::for_tool(&c, true).unwrap().with_frame_picks(&d, &frames);
+    let at = widgets.paths.iter().find(|path| path.id == a).unwrap().widgets[0].at;
+    let drag = CornerDrag::hit_frames(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y), true, &frames).unwrap();
+    assert!(drag.frame_set_selection().is_none());
+    assert_eq!(drag.participating_frame_anchors(&d), frames);
 }
 
 fn pts(w: &CornerWidgets) -> Vec<Point> {
@@ -64,6 +124,14 @@ fn widgets_sit_inside_each_corner() {
     assert!(CornerWidgets::of(&d, &selected(id), 1.0, false).is_none());
     assert_eq!(pts(&CornerWidgets::of(&d, &selected(id), 1.0, true).unwrap())[0], Point::new(110.0, 110.0));
     assert!(CornerWidgets::of(&d, &Selection::default(), 1.0, true).is_none());
+}
+
+#[test]
+fn relative_area_radius_is_resolved_before_the_widget_readout() {
+    let (doc, id) = live_area_with_relative_corners();
+    let widgets = CornerWidgets::of(&doc, &selected(id), 1.0, true).unwrap();
+    assert!((widgets.paths[0].widgets[0].radius - 25.0).abs() < 1e-9);
+    assert!((widgets.paths[0].radius_scale - 2.0).abs() < 1e-9);
 }
 
 #[test]

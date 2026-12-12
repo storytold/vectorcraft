@@ -112,8 +112,53 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let curvature = switch_or(p, "curvature", false, C)?;
     let removed = s.edit("Delete Anchor Point", |d, sel| {
         if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+            // Remove a rounded frame anchor from its uncut outline so untouched radii stay live.
+            if let Some(n) = d.node_mut(id)
+                && n.extras().perspective.is_none()
+                && let NodeKind::Text(t) = &mut n.kind
+                && let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind
+                && t.frame_corners.is_some()
+            {
+                let mut next = frame.clone();
+                let mut live = t.frame_corners.clone();
+                let anchors = [(si, ai)].into_iter().collect();
+                if let Some(shape) = live.as_deref()
+                    && let Some(lc) = vectorcraft_doc::LiveCorners::new(frame, Some(shape))
+                    && let Some(source) = lc.sources().get(si).and_then(|subpath| subpath.get(ai))
+                    && let Some((bsi, _)) = lc.base.anchors().enumerate().find_map(|(index, (bsi, _, _))| (*source == index).then_some((bsi, index)))
+                    && lc.base.subpaths[bsi].anchors.len() <= 3
+                {
+                    return Err(EngineError::Other("An area text frame must keep at least three anchors per closed contour.".into()));
+                }
+                let did_remove = vectorcraft_doc::remove_corner_anchors(&mut next, &mut live, &anchors, |sp, gone| {
+                    if curvature {
+                        for &index in gone.iter().rev() {
+                            vectorcraft_tools::draw2::curvature_remove(sp, index);
+                        }
+                    } else {
+                        po::remove_anchors(sp, gone);
+                    }
+                })
+                .is_some();
+                if did_remove {
+                    *frame = next;
+                    t.frame_corners = live;
+                    t.close_area_frame();
+                    super::super::typecmd::refresh_bounds(t);
+                    let within = t
+                        .area_frame()
+                        .and_then(|frame| frame.bounds())
+                        .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD));
+                    if !within {
+                        return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
+                    }
+                    sel.anchors.remove(&id);
+                    sel.segments.remove(&id);
+                    return Ok(false);
+                }
+            }
             // Type on a path keeps its path: the anchor goes only while two or more stay.
-            with_anchor_path(d, id, |path| {
+            with_anchor_path(d, sel, id, |path| {
                 let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
                 if ai >= sp.anchors.len() {
                     return Err(EngineError::Other("no such anchor".into()));
@@ -328,22 +373,26 @@ pub(super) fn convert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => None,
         _ => return Err(bad(C, "x and y must be given together")),
     };
+    let at = p.get("at").filter(|v| !v.is_null()).map(|v| point_entry(v, C)).transpose()?;
+    if at.is_some_and(|q| !within_input_bound(q)) {
+        return Err(bad(C, "at must be finite"));
+    }
     if target.is_some_and(|q| !within_input_bound(q)) {
         return Err(bad(C, "x and y must be finite"));
     }
-    s.edit("Convert Anchor Point", |d, _| {
-        with_anchor_path(d, id, |path| {
+    s.edit("Convert Anchor Point", |d, sel| {
+        with_anchor_path(d, sel, id, |path| {
             let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+            let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+            if let Some(at) = at {
+                a.translate(at - a.p);
+            }
             if smooth && target.is_none() {
-                if ai >= sp.anchors.len() {
-                    return Err(EngineError::Other("no such anchor".into()));
-                }
                 // Without a handle position the anchor curves as the Curvature tool curves a point; one
                 // with no direction to take stays as it is.
                 vectorcraft_tools::draw2::curvature_smooth(sp, ai);
                 return Ok(());
             }
-            let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
             match target {
                 Some(t) if smooth && t.distance(a.p) > 1e-9 => *a = Anchor::smooth(a.p, t),
                 _ => a.retract(),
@@ -365,8 +414,8 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "invalid delta"));
     }
     let perpendicular = switch_or(p, "perpendicular", false, C)?;
-    s.edit("Reshape", |d, _| {
-        with_anchor_path(d, id, |path| {
+    s.edit("Reshape", |d, sel| {
+        with_anchor_path(d, sel, id, |path| {
             let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
             let bent = if perpendicular { sp.bend_segment_perpendicular(seg, t, dv) } else { sp.bend_segment(seg, t, dv) };
             if !bent {

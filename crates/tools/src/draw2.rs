@@ -384,13 +384,17 @@ pub(crate) fn candidate_paths(cx: &ToolContext) -> Vec<NodeId> {
 }
 
 /// [`candidate_paths`], with selected type on a path outside perspective among the selected ones:
-/// the objects whose anchors the Add, Delete and Anchor Point tools edit (#10862).
+/// the objects whose anchors the Anchor Point tool edits (#10862).
 pub(crate) fn anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
     candidates(cx, true)
 }
 
-fn candidates(cx: &ToolContext, path_type: bool) -> Vec<NodeId> {
-    let picks = |n: &vectorcraft_doc::Node| n.path_data().is_some() || (path_type && crate::select::is_path_type(n));
+fn candidates(cx: &ToolContext, include_text: bool) -> Vec<NodeId> {
+    let picks = |n: &vectorcraft_doc::Node| match &n.kind {
+        NodeKind::Path { .. } => true,
+        NodeKind::Text(t) => include_text && n.extras().perspective.is_none() && matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }),
+        _ => false,
+    };
     let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(picks)).collect();
     let mut rest = vec![];
     walk_pickable(cx, |n| {
@@ -421,12 +425,12 @@ pub(crate) fn editable_paths<'a>(cx: &'a ToolContext) -> impl Iterator<Item = No
         .filter(move |&id| editable(id) && cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, .. })))
 }
 
-/// [`editable_paths`] with selected type on a path outside perspective: the objects the Pen's Auto
+/// [`editable_paths`] with selected text frames and text paths outside perspective: the objects the Pen's Auto
 /// Add/Delete adds anchors to and deletes them from (#10862).
 pub(crate) fn editable_anchor_owners<'a>(cx: &'a ToolContext) -> impl Iterator<Item = NodeId> + 'a {
     let editable = cx.doc.editable();
     cx.selection.objects.iter().copied().filter(move |&id| {
-        editable(id) && cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, .. }) || crate::select::is_path_type(n))
+        editable(id) && cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, .. }) || crate::select::is_threadable(n))
     })
 }
 
@@ -436,13 +440,13 @@ pub(crate) fn shown_paths(cx: &ToolContext) -> Vec<NodeId> {
     shown(cx, false)
 }
 
-/// [`shown_paths`] with selected type on a path outside perspective, as the Anchor Point tool the
+/// [`shown_paths`] with selected text frames and text paths outside perspective, as the Anchor Point tool the
 /// Pen lends takes it ([`anchor_owners`]): the objects whose anchors Pen + Alt converts (#10862).
 pub(crate) fn shown_anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
     shown(cx, true)
 }
 
-fn shown(cx: &ToolContext, path_type: bool) -> Vec<NodeId> {
+fn shown(cx: &ToolContext, include_text: bool) -> Vec<NodeId> {
     fn inside(n: &vectorcraft_doc::Node, v: &mut Vec<NodeId>) {
         match &n.kind {
             NodeKind::Path { guide: false, .. } => v.push(n.id),
@@ -457,7 +461,7 @@ fn shown(cx: &ToolContext, path_type: bool) -> Vec<NodeId> {
     }
     let mut v = vec![];
     for n in cx.selection.objects.iter().filter_map(|id| cx.doc.node(*id)) {
-        if path_type && crate::select::is_path_type(n) {
+        if include_text && n.extras().perspective.is_none() && matches!(n.kind, NodeKind::Text(_)) {
             v.push(n.id);
         } else {
             inside(n, &mut v);
@@ -473,7 +477,7 @@ pub(crate) fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId
     anchor_in(cx, candidate_paths(cx), p, tol)
 }
 
-/// [`hit_anchor`] on the [`anchor_owners`], selected type on a path's path included.
+/// [`hit_anchor`] on the [`anchor_owners`], selected text on a path outside perspective included.
 pub(crate) fn hit_owner_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
     anchor_in(cx, anchor_owners(cx), p, tol)
 }
@@ -483,9 +487,9 @@ pub(crate) fn hit_owner_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(
 pub(crate) fn anchor_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
     let mut best: Option<((NodeId, usize, usize), f64)> = None;
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
+        let Some((pd, xf)) = cx.doc.node(id).and_then(|n| n.anchor_path_local()) else { continue };
         for (si, ai, a) in pd.anchors() {
-            let d = a.p.distance(p);
+            let d = (xf * a.p).distance(p);
             if d <= tol && best.is_none_or(|b| d < b.1 - 1e-9) {
                 best = Some(((id, si, ai), d));
             }
@@ -502,7 +506,7 @@ pub(crate) fn hit_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeI
     segment_in(cx, candidate_paths(cx), p, tol)
 }
 
-/// [`hit_segment`] on the [`anchor_owners`], selected type on a path's path included.
+/// [`hit_segment`] on the [`anchor_owners`], selected text on a path outside perspective included.
 pub(crate) fn hit_owner_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, f64)> {
     segment_in(cx, anchor_owners(cx), p, tol)
 }
@@ -535,6 +539,35 @@ pub(crate) fn remove_anchor((id, si, ai): (NodeId, usize, usize)) -> Action {
 mod tests {
     use super::*;
     use craft_geom::ParamCurve;
+
+    #[test]
+    fn transformed_text_anchor_hits_keep_document_space_tolerance_and_owner_priority() {
+        use crate::testutil::*;
+        use vectorcraft_doc::{Document, Node, NodeKind, Selection, TextKind, TextObject};
+        for xf in [Affine::new([4.0, 0.0, 0.0, 0.5, 100.0, 100.0]), Affine::new([-2.0, 0.3, 0.8, 1.0, 300.0, 100.0])] {
+            let mut doc = Document::new(1000.0, 1000.0);
+            let mut text = TextObject::point(Point::ZERO, "Frame", Default::default());
+            text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+            text.xf = xf;
+            let a = doc.alloc_id();
+            let b = doc.alloc_id();
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, Node::new(a, NodeKind::Text(Box::new(text.clone())))).unwrap();
+            doc.insert(Some(layer), 0, Node::new(b, NodeKind::Text(Box::new(text)))).unwrap();
+            let selection = Selection::default();
+            let paint = paint();
+            let cx = cx(&doc, &selection, &paint);
+            let at = xf * Point::ZERO;
+            assert_eq!(anchor_in(&cx, [a, b], at + Vec2::new(0.0, 4.0), 5.0), Some((a, 0, 0)));
+            assert_eq!(anchor_in(&cx, [b, a], at, 5.0), Some((b, 0, 0)));
+            assert!(anchor_in(&cx, [a], at + Vec2::new(0.0, 6.0), 5.0).is_none());
+            let at = xf * Point::new(50.0, 0.0);
+            assert!(anchor_in(&cx, [a], at, 5.0).is_none());
+            let (owner, subpath, segment, t) = segment_in(&cx, [a, b], at, 5.0).unwrap();
+            assert_eq!((owner, subpath, segment), (a, 0, 0));
+            assert!((t - 0.5).abs() < 1e-5);
+        }
+    }
 
     /// A segment is straight only when its handles lie on its line between its ends; a bend of 50 pt
     /// on a segment 100,000,000 pt long is a curve.

@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Direction Handle",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, at?: [x,y]} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); independent and symmetric cannot both be true, and link cannot go with either; all default false; with link false, at moves the anchor and both handles before placing the chosen handle",
+            "{id (a path, area text, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, at?: [x,y]} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); independent and symmetric cannot both be true, and link cannot go with either; all default false; with link false, at moves the anchor and both handles before placing the chosen handle",
             has_doc,
             set_handle
         ),
@@ -68,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, x, y} move one anchor to (x, y), its handles with it; with Live Corners that store a radius (rounded, or straightened by an earlier move), the uncut corner moves by the delta from the drawn anchor to (x, y) and is recut at its radius, so the drawn anchor can finish away from (x, y), and a straightened corner that bends again rounds again",
+            "{id (a path, area text, or type on a path), subpath?, anchor, x, y} move one anchor to (x, y), its handles with it; with Live Corners that store a radius (rounded, or straightened by an earlier move), the uncut corner moves by the delta from the drawn anchor to (x, y) and is recut at its radius, so the drawn anchor can finish away from (x, y), and a straightened corner that bends again rounds again",
             has_doc,
             move_anchor
         ),
@@ -149,7 +149,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; type on a path is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection); on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners), and one added on a corner's arc makes the path plain and answers with a warning",
+            "{id (a path, area text, or type on a path), subpath?, segment, t: 0..1, selectAnchor?: bool (the path becomes the selection with only the new anchor direct-selected, also when it is selected)} add an anchor at t on the segment → {anchor}; the direct-selected anchors and selected segments keep the same points (a selected segment it splits stays selected as its two halves), and a path that isn't selected becomes the selection with the new anchor direct-selected; text is left selected whole, with no direct-selected anchors (with selectAnchor, or when it wasn't selected, it becomes the selection); on a path with rounded Live Corners, an anchor added on a side keeps the corners live (the selection follows its corners), and one added on a corner's arc makes the path plain and answers with a warning",
             has_doc,
             insert_anchor
         ),
@@ -214,7 +214,7 @@ fn corner_sources(d: &Document, id: NodeId) -> Option<Vec<Vec<usize>>> {
 /// corners they come from, as [`corner_sources`] gives them), point the selected anchors and the
 /// key anchor of `sel` on that path at the anchors of the same corners, and drop the path's
 /// selected segments. An unchanged layout leaves `sel` as it is.
-fn remap_corner_anchors(sel: &mut Selection, id: NodeId, before: &[Vec<usize>], after: &[Vec<usize>]) {
+pub(super) fn remap_corner_anchors(sel: &mut Selection, id: NodeId, before: &[Vec<usize>], after: &[Vec<usize>]) {
     if before == after {
         return;
     }
@@ -726,8 +726,55 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return ok();
     }
-    s.edit("Reshape", |d, _| {
-        super::draw2::with_anchor_path(d, id, |path| {
+    let selected_sources = s.active().and_then(|st| {
+        let node = st.doc.node(id)?;
+        let live = vectorcraft_doc::LiveCorners::of(node)?;
+        let refs = st.selection.partial(id)?;
+        Some(refs.iter().filter_map(|(si, ai)| live.sources().get(*si)?.get(*ai).copied()).collect::<BTreeSet<_>>())
+    });
+    s.edit("Reshape", |d, sel| {
+        let mut mapped_sources = None;
+        if let Some(n) = d.node_mut(id)
+            && n.extras().perspective.is_none()
+            && let NodeKind::Text(t) = &mut n.kind
+            && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
+            && t.set_area_handle_with_mapping((si, ai), (out, pos), at, independent, symmetric, &mut mapped_sources)
+        {
+            t.close_area_frame_with_mapping(&mut mapped_sources);
+            super::typecmd::refresh_bounds(t);
+            let within = t
+                .area_frame()
+                .and_then(|path| path.bounds())
+                .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD));
+            if !within {
+                return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
+            }
+            if let Some(sources) = &selected_sources {
+                let refs = vectorcraft_doc::LiveCorners::of(n)
+                    .map(|live| {
+                        live.sources()
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(si, anchors)| {
+                                let mapped = mapped_sources.as_ref();
+                                let selected = sources;
+                                anchors.iter().enumerate().filter_map(move |(ai, source)| {
+                                    let original = mapped.and_then(|mapping| mapping.get(si)?.get(ai).copied()).unwrap_or(*source);
+                                    selected.contains(&original).then_some((si, ai))
+                                })
+                            })
+                            .collect::<BTreeSet<_>>()
+                    })
+                    .unwrap_or_default();
+                if refs.is_empty() {
+                    sel.anchors.remove(&id);
+                } else {
+                    sel.anchors.insert(id, refs);
+                }
+            }
+            return Ok(());
+        }
+        super::draw2::with_anchor_path(d, sel, id, |path| {
             let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
             let old_point = a.p;
             let old_handle = if out { a.h_out } else { a.h_in };
@@ -875,8 +922,8 @@ fn link_handle(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out
     if unchanged {
         return ok();
     }
-    s.edit("Reshape", |d, _| {
-        super::draw2::with_anchor_path(d, id, |path| {
+    s.edit("Reshape", |d, sel| {
+        super::draw2::with_anchor_path(d, sel, id, |path| {
             let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
             let pull_out = sp.has_segment(ai, !out);
             let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
@@ -972,9 +1019,56 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return ok();
     }
+    let selected_sources = {
+        let st = s.doc()?;
+        st.selection.partial(id).and_then(|refs| {
+            let live = vectorcraft_doc::LiveCorners::of(st.doc.node(id)?)?;
+            Some(refs.iter().filter_map(|(si, ai)| live.sources().get(*si)?.get(*ai).copied()).collect::<BTreeSet<_>>())
+        })
+    };
     s.edit("Move", |d, sel| {
         if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
-            return super::draw2::with_anchor_path(d, id, |path| {
+            if let Some(n) = d.node_mut(id)
+                && n.extras().perspective.is_none()
+                && let NodeKind::Text(t) = &mut n.kind
+                && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
+            {
+                let Some(anchor) = t.area_frame().and_then(|path| path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).copied()) else {
+                    return Err(EngineError::Other("no such anchor".into()));
+                };
+                if !t.move_area_anchors(&[(si, ai)], pos - anchor.p) {
+                    return Err(EngineError::Other("the area text frame could not be reshaped".into()));
+                }
+                t.close_area_frame();
+                super::typecmd::refresh_bounds(t);
+                let within = t
+                    .area_frame()
+                    .and_then(|path| path.bounds())
+                    .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
+                if !within {
+                    return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
+                }
+                if let Some(sources) = &selected_sources {
+                    let refs = vectorcraft_doc::LiveCorners::of(n)
+                        .map(|live| {
+                            live.sources()
+                                .iter()
+                                .enumerate()
+                                .flat_map(|(si, anchors)| {
+                                    anchors.iter().enumerate().filter_map(move |(ai, source)| sources.contains(source).then_some((si, ai)))
+                                })
+                                .collect::<BTreeSet<_>>()
+                        })
+                        .unwrap_or_default();
+                    if refs.is_empty() {
+                        sel.anchors.remove(&id);
+                    } else {
+                        sel.anchors.insert(id, refs);
+                    }
+                }
+                return Ok(());
+            }
+            return super::draw2::with_anchor_path(d, sel, id, |path| {
                 let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
                 *a = a.transform(craft_geom::Affine::translate(pos - a.p));
                 Ok(())
@@ -2737,13 +2831,63 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let select_anchor = switch_or(p, "selectAnchor", false, "path.insertAnchor")?;
     let (idx, expanded) = s.edit("Add Anchor Point", |d, sel| {
         if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
-            let idx = super::draw2::with_anchor_path(d, id, |path| {
-                let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-                if seg >= sp.segment_count() {
-                    return Err(EngineError::Other("no such segment".into()));
+            let outside_perspective = d.node(id).is_some_and(|n| n.extras().perspective.is_none());
+            let was_cut = d.node(id).is_some_and(|n| match &n.kind {
+                NodeKind::Text(text) => match &text.kind {
+                    vectorcraft_doc::TextKind::Area { frame } => text
+                        .frame_corners
+                        .as_deref()
+                        .and_then(|live| vectorcraft_doc::LiveCorners::new(frame, Some(live)))
+                        .is_some_and(|lc| lc.is_cut()),
+                    _ => false,
+                },
+                _ => false,
+            });
+            let kept = if let Some(NodeKind::Text(text)) = d.node_mut(id).filter(|_| outside_perspective).map(|n| &mut n.kind) {
+                if let vectorcraft_doc::TextKind::Area { frame } = &text.kind {
+                    let (mut frame, mut corners) = (frame.clone(), text.frame_corners.clone());
+                    let idx = vectorcraft_doc::insert_corner_anchor(&mut frame, &mut corners, si, seg, t);
+                    let mut idx = idx;
+                    if let Some(inserted) = idx {
+                        let source =
+                            vectorcraft_doc::LiveCorners::new(&frame, corners.as_deref()).and_then(|lc| lc.sources().get(si)?.get(inserted).copied());
+                        text.kind = vectorcraft_doc::TextKind::Area { frame };
+                        text.frame_corners = corners;
+                        text.close_area_frame();
+                        if let (Some(source), vectorcraft_doc::TextKind::Area { frame }) = (source, &text.kind) {
+                            idx = vectorcraft_doc::LiveCorners::new(frame, text.frame_corners.as_deref())
+                                .and_then(|lc| lc.sources().get(si)?.iter().position(|k| *k == source));
+                        }
+                        if idx.is_none() {
+                            return Err(EngineError::Other("the inserted text frame anchor could not be retained".into()));
+                        }
+                        super::typecmd::refresh_bounds(text);
+                        let within = text
+                            .area_frame()
+                            .and_then(|frame| frame.bounds())
+                            .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD));
+                        if !within {
+                            return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
+                        }
+                    }
+                    idx
+                } else {
+                    None
                 }
-                Ok(sp.insert_anchor(seg, t))
-            })?;
+            } else {
+                None
+            };
+            let idx = if let Some(idx) = kept {
+                idx
+            } else {
+                super::draw2::with_anchor_path(d, sel, id, |path| {
+                    let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+                    if seg >= sp.segment_count() {
+                        return Err(EngineError::Other("no such segment".into()));
+                    }
+                    Ok(sp.insert_anchor(seg, t))
+                })?
+            };
             // Type on a path is selected whole and keeps no direct-selected anchors, as `path.removeAnchor`
             // leaves it: the arrow keys and `path.moveAnchors` move anchors of paths only.
             if select_anchor || !sel.contains(id) {
@@ -2755,7 +2899,8 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 sel.key_anchor = None;
             }
             sel.add(id);
-            return Ok((idx, false));
+            let expanded = was_cut && d.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if t.frame_corners.is_none()));
+            return Ok((idx, expanded));
         }
         let (path, live) = match d.node(id).map(|n| &n.kind) {
             Some(NodeKind::Path { path, live, .. }) => (path, live),
