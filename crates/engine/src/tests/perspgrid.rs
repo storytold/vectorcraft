@@ -512,6 +512,48 @@ fn snap_to_grid_lands_drawn_and_moved_art_on_gridlines() {
     }
 }
 
+/// `select: false` on the drawn shape changes only the selection: a shape whose projection
+/// reaches past the canvas is refused either way, and the documents stay alike.
+#[test]
+fn drawing_in_perspective_checks_the_projected_shape_even_when_it_stays_unselected() {
+    let objects = |s: &Session| s.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, |c| c.len())).sum::<usize>();
+    let start = || {
+        let mut s = session();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+        s
+    };
+    let (mut selected, mut unselected) = (start(), start());
+    let prior = unselected.doc().unwrap().selection.objects.clone();
+    let g = grid(&selected);
+    let at = [0.5 * (g.vp_left + g.vp_right), g.horizon + 100.0];
+    // Toward the far side of the left plane a wide enough rectangle's corner runs off the canvas.
+    let draw = |s: &mut Session, width: f64, select: bool| {
+        let rect = json!({"x": at[0], "y": at[1], "width": width, "height": 10, "select": select});
+        s.execute("perspective.draw", &json!({"command": "shape.rectangle", "params": rect, "plane": "left", "at": at, "snap": false}))
+    };
+    let out_of_range = |e: &EngineError| e.to_string().contains("coordinates out of range");
+    let mut refused = 0;
+    for i in 0..5000 {
+        let width = 615.0 + 0.002 * f64::from(i);
+        match (draw(&mut selected, width, true), draw(&mut unselected, width, false)) {
+            (Ok(_), Ok(_)) => {
+                assert_eq!(unselected.doc().unwrap().selection.objects, prior, "{width}: the drawn shape stays unselected");
+                run(&mut selected, "edit.undo", json!({}));
+                run(&mut unselected, "edit.undo", json!({}));
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!(out_of_range(&a), out_of_range(&b), "{width}: {a} / {b}");
+                refused += usize::from(out_of_range(&a));
+            }
+            (a, b) => panic!("{width}: selected {a:?}, unselected {b:?}"),
+        }
+        assert_eq!((objects(&selected), undo_len(&selected)), (objects(&unselected), undo_len(&unselected)), "{width}");
+        assert_eq!(unselected.doc().unwrap().selection.objects, prior, "{width}");
+    }
+    assert!(refused > 0, "some widths reach past the canvas");
+}
+
 #[test]
 fn grid_overlays_use_the_colours_opacity_and_rulers() {
     let mut s = session();

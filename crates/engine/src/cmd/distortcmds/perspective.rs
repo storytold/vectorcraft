@@ -663,17 +663,24 @@ pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
     let undo_before = s.doc()?.history.undo.len();
     let r = s.execute(&command, &params)?;
     let id = r.get("id").and_then(Value::as_u64).map(NodeId).ok_or_else(|| EngineError::Other(format!("{command} didn't create an object")))?;
-    let res = s.edit("Draw in Perspective", |d, _| {
-        // A dragged shape keeps the two corners it was dragged between; with `snap`, a corner
-        // within a quarter cell of a gridline moves onto it.
-        let map = match map {
-            Some(m) => m,
-            None => g.attach_homography(plane, bounds_of(d, id)?, snap).ok_or_else(object_beyond_horizon)?,
-        };
-        attach_in(d, &mut g, id, plane, Some(map))?;
-        store_grid(d, &g);
-        Ok(())
-    });
+    // A shape drawn with `select: false` is not in the selection the edit checks, so the edit
+    // checks its projected geometry itself.
+    let unselected = !s.doc()?.selection.objects.contains(&id);
+    let res = s.edit_with_unselected_geometry(
+        "Draw in Perspective",
+        |d, _| {
+            // A dragged shape keeps the two corners it was dragged between; with `snap`, a corner
+            // within a quarter cell of a gridline moves onto it.
+            let map = match map {
+                Some(m) => m,
+                None => g.attach_homography(plane, bounds_of(d, id)?, snap).ok_or_else(object_beyond_horizon)?,
+            };
+            attach_in(d, &mut g, id, plane, Some(map))?;
+            store_grid(d, &g);
+            Ok(())
+        },
+        |_| unselected.then_some(id),
+    );
     // One undo step for the whole gesture.
     let st = s.doc_mut()?;
     if st.interaction.is_none() && st.history.undo.len() > undo_before + 1 {
