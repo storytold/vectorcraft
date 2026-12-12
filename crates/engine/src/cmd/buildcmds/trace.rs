@@ -668,7 +668,8 @@ fn by_color_param(cmd: &str, p: &Value) -> Result<bool> {
 
 /// Expand by color: an expanded trace's `items` (bottom-most first) in a group for each paint, a
 /// stroked line counted by its stroke. A solid color's group is named by the swatch it links to (a
-/// tint with its percentage) or as `#rrggbb`, and gradient fills share one group, "Gradients". The
+/// tint with its percentage); an unlinked solid is grouped by its exact color components and
+/// named `#rrggbb`, so two groups can share a name. Gradient fills share one group, "Gradients". The
 /// groups stack in the order of the lowest item in each, and each keeps its items' order. When the
 /// paths meet, an item joins its paint's last group only if no item of a later group meets it
 /// (by the boxes of everything they paint, effects included, within one point); otherwise it
@@ -684,10 +685,16 @@ fn color_groups(cmd: &str, d: &mut Document, items: Vec<Arc<Node>>) -> Result<Ve
     // The seam fills come first, under every path: kept there, they move under nothing.
     let mut items = items;
     let seams: Vec<Arc<Node>> = if items.first().is_some_and(|n| is_seam_fills(n)) { items.drain(..1).collect() } else { vec![] };
-    // Grouped by the paint: unlinked (its #rrggbb), linked (the swatch and its exact tint), a
-    // gradient, or another paint (its label). The name is apart from it: a swatch may be named as
-    // a color's `#rrggbb` or as "Gradients".
-    type PaintKey = (u8, String, u32);
+    // Grouped by the paint: unlinked (its exact color components), linked (the swatch and its
+    // exact tint), a gradient, or another paint (its label). Unlinked solids are named #rrggbb,
+    // so two groups can share a name; a swatch may also be named as a color's #rrggbb or "Gradients".
+    #[derive(PartialEq, Eq, Hash)]
+    enum PaintKey {
+        Solid([u32; 5]),
+        Linked(String, u32),
+        Gradient,
+        Other(String),
+    }
     struct Run {
         name: String,
         members: Vec<Arc<Node>>,
@@ -744,11 +751,11 @@ fn color_groups(cmd: &str, d: &mut Document, items: Vec<Arc<Node>>) -> Result<Ve
             Paint::Solid { swatch: Some(n), tint, .. } => {
                 let percent = tint_percent(*tint);
                 let name = if *tint < 1.0 { format!("{n} {percent}%") } else { n.clone() };
-                ((1, n.clone(), tint.to_bits()), name)
+                (PaintKey::Linked(n.clone(), tint.to_bits()), name)
             }
-            Paint::Solid { color, .. } => ((0, color.to_hex(), 0), color.to_hex()),
-            Paint::Gradient(_) => ((2, String::new(), 0), "Gradients".to_string()),
-            other => ((3, other.label(), 0), other.label()),
+            Paint::Solid { color, .. } => (PaintKey::Solid(color.key()), color.to_hex()),
+            Paint::Gradient(_) => (PaintKey::Gradient, "Gradients".to_string()),
+            other => (PaintKey::Other(other.label()), other.label()),
         };
         // Joining an earlier group moves the item under every later group's items.
         let hidden_by_later = |at: usize| {
@@ -1987,6 +1994,27 @@ mod color_group_tests {
     fn area(d: &mut Document, x0: f64, y0: f64, x1: f64, y1: f64, color: Color) -> Arc<Node> {
         let path = PathData::single(SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true));
         Arc::new(Node::path(d.alloc_id(), path, fill_only(Paint::solid(color))))
+    }
+
+    /// Different CMYK inks stay in separate groups even when their display hex names match.
+    #[test]
+    fn color_groups_distinguish_cmyk_inks_with_the_same_hex() {
+        let a = Color::cmyk(0.2, 0.4, 0.6, 0.1);
+        let b = (1_u32..=64)
+            .map(|step| Color::cmyk(0.2 + step as f32 * 0.000001, 0.4, 0.6, 0.1))
+            .find(|color| color.to_hex() == a.to_hex() && color.key() != a.key())
+            .expect("nearby distinct CMYK inks with the same display hex");
+        assert_eq!(a.to_hex(), b.to_hex());
+        assert_ne!(a.key(), b.key());
+
+        let mut d = Document::new(100.0, 100.0);
+        let items = vec![area(&mut d, 0.0, 0.0, 10.0, 10.0, a), area(&mut d, 20.0, 0.0, 30.0, 10.0, b), area(&mut d, 40.0, 0.0, 50.0, 10.0, a)];
+        let original: Vec<_> = items.iter().map(|n| n.id).collect();
+        let groups = color_groups("imageTrace.makeAndExpand", &mut d, items).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|g| g.name.as_deref() == Some(a.to_hex().as_str())));
+        let members: Vec<Vec<_>> = groups.iter().map(|g| g.children().unwrap().iter().map(|n| n.id).collect()).collect();
+        assert_eq!(members, vec![vec![original[0], original[2]], vec![original[1]]]);
     }
 
     #[test]
