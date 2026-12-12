@@ -11928,7 +11928,9 @@ turns the art clockwise on screen. View › Rotate View and the status bar's ang
 angle it set, normalized to (-180, 180], and `view.rotateReset` turns the view back to 0, returning `null` on success.
 
 Select the Rotate View Tool with `select_tool` and the tool id `rotateView`. Its `pointer_gesture`
-drags turn the canvas about its center; Shift snaps to 15°. Document coordinates for a rotation
+drags turn the canvas about its center; Shift snaps to 15°. In the desktop app, a double-click on the
+canvas with the tool or on its toolbar button (`tool.options {tool: "rotateView"}`) resets the rotation.
+Document coordinates for a rotation
 gesture use the view at the initial down event, including when the gesture spans several calls.
 The control channel rejects malformed rotation packets without changing the angle and cancels
 the current press. Start a new down event after an error. Menu commands that only the desktop view
