@@ -124,7 +124,9 @@ impl Tool for TypeTool {
     }
     fn text_input(&mut self, cx: &ToolContext, s: &str) -> Vec<Action> {
         let insert_font = self.insert_font.take();
-        let Some(id) = self.editing else { return vec![] };
+        if self.editing.is_none() {
+            return vec![];
+        }
         // An IME commit replaces its marked text (an empty commit just removes it).
         let committing = self.preedit.is_some();
         // A space typed on its own at a caret may start a list.
@@ -139,7 +141,7 @@ impl Tool for TypeTool {
         let Some(s) = self.input_text(cx, s) else { return vec![] };
         self.clicks = (None, 0);
         if let Some((family, style)) = insert_font
-            && let Some(t) = Self::text(cx, id)
+            && let Some(t) = self.current(cx)
         {
             let (start, end) = self.sel();
             let own = edit::insertion_style(&t.runs, start, end);
@@ -331,6 +333,7 @@ impl Tool for TypeTool {
         // text that is no longer there. The commit that follows resets the session; do not delete
         // from the wrong text in the meantime.
         if let Some(t) = Self::text(cx, id)
+            && !cx.deferred_text_preview
             && self.typing.as_ref().is_some_and(|ty| ty.cur != t.runs)
         {
             return vec![];

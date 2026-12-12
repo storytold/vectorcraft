@@ -288,7 +288,7 @@ fn inserted_font(app: &VectorcraftApp) -> (String, String) {
 }
 
 /// Insert `ch` in the font the panel shows. The character takes its other formatting from the
-/// surrounding text. The return value contains any reply from the append command on success.
+/// surrounding text. The return value contains any font warning on success.
 fn insert(app: &mut VectorcraftApp, ch: char) -> Option<Value> {
     if !can_insert(app) {
         app.ui.status = "Select text or click into text with the Type tool to insert glyphs".into();
@@ -299,13 +299,23 @@ fn insert(app: &mut VectorcraftApp, ch: char) -> Option<Value> {
     if app.session.tool_wants_text() {
         let view = app.view_info();
         app.session.set_tool_option("insertFont", &json!({"family": family, "style": style}));
+        let warning = vectorcraft_engine::Session::text_font_warning(&[vectorcraft_doc::TextRun::new(
+            &text,
+            CharStyle { font_family: family, font_style: style, ..Default::default() },
+        )]);
         let result = app.session.tool_text(&text, view);
         app.session.set_tool_option("insertFont", &Value::Null);
         if let Err(e) = &result {
             app.status(e.to_string());
         }
         app.sync_views();
-        result.ok().map(|_| Value::Null)
+        result.ok().map(|_| match warning {
+            Some(warning) => {
+                app.status(warning.clone());
+                json!({"warning": warning})
+            }
+            None => Value::Null,
+        })
     } else {
         app.run("type.insert", json!({"text": text, "font": family, "style": style})).ok()
     }

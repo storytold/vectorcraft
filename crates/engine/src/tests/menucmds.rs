@@ -4544,8 +4544,8 @@ fn inserted_characters_take_the_given_font() {
     }
     assert_eq!((undo_len(&s), runs(&s, a)), before, "a refused value changes nothing");
 
-    // At the Type tool's caret: the text it replaces is gone, and with no text to insert its font
-    // stays for the next text typed.
+    // At the Type tool's caret: deleting the selected text leaves the surrounding font alone.
+    // The next nonempty insertion can choose its own font.
     sel(&mut s, &[b]);
     s.select_tool("type", ViewInfo::default()).unwrap();
     s.set_tool_option("textSelection", &json!({"editing": b.0, "anchor": 0, "caret": 4}));

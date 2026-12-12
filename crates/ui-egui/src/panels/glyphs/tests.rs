@@ -1363,3 +1363,97 @@ fn the_font_list_offers_the_font_menus_families() {
     assert_eq!(glyph_families(&menu, &composites, ".Hidden UI"), names(&["Inter", "Source Sans 3", ".Hidden UI"]));
     assert_eq!(glyph_families(&menu, &composites, ""), names(&["Inter", "Source Sans 3"]));
 }
+
+/// Font warnings survive presentation-form normalization, but successful available-font insertions stay quiet.
+#[test]
+fn type_tool_glyph_insertion_reports_font_substitution() {
+    use vectorcraft_text::test_fonts::{ALIASED_JOINING_FAMILY, aliased_joining_font};
+    FontDb::global().add_font(aliased_joining_font().expect("the test font builds"));
+    for real_time in [false, true] {
+        let (mut app, id) = editing("x");
+        app.session.prefs.real_time_drawing = real_time;
+        select(&mut app, 1, 1);
+        app.ui.glyphs_font = Some(("Unavailable Glyph Family 11735".into(), "Regular".into()));
+        let reply = insert(&mut app, 'B').unwrap();
+        assert!(reply["warning"].as_str().unwrap().contains("Unavailable Glyph Family 11735"));
+        assert!(app.ui.status.contains("Unavailable Glyph Family 11735"), "{}", app.ui.status);
+        let face = FontDb::global().face(ALIASED_JOINING_FAMILY, "Regular").unwrap();
+        insert_character(&mut app, &face, '\u{FE91}', face.glyph_for('\u{FE91}'));
+        assert!(app.ui.status.contains("Unavailable Glyph Family 11735"), "{}", app.ui.status);
+        assert!(!app.ui.status.contains("instead of a presentation form"));
+        crate::panels::character::end_typing(&mut app);
+        assert_eq!(plain_of(&app, id.as_u64().unwrap()), "xB\u{628}");
+
+        app.ui.glyphs_font = Some((ALIASED_JOINING_FAMILY.into(), "Regular".into()));
+        app.ui.status.clear();
+        let reply = insert(&mut app, 'B').unwrap();
+        assert!(reply.get("warning").is_none(), "{reply}");
+        assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+        crate::panels::character::end_typing(&mut app);
+
+        app.run("text.setRangeStyle", json!({"id": id, "font": ALIASED_JOINING_FAMILY, "style": "Unavailable Glyph Style"})).unwrap();
+        app.ui.glyphs_font = None;
+        app.ui.status.clear();
+        activate(&mut app, GlyphCell::Char('\u{FE91}'));
+        assert!(app.ui.status.contains("Unavailable Glyph Style is drawn in"), "{}", app.ui.status);
+        assert!(!app.ui.status.contains("instead of a presentation form"));
+    }
+}
+
+/// A rejected insertion preserves its error and document, and editing resumes after the busy state ends.
+#[test]
+fn type_tool_glyph_insertion_failure_preserves_the_error() {
+    let (mut app, id) = editing("x");
+    app.ui.glyphs_font = Some(("Unavailable Glyph Family 11735".into(), "Regular".into()));
+    app.session.script_frames = true;
+    app.session.execute("script.run", &json!({"source": "1", "name": "glyph-insertion-test.js"})).unwrap();
+    assert!(app.session.script_running());
+    // Starting a script resets the editor; restore its caret to exercise the caret failure path.
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
+    assert!(app.session.tool_wants_text());
+    assert!(insert(&mut app, 'B').is_none());
+    assert_eq!(app.ui.status, vectorcraft_engine::EngineError::Busy.to_string());
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "x");
+    assert!(app.session.script_abandon());
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
+    let view = app.view_info();
+    app.session.tool_text("B", view).unwrap();
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "xB");
+    assert!(runs_of(&app, &id).iter().all(|(_, font, _)| !font.contains("Unavailable Glyph Family 11735")));
+}
+
+/// A glyph follows pending text in the same undo step with live and deferred drawing.
+#[test]
+fn glyph_insertion_after_typing_preserves_text_and_undo() {
+    for real_time in [false, true] {
+        let (mut app, id) = editing("x");
+        app.session.prefs.real_time_drawing = real_time;
+        select(&mut app, 1, 1);
+        let before = undo_len(&app);
+        let view = app.view_info();
+        app.session.tool_text("y", view).unwrap();
+        insert(&mut app, 'z').unwrap();
+        crate::panels::character::end_typing(&mut app);
+        assert_eq!(plain_of(&app, id.as_u64().unwrap()), "xyz");
+        assert_eq!(undo_len(&app), before + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(plain_of(&app, id.as_u64().unwrap()), "x");
+    }
+}
+
+/// A glyph replaces pending marked text even when drawing is deferred.
+#[test]
+fn glyph_insertion_replaces_deferred_preedit() {
+    let (mut app, id) = editing("BB");
+    app.session.prefs.real_time_drawing = false;
+    select(&mut app, 1, 1);
+    let before = undo_len(&app);
+    let view = app.view_info();
+    app.session.tool_preedit("xy", None, view).unwrap();
+    insert(&mut app, 'z').unwrap();
+    crate::panels::character::end_typing(&mut app);
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "BzB");
+    assert_eq!(undo_len(&app), before + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "BB");
+}

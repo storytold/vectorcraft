@@ -342,7 +342,9 @@ impl TypeTool {
         match &self.typing {
             // A session the document changed under is not the edited text any more: use the
             // document's own runs (word/paragraph selection must not index stale text).
-            Some(ty) if document.is_some_and(|t| ty.cur != t.runs) => document.map(|t| t.plain_text()).unwrap_or_default(),
+            Some(ty) if !cx.deferred_text_preview && document.is_some_and(|t| ty.cur != t.runs) => {
+                document.map(|t| t.plain_text()).unwrap_or_default()
+            }
             Some(ty) => ty.cur.iter().map(|r| r.text.as_str()).collect(),
             None => document.map(|t| t.plain_text()).unwrap_or_default(),
         }
@@ -355,7 +357,7 @@ impl TypeTool {
         let id = self.editing?;
         let t = Self::text(cx, id)?;
         match &self.typing {
-            Some(ty) if ty.cur == t.runs => Some(ty.cur.iter().map(|r| r.text.as_str()).collect()),
+            Some(ty) if cx.deferred_text_preview || ty.cur == t.runs => Some(ty.cur.iter().map(|r| r.text.as_str()).collect()),
             _ => Some(t.runs.iter().map(|r| r.text.as_str()).collect()),
         }
     }
@@ -414,11 +416,12 @@ impl TypeTool {
     }
 
     /// The edited object as it currently is (with the typing session's runs). A session the
-    /// document changed under is dropped: the document's own runs win.
+    /// document changed under is dropped: the document's own runs win. An unapplied typing
+    /// preview still uses the session's runs.
     fn current(&self, cx: &ToolContext) -> Option<TextObject> {
         let mut t = Self::text(cx, self.editing?)?.clone();
         if let Some(ty) = &self.typing
-            && ty.cur == t.runs
+            && (cx.deferred_text_preview || ty.cur == t.runs)
         {
             t.runs = ty.cur.clone();
         }
@@ -475,7 +478,8 @@ impl TypeTool {
     /// Replace the selection with `insert` (styled `runs` when given) inside the typing session.
     fn replace(&mut self, cx: &ToolContext, insert: &str, styled: Option<Vec<TextRun>>) -> Vec<Action> {
         let Some(id) = self.editing else { return vec![] };
-        let Some(t) = Self::text(cx, id) else {
+        let pending = cx.deferred_text_preview.then(|| self.current(cx)).flatten();
+        let Some(t) = pending.as_ref().or_else(|| Self::text(cx, id)) else {
             self.editing = None;
             return vec![];
         };
@@ -971,7 +975,8 @@ impl TypeTool {
     /// pre-edit range so the selection's direction and the marked text are preserved.
     fn delete_ranges(&mut self, cx: &ToolContext, ranges: &[(usize, usize)]) -> Vec<Action> {
         let Some(id) = self.editing else { return vec![] };
-        let Some(t) = Self::text(cx, id) else {
+        let pending = cx.deferred_text_preview.then(|| self.current(cx)).flatten();
+        let Some(t) = pending.as_ref().or_else(|| Self::text(cx, id)) else {
             self.editing = None;
             return vec![];
         };
