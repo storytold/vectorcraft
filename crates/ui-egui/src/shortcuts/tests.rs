@@ -558,6 +558,105 @@ fn the_pen_shortcut_ends_the_path_being_drawn() {
     assert_eq!(anchors(&app, second), Some(vec![1]));
 }
 
+/// The configured switch only changes the borrowed arrow between Pen presses; a normal pick is persistent.
+#[test]
+fn the_switch_selection_shortcut_changes_the_pen_loan_until_cmd_is_released() {
+    check_pen_selection_loan("directSelection", vectorcraft_tools::Cursor::ArrowHollow);
+}
+
+/// The remembered Group Selection tool must not turn the chord into a permanent tool change.
+#[test]
+fn the_pen_selection_shortcut_keeps_remembered_group_selection_temporary() {
+    check_pen_selection_loan("groupSelection", vectorcraft_tools::Cursor::GroupSelection);
+}
+
+fn check_pen_selection_loan(remembered: &str, remembered_cursor: vectorcraft_tools::Cursor) {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut app = new_app();
+    let ctx = ready(&mut app);
+    let (chord, key) = if crate::keymap::platform().is_mac() { ("Cmd+J", Key::J) } else { ("Ctrl+Tab", Key::Tab) };
+    let cmd = craft::keymap::Mods { cmd: true, ..Default::default() };
+    let held = cmd.to_egui(crate::keymap::platform());
+    bind(&mut app, "tool.switchSelectionTools", chord);
+    app.select_tool(remembered);
+    app.select_tool("pen");
+    focus_canvas(&mut app, &ctx);
+
+    let pointer = |app: &mut VectorcraftApp, kind, x, mods| {
+        let view = app.view_info();
+        let mut event = PointerEvent::new(kind, x, 80.0);
+        event.mods = mods;
+        app.session.pointer(&event, view).unwrap();
+    };
+    let click = |app: &mut VectorcraftApp, x| {
+        pointer(app, PointerKind::Down, x, vectorcraft_tools::Mods::default());
+        pointer(app, PointerKind::Up, x, vectorcraft_tools::Mods::default());
+    };
+    click(&mut app, 45.0);
+    click(&mut app, 100.0);
+    let path = app.session.doc().unwrap().selection.objects[0];
+    let view = app.view_info();
+    assert!(app.session.tool_ends_on_escape(view), "the Pen path is still live");
+
+    let key_event = |pressed, repeat| egui::Event::Key { key, physical_key: Some(key), pressed, repeat, modifiers: held };
+    let tool_cmd = vectorcraft_tools::Mods { cmd: true, ctrl: held.ctrl, ..Default::default() };
+    let at = app.canvas_view().unwrap().to_screen(craft_geom::Point::new(140.0, 140.0));
+    key_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(held), egui::Event::PointerMoved(at)]);
+    assert_eq!(app.session.hover_tool_id(&tool_cmd), remembered, "the remembered arrow is borrowed first");
+    let cursor = |app: &VectorcraftApp| app.canvas.hover_cursor.map(|(_, _, cursor)| cursor);
+    assert_eq!(cursor(&app), Some(remembered_cursor));
+
+    let before_pan = app.canvas.view_moved.expect("the canvas records the initial view");
+    app.view_mut().unwrap().center.x += 10.0;
+    key_frame(&mut app, &ctx, vec![]);
+    let motion = app.canvas.view_moved.expect("the canvas records the changed view");
+    assert_ne!(motion.0, before_pan.0, "the view pan starts the cache wait");
+    assert_eq!(cursor(&app), Some(remembered_cursor), "a pan alone keeps the borrowed cursor");
+    key_frame(&mut app, &ctx, vec![key_event(true, false)]);
+    key_frame(&mut app, &ctx, vec![key_event(true, true), key_event(false, false)]);
+    assert_eq!(app.canvas.view_moved, Some(motion), "changing arrows keeps view-motion throttling");
+    assert!((0.0..crate::canvas::HOVER_STILL_SECS).contains(&(craft::ui::runtime::frame::clock(&ctx) - motion.1)));
+    assert_eq!(cursor(&app), Some(vectorcraft_tools::Cursor::Arrow), "the borrowed cursor refreshes before the view is still");
+    assert_eq!(app.session.tool_id(), "pen");
+    assert_eq!(app.session.hover_tool_id(&tool_cmd), "selection", "the same hold now borrows the black arrow");
+
+    pointer(&mut app, PointerKind::Down, 70.0, tool_cmd);
+    assert_eq!(app.session.tool_id(), "selection", "the next Ctrl-click uses the same arrow as hover");
+    pointer(&mut app, PointerKind::Up, 70.0, tool_cmd);
+    assert!(app.session.has_pen_selection_loan(), "the hold survives the click");
+    assert_eq!(cursor(&app), Some(vectorcraft_tools::Cursor::Arrow));
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        focused: true,
+        time: Some(ctx.input(|i| i.time) + 0.01),
+        events: vec![egui::Event::ModifiersChanged(Modifiers::NONE), egui::Event::ModifiersChanged(held)],
+        ..Default::default()
+    };
+    crate::testing::app_frame(&mut app, &ctx, raw);
+    assert_eq!(app.canvas.view_moved, Some(motion));
+    assert!((0.0..crate::canvas::HOVER_STILL_SECS).contains(&(craft::ui::runtime::frame::clock(&ctx) - motion.1)));
+    assert_eq!(crate::canvas::held_mods(&ctx), tool_cmd, "Ctrl is held again by the end of the frame");
+    assert_eq!(app.session.hover_tool_id(&tool_cmd), remembered, "the new hold uses the remembered arrow");
+    assert_eq!(cursor(&app), Some(remembered_cursor), "the cache reflects the new hold during view motion");
+
+    key_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!(app.session.tool_id(), "pen");
+    assert_eq!(app.session.lent_tool_id(&tool_cmd), Some(remembered), "a new hold would use the remembered arrow");
+    let view = app.view_info();
+    assert!(app.session.tool_ends_on_escape(view), "the original Pen path remains live");
+
+    click(&mut app, 155.0);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects, [path]);
+    assert_eq!(st.doc.node(path).unwrap().path_data().unwrap().subpaths[0].anchors.len(), 3, "the original path continued");
+
+    app.select_tool("directSelection");
+    key_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(held), key_event(true, false), key_event(false, false)]);
+    key_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!(app.session.tool_id(), "selection", "the same shortcut still makes a persistent choice outside the Pen loan");
+}
+
 /// A Blend chord that arrives only as text (no key press) also finishes the blend.
 #[test]
 fn a_text_only_blend_shortcut_finishes_the_blend() {

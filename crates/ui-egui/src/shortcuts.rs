@@ -93,6 +93,9 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         }
         return;
     }
+    if command.id == "tool.switchSelectionTools" && switch_pen_selection_loan(app, ctx, fired) {
+        return;
+    }
     // Cmd+Shift+= is Superscript with type selected and Zoom In otherwise: both defaults are in the catalog, so the
     // keymap fires the command that is enabled.
     if let Some(tool) = command.id.strip_prefix("tool:") {
@@ -153,6 +156,44 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     if picked {
         crate::palette::record_pick(app, command);
+    }
+}
+
+/// The switch stays on the temporary arrow while Cmd/Ctrl is held between Pen presses.
+/// Other invocations fall through to the permanent tool command.
+fn switch_pen_selection_loan(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) -> bool {
+    if fired.source != FireSource::Key || !fired.mods.cmd || fired.mods.alt {
+        return false;
+    }
+    if fired.phase == FirePhase::Repeat {
+        return app.session.has_pen_selection_loan();
+    }
+    if fired.phase != FirePhase::Press {
+        return false;
+    }
+    let held = crate::canvas::held_mods(ctx);
+    let pressed = vectorcraft_tools::Mods { cmd: true, ..held };
+    let view = app.view_info();
+    if !app.session.switch_pen_selection_loan(&pressed, view) {
+        return false;
+    }
+    if !held.cmd || ctx.input(|input| !input.focused || input.events.iter().any(ends_pen_selection_loan)) {
+        app.session.clear_pen_selection_loan();
+    } else {
+        // The active tool and modifiers stay the same, so view-motion throttling would keep the old arrow.
+        app.canvas.hover_cursor = None;
+    }
+    ctx.request_repaint();
+    true
+}
+
+/// A physical modifier release or focus loss ends the borrowed selection choice, even when
+/// Ctrl/Cmd is pressed again before the next canvas event.
+pub(crate) fn ends_pen_selection_loan(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::WindowFocused(false) => true,
+        egui::Event::ModifiersChanged(mods) => !mods.command,
+        _ => false,
     }
 }
 

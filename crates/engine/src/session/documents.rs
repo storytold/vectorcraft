@@ -75,6 +75,7 @@ impl Session {
             selection_at_lend: None,
             lent_selection: None,
             last_selection_tool: None,
+            pen_selection_loan: None,
             last_part_selection_tool: None,
             press_lent: None,
             behind_armed: None,
@@ -254,6 +255,7 @@ impl Session {
         self.press_type_selection = None;
         self.press_lent = None;
         self.behind_armed = None;
+        self.clear_pen_selection_loan();
         let view = self.last_view;
         // The edit the tool computes on another thread and the input held for it belong to the
         // document being left. The switch goes on whatever they did, as for the deactivation.
