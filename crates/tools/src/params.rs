@@ -4,12 +4,17 @@
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, GradientPaint, GradientStop};
 
-/// A colour as a `color` param in its own model: `[r,g,b]`, `{c,m,y,k}`, `{gray}` or `{l,a,b}`.
+/// A color as a `color` param in its own model: `[r,g,b]`, `{c,m,y,k}`, `{gray}` or `{l,a,b}`.
+/// CMYK colors with any component above one and Gray values above one use percentages, matching
+/// the command reader. Scale in f64 so the largest finite stored component stays finite here.
 pub fn color_json(c: &Color) -> Value {
     match *c {
         Color::Rgb { r, g, b } => json!([r, g, b]),
-        Color::Cmyk { c, m, y, k } => json!({"c": c, "m": m, "y": y, "k": k}),
-        Color::Gray { k } => json!({"gray": k}),
+        Color::Cmyk { c, m, y, k } => {
+            let scale = if [c, m, y, k].iter().any(|v| *v > 1.0) { 100.0 } else { 1.0 };
+            json!({"c": f64::from(c) * scale, "m": f64::from(m) * scale, "y": f64::from(y) * scale, "k": f64::from(k) * scale})
+        }
+        Color::Gray { k } => json!({"gray": f64::from(k) * if k > 1.0 { 100.0 } else { 1.0 }}),
         Color::Lab { l, a, b } => json!({"l": l, "a": a, "b": b}),
     }
 }

@@ -839,10 +839,12 @@ fn align_without_a_direction_is_refused() {
     s.execute("edit.undo", &json!({})).unwrap();
     let stacks = |s: &Session| (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
     let before = stacks(&s);
-    for p in [json!({}), json!({"align": "left"}), json!({"to": "artboard"}), json!({"horizontal": null, "vertical": null})] {
+    for p in [json!({}), json!({"align": "left"}), json!({"to": "artboard"})] {
         let e = s.execute("object.align", &p).expect_err(&p.to_string());
         assert_eq!(e.to_string(), "invalid parameters for `object.align`: give horizontal or vertical", "{p}");
     }
+    let error = s.execute("object.align", &json!({"horizontal": null, "vertical": null})).unwrap_err().to_string();
+    assert!(error.contains("horizontal"), "{error}");
     assert_eq!(stacks(&s), before, "no undo step, and the redo step is kept");
     assert_eq!(s.doc().unwrap().doc.node(b).unwrap().geometric_bounds().unwrap().x0, 50.0, "nothing moved");
 }
@@ -866,13 +868,14 @@ fn align_and_distribute_refuse_a_boolean_given_as_text() {
         ("object.align", json!({"horizontal": "left", "patterns": "true"})),
         ("object.distribute", json!({"horizontal": "left", "patterns": "false"})),
         ("object.distributeSpacing", json!({"axis": "horizontal", "spacing": 5, "patterns": 1})),
+        ("object.align", json!({"horizontal": "left", "patterns": null})),
     ];
     for (cmd, p) in calls {
         let r = s.execute(cmd, &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`patterns` must be true or false"), "{cmd} {p}: {r:?}");
         assert_eq!(state(&s), before, "{cmd} {p}");
     }
-    s.execute("object.align", &json!({"horizontal": "left", "patterns": null})).unwrap();
+    s.execute("object.align", &json!({"horizontal": "left"})).unwrap();
     s.execute("object.distribute", &json!({"vertical": "top", "patterns": false})).unwrap();
     s.execute("object.distributeSpacing", &json!({"axis": "vertical", "patterns": true})).unwrap();
     assert_eq!(state(&s).1, [0.0, 0.0]);
@@ -880,7 +883,7 @@ fn align_and_distribute_refuse_a_boolean_given_as_text() {
 
 /// Align, Distribute and Distribute Spacing to an artboard refuse an `artboard` given as text or as
 /// another value that is not a number, naming the key: nothing moves and no undo step is recorded.
-/// A null is read as the key left out.
+/// A null is refused too, and a key left out uses the active artboard.
 #[test]
 fn align_and_distribute_refuse_an_artboard_given_as_text() {
     let mut s = session();
@@ -892,11 +895,12 @@ fn align_and_distribute_refuse_an_artboard_given_as_text() {
         ("object.align", json!({"horizontal": "right", "to": "artboard", "artboard": "0"})),
         ("object.distribute", json!({"horizontal": "left", "to": "artboard", "artboard": [0]})),
         ("object.distributeSpacing", json!({"axis": "horizontal", "to": "artboard", "artboard": true})),
+        ("object.align", json!({"horizontal": "right", "to": "artboard", "artboard": null})),
     ]
     .map(|(cmd, p)| not_a_number(cmd, p, "artboard"));
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("object.align", &json!({"horizontal": "right", "to": "artboard", "artboard": null})).unwrap();
+    s.execute("object.align", &json!({"horizontal": "right", "to": "artboard"})).unwrap();
     let right = |id: NodeId| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x1;
     assert_eq!([right(a), right(b), right(c)], [s.doc().unwrap().doc.artboards[0].rect.x1; 3]);
 }
@@ -938,9 +942,10 @@ fn align_and_distribute_reject_bad_params_without_changing_state() {
     }
     assert_eq!(bounds(&s), before, "nothing moved");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
-    s.execute("object.align", &json!({"horizontal": null, "vertical": "top", "to": null, "bounds": null})).unwrap();
+    assert!(s.execute("object.align", &json!({"vertical": "top", "bounds": null})).is_err());
+    s.execute("object.align", &json!({"vertical": "top"})).unwrap();
     assert!(bounds(&s).iter().all(|b| b.y0 == 0.0), "aligned to the top");
-    s.execute("object.distributeSpacing", &json!({"axis": null, "spacing": null})).unwrap();
+    s.execute("object.distributeSpacing", &json!({})).unwrap();
     assert_eq!(bounds(&s).iter().map(|b| b.x0).collect::<Vec<_>>(), [0.0, 100.0, 200.0], "equal horizontal gaps");
 }
 
@@ -1094,7 +1099,11 @@ fn distribute_with_a_spacing_spaces_the_objects_from_the_key_object() {
         s.select(|_, sel| sel.key = Some(ids[1])).unwrap();
         for (line, at) in lines.into_iter().zip([[140.0, 150.0, 160.0], [160.0, 150.0, 170.0], [180.0, 150.0, 180.0]]) {
             for to in [json!("key"), json!("artboard"), json!(null)] {
-                s.execute("object.distribute", &json!({axis: line, "spacing": 10, "to": to})).unwrap();
+                let mut params = json!({axis: line, "spacing": 10});
+                if !to.is_null() {
+                    params["to"] = to.clone();
+                }
+                s.execute("object.distribute", &params).unwrap();
                 assert_eq!(starts(&s, &ids, vertical), at, "{axis} {line} to {to}: 10 pt from the key");
                 s.execute("edit.undo", &json!({})).unwrap();
             }
@@ -1513,14 +1522,16 @@ fn a_string_for_an_optional_transform_number_is_an_error() {
         assert_eq!(history(&s), before, "{cmd} {p}");
         assert_eq!(bounds(&s), box0, "{cmd} {p}");
     }
-    // Numbers (and null, as when the key is left out) still work.
-    s.execute("object.setBounds", &json!({"width": 60, "height": null})).unwrap();
+    // A null is refused too; numbers and a key left out still work.
+    assert!(s.execute("object.setBounds", &json!({"width": 60, "height": null})).is_err());
+    assert_eq!(bounds(&s), box0);
+    s.execute("object.setBounds", &json!({"width": 60})).unwrap();
     assert!((bounds(&s).width() - 60.0).abs() < 1e-9);
 }
 
 /// A transform option given as text or as another value that is not true or false (`"false"`, 1)
 /// is an error naming the key, with Scale Strokes & Effects on. The object, its stroke and its undo
-/// history stay as they were, and no copy is made. False and null still work: `object.scale` with
+/// history stay as they were, and no copy is made. So is a null. False still works: `object.scale` with
 /// `strokes: false` scales the object and leaves its stroke width as it is.
 #[test]
 fn a_boolean_given_as_text_for_a_transform_is_an_error() {
@@ -1545,6 +1556,7 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
         ("object.rotate", json!({"angle": 45, "absolute": "true"}), "absolute"),
         ("object.scale", json!({"sx": 200, "strokes": "false"}), "strokes"),
         ("object.scale", json!({"sx": 200, "corners": [true]}), "corners"),
+        ("object.scale", json!({"sx": 200, "corners": null}), "corners"),
         ("object.reflect", json!({"patterns": "true"}), "patterns"),
         ("object.shear", json!({"angle": 10, "typeAreas": 1}), "typeAreas"),
         ("object.transformAgain", json!({"copy": "true"}), "copy"),
@@ -1557,7 +1569,7 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
         assert!(matches!(&r, Err(EngineError::BadParams { cmd: c, msg }) if c == cmd && *msg == want), "{cmd} {p}: {r:?}");
         assert_eq!(state(&s), before, "{cmd} {p}");
     }
-    s.execute("object.scale", &json!({"sx": 200, "strokes": false, "corners": null, "copy": false})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "strokes": false, "copy": false})).unwrap();
     let (b, w) = (bounds(&s), s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width());
     assert_eq!((b.width(), w), (100.0, before.2));
 }
@@ -1565,7 +1577,8 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
 /// Object Properties' opacity, Live Shape Properties' corner radius and polygon sides, and the
 /// Transform panel's reference point given as text or as another value that is not a number are an
 /// error naming the key, and so is Live Shape Properties' relative rounding given as anything but
-/// true or false; the objects and the undo history stay as they were. Numbers and null still work.
+/// true or false; the objects and the undo history stay as they were. A null is refused the same
+/// way, and numbers still work.
 #[test]
 fn object_properties_live_shapes_and_bounds_refuse_a_number_or_boolean_given_as_text() {
     let mut s = session();
@@ -1577,6 +1590,7 @@ fn object_properties_live_shapes_and_bounds_refuse_a_number_or_boolean_given_as_
         ("object.setLiveShape", json!({"ids": [a.0], "radius": "5"}), "radius"),
         ("object.setLiveShape", json!({"ids": [poly.0], "sides": "8"}), "sides"),
         ("object.setBounds", json!({"width": 40, "reference": "0"}), "reference"),
+        ("object.setBounds", json!({"width": 40, "reference": 0, "x": null}), "x"),
     ]
     .map(|(cmd, p, key)| not_a_number(cmd, p, key))
     .to_vec();
@@ -1584,14 +1598,13 @@ fn object_properties_live_shapes_and_bounds_refuse_a_number_or_boolean_given_as_
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
     s.execute("object.setProps", &json!({"id": a.0, "opacity": 50})).unwrap();
-    s.execute("object.setBounds", &json!({"width": 40, "reference": 0, "x": null})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 40, "reference": 0})).unwrap();
     let n = s.doc().unwrap().doc.node(a).unwrap().clone();
     assert_eq!((n.opacity, n.geometric_bounds().unwrap()), (0.5, craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0)));
 }
 
 /// The shape tools' commands and the Pen's `path.create` refuse a number or an on/off option given
-/// as text or as another value of the wrong kind, naming the key, and draw nothing; null is read as
-/// the key left out.
+/// as text or as another value of the wrong kind, null included, naming the key, and draw nothing.
 #[test]
 fn shape_commands_refuse_a_number_or_boolean_given_as_text() {
     let mut s = session();
@@ -1621,6 +1634,8 @@ fn shape_commands_refuse_a_number_or_boolean_given_as_text() {
         ("shape.flare", with(&flare, "ringSeed", json!("7")), "ringSeed"),
         ("shape.spiral", with(&spiral, "decay", json!("80")), "decay"),
         ("shape.spiral", with(&spiral, "segments", json!("10")), "segments"),
+        ("shape.star", with(&star, "radius2", json!(null)), "radius2"),
+        ("shape.flare", with(&flare, "x2", json!(null)), "x2"),
     ]
     .into_iter()
     .map(|(cmd, p, key)| not_a_number(cmd, p, key))
@@ -1635,22 +1650,22 @@ fn shape_commands_refuse_a_number_or_boolean_given_as_text() {
     );
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("shape.star", &json!({"cx": 100, "cy": 100, "radius1": 20, "radius2": null, "points": null, "rotation": null})).unwrap();
-    s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "diameter": 50, "x2": null, "seed": 7})).unwrap();
+    s.execute("shape.star", &json!({"cx": 100, "cy": 100, "radius1": 20})).unwrap();
+    s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "diameter": 50, "seed": 7})).unwrap();
     s.execute("shape.arc", &json!({"x1": 0, "y1": 0, "x2": 50, "y2": 50, "closed": false})).unwrap();
 }
 
-/// `path.create` given path data (`d`) refuses a `closed` other than true, false or null, as it does
-/// with `anchors`, and draws nothing; with true, false or null it draws the path data, which alone
-/// decides whether the path is closed.
+/// `path.create` given path data (`d`) refuses a `closed` other than true or false, as it does with
+/// `anchors`, and draws nothing; with true or false it draws the path data, which alone decides
+/// whether the path is closed.
 #[test]
 fn path_create_with_path_data_refuses_closed_given_as_text() {
     let mut s = session();
     let d = "M0 0 L10 0 L10 10";
-    let calls = [json!("true"), json!(1), json!([true])].map(|v| not_a_switch("path.create", json!({"d": d, "closed": v}), "closed"));
+    let calls = [json!("true"), json!(1), json!([true]), json!(null)].map(|v| not_a_switch("path.create", json!({"d": d, "closed": v}), "closed"));
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    for closed in [json!(true), json!(false), json!(null)] {
+    for closed in [json!(true), json!(false)] {
         let id = NodeId(s.execute("path.create", &json!({"d": d, "closed": closed})).unwrap()["id"].as_u64().unwrap());
         let NodeKind::Path { path, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a path") };
         assert_eq!((path.subpaths.len(), path.anchor_count(), path.is_closed()), (1, 3, false), "closed: {closed}");
@@ -1954,7 +1969,8 @@ fn object_properties_already_set_record_no_undo_step() {
 
 /// Object Properties refuses `visible`, `locked`, `isolate` or `knockoutShape` given as text or as
 /// another value that is not true or false, naming the key, and leaves the object and the undo
-/// history as they were. True and false still set the value, and null leaves it as it is.
+/// history as they were; so is a null. True and false still set the value, and a key left out
+/// leaves it as it is.
 #[test]
 fn object_properties_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -1967,6 +1983,7 @@ fn object_properties_refuse_a_boolean_given_as_text() {
     for (key, p) in [
         ("visible", json!({"id": a.0, "visible": "false"})),
         ("locked", json!({"id": a.0, "locked": "true"})),
+        ("locked", json!({"id": a.0, "locked": null})),
         ("isolate", json!({"id": a.0, "opacity": 50, "isolate": 1})),
         ("knockoutShape", json!({"id": a.0, "knockoutShape": [true]})),
     ] {
@@ -1975,7 +1992,7 @@ fn object_properties_refuse_a_boolean_given_as_text() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{p}: {r:?}");
         assert_eq!((history(&s), props(&s)), before, "{p}");
     }
-    s.execute("object.setProps", &json!({"id": a.0, "visible": false, "locked": null, "isolate": true, "knockoutShape": null})).unwrap();
+    s.execute("object.setProps", &json!({"id": a.0, "visible": false, "isolate": true})).unwrap();
     assert_eq!(props(&s), (false, false, true, false));
 }
 
@@ -3548,8 +3565,8 @@ fn flare_counts_are_whole_numbers() {
     assert!(s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "rays": 2.5})).is_err());
 }
 
-/// `shape.flare` given only one of `x2` and `y2`, the other left out or null, refuses the call
-/// naming the missing one, draws nothing and adds no undo step.
+/// `shape.flare` given only one of `x2` and `y2`, the other left out, refuses the call naming the
+/// missing one, draws nothing and adds no undo step. A null one is refused as not a number.
 #[test]
 fn flare_requires_both_endpoint_coordinates() {
     let mut s = session();
@@ -3558,37 +3575,30 @@ fn flare_requires_both_endpoint_coordinates() {
         (st.doc.node_count(), st.history.undo.len(), st.history.redo.len())
     };
     let before = state(&s);
-    for (p, key) in [
-        (json!({"cx": 100, "cy": 100, "x2": 300}), "y2"),
-        (json!({"cx": 100, "cy": 100, "x2": 300, "y2": null}), "y2"),
-        (json!({"cx": 100, "cy": 100, "y2": 300}), "x2"),
-        (json!({"cx": 100, "cy": 100, "x2": null, "y2": 300}), "x2"),
+    for (p, msg) in [
+        (json!({"cx": 100, "cy": 100, "x2": 300}), "missing number `y2`"),
+        (json!({"cx": 100, "cy": 100, "x2": 300, "y2": null}), "`y2` must be a number, not null"),
+        (json!({"cx": 100, "cy": 100, "y2": 300}), "missing number `x2`"),
+        (json!({"cx": 100, "cy": 100, "x2": null, "y2": 300}), "`x2` must be a number, not null"),
     ] {
         let err = s.execute("shape.flare", &p).expect_err(&p.to_string()).to_string();
-        assert_eq!(err, format!("invalid parameters for `shape.flare`: missing number `{key}`"), "{p}");
+        assert_eq!(err, format!("invalid parameters for `shape.flare`: {msg}"), "{p}");
         assert_eq!(state(&s), before, "{p}");
     }
 }
 
-/// `shape.flare` with neither `x2` nor `y2` (left out or null) places the rings' end point from
-/// `pathLength` and `direction`; with both it uses them.
+/// `shape.flare` with neither `x2` nor `y2` places the rings' end point from `pathLength` and
+/// `direction`; with both it uses them.
 #[test]
-fn flare_omitted_or_null_endpoint_coordinates_use_path_fallback() {
+fn flare_omitted_endpoint_coordinates_use_path_fallback() {
     let mut s = session();
     let mut end = |p: serde_json::Value| {
         let id = NodeId(s.execute("shape.flare", &p).unwrap()["id"].as_u64().unwrap());
         let spec = flare_settings(&s.doc().unwrap().doc, id).expect("a flare");
         Point::new(spec.params["x2"].as_f64().unwrap(), spec.params["y2"].as_f64().unwrap())
     };
-    for p in [
-        json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0}),
-        json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "x2": null}),
-        json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "y2": null}),
-        json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "x2": null, "y2": null}),
-    ] {
-        let e = end(p.clone());
-        assert!((e.x - 300.0).abs() < 1e-9 && (e.y - 100.0).abs() < 1e-9, "{p}: {e:?}");
-    }
+    let e = end(json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0}));
+    assert!((e.x - 300.0).abs() < 1e-9 && (e.y - 100.0).abs() < 1e-9, "{e:?}");
     assert_eq!(end(json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "x2": 40, "y2": 70})), Point::new(40.0, 70.0));
 }
 
@@ -4660,17 +4670,18 @@ fn object_mosaic_refuses_a_size_or_spacing_given_as_text() {
         (json!({"columns": 2, "height": "50 pt"}), "`height` must be a number, not \"50 pt\""),
         (json!({"spacingX": "4"}), "`spacingX` must be a number, not \"4\""),
         (json!({"spacingY": [4]}), "`spacingY` must be a number, not [4]"),
+        (json!({"spacingX": null}), "`spacingX` must be a number, not null"),
     ] {
         let r = s.execute("object.createObjectMosaic", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{p}: {r:?}");
         assert_eq!(undo(&s), before, "{p}");
     }
-    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "width": 200, "spacingX": null})).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "width": 200})).unwrap();
     assert_eq!(r["tiles"], json!(2));
 }
 
 /// Gray or Delete Raster given as text or as another value that is not true or false is an error naming the key. No
-/// mosaic is made and the image stays. True and null still work.
+/// mosaic is made and the image stays; so is a null. True still works.
 #[test]
 fn object_mosaic_refuses_a_boolean_given_as_text() {
     let mut s = session();
@@ -4686,12 +4697,13 @@ fn object_mosaic_refuses_a_boolean_given_as_text() {
         (json!({"columns": 2, "gray": 1}), "`gray` must be true or false"),
         (json!({"deleteRaster": "false"}), "`deleteRaster` must be true or false"),
         (json!({"deleteRaster": [true]}), "`deleteRaster` must be true or false"),
+        (json!({"deleteRaster": null}), "`deleteRaster` must be true or false"),
     ] {
         let r = s.execute("object.createObjectMosaic", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{p}: {r:?}");
         assert_eq!((undo(&s), images(&s)), before, "{p}");
     }
-    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "gray": true, "deleteRaster": null})).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "gray": true})).unwrap();
     assert_eq!((r["tiles"].clone(), images(&s)), (json!(2), 1));
 }
 
@@ -4804,12 +4816,13 @@ fn object_mosaic_refuses_a_bad_ratio_side_size_or_switch() {
         (json!({"useRatio": "true"}), "`useRatio` must be one of \"width\", \"height\", true, false or null"),
         (json!({"useRatio": 1}), "`useRatio` must be one of \"width\", \"height\", true, false or null"),
         (json!({"percentages": 1}), "`percentages` must be true or false"),
+        (json!({"percentages": null}), "`percentages` must be true or false"),
     ] {
         let r = s.execute("object.createObjectMosaic", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{p}: {r:?}");
         assert_eq!(undo(&s), before, "{p}");
     }
-    let r = s.execute("object.createObjectMosaic", &json!({"constrain": null, "useRatio": null, "percentages": null})).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"constrain": null, "useRatio": null})).unwrap();
     assert_eq!(r["tiles"], json!(100));
 }
 
@@ -5154,20 +5167,22 @@ fn malformed_ids_are_refused_by_commands_that_default_to_the_selection() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// An omitted or null `id` still means the selection, and an object id names that object.
-/// `effect.apply` with the effect given as `id` (its older key) still applies it to the selection,
-/// as one undo step.
+/// An omitted `id` still means the selection, a null one is refused, and an object id names that
+/// object. `effect.apply` with the effect given as `id` (its older key) still applies it to the
+/// selection, as one undo step.
 #[test]
 fn an_omitted_id_still_means_the_selection_and_effect_apply_takes_an_effect_as_id() {
     let mut s = session();
     let a = rect(&mut s, 100.0, 100.0, 80.0, 60.0);
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
-    for p in [json!({}), json!({"id": null}), json!({"id": a.0})] {
+    for p in [json!({}), json!({"id": a.0})] {
         assert_eq!(s.execute("layer.locate", &p).unwrap()["id"], a.0, "{p}");
     }
-    for p in [json!({"unnamed": true}), json!({"id": null, "unnamed": true}), json!({"id": a.0, "unnamed": true})] {
+    for p in [json!({"unnamed": true}), json!({"id": a.0, "unnamed": true})] {
         assert_eq!(s.execute("css.export", &p).unwrap()["rules"], 1, "{p}");
     }
+    assert!(s.execute("layer.locate", &json!({"id": null})).is_err());
+    assert!(s.execute("css.export", &json!({"id": null, "unnamed": true})).is_err());
     let undo = s.doc().unwrap().history.undo.len();
     let r = s.execute("effect.apply", &json!({"id": "stylize.dropShadow"})).unwrap();
     assert_eq!(r["ids"], json!([a.0]));
