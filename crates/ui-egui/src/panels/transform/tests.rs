@@ -854,6 +854,29 @@ fn panel_percentage_scaling_uses_the_panel_reference_and_one_undo_step() {
     assert_eq!(app.selection_box().unwrap().rect, before);
 }
 
+#[test]
+fn percentage_scaling_uses_the_reference_point_before_the_replaced_preview() {
+    let mut app = new_app();
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 100, "height": 50})).unwrap();
+    app.ui.transform_panel.reference_point = 2;
+    let original = app.selection_box().unwrap().rect;
+
+    crate::dialogs::transform::open(&mut app, crate::dialogs::transform::Kind::Move, &Value::Null);
+    set_dialog_field(&mut app, "dx", json!(40));
+    crate::dialogs::transform::pump(&mut app, &ctx);
+    assert_eq!(app.selection_box().unwrap().rect.x0, original.x0 + 40.0);
+
+    app.run(SCALE_PERCENTAGE, json!({})).unwrap();
+    assert_eq!(app.selection_box().unwrap().rect, original);
+    set_dialog_field(&mut app, "sx", json!(150));
+    confirm_dialog(&mut app);
+    let scaled = app.selection_box().unwrap().rect;
+    assert_eq!(scaled.x1, original.x1, "the original top-right reference stays fixed");
+    assert_eq!(scaled.width(), 1.5 * original.width());
+}
+
 /// The icon that draws the mirror line flip command `cmd` used on the page for the selected path:
 /// `flip-vertical-2` when it mirrored the path left to right, `flip-horizontal-2` top to bottom. The
 /// flip is undone afterwards.

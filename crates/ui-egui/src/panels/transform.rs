@@ -900,11 +900,10 @@ fn menu_command(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, Stri
             if app.ui_ctx.is_none() {
                 return Some(Err(tl!("No window").to_string()));
             }
-            let origin = reference_origin(app);
-            if origin.is_null() {
+            if app.selection_box().is_none() {
                 return Some(Err(tl!("Nothing selected").to_string()));
             }
-            crate::dialogs::transform::open(app, crate::dialogs::transform::Kind::Scale, &json!({"origin": origin}));
+            crate::dialogs::transform::open_with_origin(app, crate::dialogs::transform::Kind::Scale, |app| Some(reference_origin(app)));
             Ok(json!({"dialog": "object.scale"}))
         }
         // The flips mirror across the panel's reference point, as its flip buttons do.
