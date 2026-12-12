@@ -170,7 +170,8 @@ fn blend_options_refuse_a_number_given_as_text() {
         ("steps", json!({"steps": "4"})),
         ("value", json!({"spacing": "steps", "value": "4"})),
         ("distance", json!({"distance": "20"})),
-        ("distance", json!({"spacing": "distance", "value": null, "distance": "20"})),
+        ("distance", json!({"spacing": "distance", "distance": "20"})),
+        ("value", json!({"spacing": "steps", "value": null})),
     ];
     for (key, p) in &calls {
         refuses_non_number(&mut s, "object.blend.options", p, key);
@@ -186,21 +187,21 @@ fn blend_options_refuse_a_number_given_as_text() {
 
 /// Make and Blend Options refuse a `smooth` given as text or as another value that is not true or
 /// false, also beside Specified Steps: Make makes no blend, and the selected blend and the options new
-/// blends start with keep their spacing. Null is read as `smooth` left out, and true still gives
-/// Smooth Color.
+/// blends start with keep their spacing. So is a null, and true still gives Smooth Color.
 #[test]
 fn blend_make_and_options_refuse_a_smooth_given_as_text() {
     let mut s = session();
     let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 100.0, 0.0, 10.0, 10.0));
     sel(&mut s, &[a, b]);
     let n = undo_len(&s);
-    let calls = [json!({"smooth": "true"}), json!({"smooth": 1}), json!({"steps": 4, "smooth": "false"}), json!({"smooth": [true]})];
+    let calls =
+        [json!({"smooth": "true"}), json!({"smooth": 1}), json!({"steps": 4, "smooth": "false"}), json!({"smooth": [true]}), json!({"smooth": null})];
     for p in &calls {
         refuses_non_boolean(&mut s, "object.blend.make", p, "smooth");
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "not blended");
-    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3, "smooth": null})).unwrap());
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
     let n = undo_len(&s);
     for p in &calls {
         refuses_non_boolean(&mut s, "object.blend.options", p, "smooth");
@@ -776,8 +777,8 @@ fn envelope_options_and_edit_contents() {
 }
 
 /// Edit Contents refuses an `editing` given as text or as another value that is not true or false,
-/// and the envelope, the selection and the undo history stay as they were; a null `editing` toggles,
-/// as a missing one does.
+/// and the envelope, the selection and the undo history stay as they were; so does a null
+/// `editing`. A missing one toggles.
 #[test]
 fn envelope_edit_contents_refuses_editing_given_as_text() {
     let mut s = session();
@@ -785,11 +786,11 @@ fn envelope_edit_contents_refuses_editing_given_as_text() {
     sel(&mut s, &[a]);
     let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 50})).unwrap());
     let before = (node(&s, e), undo_len(&s), s.doc().unwrap().selection.objects.clone());
-    for p in [json!({"editing": "true"}), json!({"editing": 1}), json!({"editing": "false"}), json!({"editing": [true]})] {
+    for p in [json!({"editing": "true"}), json!({"editing": 1}), json!({"editing": "false"}), json!({"editing": [true]}), json!({"editing": null})] {
         refuses_non_boolean(&mut s, "object.envelope.editContents", &p, "editing");
         assert_eq!((node(&s, e), undo_len(&s), s.doc().unwrap().selection.objects.clone()), before, "{p}");
     }
-    let r = s.execute("object.envelope.editContents", &json!({"editing": null})).unwrap();
+    let r = s.execute("object.envelope.editContents", &json!({})).unwrap();
     assert_eq!((r["editing"].clone(), s.doc().unwrap().selection.objects.clone()), (json!(true), vec![a]));
 }
 
@@ -862,32 +863,38 @@ fn envelope_reset_with_mesh_refuses_a_number_given_as_text() {
 
 /// Make with Warp and Reset with Warp refuse a `horizontal` given as text or as another value that
 /// is not true or false, also beside an `orientation`, and Reset with Mesh refuses such a
-/// `maintainShape`: no envelope is made, and a warp envelope keeps its warp. Null is read as the key
-/// left out.
+/// `maintainShape`: no envelope is made, and a warp envelope keeps its warp. So is a null.
 #[test]
 fn envelope_make_and_reset_refuse_a_boolean_given_as_text() {
     let mut s = session();
     let a = text_rect(&mut s);
     sel(&mut s, &[a]);
     let n = undo_len(&s);
-    let warps = [json!({"horizontal": "false"}), json!({"style": "arch", "horizontal": 0}), json!({"orientation": "vertical", "horizontal": "true"})];
+    let warps = [
+        json!({"horizontal": "false"}),
+        json!({"style": "arch", "horizontal": 0}),
+        json!({"orientation": "vertical", "horizontal": "true"}),
+        json!({"style": "arc", "horizontal": null}),
+    ];
     for p in &warps {
         refuses_non_boolean(&mut s, "object.envelope.makeWithWarp", p, "horizontal");
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "not enveloped");
-    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 50, "horizontal": null})).unwrap());
+    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 50})).unwrap());
     let (before, n) = (node(&s, e), undo_len(&s));
     for p in &warps {
         refuses_non_boolean(&mut s, "object.envelope.resetWithWarp", p, "horizontal");
     }
-    for p in [json!({"maintainShape": "false"}), json!({"rows": 2, "cols": 2, "maintainShape": 0})] {
+    for p in
+        [json!({"maintainShape": "false"}), json!({"rows": 2, "cols": 2, "maintainShape": 0}), json!({"rows": 2, "cols": 2, "maintainShape": null})]
+    {
         refuses_non_boolean(&mut s, "object.envelope.resetWithMesh", &p, "maintainShape");
     }
     assert_eq!((node(&s, e), undo_len(&s)), (before, n), "nothing changed");
     s.execute("object.envelope.resetWithWarp", &json!({"horizontal": false})).unwrap();
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::Warp { horizontal: false, .. })));
-    s.execute("object.envelope.resetWithMesh", &json!({"rows": 2, "cols": 2, "maintainShape": null})).unwrap();
+    s.execute("object.envelope.resetWithMesh", &json!({"rows": 2, "cols": 2})).unwrap();
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::Mesh { rows: 2, cols: 2, .. })));
 }
 
@@ -915,8 +922,8 @@ fn envelope_options_refuse_a_number_given_as_text() {
 
 /// Envelope Options refuses Anti-Alias, the three Distort options or a warp's `horizontal` given as
 /// text or as another value that is not true or false, for a selected warp envelope, a selected mesh
-/// envelope and the options new envelopes get, and changes none of them; null keeps the current
-/// value, as a missing key does.
+/// envelope and the options new envelopes get, and changes none of them; so does a null. A missing
+/// key keeps the current value.
 #[test]
 fn envelope_options_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -932,6 +939,7 @@ fn envelope_options_refuse_a_boolean_given_as_text() {
         ("distortLinearGradients", json!({"distortLinearGradients": "true"})),
         ("distortPatternFills", json!({"distortPatternFills": [true]})),
         ("horizontal", json!({"horizontal": "false"})),
+        ("distortAppearance", json!({"distortAppearance": null})),
     ];
     for ids in [vec![warp], vec![mesh], vec![]] {
         sel(&mut s, &ids);
@@ -943,13 +951,14 @@ fn envelope_options_refuse_a_boolean_given_as_text() {
     }
     assert_eq!(s.envelope_defaults, None, "the options new envelopes get stayed");
     sel(&mut s, &[warp]);
-    s.execute("object.envelope.options", &json!({"antiAlias": false, "distortAppearance": null, "horizontal": null})).unwrap();
+    s.execute("object.envelope.options", &json!({"antiAlias": false})).unwrap();
     assert!(matches!(&node(&s, warp).kind, NodeKind::Envelope { options, .. } if !options.anti_alias && options.distort_appearance));
 }
 
 /// Make with Warp, Reset with Warp and Envelope Options refuse a warp `style` that is not text or
 /// names no warp, and an `orientation` other than horizontal or vertical: no envelope is made, a
-/// warp envelope keeps its warp, and no undo step is added. Null is read as the key left out.
+/// warp envelope keeps its warp, and no undo step is added. A null `style` is refused too; a null
+/// `orientation` is read as the key left out.
 #[test]
 fn envelope_warps_refuse_an_invalid_style_or_orientation() {
     let mut s = session();
@@ -960,16 +969,18 @@ fn envelope_warps_refuse_an_invalid_style_or_orientation() {
         (json!({"style": 5}), "`style` must be a string"),
         (json!({"style": ["arch"], "bend": 40}), "`style` must be a string"),
         (json!({"style": "foo"}), "unknown warp style `foo`"),
+        (json!({"orientation": null}), "`orientation` must be one of horizontal, vertical"),
         (json!({"orientation": 1}), "`orientation` must be one of horizontal, vertical"),
         (json!({"orientation": true, "horizontal": true}), "`orientation` must be one of horizontal, vertical"),
         (json!({"orientation": "diagonal"}), "`orientation` must be one of horizontal, vertical"),
+        (json!({"style": null}), "`style` must be a string"),
     ];
     for (p, want) in &calls {
         refuses_with(&mut s, "object.envelope.makeWithWarp", p, want);
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "not enveloped");
-    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": null, "orientation": null, "bend": 30})).unwrap());
+    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"bend": 30})).unwrap());
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { kind, .. }
         if matches!(&**kind, EnvelopeKind::Warp { style, horizontal: true, .. } if style == "arc")));
     let (before, n) = (node(&s, e), undo_len(&s));
@@ -997,7 +1008,12 @@ fn envelope_options_refuse_a_preserve_shape_that_is_not_text() {
     let a = text_rect(&mut s);
     sel(&mut s, &[a]);
     let e = id_of(&s.execute("object.envelope.makeWithMesh", &json!({"rows": 2, "cols": 2})).unwrap());
-    let calls = [json!({"preserveShape": 1}), json!({"preserveShape": true, "antiAlias": false}), json!({"preserveShape": ["transparency"]})];
+    let calls = [
+        json!({"preserveShape": 1}),
+        json!({"preserveShape": true, "antiAlias": false}),
+        json!({"preserveShape": ["transparency"]}),
+        json!({"preserveShape": null, "antiAlias": false}),
+    ];
     for ids in [vec![e], vec![]] {
         sel(&mut s, &ids);
         let before = (node(&s, e), undo_len(&s));
@@ -1009,7 +1025,7 @@ fn envelope_options_refuse_a_preserve_shape_that_is_not_text() {
     assert_eq!(s.envelope_defaults, None, "the options new envelopes get stayed");
     sel(&mut s, &[e]);
     s.execute("object.envelope.options", &json!({"preserveShape": "transparency"})).unwrap();
-    s.execute("object.envelope.options", &json!({"preserveShape": null, "antiAlias": false})).unwrap();
+    s.execute("object.envelope.options", &json!({"antiAlias": false})).unwrap();
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { options, .. }
         if options.preserve_shape == PreserveShape::Transparency && !options.anti_alias));
 }
@@ -1349,7 +1365,7 @@ fn mesh_commands_refuse_an_index_or_count_that_is_not_a_whole_number() {
 }
 
 /// Create Gradient Mesh refuses rows, columns or a highlight given as text, and an `at` that is not
-/// two numbers, and makes no mesh; `at: [50, 40]` with a null highlight makes one.
+/// two numbers, and makes no mesh; so does a null highlight. `at: [50, 40]` alone makes one.
 #[test]
 fn mesh_create_refuses_a_number_given_as_text() {
     let mut s = session();
@@ -1361,6 +1377,7 @@ fn mesh_create_refuses_a_number_given_as_text() {
         ("cols", json!({"cols": "2"})),
         ("columns", json!({"columns": "2"})),
         ("highlight", json!({"appearance": "center", "highlight": "50"})),
+        ("highlight", json!({"at": [50, 40], "highlight": null})),
     ] {
         refuses_non_number(&mut s, "object.mesh.create", &p, key);
     }
@@ -1370,7 +1387,7 @@ fn mesh_create_refuses_a_number_given_as_text() {
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "still a path");
-    s.execute("object.mesh.create", &json!({"at": [50, 40], "highlight": null})).unwrap();
+    s.execute("object.mesh.create", &json!({"at": [50, 40]})).unwrap();
     assert_eq!((mesh_of(&s, a).rows, mesh_of(&s, a).cols), (2, 2));
 }
 

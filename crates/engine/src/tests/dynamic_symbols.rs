@@ -877,8 +877,6 @@ fn commands_on_the_selection_leave_a_picked_objects_instance_alone() {
             json!({"name": "a.svg", "dataBase64": vectorcraft_format::base64_encode(b"<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect width='9' height='9'/></svg>"), "replace": true}),
         ),
         ("object.intertwine.arrange", json!({"at": [80, 30]})),
-        ("transparency.editOpacityMask", json!({"id": null})),
-        ("transparency.viewOpacityMask", json!({"on": true, "id": null})),
     ] {
         let (mut t, ..) = setup();
         let (doc, undo) = (t.doc().unwrap().doc.clone(), undo_steps(&t));
@@ -1141,6 +1139,20 @@ fn gradients_and_patterns_on_a_picked_object_are_taken() {
     assert_eq!((undo_steps(&s), &s.paint.fill), (undo, &fill), "nothing changes");
 }
 
+/// A picked object takes the fill of a compound shape from one of the shape's paths.
+#[test]
+fn a_picked_object_takes_a_compound_shapes_fill_from_its_member() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    let (a, b) = (square(&mut s, 150.0), square(&mut s, 160.0));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundShape.make", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": a.0})).unwrap();
+    assert_eq!(pixel(&s, 80, 30), RED);
+}
+
 /// A stop selected on the whole instance's gradient is not selected once a part of its art is
 /// picked, so the Gradient tool does not take Delete for it, and is selected again when the whole
 /// instance is.
@@ -1175,6 +1187,10 @@ fn opacity_and_blend_on_a_picked_object_go_through_transparency_set() {
     let o = node(&s, inst).extras().symbol_overrides[0].clone();
     assert_eq!(o.opacity, Some(0.5));
     assert_eq!(o.blend, Some(vectorcraft_color::BlendMode::Multiply));
+    // A null opacity takes the override back and keeps the blend mode.
+    s.execute("transparency.set", &json!({"opacity": null})).unwrap();
+    let o = node(&s, inst).extras().symbol_overrides[0].clone();
+    assert_eq!((o.opacity, o.blend), (None, Some(vectorcraft_color::BlendMode::Multiply)));
     // A static symbol's instance refuses selectPart, so transparency.set acts on the instance whole.
     let mut t = session();
     let static_inst = pair(&mut t, "static");

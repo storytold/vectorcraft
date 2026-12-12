@@ -167,6 +167,14 @@ impl Node {
         let e = self.extras();
         matches!(self.kind, NodeKind::Image(_)) && e.colorize_overprint && e.colorize.as_deref().is_some_and(|p| !p.is_none())
     }
+
+    /// Whether this is an image colorized with a color ([`crate::NodeExtras::colorize`]) that is
+    /// opaque ([`crate::NodeExtras::colorize_opaque`]): its white pixels knock out instead of
+    /// being clear.
+    pub fn colorize_opaque(&self) -> bool {
+        let e = self.extras();
+        matches!(self.kind, NodeKind::Image(_)) && e.colorize_opaque && e.colorize.as_deref().is_some_and(|p| !p.is_none())
+    }
 }
 
 /// Whether fill or stroke row `i` of an image draws: it is visible, has a paint and an opacity
