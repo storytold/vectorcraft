@@ -2578,13 +2578,17 @@ fn a_pdf_of_its_second_artboard_is_compared_on_that_artboard() {
     let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(40.0, 20.0), "Hi", style);
     let (layer_id, id) = (pdf.layers[0].id, pdf.alloc_id());
     pdf.insert(Some(layer_id), 1, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0);
-    assert!(read, "{w:?}");
-    assert_eq!(d.artboards.len(), 2, "both artboards are kept");
-    let texts = text_of(&d.layers[0]);
-    assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Hi"], "{w:?}");
-    let [.., e, f] = texts[0].xf.as_coeffs();
-    assert!((e - 190.0).abs() < 1e-6 && (f - 20.0).abs() < 1e-6, "on the second artboard: {:?}", texts[0].xf);
+    for explicit_crop in [false, true] {
+        let layers = crate::AiLayers::decode(&private(&art));
+        let layers = if explicit_crop { layers.with_pdf_crop_box() } else { layers };
+        let (d, w, read) = crate::layered_ai_from(layers, pdf.clone(), vec![], false, false, 1.0, crate::NameEncoding::default());
+        assert!(read, "{w:?}");
+        assert_eq!(d.artboards.len(), 2, "both artboards are kept");
+        let texts = text_of(&d.layers[0]);
+        assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Hi"], "{w:?}");
+        let [.., e, f] = texts[0].xf.as_coeffs();
+        assert!((e - 190.0).abs() < 1e-6 && (f - 20.0).abs() < 1e-6, "on the second artboard: {:?}", texts[0].xf);
+    }
 }
 
 /// Two 100-point artboards, the second 50 below the first (art space, y up), as the editing data
