@@ -52,6 +52,7 @@ enum Drag {
         many: bool,
         start: Point,
         rect: Rect,
+        bounds: Rect,
         began: bool,
         copy: bool,
     },
@@ -319,6 +320,99 @@ fn keep_min_side(r: Rect, anchor: Point) -> Rect {
     (Affine::translate(anchor.to_vec2()) * Affine::scale(k) * Affine::translate(-anchor.to_vec2())).transform_rect_bbox(r)
 }
 
+fn rect_contains_inclusive(r: Rect, p: Point) -> bool {
+    p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && p.y <= r.y1
+}
+
+fn clamp_move_delta(bounds: Rect, mut d: Vec2, da: Rect) -> Vec2 {
+    let min_dx = da.x0 - bounds.x0;
+    let max_dx = da.x1 - bounds.x1;
+    let min_dy = da.y0 - bounds.y0;
+    let max_dy = da.y1 - bounds.y1;
+    if min_dx <= max_dx {
+        d.x = d.x.clamp(min_dx, max_dx);
+    }
+    if min_dy <= max_dy {
+        d.y = d.y.clamp(min_dy, max_dy);
+    }
+    d
+}
+
+fn clamp_create_point(start: Point, p: Point, da: Rect) -> Point {
+    if rect_contains_inclusive(da, start) { clamp_point_from(start, p, da) } else { p }
+}
+
+/// Clamp `cur` to `da` along the segment from `start` to `cur` so diagonal snapping keeps its
+/// angle instead of collapsing onto an edge.
+fn clamp_point_from(start: Point, cur: Point, da: Rect) -> Point {
+    let mut t = 1.0_f64;
+    let dx = cur.x - start.x;
+    let dy = cur.y - start.y;
+    if cur.x < da.x0 && dx < 0.0 {
+        t = t.min((da.x0 - start.x) / dx);
+    } else if cur.x > da.x1 && dx > 0.0 {
+        t = t.min((da.x1 - start.x) / dx);
+    }
+    if cur.y < da.y0 && dy < 0.0 {
+        t = t.min((da.y0 - start.y) / dy);
+    } else if cur.y > da.y1 && dy > 0.0 {
+        t = t.min((da.y1 - start.y) / dy);
+    }
+    let t = t.clamp(0.0, 1.0);
+    Point::new((start.x + dx * t).clamp(da.x0, da.x1), (start.y + dy * t).clamp(da.y0, da.y1))
+}
+
+/// Clamp a resized artboard rectangle `nr` to the drawing area `da` about the fixed anchor without
+/// moving the fixed edge or collapsing outside/straddling artboards to zero width or height.
+fn clamp_resize_to_drawing_area(rect: Rect, mut nr: Rect, handle: Handle, from_center: bool, proportional: bool, da: Rect) -> Rect {
+    let anchor = if from_center { rect.center() } else { handle.opposite().pos(rect) };
+    let (ax, ay) = handle.axes();
+    let check_x = ax || proportional;
+    let check_y = ay || proportional;
+
+    let mut max_sx = 1.0_f64;
+    if check_x {
+        if nr.x0 < da.x0 && anchor.x > da.x0 && (rect.x0 >= da.x0 || nr.x0 < rect.x0) {
+            max_sx = max_sx.min((anchor.x - da.x0) / (anchor.x - nr.x0));
+        }
+        if nr.x1 > da.x1 && anchor.x < da.x1 && (rect.x1 <= da.x1 || nr.x1 > rect.x1) {
+            max_sx = max_sx.min((da.x1 - anchor.x) / (nr.x1 - anchor.x));
+        }
+    }
+    let mut max_sy = 1.0_f64;
+    if check_y {
+        if nr.y0 < da.y0 && anchor.y > da.y0 && (rect.y0 >= da.y0 || nr.y0 < rect.y0) {
+            max_sy = max_sy.min((anchor.y - da.y0) / (anchor.y - nr.y0));
+        }
+        if nr.y1 > da.y1 && anchor.y < da.y1 && (rect.y1 <= da.y1 || nr.y1 > rect.y1) {
+            max_sy = max_sy.min((da.y1 - anchor.y) / (nr.y1 - anchor.y));
+        }
+    }
+
+    if proportional {
+        let min_side = nr.width().min(nr.height());
+        let min_k = if min_side > 0.0 { (MIN_SIDE / min_side).min(1.0) } else { 1.0 };
+        let k = max_sx.min(max_sy).max(min_k).min(1.0);
+        if k < 1.0 {
+            nr = (Affine::translate(anchor.to_vec2()) * Affine::scale(k) * Affine::translate(-anchor.to_vec2())).transform_rect_bbox(nr);
+        }
+    } else {
+        if max_sx < 1.0 {
+            let min_sx = if nr.width() > 0.0 { (MIN_SIDE / nr.width()).min(1.0) } else { 1.0 };
+            let sx = max_sx.max(min_sx).min(1.0);
+            nr = (Affine::translate(anchor.to_vec2()) * Affine::scale_non_uniform(sx, 1.0) * Affine::translate(-anchor.to_vec2()))
+                .transform_rect_bbox(nr);
+        }
+        if max_sy < 1.0 {
+            let min_sy = if nr.height() > 0.0 { (MIN_SIDE / nr.height()).min(1.0) } else { 1.0 };
+            let sy = max_sy.max(min_sy).min(1.0);
+            nr = (Affine::translate(anchor.to_vec2()) * Affine::scale_non_uniform(1.0, sy) * Affine::translate(-anchor.to_vec2()))
+                .transform_rect_bbox(nr);
+        }
+    }
+    nr
+}
+
 /// Where the bleed edge lies beyond a handle, along the axes the handle moves.
 fn bleed_offset(cx: &ToolContext, rect: Rect, handle: Handle) -> Vec2 {
     let d = handle.pos(cx.doc.setup.bleed_rect(rect)) - handle.pos(rect);
@@ -365,6 +459,29 @@ impl ArtboardTool {
     /// The add button under `p`, if any.
     fn edge_button_at(&self, cx: &ToolContext, p: Point) -> Option<ArtboardSide> {
         self.edge_buttons(cx).into_iter().find(|(_, at)| at.distance(p) <= cx.tol(EDGE_BUTTON_RADIUS)).map(|(side, _)| side)
+    }
+
+    /// Starts a move drag on artboard `i`, computing the union bounds of all movable selected artboards.
+    fn start_move_drag(&mut self, cx: &ToolContext, i: usize, p: Point, rect: Rect) {
+        if !self.selected(cx).contains(&i) {
+            // A plain click on an artboard that isn't selected selects just it; on a
+            // selected one, the selection stays, so the drag moves them all.
+            self.others.clear();
+            self.active = i;
+        }
+        let many = self.selected(cx).len() > 1 && self.selected(cx).contains(&i);
+        let moving = self.movable(cx, i, many);
+        let bounds = moving.iter().filter_map(|&idx| cx.doc.artboards.get(idx)).fold(rect, |acc, other| acc.union(other.rect));
+        self.drag = Some(Drag::Move { index: i, many, start: p, rect, bounds, began: false, copy: false });
+    }
+
+    /// Starts creating a new artboard when the press lands inside the document's drawing area.
+    fn start_create_drag(&mut self, cx: &ToolContext, p: Point) {
+        self.others.clear();
+        if rect_contains_inclusive(cx.doc.drawing_area(), p) {
+            let p = self.draw.press(cx, p, &[], None);
+            self.drag = Some(Drag::Create { start: p, cur: p, toggle: None });
+        }
     }
 }
 
@@ -433,22 +550,13 @@ impl Tool for ArtboardTool {
                 if let Some(i) = cx.doc.artboard_at(p)
                     && let Some(a) = cx.doc.artboards.get(i)
                 {
-                    if !self.selected(cx).contains(&i) {
-                        // A plain click on an artboard that isn't selected selects just it; on a
-                        // selected one, the selection stays, so the drag moves them all.
-                        self.others.clear();
-                        self.active = i;
-                    }
-                    let many = self.selected(cx).len() > 1 && self.selected(cx).contains(&i);
-                    self.drag = Some(Drag::Move { index: i, many, start: p, rect: a.rect, began: false, copy: false });
+                    self.start_move_drag(cx, i, p, a.rect);
                 } else {
-                    self.others.clear();
-                    let p = self.draw.press(cx, p, &[], None);
-                    self.drag = Some(Drag::Create { start: p, cur: p, toggle: None });
+                    self.start_create_drag(cx, p);
                 }
                 vec![]
             }
-            (PointerKind::Drag, Some(Drag::Move { index, many, start, rect, began, copy })) => {
+            (PointerKind::Drag, Some(Drag::Move { index, many, start, rect, bounds, began, copy })) => {
                 let mut out = vec![];
                 let label = |copy: bool| if copy { "Duplicate Artboard" } else { "Move Artboard" };
                 let moving = self.movable(cx, index, many);
@@ -464,12 +572,13 @@ impl Tool for ArtboardTool {
                     out.push(Action::Cancel);
                     out.push(Action::Begin(label(m.alt).into()));
                 }
-                self.drag = Some(Drag::Move { index, many, start, rect, began: true, copy: m.alt });
+                self.drag = Some(Drag::Move { index, many, start, rect, bounds, began: true, copy: m.alt });
                 // Shift held once the drag is under way keeps the move (or copy) to the level,
                 // upright or 45° line, as a Selection tool move does (#8580); a Shift-press draws
                 // or selects instead.
                 let d = move_delta(start, p, m.shift, cx.constrain_angle);
                 let d = if m.shift { self.snap_move_along(cx, rect, d, m.alt) } else { self.snap_move(cx, rect, d, m.alt) };
+                let d = clamp_move_delta(bounds, d, cx.doc.drawing_area());
                 self.preview = Some(rect + d);
                 let mut v = json!({ "index": index, "dx": d.x, "dy": d.y, "moveArt": self.move_art, "copy": m.alt });
                 if many {
@@ -516,6 +625,8 @@ impl Tool for ArtboardTool {
                 if proportional {
                     nr = keep_min_side(nr, if m.alt { rect.center() } else { handle.opposite().pos(rect) });
                 }
+                let da = cx.doc.drawing_area();
+                nr = clamp_resize_to_drawing_area(rect, nr, handle, m.alt, proportional, da);
                 self.preview = Some(nr);
                 let mut v = rect_json(index, nr);
                 if self.scale_art {
@@ -525,7 +636,10 @@ impl Tool for ArtboardTool {
                 out
             }
             (PointerKind::Drag, Some(Drag::Create { start, toggle, .. })) => {
-                let cur = self.draw.drag(cx, p, Some(&Leave::diagonal(start, false)));
+                let da = cx.doc.drawing_area();
+                let target = clamp_create_point(start, p, da);
+                let cur = self.draw.drag(cx, target, Some(&Leave::diagonal(start, false)));
+                let cur = clamp_create_point(start, cur, da);
                 self.drag = Some(Drag::Create { start, cur, toggle });
                 vec![]
             }
@@ -683,9 +797,11 @@ impl Tool for ArtboardTool {
         if let Some(Drag::Create { start, cur, .. }) = self.drag {
             o.extend_from_slice(self.draw.guides());
             let r = Rect::from_points(start, cur);
-            o.push(Overlay::Marquee(r));
-            if cx.measurement_labels {
-                o.push(Overlay::Measure { p: cur + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.size_label(r.width(), r.height()) });
+            if r.width() > 0.0 && r.height() > 0.0 {
+                o.push(Overlay::Marquee(r));
+                if cx.measurement_labels {
+                    o.push(Overlay::Measure { p: cur + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.size_label(r.width(), r.height()) });
+                }
             }
             return o;
         }

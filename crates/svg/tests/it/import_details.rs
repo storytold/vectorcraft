@@ -798,6 +798,22 @@ fn inkscape_pages_become_artboards() {
     assert_eq!(d.artboards.len(), 1);
 }
 
+/// Imported Inkscape pages recenter the document's drawing area on the final artboards rather
+/// than leaving it centered on the root `<svg>` placeholder size.
+#[test]
+fn inkscape_pages_recenter_drawing_area() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" width="100" height="100">
+        <sodipodi:namedview>
+            <inkscape:page x="0" y="0" width="100" height="100"/>
+            <inkscape:page x="9000" y="0" width="100" height="100"/>
+        </sodipodi:namedview>
+        <rect x="10" y="10" width="20" height="20" fill="red"/></svg>"#;
+    let d = import_with(svg, &ImportOptions::default()).unwrap().0;
+    assert_eq!(d.artboards.len(), 2);
+    assert_eq!(d.canvas_center, Some(d.artboards_center()));
+    assert!(d.artboards.iter().all(|a| d.artboard_fits_drawing_area(a.rect)), "all imported pages fit inside drawing area {:?}", d.drawing_area());
+}
+
 fn svg_doc() -> String {
     svg(r#"<rect x="10" y="10" width="20" height="20"/>"#)
 }

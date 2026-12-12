@@ -67,20 +67,21 @@ fn guides_in_rect(cx: &ToolContext, r: Rect) -> Vec<(usize, Guide)> {
         .enumerate()
         .filter(|(_, g)| cx.doc.guide_editable(g))
         .filter(|(_, g)| {
+            let (lo, hi) = cx.doc.guide_effective_span(g);
             if g.vertical {
-                r.min_x() <= g.pos && g.pos <= r.max_x() && cx.doc.guide_span(g).is_none_or(|(y0, y1)| r.max_y() >= y0 && r.min_y() <= y1)
+                r.min_x() <= g.pos && g.pos <= r.max_x() && r.max_y() >= lo && r.min_y() <= hi
             } else {
-                r.min_y() <= g.pos && g.pos <= r.max_y() && cx.doc.guide_span(g).is_none_or(|(x0, x1)| r.max_x() >= x0 && r.min_x() <= x1)
+                r.min_y() <= g.pos && g.pos <= r.max_y() && r.max_x() >= lo && r.min_x() <= hi
             }
         })
         .collect()
 }
 
 /// Does ruler guide `g`, crossed by marquee `r`, run along its line within the marquee? An artboard
-/// guide does when the marquee spans its artboard; a canvas guide runs across the whole canvas and
-/// never does.
+/// guide does when the marquee spans its artboard; a canvas guide does when the marquee spans the
+/// drawing area.
 fn guide_inside(cx: &ToolContext, r: Rect, g: &Guide) -> bool {
-    let Some((a, b)) = cx.doc.guide_span(g) else { return false };
+    let (a, b) = cx.doc.guide_effective_span(g);
     let (lo, hi) = if g.vertical { (r.min_y(), r.max_y()) } else { (r.min_x(), r.max_x()) };
     lo <= a.min(b) && a.max(b) <= hi
 }

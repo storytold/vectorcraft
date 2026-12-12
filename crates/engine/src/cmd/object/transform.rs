@@ -157,6 +157,30 @@ pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: boo
     }
 }
 
+/// Returns the subset of `ids` whose nodes currently do not fall completely outside `doc.drawing_area()`.
+pub(crate) fn on_drawing_area(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let da = doc.drawing_area();
+    let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+    ids.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| !Document::node_falls_off_rect(n, da, symbols.as_ref()))).collect()
+}
+
+/// Rejects an edit when any node that started on the drawing area (`before`) now falls completely outside it.
+pub(crate) fn ensure_stayed_on_drawing_area(doc: &Document, before: &[NodeId]) -> Result<()> {
+    if before.is_empty() {
+        return Ok(());
+    }
+    let da = doc.drawing_area();
+    let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+    for id in before {
+        if let Some(n) = doc.node(*id)
+            && Document::node_falls_off_rect(n, da, symbols.as_ref())
+        {
+            return Err(crate::EngineError::Other(crate::OFF_DRAWING_AREA_ERR.into()));
+        }
+    }
+    Ok(())
+}
+
 /// Apply `xf` to `ids` (`copy` param: duplicate first; `strokes`/`corners`: see [`scaling`];
 /// `patterns`: see [`transform_patterns`]; `objects`: see [`transforms_objects`]; `typeAreas`:
 /// see [`resize_type_area`]). Outside an
@@ -271,11 +295,27 @@ fn apply_transform_moving_guides(
             // Transforms don't move nodes in the tree, so reuse the paths found for the no-copy
             // case; copies and a settled typing session need paths from the edited document.
             let paths = if reindex { d.index_paths(targets.iter().copied()) } else { paths };
+            let da = d.drawing_area();
+            let has_symbols = objects && !d.symbols.is_empty();
+            // Capture pre-move on-area membership via `paths` (zero id lookups) before mutating nodes.
+            let mut on_area_before: Vec<NodeId> = if has_symbols {
+                let symbols = d.symbol_boxes();
+                targets
+                    .iter()
+                    .copied()
+                    .filter(|id| paths.get(id).and_then(|p| node_arc(d, p)).is_some_and(|n| !Document::node_falls_off_rect(&n, da, Some(&symbols))))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             for id in &targets {
-                if let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p))
-                    && !(objects && areas && resize_type_area(n, xf))
-                {
-                    transform_node(n, xf, sc, objects);
+                if let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) {
+                    if !has_symbols && objects && !Document::node_falls_off_rect(n, da, None) {
+                        on_area_before.push(*id);
+                    }
+                    if !(objects && areas && resize_type_area(n, xf)) {
+                        transform_node(n, xf, sc, objects);
+                    }
                 }
             }
             // Holding them makes any later change to them copy them first, which `moved_by` sees.
@@ -286,6 +326,16 @@ fn apply_transform_moving_guides(
                 // The transforms above leave every object at its place, so `paths` still holds them.
                 for p in targets.iter().filter_map(|id| paths.get(id)) {
                     super::pixelgrid::keep_compound_aligned_at(d, p, sc);
+                }
+                if !on_area_before.is_empty() {
+                    let symbols = has_symbols.then(|| d.symbol_boxes());
+                    for id in &on_area_before {
+                        if let Some(n) = paths.get(id).and_then(|p| node_arc(d, p))
+                            && Document::node_falls_off_rect(&n, da, symbols.as_ref())
+                        {
+                            return Err(crate::EngineError::Other(crate::interaction::OFF_DRAWING_AREA_ERR.into()));
+                        }
+                    }
                 }
                 // Moving all of the tile art moves the tile as far.
                 if let Some(before) = tile_art {

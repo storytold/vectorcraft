@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use craft::behavior::canvas::{CanvasView, ZoomScheme};
+use craft::behavior::canvas::{CanvasView, ZoomFloor, ZoomScheme};
 use craft::behavior::selection::Selection;
 use craft::ui::canvas::ViewRequest;
 use craft::ui::dialog::DialogId;
@@ -153,7 +153,7 @@ impl View {
     /// the zoom range; `None` when the canvas can't show it (a zoom or centre that isn't finite, a
     /// zoom of 0 or less).
     pub fn saved(v: &vectorcraft_engine::doc::SavedView) -> Option<Self> {
-        let zoom = v.zoom.clamp(0.0313, 640.0);
+        let zoom = v.zoom.clamp(0.00313, 640.0);
         v.is_usable().then(|| Self {
             zoom,
             fit_zoom: Some(zoom),
@@ -229,32 +229,48 @@ pub fn zoom_baseline(print: Option<f64>) -> f64 {
     print.map_or(1.0, |ppi| ppi / 72.0)
 }
 
-/// The zoom stops with 100% at [`zoom_baseline`]: the one scheme the status bar, the zoom
+/// Large Canvas zoom stops from 0.31% to 64000%.
+pub const LARGE_CANVAS_RUNGS: &[f64] = &[
+    0.00313, 0.00417, 0.00625, 0.00833, 0.0125, 0.01667, 0.025, 0.0313, 0.0417, 0.0625, 0.0833, 0.125, 0.1667, 0.25, 0.3333, 0.5, 0.6667, 1.0, 1.5,
+    2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 128.0, 256.0, 640.0,
+];
+
+/// Large Canvas zoom scheme: floor at 0.31% (0.00313).
+pub fn large_canvas_scheme() -> ZoomScheme {
+    let mut s = ZoomScheme::ILLUSTRATOR;
+    s.rungs = LARGE_CANVAS_RUNGS;
+    s.floor = ZoomFloor::Fixed(0.00313);
+    s
+}
+
+/// The zoom stops with 100% at [`zoom_baseline`]: the scheme the status bar, the zoom
 /// commands and the canvas step through.
-fn zoom_stops(print: Option<f64>) -> ZoomScheme {
-    ZoomScheme::ILLUSTRATOR.with_hundred(zoom_baseline(print))
+pub fn zoom_stops(print: Option<f64>, large: bool) -> ZoomScheme {
+    let scheme = if large { large_canvas_scheme() } else { ZoomScheme::ILLUSTRATOR };
+    scheme.with_hundred(zoom_baseline(print))
 }
 
 /// The zoom stops in the percent the status bar shows, lowest first.
-pub fn zoom_stop_percents() -> impl DoubleEndedIterator<Item = f64> {
-    zoom_stops(None).rungs.iter().map(|rung| rung * 100.0)
+pub fn zoom_stop_percents(large: bool) -> impl DoubleEndedIterator<Item = f64> {
+    zoom_stops(None, large).rungs.iter().map(|rung| rung * 100.0)
 }
 
 /// The zoom `z` as the status bar shows it, in percent of [`zoom_baseline`].
 pub fn zoom_display_percent(z: f64, print: Option<f64>) -> f64 {
-    zoom_stops(print).percent(z)
+    zoom_stops(print, false).percent(z)
 }
 
 /// The zoom the status bar's `pct` stands for.
 pub fn zoom_from_display_percent(pct: f64, print: Option<f64>) -> f64 {
-    zoom_stops(print).device(pct)
+    zoom_stops(print, false).device(pct)
 }
 
 /// The zoom stop after `z`, up or down, within the zoom range. The range has a fixed floor, so
 /// the document's size does not enter. The stops count from [`zoom_baseline`]`(print)`; past the
 /// last stop in that direction, the zoom stays where it is.
-pub fn next_zoom(z: f64, up: bool, print: Option<f64>) -> f64 {
-    let stop = zoom_stops(print).step(z, if up { 1 } else { -1 }, craft_geom::Size::ZERO).clamp(0.0313, 640.0);
+pub fn next_zoom(z: f64, up: bool, print: Option<f64>, large: bool) -> f64 {
+    let min = if large { 0.00313 } else { 0.0313 };
+    let stop = zoom_stops(print, large).step(z, if up { 1 } else { -1 }, craft_geom::Size::ZERO).clamp(min, 640.0);
     if up { stop.max(z) } else { stop.min(z) }
 }
 
@@ -1748,8 +1764,8 @@ mod tests {
             let baseline = zoom_baseline(display_print_size);
             assert!((zoom_display_percent(baseline, display_print_size) - 100.0).abs() < 1e-9, "{display_print_size:?}");
             assert!((zoom_from_display_percent(100.0, display_print_size) - baseline).abs() < 1e-9, "{display_print_size:?}");
-            let up = next_zoom(baseline, true, display_print_size);
-            let down = next_zoom(baseline, false, display_print_size);
+            let up = next_zoom(baseline, true, display_print_size, false);
+            let down = next_zoom(baseline, false, display_print_size, false);
             assert!(up > baseline && down < baseline, "{display_print_size:?}: {down} < {baseline} < {up}");
             assert!(zoom_display_percent(up, display_print_size) > 100.0, "{display_print_size:?}");
         }
@@ -1772,11 +1788,20 @@ mod tests {
         assert_eq!(print_ppi(true, Some(1600.0)), Some(1600.0), "and one at a scale below 1 many");
         assert_eq!(zoom_label(zoom_from_display_percent(100.0, dense), dense), "100%");
         let thin = print_ppi(true, Some(40.0));
-        assert!(next_zoom(0.0313, false, thin) >= 0.0313, "the last stop down stays in the zoom range");
-        assert!(next_zoom(600.0, true, print_ppi(true, Some(900.0))) <= 640.0, "and the last stop up");
+        assert!(next_zoom(0.0313, false, thin, false) >= 0.0313, "the last stop down stays in the zoom range");
+        assert!(next_zoom(600.0, true, print_ppi(true, Some(900.0)), false) <= 640.0, "and the last stop up");
         let reference = print_ppi(true, None);
-        assert!(next_zoom(0.0313, false, reference) <= 0.0313, "past the last stop, zooming out does not zoom in");
-        assert!(next_zoom(640.0, true, thin) >= 640.0, "nor zooming in out");
+        assert!(next_zoom(0.0313, false, reference, false) <= 0.0313, "past the last stop, zooming out does not zoom in");
+        assert!(next_zoom(640.0, true, thin, false) >= 640.0, "nor zooming in out");
+    }
+
+    #[test]
+    fn large_canvas_zoom_allows_stepping_down_to_0_31_percent() {
+        assert_eq!(next_zoom(0.0313, false, None, true), 0.025);
+        assert_eq!(next_zoom(0.025, false, None, true), 0.01667);
+        assert_eq!(next_zoom(0.00417, false, None, true), 0.00313);
+        assert_eq!(next_zoom(0.00313, false, None, true), 0.00313);
+        assert_eq!(next_zoom(0.00313, true, None, true), 0.00417);
     }
 
     #[test]

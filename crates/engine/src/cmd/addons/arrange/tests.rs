@@ -1269,7 +1269,7 @@ fn match_size_refuses_dimensions_a_fixed_rotated_copy_cannot_reach_together() {
 #[test]
 fn match_size_takes_a_huge_object_down_to_a_point() {
     let mut s = session();
-    let target = rect(&mut s, 0.0, 0.0, 20000.0, 20000.0);
+    let target = rect(&mut s, -10000.0, -10000.0, 20000.0, 20000.0);
     let source = rect(&mut s, 100.0, 0.0, 1.0, 1.0);
     select(&mut s, &[target, source]);
     s.execute("select.key", &json!({"id": source.0})).unwrap();

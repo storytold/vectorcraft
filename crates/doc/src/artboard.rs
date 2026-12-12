@@ -126,7 +126,8 @@ impl super::Document {
     pub fn room_beside_artboard(&self, i: usize, side: ArtboardSide) -> Option<Rect> {
         let src = self.artboards.get(i)?.rect;
         let r = src + side.offset(src);
-        let in_canvas = [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD);
+        let in_canvas = [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD)
+            && (!self.artboard_fits_drawing_area(src) || self.artboard_fits_drawing_area(r));
         let clear = self.artboards.iter().all(|a| !(r.x0 < a.rect.x1 && a.rect.x0 < r.x1 && r.y0 < a.rect.y1 && a.rect.y0 < r.y1));
         (in_canvas && clear).then_some(r)
     }

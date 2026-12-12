@@ -16,7 +16,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Scaling};
 use vectorcraft_render::effects;
 
 use super::super::super::edit::selected_roots_to_transform;
-use super::super::super::object::{keep_compound_aligned, transform_node, transform_patterns};
+use super::super::super::object::{ensure_stayed_on_drawing_area, keep_compound_aligned, on_drawing_area, transform_node, transform_patterns};
 use super::super::super::pathops::length_given;
 use super::super::super::{CommandSpec, bad, check_switches, cmd, has_selection, switch_or};
 use crate::{Result, Session};
@@ -386,7 +386,9 @@ fn nest(s: &mut Session, p: &Value) -> Result<Value> {
     if moves.iter().all(|(_, xf, dv)| xf.is_none() && dv.x.abs() <= EPS && dv.y.abs() <= EPS) {
         return Ok(result);
     }
+    let move_ids: Vec<NodeId> = moves.iter().map(|(id, _, _)| *id).collect();
     s.edit("Nest Shapes", |d, _| {
+        let on_area_before = on_drawing_area(d, &move_ids);
         for (id, xf, dv) in &moves {
             // The turn is the one the object was measured with in the copy, and the shift after it
             // is whole points for an object on the pixel grid.
@@ -397,6 +399,7 @@ fn nest(s: &mut Session, p: &Value) -> Result<Value> {
                 keep_compound_aligned(d, *id, sc);
             }
         }
+        ensure_stayed_on_drawing_area(d, &on_area_before)?;
         Ok(())
     })?;
     Ok(result)

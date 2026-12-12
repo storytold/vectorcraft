@@ -1,5 +1,11 @@
 use super::{Affine, Arc, Document, NodeId, Selection, Value};
 
+/// Error returned when a transformation would move an on-canvas object completely outside the drawing area.
+pub const OFF_DRAWING_AREA_ERR: &str = "Objects cannot be moved completely outside the drawing area";
+
+/// Error returned when an artboard edit would move an on-canvas artboard outside the drawing area.
+pub const ARTBOARD_OFF_DRAWING_AREA_ERR: &str = "Artboards cannot be moved outside the drawing area; the result would exceed the canvas";
+
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
 pub struct Interaction {
@@ -78,6 +84,10 @@ pub struct Interaction {
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
     /// The gradient stop the previews show as selected ([`crate::Session::preview_stop`]), until the interaction ends.
     pub(crate) shown_stop: Option<crate::cmd::gradient::ShownStop>,
+    /// A preview rejected with an error (e.g. moving off the drawing area): committing the
+    /// interaction fails with the same error so the user is alerted, instead of silently dropping
+    /// the drag.
+    pub rejected: Option<String>,
 }
 
 impl Interaction {

@@ -177,7 +177,7 @@ pub use graphic_style::{DEFAULT_GRAPHIC_STYLE, GraphicStyle};
 pub use guides::{GridPrefs, Guide, RulerMode};
 #[cfg(test)]
 use limits::MAX_NEXT_ID;
-pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
+pub use limits::{DRAWING_AREA_HALF, DRAWING_AREA_SIDE, DocError, FORMAT_VERSION, LARGE_CANVAS_HALF, LARGE_CANVAS_SIDE, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
 pub use stored_art::{StoredPlace, StoredRoot};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
@@ -206,6 +206,10 @@ pub struct Document {
     pub artboard_ruler_origins: BTreeMap<u32, Vec2>,
     #[serde(default)]
     pub color_mode: ColorMode,
+    /// Center of the document's drawing area (canvas).
+    /// Fixed at document creation time so moving or resizing artboards does not move the canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_center: Option<Point>,
     pub artboards: Vec<Artboard>,
     /// Top-level layers, bottom first.
     pub layers: Vec<Arc<Node>>,
@@ -327,6 +331,11 @@ pub struct Document {
     /// params), so the dialog reopens on them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub export_settings: serde_json::Map<String, serde_json::Value>,
+    /// Whether this document was created or imported in Large Canvas mode (10x canvas scale,
+    /// 163,830 pt Drawing Area). When false, a document with artboards > 16,383 pt still qualifies
+    /// via [`Document::is_large_canvas`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub large_canvas: bool,
     /// Top-level keys this version doesn't know (written by a newer one), kept so saving doesn't
     /// lose them. Separate from [`Document::unknown`], which holds foreign data by design.
     #[serde(flatten)]

@@ -2072,6 +2072,9 @@ impl Session {
                             Err(e) => {
                                 log::warn!("preview {cmd}: {e}");
                                 self.cancel_interaction()?;
+                                if e.to_string() == crate::interaction::OFF_DRAWING_AREA_ERR {
+                                    return Err(e);
+                                }
                                 continue;
                             }
                         }

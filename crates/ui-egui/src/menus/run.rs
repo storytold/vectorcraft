@@ -15,11 +15,12 @@ use crate::i18n::LangExt as _;
 /// Selection), eased from the view before. The keyboard's own path: it does not wait for a tool edit to finish.
 pub(crate) fn zoom_view(app: &mut VectorcraftApp, up: bool, ease: bool) -> Result<Value, String> {
     let print = app.print_ppi();
+    let large = app.session.active().is_some_and(|d| d.doc.is_large_canvas());
     let focus = if app.session.prefs.zoom_to_selection { app.selection_box().map(|b| b.center()) } else { None };
     let before = app.view().copied();
     let result = match app.view_mut() {
         Some(v) => {
-            v.zoom = next_zoom(v.zoom, up, print);
+            v.zoom = next_zoom(v.zoom, up, print, large);
             v.fit_zoom = None;
             if let Some(c) = focus {
                 v.center = c;
@@ -503,6 +504,9 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.zoomIn" | "view.zoomOut" => zoom_view(app, id == "view.zoomIn", false),
         "view.setZoom" => {
             let print = app.print_ppi();
+            let large = app.session.active().is_some_and(|d| d.doc.is_large_canvas());
+            let (min_zoom, max_zoom) =
+                if large { vectorcraft_engine::WindowView::LARGE_CANVAS_ZOOM_RANGE } else { vectorcraft_engine::WindowView::ZOOM_RANGE };
             let (zoom, center) = match opt_number(p, "zoom").and_then(|z| Ok((z, opt_point(p, "center")?))) {
                 Ok(given) => given,
                 Err(e) => return Some(Err(e)),
@@ -510,7 +514,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             let z = crate::state::zoom_from_display_percent(zoom.unwrap_or(100.0), print);
             match app.view_mut() {
                 Some(v) => {
-                    v.zoom = z.clamp(0.0313, 640.0);
+                    v.zoom = z.clamp(min_zoom, max_zoom);
                     // A percentage, not a fit: the first reading of the display keeps it.
                     v.fit_zoom = None;
                     v.fitted = true;

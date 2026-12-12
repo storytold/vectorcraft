@@ -422,10 +422,33 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &sel.whole())?, ..Scaling::default() };
     let interpolate = interpolates_handles(s, p, C)?;
     let apply = |doc: &mut Document, live: &mut Selection| -> Result<()> {
+        let da = doc.drawing_area();
+        let bent_on_area: Vec<NodeId> = if bends.is_empty() {
+            Vec::new()
+        } else {
+            let symbols = doc.symbol_boxes();
+            let mut seen = BTreeSet::new();
+            bends
+                .iter()
+                .map(|&(id, _, _)| compound_or_self(doc, id))
+                .filter(|top| seen.insert(*top))
+                .filter(|top| doc.node(*top).is_some_and(|n| !Document::node_falls_off_rect(n, da, Some(&symbols))))
+                .collect()
+        };
         transform_selected(doc, &sel, live, &plain, craft_geom::Affine::translate(d), sc, interpolate)?;
         for &(id, si, seg) in &bends {
             if let Some(sp) = path_mut(doc, id)?.subpaths.get_mut(si) {
                 sp.nudge_segment(seg, d);
+            }
+        }
+        if !bent_on_area.is_empty() {
+            let symbols = doc.symbol_boxes();
+            for top in &bent_on_area {
+                if let Some(n) = doc.node(*top)
+                    && Document::node_falls_off_rect(n, da, Some(&symbols))
+                {
+                    return Err(crate::EngineError::Other(crate::interaction::OFF_DRAWING_AREA_ERR.into()));
+                }
             }
         }
         Ok(())
@@ -513,6 +536,11 @@ fn transform_selected(
     interpolate: bool,
 ) -> Result<()> {
     let ids = super::edit::outermost(doc, sel.objects.clone());
+    let da = doc.drawing_area();
+    let on_area_before: BTreeSet<NodeId> = {
+        let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+        ids.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| !Document::node_falls_off_rect(n, da, symbols.as_ref()))).collect()
+    };
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let delta = craft_geom::Vec2::new(c[4], c[5]);
@@ -558,6 +586,16 @@ fn transform_selected(
     if is_translation && (delta.x != 0.0 || delta.y != 0.0) {
         for &i in &sel.guides {
             doc.edit_ruler_guide(i, |g| *g = g.moved(delta));
+        }
+    }
+    if !on_area_before.is_empty() {
+        let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+        for id in &on_area_before {
+            if let Some(n) = doc.node(*id)
+                && Document::node_falls_off_rect(n, da, symbols.as_ref())
+            {
+                return Err(crate::EngineError::Other(crate::interaction::OFF_DRAWING_AREA_ERR.into()));
+            }
         }
     }
     Ok(())

@@ -4183,7 +4183,8 @@ fn view_actual_size_follows_display_print_size() {
         app.run("view.actualSize", json!({})).unwrap();
         frame(app, &ctx, vec![]);
         let view = app.canvas_view().unwrap();
-        let scheme = crate::app::view::zoom_scheme(app.print_ppi(), ctx.pixels_per_point() / ctx.zoom_factor());
+        let is_large = app.session.active().is_some_and(|d| d.doc.is_large_canvas());
+        let scheme = crate::app::view::zoom_scheme(app.print_ppi(), ctx.pixels_per_point() / ctx.zoom_factor(), is_large);
         (view.zoom, scheme.percent(craft::behavior::canvas::zoom::device(&view, ctx.pixels_per_point())))
     };
     let (off, off_percent) = actual(&mut app);
@@ -4283,7 +4284,8 @@ fn space_types_a_space_while_editing_text_and_does_not_pan() {
     assert_ne!(shown(&mut app), editing, "Cmd+Space shows the magnifier");
     typing_frame(&mut app, &ctx, vec![button(at, true, Modifiers::COMMAND)]);
     typing_frame(&mut app, &ctx, vec![button(at, false, Modifiers::COMMAND)]);
-    assert_eq!(app.view().unwrap().zoom, crate::state::next_zoom(before.zoom, true, app.print_ppi()), "Cmd+Space click zooms in");
+    let is_large = app.session.active().is_some_and(|d| d.doc.is_large_canvas());
+    assert_eq!(app.view().unwrap().zoom, crate::state::next_zoom(before.zoom, true, app.print_ppi(), is_large), "Cmd+Space click zooms in");
     typing_frame(&mut app, &ctx, vec![space(false, Modifiers::COMMAND), Event::ModifiersChanged(Modifiers::NONE)]);
     assert_eq!(plain(&app, id), "a ", "the text is as typed");
 }
@@ -8391,7 +8393,7 @@ fn the_canvas_measures_the_document_once_per_revision() {
     }
     assert_eq!(measures() - before, 1, "an edit measures once");
     let win = crate::doc_windows::current(&app).unwrap();
-    let scheme = crate::app::view::zoom_scheme(None, 1.0);
+    let scheme = crate::app::view::zoom_scheme(None, 1.0, false);
     let size = super::view_target(&mut app, win, &scheme).document;
     assert!(size.width >= 510.0 && size.height >= 410.0, "the new rectangle is in the size: {size:?}");
 
@@ -8766,4 +8768,137 @@ fn a_ui_thread_frame_that_left_stacks_for_later_renders_again() {
     frame(&mut app, 1.0 + STILL_SECS + 0.2);
     super::raster::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
     assert_eq!(app.canvas.renderer.stats.stacks_deferred, 0, "still: the frame rendered whole made the stack");
+}
+
+#[test]
+fn fit_all_bounds_to_drawing_area_and_does_not_strand_in_void() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+
+    // 1. Normal fitAll fits the 800x600 artboard:
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let v = app.canvas_view().unwrap();
+    assert_eq!(v.center, Point::new(400.0, 300.0));
+    assert!(v.zoom > 0.5, "zoom was {}", v.zoom);
+
+    // 2. Off-artboard art within the drawing area (e.g. at x=2000) is included:
+    app.session.execute("shape.rectangle", &json!({"x": 2000.0, "y": 0.0, "width": 100.0, "height": 100.0})).unwrap();
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let v_near = app.canvas_view().unwrap();
+    assert!(v_near.center.x > 500.0, "center moved to include off-artboard art: {:?}", v_near.center);
+
+    // 2b. Off-area art that can still fit in the window at minimum zoom (e.g. x=9000, past da.x1=8591.5) is included:
+    app.session.execute("shape.rectangle", &json!({"x": 9000.0, "y": 0.0, "width": 100.0, "height": 100.0})).unwrap();
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let v_off_fit = app.canvas_view().unwrap();
+    assert!(v_off_fit.visible().x1 >= 9100.0, "fitAll must include off-area art at x=9000 when it fits: {:?}", v_off_fit.visible());
+    assert!(v_off_fit.visible().x0 <= 0.0, "fitAll must still show the artboard at x=0: {:?}", v_off_fit.visible());
+
+    // 3. An object placed far away (e.g. 1.4 million pt):
+    // Previously this would expand fitAll to 1.4M pt and clamp zoom to 0.0313 at center 700k pt (blank canvas).
+    app.session.execute("shape.rectangle", &json!({"x": 1_400_000.0, "y": 0.0, "width": 100.0, "height": 100.0})).unwrap();
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let v2 = app.canvas_view().unwrap();
+    let da = app.session.active().unwrap().doc.drawing_area();
+    assert!(da.contains(v2.center), "center {:?} must be within drawing area {:?}", v2.center, da);
+    assert!(v2.zoom > 0.05, "zoom was {}, not collapsed to min zoom", v2.zoom);
+
+    // 4. An object partially inside the drawing area and extending beyond its edge:
+    // Fit All must include the entire object (not clip it to the drawing area edge).
+    let partial_x0 = da.x1 - 500.0;
+    let partial_w = 2500.0;
+    let partial_x1 = partial_x0 + partial_w;
+    app.session.execute("shape.rectangle", &json!({"x": partial_x0, "y": 0.0, "width": partial_w, "height": 500.0})).unwrap();
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let v3 = app.canvas_view().unwrap();
+    let vis = v3.visible();
+    assert!(vis.x1 >= partial_x1, "visible right {} must show the full partially-outside object up to {}", vis.x1, partial_x1);
+    assert!(v3.center.x > da.x1 / 2.0, "center {:?} must reflect the full object extent past da.x1", v3.center);
+}
+
+#[test]
+fn large_canvas_zoom_floor_and_artboard_limits() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.prefs.display_print_size = false;
+
+    // 1. Standard document zoom floor is 3.13%:
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+    app.run("view.setZoom", json!({"zoom": 0.1})).unwrap();
+    let z_std = app.view().unwrap().zoom;
+    let pct_std = crate::state::zoom_display_percent(z_std, app.print_ppi());
+    assert!((pct_std - 3.13).abs() < 0.01, "standard document clamps to 3.13%: {pct_std}%");
+
+    // 2. Large canvas document zoom floor is 0.31% (0.00313):
+    app.run("file.new", json!({"width": 30_000, "height": 20_000})).unwrap();
+    assert!(app.session.active().unwrap().doc.is_large_canvas());
+    app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+    app.run("view.setZoom", json!({"zoom": 0.31})).unwrap();
+    let z_large = app.view().unwrap().zoom;
+    let pct_large = crate::state::zoom_display_percent(z_large, app.print_ppi());
+    assert!((pct_large - 0.31).abs() < 0.01, "large canvas sets zoom to 0.31%: {pct_large}%");
+
+    // Even smaller zoom clamps to floor (0.31%):
+    app.run("view.setZoom", json!({"zoom": 0.05})).unwrap();
+    let z_min = app.view().unwrap().zoom;
+    let pct_min = crate::state::zoom_display_percent(z_min, app.print_ppi());
+    assert!((pct_min - 0.31).abs() < 0.01, "large canvas clamps to floor 0.31%: {pct_min}%");
+
+    // Zoom In steps up to next rung (0.42%):
+    app.run("view.zoomIn", json!({})).unwrap();
+    let z_step_up = app.view().unwrap().zoom;
+    let pct_up = crate::state::zoom_display_percent(z_step_up, app.print_ppi());
+    assert!((pct_up - 0.42).abs() < 0.01, "zoom in steps to next rung 0.42%: {pct_up}%");
+
+    // Zoom Out steps back down (0.31%):
+    app.run("view.zoomOut", json!({})).unwrap();
+    let z_step_down = app.view().unwrap().zoom;
+    let pct_down = crate::state::zoom_display_percent(z_step_down, app.print_ppi());
+    assert!((pct_down - 0.31).abs() < 0.01, "zoom out steps down to 0.31%: {pct_down}%");
+}
+
+#[test]
+fn fit_on_screen_respects_queue_order_and_unconsumed_fallback() {
+    use craft::ui::canvas::{ViewCommands, ViewRequest, ViewTarget};
+    let scheme = crate::app::view::zoom_scheme(None, 1.0, false);
+    let mut cv = craft::behavior::CanvasView::new(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), Point::new(0.0, 0.0), 1.0);
+    let target = ViewTarget::new(craft_geom::Size::new(2000.0, 1000.0)).artboard(craft_geom::Rect::new(0.0, 0.0, 400.0, 300.0));
+    let layers = || None;
+
+    // 1. [FitArtboard, FitOnScreen]: FitArtboard runs first, then FitOnScreen runs last and wins.
+    let mut queued = vec![ViewRequest::Command(ViewCommands::FitArtboard), ViewRequest::Command(ViewCommands::FitOnScreen)];
+    let mut seen_center_before_fit_all = None;
+    let (handled, ease) = apply_queued_fit_on_screen(&mut queued, &mut cv, &target, &layers, 1.0, &scheme, |cv| {
+        seen_center_before_fit_all = Some(cv.center);
+        cv.center = Point::new(1000.0, 500.0);
+        true
+    });
+    assert!(handled && ease);
+    assert!(queued.is_empty(), "both earlier FitArtboard and handled FitOnScreen are consumed");
+    assert_eq!(seen_center_before_fit_all, Some(Point::new(200.0, 150.0)), "FitArtboard ran before FitOnScreen");
+    assert_eq!(cv.center, Point::new(1000.0, 500.0), "later FitOnScreen won over earlier FitArtboard");
+
+    // 2. [FitOnScreen, FitArtboard]: FitOnScreen runs first; FitArtboard stays queued after it.
+    let mut queued = vec![ViewRequest::Command(ViewCommands::FitOnScreen), ViewRequest::Command(ViewCommands::FitArtboard)];
+    let (handled, ease) = apply_queued_fit_on_screen(&mut queued, &mut cv, &target, &layers, 1.0, &scheme, |cv| {
+        cv.center = Point::new(1000.0, 500.0);
+        true
+    });
+    assert!(handled && ease);
+    assert_eq!(queued, vec![ViewRequest::Command(ViewCommands::FitArtboard)], "later FitArtboard stays queued to run after FitOnScreen");
+
+    // 3. When fit_all returns false, FitOnScreen is NOT consumed.
+    let mut queued = vec![ViewRequest::Command(ViewCommands::FitOnScreen)];
+    let (handled, ease) = apply_queued_fit_on_screen(&mut queued, &mut cv, &target, &layers, 1.0, &scheme, |_| false);
+    assert!(!handled && !ease);
+    assert_eq!(queued, vec![ViewRequest::Command(ViewCommands::FitOnScreen)], "unhandled FitOnScreen stays in the queue");
 }

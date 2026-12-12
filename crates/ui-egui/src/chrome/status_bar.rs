@@ -47,6 +47,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let ui_name = crate::i18n::tr_ctx(lang, "diagnostics", "ui");
     let busy = busy_labels(app);
     let shown_zoom = view.map(|v| crate::state::zoom_display_percent(v.zoom, print));
+    let is_large = st.is_some_and(|d| d.doc.is_large_canvas());
 
     let (mut show_pick, mut stop) = (None, false);
     let mut snapping = None;
@@ -90,8 +91,17 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     // PLAN: assumed VectorcraftApp::canvas_view() -> Option<CanvasView> (cv.S4) and the label msgid "Status Bar".
     Bar::new(tl!("Status Bar"), BarKind::Status).trailing(readouts).show(ui, |ui, _| {
-        let zoom =
-            ZoomControls { zoom: canvas_zoom, document, scaling, print, shown_zoom, has_view: view.is_some(), lang, picked: Outbox::new(&mut picks) };
+        let zoom = ZoomControls {
+            zoom: canvas_zoom,
+            document,
+            scaling,
+            print,
+            shown_zoom,
+            is_large,
+            has_view: view.is_some(),
+            lang,
+            picked: Outbox::new(&mut picks),
+        };
         let _ = MemoView::new("status-bar-zoom", zoom, show_zoom).show(ui);
         let rotation = Rotation { has_view: view.is_some(), turned, degrees, lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-rotation", rotation, show_rotation).show(ui);
@@ -194,6 +204,8 @@ struct ZoomControls<'a> {
     print: Option<f64>,
     /// The view's zoom percentage, which the Zoom Presets menu checks.
     shown_zoom: Option<f64>,
+    /// Whether the active document is Large Canvas.
+    is_large: bool,
     /// Whether the active document has a view to zoom.
     has_view: bool,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
@@ -222,7 +234,7 @@ fn show_zoom(p: &mut ZoomControls<'_>, ui: &mut Ui) {
             p.picked.send(NavigationPick::InvalidZoom(invalid.message(&Env::of(ui))));
         }
     }
-    let presets = zoom_presets(p.shown_zoom, p.print);
+    let presets = zoom_presets(p.shown_zoom, p.print, p.is_large);
     let open_presets = IconButton::new(IconId::new("chevron_down")).label(tl!("Zoom Presets")).enabled(p.has_view).show(ui);
     if let Some(preset) = Menu::new(tl!("Zoom Presets")).values().opened_by(open_presets.response(), Trigger::Press).pick(ui, &presets).picked {
         p.picked.send(NavigationPick::Preset(preset));
@@ -544,13 +556,17 @@ mod tests {
 
     #[test]
     fn the_zoom_presets_list_the_stops_from_the_highest_and_check_the_shown_zoom() {
-        let presets = zoom_presets(Some(200.0), None);
+        let presets = zoom_presets(Some(200.0), None, false);
         let labels: Vec<String> = presets.iter().filter(|e| e.is_item()).map(|e| e.label().as_str().to_owned()).collect();
         assert_eq!(labels.first().map(String::as_str), Some("64000%"));
         assert_eq!(labels.iter().rev().take(3).rev().map(String::as_str).collect::<Vec<_>>(), ["3.13%", "Fit on Screen", "Fit All"]);
         let checked: Vec<_> = presets.iter().filter(|e| e.is_checked()).filter_map(|e| e.value().copied()).collect();
         assert_eq!(checked, [ZoomPreset::Percent(200.0)]);
-        assert!(zoom_presets(None, None).iter().all(|e| !e.is_checked()), "without a view no stop is checked");
+        assert!(zoom_presets(None, None, false).iter().all(|e| !e.is_checked()), "without a view no stop is checked");
+
+        let large_presets = zoom_presets(None, None, true);
+        let large_labels: Vec<String> = large_presets.iter().filter(|e| e.is_item()).map(|e| e.label().as_str().to_owned()).collect();
+        assert_eq!(large_labels.iter().rev().take(3).rev().map(String::as_str).collect::<Vec<_>>(), ["0.31%", "Fit on Screen", "Fit All"]);
     }
 
     /// With Display Print Size on, 100% is more or less than one screen point per document point, so the stops at
@@ -558,7 +574,7 @@ mod tests {
     #[test]
     fn the_zoom_presets_leave_out_stops_outside_the_zoom_range_at_print_size() {
         let percents = |print: Option<f64>| -> Vec<f64> {
-            zoom_presets(None, print)
+            zoom_presets(None, print, false)
                 .iter()
                 .filter_map(|e| match e.value() {
                     Some(ZoomPreset::Percent(pct)) => Some(*pct),
@@ -566,7 +582,7 @@ mod tests {
                 })
                 .collect()
         };
-        let stops: Vec<f64> = crate::state::zoom_stop_percents().collect();
+        let stops: Vec<f64> = crate::state::zoom_stop_percents(false).collect();
         let n = stops.len();
         assert_eq!(percents(None).len(), n, "at 1:1 every stop is in range");
         let dense = crate::state::print_ppi(true, Some(96.0));
@@ -686,13 +702,13 @@ enum ZoomPreset {
 /// The Zoom Presets menu: the zoom stops from the highest, the one at the `shown` percent checked, then Fit on Screen
 /// and Fit All. A stop whose zoom falls outside the view's zoom range ([`WindowView::ZOOM_RANGE`]) at the `print`
 /// setting is left out, since `view.setZoom` would set the nearest end of the range instead.
-fn zoom_presets(shown: Option<f64>, print: Option<f64>) -> Vec<Entry<ZoomPreset>> {
-    let (min, max) = WindowView::ZOOM_RANGE;
+fn zoom_presets(shown: Option<f64>, print: Option<f64>, large: bool) -> Vec<Entry<ZoomPreset>> {
+    let (min, max) = if large { WindowView::LARGE_CANVAS_ZOOM_RANGE } else { WindowView::ZOOM_RANGE };
     let reachable = |pct: &f64| {
         let zoom = crate::state::zoom_from_display_percent(*pct, print);
         zoom >= min * (1.0 - 1e-9) && zoom <= max * (1.0 + 1e-9)
     };
-    let stops = crate::state::zoom_stop_percents();
+    let stops = crate::state::zoom_stop_percents(large);
     let mut entries: Vec<Entry<ZoomPreset>> = stops
         .rev()
         .filter(reachable)

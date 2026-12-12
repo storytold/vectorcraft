@@ -547,7 +547,8 @@ impl VectorcraftApp {
         let native_ppp = self.ui_ctx.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point() / ctx.zoom_factor());
         // The canvas steps through the zoom stops of the current window's display.
         // The runtime mirrors the interface, egui's own widgets included, when the root runs right to left.
-        let root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
+        let is_large = self.session.active().is_some_and(|d| d.doc.is_large_canvas());
+        let root = root_env_for(&self.session.prefs, native_ppp, self.print_ppi(), is_large).direction(self.ui_direction());
         FrameInput::new(root).commands(menus::model::command_input(self)).host(self.host.clone())
     }
 
@@ -976,7 +977,13 @@ pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n
 /// over the display's `native_ppp`), Show Tool Tips, the zoom stops (100% at `print` screen points
 /// to an inch, [`crate::state::print_ppi`]) and which drags scrub a value (Scrub Numeric Fields: the
 /// side label only, or nothing).
+#[cfg(test)]
 pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>) -> RootEnv {
+    root_env_for(prefs, native_ppp, print, false)
+}
+
+/// [`root_env`] with the active document's Large Canvas mode (`large`).
+pub(crate) fn root_env_for(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>, large: bool) -> RootEnv {
     let (theme, mode, accent) = theme::root_theme(prefs);
     let scaling = applied_ui_scaling(prefs.ui_scaling);
     let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).scale(Scale::new(scaling)).tooltips(prefs.show_tool_tips);
@@ -986,7 +993,7 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // white over the artwork in either interface theme.
     root.values.set(DrawingCursorLook::Monochrome);
     root.sizes = theme::app_sizes();
-    root.values.set(view::zoom_scheme(print, native_ppp));
+    root.values.set(view::zoom_scheme(print, native_ppp, large));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
     // Number fields as production drew them: the value and its unit one run at the start ("720 pt"), percentages
     // whole and lengths to a thousandth of a point (357.114 pt).

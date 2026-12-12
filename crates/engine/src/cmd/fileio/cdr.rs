@@ -238,6 +238,7 @@ impl shapes::Builder {
                 guide_label: None,
             })
             .collect();
+        doc.recenter_canvas();
         self.doc = doc;
         self.name_spots();
         // Bottom to top: the master page's layers, then the pages' in the order first seen.

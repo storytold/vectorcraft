@@ -39,7 +39,7 @@ pub(super) fn shown(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, t: 
         .filter_map(|g| {
             let id = g.id?;
             let mut guide = Guide::new(GuideKey::new(id.0), if g.vertical { Axis::Y } else { Axis::X }, g.pos);
-            guide.span = doc.guide_span(g);
+            guide.span = Some(doc.guide_effective_span(g));
             guide.color = Some(g.artboard.and_then(|a| labels.get(&a)).map_or(color, |&c| rgb(c)));
             guide.line = line;
             guide.locked = !doc.guide_editable(g);

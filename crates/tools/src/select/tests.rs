@@ -2219,6 +2219,13 @@ fn marquee_selects_only_guide() {
         a,
         vec![Action::Exec("select.set".into(), json!({"ids": []})), Action::Exec("guide.select".into(), json!({"indexes": [0], "toggle": true})),]
     );
+    // Past the drawing area edge, a marquee over the guide's extended line does not select it.
+    let da = d.drawing_area();
+    let mut t2 = SelectionTool::default();
+    t2.pointer(&cx, &ev(PointerKind::Down, 10.0, da.y1 + 50.0));
+    t2.pointer(&cx, &ev(PointerKind::Drag, 30.0, da.y1 + 100.0));
+    let outside = t2.pointer(&cx, &ev(PointerKind::Up, 30.0, da.y1 + 100.0));
+    assert_eq!(outside, vec![Action::Exec("select.set".into(), json!({"ids": []}))]);
 }
 
 #[test]

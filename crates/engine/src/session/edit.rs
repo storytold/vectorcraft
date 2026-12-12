@@ -715,6 +715,7 @@ impl Session {
             keep_on_switch: false,
             gradient_marks,
             shown_stop: None,
+            rejected: None,
         });
         Ok(())
     }
@@ -842,7 +843,15 @@ impl Session {
             it.used_defaults_only |= ran_defaults_only;
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
-            it.preview = r.is_ok().then(|| (cmd.to_string(), params));
+            // If it was rejected for leaving the drawing area, record the error so committing the
+            // drag alerts the user instead of silently dropping it.
+            if r.is_ok() {
+                it.preview = Some((cmd.to_string(), params));
+                it.rejected = None;
+            } else {
+                it.preview = None;
+                it.rejected = r.as_ref().err().map(|e| e.to_string()).filter(|m| m == crate::interaction::OFF_DRAWING_AREA_ERR);
+            }
             it.last_preview_paint = after_paint;
             // After a failed preview a cancel still puts back the paints the interaction began with.
             if r.is_err() && !restore_paint && it.inherited_preview_paint.is_none() {
@@ -898,6 +907,9 @@ impl Session {
         let paint = self.paint.clone();
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
+        if let Some(err) = it.rejected.take() {
+            return Err(EngineError::Other(err));
+        }
         let Some(preview) = it.preview.take() else { return Ok(()) };
         if let Some((_, after)) = &mut it.color_mode_paints {
             after.clone_from(&paint);
