@@ -49,6 +49,7 @@ impl Session {
         Self {
             docs: vec![],
             active: None,
+            preview_count: 0,
             prefs: Prefs::default(),
             unit_overrides: crate::units::UnitOverrides::default(),
             caps_lock: false,
@@ -94,7 +95,10 @@ impl Session {
             untitled_counter: 0,
             menu: Default::default(),
             gradient_stop: None,
+            gradient_stop_writes: 0,
+            gradient_selections: Vec::new(),
             gradient_mid: None,
+            gradient_midpoint_writes: 0,
             active_appearance_item: None,
             eyedropper_sample: None,
             last_solid: Color::WHITE,

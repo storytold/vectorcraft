@@ -148,6 +148,32 @@ fn an_interaction_that_changed_nothing_records_no_step_after_the_fonts_change() 
     assert_eq!(s.doc().unwrap().history.undo.len(), steps, "an interaction that changed nothing records no step");
 }
 
+/// Refresh Font List outlives a canceled or failed artwork preview and stays in the journal.
+#[test]
+fn refreshing_fonts_is_independent_of_preview_edits() {
+    let _serial = serial();
+    for (family, ending) in [("Relayout Cancel Refresh Sans", "cancel"), ("Relayout Failed Refresh Sans", "failure")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let id = point_type(&mut s, 40.0, family);
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let steps = s.doc().unwrap().history.undo.len();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        install(&mut s, family);
+        if ending == "failure" {
+            assert!(s.preview("object.move", &json!({"dx": "invalid"})).is_err());
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        s.poll_fonts();
+        assert!(measured_now(&text(&s, id)), "the restored art uses the refreshed fonts");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "refreshing fonts adds no artwork undo step");
+        assert!(s.journal.since(0).iter().any(|(id, _)| id == "text.rescanFonts"), "refreshing fonts survives discarded preview edits");
+    }
+}
+
 /// New Document from State of a state from before the fonts changed: its type is measured in the
 /// fonts now.
 #[test]

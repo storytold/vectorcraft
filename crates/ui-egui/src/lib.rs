@@ -303,6 +303,8 @@ pub struct VectorcraftApp {
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
+    /// The engine interaction each preview gesture in progress opened with its first preview.
+    pub(crate) edit_previews: HashMap<GestureId, edits::OpenPreview>,
     /// The parameter dialog of a command, while one is open.
     pub(crate) command_dialog: dialogs::command::CommandDialog,
     /// The open dialogs of the Effect menu.

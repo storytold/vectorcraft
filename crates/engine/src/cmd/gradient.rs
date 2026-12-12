@@ -1,5 +1,8 @@
 //! The Gradient panel and the Gradient tool: in-place gradient edits and the gradient vector.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::MAX_REPEATS;
@@ -91,6 +94,8 @@ fn select_stop(s: &mut Session, p: &Value) -> Result<Value> {
         s.gradient_mid = None;
     }
     s.gradient_stop = index.map(|i| (i, StopOwner::of(s)));
+    s.gradient_stop_writes = s.gradient_stop_writes.wrapping_add(1);
+    s.record_gradient_selection();
     // A stop selected while previews run replaces the stop they show as selected.
     if let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
         it.shown_stop = None;
@@ -143,6 +148,8 @@ fn select_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.select_gradient_midpoint(index);
+    s.gradient_midpoint_writes = s.gradient_midpoint_writes.wrapping_add(1);
+    s.record_gradient_selection();
     Ok(json!({ "index": index }))
 }
 
@@ -362,6 +369,17 @@ pub struct StopOwner {
     painter: Option<&'static str>,
 }
 
+/// Counts successful stop and midpoint selection commands on one gradient while this watch is held.
+#[derive(Clone, Debug)]
+pub struct GradientSelections(Arc<AtomicU64>);
+
+impl GradientSelections {
+    /// The number of commands since the watch began, including the same index or none, wrapping at `u64::MAX`.
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 impl StopOwner {
     pub(crate) fn of(s: &Session) -> Self {
         let st = s.active();
@@ -462,6 +480,49 @@ impl Session {
     /// can remove stops).
     pub fn selected_stop(&self) -> Option<usize> {
         self.gradient_stop.filter(|(_, owner)| *owner == StopOwner::of(self)).map(|(i, _)| i)
+    }
+
+    /// The selected stop and the gradient it was selected on, whichever gradient that is.
+    pub fn selected_stop_mark(&self) -> Option<(usize, StopOwner)> {
+        self.gradient_stop
+    }
+
+    /// The selected midpoint and the gradient it was selected on, whichever gradient that is.
+    pub fn selected_midpoint_mark(&self) -> Option<(usize, StopOwner)> {
+        self.gradient_mid
+    }
+
+    /// Watch successful `gradient.selectStop` and `gradient.selectMidpoint` commands on `owner` from now on.
+    /// Other gradients leave the count unchanged. Tracking lasts only while the returned watch or a clone is held;
+    /// unused records are discarded when another watch begins or a selection command succeeds.
+    pub fn gradient_selections_on(&mut self, owner: StopOwner) -> GradientSelections {
+        self.gradient_selections.retain(|(_, count)| count.strong_count() > 0);
+        let count = Arc::new(AtomicU64::new(0));
+        self.gradient_selections.push((owner, Arc::downgrade(&count)));
+        GradientSelections(count)
+    }
+
+    /// Counts successful `gradient.selectStop` commands, which write the one selected-stop slot, on any gradient,
+    /// including the same index or none.
+    pub fn gradient_stop_writes(&self) -> u64 {
+        self.gradient_stop_writes
+    }
+
+    /// Counts successful `gradient.selectMidpoint` commands, which write the one selected-midpoint slot, on any gradient,
+    /// including the same index or none.
+    pub fn gradient_midpoint_writes(&self) -> u64 {
+        self.gradient_midpoint_writes
+    }
+
+    fn record_gradient_selection(&mut self) {
+        let owner = StopOwner::of(self);
+        self.gradient_selections.retain(|(on, count)| {
+            let Some(count) = Weak::upgrade(count) else { return false };
+            if *on == owner {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        });
     }
 
     /// Show stop `index` of the gradient behind the active proxy as the selected stop while the active document's

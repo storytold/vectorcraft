@@ -2033,6 +2033,7 @@ impl Session {
                     // typing left the document as it was.
                     let settles_typing = label != "Typing" && crate::cmd::typing_in_progress(self);
                     self.begin_interaction(&label)?;
+                    self.preview_count += 1;
                     if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
                         it.tool_joined = true;
                         if settles_typing || open != Some(std::sync::Arc::as_ptr(&it.doc)) {
@@ -2047,14 +2048,35 @@ impl Session {
                     // symbol's 9-slice guide being dragged.
                     if !self.prefs.real_time_drawing && !matches!(cmd.as_str(), "guide.add" | "guide.move") && !nine_slice_guide_preview(&cmd, &p) {
                         self.clear_deferred_overlay_cache();
+                        let menu = self.menu.clone();
                         let st = self.doc_mut()?;
                         if let Some(it) = &mut st.interaction {
+                            // A deferred preview replaces the shown preview and its direct edits,
+                            // just as an eager preview does. Commit recognizes the restored snapshot
+                            // and applies the queued command once.
+                            let undone = std::mem::replace(&mut st.doc, it.doc.clone());
+                            if !std::sync::Arc::ptr_eq(&undone, &st.doc) || st.selection != *it.selection {
+                                st.revision += 1;
+                            }
+                            if undone.peek_next_id() > st.doc.peek_next_id() {
+                                st.rollbacks += 1;
+                            }
+                            st.selection.clone_from(&it.selection);
+                            let isolation = it.isolation;
                             it.preview = Some((cmd, p));
+                            it.preview_commands.clear();
+                            crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
+                            st.restore_isolation(isolation, &undone);
+                            crate::cmd::globaledit::follow_history(st);
                         }
+                        self.sync_front_profiles();
+                        crate::cmd::compositefonts::sync(self);
+                        self.preview_count += 1;
                         continue;
                     }
                     if holds {
                         self.sampled_preview = Some((cmd, p));
+                        self.preview_count += 1;
                         continue;
                     }
                     // This preview replaces a held preview of the same command.
@@ -2185,9 +2207,11 @@ impl Session {
             if !std::sync::Arc::ptr_eq(&it.doc, &st.doc) {
                 return None;
             }
-            let interaction_fields = (it.preview.clone(), it.copies.clone(), it.perspective_again.clone(), it.plane_placed);
+            let interaction_fields =
+                (it.preview.clone(), it.copies.clone(), it.perspective_again.clone(), it.plane_placed, it.preview_commands.clone());
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
+        let preview_count = self.preview_count;
         let (overlays, transform_box) = if self.preview(cmd, p).is_ok() {
             let overlays = self.active().map(|st| outlines_for_selection(&st.doc, &st.selection, cmd, p)).unwrap_or_default();
             let (objects, color) = self
@@ -2210,9 +2234,12 @@ impl Session {
                 it.copies = interaction_fields.1;
                 it.perspective_again = interaction_fields.2;
                 it.plane_placed = interaction_fields.3;
+                it.preview_commands = interaction_fields.4;
             }
         }
         self.pending_paint = paint;
+        // A measurement for canvas feedback leaves the preview count as it was.
+        self.preview_count = preview_count;
         Some(DeferredFeedback { cmd: cmd.to_string(), params: p.clone(), overlays, transform_box })
     }
 }

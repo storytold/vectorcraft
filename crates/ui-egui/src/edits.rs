@@ -1,6 +1,6 @@
 //! Applying the edits a framework component reports to the document, one undo step per gesture.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use craft::behavior::{CancelReason, EditEvent, GestureId};
 use craft::ui::contract::EditResponse;
@@ -33,6 +33,30 @@ pub(crate) struct OpenScope {
     /// - several commands between two of the gesture's runs that changed the document;
     /// - a command that [`replayable_entry`] does not list.
     unplayable: bool,
+}
+
+/// The engine interaction an [`EditPath::Preview`] gesture opens and its last preview count.
+pub(crate) struct OpenPreview {
+    /// The interaction's document ([`vectorcraft_engine::DocState::uid`]).
+    uid: u64,
+    /// The interaction's selection snapshot, which no other interaction shares.
+    selection: Weak<Selection>,
+    /// The session's preview count after the gesture's last preview in this interaction.
+    preview: u64,
+}
+
+/// The active document's open interaction, as an [`OpenPreview`].
+fn open_preview(app: &VectorcraftApp) -> Option<OpenPreview> {
+    let st = app.session.active()?;
+    let interaction = st.interaction.as_ref()?;
+    Some(OpenPreview { uid: st.uid, selection: Arc::downgrade(&interaction.selection), preview: app.session.preview_count() })
+}
+
+/// Whether `open` is the active document's open interaction.
+pub(crate) fn is_open(open: &OpenPreview, app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| {
+        st.uid == open.uid && st.interaction.as_ref().is_some_and(|interaction| open.selection.as_ptr() == Arc::as_ptr(&interaction.selection))
+    })
 }
 
 /// The journal's length and [`vectorcraft_engine::Journal::rewrites`].
@@ -151,16 +175,34 @@ pub(crate) fn apply_event<V: Clone>(
                 apply(app, value, Live::Released);
                 note_own_edit(app, id);
             } else {
+                let before = open_preview(app);
+                let before_count = app.session.preview_count();
                 apply(app, value, Live::Dragging);
+                // A gesture records only an interaction it opens or replaces. A preview the gesture writes in that
+                // same interaction refreshes its count; an update that writes nothing leaves it. A gesture that joins another interaction leaves the records alone.
+                if let Some(open) = open_preview(app) {
+                    let opened = before.is_none_or(|before| before.uid != open.uid || !before.selection.ptr_eq(&open.selection));
+                    if opened {
+                        app.edit_previews.insert(*id, open);
+                    } else if let Some(recorded) = app.edit_previews.get_mut(id)
+                        && recorded.uid == open.uid
+                        && recorded.selection.ptr_eq(&open.selection)
+                        && before_count != open.preview
+                    {
+                        recorded.preview = open.preview;
+                    }
+                }
             }
         }
         EditEvent::Commit { id, after, .. } => {
+            app.edit_previews.remove(id);
             apply(app, after, Live::Released);
             if scoped && let Some(open) = app.edit_scopes.remove(id) {
                 app.session.end_undo_scope(open.scope, false);
             }
         }
         EditEvent::Cancel { id, reason, .. } => {
+            app.edit_previews.remove(id);
             if scoped {
                 note_other_edits(app, id);
                 if let Some(open) = app.edit_scopes.remove(id) {
@@ -215,18 +257,49 @@ fn cancel_scope(app: &mut VectorcraftApp, open: OpenScope, reason: CancelReason)
     }
 }
 
-/// Ends the undo scopes of the gestures whose component went away while they ran
-/// (`FrameOutput::removed_gestures`), whose `Cancel` never comes: what they applied stays, as one
-/// step, as a removed preview keeps what it showed. The Gradient panel's Location field stops tracking the stop of a
-/// removed gesture.
+/// Removes a gesture's preview record without committing or canceling any interaction.
+pub(crate) fn forget_preview(app: &mut VectorcraftApp, id: GestureId) {
+    app.edit_previews.remove(&id);
+}
+
+/// Whether removing gesture `id` commits its preview: its record names the open interaction, the session's preview
+/// count is the gesture's last one, and no tool drag begins or joins the interaction.
+pub(crate) fn removed_preview_may_commit(app: &VectorcraftApp, id: GestureId) -> bool {
+    app.edit_previews
+        .get(&id)
+        .is_some_and(|open| is_open(open, app) && app.session.preview_count() == open.preview && !app.session.interaction_joined_by_tool())
+}
+
+/// Ends gestures whose component disappears while they run (`FrameOutput::removed_gestures`),
+/// whose `Cancel` never arrives. The Layers panel's sweep of a removed gesture ends first. Removed undo scopes end
+/// next, keeping their edits as steps,
+/// then the Gradient panel's Location field cleans up its tracked stop, then preview records end.
+/// Each removed preview record is removed. Its interaction commits only if the gesture still owns
+/// it, its last preview count matches the session's count, and no tool drag begins or joins it.
+/// The Gradient ramp then clears its tracking and settles selection if its preview committed.
+/// A preview another edit runs or queues afterward stays open for that edit. An interaction a tool
+/// drag begins or joins stays open for that drag. A joining gesture records nothing.
 pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
-    crate::panels::gradient::end_removed_location_scrub(app, removed);
     crate::panels::layers::end_removed_sweep(app, removed);
     for id in removed {
         if let Some(open) = app.edit_scopes.remove(id) {
             app.session.end_undo_scope(open.scope, false);
         }
     }
+    crate::panels::gradient::end_removed_location_scrub(app, removed);
+    for id in removed {
+        let may_commit = removed_preview_may_commit(app, *id);
+        app.edit_previews.remove(id);
+        if may_commit {
+            end_preview(app, CancelReason::Removed);
+            if !app.session.in_interaction()
+                && let Some(ramp) = app.ui.gradient_panel.ramp.as_mut().filter(|ramp| ramp.id == *id)
+            {
+                ramp.committed_on_removal = true;
+            }
+        }
+    }
+    crate::panels::gradient::end_removed_ramp(app, removed);
 }
 
 /// Ends a preview that did not commit: rolled back, except where the document moved or the
@@ -336,6 +409,180 @@ mod tests {
             phases.set(seen);
         });
         assert_eq!(phases.take(), [Live::Released]);
+    }
+
+    /// Forgetting a gesture's preview record leaves its interaction open, and its later removal ends nothing.
+    #[test]
+    fn forgetting_a_preview_leaves_its_interaction_open() {
+        let mut a = app();
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0)]);
+        assert!(!a.edit_previews.is_empty());
+
+        forget_preview(&mut a, GestureId::new(1));
+        assert!(a.edit_previews.is_empty());
+        assert!(a.session.in_interaction());
+
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(a.session.in_interaction());
+    }
+
+    /// A preview gesture whose component went away commits the preview it opened as one step. A
+    /// preview it joined, or one another edit opened after the gesture's own ended, stays open.
+    #[test]
+    fn a_removed_preview_gesture_ends_only_the_preview_it_opened() {
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0), update(1, 2.0)]);
+        assert!(a.session.in_interaction());
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(!a.session.in_interaction(), "the removed gesture's preview ends");
+        assert_eq!(steps(&a), base + 1, "the preview it showed is one step");
+        assert!(a.edit_previews.is_empty(), "the gesture leaves no record");
+
+        // Joined: another edit's preview was open when the gesture began.
+        let mut a = app();
+        a.begin_interaction("Other edit").unwrap();
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0)]);
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(a.session.in_interaction(), "a joined preview stays open for the edit that opened it");
+        assert!(a.edit_previews.is_empty());
+
+        // The gesture's own preview ended, and another edit opened a new one.
+        let mut a = app();
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0)]);
+        a.session.commit_interaction().unwrap();
+        a.begin_interaction("Other edit").unwrap();
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(a.session.in_interaction(), "another edit's later preview stays open");
+
+        // A gesture that ended normally leaves no record behind.
+        let mut a = app();
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0), commit(1, 2.0), begin(2), update(2, 1.0), cancel(2, CancelReason::Escape)]);
+        assert!(a.edit_previews.is_empty(), "Commit and Cancel drop the gesture's record");
+    }
+
+    /// A scope and a preview removed in the same frame stay two undo steps in either order.
+    #[test]
+    fn removed_scopes_end_before_removed_previews_commit() {
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Scope, &[begin(1), update(1, 1.0)]);
+        let scoped = a.session.active().unwrap().selection.objects[0];
+        feed(&mut a, EditPath::Preview, &[begin(2), update(2, 2.0)]);
+        let previewed = a.session.active().unwrap().selection.objects[0];
+
+        end_removed(&mut a, &[GestureId::new(2), GestureId::new(1)]);
+        assert_eq!(steps(&a), base + 2, "the scope and preview are separate steps even when the preview ID comes first");
+
+        a.run("edit.undo", json!({})).unwrap();
+        let doc = &a.session.active().unwrap().doc;
+        assert!(doc.node(scoped).is_some(), "Undo keeps the scoped edit");
+        assert!(doc.node(previewed).is_none(), "Undo takes back only the preview's change");
+    }
+
+    /// Removing either gesture leaves a joining gesture's preview open without an undo step.
+    #[test]
+    fn a_removed_preview_gesture_leaves_a_joining_gestures_preview_open() {
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0)]);
+        feed(&mut a, EditPath::Preview, &[begin(2), update(2, 2.0)]);
+
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(a.session.in_interaction(), "the joining gesture's later preview stays open");
+        assert_eq!(steps(&a), base, "removing the gesture that opened the interaction adds no step");
+
+        end_removed(&mut a, &[GestureId::new(2)]);
+        assert!(a.session.in_interaction(), "the joining gesture does not own the interaction");
+        assert_eq!(steps(&a), base, "removing the joining gesture adds no step");
+    }
+
+    #[test]
+    fn a_gesture_refreshes_only_the_interaction_it_opened() {
+        let mut a = app();
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0)]);
+        a.session.commit_interaction().unwrap();
+        a.begin_interaction("Other edit").unwrap();
+        feed(&mut a, EditPath::Preview, &[update(1, 3.0)]);
+        let base = steps(&a);
+
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(a.session.in_interaction(), "writing into another edit's interaction does not transfer ownership");
+        assert_eq!(steps(&a), base, "removing the gesture adds no step");
+    }
+
+    /// A gesture that writes nothing leaves the preview open for the gesture that writes it on removal.
+    #[test]
+    fn a_joining_preview_gesture_without_a_write_leaves_the_preview_open() {
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0)]);
+        for event in [begin(2), update(2, 2.0)] {
+            apply_event(&mut a, &event, &EditPath::Preview, &mut |_, _, _| {});
+        }
+
+        end_removed(&mut a, &[GestureId::new(2)]);
+        assert!(a.session.in_interaction(), "removing the gesture that writes nothing leaves the preview open");
+        assert_eq!(steps(&a), base, "removing the gesture that writes nothing adds no step");
+
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(!a.session.in_interaction(), "the remaining gesture's removal ends the preview");
+        assert_eq!(steps(&a), base + 1, "the preview is one step");
+    }
+
+    /// Removing a preview gesture leaves a later preview from another edit open without an undo step.
+    #[test]
+    fn a_removed_preview_gesture_leaves_a_later_preview_open() {
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0)]);
+        rectangle(&mut a, &5.0, Live::Dragging);
+
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(a.session.in_interaction(), "another edit's later preview stays open");
+        assert_eq!(steps(&a), base, "removing the gesture adds no step");
+    }
+
+    /// Removing a preview gesture after another update leaves the interaction open for a joining tool drag.
+    #[test]
+    fn a_removed_preview_gesture_leaves_a_joining_tool_drag_open_after_an_update() {
+        use vectorcraft_engine::ViewInfo;
+        use vectorcraft_engine::tools::{PointerEvent, PointerKind};
+
+        let mut a = app();
+        a.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0)]);
+
+        let view = ViewInfo::default();
+        a.session.select_tool("selection", view).unwrap();
+        a.session.pointer(&PointerEvent::new(PointerKind::Down, 30.0, 20.0), view).unwrap();
+        a.session.pointer(&PointerEvent::new(PointerKind::Drag, 45.0, 25.0), view).unwrap();
+        assert!(a.session.interaction_joined_by_tool(), "the tool drag joins the panel preview");
+
+        feed(&mut a, EditPath::Preview, &[update(1, 2.0)]);
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(a.session.in_interaction(), "the joining tool drag stays open after the panel updates and disappears");
+        assert_eq!(steps(&a), base, "removing the gesture adds no step");
+    }
+
+    /// A preview that replaced the interaction open before it (typing that `begin_interaction`
+    /// settles first) is the gesture's own: removing the gesture commits it.
+    #[test]
+    fn a_removed_preview_gesture_ends_the_preview_that_replaced_another() {
+        let mut a = app();
+        let base = steps(&a);
+        a.begin_interaction("Typing").unwrap();
+        for event in [begin(1), update(1, 1.0)] {
+            apply_event(&mut a, &event, &EditPath::Preview, &mut |app, v, phase| {
+                app.session.commit_interaction().unwrap();
+                rectangle(app, v, phase);
+            });
+        }
+        assert!(a.session.in_interaction());
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(!a.session.in_interaction(), "the gesture's own preview ends");
+        assert_eq!(steps(&a), base + 1, "the preview it showed is one step");
     }
 
     /// Object `id`'s stroke and fill, in the document with [`vectorcraft_engine::DocState::uid`] `uid`.

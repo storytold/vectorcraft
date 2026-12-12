@@ -1795,6 +1795,8 @@ mod tests_panel_spacing;
 #[cfg(test)]
 mod tests_plugin_panel;
 #[cfg(test)]
+mod tests_removed_scrubs;
+#[cfg(test)]
 mod tests_script_console;
 #[cfg(test)]
 mod tests_selected_text;

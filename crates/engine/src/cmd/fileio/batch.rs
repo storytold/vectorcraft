@@ -15,16 +15,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let artboard = p.get("artboard").and_then(Value::as_u64);
     // `fileAccess: false` runs the steps with no file access, as a panel plug-in's answer runs. The
     // journal entry keeps it, so a replay skips the same files.
-    let no_files = match p.get("fileAccess") {
-        None | Some(Value::Null | Value::Bool(true)) => None,
-        Some(Value::Bool(false)) => Some(crate::file_access::AutomationRoots::none()),
-        Some(_) => return Err(bad("command.batch", "`fileAccess` must be true or false")),
-    };
-    let require_save_path = match p.get("requireSavePath") {
-        None | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) => true,
-        Some(_) => return Err(bad("command.batch", "`requireSavePath` must be true or false")),
-    };
+    let (no_files, require_save_path) = execution_options(p)?;
     // What an error rolls back besides the documents: session-level state a step may change
     // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group, the
     // Concept to Vector jobs, the selected gradient stop, midpoint and freeform point, the
@@ -103,11 +94,30 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(o) = entry.as_object_mut() {
         o.insert("commands".into(), Value::Array(cmds));
     }
-    if !s.previewing {
+    if s.previewing {
+        // The preview journals the resolved steps, including the artboard defaults each ran with.
+        s.note_journal("commands", entry["commands"].clone());
+    } else {
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry));
     }
     Ok(json!({ "results": results }))
+}
+
+/// Restrictions may be attached to individual steps when a preview is combined with standalone
+/// commands. A step can add restrictions, but cannot relax those of the batch or automation roots.
+fn execution_options(p: &Value) -> Result<(Option<Arc<crate::file_access::AutomationRoots>>, bool)> {
+    let no_files = match p.get("fileAccess") {
+        None | Some(Value::Null | Value::Bool(true)) => None,
+        Some(Value::Bool(false)) => Some(crate::file_access::AutomationRoots::none()),
+        Some(_) => return Err(bad("command.batch", "`fileAccess` must be true or false")),
+    };
+    let require_save_path = match p.get("requireSavePath") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(bad("command.batch", "`requireSavePath` must be true or false")),
+    };
+    Ok((no_files, require_save_path))
 }
 
 /// Run the steps → their results. Each runs inside an interaction of the document active when it
@@ -188,8 +198,11 @@ fn run_steps(
         let start = s.active().map(|d| d.uid);
         let held: Vec<(u64, Arc<Document>)> = s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.doc.clone())).collect();
         let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
-        let (v, noted) = s.execute_step(&id, &params).map_err(|e| step_error(&e.to_string()))?;
-        if require_save_path && let Some(reason) = save_without_file(&id, &v) {
+        let (no_files, step_require_save_path) = execution_options(c)?;
+        let (v, noted) = crate::file_access::confine(no_files.as_ref(), || s.execute_step(&id, &params)).map_err(|e| step_error(&e.to_string()))?;
+        if (require_save_path || step_require_save_path)
+            && let Some(reason) = save_without_file(&id, &v)
+        {
             return Err(step_error(reason));
         }
         if s.previewing && s.active().map(|d| d.uid) != start {
@@ -197,10 +210,10 @@ fn run_steps(
         }
         grouped.push(step_groups(s, start, &held));
         // The step's journal entry records what it took from the preferences or the clock (a
-        // save's date, a new document's), as a command of its own would, and the artboards a Fit to
-        // Artwork Bounds step took from the Artboard tool, the batch or the command's default, so a
-        // replay does not fit the artboards the Artboard tool has selected then.
-        if (noted != params || fit_unnamed)
+        // save's date, a new document's), as a command of its own would, and the artboard defaults
+        // filled in above. A preview can then append standalone commands without giving them its
+        // own artboard default. Resolved fit indices also keep replay independent of tool selection.
+        if (c.get("params") != Some(&noted) || fit_unnamed)
             && let Some(c) = c.as_object_mut()
         {
             c.insert("params".into(), noted);
