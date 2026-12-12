@@ -122,6 +122,38 @@ fn new_app() -> VectorcraftApp {
     app
 }
 
+#[test]
+fn assigned_object_opacity_keys_set_the_selection_and_undo() {
+    let mut app = app_with_a_selected_rectangle();
+    let id = app.session.active().unwrap().selection.objects[0].0;
+    let key_of = |percent| craft::keymap::CommandRef::with_params("transparency.set", json!({"opacity": percent})).key();
+    let opacity = |app: &mut VectorcraftApp| {
+        app.session.execute("document.node", &json!({"id": id, "summary": true})).unwrap()["opacityPct"].as_f64().unwrap_or(100.0)
+    };
+    app.run("transparency.set", json!({"opacity": 63})).unwrap();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    key_frame(&mut app, &ctx, tap(Key::Num1, Modifiers::NONE));
+    assert_eq!(opacity(&mut app), 63.0, "ordinary digits have no opacity binding by default");
+
+    for (key, digit, percent) in [(Key::Num1, "1", 10), (Key::Num9, "9", 90), (Key::Num0, "0", 100)] {
+        app.run("shortcuts.set", json!({"id": key_of(percent), "shortcut": digit})).unwrap();
+        key_frame(&mut app, &ctx, vec![]);
+        key_frame(&mut app, &ctx, tap(key, Modifiers::NONE));
+        assert_eq!(opacity(&mut app), f64::from(percent), "key {digit}");
+        key_frame(&mut app, &ctx, tap(Key::Z, cmd()));
+        assert_eq!(opacity(&mut app), 63.0, "one undo after key {digit}");
+    }
+
+    let (mut typing, text_id) = editing_hi();
+    typing.run("shortcuts.set", json!({"id": key_of(90), "shortcut": "9"})).unwrap();
+    let ctx = typing_ready(&mut typing);
+    key_frame(&mut typing, &ctx, typed(Key::Num9, Modifiers::NONE, "9"));
+    assert_eq!(text_and_layers(&mut typing, text_id).0, "Hi9");
+    let node = typing.session.execute("document.node", &json!({"id": text_id, "summary": true})).unwrap();
+    assert!(node.get("opacityPct").is_none());
+}
+
 fn app_with_a_selected_rectangle() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
