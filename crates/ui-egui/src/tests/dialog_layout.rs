@@ -59,6 +59,11 @@ fn texts(command: &str, params: Value) -> Vec<(String, Rect)> {
     for _ in 0..6 {
         step(&mut h);
     }
+    drawn(&h)
+}
+
+/// The texts the window's last frame painted, as [`texts`] gives them.
+fn drawn(h: &Window) -> Vec<(String, Rect)> {
     crate::tests_labels::text_shapes(h.output())
         .into_iter()
         .map(|(t, transform)| (t.galley.text().trim().trim_end_matches(':').to_owned(), transform * t.visual_bounding_rect()))
@@ -98,6 +103,42 @@ fn the_transform_effect_names_its_reflect_options() {
 fn transform_each_names_its_reference_point() {
     let shown = texts("object.transformEach", json!({}));
     one(&shown, "Reference Point");
+}
+
+/// Smart Punctuation draws Replace In once, over its two choices.
+#[test]
+fn smart_punctuation_names_its_scope_once() {
+    let shown = texts("type.smartPunctuation", json!({}));
+    let heading = one(&shown, "Replace In");
+    for choice in ["Selected Text Only", "Entire Document"] {
+        assert!(heading.bottom() <= one(&shown, choice).top(), "`{choice}` under Replace In");
+    }
+}
+
+/// Rearrange All Artboards draws and names its Move Artwork with Artboard check box, beside Options.
+#[test]
+fn rearrange_artboards_names_its_move_artwork_check_box() {
+    const NAME: &str = "Move Artwork with Artboard";
+    let mut h = window();
+    let (id, params) = crate::menus::click_target("Rearrange All Artboards…", "artboard.rearrange", &Value::Null);
+    crate::menus::invoke(h.state_mut(), &id, params);
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let shown = drawn(&h);
+    let caption = one(&shown, NAME);
+    assert!(all(&shown, "Options").into_iter().any(|options| beside(options, caption)), "`{NAME}` beside Options");
+    assert_eq!(h.query_all_by_role_and_label(egui::accesskit::Role::CheckBox, NAME).count(), 1, "one check box named `{NAME}`");
+}
+
+/// The effects that take a texture file caption its path row with what the row holds.
+#[test]
+fn texture_effects_caption_their_file_row() {
+    for effect in ["distort.glass", "texture.texturizer", "artistic.roughPastels"] {
+        let shown = texts("effect.dialog", json!({"effect": effect}));
+        assert_eq!(all(&shown, "Texture File").len(), 1, "{effect}");
+        assert!(shown.iter().all(|(t, _)| !t.contains("Load Texture")), "{effect}");
+    }
 }
 
 /// Roughen's Relative and Absolute stand on one line, and so do Smooth and Corner.
@@ -295,8 +336,10 @@ fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
             &["OK", "Cancel", "Copy"],
             // The last row, which shows only once the body has scrolled to its end.
             &["Reference Point"],
-            &[(200.0, true), (150.0, true), (120.0, true), (90.0, false)],
-            // On a 120 pt screen the body starts below the middle of the screen.
+            // The two shortest screens leave room for the dialog's title row, the stack gap between it and the rule,
+            // the rule and the buttons, and at 132 for a row of the body as well.
+            &[(200.0, true), (150.0, true), (132.0, true), (96.0, false)],
+            // On a 132 pt screen the body starts below the middle of the screen.
             Some("Horizontal:"),
         ),
     ];

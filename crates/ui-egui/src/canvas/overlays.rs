@@ -1,7 +1,7 @@
 //! The tools' overlay list on the canvas: the marks a tool draws (`ToolMarks`), the marquees, the settled
 //! shared outlines and the Distance Guides (framework canvas controls), and the hover tips (`HoverTips`).
 //!
-//! `show` runs once per pass from `tool_adapter::run`, after the tool host took the pass's input, so the list
+//! `show` runs once per pass after the tool host took the pass's input, so the list
 //! it shows is the one the tool just updated. None of these controls takes a press.
 
 use craft::behavior::{CanvasView, HitLevel, HitPriority, HitShape, PartKey, Sense};

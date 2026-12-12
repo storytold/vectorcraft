@@ -525,6 +525,17 @@ impl Panel {
         self.fixture.texts().iter().any(|t| t.text == text && t.elided)
     }
 
+    /// Asserts that the latest frame painted each of `labels`, every run of it whole (not cut to an ellipsis) and
+    /// within `width` from the left edge of the room.
+    pub(crate) fn assert_whole(&self, labels: &[&str], width: f32) {
+        for label in labels {
+            let runs: Vec<_> = self.fixture.texts().iter().filter(|t| t.text == *label).map(|t| (t.rect, t.elided)).collect();
+            assert!(!runs.is_empty(), "{label:?} is painted: {:?}", self.texts());
+            assert!(runs.iter().all(|(_, elided)| !elided), "{label:?} is painted whole, not cut to an ellipsis: {runs:?}");
+            assert!(runs.iter().all(|(r, _)| r.right() <= width + 0.5), "{label:?} is painted within {width} pt: {runs:?}");
+        }
+    }
+
     /// Where the control of `role` named `name` is, where nodes of other roles share the name.
     pub(crate) fn rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Rect {
         self.look_role(name, role).rect

@@ -345,30 +345,44 @@ fn polygon_and_star_canvas_counts_persist_without_new_toolbar_dialogs() {
     }
 }
 
-/// The paint chips, drawing modes and the rest of the footer lie inside the rail at one and at two columns (one column
-/// shows the current drawing mode alone), and in two columns the three drawing modes sit side by side, each setting
-/// its mode (#1129). The window is tall enough for every tool and the controls under them, which scroll with the tools.
+/// The paint chips, drawing modes and the rest of the footer lie inside the rail's columns of tools at one and at two
+/// columns (one column shows the current drawing mode alone), with Compact Tools off and on. In two columns each of the
+/// three drawing modes has a button of its own, as large as Change Screen Mode's, that sets its mode (#1129): Draw
+/// Normal and Draw Behind side by side, Draw Inside and Change Screen Mode under them. The window is tall enough for
+/// every tool and the controls under them, which scroll with the tools.
 #[test]
 fn the_paint_and_drawing_mode_buttons_fit_the_toolbar_width() {
     let mut app = app_with(200, 200);
     let ctx = reader();
     let height = 2000.0;
-    let footer =
-        ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)", "Draw Normal (Shift+D)", "Draw Behind (Shift+D)", "Draw Inside (Shift+D)"];
-    let mut nodes = vec![];
-    for (k, double) in [false, true].into_iter().enumerate() {
+    let one = ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)", "Draw Normal (Shift+D)", "Change Screen Mode (F)"];
+    let modes = ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)", "Draw Inside (Shift+D)"];
+    let mut t0 = 0.0;
+    for (double, compact) in [(false, false), (false, true), (true, true), (true, false)] {
         app.run("window.toolbarColumns", json!({ "double": double })).unwrap();
-        nodes = settled(&mut app, &ctx, k as f64 * 10.0, height);
-        // The rail itself, not its dock grip, which is named for the pane too.
-        let rail = nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools")).and_then(bounds).expect("the rail is drawn");
-        for label in &footer[..if double { 6 } else { 4 }] {
+        app.run("window.toolbarCompact", json!({ "on": compact })).unwrap();
+        let nodes = settled(&mut app, &ctx, t0, height);
+        t0 += 10.0;
+        let case = format!("double {double}, compact {compact}");
+        let tools = cells(&app, &nodes).into_iter().reduce(egui::Rect::union).expect("the rail shows tools");
+        for label in one.iter().chain(if double { &modes[..] } else { &[] }) {
             let r = named_rect(&nodes, label);
-            assert!(rail.expand(0.5).contains_rect(r), "double {double}: {label} {r:?} in {rail:?}");
+            assert!(shown(&r), "{case}: {label} is hidden: {r:?}");
+            assert!(r.left() >= tools.left() - 0.5 && r.right() <= tools.right() + 0.5, "{case}: {label} {r:?} in {tools:?}");
+        }
+        if double {
+            let [normal, behind, inside] = modes.map(|label| named_rect(&nodes, label));
+            let screen = named_rect(&nodes, "Change Screen Mode (F)");
+            let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+            assert!(near(normal.top(), behind.top()) && near(inside.top(), screen.top()), "{case}: two lines of two");
+            assert!(normal.right() <= behind.left() && normal.bottom() <= inside.top(), "{case}: apart");
+            for r in [normal, behind, inside] {
+                assert!(near(r.width(), screen.width()) && near(r.height(), screen.height()), "{case}: {r:?} against {screen:?}");
+            }
         }
     }
-    let modes = ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)", "Draw Inside (Shift+D)"].map(|label| named_rect(&nodes, label));
-    assert!(modes.iter().all(|r| (r.top() - modes[0].top()).abs() < 0.5), "side by side: {modes:?}");
-    click(&mut app, &ctx, 20.0, modes[1].center(), height);
+    let nodes = settled(&mut app, &ctx, t0, height);
+    click(&mut app, &ctx, t0 + 10.0, named_rect(&nodes, modes[1]).center(), height);
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind);
 }
 
@@ -470,6 +484,21 @@ fn a_located_tool_in_a_collapsed_group_opens_its_flyout_on_the_tools_panel() {
     assert!(menus(&nodes) > 0, "the located tool's group opens its flyout");
     assert!(nodes.iter().any(|n| n.label() == Some(row.as_str())), "the flyout lists {row}");
     assert_eq!(app.session.tool_id(), "selection", "the link chooses no tool");
+}
+
+/// A tool group's flyout shows a tool's label as written: the Mirror & Cut Tool's row keeps its "&".
+#[test]
+fn a_flyout_row_shows_the_ampersand_in_its_tools_label() {
+    let mut app = app_with(400, 400);
+    let ctx = reader();
+    let row = tool_info("mirrorCut").map(button_name).unwrap_or_default();
+    assert!(row.contains('&'), "the tool's label holds an ampersand: {row}");
+    settled(&mut app, &ctx, 0.0, 900.0);
+    assert_eq!(app.run("learn.locateTool", json!({"tool": "mirrorCut"})).unwrap()["location"], "flyout");
+    let nodes = settled(&mut app, &ctx, 1.0, 900.0);
+    let items = [Role::MenuItem, Role::MenuItemCheckBox, Role::MenuItemRadio];
+    let rows: Vec<&str> = nodes.iter().filter(|n| items.contains(&n.role())).filter_map(|n| n.label()).collect();
+    assert!(rows.contains(&row.as_str()), "the flyout's row is named {row}: {rows:?}");
 }
 
 /// How many columns of tool buttons `rects` make.
@@ -935,6 +964,44 @@ fn a_short_tools_rail_shows_its_scroll_bar_at_rest() {
     };
     assert!(bars(&mut app, 0.0, 400.0) > 0, "a short rail shows its scroll bar with the pointer away");
     assert_eq!(bars(&mut app, 10.0, 2000.0), 0, "a rail with room for every tool shows no scroll bar");
+}
+
+/// Dragging the docked Tools panel's scroll bar down to its end brings the controls under the tools into view, down to
+/// Edit Toolbar, and leaves the panel one column wide.
+#[test]
+fn dragging_the_docked_tools_panels_scroll_bar_reaches_its_last_control() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+    let height = 700.0;
+    let nodes = settled(&mut app, &ctx, 0.0, height);
+    let rail = nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools")).and_then(bounds).expect("the rail is drawn");
+    let tool = cells(&app, &nodes)[0];
+    let edit = |nodes: &[Node]| nodes.iter().find(|n| n.label() == Some("Edit Toolbar")).and_then(bounds).filter(shown);
+    assert_eq!(edit(&nodes), None, "Edit Toolbar starts out of view");
+
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, height)));
+    let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(0.5), screen_rect, ..Default::default() });
+    let bar = crate::tests_labels::flat_painted_shapes(&out.shapes)
+        .into_iter()
+        .filter_map(|shape| if let egui::Shape::Rect(r) = shape { Some(r.rect) } else { None })
+        .filter(|b| b.is_positive() && b.left() >= tool.right() && rail.expand(0.5).contains_rect(*b) && b.height() >= b.width() * 3.0)
+        .min_by(|a, b| a.width().total_cmp(&b.width()))
+        .expect("the rail shows its scroll bar with the pointer away");
+
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    let (from, to) = (bar.center(), Pos2::new(bar.center().x, height));
+    frame(&mut app, &ctx, 1.0, vec![Event::PointerMoved(from)], height);
+    frame(&mut app, &ctx, 1.05, vec![button(from, true)], height);
+    for k in 1..=4_u8 {
+        frame(&mut app, &ctx, 1.05 + f64::from(k) * 0.05, vec![Event::PointerMoved(from.lerp(to, f32::from(k) / 4.0))], height);
+    }
+    frame(&mut app, &ctx, 1.4, vec![button(to, false)], height);
+    let nodes = settled(&mut app, &ctx, 2.0, height);
+    let edit = edit(&nodes).expect("Edit Toolbar is in view at the end of the scroll bar");
+    assert!(rail.expand(0.5).contains_rect(edit), "Edit Toolbar lies inside the panel: {edit:?} in {rail:?}");
+    assert_eq!(columns(&cells(&app, &nodes).into_iter().filter(shown).collect::<Vec<_>>()), 1, "the panel keeps its one column");
 }
 
 /// In a window too short for the Tools panel, the controls under the tools scroll with them: the tool buttons fill

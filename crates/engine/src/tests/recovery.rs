@@ -161,6 +161,69 @@ fn restored_recovery_copies_keep_the_original_pdf_preference() {
 }
 
 #[test]
+fn recovered_standard_svg_save_as_keeps_physical_size() {
+    let dir = crate::tests_links::Folder::new("recovered-standard-svg-sizing");
+    let source = dir.file("source.svg");
+    std::fs::write(&source, r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let mut s = relaunch(&store);
+    let opened = s.execute("document.open", &json!({"path": source, "svgSizing": "standard"})).unwrap();
+    assert_eq!(opened["restored"], false, "{opened}");
+    assert_eq!(s.doc().unwrap().doc.artboards[0].rect.width(), 72.0);
+    s.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+    let copied = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(copied["saved"].as_array().unwrap().len(), 1, "{copied}");
+    drop(s);
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    let path = dir.file("recovered.svg");
+    s.execute("file.saveAs", &json!({"path": path, "svg": {"decimals": 2}})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let root = text.split_once("<svg ").unwrap().1.split_once('>').unwrap().0;
+    assert!(root.contains("width=\"72pt\""), "{root}");
+    let mut reopened = Session::new();
+    let opened = reopened.execute("document.open", &json!({"path": path, "svgSizing": "standard"})).unwrap();
+    assert_eq!(opened["restored"], false, "reopen reads the SVG output: {opened}");
+    assert_eq!(reopened.doc().unwrap().doc.artboards[0].rect.width(), 72.0);
+}
+
+#[test]
+fn recovered_restored_svg_preserve_editing_keeps_external_size() {
+    for physical in [false, true] {
+        let dir = crate::tests_links::Folder::new("recovered-restored-svg-sizing");
+        let input = dir.file("source.svg");
+        let mut source = Session::new();
+        source.execute("file.new", &json!({"width": 96, "height": 48})).unwrap();
+        source.execute("document.setUnits", &json!({"units": "pixels"})).unwrap();
+        source
+            .execute("document.save", &json!({"path": input, "svg": {"preserveEditing": true, "units": if physical { "pt" } else { "px" }}}))
+            .unwrap();
+        let store = Arc::new(MemoryStore::default());
+        let mut s = relaunch(&store);
+        let opened = s.execute("document.open", &json!({"path": input, "svgSizing": "standard"})).unwrap();
+        assert_eq!(opened["restored"], true);
+        let rect = s.doc().unwrap().doc.artboards[0].rect;
+        s.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        drop(s);
+        let mut s = relaunch(&store);
+        assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        let output = dir.file("recovered.svg");
+        s.execute("file.saveAs", &json!({"path": output, "svg": {"preserveEditing": true}, "useRememberedOptions": false})).unwrap();
+        let text = std::fs::read_to_string(&output).unwrap();
+        let (external, _, _) = vectorcraft_svg::import_finding_with_sizing(
+            &text,
+            &Default::default(),
+            &Default::default(),
+            if physical { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy },
+        )
+        .unwrap();
+        assert_eq!(external.artboards[0].rect, rect, "{text}");
+    }
+}
+
+#[test]
 fn recovered_unsaved_documents_keep_inheriting_the_current_pdf_preference() {
     let dir = crate::tests_links::Folder::new("recovered-inherited-pdf-choice");
     let (mut s, store) = session();
@@ -1415,6 +1478,64 @@ fn a_copy_finished_after_the_folder_changed_goes_from_its_own_folder() {
     assert!(new.join(format!("{mine}.vectorcraft")).is_file());
     drop(a);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A pending save writes an older snapshot. Its completion must keep the newer recovery copy,
+/// including when the next save (such as Save in the close prompt) fails.
+#[test]
+fn overlapping_saves_keep_recovery_until_the_current_edits_are_written() {
+    use crate::cmd::fileio::{SaveMode, save_job, save_plan, save_with};
+
+    let dir = crate::tests_links::Folder::new("overlap-recovery");
+    for modified in [json!(null), json!(123)] {
+        let (mut s, store) = session();
+        let uid = s.doc().unwrap().uid;
+        let params = json!({"path": dir.file("overlap.vectorcraft"), "pdfCompatible": false, "modified": modified});
+        let plan = save_plan(&s, SaveMode::Save, &params).unwrap();
+        let earlier = save_job(&mut s, plan).unwrap();
+        let mut written = Vec::new();
+        earlier
+            .write(|_, bytes| {
+                written = bytes.to_vec();
+                Ok(())
+            })
+            .unwrap();
+        s.execute("shape.ellipse", &json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap();
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        let before = store.list().unwrap();
+        let nodes = s.doc().unwrap().doc.node_count();
+        assert!(nodes > vectorcraft_format::load(&written).unwrap().node_count());
+        // A clean tab in front must not make this document's unsaved edits count as saved.
+        s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        earlier.complete(&mut s, uid);
+        assert!(s.documents()[0].is_dirty());
+        assert!(s.documents()[0].recovery.is_some());
+        assert_eq!(store.list().unwrap(), before, "the older save must leave the newer copy intact");
+
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        let plan = save_plan(&s, SaveMode::Save, &params).unwrap();
+        let error = save_with(&mut s, plan, |_, _| Err(EngineError::Other("disk full".into()))).unwrap_err();
+        assert_eq!(error.to_string(), "disk full");
+        assert!(s.doc().unwrap().is_dirty());
+        assert_eq!(store.list().unwrap(), before, "a failed later save must keep the copy too");
+        drop(s);
+
+        let mut recovered = relaunch(&store);
+        assert_eq!(restored(recovered.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        assert_eq!(recovered.doc().unwrap().doc.node_count(), nodes, "recovery includes the edits after the earlier snapshot");
+        let plan = save_plan(&recovered, SaveMode::Save, &params).unwrap();
+        let current = save_job(&mut recovered, plan).unwrap();
+        current.write(|_, _| Ok(())).unwrap();
+        let uid = recovered.doc().unwrap().uid;
+        // An unsaved tab in front must not prevent cleanup of the document that was saved.
+        recovered.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        recovered.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        current.complete(&mut recovered, uid);
+        assert!(!recovered.documents()[0].is_dirty());
+        assert!(recovered.documents()[0].recovery.is_none());
+        assert!(recovered.doc().unwrap().is_dirty());
+        assert!(copies(store.as_ref()).is_empty(), "writing the current edits removes the copy");
+    }
 }
 
 #[test]
