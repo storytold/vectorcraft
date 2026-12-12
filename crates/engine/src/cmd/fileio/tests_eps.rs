@@ -186,6 +186,161 @@ fn transparency_is_flattened_with_the_flattener_preset() {
     assert!(e.contains("preset"), "{e}");
 }
 
+/// A 300 × 160 pt rectangle at (20, 20) filled with a red-to-blue linear gradient (`end`: the
+/// blue stop's opacity in percent).
+fn gradient_rect(s: &mut Session, end: u32) -> u64 {
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 300, "height": 160})).unwrap()["id"].as_u64().unwrap();
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff", "opacity": end}]);
+    s.execute("paint.setFill", &json!({"ids": [id], "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    id
+}
+
+/// The EPS of the first artboard in RGB without preview or thumbnail, flattened with `preset`,
+/// its page code without the comment lines, and the export's warnings.
+fn flat_eps(s: &mut Session, preset: &str) -> (Vec<u8>, String, Vec<String>) {
+    flat_eps_with(s, preset, json!({}))
+}
+
+/// The EPS, page code and warnings with extra export options.
+fn flat_eps_with(s: &mut Session, preset: &str, extra: Value) -> (Vec<u8>, String, Vec<String>) {
+    let mut opts = json!({"artboards": [0], "flattenerPreset": preset, "previewFormat": "none", "thumbnails": false, "cmykPostScript": false});
+    opts.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let r = s.execute("document.exportEps", &opts).unwrap();
+    let bytes = b64(&r);
+    let code = postscript(&bytes).lines().filter(|l| !l.starts_with('%')).collect::<Vec<_>>().join("\n");
+    (bytes, code, warnings(&r))
+}
+
+/// The most any channel of a pixel inside `area` (but for those `edge` names) differs between the
+/// document of `s` and what the EPS `bytes` prints, both drawn over white at 1 px per point, and
+/// that pixel.
+fn printed_difference(s: &Session, bytes: &[u8], area: craft_geom::Rect, edge: impl Fn(f64, f64) -> bool) -> (u8, (u32, u32)) {
+    let page = craft_geom::Rect::new(0.0, 0.0, 400.0, 200.0);
+    let back = vectorcraft_eps::import_with(bytes, false).unwrap().document;
+    let want = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, page, 1.0, true);
+    let got = vectorcraft_render::Renderer::new().render_region(&back, page, 1.0, true);
+    let mut most = (0, (0, 0));
+    for y in area.y0 as u32..area.y1 as u32 {
+        for x in area.x0 as u32..area.x1 as u32 {
+            if edge(f64::from(x) + 0.5, f64::from(y) + 0.5) {
+                continue;
+            }
+            let (a, b) = (want.pixel(x, y), got.pixel(x, y));
+            let off = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).fold(0, u8::max);
+            if off > most.0 {
+                most = (off, (x, y));
+            }
+        }
+    }
+    most
+}
+
+/// A gradient whose end stop is half transparent is written as a smooth shading of the colors it
+/// shows over white, with no image, under the default preset and under High Resolution.
+#[test]
+fn a_gradient_with_a_transparent_stop_is_written_as_a_gradient() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for preset in ["medium", "high"] {
+        let mut s = session(400.0, 200.0, 1);
+        gradient_rect(&mut s, 50);
+        let (bytes, code, w) = flat_eps(&mut s, preset);
+        assert!(code.contains("shfill") && !code.contains("/ImageType"), "{preset}: {code}");
+        assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{preset}: {w:?}");
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(24.0, 24.0, 316.0, 176.0), |_, _| false);
+        assert!(off <= 3, "{preset}: the file prints colors {off}/255 off at {at:?}");
+    }
+}
+
+/// A half-transparent gradient prints over white even when Preserve Alpha is requested.
+#[test]
+fn eps_flattens_a_gradient_over_white_with_preserve_alpha() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let g = gradient_rect(&mut s, 100);
+    s.execute("transparency.set", &json!({"ids": [g], "opacity": 50})).unwrap();
+    for extra in [json!({}), json!({"flattener": {"preserveAlpha": true}})] {
+        let (bytes, code, _) = flat_eps_with(&mut s, "high", extra.clone());
+        assert!(code.contains("shfill") && !code.contains("/ImageType"), "{extra}: {code}");
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(24.0, 24.0, 316.0, 176.0), |_, _| false);
+        assert!(off <= 3, "{extra}: the file prints colors {off}/255 off at {at:?}");
+    }
+}
+
+/// An opaque gradient under a half-transparent white circle is written as two smooth shadings, one
+/// outside the circle and one of the lighter colors inside it, with no image.
+#[test]
+fn a_gradient_under_a_transparent_object_is_written_as_gradients() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    gradient_rect(&mut s, 100);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 120, "y": 50, "width": 100, "height": 100})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    let (bytes, code, w) = flat_eps(&mut s, "medium");
+    assert!(!code.contains("/ImageType") && code.matches("shfill").count() >= 2, "{code}");
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+    // Pixels the circle's edge crosses are drawn by both regions, each anti-aliased.
+    let edge = |x: f64, y: f64| ((x - 170.0).hypot(y - 100.0) - 50.0).abs() < 2.0;
+    let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(24.0, 24.0, 316.0, 176.0), edge);
+    assert!(off <= 3, "the file prints colors {off}/255 off at {at:?}");
+}
+
+/// Where two gradients meet transparency the color depends on both, so that part is still an
+/// image, and the export says gradients went into images.
+#[test]
+fn overlapping_gradients_with_transparency_are_still_an_image_with_a_warning() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    gradient_rect(&mut s, 100);
+    let top = gradient_rect(&mut s, 100);
+    s.execute("object.move", &json!({"ids": [top], "dx": 60, "dy": 0})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [top], "opacity": 50})).unwrap();
+    let (_, code, w) = flat_eps(&mut s, "high");
+    assert!(code.contains("/ImageType"), "{code}");
+    assert!(w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+    // A gradient with a drop shadow is drawn as pixels with its shadow: the warning says so too.
+    let mut s = session(400.0, 200.0, 1);
+    let g = gradient_rect(&mut s, 100);
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [g]})).unwrap();
+    let (_, code, w) = flat_eps(&mut s, "high");
+    assert!(code.contains("/ImageType"), "{code}");
+    assert!(w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
+/// A hidden gradient inside a shadowed group adds no gradient rasterization warning.
+#[test]
+fn hidden_gradients_in_a_shadowed_group_give_no_gradient_warning() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let hidden = gradient_rect(&mut s, 100);
+    let solid = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 300, "height": 160})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [solid], "color": "#ff0000"})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [hidden, solid]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.hide", &json!({"ids": [hidden]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [group]})).unwrap();
+    let (_, code, w) = flat_eps(&mut s, "high");
+    assert!(code.contains("/ImageType"), "{code}");
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
+#[test]
+fn wholly_clipped_gradients_give_no_warning_when_everything_is_rasterized() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let gradient = gradient_rect(&mut s, 100);
+    s.execute("object.move", &json!({"ids": [gradient], "dx": 100, "dy": 0})).unwrap();
+    let solid = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [solid], "color": "#ff0000"})).unwrap();
+    let clip = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    let group = s.execute("object.clippingMask.make", &json!({"ids": [gradient, solid, clip]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "opacity": 50})).unwrap();
+    let out = s.execute("document.exportEps", &json!({"previewFormat": "none", "flattener": {"balance": 0, "clipComplexRegions": false}})).unwrap();
+    let w = warnings(&out);
+    assert!(postscript(&b64(&out)).contains("/ImageType"));
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
 /// A picture cropped by a clipping path, in a clip group at 80%, over a square that only the
 /// hidden part of the picture covers: the file prints the square, and its image is as large as
 /// the crop, with the default preset (a rectangle of image) and with High Resolution (an image
@@ -453,4 +608,70 @@ fn selected_only_writes_the_selection() {
     s.execute("select.set", &json!({"ids": [b]})).unwrap();
     let ps = postscript(&b64(&s.execute("document.exportEps", &json!({"selectedOnly": true, "previewFormat": "none"})).unwrap()));
     assert_eq!(dsc(&ps, "BoundingBox").as_deref(), Some("100 80 150 100"));
+}
+
+#[test]
+fn gradient_raster_warnings_follow_the_exported_pages() {
+    for format in ["eps", "pdf"] {
+        let mut s = session(400.0, 200.0, 2);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let second = s.doc().unwrap().doc.artboards[1].rect.x0;
+        let g = s.execute("shape.rectangle", &json!({"x": second + 20.0, "y": 20, "width": 100, "height": 100})).unwrap()["id"].clone();
+        s.execute(
+            "paint.setFill",
+            &json!({"ids": [g], "gradient": {"kind": "conic", "stops": [
+            {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
+        )
+        .unwrap();
+        s.execute("transparency.set", &json!({"ids": [g], "opacity": 50})).unwrap();
+        for boards in [json!([0]), json!([1]), json!([0, 1])] {
+            let r = if format == "eps" {
+                s.execute("document.exportEps", &json!({"artboards": boards, "previewFormat": "none", "thumbnails": false})).unwrap()
+            } else {
+                s.execute("document.exportPdf", &json!({"artboards": boards, "compatibility": "1.3", "preserveEditing": false, "thumbnails": false}))
+                    .unwrap()
+            };
+            let warns = warnings(&r).iter().any(|w| w.contains("gradients or meshes"));
+            assert_eq!(warns, boards.as_array().unwrap().contains(&json!(1)), "{format} {boards}");
+        }
+        let mut options = json!({"format": format, "useArtboards": false, "thumbnails": false});
+        if format == "pdf" {
+            options["compatibility"] = json!("1.3");
+            options["preserveEditing"] = json!(false);
+        }
+        let whole = s.execute("document.export", &options).unwrap();
+        assert!(warnings(&whole).iter().any(|w| w.contains("gradients or meshes")));
+        if format == "pdf" {
+            let bleed = s
+                .execute(
+                    "document.exportPdf",
+                    &json!({"artboards": [0], "compatibility": "1.3",
+                "preserveEditing": false, "bleed": {"right": 72}}),
+                )
+                .unwrap();
+            assert!(warnings(&bleed).iter().any(|w| w.contains("gradients or meshes")), "art in the bleed counts");
+        }
+        assert!(s.execute("document.export", &json!({"format": format, "artboards": [99]})).is_err());
+    }
+}
+
+#[test]
+fn hard_endpoint_gradients_keep_their_printed_padding() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let g = gradient_rect(&mut s, 50);
+    s.execute(
+        "paint.setFill",
+        &json!({"ids": [g], "gradient": {"kind": "linear", "stops": [
+        {"offset": 0, "color": "#ffff00"}, {"offset": 0, "color": "#ff0000"},
+        {"offset": 1, "color": "#0000ff", "opacity": 50}, {"offset": 1, "color": "#00ff00"}]}}),
+    )
+    .unwrap();
+    s.execute("paint.setGradientGeom", &json!({"ids": [g], "start": [100, 100], "end": [240, 100]})).unwrap();
+    let (bytes, code, warnings) = flat_eps(&mut s, "high");
+    assert!(code.contains("image"));
+    assert!(warnings.iter().any(|w| w.contains("gradients or meshes")));
+    let (off, at) =
+        printed_difference(&s, &bytes, craft_geom::Rect::new(30.0, 30.0, 310.0, 170.0), |x, _| (x - 100.0).abs() < 2.0 || (x - 240.0).abs() < 2.0);
+    assert!(off <= 3, "error {off} at {at:?}");
 }

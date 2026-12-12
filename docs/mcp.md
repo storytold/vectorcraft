@@ -1840,8 +1840,16 @@ and `flattener` options over it (as `object.flattenTransparency` takes them); im
 transparency and rasterized areas are clipped to their regions, with no alpha (`clipComplexRegions` and `preserveAlpha`
 given in `flattener` are not used). Layers the file leaves out (non-printing ones, unless
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the
-export. PDF/X-1a and PDF/X-3 files are PDF 1.3 files too. In the Save PDF dialog, the Custom… button beside Flattener
-preset sets `flattener` (`ui.savePdfDialog` keeps a `flattener` it is given, and refuses one it can't read). PDF
+export. PDF/X-1a and PDF/X-3 files are PDF 1.3 files too. Linear and radial gradients that transparency reaches stay smooth
+shadings where the flattener keeps them as gradients. Colors are checked at sample points along each span, and stops
+are added until the sampled colors are within 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
+in a blend mode other than Normal, Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where
+two gradients, a dithered, conic, diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp
+blends beneath them from rasterization. Hard endpoint jumps with different padding colors also stay in the image. A region whose composited colors do not change along the gradient becomes a
+flat color. When a gradient or mesh still goes into an image within an exported page, a second warning
+says "gradients or meshes that meet transparency are written as images: see the flattener preset".
+In the Save PDF dialog, the Custom… button beside Flattener preset sets `flattener` (`ui.savePdfDialog` keeps a
+`flattener` it is given, and refuses one it can't read). PDF
 presets (`pdf.preset.save`) keep `flattenerPreset` but not `flattener`.
 In PDF/A-2b files, `.ai` saves and files written with `longPagesInPoints: false`, a page with a side longer than
 14,400 pt is written with a `UserUnit` (PDF 1.6): its longer side divided by 14,400,
@@ -8991,6 +8999,13 @@ which one is inside a clip group or clipping layer form one group, with transpar
 transparency stay as they are. Each other group becomes one group of atomic regions: paths filled with the flat colour the art showed there (over
 white, which blend modes do not read; over nothing, keeping alpha, with `preserveAlpha: true`), plus one image where gradients, patterns, images,
 opacity masks or raster effects reach (clipped to those regions with `clipComplexRegions`, a rectangle without).
+A region where one linear or radial gradient fill (not dithered) is the only such art is a path filled with that
+gradient instead: same geometry, with stops of the colors the art shows along it. Colors are checked at sample points
+along each span, and stops are added until the sampled colors are within 1/255 of the art's, color weighted by alpha.
+Gradient regions stay in the image when visible art in the region contributes in a blend mode other than Normal,
+Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where two gradients, a dithered, conic,
+diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp blends beneath them from
+rasterization. Hard endpoint jumps with different padding colors also stay in the image. A region whose composited colors do not change along the gradient becomes a flat color.
 The image leaves out the part of such art that the clipping path of a clip group or clipping layer hides, so art under
 the hidden part of a cropped picture stays as it is. Transparent art that such a clipping path hides entirely is
 removed. A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside
@@ -13979,7 +13994,16 @@ Colorized grayscale and 1-bit images use their process or spot ink; the flattene
 
 PostScript has no transparency: it is flattened first with `flattenerPreset` (`high`, `medium` (default), `low` or a
 saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (those of
-`object.flattenTransparency`); a warning says so. EPS Options' Custom… button sets every `flattener` option.
+`object.flattenTransparency`); a warning says so. EPS flattens over white and does not use `preserveAlpha`.
+Kept linear and radial gradients are smooth shadings at PostScript Level 3 and bands with `compatibleGradients` or
+Level 2. Colors are checked at sample points along each span, and stops are added until the sampled colors are within
+1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
+in a blend mode other than Normal, Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where
+two gradients, a dithered, conic, diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp
+blends beneath them from rasterization. Hard endpoint jumps with different padding colors also stay in the image. A region whose composited colors do not change along the gradient becomes a
+flat color. When a gradient or mesh still goes into an image within an exported page, a second warning
+says "gradients or meshes that meet transparency are written as images: see the flattener preset". EPS
+Options' Custom… button sets every `flattener` option.
 `previewFormat` adds a TIFF preview behind a binary header (`tiffColor` (default), transparent unless
 `transparentPreview: false`, or 1-bit `tiffBw`; `none` writes plain PostScript),
 `thumbnails` a PNG thumbnail in comments, and the native document always rides along in the trailer's comments (with

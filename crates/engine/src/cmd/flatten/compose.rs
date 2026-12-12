@@ -1,28 +1,117 @@
+use vectorcraft_color::gradient::Ramp;
+use vectorcraft_color::{GradientKind, GradientPaint};
+
 use super::analysis::{has_effects, masked, reach};
-use super::{BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, cmyk_planes, composite, effects, node_path, po, shapes};
+use super::{
+    Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, cmyk_planes, composite, effects, node_path, po, shapes,
+};
 
 // ---------- the compositor ----------
 
 /// What an arrangement shape stands for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Kind {
-    /// Solid fills and clipping paths: regions inside get a flat colour.
+    /// Solid fills and clipping paths in solid or gradient regions.
     Vector,
     /// A gradient or mesh: regions inside are rasterized at the gradient resolution.
     Gradient,
+    /// The fills of a path with one linear or radial gradient fill ([`Builder::ramps`]): a region
+    /// where it is the only art without a flat color gets a gradient of the composited colors,
+    /// other regions are rasterized as a [`Kind::Gradient`]'s are.
+    Ramp,
     /// Anything else that has no single colour (patterns, images, masks, raster effects).
     Other,
 }
 
-/// A solid fill as the compositor uses it.
+impl Kind {
+    /// Whether the shape is a gradient or a mesh.
+    pub(super) fn is_gradient(self) -> bool {
+        matches!(self, Kind::Gradient | Kind::Ramp)
+    }
+}
+
+/// A solid fill, or the one gradient fill of a [`Kind::Ramp`] shape, as the compositor uses it.
 pub(super) struct Fill {
     /// What it composites: its screen colour (twice), or in a CMYK document its two ink planes
-    /// ([`cmyk_planes`]).
+    /// ([`cmyk_planes`]). A gradient fill composites its color at [`Composer::along`] instead.
     pub(super) planes: [[f32; 3]; 2],
     opacity: f32,
     blend: BlendMode,
     pub(super) paint: Paint,
     pub(super) overprint: bool,
+    /// A gradient fill's colors and opacity in each of [`Self::planes`], mixed as the renderer
+    /// mixes them: its expanded stops turned into the plane, then mixed linearly.
+    ramp: Option<Box<[Ramp; 2]>>,
+}
+
+/// What color `c` composites as ([`Fill::planes`]), in a CMYK document when `cmyk`.
+fn planes_of(c: &Color, cmyk: bool) -> [[f32; 3]; 2] {
+    if cmyk {
+        let cms = vectorcraft_color::cms::active();
+        cmyk_planes(cms.to_cmyk(c, cms.settings().intent))
+    } else {
+        [c.to_rgb(); 2]
+    }
+}
+
+/// Whether blend mode `b` gives a result that changes smoothly with the colors under and over it
+/// (a polynomial of them), so that a few samples along a gradient show how its blended colors run.
+fn smooth(b: BlendMode) -> bool {
+    matches!(b, BlendMode::Normal | BlendMode::Multiply | BlendMode::Screen | BlendMode::Exclusion)
+}
+
+/// Whether a gradient or mesh paints in `n` or in the art it holds.
+fn paints_gradient(n: &Node) -> bool {
+    n.visible
+        && (matches!(n.kind, NodeKind::Mesh(_))
+            || n.appearance.items.iter().any(|i| i.visible() && matches!(i.paint(), Paint::Gradient(_)))
+            || n.children().is_some_and(|children| children.iter().any(|c| paints_gradient(c))))
+}
+
+/// Whether a region can draw `g` as a gradient of its composited colors: a linear or radial
+/// gradient with stops that is not dithered.
+fn ramps(g: &GradientPaint) -> bool {
+    matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) && !g.gradient.dither && !g.gradient.stops.is_empty()
+}
+
+/// A placed gradient and its validated source span boundaries, shared by every region.
+pub(super) struct PlacedRamp {
+    pub(super) paint: GradientPaint,
+    pub(super) places: Option<Vec<f32>>,
+}
+
+impl PlacedRamp {
+    fn new(paint: GradientPaint) -> Self {
+        let places = source_places(&paint.gradient);
+        Self { paint, places }
+    }
+}
+
+/// Source boundaries are prepared once, before any region samples the gradient.
+pub(super) fn source_places(gradient: &vectorcraft_color::Gradient) -> Option<Vec<f32>> {
+    #[cfg(test)]
+    SOURCE_PREPARATIONS.with(|n| n.set(n.get() + 1));
+    let mut places: Option<Vec<f32>> = gradient.expanded().map(|(t, ..)| t.is_finite().then_some(t.clamp(0.0, 1.0))).collect();
+    if let Some(places) = &mut places {
+        places.extend([0.0, 1.0]);
+        places.sort_by(f32::total_cmp);
+        places.dedup();
+    }
+    places
+}
+
+#[cfg(test)]
+thread_local! {
+    static SOURCE_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count boundary preparations during one flattening operation, without timing assertions.
+#[cfg(test)]
+pub(crate) fn with_source_preparations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = SOURCE_PREPARATIONS.with(std::cell::Cell::get);
+    let result = f();
+    let after = SOURCE_PREPARATIONS.with(std::cell::Cell::get);
+    (result, after - before)
 }
 
 /// One object of the art being flattened, with the transparency the renderer gives it.
@@ -44,7 +133,7 @@ enum Body {
     Fills { shape: usize, fills: Vec<Fill> },
     /// A group's children, clipped to arrangement shape `clip` in a clip group.
     Group { clip: Option<usize>, children: Vec<Elem> },
-    /// Art without a flat colour: its regions are rasterized, so it never composites here.
+    /// Art without a solid or sampled gradient color: its regions are rasterized.
     Complex,
 }
 
@@ -53,6 +142,10 @@ enum Body {
 pub(super) struct Builder {
     pub(super) shapes: Vec<po::Shape>,
     pub(super) kinds: Vec<Kind>,
+    /// Per shape, the gradient fill of a [`Kind::Ramp`] shape, placed in the document.
+    pub(super) ramps: Vec<Option<Arc<PlacedRamp>>>,
+    /// Per shape, whether a gradient or mesh paints in it, in art drawn as pixels too.
+    pub(super) gradient_art: Vec<bool>,
     /// Per shape, the clipping path of the innermost clip group it is in (a clipping path's own
     /// entry is the clip group around its group).
     pub(super) clip_of: Vec<Option<usize>>,
@@ -65,18 +158,19 @@ pub(super) struct Builder {
 impl Builder {
     /// What colour `c` composites as ([`Fill::planes`]).
     fn planes(&self, c: &Color) -> [[f32; 3]; 2] {
-        if self.cmyk {
-            let cms = vectorcraft_color::cms::active();
-            cmyk_planes(cms.to_cmyk(c, cms.settings().intent))
-        } else {
-            [c.to_rgb(); 2]
-        }
+        planes_of(c, self.cmyk)
     }
 
     fn shape(&mut self, path: PathData, rule: FillRule, kind: Kind) -> Option<usize> {
+        self.shape_with(path, rule, kind, None)
+    }
+
+    fn shape_with(&mut self, path: PathData, rule: FillRule, kind: Kind, ramp: Option<Arc<PlacedRamp>>) -> Option<usize> {
         path.bounds()?;
         self.shapes.push(po::Shape::new(path, rule, self.shapes.len() as u64));
         self.kinds.push(kind);
+        self.ramps.push(ramp);
+        self.gradient_art.push(kind.is_gradient());
         self.clip_of.push(self.clip);
         Some(self.shapes.len() - 1)
     }
@@ -95,12 +189,27 @@ impl Builder {
         false
     }
 
+    /// A shape intersected with every enclosing clipping path.
+    pub(super) fn clipped_path(&self, shape: usize) -> PathData {
+        let mut clip = self.clip_of[shape];
+        let mut path = self.shapes[shape].path.clone();
+        let mut rule = self.shapes[shape].rule;
+        while let Some(c) = clip {
+            let mask = &self.shapes[c];
+            path = po::boolean(&path, rule, &mask.path, mask.rule, po::BoolOp::Intersect);
+            rule = FillRule::NonZero;
+            clip = self.clip_of[c];
+        }
+        if rule == FillRule::NonZero { path } else { po::boolean(&path, rule, &path, rule, po::BoolOp::Union) }
+    }
+
     pub(super) fn elem(&mut self, n: &Node) -> Option<Elem> {
         if !n.visible {
             return None;
         }
         let body = if masked(n) || has_effects(n) {
-            self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, Kind::Other)?;
+            let shape = self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, Kind::Other)?;
+            self.gradient_art[shape] = paints_gradient(n);
             Body::Complex
         } else {
             match &n.kind {
@@ -122,23 +231,40 @@ impl Builder {
                 NodeKind::Path { guide: true, .. } => return None,
                 NodeKind::Path { .. } | NodeKind::Compound { .. } => {
                     let (path, rule) = node_path(n)?;
+                    let shown = || n.appearance.items.iter().filter(|i| i.is_fill() && i.visible() && !i.paint().is_none());
+                    // One linear or radial gradient composites with the solids, one place along it at
+                    // a time; with two, a region's color depends on two places at once.
+                    let one_ramp = shown().filter(|i| matches!(i.paint(), Paint::Gradient(g) if ramps(g))).count() == 1;
+                    let mut ramp = None;
                     let mut fills = vec![];
-                    for item in n.appearance.items.iter().filter(|i| i.is_fill() && i.visible() && !i.paint().is_none()) {
+                    for item in shown() {
+                        let fill = |planes, ramp| Fill {
+                            planes,
+                            opacity: item.opacity(),
+                            blend: item.blend(),
+                            paint: item.paint().clone(),
+                            overprint: item.overprint(),
+                            ramp,
+                        };
                         match item.paint() {
-                            Paint::Solid { color, .. } => fills.push(Fill {
-                                planes: self.planes(color),
-                                opacity: item.opacity(),
-                                blend: item.blend(),
-                                paint: item.paint().clone(),
-                                overprint: item.overprint(),
-                            }),
+                            Paint::Solid { color, .. } => fills.push(fill(self.planes(color), None)),
+                            Paint::Gradient(g) if one_ramp && ramps(g) => {
+                                // Placed where the renderer fits it: on the object's geometric bounds.
+                                let mut placed = (**g).clone();
+                                placed.pin(n.geometric_bounds().or_else(|| path.bounds()).unwrap_or_default());
+                                let cmyk = self.cmyk;
+                                let plane = |p: usize| Ramp::new(&placed.gradient, &|c| planes_of(c, cmyk)[p]);
+                                fills.push(fill([[0.0; 3]; 2], Some(Box::new([plane(0), plane(1)]))));
+                                ramp = Some(Arc::new(PlacedRamp::new(placed)));
+                            }
                             p => {
                                 let kind = if matches!(p, Paint::Gradient(_)) { Kind::Gradient } else { Kind::Other };
                                 self.shape(path.clone(), rule, kind);
                             }
                         }
                     }
-                    if fills.is_empty() { Body::Complex } else { Body::Fills { shape: self.shape(path, rule, Kind::Vector)?, fills } }
+                    let kind = if ramp.is_some() { Kind::Ramp } else { Kind::Vector };
+                    if fills.is_empty() { Body::Complex } else { Body::Fills { shape: self.shape_with(path, rule, kind, ramp)?, fills } }
                 }
                 NodeKind::Image(im) => {
                     // A distorted image's frame joins its corners.
@@ -179,6 +305,43 @@ pub(super) const CLEAR: Px = [0.0; 4];
 
 pub(super) const WHITE: Px = [1.0; 4];
 
+/// Whether the visible paints in a region composite smoothly along a gradient.
+pub(super) fn smooth_region(elems: &[Elem], sources: &[usize]) -> bool {
+    fn stack(elems: &[Elem], sources: &[usize]) -> Option<(bool, bool)> {
+        let inside = |shape| sources.binary_search(&shape).is_ok();
+        let mut result: Option<(bool, bool)> = None;
+        for e in elems.iter().filter(|e| e.opacity > 0.0) {
+            let (safe, opaque) = match &e.body {
+                Body::Fills { shape, fills } if inside(*shape) => {
+                    fills.iter().filter(|f| f.opacity > 0.0).fold((true, false), |(safe, opaque), f| {
+                        let covers = f.opacity >= 1.0
+                            && f.blend == BlendMode::Normal
+                            && match &f.paint {
+                                Paint::Solid { .. } => true,
+                                Paint::Gradient(g) => !g.gradient.stops.is_empty() && g.gradient.stops.iter().all(|s| s.opacity >= 1.0),
+                                _ => false,
+                            };
+                        (smooth(f.blend) && (covers || safe), opaque || covers)
+                    })
+                }
+                Body::Group { clip, children } if clip.is_none_or(inside) => {
+                    let Some(got) = stack(children, sources) else { continue };
+                    got
+                }
+                _ => continue,
+            };
+            let safe = safe && smooth(e.blend);
+            let covers = opaque && e.knockout != Knockout::On && e.opacity >= 1.0 && e.blend == BlendMode::Normal;
+            result = Some(match result {
+                Some((prior_safe, prior_opaque)) => (safe && (covers || prior_safe), covers || prior_opaque),
+                None => (safe, covers),
+            });
+        }
+        result
+    }
+    stack(elems, sources).is_none_or(|(safe, _)| safe)
+}
+
 fn premul(p: Px) -> Px {
     [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]
 }
@@ -187,19 +350,42 @@ fn unpremul(q: Px) -> Px {
     if q[3] <= 0.0 { CLEAR } else { [q[0] / q[3], q[1] / q[3], q[2] / q[3], q[3].min(1.0)] }
 }
 
-/// Composites the objects covering one atomic region exactly as the renderer composites pixels
-/// (its transparency groups, non-isolated groups, knockout groups and clip groups): the same
-/// paints cover the whole region, so one colour stands for all of it.
+/// Composites a solid or gradient region as the renderer composites pixels, with transparency,
+/// non-isolated, knockout and clip groups. Gradient colors are sampled at [`Composer::along`].
 pub(super) struct Composer<'a> {
     /// Arrangement shapes covering the region, ascending.
     pub(super) sources: &'a [usize],
-    /// The last solid fill composited.
+    /// The last solid or sampled gradient fill composited.
     pub(super) top: Option<&'a Fill>,
     /// Which of the fills' [`Fill::planes`] composites.
     pub(super) plane: usize,
+    /// The place along its stops (0..1) at which a gradient fill composites.
+    pub(super) along: Option<f32>,
+    /// A gradient fill was composited without [`Self::along`]: the color is not the region's.
+    pub(super) unsampled: bool,
 }
 
 impl<'a> Composer<'a> {
+    /// A composer of the region `sources` cover, at no place along a gradient.
+    pub(super) fn new(sources: &'a [usize]) -> Self {
+        Composer { sources, top: None, plane: 0, along: None, unsampled: false }
+    }
+
+    /// The color fill `f` composites (in [`Self::plane`]) and its opacity.
+    fn color(&mut self, f: &Fill) -> ([f32; 3], f32) {
+        match (&f.ramp, self.along) {
+            (None, _) => (f.planes[self.plane], f.opacity),
+            (Some(r), Some(t)) => {
+                let [x, y, z, a] = r[self.plane].at(t);
+                ([x, y, z], f.opacity * a)
+            }
+            (Some(_), None) => {
+                self.unsampled = true;
+                (f.planes[self.plane], f.opacity)
+            }
+        }
+    }
+
     fn inside(&self, shape: usize) -> bool {
         self.sources.binary_search(&shape).is_ok()
     }
@@ -243,8 +429,8 @@ impl<'a> Composer<'a> {
         match &e.body {
             Body::Fills { shape, fills } if self.inside(*shape) => fills.iter().fold(b, |acc, f| {
                 self.top = Some(f);
-                let [r, g, b] = f.planes[self.plane];
-                composite(f.blend, acc, [r, g, b, f.opacity])
+                let ([r, g, b], a) = self.color(f);
+                composite(f.blend, acc, [r, g, b, a])
             }),
             Body::Group { clip, children } if clip.is_none_or(|c| self.inside(c)) => {
                 if ko {
@@ -274,11 +460,36 @@ impl<'a> Composer<'a> {
         for c in els {
             let s = self.draw(c, CLEAR, true, !c.knockout_shape, true)[3];
             let own = match backdrop {
-                Some(b0) => premul(self.draw(c, b0, true, false, true)).map(|v| v * s),
+                Some(b0) => {
+                    let (over, back) = (premul(self.draw(c, b0, true, false, true)), premul(b0));
+                    let alpha = (over[3] - (1.0 - s) * back[3]).max(0.0);
+                    let rgb = [0, 1, 2].map(|i| (over[i] - (1.0 - s) * back[i]).clamp(0.0, alpha));
+                    [rgb[0], rgb[1], rgb[2], alpha]
+                }
                 None => premul(self.draw(c, CLEAR, true, false, true)),
             };
             acc = [0, 1, 2, 3].map(|i| acc[i] * (1.0 - s) + own[i]);
         }
         unpremul(acc)
+    }
+}
+
+#[cfg(test)]
+mod ramp_tests {
+    use super::*;
+    use vectorcraft_color::{Gradient, GradientStop};
+
+    #[test]
+    fn placed_ramp_prepares_valid_boundaries_and_rejects_nonfinite_ones() {
+        let paint = |offsets: &[f32]| {
+            let stops = offsets.iter().map(|t| GradientStop::new(*t, Color::rgb(1.0, 0.0, 0.0))).collect();
+            GradientPaint::new(Gradient::new(GradientKind::Linear, stops))
+        };
+        let prepared = PlacedRamp::new(paint(&[1.0, -1.0, 0.5, 0.5, 2.0]));
+        let places = prepared.places.as_ref().unwrap();
+        assert!(places.len() >= 2, "cached boundaries contain a span");
+        assert!(places.windows(2).all(|w| w[0] < w[1]));
+        assert!(places.contains(&0.5) && places.iter().all(|t| (0.0..=1.0).contains(t)));
+        assert!(PlacedRamp::new(paint(&[0.0, f32::NAN, 1.0])).places.is_none());
     }
 }

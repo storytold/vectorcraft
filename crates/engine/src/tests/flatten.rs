@@ -328,17 +328,34 @@ fn groups_over_the_region_limit_flatten_as_with_every_region_built() {
     }
 }
 
+/// A red-to-blue gradient fill of `kind` on `id`.
+fn red_to_blue(s: &mut Session, id: u64, kind: &str) {
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    run(s, "paint.setFill", json!({"ids": [id], "gradient": {"kind": kind, "stops": stops}}));
+}
+
+/// The gradient paints of the regions in a flattened group.
+fn region_gradients(s: &Session, group: u64) -> Vec<vectorcraft_color::GradientPaint> {
+    regions(s, group)
+        .iter()
+        .filter_map(|n| match &n.appearance.items[0] {
+            AppearanceItem::Fill(f) => match &f.paint {
+                Paint::Gradient(g) => Some((**g).clone()),
+                _ => None,
+            },
+            AppearanceItem::Stroke(_) => None,
+        })
+        .collect()
+}
+
+/// A conic gradient under a half-transparent object is rasterized; the flat areas stay vector.
 #[test]
 fn gradients_rasterize_and_flat_areas_stay_vector() {
     let _settings = settings_lock();
     for clip in [true, false] {
         let mut s = session();
         let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
-        run(
-            &mut s,
-            "paint.setFill",
-            json!({"ids": [g], "gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
-        );
+        red_to_blue(&mut s, g, "conic");
         let t = rect(&mut s, 80.0, 80.0, 100.0, 100.0, "#20c040");
         run(&mut s, "transparency.set", json!({"ids": [t], "opacity": 50}));
         let before = picture(&s);
@@ -350,6 +367,235 @@ fn gradients_rasterize_and_flat_areas_stay_vector() {
     }
 }
 
+/// A linear or radial gradient under a half-transparent object becomes regions of gradients: the
+/// gradient alone, and its colors under the object, with no image, and the look stays.
+#[test]
+fn linear_and_radial_gradients_under_transparency_stay_gradients() {
+    let _settings = settings_lock();
+    for kind in ["linear", "radial"] {
+        for clip in [true, false] {
+            let mut s = session();
+            let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+            red_to_blue(&mut s, g, kind);
+            let t = rect(&mut s, 80.0, 80.0, 100.0, 100.0, "#20c040");
+            run(&mut s, "transparency.set", json!({"ids": [t], "opacity": 50}));
+            let before = picture(&s);
+            let ((ids, vector, rasterized), preparations) = crate::cmd::flatten::with_source_preparations(|| {
+                flatten(&mut s, json!({"ids": [g, t], "preset": "high", "clipComplexRegions": clip}))
+            });
+            assert_eq!(preparations, 1, "one source preparation shared by both gradient regions");
+            assert_eq!((rasterized, vector), (0, 3), "{kind}, clip {clip}");
+            let grads = region_gradients(&s, ids[0]);
+            assert_eq!(grads.len(), 2, "{kind}, clip {clip}: the gradient alone and under the green");
+            let want = if kind == "linear" { vectorcraft_color::GradientKind::Linear } else { vectorcraft_color::GradientKind::Radial };
+            assert!(grads.iter().all(|p| p.gradient.kind == want), "{kind}");
+            assert!(changed(&before, &picture(&s)) < 0.005, "{kind}, clip {clip}");
+        }
+    }
+}
+
+/// A gradient whose stop opacity changes along it gets stops added until the colors over white
+/// stay within a level of the art's; one whose colors change too often to follow with 256 stops
+/// is rasterized.
+#[test]
+fn a_gradient_with_changing_opacity_gets_the_stops_it_needs() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff", "opacity": 0}]);
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    let before = picture(&s);
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let [grad] = &region_gradients(&s, ids[0])[..] else { panic!("one gradient region") };
+    let n = grad.gradient.stops.len();
+    assert!(n > 2 && n <= 256, "{n} stops");
+    assert!(grad.gradient.stops.iter().all(|st| st.opacity >= 1.0), "opaque over white");
+    assert!(changed(&before, &picture(&s)) < 0.005);
+    // 200 stops that swap color and opacity at each: past 256 stops, it stays an image.
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+    let stops: Vec<Value> = (0..200)
+        .map(|k| json!({"offset": f64::from(k) / 199.0, "color": if k % 2 == 0 { "#ff0000" } else { "#0000ff" }, "opacity": if k % 2 == 0 { 100 } else { 0 }}))
+        .collect();
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    let (_, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 1);
+}
+
+/// Over a gradient, art in a blend mode whose result bends sharply with the colors under it
+/// (Difference, then Darken) leaves the gradient's regions rasterized; art in Multiply or Screen
+/// composites smoothly, so its region becomes a gradient. Both keep their look.
+#[test]
+fn gradients_under_sharp_blend_modes_are_rasterized_and_under_multiply_stay_gradients() {
+    let _settings = settings_lock();
+    let setup = |modes: &[(&str, &str)]| {
+        let mut s = session();
+        let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+        let stops = json!([{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]);
+        run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+        let mut ids = vec![g];
+        for (color, mode) in modes {
+            let t = rect(&mut s, 10.0, 10.0, 180.0, 100.0, color);
+            run(&mut s, "transparency.set", json!({"ids": [t], "blend": mode}));
+            ids.push(t);
+        }
+        (s, ids)
+    };
+    let (mut s, ids) = setup(&[("#202020", "Difference"), ("#191919", "Darken")]);
+    let before = picture(&s);
+    let (_, vector, rasterized) = flatten(&mut s, json!({"ids": ids, "preset": "high"}));
+    assert_eq!((vector, rasterized), (0, 1));
+    assert!(changed(&before, &picture(&s)) < 0.02);
+    for mode in ["Multiply", "Screen"] {
+        let (mut s, ids) = setup(&[("#80c0ff", mode)]);
+        let before = picture(&s);
+        let (ids, vector, rasterized) = flatten(&mut s, json!({"ids": ids, "preset": "high"}));
+        assert_eq!((vector, rasterized), (1, 0), "{mode}");
+        assert_eq!(region_gradients(&s, ids[0]).len(), 1, "{mode}");
+        assert!(changed(&before, &picture(&s)) < 0.005, "{mode}");
+    }
+}
+
+#[test]
+fn flattened_nearly_constant_gradients_keep_their_interior_color() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#ffffff");
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#fbffff", "opacity": 20}]);
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let paints = region_gradients(&s, ids[0]);
+    assert!(!paints.is_empty(), "the interior differs from the first stop by more than the flattening tolerance");
+    let ramp = vectorcraft_color::gradient::Ramp::new(&paints[0].gradient, &Color::to_rgb);
+    let got = ramp.at(0.5)[0];
+    let want = 1.0 - (1.0 - (1.0 + 251.0 / 255.0) / 2.0) * 0.6;
+    assert!((got - want).abs() <= 1.0 / 255.0, "red {got}, expected {want}");
+}
+
+#[test]
+fn flattened_knockout_gradients_match_the_rendered_backdrop() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let blue = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#0000ff");
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#ff0000");
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#ff0000", "opacity": 0}]);
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    run(&mut s, "transparency.set", json!({"ids": [g], "blend": "Multiply"}));
+    let group = run(&mut s, "object.group", json!({"ids": [g]}))["id"].as_u64().unwrap();
+    run(&mut s, "transparency.set", json!({"ids": [group], "knockout": "on"}));
+    let before = picture(&s);
+    let (_, _, rasterized) = flatten(&mut s, json!({"ids": [blue, group], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let after = picture(&s);
+    for x in [55.0, 100.0, 145.0] {
+        let p = Point::new(x, 60.0);
+        let (want, got) = (pixel(&before, p), pixel(&after, p));
+        let error = want.into_iter().zip(got).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        assert!(error <= 3, "{p:?}: {got:?}, expected {want:?}");
+    }
+}
+
+#[test]
+fn flattened_gradients_ignore_disjoint_and_covered_sharp_blends() {
+    let _settings = settings_lock();
+    for covered in [false, true] {
+        let mut s = session();
+        let sharp = rect(&mut s, if covered { 10.0 } else { 130.0 }, 10.0, 60.0, 100.0, "#202020");
+        run(&mut s, "transparency.set", json!({"ids": [sharp], "blend": "Difference"}));
+        let g = rect(&mut s, 10.0, 10.0, 60.0, 100.0, "#ff0000");
+        red_to_blue(&mut s, g, "linear");
+        let group = run(&mut s, "object.group", json!({"ids": [sharp, g]}))["id"].as_u64().unwrap();
+        run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 50}));
+        let before = picture(&s);
+        let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [group], "preset": "high"}));
+        assert_eq!(rasterized, 0, "covered {covered}");
+        assert!(!region_gradients(&s, ids[0]).is_empty(), "covered {covered}");
+        assert!(changed(&before, &picture(&s)) < 0.005, "covered {covered}");
+    }
+}
+
+/// Two linear gradient fills on a half-transparent object stay rasterized.
+#[test]
+fn two_gradient_fills_on_a_transparent_object_stay_rasterized() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    red_to_blue(&mut s, g, "linear");
+    run(&mut s, "appearance.addFill", json!({"ids": [g]}));
+    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+    let (_, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 1);
+}
+
+/// A gradient placed inside its rectangle, with two stops at each end: past each end of its vector
+/// the rectangle keeps showing what it showed there.
+#[test]
+fn a_flattened_gradient_keeps_the_outer_stops_of_its_hard_ends() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+    let stops = json!([
+        {"offset": 0, "color": "#ffff00"},
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 1, "color": "#0000ff", "opacity": 50},
+        {"offset": 1, "color": "#00ff00"}
+    ]);
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    run(&mut s, "paint.setGradientGeom", json!({"ids": [g], "start": [60, 50], "end": [140, 50]}));
+    let before = picture(&s);
+    let (_, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 1, "hard endpoint padding stays in the image");
+    let after = picture(&s);
+    for x in [20, 180] {
+        let (a, b) = (pixel(&before, Point::new(f64::from(x), 60.0)), pixel(&after, Point::new(f64::from(x), 60.0)));
+        let off = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).fold(0, u8::max);
+        assert!(off <= 2, "at x {x}: {a:?} before, {b:?} after");
+    }
+    assert!(changed(&before, &after) < 0.005);
+}
+
+/// In a CMYK document, a gradient under a half-transparent object becomes gradients of CMYK stops;
+/// a black-only gradient stays black only.
+#[test]
+fn a_cmyk_document_s_flattened_gradient_has_cmyk_stops() {
+    let _settings = settings_lock();
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    red_to_blue(&mut s, g, "linear");
+    let t = rect(&mut s, 80.0, 80.0, 100.0, 100.0, "#20c040");
+    run(&mut s, "transparency.set", json!({"ids": [t], "opacity": 50}));
+    let before = picture(&s);
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g, t], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let grads = region_gradients(&s, ids[0]);
+    assert!(!grads.is_empty());
+    assert!(grads.iter().flat_map(|g| &g.gradient.stops).all(|st| matches!(st.color, Color::Cmyk { .. })));
+    assert!(changed(&before, &picture(&s)) < 0.01);
+    // Black ink from 0% to 100% at half opacity: every stop is black ink alone.
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    let stops = json!([{"offset": 0, "color": {"c": 0, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"c": 0, "m": 0, "y": 0, "k": 100}}]);
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let [grad] = &region_gradients(&s, ids[0])[..] else { panic!("one gradient region") };
+    assert!(!grad.gradient.stops.is_empty());
+    let (mut smallest, mut largest) = (f32::INFINITY, f32::NEG_INFINITY);
+    for st in &grad.gradient.stops {
+        let Color::Cmyk { c, m, y, k } = st.color else { panic!("a CMYK stop: {:?}", st.color) };
+        assert!(c.max(m).max(y) < 1e-3 && k <= 0.5 + 1e-3, "{:?}", st.color);
+        smallest = smallest.min(k);
+        largest = largest.max(k);
+    }
+    assert!(largest >= 0.45, "largest K: {largest}");
+    assert!(smallest <= 0.05, "smallest K: {smallest}");
+}
+
 /// A rasterized area is stored as a PNG written with fast compression: its zlib header (RFC 1950)
 /// gives compression level 0, the fastest.
 #[test]
@@ -357,11 +603,7 @@ fn rasterized_areas_are_png_with_fast_compression() {
     let _settings = settings_lock();
     let mut s = session();
     let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
-    run(
-        &mut s,
-        "paint.setFill",
-        json!({"ids": [g], "gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
-    );
+    red_to_blue(&mut s, g, "conic");
     run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 40}));
     let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
     assert_eq!(rasterized, 1);
@@ -391,11 +633,7 @@ fn a_long_rasterized_area_is_placed_whole() {
     let mut s = session();
     // 5569 pt long: more than the renderer's 32,768 pixels a side at the 64 Mpx limit's scale.
     let g = rect(&mut s, 10.0, 10.0, 100.0, 5569.0, "#000000");
-    run(
-        &mut s,
-        "paint.setFill",
-        json!({"ids": [g], "gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
-    );
+    red_to_blue(&mut s, g, "conic");
     run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 40}));
     let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "lineArtPpi": 1200, "gradientPpi": 1200}));
     assert_eq!(rasterized, 1);
@@ -660,6 +898,29 @@ fn preserve_alpha_composites_over_nothing() {
     assert_eq!((r.opacity, shown(r)), (1.0, [255, 128, 128]));
 }
 
+/// With Preserve Alpha a half-transparent gradient keeps its colors and gets stops at half
+/// opacity; over white its stops are opaque and lighter.
+#[test]
+fn preserve_alpha_keeps_a_gradient_s_alpha_in_its_stops() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    red_to_blue(&mut s, g, "linear");
+    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preserveAlpha": true}));
+    assert_eq!(rasterized, 0);
+    let stops_near = |s: &Session, id: u64, want: [([f32; 3], f32); 2]| {
+        let [grad] = &region_gradients(s, id)[..] else { panic!("one gradient region") };
+        let got: Vec<([f32; 3], f32)> = grad.gradient.stops.iter().map(|st| (st.color.to_rgb(), st.opacity)).collect();
+        let near = |(c, a): &([f32; 3], f32), (d, b): &([f32; 3], f32)| (a - b).abs() < 1e-3 && c.iter().zip(d).all(|(x, y)| (x - y).abs() < 1e-3);
+        assert!(got.len() == 2 && got.iter().zip(&want).all(|(g, w)| near(g, w)), "{got:?}");
+    };
+    stops_near(&s, ids[0], [([1.0, 0.0, 0.0], 0.5), ([0.0, 0.0, 1.0], 0.5)]);
+    run(&mut s, "edit.undo", json!({}));
+    let (ids, ..) = flatten(&mut s, json!({"ids": [g]}));
+    stops_near(&s, ids[0], [([1.0, 0.5, 0.5], 1.0), ([0.5, 0.5, 1.0], 1.0)]);
+}
+
 #[test]
 fn single_paints_keep_their_colour_and_overprint() {
     let _settings = settings_lock();
@@ -764,4 +1025,109 @@ fn opacity_masks_are_rasterized_with_their_look() {
     node(&s, ids[0]).walk(&mut |c| masks += c.extras().mask.is_some() as usize);
     assert_eq!(masks, 0, "no transparency is left");
     assert!(changed(&before, &picture(&s)) < 0.02);
+}
+
+#[test]
+fn flattened_constant_gradients_ignore_redundant_source_stops() {
+    let _settings = settings_lock();
+    for varying in [false, true] {
+        let mut s = session();
+        let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+        let stops: Vec<_> = (0..300)
+            .map(|i| {
+                json!({"offset": f64::from(i) / 299.0,
+            "color": if varying && i % 2 == 0 { "#0000ff" } else { "#ff0000" }})
+            })
+            .collect();
+        run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+        run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+        let before = picture(&s);
+        let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high", "clipComplexRegions": true}));
+        if varying {
+            assert!(rasterized > 0, "a genuinely large output still uses an image");
+        } else {
+            assert_eq!(rasterized, 0);
+            assert!(region_gradients(&s, ids[0]).is_empty(), "one solid color");
+            assert!(changed(&before, &picture(&s)) < 0.005);
+        }
+    }
+}
+
+#[test]
+fn flattened_knockout_coverage_does_not_hide_a_sharp_blend() {
+    let _settings = settings_lock();
+    for knockout in ["on", "off"] {
+        let mut s = session();
+        let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+        red_to_blue(&mut s, g, "linear");
+        let difference = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#202020");
+        run(&mut s, "transparency.set", json!({"ids": [difference], "blend": "Difference"}));
+        let blue = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#0000ff");
+        let white = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#ffffff");
+        run(&mut s, "transparency.set", json!({"ids": [white], "opacity": 50}));
+        let group = run(&mut s, "object.group", json!({"ids": [blue, white]}))["id"].as_u64().unwrap();
+        run(&mut s, "transparency.set", json!({"ids": [group], "isolate": true, "knockout": knockout}));
+        let before = picture(&s);
+        let (_, _, rasterized) = flatten(&mut s, json!({"ids": [g, difference, group], "preset": "high"}));
+        assert_eq!(rasterized > 0, knockout == "on", "{knockout}");
+        assert!(changed(&before, &picture(&s)) < 0.005, "{knockout}");
+    }
+}
+
+#[test]
+fn flattened_solid_cover_keeps_its_spot_and_overprint() {
+    let _settings = settings_lock();
+    for (opacity, preserve) in [(100, true), (50, true), (100, false)] {
+        let mut s = session();
+        let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+        red_to_blue(&mut s, g, "linear");
+        if opacity == 50 {
+            let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#ff0000"}]);
+            run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+        }
+        run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+        let cover = rect(&mut s, 80.0, 10.0, 110.0, 100.0, "#000000");
+        run(&mut s, "swatch.new", json!({"name": "Test Ink", "color": {"c": 0, "m": 100, "y": 50, "k": 0}, "spot": true}));
+        run(&mut s, "paint.setFill", json!({"ids": [cover], "swatch": "Test Ink"}));
+        run(&mut s, "object.setOverprint", json!({"ids": [cover], "fill": true}));
+        run(&mut s, "transparency.set", json!({"ids": [cover], "opacity": opacity}));
+        let original = node(&s, cover).appearance.items[0].paint().clone();
+        let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g, cover], "preset": "high", "preserveOverprints": preserve}));
+        assert_eq!(rasterized, 0);
+        let r = regions(&s, ids[0]).into_iter().find(|r| outline(r).winding(Point::new(100.0, 60.0)) != 0).unwrap();
+        let AppearanceItem::Fill(f) = &r.appearance.items[0] else { panic!("fill") };
+        assert!(matches!(f.paint, Paint::Solid { .. }), "constant composites stay solid");
+        let keep_original = opacity == 100 && preserve;
+        assert_eq!(f.paint == original, keep_original);
+        assert_eq!(f.overprint, keep_original);
+    }
+}
+
+#[test]
+fn flattened_near_duplicate_endpoint_uses_the_emitted_span_color() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+    red_to_blue(&mut s, g, "linear");
+    {
+        let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(g)).unwrap();
+        let AppearanceItem::Fill(f) = &mut n.appearance.items[0] else { panic!("fill") };
+        let Paint::Gradient(p) = &mut f.paint else { panic!("gradient") };
+        p.gradient.stops = vec![
+            vectorcraft_color::GradientStop::new(0.0, Color::rgb(1.0, 1.0, 1.0)),
+            vectorcraft_color::GradientStop::new(0.0, Color::rgb(0.9964, 1.0, 1.0)),
+            vectorcraft_color::GradientStop { opacity: 0.2, ..vectorcraft_color::GradientStop::new(1.0, Color::rgb(0.982, 1.0, 1.0)) },
+        ];
+    }
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let [grad] = &region_gradients(&s, ids[0])[..] else { panic!("one gradient") };
+    let ramp = vectorcraft_color::gradient::Ramp::new(&grad.gradient, &Color::to_rgb);
+    for i in 1..100 {
+        let t = i as f32 / 100.0;
+        let red = 0.9964 + (0.982 - 0.9964) * t;
+        let alpha = 1.0 - 0.8 * t;
+        let want = red * alpha + 1.0 - alpha;
+        assert!((ramp.at(t)[0] - want).abs() <= 1.0 / 255.0, "at {t}: {:?}, expected {want}", ramp.at(t));
+    }
 }
