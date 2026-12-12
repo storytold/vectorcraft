@@ -671,9 +671,7 @@ pub(crate) fn source_profile(blob: &ImageBlob, content: &Arc<str>) -> Option<Arc
         }
     };
     let active = cms::active();
-    let find = |kept: &[Weak<SourceProfile>]| {
-        kept.iter().filter_map(Weak::upgrade).find(|s| Arc::ptr_eq(&s.active, &active) && s.profile == profile)
-    };
+    let find = |kept: &[Weak<SourceProfile>]| kept.iter().filter_map(Weak::upgrade).find(|s| Arc::ptr_eq(&s.active, &active) && s.profile == profile);
     if let Some(s) = find(&SOURCES.lock().unwrap_or_else(|e| e.into_inner())) {
         return Some(s);
     }
@@ -965,6 +963,12 @@ mod tests {
             let duplicate_blob = tagged_image(Some(&icc)).unwrap();
             let duplicate = source_profile(&duplicate_blob, &images::blob_id(&duplicate_blob).content).unwrap();
             assert!(Arc::ptr_eq(&source, &duplicate));
+            let other_icc = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+            let other_blob = tagged_image(Some(&other_icc)).unwrap();
+            let other = source_profile(&other_blob, &images::blob_id(&other_blob).content).unwrap();
+            assert_ne!(source.generation, other.generation, "different profiles must not share conversion identity");
+            let magenta = [0.0, 1.0, 0.0, 0.0];
+            assert_ne!(source.own.cmyk_to_srgb(magenta, false), other.own.cmyk_to_srgb(magenta, false));
             let generation = source.generation;
             let weak = Arc::downgrade(&source);
             let _table = source.table();
