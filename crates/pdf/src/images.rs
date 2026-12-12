@@ -794,7 +794,9 @@ fn recode_peak(
     }
     let resized = samples.checked_add(input.resize_bytes(target, resampling(rule))?)?;
     // Once resized, only the result, its possible RGBA copy, and the writer's samples remain.
-    let rgba = raster_bytes(target, input.bpp + 4)?;
+    // Matching RGBA8 buffers move into encoding without another copy.
+    let rgba_copy = if input.bpp == 4 && input.alpha && !input.gray { 0 } else { input.bpp };
+    let rgba = raster_bytes(target, rgba_copy + 4)?;
     let encoded = rgba.max(encode_bytes(target, matches!(convert, Some(Pixels::Cmyk(_))), input.gray, !input.opaque)?);
     Some(resized.max(encoded))
 }
@@ -831,15 +833,16 @@ fn fit_peak(input: Raster, dims: (u32, u32), gray: bool) -> Option<(u64, Raster)
     Some((classified.max(resized).max(gray_copy), fitted))
 }
 
-/// The most bytes held at once while `input` (`gray` or not, `deep`: more than 8 bits a sample)
-/// is converted from its ICC profile ([`into_srgb`]), and the layout of the converted pixels.
-fn profile_peak(input: Raster, gray: bool, deep: bool) -> Option<(u64, Raster)> {
-    let channels = if gray { 2 } else { 4 };
+/// The peak while `input` is converted from its ICC profile, and the converted sample layout.
+/// `deep` keeps more than 8 bits a sample. Only originally monochrome levels (`mono`) need a
+/// second classification copy to decide whether the converted levels are gray.
+fn profile_peak(input: Raster, mono: bool, deep: bool) -> Option<(u64, Raster)> {
+    let channels = if input.gray { 2 } else { 4 };
     let output = Raster { bpp: input.bpp.max(channels * if deep { 2 } else { 1 }), alpha: true, ..input };
     let samples = output.bytes()?;
     let floats = (ICC_RUN * 6 * size_of::<f32>()) as u64;
     let converting = input.bytes()?.checked_add(samples)?.checked_add(floats)?;
-    let classified = samples.checked_add(if gray { raster_bytes(input.dims, 2)? } else { 0 })?;
+    let classified = samples.checked_add(if mono { raster_bytes(input.dims, 2)? } else { 0 })?;
     Some((converting.max(classified), output))
 }
 
@@ -989,9 +992,9 @@ fn recode_header(bytes: &[u8]) -> Option<RecodeHeader> {
 /// ([`ToSrgb::then`]); grey ones keep their profile unless the destination is sRGB
 /// ([`ToSrgb::grey`]). `interpolate` lets viewers smooth it. An image of more pixels than are
 /// written ([`MAX_EMBED_PIXELS`]) is never kept as it is ([`Recoded::oversize`]): it is scaled
-/// down to fit ([`fit_size`], [`fitted`]) before the settings apply. An image is decoded only
-/// when everything it holds at once fits one memory budget ([`MAX_RECODE_BYTES`]); otherwise it
-/// is [`Recoded::budget_refused`]. An image that can't be decoded is kept as it is, with a
+/// down to fit ([`fit_size`], [`fitted`]) before the settings apply. Decoding, classification,
+/// profile conversion, and the selected encoding path each fit one memory budget ([`MAX_RECODE_BYTES`]); otherwise
+/// the image is [`Recoded::budget_refused`]. An image that can't be decoded is kept as it is, with a
 /// warning when its pixels were to be converted to sRGB. When `convert` was to convert its
 /// colors, it is [`Recoded::unconverted`] if its header can't be read (it may be in color) or it
 /// is refused by the budget; a color image whose pixel data can't be read is not. When an
@@ -1013,11 +1016,15 @@ pub(crate) fn recode(
     let jpeg = bytes.starts_with(&[0xff, 0xd8]);
     let dims = fit_size(source_dims, max_embed_pixels());
     let oversize = dims != source_dims;
-    let keep = Recoded { oversize: oversize.then_some(source_dims), ..keep };
     let grey = !original.has_color();
+    let keep = Recoded { oversize: oversize.then_some(source_dims), unconverted: convert.is_some() && !grey, ..keep };
     let compatibility = (!sixteen_bit && original.bits_per_pixel() > 8 * u16::from(original.channel_count()))
         || (!jpeg && header.profile && profiles != SourceProfiles::Keep)
         || (!jpeg && !bytes.starts_with(b"\x89PNG"));
+    // Apply the gray policy before deciding whether any decoding is needed.
+    let then = to_srgb.and_then(|t| t.then);
+    let to_srgb = to_srgb.filter(|t| !grey || t.grey);
+    let convert = convert.filter(|_| !grey);
     let color_rule = rule(c, if grey { Kind::Gray } else { Kind::Color });
     let mono_rule = grey.then(|| rule(c, Kind::Mono));
     // True pass-through needs neither a decoder nor a raster reservation.
@@ -1053,8 +1060,6 @@ pub(crate) fn recode(
 
     // Pixels in a profile they are converted from are decoded, whatever the Compression settings.
     // Grey pixels keep their profile unless the destination is sRGB ([`ToSrgb::grey`]).
-    let then = to_srgb.and_then(|t| t.then);
-    let to_srgb = to_srgb.filter(|t| !grey || t.grey);
     // Converted to the destination as sRGB, as before, when the profile can't be read; an image
     // scaled down to fit reports the failed conversion as a note.
     let mut note = None;
@@ -1084,10 +1089,9 @@ pub(crate) fn recode(
     // Pixels that can't be decoded are kept as they are, with a warning when they were to be
     // converted.
     let keep = Recoded { warning: source.as_ref().map(|_| UNDECODED), unconverted: false, ..keep };
-    // Pixels the budget refuses are not decoded either, with the same warning.
+    // A refused allocation omits the image, even if decoding or conversion already succeeded.
     let refused =
         || Recoded { budget_refused: Some(source_dims), warning: keep.warning, unconverted: convert.is_some() && !grey, ..Recoded::default() };
-    let convert = convert.filter(|_| !grey);
     if !compatibility
         && source.is_none()
         && convert.is_none()
@@ -1097,29 +1101,40 @@ pub(crate) fn recode(
         return Recoded { warning: color_rule.instead, ..keep };
     }
 
-    let peak = || {
+    let defer_encoding = grey && source.is_some();
+    let peak = |selected: Option<(Kind, &Rule)>, encoding: bool| {
+        let writing = selected.map_or(&color_rule, |(_, rule)| rule);
+        let alternate = mono_rule.as_ref().filter(|_| selected.is_none());
         let (mut peak, mut fitted) = fit_peak(input, dims, grey)?;
-        if source.is_some() {
+        if let Some((_, t)) = &source {
             let deep = original.bits_per_pixel() > 8 * u16::from(original.channel_count());
-            let (converted, output) = profile_peak(fitted, grey, deep)?;
-            peak = peak.max(converted);
+            let mono = grey && selected.is_none_or(|(kind, _)| kind == Kind::Mono);
+            let (converted, output) = profile_peak(fitted, mono, deep)?;
+            // Profile-only output can return directly, so include its native packing too.
+            peak = peak.max(converted).max(native_peak(output, deep && t.sixteen_bit)?);
             // The ICC transform can fail and fall back to the original pixel layout.
             fitted = output;
-            if jpeg && kept(&color_rule) && convert.is_none() && then.is_none() {
+            if jpeg && kept(writing) && convert.is_none() && then.is_none() {
                 peak = peak.max(output.bytes()?.checked_add(bytes.len() as u64)?);
             }
         }
-        for rule in std::iter::once(&color_rule).chain(mono_rule.as_ref()) {
-            peak = peak.max(recode_peak(fitted, rule, size, jpeg, convert, source.as_ref().map(|(_, t)| *t), oversize)?);
-        }
-        // Compatibility packing can retain native sample depth, so reserve its peak too.
-        if compatibility && !oversize && (kept(&color_rule) || mono_rule.as_ref().is_some_and(&kept)) {
-            let deep = sixteen_bit && original.bits_per_pixel() > 8 * u16::from(original.channel_count());
-            peak = peak.max(native_peak(input, deep)?);
+        if encoding {
+            for rule in std::iter::once(writing).chain(alternate) {
+                peak = peak.max(recode_peak(fitted, rule, size, jpeg, convert, source.as_ref().map(|(_, t)| *t), oversize)?);
+            }
+            // Compatibility packing can retain native sample depth, so reserve its peak too.
+            if compatibility && !oversize && (kept(writing) || alternate.is_some_and(&kept)) {
+                let deep = sixteen_bit && original.bits_per_pixel() > 8 * u16::from(original.channel_count());
+                peak = peak.max(native_peak(input, deep)?);
+            }
         }
         Some(peak.saturating_sub(decoded_bytes.checked_add(codec_bytes)?))
     };
-    let Some(workspace) = peak().and_then(|bytes| budget.reserve(bytes)) else { return refused() };
+    // Classify gray pixels before charging for a compression rule they may not use.
+    // Decoder storage is gone before the classification copy is made.
+    let classify_first = grey;
+    let initial = if classify_first { raster_bytes(source_dims, 2).map(|n| n.saturating_sub(codec_bytes)) } else { peak(None, !defer_encoding) };
+    let Some(mut workspace) = initial.and_then(|bytes| budget.reserve(bytes)) else { return refused() };
 
     // The raster reservation covers the destination of the decode. Codec-private scratch is
     // subject to the decoder's own limits where supported.
@@ -1145,6 +1160,13 @@ pub(crate) fn recode(
     let mut rule = self::rule(c, kind);
     if !compatibility && kept(&rule) && convert.is_none() && source.is_none() {
         return Recoded { warning: rule.instead, ..keep };
+    }
+    if classify_first {
+        drop(workspace);
+        workspace = match peak(Some((kind, &rule)), !defer_encoding).and_then(|bytes| budget.reserve(bytes)) {
+            Some(reservation) => reservation,
+            None => return refused(),
+        };
     }
     let mut img = if oversize { fitted(img, dims, grey) } else { img };
     // Converted from its profile: then by `convert`, else by the conversion `to_srgb` gives.
@@ -1207,6 +1229,24 @@ pub(crate) fn recode(
     }
     drop(codec);
     let convert = if from_profile { convert.or_else(|| then.and_then(crate::output::ColorOut::tagged_pixels)) } else { convert };
+    if defer_encoding {
+        // The transform can change monochrome levels to gray. Charge only the rule selected
+        // by its actual output, before the settings resize or pack those pixels.
+        let color = img.color();
+        let current = Raster {
+            dims: (img.width(), img.height()),
+            bpp: u64::from(color.bytes_per_pixel()),
+            alpha: color.has_alpha(),
+            gray: grey,
+            opaque: input.opaque,
+        };
+        drop(workspace);
+        let encoding_peak = recode_peak(current, &rule, size, jpeg, convert, source.as_ref().map(|(_, t)| *t), oversize);
+        workspace = match encoding_peak.and_then(|n| budget.reserve(n.saturating_sub(decoded_bytes))) {
+            Some(reservation) => reservation,
+            None => return refused(),
+        };
+    }
     // Keep the source profile only when no profile or destination conversion was attempted.
     // A failed profile transform also drops it, even though the source samples are retained.
     let want = if kind == Kind::Color { *b"RGB " } else { *b"GRAY" };

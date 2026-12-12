@@ -603,6 +603,167 @@ fn gray_zip_uses_one_sample_and_no_alpha_in_its_budget() {
     assert!(image_sizes(&refused.bytes).is_empty());
 }
 
+// Destination setup and real 16-bit PNG/PDF serialization exercise retained profiles and masks.
+#[test]
+fn gray_pass_through_applies_the_destination_policy_before_probing_profiles() {
+    use vectorcraft_color::cms::{GENERIC_CMYK, SRGB, WIDE_GAMUT_RGB};
+    let pixels = DynamicImage::ImageLumaA16(image::ImageBuffer::from_pixel(64, 64, image::LumaA([23_000u16, 40_000])));
+    let bytes = tagged(&pixels, &gray_profile(&[0x01CD]), ImageFormat::Png);
+    let d = image_doc(bytes, "image/png", (64, 64));
+    let settings = json!({"output": {"conversion": "preserveNumbers", "destination": WIDE_GAMUT_RGB}});
+    let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+    let written = export_with_image_limits(&d, settings.clone(), 4096, 100_000);
+    assert_eq!(image_sizes(&written.bytes), [(64, 64), (64, 64)]);
+    assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+    assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before);
+    let spaces = image_spaces(&written.bytes);
+    assert!(spaces.iter().any(|s| s.bits == 16 && s.smask && s.icc.is_some()), "{spaces:?}");
+    let mut cmyk = settings.clone();
+    cmyk["output"]["destination"] = json!(GENERIC_CMYK);
+    let written = export_with_image_limits(&d, cmyk, 4096, 100_000);
+    assert_eq!(image_sizes(&written.bytes), [(64, 64), (64, 64)]);
+    assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+    for change in ["conversion", "compression", "compatibility"] {
+        let mut settings = settings.clone();
+        match change {
+            "conversion" => settings["output"]["destination"] = json!(SRGB),
+            "compression" => settings["compression"] = json!({"gray": {"compression": "jpeg"}}),
+            _ => settings["compatibility"] = json!("1.3"),
+        }
+        let refused = export_with_image_limits(&d, settings, 4096, 100_000);
+        assert!(has_budget_warning(&refused, "64 × 64"), "{change}: {:?}", refused.warnings);
+        assert!(image_sizes(&refused.bytes).is_empty());
+    }
+}
+
+// Real JPEG encoding and PDF serialization distinguish retained data from ZIP output and bad scans.
+#[test]
+fn gray_jpeg_classification_reserves_only_the_selected_encoding_path() {
+    let settings =
+        json!({"compression": {"gray": {"compression": "auto", "downsample": "none"}, "mono": {"compression": "zip", "downsample": "none"}}});
+    for level in [90, 0] {
+        let pixels = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(64, 64, image::Luma([level])));
+        let bytes = encoded(pixels, ImageFormat::Jpeg);
+        let d = image_doc(bytes.clone(), "image/jpeg", (64, 64));
+        let report = export_with_image_limits(&d, settings.clone(), 4096, 18_000);
+        if level == 90 {
+            assert_eq!(image_sizes(&report.bytes), [(64, 64)], "{:?}", report.warnings);
+            assert_eq!(image_data(&report.bytes), [bytes]);
+            assert_eq!(image_spaces(&report.bytes)[0].filter, "DCTDecode");
+            assert!(report.warnings.is_empty());
+        } else {
+            assert!(has_budget_warning(&report, "64 × 64"), "{:?}", report.warnings);
+            assert!(image_sizes(&report.bytes).is_empty());
+            let fits = export_with_image_limits(&d, settings.clone(), 4096, 30_000);
+            assert_eq!(image_sizes(&fits.bytes), [(64, 64)]);
+            assert_eq!(image_spaces(&fits.bytes)[0].filter, "FlateDecode");
+        }
+        let refused = export_with_image_limits(&d, settings.clone(), 4096, 10_000);
+        assert!(has_budget_warning(&refused, "64 × 64"));
+        assert!(image_sizes(&refused.bytes).is_empty());
+    }
+    // A bad scan reaches the decoder after classification storage was reserved.
+    let mut broken = encoded(image::GrayImage::from_pixel(64, 64, image::Luma([90])).into(), ImageFormat::Jpeg);
+    let scan = broken.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    broken[scan + 5] = 2; // The scan refers to a component absent from the gray frame.
+    assert!(image::load_from_memory(&broken).is_err());
+    let settings: PdfSettings = serde_json::from_value(settings).unwrap();
+    let old_budget = crate::images::TEST_RECODE_BYTES.replace(18_000);
+    let result = crate::images::recode(
+        &broken,
+        (64.0, 64.0),
+        &settings.compression,
+        false,
+        None,
+        crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb: None, sixteen_bit: true },
+    );
+    let remaining = crate::images::TEST_RECODE_BYTES.replace(old_budget);
+    assert!(result.image.is_none() && result.budget_refused.is_none());
+    assert_eq!(remaining, 18_000, "failed decoding releases the classification reservation");
+}
+
+// A 512 × 512 tagged raster makes the competing resize workspace exceed native conversion storage.
+#[test]
+fn converted_gray_pixels_do_not_reserve_the_unused_monochrome_resize() {
+    use vectorcraft_color::cms::SRGB;
+    let pixels = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(512, 512, image::Luma([90])));
+    let d = image_doc(tagged(&pixels, &gray_profile(&[0x01CD]), ImageFormat::Png), "image/png", (512, 512));
+    let settings = json!({
+        "output": {"conversion": "destination", "destination": SRGB},
+        "compression": {"mono": {"downsample": "bicubic", "ppi": 72, "abovePpi": 100}}
+    });
+    let written = export_with_image_limits(&d, settings.clone(), 512 * 512, 1_000_000);
+    assert_eq!(image_sizes(&written.bytes), [(512, 512)], "{:?}", written.warnings);
+    assert!(written.warnings.is_empty());
+    let samples = image_samples(&written.bytes);
+    assert!(samples.len() == 1 && samples[0].len() == 512 * 512 && samples[0].iter().all(|&sample| sample != 90));
+    let refused = export_with_image_limits(&d, settings, 512 * 512, 800_000);
+    assert!(has_budget_warning(&refused, "512 × 512"));
+    assert!(image_sizes(&refused.bytes).is_empty());
+}
+
+// A tagged JPEG exercises profile conversion followed by encoding, rather than native packing.
+#[test]
+fn profile_conversion_does_not_charge_a_moved_rgba_buffer_twice() {
+    use vectorcraft_color::cms::{DISPLAY_P3, SRGB, icc_bytes};
+    let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(512, 512, image::Rgb([60, 120, 200])));
+    let source = tagged(&pixels, &icc_bytes(DISPLAY_P3).unwrap(), ImageFormat::Jpeg);
+    let d = image_doc(source.clone(), "image/jpeg", (512, 512));
+    let settings = json!({"output": {"conversion": "destination", "destination": SRGB}});
+    let written = export_with_image_limits(&d, settings.clone(), 512 * 512, 2_000_000);
+    assert_eq!(image_sizes(&written.bytes), [(512, 512)], "{:?}", written.warnings);
+    assert!(written.warnings.is_empty());
+    let spaces = image_spaces(&written.bytes);
+    assert!(spaces.len() == 1 && spaces[0].space == "DeviceRGB" && spaces[0].filter == "DCTDecode", "{spaces:?}");
+    assert_ne!(image_data(&written.bytes), [source]);
+    let refused = export_with_image_limits(&d, settings, 512 * 512, 1_800_000);
+    assert!(has_budget_warning(&refused, "512 × 512"));
+    assert!(image_sizes(&refused.bytes).is_empty());
+}
+
+// A full tagged raster makes an unused gray resize cost more than the selected native output.
+#[test]
+fn profiled_monochrome_that_stays_monochrome_does_not_reserve_gray_resize() {
+    let pixels = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(512, 512, image::Luma([0])));
+    let d = image_doc(tagged(&pixels, &gray_profile(&[0x01CD]), ImageFormat::Png), "image/png", (512, 512));
+    let settings = json!({
+        "output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB},
+        "compression": {"gray": {"downsample": "bicubic", "ppi": 72, "abovePpi": 100}}
+    });
+    let written = export_with_image_limits(&d, settings, 512 * 512, 1_200_000);
+    assert_eq!(image_sizes(&written.bytes), [(512, 512)], "{:?}", written.warnings);
+    assert!(written.warnings.is_empty());
+    let samples = image_samples(&written.bytes);
+    assert!(samples.len() == 1 && samples[0].len() == 512 * 512 && samples[0].iter().all(|&sample| sample == 0));
+}
+
+// The profile moves black into gray, selecting a resize whose workspace exceeds native packing.
+#[test]
+fn converted_monochrome_levels_reserve_the_selected_gray_resize() {
+    let pixels = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(512, 512, image::Luma([0])));
+    let profile = gray_profile(&[16_384, 49_151]);
+    let parsed = vectorcraft_color::cms::IccProfile::from_bytes(None, &profile).unwrap();
+    let mut converted = [0.0; 3];
+    parsed.to_srgb_pixels(&[0.0], &mut converted, vectorcraft_color::cms::Intent::RelativeColorimetric).unwrap();
+    assert!(converted.iter().all(|&v| v > 0.0 && v < 1.0), "{converted:?}");
+    let d = image_doc(tagged(&pixels, &profile, ImageFormat::Png), "image/png", (512, 512));
+    let settings = json!({
+        "output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB},
+        "compression": {"gray": {"downsample": "bicubic", "ppi": 72, "abovePpi": 100}}
+    });
+    let refused = export_with_image_limits(&d, settings.clone(), 512 * 512, 1_200_000);
+    assert!(has_budget_warning(&refused, "512 × 512"), "{:?}", refused.warnings);
+    assert!(!refused.warnings.iter().any(|w| w.contains("couldn't be decoded")), "{:?}", refused.warnings);
+    assert!(image_sizes(&refused.bytes).is_empty());
+    let written = export_with_image_limits(&d, settings, 512 * 512, 4_000_000);
+    let sizes = image_sizes(&written.bytes);
+    assert!(sizes.len() == 1 && sizes[0].0 < 512 && sizes[0].1 < 512, "{sizes:?}");
+    let expected = (converted.iter().sum::<f32>() / 3.0 * 255.0).round() as u8;
+    let samples = image_samples(&written.bytes);
+    assert!(samples.len() == 1 && samples[0].len() == (sizes[0].0 * sizes[0].1) as usize && samples[0].iter().all(|v| v.abs_diff(expected) <= 1));
+    assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+}
+
 #[test]
 fn native_profile_output_does_not_reserve_rgba_encoding() {
     let gray = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(512, 512, image::Luma([90])));
