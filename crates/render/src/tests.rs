@@ -1277,6 +1277,7 @@ fn node_thumbnail_inner_glow_preserves_image_alpha_at_tiny_sizes() {
                     params: serde_json::json!({"blur": 2, "color": "#ffffff", "mode": "normal", "opacity": opacity, "source": source}),
                     visible: true,
                 });
+                let before_pixels = OFFSCREEN_PIXELS.with(|n| n.get());
                 let glow = renderer.render_node_thumbnail(&doc, &effected, 32, None).unwrap();
                 let pixels = glow.pixels.as_chunks::<4>().0;
                 assert_eq!(pixels.len(), base.len(), "the glow preserves the thumbnail's pixel count");
@@ -1292,6 +1293,8 @@ fn node_thumbnail_inner_glow_preserves_image_alpha_at_tiny_sizes() {
                 }
                 if opacity == 0 {
                     assert_eq!(glow.pixels, plain.pixels, "zero opacity leaves the base image intact");
+                    let after_pixels = OFFSCREEN_PIXELS.with(|n| n.get());
+                    assert_eq!(after_pixels, before_pixels, "{scale} {source}: a zero-opacity glow needs no offscreen raster");
                 }
                 light.push(pixels.iter().map(|p| u64::from(p[0])).sum::<u64>());
             }

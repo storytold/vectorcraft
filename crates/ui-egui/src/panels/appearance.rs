@@ -198,6 +198,8 @@ pub(crate) struct AppearancePanel {
     pub(crate) popup_row: Option<RowKey>,
     /// The fill/stroke row whose swatch shows the document's swatches.
     pub(crate) swatches_for: Option<RowKey>,
+    /// Reveal the current swatch on the next opening, without pinning subsequent scrolling.
+    reveal_swatch: bool,
     /// The row whose context menu the list last asked for.
     pub(crate) menu: Option<RowKey>,
     /// The Rasterize effect whose inline editor has Other picked as its Resolution.
@@ -795,8 +797,9 @@ struct Pass {
     acts: Vec<Act>,
     /// The name links shown, by row: a row's popover hangs from its link.
     links: Vec<(RowKey, egui::Response)>,
-    /// The swatches shown, by row, with what they paint: the swatch popover hangs from its swatch.
-    swatches: Vec<(RowKey, Painted, egui::Response)>,
+    /// The swatches shown, by row, with what they paint and the swatch their paint comes from: the swatch popover
+    /// hangs from its swatch and shows that swatch chosen.
+    swatches: Vec<(RowKey, Painted, Option<String>, egui::Response)>,
     /// The list built the editor [`AppearancePanel::other_resolution`] names, with Other.
     other_shown: bool,
 }
@@ -924,16 +927,23 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
     let painted = if new_art { Painted::NewArt { fill } } else { Painted::Item(i) };
     let well = paint_swatch(crate::i18n::fmt(tl!("{row} swatch"), &[("row", name)]), it.paint())
         .tooltip(tl!("Click to choose a swatch, Shift-click to mix a colour"));
-    row.trailing_field(well, swatch_output(cx.pass, key, painted))
+    let current = current_swatch(cx.app, it.paint());
+    row.trailing_field(well, swatch_output(cx.pass, key, painted, current))
 }
 
-fn swatch_output(pass: &RefCell<Pass>, key: RowKey, painted: Painted) -> impl FnOnce(SwatchOutput) + '_ {
+/// The swatch of the active document that `paint` comes from. Every row looks it up, since a click opens the row's
+/// swatches only after the rows of that pass are built.
+fn current_swatch(app: &VectorcraftApp, paint: &Paint) -> Option<String> {
+    super::swatches::swatch_of(&app.session.active()?.doc, paint)
+}
+
+fn swatch_output(pass: &RefCell<Pass>, key: RowKey, painted: Painted, current: Option<String>) -> impl FnOnce(SwatchOutput) + '_ {
     move |out| {
         let mut pass = pass.borrow_mut();
         if let Some(activation) = out.activation {
             pass.acts.push(Act::Swatch(key, painted, activation.mods.shift));
         }
-        pass.swatches.push((key, painted, out.response));
+        pass.swatches.push((key, painted, current, out.response));
     }
 }
 
@@ -1022,7 +1032,8 @@ fn contents_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
             let fill = n.proxy_paint_only(false, None).unwrap_or(&Paint::None);
             let target = Painted::CharactersFill { document: (st.uid, st.reverts), node: n.id };
             let well = paint_swatch(tl!("Characters fill swatch"), fill).tooltip(tl!("Click to choose a swatch"));
-            row = row.trailing_field(well, swatch_output(cx.pass, RowKey::Contents, target));
+            let current = current_swatch(cx.app, fill);
+            row = row.trailing_field(well, swatch_output(cx.pass, RowKey::Contents, target, current));
         }
     }
     match n.kind {
@@ -1469,6 +1480,7 @@ fn swatch_pressed(app: &mut VectorcraftApp, key: RowKey, painted: Painted, shift
             select_row(app, Sel::Contents);
             // A second click still opens the same swatches, including when used as a double-click.
             let panel = &mut app.ui.appearance_panel;
+            panel.reveal_swatch = panel.swatches_for != Some(key) || panel.characters_swatch_target != Some(painted);
             panel.swatches_for = Some(key);
             panel.characters_swatch_target = Some(painted);
             return;
@@ -1476,6 +1488,7 @@ fn swatch_pressed(app: &mut VectorcraftApp, key: RowKey, painted: Painted, shift
         _ if !shift => {
             let panel = &mut app.ui.appearance_panel;
             panel.swatches_for = (panel.swatches_for != Some(key)).then_some(key);
+            panel.reveal_swatch = panel.swatches_for.is_some();
             return;
         }
         Painted::Item(i) => select_row(app, Sel::Item(i)),
@@ -1523,19 +1536,23 @@ fn show_row_popup(app: &mut VectorcraftApp, ui: &mut Ui, links: &[(RowKey, egui:
     }
 }
 
-/// The swatches a row's swatch shows (`swatches`: the swatches shown, with what they paint); a pick
-/// or a press outside puts them away, as does the row leaving the view.
-fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, egui::Response)]) {
+/// The swatches a row's swatch shows (`swatches`: the swatches shown, with what they paint and the swatch their paint
+/// comes from), with that swatch chosen; a pick or a press outside puts them away, as does the row leaving the view.
+fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, Option<String>, egui::Response)]) {
     let panel = &mut app.ui.appearance_panel;
     let Some(row) = panel.swatches_for else { return };
-    let Some((_, target, opener)) = swatches.iter().find(|(key, target, _)| {
+    let Some((_, target, current, opener)) = swatches.iter().find(|(key, target, _, _)| {
         *key == row && (!matches!(target, Painted::CharactersFill { .. }) || panel.characters_swatch_target == Some(*target))
     }) else {
         app.ui.appearance_panel.swatches_for = None;
         return;
     };
+    let reveal = std::mem::take(&mut panel.reveal_swatch);
     let mut open = true;
-    let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| swatch_picker(app, ui, *target)).inner;
+    let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open))
+        .opened_by(opener)
+        .show(ui, |ui, _| swatch_picker(app, ui, *target, current.as_deref(), reveal))
+        .inner;
     if !open || picked == Some(true) {
         app.ui.appearance_panel.swatches_for = None;
     }
@@ -1556,7 +1573,7 @@ fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
         _ => serde_json::Map::new(),
     };
     if e.id == vectorcraft_effects::addons::halftone::HALFTONE {
-        crate::dialogs::halftone::canonical_style(&mut values);
+        crate::dialogs::halftone::canonical_choices(&mut values);
     } else if e.id == vectorcraft_effects::RASTERIZE {
         raster_effects::preset_of(&mut values);
     }
@@ -1585,9 +1602,9 @@ fn doc_swatches(doc: &Document) -> impl Iterator<Item = (&String, &Paint)> {
     doc.swatches.iter().chain(doc.swatch_groups.iter().flat_map(|g| &g.swatches)).map(|s| (&s.name, &s.paint))
 }
 
-/// The document's swatches (its own, then its groups') as chips; a pick paints `target`. Whether a
-/// swatch was picked.
-fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted) -> bool {
+/// The document's swatches (its own, then its groups') as chips, with `current` (the swatch the target's paint comes
+/// from) chosen and revealed when `reveal` requests it; a pick paints `target`. Whether a swatch was picked.
+fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current: Option<&str>, reveal: bool) -> bool {
     // The source borrows the document until it drops, before the pick runs its command.
     let (name, none) = {
         let Some(st) = app.session.active() else { return false };
@@ -1599,13 +1616,18 @@ fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted) -> bool
                 .collect()
         });
         let source = PresetSource::new(DocSwatches { uid: st.uid, revision: st.revision, doc: &st.doc }, fns);
-        let out = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)
+        let chosen = current.map(str::to_owned).map_or_else(Selection::default, Selection::single);
+        let mut browser = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)
+            .selection(Bind::given(chosen))
             .tiles(PresetTiles::Chips)
             .view_lock(PresetView::Grid)
             .row_menu(PresetRowMenu::Off)
             .columns(SWATCH_COLUMNS)
-            .max_rows(SWATCH_ROWS)
-            .show(ui);
+            .max_rows(SWATCH_ROWS);
+        if let Some(name) = current.filter(|_| reveal) {
+            browser = browser.reveal(name.to_owned());
+        }
+        let out = browser.show(ui);
         let picked = out.events.into_iter().find_map(|event| match event {
             PresetEvent::Select { key, .. } | PresetEvent::Activate { key, .. } => Some(key),
             _ => None,

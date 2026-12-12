@@ -144,6 +144,64 @@ fn a_3d_row_sets_its_param_previews_and_applies_in_one_step() {
     }
 }
 
+/// The classic effects' Cap is a Boolean on every page: each page previews and has no refusal, with Preview on or
+/// off, and OK pressed on it applies the cap chosen on the Object page.
+#[test]
+fn the_classic_cap_stays_a_boolean_on_every_page() {
+    use craft::ui::dialog::StackDialog as _;
+
+    use super::super::three_d;
+
+    let mut h = ThreeD::new(app_with(SQUARE));
+    h.settle();
+    for effect in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
+        for solid in [true, false] {
+            for page in ["rotation", "lighting", "mapArt"] {
+                let name = format!("{effect}, {page}, cap {solid}");
+                reopen(&mut h, json!({"effect": effect, "item": null}));
+                if !solid {
+                    h.choose("Cap", "Solid", "Hollow");
+                }
+                let ctx = h.fixture.ctx().clone();
+                for at in ["object", page] {
+                    h.set("__page", json!(at));
+                    for wrong in [json!("hollow"), json!("true"), json!(1), Value::Null] {
+                        let set = three_d::with_fields(&mut h.app(), |d| d.set_json_field(&ctx, "cap", wrong.clone()));
+                        assert!(matches!(set, Some(Err(_))), "{name}: cap refuses {wrong} on {at}");
+                    }
+                }
+                // Map Art has no tabs, so it takes none of the other pages' settings.
+                if page != "mapArt" {
+                    // The other settings take null to clear one, and the bevel takes a custom bevel's name.
+                    if effect == CLASSIC_EXTRUDE {
+                        for (key, value) in [("bevel", json!({"custom": "Steps"})), ("bevelInside", json!(true))] {
+                            h.set(key, value.clone());
+                            assert_eq!(h.json(key), value, "{name}: {key} takes {value}");
+                            h.set(key, Value::Null);
+                            assert!(h.fields().get(key).is_none(), "{name}: null clears {key}");
+                        }
+                    }
+                    for cap in [!solid, solid] {
+                        h.set("cap", json!(cap));
+                        assert_eq!(h.json("cap"), json!(cap), "{name}: cap takes {cap}");
+                    }
+                }
+                for preview in [false, true] {
+                    h.set("preview", json!(preview));
+                    let refusal = three_d::with_fields(&mut h.app(), |d| d.held_state()).flatten();
+                    assert!(refusal.is_none(), "{name}, preview {preview}: {refusal:?}");
+                }
+                assert_eq!(h.json("cap"), json!(solid), "{name}: the dialog's value");
+                assert_eq!(stored(&h, effect)["cap"], json!(solid), "{name}: the preview");
+                h.ok();
+                assert!(h.app().three_d_dialog.is_none(), "{name}: OK closes the dialog");
+                assert_eq!(stored(&h, effect)["cap"], json!(solid), "{name}: OK");
+                undo(&h);
+            }
+        }
+    }
+}
+
 #[test]
 fn map_art_maps_a_symbol_onto_a_surface_of_extrude_and_bevel_classic() {
     let mut h = opened(with_symbol("M50 50L150 50L150 150L50 150Z"), json!({"effect":CLASSIC_EXTRUDE,"item":null}));
@@ -166,6 +224,48 @@ fn map_art_maps_a_symbol_onto_a_surface_of_extrude_and_bevel_classic() {
     let params = &state.doc.node(state.selection.objects[0]).unwrap().appearance.effects[0].params;
     assert_eq!(vectorcraft_effects::surface_maps(params).len(), 1, "{params}");
     assert!(params.get("__mapArt").is_none() && params.get("__mapSurface").is_none(), "the dialog's own state stays out of the effect");
+}
+
+/// On the Lighting page the selected light's rows line up with the page's own rows: Intensity's slider starts where
+/// Ambient Light's does, in the 3D effects and in the classic ones.
+#[test]
+fn the_light_settings_start_at_the_lighting_pages_controls() {
+    use craft::ui::contract::Role;
+    use craft::ui::dialog::StackDialog as _;
+
+    use super::super::three_d;
+    use crate::tests::panel_harness::Panel;
+
+    fn whole_frame(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        app.tick(ui.ctx());
+        app.ui(ui);
+    }
+    fn settle(panel: &mut Panel) {
+        for _ in 0..6 {
+            panel.frame();
+        }
+    }
+
+    for effect_name in [EXTRUDE, CLASSIC_EXTRUDE] {
+        let mut panel = Panel::new(with_symbol("M50 50L150 50L150 150L50 150Z"), whole_frame);
+        panel.room(vec2(1440.0, 900.0));
+        settle(&mut panel);
+        if let Err(e) = effect::open(&mut panel.app(), &json!({"effect": effect_name, "item": null})) {
+            panic!("{effect_name}: the dialog did not open: {e}");
+        }
+        settle(&mut panel);
+        let ctx = panel.ctx().clone();
+        let page = three_d::with_fields(&mut panel.app(), |d| d.set_json_field(&ctx, "__page", json!("lighting")));
+        assert!(matches!(page, Some(Ok(()))), "{effect_name}: {page:?}");
+        if effect_name == CLASSIC_EXTRUDE {
+            let surface = three_d::with_fields(&mut panel.app(), |d| d.set_json_field(&ctx, "surface", json!("plastic")));
+            assert!(matches!(surface, Some(Ok(()))), "{effect_name}: {surface:?}");
+        }
+        settle(&mut panel);
+        let intensity = panel.rect_role("Intensity", Role::SLIDER);
+        let ambient = panel.rect_role("Ambient Light", Role::SLIDER);
+        assert!((intensity.left() - ambient.left()).abs() <= 0.5, "{effect_name}: Intensity at {intensity:?}, Ambient Light at {ambient:?}");
+    }
 }
 
 /// Map Art's Symbol: a symbol highlighted with the arrow keys maps nothing and leaves the drawing as it was, Escape
@@ -440,6 +540,170 @@ fn the_track_cube_is_off_while_a_rotation_is_mixed() {
     let f = fields.borrow();
     assert_eq!(["rotationX", "rotationY", "rotationZ"].map(|k| f.number(k)), start);
     assert!(f.is_mixed("rotationX"), "the drag leaves the mixed rotation mixed");
+}
+
+#[test]
+fn an_automated_bevel_choice_enables_its_controls() {
+    for effect in [EXTRUDE, CLASSIC_EXTRUDE] {
+        for page in ["object", "rotation"] {
+            let mut h = drawn(SQUARE, effect);
+            let enabled = |h: &ThreeD| !h.fixture.tree().is_disabled_key(h.target("Bevel Inside").node);
+            h.set("__page", json!("object"));
+            assert!(!enabled(&h));
+            h.set("__page", json!(page));
+            h.set("bevel", json!("step"));
+            h.set("__page", json!("object"));
+            assert!(enabled(&h), "{effect} enables bevel controls after the field is set on {page}");
+            h.set("bevelHeight", json!(8.0));
+            assert_eq!(number(&h, "bevelHeight"), 8.0);
+            h.set("bevel", json!("none"));
+            assert!(!enabled(&h));
+        }
+    }
+}
+
+// Whole app frames check page changes, dependent controls, and preview rollback together.
+#[test]
+fn automated_hidden_lighting_choices_enable_their_controls() {
+    use craft::ui::dialog::StackDialog as _;
+
+    for (effect, key, off, on) in [
+        (EXTRUDE, "shade", json!(false), json!(true)),
+        (CLASSIC_EXTRUDE, "surface", json!("none"), json!("diffuse")),
+        (CLASSIC_REVOLVE, "surface", json!("none"), json!("diffuse")),
+        (CLASSIC_ROTATE, "surface", json!("none"), json!("diffuse")),
+    ] {
+        let mut h = drawn(SQUARE, effect);
+        let before = source(&h);
+        let enabled = |h: &ThreeD, label: &str| !h.fixture.tree().is_disabled_key(h.target(label).node);
+        for (value, available) in [(off, false), (on.clone(), true)] {
+            h.set("__page", json!("rotation"));
+            h.set(key, value.clone());
+            h.set("__page", json!("lighting"));
+            assert_eq!(enabled(&h, "Ambient Light"), available, "{effect}: the hidden {key} controls lighting");
+            assert_eq!(stored(&h, effect)[key], value, "the preview keeps the setting's JSON type");
+        }
+        if key == "surface" {
+            for (color, spots) in [("custom", false), ("black", true)] {
+                h.set("__page", json!("rotation"));
+                h.set("shadingColor", json!(color));
+                h.set("__page", json!("lighting"));
+                assert_eq!(enabled(&h, "Preserve Spot Colors"), spots, "{effect}: the hidden shading choice controls spot preservation");
+                assert_eq!(color_well(&h).is_some(), !spots, "the custom color row follows the hidden choice");
+            }
+            h.set("__page", json!("rotation"));
+            h.set(key, json!("invalid"));
+            h.ok();
+            assert!(h.app().three_d_dialog.is_some(), "an invalid choice cannot apply");
+            assert_eq!(doc(&h), before, "a refused preview leaves the drawing unchanged");
+        } else {
+            h.set("__page", json!("rotation"));
+            let fields = h.fields();
+            let ctx = h.fixture.ctx().clone();
+            let refused = super::super::three_d::with_fields(&mut h.app(), |d| d.set_json_field(&ctx, key, json!("invalid")));
+            assert!(refused.unwrap().is_err(), "an invalid Boolean is refused");
+            assert_eq!(h.fields(), fields, "refusal keeps the draft");
+        }
+        h.set(key, on.clone());
+        h.set("__page", json!("lighting"));
+        assert!(enabled(&h, "Ambient Light"), "a valid edit restores the controls");
+        h.ok();
+        assert!(h.app().three_d_dialog.is_none(), "a valid edit applies after refusal");
+        assert_eq!(stored(&h, effect)[key], on);
+    }
+}
+
+#[test]
+fn automated_bevel_null_clears_the_choice_and_companions() {
+    for effect in [EXTRUDE, CLASSIC_EXTRUDE] {
+        for page in ["object", "rotation"] {
+            let mut h = drawn(SQUARE, effect);
+            h.set("__page", json!(page));
+            h.set("bevel", json!("step"));
+            h.set("bevel", Value::Null);
+            assert!(h.fields().get("bevel").is_none(), "null removes the choice on {effect}/{page}");
+            // Companion fields belong to the Object page; the choice above is also settable off-page.
+            h.set("__page", json!("object"));
+            h.set("bevelName", json!("Draft"));
+            h.set("bevelProfile", json!([[0, 0], [1, 1]]));
+            assert_eq!(h.json("bevelName"), json!("Draft"));
+            assert_eq!(h.json("bevelProfile"), json!([[0, 0], [1, 1]]));
+            for key in ["bevelName", "bevelProfile"] {
+                h.set(key, Value::Null);
+                assert!(h.fields().get(key).is_none(), "null removes {key} on {effect}/{page}");
+            }
+            h.set("__page", json!("object"));
+            assert_eq!(h.shown("Bevel Shape").as_deref(), Some("None"));
+            assert!(h.fixture.tree().is_disabled_key(h.target("Bevel Inside").node));
+            h.ok();
+            assert!(h.app().three_d_dialog.is_none(), "the cleared draft applies");
+            assert_eq!(stored(&h, effect)["bevel"], json!("none"));
+        }
+    }
+}
+
+#[test]
+fn automated_bevel_objects_reach_engine_validation() {
+    let dir = vectorcraft_testkit::TempDir::new("dialog-bevel-objects");
+    let path = dir.join(vectorcraft_engine::cmd::bevels::FILE_NAME);
+    let bevels = vectorcraft_engine::cmd::bevels::starter();
+    std::fs::write(&path, vectorcraft_format::save_file(&bevels)).unwrap();
+    for effect in [EXTRUDE, CLASSIC_EXTRUDE] {
+        for page in ["object", "rotation"] {
+            let mut app = app_with(SQUARE);
+            // Load the fixture without opening a second document in the dialog's window.
+            app.session.attach_bevels_file(path.to_string_lossy().into_owned());
+            assert!(app.session.bevels.get("Example Bevel").is_some());
+            let mut h = opened(app, json!({"effect": effect, "item": null}));
+            h.set("preview", json!(true));
+            let before = source(&h);
+            h.set("__page", json!(page));
+            for bad in [json!("missing"), json!(3.25), json!(true), json!([]), json!({"custom": 3}), json!({"custom": "Missing"})] {
+                h.set("bevel", bad.clone());
+                assert_eq!(h.json("bevel"), bad, "the draft is preserved for engine validation");
+                h.ok();
+                assert!(h.app().three_d_dialog.is_some(), "invalid custom bevel cannot apply");
+                assert_eq!(doc(&h), before, "a refused draft leaves the drawing unchanged");
+            }
+            h.set("bevel", json!({"custom": "Example Bevel"}));
+            let object = h.app().session.active().unwrap().selection.objects[0];
+            let status = h.app().ui.status.clone();
+            assert!(
+                !doc(&h).node(object).unwrap().appearance.effects.is_empty(),
+                "a valid bevel previews on {effect}/{page}: {status}; draft: {:?}",
+                h.fields(),
+            );
+            assert_eq!(stored(&h, effect)["bevel"], json!("custom"));
+            assert_eq!(stored(&h, effect)["bevelName"], json!("Example Bevel"));
+            h.ok();
+            assert!(h.app().three_d_dialog.is_none(), "a valid named bevel applies after refusal");
+            assert_eq!(stored(&h, effect)["bevel"], json!("custom"));
+            assert_eq!(stored(&h, effect)["bevelName"], json!("Example Bevel"));
+        }
+    }
+}
+
+#[test]
+fn classic_cap_values_apply_from_every_hidden_page_after_a_refused_edit() {
+    use craft::ui::dialog::StackDialog as _;
+
+    for effect in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
+        for page in ["rotation", "lighting", "mapArt"] {
+            for cap in [true, false] {
+                let mut h = drawn(SQUARE, effect);
+                let before = h.fields();
+                let ctx = h.fixture.ctx().clone();
+                let refused = super::super::three_d::with_fields(&mut h.app(), |d| d.set_json_field(&ctx, "cap", json!("invalid")));
+                assert!(refused.unwrap().is_err(), "an invalid cap choice is refused");
+                assert_eq!(h.fields(), before, "refusal preserves the draft");
+                h.set("cap", json!(cap));
+                h.set("__page", json!(page));
+                h.ok();
+                assert!(h.app().three_d_dialog.is_none(), "{effect}/{page} applies cap {cap}");
+                assert_eq!(stored(&h, effect)["cap"], json!(cap));
+            }
+        }
+    }
 }
 
 #[test]
@@ -727,4 +991,54 @@ fn the_light_color_and_the_custom_shading_color_are_color_wells() {
     h.set("shadingCustom", json!("#336699"));
     assert_eq!(color_well(&h).as_deref(), Some("#336699"), "the custom shading color is a well that shows the color");
     h.cancel();
+}
+
+/// In Revolve and Revolve (Classic), the Axis side reset mark sits at least `space.gap.inline` to the right of the
+/// label's colon when Axis side is set to its default or to Right.
+#[test]
+fn a_3d_rows_reset_mark_stands_off_its_labels_colon() {
+    const LABEL: &str = "Axis side";
+    let mut h = ThreeD::new(app_with(SQUARE));
+    h.settle();
+    let gap = craft::ui::style::StyleCx::with_root(h.fixture.ctx(), |cx| cx.tokens.space.gap.inline);
+    for (effect, edge) in [REVOLVE, CLASSIC_REVOLVE].into_iter().flat_map(|e| [(e, None), (e, Some("right"))]) {
+        let case = format!("{effect}, edge {edge:?}");
+        assert!(h.app().three_d_dialog.is_none(), "{case}: the previous dialog is closed");
+        reopen(&mut h, json!({"effect": effect, "item": null}));
+        h.set("__page", json!("object"));
+        if let Some(edge) = edge {
+            h.set("edge", json!(edge));
+        }
+        let shapes = h.fixture.frame_shapes();
+        let texts = h.fixture.texts();
+        let label = texts
+            .iter()
+            .find(|run| run.text.trim().trim_end_matches(':').trim_end() == LABEL)
+            .unwrap_or_else(|| panic!("{case}: missing {LABEL} label"));
+        let row = label.rect.y_range();
+        let colon = if label.text.trim_end().ends_with(':') {
+            label
+        } else {
+            texts
+                .iter()
+                .filter(|run| run.text.trim() == ":" && row.contains(run.rect.center().y) && run.rect.center().x > label.rect.center().x)
+                .min_by(|a, b| a.rect.left().total_cmp(&b.rect.left()))
+                .unwrap_or_else(|| panic!("{case}: missing {LABEL} colon"))
+        };
+        let mut marks = shapes.iter().filter_map(|shape| match shape {
+            egui::Shape::Circle(mark) if row.contains(mark.center.y) => Some(mark),
+            _ => None,
+        });
+        let mark = marks.next().unwrap_or_else(|| panic!("{case}: missing {LABEL} reset mark"));
+        assert!(marks.next().is_none(), "{case}: multiple circles line up with the {LABEL} label");
+        if edge.is_none() {
+            assert_eq!(mark.fill.a(), 0, "{case}: the {LABEL} reset ring has a visible fill");
+            assert!(mark.stroke.width > 0.0 && mark.stroke.color.a() > 0, "{case}: the {LABEL} reset ring needs a visible stroke");
+        } else {
+            assert!(mark.fill.a() > 0, "{case}: the {LABEL} reset dot needs a visible fill");
+        }
+        let apart = mark.visual_bounding_rect().left() - colon.rect.right();
+        assert!(apart >= gap, "{case}: the {LABEL} reset mark is {apart} past the colon, less than {gap}");
+        h.cancel();
+    }
 }

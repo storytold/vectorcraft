@@ -800,6 +800,33 @@ fn select_all_and_styled_paste() {
 }
 
 #[test]
+fn insert_font_applies_only_to_the_next_text_input() {
+    let (mut d, id, mut tool) = editing("abc");
+    let snapshot = d.clone();
+    let (sel, p) = (Selection::default(), paint());
+    let own = TypeTool::text(&cx(&d, &sel, &p), id).unwrap().runs[0].style.clone();
+    tool.set_option("select", &json!({"start": 0, "end": 1}));
+    tool.set_option("insertFont", &json!({"family": "Insertion Font", "style": "Bold"}));
+    let actions = tool.text_input(&cx(&d, &sel, &p), "a");
+    apply(&mut d, &snapshot, &actions);
+    let c = cx(&d, &sel, &p);
+    let runs = &TypeTool::text(&c, id).unwrap().runs;
+    assert_eq!(runs[0].text, "a");
+    assert_eq!(runs[0].style.font_family, "Insertion Font");
+    assert_eq!(runs[0].style.font_style, "Bold");
+    assert_eq!(runs[1].style, own);
+
+    tool.set_option("select", &json!({"start": 3, "end": 3}));
+    let actions = tool.text_input(&cx(&d, &sel, &p), "!");
+    apply(&mut d, &snapshot, &actions);
+    let c = cx(&d, &sel, &p);
+    let runs = &TypeTool::text(&c, id).unwrap().runs;
+    assert_eq!(runs[0].style.font_family, "Insertion Font");
+    assert_eq!(runs[1].text, "bc!");
+    assert_eq!(runs[1].style, own);
+}
+
+#[test]
 fn common_affixes_are_char_safe() {
     assert_eq!(common_affixes("hello", "help", usize::MAX), (3, 0));
     assert_eq!(common_affixes("aXb", "ab", usize::MAX), (1, 1));
@@ -1444,6 +1471,25 @@ fn a_click_on_a_path_while_editing_only_ends_editing() {
             acts.iter().any(|a| matches!(a, Action::Exec(cmd, v) if cmd == "text.createInPath" && v["path"] == json!(rect.0))),
             "{tool_id}: {acts:?}"
         );
+    }
+}
+
+/// Escape during a drag that draws an area-type frame cancels it: the release makes no type, and
+/// type being edited stays in editing.
+#[test]
+fn escape_cancels_an_area_type_drag() {
+    let (d, id, mut tool) = editing("Hello");
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    for edited in [Some(id), None] {
+        tool.editing = edited;
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 300.0, 300.0));
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 400.0, 400.0));
+        assert!(tool.busy());
+        assert!(tool.key(&c, ToolKey::Escape, Mods::default()).is_empty(), "{edited:?}");
+        assert!(!tool.busy());
+        assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 400.0, 400.0)).is_empty(), "{edited:?}");
+        assert_eq!(tool.editing, edited);
     }
 }
 
@@ -2245,4 +2291,80 @@ fn generic_families_and_a_dropped_press_ask_nothing_more() {
     asked(&tool.pointer(&c, &PointerEvent::new(PointerKind::Down, to.x, to.y)));
     assert!(tool.drop_press(&c).is_empty());
     assert_eq!(tool.editing, Some(generic));
+}
+
+/// Pending runs remain authoritative until their preview is applied; an outside edit still wins.
+#[test]
+fn deferred_typing_uses_pending_runs_but_rejects_stale_text() {
+    let (mut d, id, mut tool) = editing("ab");
+    let snapshot = d.clone();
+    let (sel, p) = (Selection::default(), paint());
+    tool.set_option("select", &json!({"start": 1, "end": 1}));
+    tool.text_input(&cx(&d, &sel, &p), "x");
+    let pending = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    assert_eq!(tool.plain(&pending), "axb");
+    assert_eq!(tool.plain_segments(&pending).unwrap().concat(), "axb");
+    assert_eq!(tool.current(&pending).unwrap().plain_text(), "axb");
+    let deletion = tool.ime_delete_surrounding(&pending, 1, 0, crate::SurroundingUnit::Bytes);
+    assert!(!deletion.iter().any(|a| matches!(a, Action::Commit | Action::Begin(_))));
+    assert_eq!(tool.plain(&pending), "ab");
+    tool.text_input(&pending, "x");
+    tool.set_option("insertFont", &json!({"family": "Insertion Font", "style": "Bold"}));
+    let actions = tool.text_input(&pending, "B");
+    assert!(!actions.iter().any(|a| matches!(a, Action::Commit | Action::Begin(_))));
+    apply(&mut d, &snapshot, &actions);
+    let NodeKind::Text(text) = &d.node(id).unwrap().kind else { panic!("text") };
+    assert_eq!(text.plain_text(), "axBb");
+    assert_eq!(text.runs[1].style.font_family, "Insertion Font");
+
+    let NodeKind::Text(text) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    text.runs = vec![TextRun::new("q", CharStyle::default())];
+    let changed = d.clone();
+    assert_eq!(tool.plain(&cx(&d, &sel, &p)), "q");
+    assert_eq!(tool.plain_segments(&cx(&d, &sel, &p)).unwrap().concat(), "q");
+    assert_eq!(tool.ime_delete_surrounding(&cx(&d, &sel, &p), 1, 0, crate::SurroundingUnit::Bytes), vec![]);
+    let actions = tool.text_input(&cx(&d, &sel, &p), "!");
+    assert!(actions.contains(&Action::Begin("Typing".into())));
+    apply(&mut d, &changed, &actions);
+    let NodeKind::Text(text) = &d.node(id).unwrap().kind else { panic!("text") };
+    assert_eq!(text.plain_text(), "q!");
+}
+
+/// Pending text cannot recreate a target removed from the document.
+#[test]
+fn deferred_typing_refuses_a_removed_target() {
+    let (mut d, id, mut tool) = editing("ab");
+    let (sel, p) = (Selection::default(), paint());
+    tool.text_input(&cx(&d, &sel, &p), "x");
+    let pending = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    assert_eq!(tool.current(&pending).unwrap().plain_text(), "xab");
+    d.remove(id).unwrap();
+    let pending = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    assert!(tool.current(&pending).is_none());
+    assert!(tool.plain_segments(&pending).is_none());
+    assert_eq!(tool.ime_delete_surrounding(&pending, 1, 0, crate::SurroundingUnit::Bytes), vec![]);
+    assert_eq!(tool.text_input(&pending, "B"), vec![]);
+    assert_eq!(tool.editing, None);
+    assert!(d.node(id).is_none());
+}
+
+/// Rejected text and malformed options cannot leak an insertion font into later typing.
+#[test]
+fn insert_font_does_not_survive_rejected_or_malformed_input() {
+    for rejected_text in [false, true] {
+        let (mut d, id, mut tool) = editing("abc");
+        let snapshot = d.clone();
+        let (sel, p) = (Selection::default(), paint());
+        let own = TypeTool::text(&cx(&d, &sel, &p), id).unwrap().runs[0].style.clone();
+        tool.set_option("insertFont", &json!({"family": "Insertion Font", "style": "Bold"}));
+        if rejected_text {
+            assert_eq!(tool.text_input(&cx(&d, &sel, &p), "\0"), vec![]);
+        } else {
+            tool.set_option("insertFont", &json!({"family": 12, "style": "Bold"}));
+        }
+        let actions = tool.text_input(&cx(&d, &sel, &p), "!");
+        apply(&mut d, &snapshot, &actions);
+        let NodeKind::Text(text) = &d.node(id).unwrap().kind else { panic!("text") };
+        assert_eq!(text.runs, [TextRun::new("!abc", own)]);
+    }
 }
