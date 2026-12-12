@@ -64,7 +64,7 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
     let start = StartScreen::new(Bind::bound(&mut app.ui.home_view), Bind::bound(&mut app.ui.home_sort), &recent)
         .layout(StartLayout::Column)
         .title(tl!("Welcome to VectorCraft"))
-        .subtitle(tl!("Vector illustration — fast, open, scriptable."))
+        .subtitle(tl!("Vector illustration that's fast, open, and scriptable."))
         .new_label(tl!("New file"))
         .open_label(tl!("Open"))
         .max_recent(6)
