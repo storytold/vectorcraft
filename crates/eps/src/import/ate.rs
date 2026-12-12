@@ -628,6 +628,7 @@ struct Style {
     h_scale: f64,
     v_scale: f64,
     fill: Option<Color>,
+    overprint_fill: bool,
     stroke: Option<Color>,
     /// The paint of the fill or the stroke in place of its colour: the one the art style named by
     /// key 5 of its paint gives ([`Texts::with_paints`]), a pattern placed in the document or a
@@ -1197,6 +1198,9 @@ impl Texts {
             h_scale: num("6").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             v_scale: num("7").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             fill: if on("56") { Some(pick("53").and_then(paint).unwrap_or(Color::BLACK)) } else { None },
+            // Key 59 is FillOverPrint, as listed in the public ATE keys.
+            // https://github.com/Zignixx/firepixel/blob/60e3d5517df3106674b3208eb71e65471b4daec4/crates/fp-fwpng/src/ate_keys.rs#L138
+            overprint_fill: matches!(pick("59"), Some(Val::Bool(true))),
             stroke: if matches!(pick("57"), Some(Val::Bool(true))) { pick("54").and_then(paint) } else { None },
             fill_paint: styled("53"),
             stroke_paint: styled("54"),
@@ -1890,6 +1894,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         h_scale: s.h_scale * 100.0,
         v_scale: s.v_scale * 100.0,
         fill: paint(s.fill, &s.fill_paint),
+        overprint_fill: s.overprint_fill,
         stroke: paint(s.stroke, &s.stroke_paint),
         stroke_width: if s.stroke.is_some() { s.stroke_width * scale } else { 0.0 },
         stroke_cap,
@@ -3066,6 +3071,7 @@ mod tests {
                     h_scale: 1.0,
                     v_scale: 1.0,
                     fill: Some(Color::BLACK),
+                    overprint_fill: false,
                     stroke: None,
                     fill_paint: None,
                     stroke_paint: None,

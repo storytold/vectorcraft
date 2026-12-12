@@ -4107,6 +4107,31 @@ fn a_standard_baseline_run_keeps_standard_vertical_roman_alignment() {
 }
 
 #[test]
+fn type_from_the_text_document_keeps_fill_overprint_per_run() {
+    // Synthetic text document. Key /59 is the Overprint Fill flag reported in #9769.
+    let doc = text_document(&[("ABCD\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let run = |len, parent, flag| format!("<< /0 << /0 << /0 () /5 {parent} /6 << /0 0 /1 14.0 {flag} >> >> >> /1 {len} >>");
+    let original =
+        "<< /0 << /0 << /0 () /5 0 /6 << /0 0 /1 14.0 /53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> >> >> >> /1 5 >>";
+    assert!(doc.contains(original));
+    let runs = [run(1, 0, "/59 true"), run(1, 1, "/59 false"), run(1, 1, ""), run(2, 0, "")].join(" ");
+    let mut doc = doc.replacen(original, &runs, 1).replacen(
+        "/0 << /1 <<",
+        "/0 << /5 << /0 [ << /0 << /0 (Normal) /6 << >> >> >> << /0 << /0 (Overprint) /5 0 /6 << /59 true >> >> >> ] >> /1 <<",
+        1,
+    );
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0))), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    let [text] = texts.as_slice() else { panic!("{texts:?}") };
+    let flags = text.runs.iter().flat_map(|run| run.text.chars().map(|c| (c, run.style.overprint_fill))).collect::<Vec<_>>();
+    assert_eq!(flags, [('A', true), ('B', false), ('C', true), ('D', false)]);
+}
+
+#[test]
 fn stroked_type_keeps_its_cap_join_and_miter_limit() {
     // GUARDS: type strokes came in with a miter join at a limit of 10 whatever the file said, so
     // type the file strokes with round or bevel joins, or a lower limit, drew spikes at its corners.
@@ -4439,6 +4464,22 @@ fn a_text_document_with_named_keys_gives_type_off_the_page_too() {
     assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Hi there", "Away"], "{:?}", r.warnings);
     let x = |t: &vectorcraft_doc::TextObject| t.xf.as_coeffs()[4];
     assert!((x(texts[0]) - 58.5).abs() < 1e-6 && (x(texts[1]) - 158.5).abs() < 1e-6, "{:?} {:?}", texts[0].xf, texts[1].xf);
+}
+
+#[test]
+fn a_named_text_document_keeps_fill_overprint_per_run() {
+    let mut doc = named_text_document(&[("On\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Off\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)]);
+    doc = doc.replacen("/FontSize 14.0", "/FontSize 14.0 /FillOverPrint true", 1);
+    doc = doc.replacen("/FontSize 14.0 /FillColor", "/FontSize 14.0 /FillOverPrint false /FillColor", 1);
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let spare = text_object(0) + &text_object(1);
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &spare)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    let flags: Vec<_> = texts.iter().map(|t| (t.plain_text(), t.runs[0].style.overprint_fill)).collect();
+    assert_eq!(flags, [("On".to_string(), true), ("Off".to_string(), false)]);
 }
 
 #[test]
