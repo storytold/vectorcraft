@@ -91,10 +91,7 @@ fn direction<'a>(p: &'a Value, cmd: &str) -> Result<(Option<&'a str>, Option<&'a
 /// `spacing` of `object.distribute` and `object.distributeSpacing`: a finite number, or `None`
 /// when it is missing. Any other value is an error.
 fn spacing(p: &Value, cmd: &str) -> Result<Option<f64>> {
-    p.get("spacing")
-        .filter(|v| !v.is_null())
-        .map(|v| v.as_f64().filter(|g| g.is_finite()).ok_or_else(|| bad(cmd, "`spacing` must be a number")))
-        .transpose()
+    crate::cmd::given(p, "spacing").map(|v| v.as_f64().filter(|g| g.is_finite()).ok_or_else(|| bad(cmd, "`spacing` must be a number"))).transpose()
 }
 
 /// `ids` with their bounds, measured by `m`.

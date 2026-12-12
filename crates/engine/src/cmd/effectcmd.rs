@@ -469,7 +469,8 @@ pub(crate) fn requested_effect(p: &Value) -> Option<&str> {
 }
 
 /// `effect.apply`: adds effect `effect` (or `id`) with `params`, its defaults filled in, to the
-/// targets' active item as one undo step. A 3D effect must fit each target, which takes only one.
+/// targets' active item as one undo step; the legacy `id` form defaults to the object itself.
+/// A 3D effect must fit each target, which takes only one.
 /// A Pathfinder effect on loose objects groups them first. → `{ids, index, item}`.
 pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "effect.apply";
@@ -481,6 +482,8 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let p = if legacy_alias {
         let mut q = p.clone();
         if let Some(o) = q.as_object_mut() {
+            // Removing the effect alias must not make the active appearance row the default.
+            o.entry("item").or_insert(Value::Null);
             o.remove("id");
         }
         effect_as_id = q;

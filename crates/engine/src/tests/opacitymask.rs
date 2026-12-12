@@ -696,6 +696,7 @@ fn mask_flags_refuse_live_null_and_keep_saved_defaults() {
         s.execute("select.set", &json!({"ids": [a.0, m.0]})).unwrap();
         s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
         let other = if key == "invert" { "clip" } else { "invert" };
+        s.execute("transparency.setOpacityMask", &json!({"id": a.0, key: true, other: false})).unwrap();
         let params = json!({"id": a.0, key: null, other: true});
         let before = s.doc().unwrap().doc.clone();
         let undo = s.doc().unwrap().history.undo.len();
@@ -705,6 +706,12 @@ fn mask_flags_refuse_live_null_and_keep_saved_defaults() {
         assert_eq!(s.doc().unwrap().history.undo.len(), undo);
         s.replay("transparency.setOpacityMask", &params).unwrap();
         let mask = mask(&s, a).unwrap();
+        assert!(match key {
+            "clip" => mask.clip,
+            "invert" => mask.invert,
+            "disabled" => mask.disabled,
+            _ => mask.linked,
+        });
         assert!(if other == "clip" { mask.clip } else { mask.invert });
     }
 }

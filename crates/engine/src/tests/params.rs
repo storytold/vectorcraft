@@ -1024,12 +1024,19 @@ fn local_null_readers_reject_before_editing_and_keep_saved_defaults() {
         ("recolor.reduce", json!({"preserve": null}), "preserve"),
         ("recolor.apply", json!({"map": {"#ff0000": "#0000ff"}, "globalAdjust": null}), "globalAdjust"),
         ("object.vectorHalftone", json!({"color": null}), "color"),
+        ("paint.setFill", json!({"swatch": "Null test", "tint": null}), "tint"),
+        ("object.rasterize", json!({"clipBounds": null}), "clipBounds"),
+        ("object.rasterize", json!({"antiAlias": null}), "antiAlias"),
+        ("object.rasterize", json!({"padding": null}), "padding"),
+        ("object.rasterize", json!({"colorModel": null}), "colorModel"),
+        ("object.rasterize", json!({"clippingMask": null}), "clippingMask"),
         ("file.place", json!({"name": "a.txt", "dataBase64": "SGk=", "text": {"replaceSpaces": null}}), "replaceSpaces"),
     ];
     let mut accepted = Vec::new();
     for (command, params, key) in cases {
         let (mut s, id) = square();
         s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Null test", "color": "#0000ff"})).unwrap();
         let snapshot = |s: &Session| {
             let st = s.doc().unwrap();
             (st.doc.clone(), st.history.undo.len(), st.history.redo.len(), st.revision, st.selection.clone())
@@ -1056,6 +1063,7 @@ fn local_null_readers_reject_before_editing_and_keep_saved_defaults() {
         let (mut other, other_id) = square();
         assert_eq!(other_id, id);
         other.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        other.execute("swatch.new", &json!({"name": "Null test", "color": "#0000ff"})).unwrap();
         let live = other.execute(command, &omitted).unwrap();
         assert_eq!(saved, live, "{command}: same result with omitted keys");
         assert!(saved_doc == other.doc().unwrap().doc, "{command}: same artwork with omitted keys");
@@ -1212,5 +1220,102 @@ fn saved_selection_filters_can_be_reselected_without_null_options() {
         s.execute("select.reselect", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().selection.objects, selected);
         assert!(s.execute(command, &params).is_err());
+    }
+}
+
+#[test]
+fn effect_alias_keeps_object_default_and_explicit_items() {
+    for saved in [false, true] {
+        for alias in [false, true] {
+            for item in [None, Some(json!(null)), Some(json!(0)), Some(json!(999))] {
+                let (mut s, id) = square();
+                s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+                let mut params = if alias { json!({"id": "blur.gaussian"}) } else { json!({"effect": "blur.gaussian"}) };
+                params["params"] = json!({"radius": 3});
+                if let Some(item) = &item {
+                    params["item"] = item.clone();
+                }
+                let before = s.doc().unwrap().doc.clone();
+                let undo = s.doc().unwrap().history.undo.len();
+                let result = if saved { s.replay("effect.apply", &params) } else { s.execute("effect.apply", &params) };
+                if item == Some(json!(999)) {
+                    assert!(result.is_err());
+                    assert!(s.doc().unwrap().doc == before);
+                    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+                    continue;
+                }
+                result.unwrap();
+                let appearance = &s.doc().unwrap().doc.node(crate::NodeId(id)).unwrap().appearance;
+                let top = item.as_ref().map_or(alias, serde_json::Value::is_null);
+                assert_eq!(appearance.effects.is_empty(), !top, "alias={alias}, saved={saved}, item={item:?}");
+                assert_eq!(appearance.items[0].effects().is_empty(), top);
+            }
+        }
+    }
+}
+
+#[test]
+fn distribution_spacing_refuses_live_null_and_replays_as_omitted() {
+    for (command, direction) in [("object.distribute", "horizontal"), ("object.distributeSpacing", "axis")] {
+        let setup = || {
+            let (mut s, a) = square();
+            let b = s.execute("shape.rectangle", &json!({"x": 150, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            let c = s.execute("shape.rectangle", &json!({"x": 500, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({"ids": [a, b, c]})).unwrap();
+            s
+        };
+        let mut s = setup();
+        let params = json!({direction: if direction == "axis" { "horizontal" } else { "left" }});
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        for value in [json!(null), json!("10"), json!({})] {
+            let mut invalid = params.clone();
+            invalid["spacing"] = value;
+            let error = s.execute(command, &invalid).unwrap_err().to_string();
+            assert!(error.contains("spacing"), "{error}");
+            assert!(s.doc().unwrap().doc == before);
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        }
+        let mut saved = params.clone();
+        saved["spacing"] = json!(null);
+        s.replay(command, &saved).unwrap();
+        let mut live = setup();
+        live.execute(command, &params).unwrap();
+        assert!(s.doc().unwrap().doc == live.doc().unwrap().doc);
+        assert!(s.doc().unwrap().doc != before);
+        let mut explicit = setup();
+        let mut params = params;
+        params["spacing"] = json!(10);
+        explicit.execute(command, &params).unwrap();
+        assert!(explicit.doc().unwrap().doc != before);
+    }
+}
+
+#[test]
+fn paint_defaults_refuse_null_targets_before_changing_state() {
+    for command in ["paint.setFill", "paint.setStroke"] {
+        for key in ["id", "ids"] {
+            for defaults_only in [false, true] {
+                let (mut s, _) = square();
+                if !defaults_only {
+                    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+                }
+                let mut params = json!({"color": "#123456", key: null});
+                if defaults_only {
+                    params["defaultsOnly"] = json!(true);
+                }
+                let before = s.doc().unwrap().doc.clone();
+                let paint = s.paint.clone();
+                let undo = s.doc().unwrap().history.undo.len();
+                let error = s.execute(command, &params).unwrap_err().to_string();
+                assert!(error.contains(key), "{error}");
+                assert!(s.doc().unwrap().doc == before);
+                assert_eq!(s.paint, paint);
+                assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+                s.replay(command, &params).unwrap();
+                assert_ne!(s.paint, paint);
+                assert!(s.doc().unwrap().doc == before);
+            }
+        }
     }
 }
