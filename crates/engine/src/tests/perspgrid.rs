@@ -554,6 +554,61 @@ fn drawing_in_perspective_checks_the_projected_shape_even_when_it_stays_unselect
     assert!(refused > 0, "some widths reach past the canvas");
 }
 
+/// A drawing in perspective that is refused leaves the document, its selection and its undo and
+/// redo steps as they were, whether or not the shape would be selected; one that is kept is one
+/// undo step.
+#[test]
+fn a_refused_drawing_in_perspective_leaves_the_document_and_its_history_as_they_were() {
+    let start = || {
+        let mut s = session();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+        s
+    };
+    let mut s = start();
+    let g = grid(&s);
+    let at = [0.5 * (g.vp_left + g.vp_right), g.horizon + 100.0];
+    let draw = |s: &mut Session, width: f64, select: bool| {
+        let rect = json!({"x": at[0], "y": at[1], "width": width, "height": 10, "select": select});
+        s.execute("perspective.draw", &json!({"command": "shape.rectangle", "params": rect, "plane": "left", "at": at, "snap": false}))
+    };
+    let out_of_range = |e: &EngineError| e.to_string().contains("coordinates out of range");
+    // Toward the far side of the left plane a wide enough rectangle's corner runs off the canvas.
+    let mut probe = start();
+    let width = (0..5000)
+        .map(|i| 615.0 + 0.002 * f64::from(i))
+        .find(|&w| match draw(&mut probe, w, true) {
+            Ok(_) => {
+                run(&mut probe, "edit.undo", json!({}));
+                false
+            }
+            Err(e) => out_of_range(&e),
+        })
+        .expect("some width reaches past the canvas");
+
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "edit.undo", json!({}));
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        ((*st.doc).clone(), st.selection.objects.clone(), st.history.step(), st.history.undo.len(), st.history.redo.len())
+    };
+    let before = state(&s);
+    assert_eq!(before.4, 1, "a step to redo");
+    for select in [true, false] {
+        let error = draw(&mut s, width, select).unwrap_err();
+        assert!(out_of_range(&error), "{select}: {error}");
+        assert!(state(&s) == before, "{select}: the refused drawing left nothing behind");
+    }
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, |c| c.len())).sum::<usize>(), 2, "the step kept to redo");
+
+    let kept = state(&s);
+    draw(&mut s, 100.0, false).unwrap();
+    assert_eq!(undo_len(&s), kept.3 + 1, "one step");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.as_ref() == &kept.0, "one undo takes the drawing back");
+}
+
 #[test]
 fn grid_overlays_use_the_colours_opacity_and_rulers() {
     let mut s = session();

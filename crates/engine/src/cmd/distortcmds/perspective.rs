@@ -646,6 +646,33 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
+    // A drawing that fails leaves the document, its selection and its undo and redo steps as they
+    // were: the shape command's own step goes with it.
+    let Ok(st) = s.doc_mut() else { return draw_on_plane(s, p) };
+    let history = std::mem::take(&mut st.history);
+    let before = st.clone();
+    st.history = history;
+    let mark = st.history.mark();
+    let r = draw_on_plane(s, p);
+    let st = s.doc_mut()?;
+    if r.is_ok() {
+        st.history.release(&mark);
+        return r;
+    }
+    let mut history = std::mem::take(&mut st.history);
+    history.put_back(mark);
+    // Past the newest revision the drawing reached, so the restored document redraws; the node ID
+    // the shape took may name another object later.
+    let (revision, rollbacks, replaced) = (st.revision, st.rollbacks, !Arc::ptr_eq(&st.doc, &before.doc));
+    *st = before;
+    st.history = history;
+    st.revision = st.revision.max(revision).saturating_add(1);
+    st.rollbacks = st.rollbacks.max(rollbacks).saturating_add(u64::from(replaced));
+    r
+}
+
+/// [`persp_draw`] before a failure is put back.
+fn draw_on_plane(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.draw";
     let command = str_param(p, "command").filter(|c| c.starts_with("shape.")).ok_or_else(|| bad(C, "command must be a shape.* command"))?.to_string();
     let params = p.get("params").cloned().unwrap_or_else(|| json!({}));
