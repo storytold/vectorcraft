@@ -22,7 +22,7 @@ use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, Vec2};
 use egui::{Color32, Rect, Response, Shape, Stroke, StrokeKind, vec2};
 use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_engine::{DocState, Prefs, ViewInfo};
-use vectorcraft_tools::Mods;
+use vectorcraft_tools::{HoverTarget, Mods};
 
 use crate::caches::{HoverOutlineCache, HoverOutlineKey, Hovered};
 
@@ -453,17 +453,42 @@ fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewH
 
 /// The hover outline the canvas shows at document point `at` with the keys `held`: none while Space lends the view
 /// tools, since a press then pans the view; with the Eyedropper, the object its click there acts on
-/// ([`eyedropper_hover`]); else the selection tools' outline ([`hover`]). `tool`, `zoom` and `still` are as [`hover`]
-/// takes them.
-pub(super) fn hover_target(app: &mut VectorcraftApp, tool: &str, at: Point, held: Mods, zoom: f64, still: bool) -> Option<Hovered> {
+/// ([`eyedropper_hover`]); with a Type tool, the path its click there sets type in or along ([`type_hover`]); else the
+/// selection tools' outline ([`hover`]). With it comes the arrow to the side of the path that type along it takes.
+/// `tool`, `zoom` and `still` are as [`hover`] takes them.
+pub(super) fn hover_target(
+    app: &mut VectorcraftApp,
+    tool: &str,
+    at: Point,
+    held: Mods,
+    zoom: f64,
+    still: bool,
+) -> Option<(Hovered, Option<BezPath>)> {
     if held.space && (held.cmd || !app.session.tool_wants_text()) {
         return None;
     }
+    if super::task_bar::TYPE_TOOLS.contains(&tool) {
+        return type_hover(app, at, held);
+    }
     if tool == "eyedropper" {
-        return eyedropper_hover(app, at, held, still);
+        return eyedropper_hover(app, at, held, still).map(|h| (h, None));
     }
     let st = app.session.active()?;
-    hover(app, st, tool, at, zoom, still)
+    hover(app, st, tool, at, zoom, still).map(|h| (h, None))
+}
+
+/// The outline of the path a Type tool's click at `at` with `mods` would set type in or along, and the arrow to the
+/// side that type along it takes ([`vectorcraft_engine::Session::hover_object`]). It shows which path the click takes,
+/// so it does not depend on Smart Guides, the snapping options or the view being still. None during a press, and for a
+/// path with too many points to outline.
+fn type_hover(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<(Hovered, Option<BezPath>)> {
+    if app.session.tool_busy() {
+        return None;
+    }
+    let info = app.view_info();
+    let target = hover_object_at(app, at, mods, info)?;
+    let outline = outline_of(&app.canvas.hover_outline, app.session.active()?, target.id, ViewHides::of(app))?;
+    Some((outline, target.arrow))
 }
 
 /// The outline of the object the Eyedropper's click at `at` with `mods` would act on
@@ -477,16 +502,17 @@ pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, 
         return None;
     }
     let info = app.view_info();
-    let id = eyedropper_hover_object(app, at, mods, info)?;
+    let id = hover_object_at(app, at, mods, info)?.id;
     outline_of(&app.canvas.hover_outline, app.session.active()?, id, ViewHides::of(app))
 }
 
-/// What the Eyedropper's hover object depends on: the point, the keys held, the document as it is, the selection and
+/// What a tool's hover object depends on: the tool, the point, the keys held, the document as it is, the selection and
 /// isolation, the tool's options (an armed pick), the paint defaults and the selected gradient stop, the selection
 /// tolerance, Eyedropper Options (the raster sample size), whether guides show and are locked, and the view's zoom and
 /// Outline mode: everything the tool's context gives a click that can change what it acts on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverObjectKey {
+    tool: &'static str,
     at: Point,
     mods: Mods,
     doc: (u64, u64),
@@ -504,13 +530,15 @@ pub struct HoverObjectKey {
 }
 
 /// [`vectorcraft_engine::Session::hover_object`] at `at`, found again only when its [`HoverObjectKey`] changes: over
-/// an image, or with Shift held, finding it samples a color. The cached key is compared field by field, the cheap
-/// fields first, and the key is copied only when it changed.
-fn eyedropper_hover_object(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewInfo) -> Option<NodeId> {
+/// an image, or with Shift held, the Eyedropper samples a color to find it, and a Type tool looks for the nearest point
+/// of the path. The cached key is compared field by field, the cheap fields first, and the key is copied only when it
+/// changed.
+fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewInfo) -> Option<HoverTarget> {
     let st = app.session.active()?;
     let s = &app.session;
     let cached = app.canvas.hover_object.as_ref().filter(|(k, _)| {
         let HoverObjectKey {
+            tool,
             at: k_at,
             mods: k_mods,
             doc,
@@ -527,6 +555,7 @@ fn eyedropper_hover_object(app: &mut VectorcraftApp, at: Point, mods: Mods, view
             outline,
         } = k;
         *k_at == at
+            && *tool == s.tool_id()
             && *k_mods == mods
             && *doc == (st.uid, st.revision)
             && *isolation == st.isolation
@@ -541,10 +570,11 @@ fn eyedropper_hover_object(app: &mut VectorcraftApp, at: Point, mods: Mods, view
             && *paint == s.paint
             && *options == s.tool_options()
     });
-    if let Some((_, id)) = cached {
-        return *id;
+    if let Some((_, target)) = cached {
+        return target.clone();
     }
     let key = HoverObjectKey {
+        tool: app.session.tool_id(),
         at,
         mods,
         doc: (st.uid, st.revision),
@@ -560,9 +590,11 @@ fn eyedropper_hover_object(app: &mut VectorcraftApp, at: Point, mods: Mods, view
         zoom: view.zoom,
         outline: view.outline,
     };
-    let id = app.session.hover_object(at, mods, view);
-    app.canvas.hover_object = Some((key, id));
-    id
+    #[cfg(test)]
+    tests::HOVERS_FOUND.with(|found| found.set(found.get() + 1));
+    let target = app.session.hover_object(at, mods, view);
+    app.canvas.hover_object = Some((key, target.clone()));
+    target
 }
 
 /// The dots of the selection: point type's origin, the centre of each object that shows it, and the key anchor.
@@ -1329,8 +1361,11 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         (_, Some(at)) => hover_target(app, tool, at, super::held_mods(ui.ctx()), space.view.zoom, still),
     };
     let Some(st) = app.session.active() else { return };
-    if let Some(h) = hovered {
+    if let Some((h, arrow)) = hovered {
         HoverOutline::new("Object highlight", Some(HoverShape::Path(h.path))).color(DataColor::new(h.color)).show_at(ui, rect);
+        if let Some(arrow) = arrow {
+            HoverOutline::new("Type side", Some(HoverShape::Path(arrow))).color(DataColor::new(h.color)).show_at(ui, rect);
+        }
     } else if kind != BodyKind::Pane && app.hover_doc.is_none() {
         app.canvas.hover_outline.clear();
     }

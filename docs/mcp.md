@@ -17435,6 +17435,20 @@ show selected type on a path's brackets: dragging the start or end bracket (`poi
 begins or ends, dragging the centre bracket slides the type along its path and, dragged across the path, flips it
 (with Cmd/Ctrl held it only slides). Each is one undo step.
 
+A click that sets type along a path (`pointer_gesture` with `type` on an open path, or with `typeOnPath` on any) puts it
+on the side of the path the click is on, starting at the click, whichever way the path was drawn. A click on the line
+itself gives the left of the path's direction. Vertical type stands centered on the path, so the side sets which way it
+reads. While the pointer is where a click with a Type tool would set type in or along a path, the canvas outlines that
+path in its layer's color, also with Smart Guides off, and an arrow points to the side type along it would take. The
+outline does not show with View › Hide Edges on, and neither it nor the arrow shows for a path with more than 100,000
+anchor points. This is VectorCraft's own behavior. `text.createInPath {path, mode: "onPath", at, flip: true}` makes the
+type on the right of the path's direction: the path runs the other way and the type starts at the point nearest `at`,
+all in one undo step. `flip` left out or false gives the left; true with `mode: "area"` is an error.
+
+```json
+{"name":"run_command","arguments":{"command":"text.createInPath","params":{"path":4,"mode":"onPath","text":"Below the line","at":[120,200],"flip":true}}}
+```
+
 Type on an open path that starts before the path's start keeps every character, and the characters whose middle falls
 before the path's start are not drawn. A `flip` starts it at the start bracket, and dragging the center bracket slides
 it from where it starts and no further before the path. Past the path's end, text that does not fit is overflow, as
