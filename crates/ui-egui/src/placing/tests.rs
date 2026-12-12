@@ -293,6 +293,137 @@ fn pasting_app(background: bool, bitmap: Option<Flavour>, text: Option<&str>, co
     (app, thread)
 }
 
+/// A clipboard any thread may open (Windows) is read only by the paste's work: art and text in
+/// the paste order, and the bitmap that text standing in for a picture gives way to.
+#[test]
+fn an_any_thread_clipboard_paste_reads_text_vector_and_picture_on_the_worker() {
+    use vectorcraft_engine::cmd::clipboard::{PASTE_ORDER, SVG};
+
+    for (vector, text, bitmap, expected) in [
+        (true, "https://example.test/picture.png", true, SVG),
+        (false, "keep this text", true, TEXT),
+        (false, "https://example.test/picture.png", true, PNG),
+        (false, "https://example.test/picture.png", false, TEXT),
+    ] {
+        let (mut app, _) = pasting_app(true, None, Some("UI clipboard text"), false);
+        let main = std::thread::current().id();
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let reads = trace.clone();
+        app.services.clipboard_read_later = Some(Box::new(move |mimes, _| {
+            assert_eq!(mimes, PASTE_ORDER);
+            let reads = reads.clone();
+            Some(Box::new(move |mimes| {
+                assert_ne!(std::thread::current().id(), main);
+                reads.lock().unwrap().push(mimes.contains(&BITMAP));
+                Ok(if vector && mimes.contains(&SVG) {
+                    Some(Flavor::new(SVG, b"<svg/>".to_vec()))
+                } else if mimes.contains(&TEXT) {
+                    Some(Flavor::text(text))
+                } else {
+                    bitmap.then(|| Flavor::new(PNG, picture(Png, 3, 2)))
+                })
+            }))
+        }));
+        let work = app.adopt_system_clipboard_or_defer(true).unwrap().unwrap();
+        assert!(trace.lock().unwrap().is_empty());
+        let (result, _) = std::thread::spawn(work).join().unwrap();
+        assert_eq!(result.unwrap().unwrap().mime, expected);
+        let reads = trace.lock().unwrap();
+        assert_eq!(reads.as_slice(), if vector || text == "keep this text" { &[false][..] } else { &[false, true, true][..] });
+    }
+}
+
+/// A paste whose work finds that another copy replaced the system clipboard is canceled with a
+/// status message: the document and the internal clipboard are unchanged.
+#[test]
+fn a_replaced_system_clipboard_cancels_a_queued_paste() {
+    let (mut app, _) = pasting_app(true, None, None, false);
+    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.session.execute("edit.copy", &json!({})).unwrap();
+    assert!(app.session.clipboard.has_art());
+    let before = state(&app);
+    let clipboard = app.session.clipboard.clone();
+    app.services.clipboard_read_later = Some(Box::new(|_, _| Some(Box::new(|_| Err("the system clipboard changed".into())))));
+
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1);
+    placed(&mut app);
+
+    assert!(state(&app) == before);
+    assert!(app.session.clipboard == clipboard);
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the system clipboard changed");
+}
+
+#[test]
+fn saved_text_probe_failure_allows_a_png_paste_and_keeps_the_failed_copy() {
+    use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
+
+    let mut app = app(true);
+    app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    let saved_copy_text = app.written_clipboard_text().unwrap();
+    assert_ne!(saved_copy_text, "old text");
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let reads = calls.clone();
+    app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+        let reads = reads.clone();
+        Some(Box::new(move |mimes| {
+            let mut reads = reads.lock().unwrap();
+            reads.push(mimes.iter().map(|mime| (*mime).to_owned()).collect::<Vec<_>>());
+            match reads.len() {
+                1 => Err("TEXT read failed".into()),
+                2 => Ok(None),
+                3 => Ok(Some(Flavor::new(PNG, crate::tests::sysclip::blue_png()))),
+                _ => panic!("unexpected clipboard read"),
+            }
+        }))
+    }));
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1);
+    placed(&mut app);
+
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "clipboard reads: {calls:?}, status: {}", app.ui.status);
+    assert_eq!(calls[0], [TEXT]);
+    assert_eq!(calls[1].as_slice(), &PASTE_ORDER[..PASTE_ORDER.len() - 1]);
+    assert_eq!(calls[2], PASTE_ORDER);
+    let st = app.session.doc().unwrap();
+    assert!(matches!(st.doc.node(st.selection.objects[0]).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Image(_))));
+    assert_eq!(app.written_clipboard_text().as_deref(), Some(saved_copy_text.as_str()));
+}
+
+#[test]
+fn a_canceled_paste_clears_a_failed_copy_after_reading_changed_text() {
+    let mut app = app(true);
+    app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    let held_text = app.written_clipboard_text();
+    assert!(app.ui.status.starts_with("Couldn't copy to the system clipboard: "));
+    assert_ne!(held_text.as_deref(), Some("old text"));
+
+    app.services.clipboard_read_later = Some(Box::new(|_, _| {
+        let mut reads = 0;
+        Some(Box::new(move |mimes| {
+            reads += 1;
+            if reads == 1 {
+                assert_eq!(mimes, [TEXT]);
+                Ok(Some(Flavor::text("different text")))
+            } else {
+                Err("the system clipboard changed".into())
+            }
+        }))
+    }));
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1);
+    placed(&mut app);
+
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the system clipboard changed");
+    assert_eq!(app.written_clipboard_text().as_deref(), Some("old text"));
+}
+
 /// A Paste the user gives decodes another app's bitmap off the UI thread: a BMP as
 /// `clipboard.importImage` reads it, and a bitmap the host converts to PNG (Windows'
 /// device-independent bitmap, Linux's image) converted there too. Until then the document is

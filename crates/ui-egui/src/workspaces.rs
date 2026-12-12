@@ -247,7 +247,6 @@ pub fn builtins() -> Vec<Builtin> {
         w(ESSENTIALS, &[], &|_| {}),
         w("Essentials Classic", &["color"], &|x| {
             x.control_bar = true;
-            x.rulers = true;
             x.toolbar_advanced = true;
             x.task_bar = false;
             x.open_panel = Some("color".into());
@@ -738,14 +737,37 @@ mod tests {
         let mut app = app();
         app.ui.brightness = crate::theme::Brightness::Light;
         switch(&mut app, "Essentials Classic").unwrap();
-        assert!(app.ui.control_bar && app.ui.view.rulers && app.ui.toolbar_advanced);
+        assert!(app.ui.control_bar && app.ui.toolbar_advanced);
         assert!(front(&app.ui, "color"));
         assert_eq!(app.ui.open_panel.as_deref(), Some("color"));
         assert_eq!(current_name(&app.ui), "Essentials Classic");
         switch(&mut app, "essentials").unwrap();
-        assert!(!app.ui.control_bar && !app.ui.view.rulers);
+        assert!(!app.ui.control_bar && !app.ui.view.rulers && !app.ui.toolbar_advanced);
         assert_eq!(app.ui.open_panel, None);
         assert_eq!(app.ui.brightness, crate::theme::Brightness::Light);
+    }
+
+    /// Switching from another workspace to Essentials Classic hides the rulers when Essentials Classic has no
+    /// remembered state.
+    /// The test switches from Layout, which shows them, so the change is visible. Rulers turned on
+    /// in Essentials Classic stay on when it is left and switched back to. Reset hides them again
+    /// and forgets how it was left.
+    #[test]
+    fn essentials_classic_hides_the_rulers_when_first_switched_to_and_reset() {
+        let mut app = app();
+        switch(&mut app, "Layout").unwrap();
+        assert!(app.ui.view.rulers, "Layout shows the rulers");
+        switch(&mut app, "Essentials Classic").unwrap();
+        assert!(!app.ui.view.rulers, "a fresh Essentials Classic hides the rulers");
+        app.ui.view.rulers = true;
+        switch(&mut app, ESSENTIALS).unwrap();
+        assert!(!app.ui.view.rulers, "Essentials hides the rulers");
+        switch(&mut app, "Essentials Classic").unwrap();
+        assert!(app.ui.view.rulers, "Essentials Classic comes back with the rulers it was left with");
+        reset(&mut app);
+        assert_eq!(current_name(&app.ui), "Essentials Classic");
+        assert!(!app.ui.view.rulers, "Reset Essentials Classic hides the rulers again");
+        assert!(!app.ui.workspaces.edited.contains_key(&id_of(&app.ui, "Essentials Classic")), "Reset forgets how it was left");
     }
 
     /// A built-in workspace shows the panel it is for, from its collapsed column too: the second
