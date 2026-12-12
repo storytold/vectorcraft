@@ -61,6 +61,10 @@ impl Tool for MeasureTool {
         self.dragging
     }
 
+    fn edits_on_release(&self) -> bool {
+        false
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
             PointerKind::Down => {

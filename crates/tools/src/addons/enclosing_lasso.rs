@@ -101,6 +101,10 @@ impl Tool for EnclosingLassoTool {
         self.active
     }
 
+    fn edits_on_release(&self) -> bool {
+        false
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         if !ev.pos.is_finite() {
             if ev.kind == PointerKind::Up {

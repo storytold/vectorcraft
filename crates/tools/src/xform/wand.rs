@@ -126,6 +126,10 @@ impl Tool for LassoTool {
         self.active
     }
 
+    fn edits_on_release(&self) -> bool {
+        false
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         match ev.kind {

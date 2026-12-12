@@ -72,6 +72,7 @@ impl Session {
             settling_tool_edit: false,
             held_ui: vec![],
             tool_step: None,
+            history_steps: 0,
             selection_at_lend: None,
             lent_selection: None,
             last_selection_tool: None,
