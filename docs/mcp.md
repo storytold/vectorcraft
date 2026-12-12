@@ -2311,7 +2311,14 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   of that model into the working space with the intent and black point compensation and take it off (`convert`; a
   profile that is not available stays). The reply's `warnings` name each profile, and a document a policy changed
   opens with unsaved changes. A profile that is the working space stays whatever the policy. `document.open`'s
-  `colorMode` converts the colors after the policies, through the profiles the document keeps.
+  `colorMode` converts the colors after the policies, through the profiles the document keeps. A CMYK TIFF that
+  `document.open` or `file.newFromTemplate` reads with `cmykPolicy` `preserveEmbedded` shows its inks on screen and in
+  RGB raster exports through the CMYK ICC profile the file embeds: the inks, the profile and the CMYK output stay as the
+  file has them, the document is not assigned the profile, and the choice is saved with the image. An embedded
+  profile that can't convert leaves the working CMYK profile in use, with a warning; Place and other policies use
+  the working CMYK profile. A CMYK TIFF with an alpha channel is stored as RGB when it is read. In a CMYK
+  document's normal view, with or without transparency, ink composition uses the active CMYK profile, or the
+  proof profile when proofing preserves numbers, instead of the image's embedded profile.
   `edit.assignProfile` tags the document only: colors show and convert through the profiles it assigns, and the
   working spaces and the file stay as they are. The profiles in use are those of the document in front, after
   `file.new`, `document.open`, `document.activate`, `file.close`, `file.revert`, `edit.undo`, `edit.redo` and a
@@ -2595,12 +2602,20 @@ missing one does.
 `object.cropImage`, with `trim` or without, refuses a linked image that shows its preview, such as one whose file is
 missing, with `the linked image shows its preview: embed or relink it first`, and changes nothing.
 
+For an image that is not CMYK, `object.cropImage` on its pixel grid, without rotation or skew, and its `trim` copy
+the pixels as the image's file stores them, gray or color at 8 or 16 bits a sample, into a PNG that keeps the file's
+resolution and an ICC profile whose color space matches the output samples. A pixel-grid crop without rotation or
+skew resampled to a `ppi` keeps a compatible profile and gray at 8 bits a sample. Crops that require drawing (CMYK
+images, a `rect` between pixels, or a turn or skew that prevents a straight cut), with or without `ppi`, produce
+8-bit RGBA without the source profile. Trimming a CMYK image leaves it unchanged.
+
 `object.cropImage {ppi}` sets the cropped image's resolution in pixels per inch: the cut pixels are resampled to it,
 and the image keeps the size of the crop box. A `rect` over the whole image with a new `ppi` only resamples the image.
 An image scaled differently across and down is resampled on both sides, so its pixels come out square at `ppi`.
-A turned or skewed image is drawn at the `ppi` given, even its own, and over the whole box around it as well; without
-`ppi` it is drawn at the density of that box. The Crop Image tool's Apply sends such an image's own resolution when
-no other is set and the image can be cropped to it, and crops it over the whole box only when a resolution is chosen.
+When a turned or skewed image requires drawing, it is drawn at the `ppi` given, even its own, and over the whole box
+around it as well; without `ppi` it is drawn at the density of that box. The Crop Image tool's Apply sends such an
+image's own resolution when no other is set and the image can be cropped to it, and crops it over the whole box only
+when a resolution is chosen.
 The most it takes is the image's own resolution (along the denser side of its pixel grid, however it is turned), or
 300 ppi for a linked image; above that it is refused with `ppi can't be more than {max} for this image`. A value
 outside 1 to 2400 is refused with `ppi must be between 1 and 2400`, and a value that is not a positive number with
@@ -5605,9 +5620,16 @@ source art stays at its bottom.
 takes each target out of the selection.
 `select.remove` also takes out an object inside a selected group or compound path and keeps the rest of the group
 selected: the outermost selected object around it leaves the selection, and the objects inside it on the way down to
-the target are selected in its place, except hidden and locked objects and a Shaper Group's original shapes. Direct Selection's Shift-click on the fill of a path inside a selected group runs
-it, and a Shift-drag from there moves nothing. A Shift-click on an anchor of such a path runs `select.anchors` with mode
-`toggle`, which deselects only that anchor: the path's other anchors and the group's other objects stay selected.
+the target are selected in its place, except hidden and locked objects and a Shaper Group's original shapes. When one
+target contains another, `select.remove` applies the targets in the order given. Direct Selection's Shift-click on the fill
+of a path inside a selected group runs it, and a Shift-drag from there moves nothing. A Shift-click on an anchor of such a
+path runs `select.anchors` with mode `toggle`, which deselects only that anchor: the path's other anchors and the group's
+other objects stay selected.
+`select.anchorsMany` with mode `subtract` (the Lasso's Alt-drag) or `toggle` (Direct Selection's Shift-drag marquee) opens a
+selected group or compound path the same way, so the anchors given leave the selection and the rest stays;
+`openGroups: false` leaves the group selected. `select.magicWand` with mode `subtract` also takes matching objects out
+of a selected group. A path inside a live object such as an envelope, a blend, an Objects on Path group, or a Live Paint
+group leaves that object selected.
 Every id must be a non-negative integer naming an existing object.
 A malformed or unknown id is an error naming that value; the entire selection is left unchanged.
 All four commands return `{count, ids}` for the resulting selection, in selection order.
@@ -7670,7 +7692,8 @@ visible again. In remote mode, `effect.dialog {effect, index, item}` opens an ap
 value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within an
 identical object effect list or within a shared fill or stroke. Copies and moves between lists require equal appearances.
 
-Effect dialogs use the targeted object, group, or layer shown in Appearance. The Transform dialog previews valid
+Effect dialogs use the targeted object, group, or layer shown in Appearance. Dialogs with Map Art require a
+selected object to supply surfaces. The Transform dialog previews valid
 numbers as they are typed, including Copies, distances with units, and rotation. With Preview off, changes apply
 on OK. Cancel restores the original artwork.
 
@@ -9289,8 +9312,9 @@ fill alone and each stroke a copy of the path stroked by that stroke alone, its 
 alignment and width profile kept as stroke attributes (a brushed stroke: its brush art), grouped in paint order
 under the object's id; each piece takes its fill's or stroke's opacity and blend mode, and the group keeps the
 object's transparency and opacity mask. Geometry effects are baked; raster effects become an embedded image at the
-document's raster effects resolution (shadows and outer glows under the art; a blur, feather or inner glow replaces
-the object with the image). Type with a geometry effect (Outline Object included) or with fills and strokes of its own
+document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
+and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
+glow replaces the object with the image). Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
 type, with the image under it. A group's or layer's own fills and strokes become objects among its members, and its
 members are expanded too. A symbol instance whose topmost fill or topmost stroke is visible, has an opacity above 0
@@ -12015,7 +12039,8 @@ points}` replaces them all, as dragging several Shift-selected points with the W
 With the Width tool, `press_key` Delete or Backspace removes the selected width points (`handledBy: "tool"`); with none
 selected the key clears the selected objects as usual (`edit.clear`). The Puppet Warp tool's selected pins go the
 same way. With the Width tool, `press_key` Escape deselects the selected width points (`handledBy: "tool"`) and
-leaves the document and its undo history as they were.
+leaves the document and its undo history as they were. Escape during a Width tool drag cancels it: the stroke's widths
+and the width points selected before the press come back, and the release adds no undo step.
 A compound path's stroke is the compound's: width point commands given one of its members edit the compound's
 profile, which runs along every subpath (the Width tool shows each subpath's points). An Alt+Shift-click
 (`mods: {alt: true, shift: true}`) on a stroked path where no width point sits adds a width point there with the
@@ -13073,7 +13098,7 @@ also the defaults of `object.rasterize`, whose params override them (its
 `clippingMask` puts the image in a clip group with the art's outline). No params reports them; any of them changes them
 in one undo step. PDF export renders the raster effects of every kind of object this way (paths, groups, layers, type,
 images, symbol instances, live objects, and those in opacity masks, symbols and pattern tiles): shadows and outer glows
-go in an image under the untouched vector art, other effects replace the object with its image, and a path whose
+go in an image under the untouched vector art, whose translucent parts show them, other effects replace the object with its image, and a path whose
 fills or strokes carry effects is written as one piece per fill and stroke, so only the affected ones become images.
 When an image in the art can't be decoded, `object.rasterize` and `object.cropImage` (without `trim`) make their image
 without it, and their results carry the `warning` that Flatten Transparency gives. `object.rasterize` takes each frame
@@ -13358,12 +13383,14 @@ formats and they are published when they are ready. While that thread has a save
 copy to finish, Copy and Cut make and publish them at once. When another Copy or Cut, or a copy of text in
 VectorCraft, comes first, they are dropped. Pasting what VectorCraft copied keeps the lossless internal clipboard,
 also before its formats are published. When the formats could not be written (another app held the clipboard open
-or refused the write), every Paste takes the internal clipboard until another app copies something, and a paste
-into a text field or type takes the copy's text, or nothing when the formats have no text. The app notices that
+or refused the write), Paste uses the internal clipboard while the saved clipboard text still matches. A paste
+into a text field or type takes the copy's text, or nothing when the formats have no text. The app notices a later
 copy only when it changes the clipboard's text, so Paste reads the system clipboard when it held only a picture, or
 nothing that could be read, at the failed write. Once a paste has read the changed text, the older text coming back
 does not restore the copy. While a
-text field or the Type tool has the keyboard, the app waits for them. On Windows, a Paste on the canvas that reads
+text field or the Type tool has the keyboard, the app waits for them. On Windows, editor paste shortcuts read
+Unicode text on a worker and insert it only while the requesting editor retains focus and no later input has changed
+its insertion point. A failed editor Cut keeps the selection and reports the clipboard error. On Windows, a Paste on the canvas that reads
 the system clipboard while another app holds it open pastes nothing, and the status bar says "Couldn't paste from the
 clipboard: the clipboard is busy". Windows carries every format both ways and pastes a bitmap from PNG, else
 from the device-independent bitmap screenshots copy (`CF_DIBV5`, then `CF_DIB`; alpha kept, opaque when it is zero
@@ -13380,12 +13407,34 @@ Linux's image are encoded as PNG there, and the bitmap is read as `clipboard.imp
 centered where the view was and goes where new art went (the current layer, the isolated group, the object Draw
 Inside drew into), and Paste in Front and Paste in Back paste next
 to the objects selected when it was given (a second paste given before the first is pasted goes next to the first).
-A Copy or Cut made meanwhile keeps the internal clipboard it made. `edit.paste*` over MCP and scripts reads the bitmap at once.
+A Copy or Cut made meanwhile keeps the internal clipboard it made. On Windows, for a paste from the menus or keys
+outside text editing, VectorCraft uses its internal copy without opening the system clipboard when the clipboard's
+sequence number matches the copy it published. Canvas Paste also uses the internal copy while VectorCraft is
+preparing its own Copy, even if another app copies in the meantime. Otherwise, the paste worker reads pictures,
+text, and vector formats from other clipboard offers. If a recoverable error occurs while the paste worker checks
+the clipboard text saved after a failed Copy or Cut, the worker tries the available formats. It clears the
+failed write record when a later read returns different text, including when no text was saved. A text read
+error or a bitmap alone leaves the record in place. The worker uses the internal copy if a later read confirms
+the saved text and the search finishes without another usable format. It reports the first recoverable error if
+the search finishes without reading a usable format or confirming the saved text. VectorCraft records the
+clipboard sequence and owner at each native paste key press. A paste key without a native receipt checks the
+clipboard when VectorCraft routes the event.
+If a click comes before a canvas paste shortcut in the same batch, the click settles focus before Paste.
+If the shortcut comes first, Paste uses the existing focus and the click waits for a later frame.
+When an editor successfully writes text or a picture for Cut or Copy, a deferred plain text paste in the same
+window checks the clipboard identity recorded during that write. If another app replaces that offer before
+the paste reads it, VectorCraft asks you to paste again. A failed or empty write keeps the paste's original offer.
+Starting or queuing a canvas worker paste sets
+the status bar to "Pasting…". Finishing an earlier paste can clear that message while a later paste remains queued
+or running. If an offer queued for a system read changes outside VectorCraft's reads, the status bar asks you to paste again. This
+includes changes caused by another app requesting a delayed format.
+`edit.paste*` over MCP and scripts reads the bitmap at once.
 When another app's copy is on the clipboard but can't be read (a bitmap over the size limit or one that can't be
-decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste pastes
-nothing, not the internal clipboard, records no undo step, and the status bar
-shows `Couldn't paste from the clipboard: what was copied could not be read`. When the picture's address is on the
-clipboard beside it, the address pastes as text instead.
+decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste inserts
+nothing and records no undo step. The status-bar message depends on the failure reason, for example
+`Couldn't paste from the clipboard: what was copied could not be read` for an unreadable bitmap.
+When the picture's address is on the clipboard beside it, the address pastes as text if the picture read succeeds
+without a usable picture. A worker read or picture decode error is reported and does not paste the address as text.
 On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.
@@ -13416,7 +13465,9 @@ options are VectorCraft's own). Either one, when it leaves something out, adds o
 from the bottom-left corner of the first artboard (or `artboard`), in drawing units: `scale` units per `unit` (default
 1 mm = 1 unit, which sets `$INSUNITS` in 2000 and later; R12 to R14 have no unit setting, so a 1:1 export in a unit
 `$INSUNITS` names (any unit but points, picas, pixels and Q) adds a note to `warnings`; VectorCraft imports such a file
-in millimeters unless a unit is set on import, and other apps may assume another unit); `scaleLineweights` scales the lineweights with them. `colors` is `8`, `16` or
+in millimeters unless a unit is set on import, and other apps may assume another unit. Points, picas and pixels
+have no `$INSUNITS` code in any version: a 1:1 export in one is unitless and adds a note to `warnings`, and VectorCraft
+opens it in inches (2000 and later) or millimeters (R12 to R14)); `scaleLineweights` scales the lineweights with them. `colors` is `8`, `16` or
 `256` indexed colours, or `true` (default; true colour with the nearest index, DXF 2004 and later). `preserve:
 "appearance"` (default) writes type as glyph outlines and the strokes a CAD line can't draw (inside or outside,
 width profiles, arrowheads, dashes offset into their pattern) as filled outlines; `"editability"` keeps type as text
@@ -15431,6 +15482,7 @@ a click elsewhere, switching documents, or a command that takes the text out of 
 its undo history are as if the click never happened. Commands on the edited text (the Character panel's
 `text.setRangeStyle {id}`) keep it in editing. Area type dragged as a frame and type in or on a path keep their frame
 (Object → Path → Clean Up removes empty text).
+Pressing Escape while dragging out a new type frame cancels the drag and keeps the current text edit active.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.discardEmpty","params":{"id":42}}}
@@ -18626,8 +18678,23 @@ step, and `press_key` Escape or a switch to another tool during it puts the valu
 {"name":"run_command","arguments":{"command":"object.blend.setEasing","params":{"id":40,"ramp":35}}}
 ```
 
-How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors; strokes
-interpolate weight, dashes (a solid stroke counts as the dashed one with its gaps closed), miter limit, arrowhead scale,
+How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors. When both
+keys consist entirely of open contours, each key runs one way as a whole: a picked end sets its key's direction,
+the other key turns to match unless its end was picked too or its stroke prevents automatic turning. With no
+picked end, a key turns when its contours' chords (start to end) run against the other key's, summed over the
+paired contours, which pairs the ends with the
+smaller sum of squared distances. Automatic turning leaves the original direction unchanged when a key with both
+arrowheads has fewer contours and its heads cannot both remain at the ends of the flattened contour order.
+These safeguards apply only to the key that would turn automatically, even when the other key has a picked end.
+Automatic turning also keeps a key's original direction when its exact dashes cannot share the computed offset
+after reversal, including when floating-point rounding makes those offsets disagree. Equal contour lengths and
+lengths that differ by whole dash periods allow turning when their computed offsets agree; dashes fitted to
+corners allow turning too. An explicitly picked end still sets its key's direction.
+A turned key's contours all reverse. A step takes its arrowheads from the first key until
+halfway through the color transition and from the second after it, and lists its contours so that each head stays
+on the contour of that key it was drawn on when the contour order can place both heads: a turned key's in reverse
+order, and contours added to match the other key's extra ones before its last contour when it has an end head.
+Strokes interpolate weight, dashes (a solid stroke counts as the dashed one with its gaps closed), miter limit, arrowhead scale,
 width profiles and the pen pressure, tilt, bearing, rotation and wheel recorded with the Paintbrush (a stroke without
 a recording counts as half pressure, half tilt, 0° and the wheel half way, as brushes read it; angles turn the shorter way round; a key's
 profiles, recordings, arrowheads, dashes and gradient along or across the stroke turn with its path when the blend
@@ -20009,7 +20076,7 @@ Object › Vector Halftone without Keep Original, and the Appearance panel reope
 | Parameter | Values (default) | Does |
 |---|---|---|
 | `shape` | `circle`, `ellipse`, `square`, `diamond`, `line`, `euclidean`, `elliptical`, `merging` (`circle`) | The dot shape; at partial tones `circle`, `ellipse` and `diamond` dots stay inside their cell, sized to preserve the tone's coverage; lines join along a row; `euclidean` dots are round, flatten into diamonds from 39%, meet corner to corner at 50% and turn into light holes past it, diamonds at first and round from 61%; `elliptical` dots are long, join into chains along their length at 40% and on every side at 60%, then turn into long holes; `merging` dots are round, touch their neighbors at the middle of each side at 78.5% and merge with them along the sides past it, leaving holes with curved sides on the cell corners that shrink to points at full tone, each hole sized by the tones of the four cells around it so neighbors of different tones meet along their shared side; at full tone every shape but `line` is the cell's own square, for `euclidean`, `elliptical` and `merging` once the cells around it are at full tone too |
-| `style` | `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`, `mergingDotsAngle` (`custom`) | A named style sets the shape and angle in place of the stored ones: `grid` is `euclidean` at 0°, `gridAngle` `euclidean` at 45°, `gridDots` `circle` at 0°, `gridDotsAngle` `circle` at 45°, `mergingDots` `merging` at 0°, `mergingDotsAngle` `merging` at 45°; the dialog hides Shape and Angle while one is chosen. Names match in any letter case, and `effect.apply` and `effect.setParams` refuse an unknown style |
+| `style` | `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`, `mergingDotsAngle`, `gridEllipses`, `gridEllipsesAngle`, `gridSquares`, `gridSquaresAngle`, `gridDiamonds`, `gridDiamondsAngle`, `gridLines`, `gridLinesAngle`, `gridChains`, `gridChainsAngle` (`custom`) | A named style sets the shape and angle in place of the stored ones: `grid` is `euclidean`, `gridDots` `circle`, `mergingDots` `merging`, `gridEllipses` `ellipse`, `gridSquares` `square`, `gridDiamonds` `diamond`, `gridLines` `line` and `gridChains` `elliptical`, each at 0°, and the same name ending in `Angle` (`gridAngle`, `gridDotsAngle`, `gridSquaresAngle` and so on) is that shape at 45°; the Style list shows every one of them, and the dialog hides Shape and Angle while one is chosen. Names match in any letter case, and `effect.apply` and `effect.setParams` refuse an unknown style |
 | `frequency` | lines per inch 1…300 (20) | Cells per inch of the screen |
 | `angle` | degrees (45) | The screen angle; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it |
 | `mode` | `mono`, `cmyk` (`mono`) | One screen following lightness, or four ink screens following the art's ink amounts, multiplied over each other |

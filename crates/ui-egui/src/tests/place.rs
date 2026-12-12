@@ -2004,3 +2004,77 @@ fn a_look_whose_worker_stopped_does_not_stop_later_looks() {
     };
     assert!(idle(&mut app, &ctx, &mut time, 10.0, &updated), "the changed file was never read again");
 }
+
+/// While a panel shows in its icon column's flyout, the looks at linked files go on, and Ask When Modified asks about a
+/// file changed on disk over the flyout. A look that finishes while another confirmation is open waits for its answer.
+#[test]
+fn a_changed_link_asks_while_a_panel_shows_in_its_flyout() {
+    let mut app = app();
+    // Every frame renders on this thread: a frame finished by the render worker asks for a repaint.
+    app.canvas.worker_started = true;
+    app.run("prefs.set", json!({"key": "updateLinks", "value": "askWhenModified"})).unwrap();
+    let dir = Folder::new("ui-place-flyout-watch");
+    let path = dir.file("flyout-watch.png", &png(40, 30, 72.0));
+    app.run("file.place", json!({"path": path})).unwrap();
+    app.now_override = Some(0.0);
+    let (mut app, mut frame) = crate::opening::tests::panel_in_flyout(app);
+    app.session.wait_link_scan();
+    frame(&mut app);
+    let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, png(60, 30, 72.0)).unwrap();
+    // The rewritten file is dated 2 s later, however fast it was written.
+    let later = std::fs::FileTimes::new().set_modified(stamp + std::time::Duration::from_secs(2));
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_times(later).unwrap();
+    // The scan finishes before another confirmation opens. Its result must wait for that answer,
+    // rather than replacing the confirmation with the linked file's question.
+    app.session.start_link_scan();
+    app.session.wait_link_scan();
+    crate::dialogs::confirm::ask(&mut app, "Keep this question", "", "select.none", json!({}));
+    frame(&mut app);
+    let (_, _, command) = crate::dialogs::confirm::open_question(&app).expect("the existing confirmation stays open");
+    assert_eq!(command, "select.none", "the finished scan must not replace the existing confirmation");
+    assert!(app.session.link_scan.is_some(), "the finished scan waits for the confirmation");
+    dismiss(&mut app);
+    // Half a second of app time a frame, for at most 10 s: a look is due every 2 s.
+    let mut asked = None;
+    for k in 1..=20 {
+        app.now_override = Some(f64::from(k) * 0.5);
+        frame(&mut app);
+        if app.session.link_scan.is_some() {
+            app.session.wait_link_scan();
+            frame(&mut app);
+        }
+        asked = crate::dialogs::confirm::open_question(&app);
+        if asked.is_some() {
+            break;
+        }
+    }
+    let (_, _, command) = asked.expect("Ask When Modified asks about the changed file");
+    assert_eq!(command, "links.update");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+
+    // A later change must start its own scan over the flyout, without the explicit start above.
+    dismiss(&mut app);
+    frame(&mut app);
+    frame(&mut app);
+    std::fs::write(&path, png(80, 30, 72.0)).unwrap();
+    let later = std::fs::FileTimes::new().set_modified(stamp + std::time::Duration::from_secs(4));
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_times(later).unwrap();
+    let now = app.now_override.unwrap();
+    let mut asked = None;
+    for k in 1..=20 {
+        app.now_override = Some(now + f64::from(k) * 0.5);
+        frame(&mut app);
+        if app.session.link_scan.is_some() {
+            app.session.wait_link_scan();
+            frame(&mut app);
+        }
+        asked = crate::dialogs::confirm::open_question(&app);
+        if asked.is_some() {
+            break;
+        }
+    }
+    let (_, _, command) = asked.expect("a new scan asks about the later change");
+    assert_eq!(command, "links.update");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+}

@@ -66,6 +66,7 @@ mod emptytype;
 mod envelope;
 mod envelope_distort;
 mod envelope_edit;
+mod escape_during_drag;
 pub(super) mod expand;
 mod expand_symbols;
 mod eyedropper;
