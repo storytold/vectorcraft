@@ -138,8 +138,9 @@ pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Docu
 /// The thumbnail keys of a document version's or a library's symbols, worked out once for it
 /// ([`document_symbols`], [`library_symbols`]): a symbol's key is its name, its art and every
 /// resource the art uses ([`art_resources`]: the symbols it nests, patterns with their options,
-/// swatches and colour groups, gradients, images, styles…), so a thumbnail renders again when one
-/// of those changes and stays cached when anything else does.
+/// swatches and colour groups, gradients, images, styles…), and whether the document is CMYK (drawn
+/// through ink planes), so a thumbnail renders again when one of those changes and stays cached when
+/// anything else does.
 pub(crate) struct Thumbs {
     keys: HashMap<String, u64>,
     /// Keeps the addresses the keys count from being reused.
@@ -156,7 +157,7 @@ impl Thumbs {
             counters::KEYED.with(|c| c.set(c.get() + 1));
             let deps = art_resources(doc, [&*s.art]);
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key).hash(&mut h);
+            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).hash(&mut h);
             keys.entry(s.name.clone()).or_insert(h.finish());
             kept.push((Arc::downgrade(&s.art), deps));
         }
@@ -197,7 +198,7 @@ pub(crate) mod counters {
 
 /// Symbol `name` of `doc` rendered `px` pixels wide: an instance at its natural size, alone on a
 /// copy of `doc` that keeps its resources (the symbols it nests, patterns, images, swatches,
-/// brushes, graphic styles) but none of its art.
+/// brushes, graphic styles) but none of its art. White paper goes beneath each ink plane.
 fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str, px: u32) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     let (w, h) = symbol_size(doc, name);
     let mut d = doc.clone();
@@ -206,12 +207,12 @@ fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str
     let id = d.alloc_id();
     let xf = craft_geom::Affine::scale_non_uniform(w / 20.0, h / 20.0);
     d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf })).ok()?;
-    r.render_thumbnail_words(&d, id, px)
+    r.render_node_thumbnail_words(&d, d.node(id)?, px, Some([255; 4]))
 }
 
 /// Symbol `name` of `doc` (an instance at its natural size, as [`render_thumb`] places it) drawn
 /// into `w` × `h` pixels with its bounds `art` stretched to fill them. `None` for bounds with no
-/// area.
+/// area. White paper goes beneath each ink plane, as in [`render_thumb`].
 fn render_art(
     r: &mut vectorcraft_render::Renderer,
     doc: &Document,
@@ -229,9 +230,12 @@ fn render_art(
     d.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
     let id = d.alloc_id();
     let xf = craft_geom::Affine::scale_non_uniform(sw / 20.0, sh / 20.0);
-    let n = Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }));
+    let n = Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf });
     let view = craft_geom::Affine::scale_non_uniform(f64::from(w) / aw, f64::from(h) / ah) * craft_geom::Affine::translate((-art.x0, -art.y0));
-    r.render_node_words(&d, &n, u16::try_from(w).ok()?, u16::try_from(h).ok()?, view)
+    let (w, h) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
+    d.insert(Some(layer), 0, n).ok()?;
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+    Some(r.render_words(&d, u32::from(w), u32::from(h), view, &opts))
 }
 
 /// The active document's current symbol (`symbol.list`'s `current`), read without running a
