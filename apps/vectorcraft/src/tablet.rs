@@ -421,6 +421,68 @@ impl WaylandInput {
     }
 }
 
+/// Readings and events from one tablet drain. Keep them together until the runtime admits
+/// them: its first press ends the pass, including for a barrel button or a short tap.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct WaylandEvents {
+    readings: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Option<PointerSample>>>>,
+    pending: std::collections::VecDeque<WaylandEvent>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+enum WaylandEvent {
+    Reading(Option<PointerSample>),
+    Input(egui::Event),
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl WaylandEvents {
+    fn sink(&self) -> impl Fn(Option<craft::tablet::Sample>) + Send + Sync + 'static {
+        let readings = self.readings.clone();
+        move |sample| readings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(sample.map(vectorcraft_ui_egui::stylus::reading))
+    }
+
+    fn read(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, pen: &PenSource, drain: impl FnOnce(&mut egui::RawInput)) {
+        if self.pending.is_empty() {
+            let before = raw.events.len();
+            drain(raw);
+            let mut readings = self.readings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for event in raw.events.drain(before..) {
+                // The reader calls the sink once per move and leave, before adding that event.
+                if matches!(event, egui::Event::PointerMoved(_) | egui::Event::PointerGone)
+                    && let Some(sample) = readings.pop_front()
+                {
+                    self.pending.push_back(WaylandEvent::Reading(sample));
+                }
+                self.pending.push_back(WaylandEvent::Input(event));
+            }
+            // A lift or a stopped reader can clear the feed after its last event.
+            self.pending.extend(readings.drain(..).map(WaylandEvent::Reading));
+        }
+        while let Some(event) = self.pending.pop_front() {
+            match event {
+                WaylandEvent::Reading(sample) => pen.set(sample),
+                WaylandEvent::Input(event) => {
+                    // Actual tablet input confirms the reader started. A missing protocol or
+                    // startup failure must leave the application's viewport policy unchanged.
+                    if matches!(event, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }) {
+                        ctx.set_embed_viewports(true);
+                    }
+                    let press = matches!(event, egui::Event::PointerButton { pressed: true, .. });
+                    raw.events.push(event);
+                    if press {
+                        break;
+                    }
+                }
+            }
+        }
+        if !self.pending.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+}
+
 /// The pen of a native Wayland window ([`WaylandPenStart::start`]): the framework's reader, which
 /// adds the pen's moves and presses to the main window's input ([`Self::raw_input_hook`]). Dropping
 /// it stops the reader.
@@ -429,6 +491,8 @@ pub(crate) struct WaylandPen {
     tablet: craft::tablet::egui::Tablet,
     #[cfg(target_os = "linux")]
     input: WaylandInput,
+    #[cfg(target_os = "linux")]
+    events: WaylandEvents,
     #[cfg(target_os = "linux")]
     pen: PenSource,
 }
@@ -439,7 +503,7 @@ impl WaylandPen {
     /// before the frame reads its input.
     pub(crate) fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         #[cfg(target_os = "linux")]
-        if self.input.read(raw, &self.pen, |raw| self.tablet.raw_input_hook(ctx, raw)) {
+        if self.input.read(raw, &self.pen, |raw| self.events.read(ctx, raw, &self.pen, |raw| self.tablet.raw_input_hook(ctx, raw))) {
             ctx.request_repaint();
         }
         #[cfg(not(target_os = "linux"))]
@@ -461,9 +525,9 @@ impl WaylandPenStart {
     /// `start_wayland` returned. Call it after the runtime is installed on `ctx`: the reader adds
     /// a plugin that reads the cursor of each frame, and it reads the cursor the runtime sets only
     /// when it runs after the runtime's plugin. When the reader cannot start, it logs why and
-    /// writes nothing, the pen reaches the window only where the compositor turns it into pointer
-    /// input, and the other windows stay drawn inside the main window, since the framework's
-    /// `Tablet` does not report whether its reader started.
+    /// writes nothing. The pen then reaches the window only where the compositor turns it into
+    /// pointer input, and the viewport policy stays unchanged. The first pen motion or button
+    /// event confirms startup before embedding the other windows.
     ///
     /// While the reader runs, the compositor moves no pointer for the pen over any of the app's
     /// windows, and the reader gives the pen's moves and presses to the main window only. So the
@@ -472,11 +536,15 @@ impl WaylandPenStart {
     pub(crate) fn start(self, ctx: &egui::Context) -> WaylandPen {
         #[cfg(target_os = "linux")]
         {
-            ctx.set_embed_viewports(true);
-            // The canvas reads the pressure from the pen source, not from the frame.
-            let options =
-                craft::tablet::egui::Options::new("vectorcraft").frame_force(false).sink(vectorcraft_ui_egui::stylus::pen_feed(self.pen.clone()));
-            WaylandPen { tablet: craft::tablet::egui::Tablet::start(ctx, Some(self.window), options), input: WaylandInput::default(), pen: self.pen }
+            let events = WaylandEvents::default();
+            // Capture readings without publishing them until their events reach the runtime.
+            let options = craft::tablet::egui::Options::new("vectorcraft").frame_force(false).sink(events.sink());
+            WaylandPen {
+                tablet: craft::tablet::egui::Tablet::start(ctx, Some(self.window), options),
+                input: WaylandInput::default(),
+                events,
+                pen: self.pen,
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -917,6 +985,121 @@ mod tests {
         assert!(wayland_reader_wanted(|| Ok(Some("Test pen".to_owned()))));
         assert!(!wayland_reader_wanted(|| Ok(None)), "no pen attached");
         assert!(!wayland_reader_wanted(|| Err("devices: denied".to_owned())), "the devices cannot be listed");
+    }
+
+    /// All channels stay with their moves across tip and barrel presses, releases, and leave.
+    /// The real runtime must consume each prefix before the next prefix publishes its samples.
+    #[test]
+    fn wayland_events_keep_readings_with_moves_across_each_press() {
+        use craft::behavior::PointerEvent;
+        use craft::ui::runtime::pointer::with_pass_pointer;
+        for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+            let pen = PenSource::default();
+            let mut events = WaylandEvents::default();
+            let feed = events.sink();
+            let mut frames = craft::ui::testing::Frames::uninstalled();
+            craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+            let at = egui::pos2(10.0, 20.0);
+            let next = egui::pos2(30.0, 40.0);
+            let contact = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+            let samples = [
+                craft::tablet::Sample { pressure: 0.2, tilt: [0.1, -0.2], rotation: 0.3, wheel: Some(0.4), ..Default::default() },
+                craft::tablet::Sample { pressure: 0.9, tilt: [0.5, -0.6], rotation: 0.7, wheel: Some(0.8), eraser: true },
+            ];
+            let mut raw = egui::RawInput::default();
+            events.read(&frames.ctx, &mut raw, &pen, |raw| {
+                feed(Some(samples[0]));
+                feed(Some(samples[1]));
+                feed(None);
+                raw.events.extend([
+                    egui::Event::PointerMoved(at),
+                    contact(at, true),
+                    egui::Event::PointerMoved(next),
+                    contact(next, false),
+                    contact(next, true),
+                    contact(next, false),
+                    egui::Event::PointerGone,
+                ]);
+            });
+            assert_eq!(raw.events, [egui::Event::PointerMoved(at), contact(at, true)]);
+            let mut seen = Vec::new();
+            frames.frame(raw.events, |ui| {
+                with_pass_pointer(ui.ctx(), |pass| {
+                    seen.extend(pass.events.iter().filter_map(|e| match e {
+                        PointerEvent::Moved { sample, .. } => *sample,
+                        _ => None,
+                    }));
+                })
+            });
+            assert_eq!(seen, [vectorcraft_ui_egui::stylus::reading(samples[0])]);
+            let mut raw = egui::RawInput::default();
+            events.read(&frames.ctx, &mut raw, &pen, |_| panic!("finish the queued drain before reading more"));
+            assert_eq!(raw.events, [egui::Event::PointerMoved(next), contact(next, false), contact(next, true)]);
+            seen.clear();
+            frames.frame(raw.events, |ui| {
+                with_pass_pointer(ui.ctx(), |pass| {
+                    seen.extend(pass.events.iter().filter_map(|e| match e {
+                        PointerEvent::Moved { sample, .. } => *sample,
+                        _ => None,
+                    }));
+                })
+            });
+            assert_eq!(seen, [vectorcraft_ui_egui::stylus::reading(samples[1])]);
+            let mut raw = egui::RawInput::default();
+            events.read(&frames.ctx, &mut raw, &pen, |_| panic!("cleanup belongs to the same drain"));
+            assert_eq!(raw.events, [contact(next, false), egui::Event::PointerGone]);
+            assert!(pen.current().is_none());
+            frames.frame(raw.events, |_| {});
+            let mut raw = egui::RawInput::default();
+            events.read(&frames.ctx, &mut raw, &pen, |_| {});
+            assert!(raw.events.is_empty(), "an idle or failed reader repeats no events");
+            assert!(pen.current().is_none(), "cleanup cannot revive a sample on an idle frame");
+        }
+    }
+
+    #[test]
+    fn wayland_events_deliver_a_pressureless_lift_after_its_press() {
+        let ctx = egui::Context::default();
+        let pen = PenSource::default();
+        let mut events = WaylandEvents::default();
+        let feed = events.sink();
+        let at = egui::pos2(10.0, 20.0);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut raw = egui::RawInput::default();
+        events.read(&ctx, &mut raw, &pen, |raw| {
+            feed(Some(craft::tablet::Sample { pressure: 0.7, ..Default::default() }));
+            raw.events.extend([egui::Event::PointerMoved(at), button(true), button(false)]);
+            // The reader synthesizes a zero-pressure sample after a pressureless button-up.
+            feed(Some(craft::tablet::Sample::default()));
+        });
+        assert!(pen.current().is_some_and(|s| s.pressure > 0.0), "the press keeps the tap's pressure");
+        let mut raw = egui::RawInput::default();
+        events.read(&ctx, &mut raw, &pen, |_| panic!("the tap's release is still queued"));
+        assert_eq!(raw.events, [button(false)]);
+        assert!(pen.current().is_some_and(|s| s.pressure == 0.0), "a pressureless lift clears contact");
+        let mut raw = egui::RawInput::default();
+        events.read(&ctx, &mut raw, &pen, |_| {});
+        assert!(raw.events.is_empty(), "a failed or idle reader leaves the lift in effect");
+        assert!(pen.current().is_some_and(|s| s.pressure == 0.0));
+    }
+
+    #[test]
+    fn wayland_events_embed_windows_only_after_tablet_input() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let pen = PenSource::default();
+        let mut events = WaylandEvents::default();
+        let mut raw = egui::RawInput::default();
+        // Both an idle reader and a failed start produce no events. Neither changes the policy.
+        events.read(&ctx, &mut raw, &pen, |_| {});
+        assert!(!ctx.embed_viewports());
+        // A reader that stops before any pen input can emit synthetic cleanup alone.
+        events.read(&ctx, &mut raw, &pen, |raw| raw.events.push(egui::Event::PointerGone));
+        assert!(!ctx.embed_viewports(), "cleanup is not proof of pen input");
+        events.read(&ctx, &mut raw, &pen, |raw| raw.events.push(egui::Event::PointerMoved(egui::pos2(1.0, 2.0))));
+        assert!(ctx.embed_viewports(), "tablet input must reach every panel");
+        events.read(&ctx, &mut raw, &pen, |_| {});
+        assert!(ctx.embed_viewports(), "an idle frame keeps the pen's reachable windows");
     }
 
     /// Mixed mouse/pen input uses separate runtime passes: no mouse move is removed and no

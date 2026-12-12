@@ -2,7 +2,7 @@
 //!
 //! The hosts read a pen's pressure, tilt, rotation and end from the system and write them into the
 //! framework's [`PenSource`]: from XInput2 on X11 (XWayland included), from the compositor's tablet
-//! v2 protocol on native Wayland ([`pen_feed`]), from AppKit on macOS, from each pointer message of
+//! v2 protocol on native Wayland ([`reading`]), from AppKit on macOS, from each pointer message of
 //! a pen on Windows, and from Pointer Events in the web build. The tool host reads the pressure,
 //! tilt and rotation from the same source.
 //!
@@ -47,8 +47,8 @@ pub fn reading(sample: craft::tablet::Sample) -> PointerSample {
 }
 
 /// Writes each reading of the framework's tablet readers into `pen`, in order: `None` (another
-/// pointer, or the pen left) clears the pen. The native Wayland reader calls it for each move of
-/// the pen and for each lift.
+/// pointer, or the pen left) clears the pen. Hosts must publish only the readings whose moves
+/// the runtime admits in the same pass; the native Wayland input hook buffers them until then.
 pub fn pen_feed(pen: PenSource) -> impl Fn(Option<craft::tablet::Sample>) + Send + Sync + 'static {
     move |sample| pen.set(sample.map(reading))
 }
