@@ -166,14 +166,48 @@ fn a_param_of_the_wrong_type_is_refused() {
         assert!(e.contains("`includes` must be true or false"), "{bad}: {e}");
     }
     for key in ["path", "data", "dataBase64", "name"] {
-        let mut p = json!({"path": path, "includes": true});
-        p[key] = json!(5);
-        let e = s.execute("script.check", &p).unwrap_err().to_string();
-        assert!(e.contains(&format!("`{key}` must be a string")), "{p}: {e}");
+        for bad in [json!(5), json!(true), json!([]), json!({})] {
+            for path in [&path, &none] {
+                let mut p = json!({"path": path, "includes": true});
+                p[key] = bad.clone();
+                let e = s.execute("script.check", &p).unwrap_err().to_string();
+                assert!(e.contains(&format!("`{key}` must be a string")), "{p}: {e}");
+            }
+        }
     }
     for (includes, status) in [(true, "checked"), (false, "notRead")] {
         assert_eq!(statuses(&check(json!({"path": path, "includes": includes}))), [status]);
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Null optional parameters behave like absent keys, including source fallback and missing input.
+#[test]
+fn null_params_are_omitted() {
+    let dir = folder("null");
+    let path = dir.join("scripts/main.jsx");
+    std::fs::write(&path, "#include 'lib/net.jsxinc'\n").unwrap();
+    std::fs::write(dir.join("scripts/lib/net.jsxinc"), "var s = new Socket();\n").unwrap();
+    let base = json!({"path": path.to_string_lossy()});
+    for key in ["data", "dataBase64", "name", "includes"] {
+        let mut p = base.clone();
+        p[key] = Value::Null;
+        assert_eq!(check(p), check(base.clone()), "null {key} with a path");
+    }
+    let text = json!({"data": "alert(1);"});
+    let encoded = json!({"dataBase64": vectorcraft_format::base64_encode(b"alert(1);")});
+    for base in [text, encoded] {
+        for key in ["path", "data", "dataBase64", "name", "includes"] {
+            if base.get(key).is_none() {
+                let mut p = base.clone();
+                p[key] = Value::Null;
+                assert_eq!(check(p), check(base.clone()), "null {key} with {base}");
+            }
+        }
+    }
+    let mut s = Session::new();
+    let e = s.execute("script.check", &json!({"path": null, "data": null, "dataBase64": null, "name": null, "includes": null})).unwrap_err();
+    assert!(e.to_string().contains("give `path`, `data` or `dataBase64`"), "{e}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
