@@ -9747,6 +9747,7 @@ value are within the limit, giving a new id to a tag whose id is missing, out of
 
 `document.open` accepts `svgSizing: "legacy"` or `"standard"` for SVG and SVGZ.
 The File Handling preference `svgImportStandardSizing` supplies the omitted choice and defaults to false.
+New from Template also uses this preference for SVG and SVGZ templates.
 Standard uses 96 CSS pixels per inch. Pixel and unitless artwork opens at 75% of its Legacy size
 when neither root dimension is physical. A physical root dimension uses CSS-pixel sizing in both modes.
 Native editing data restores its saved document size.

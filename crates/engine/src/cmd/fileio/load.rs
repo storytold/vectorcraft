@@ -1125,9 +1125,13 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
 }
 
 /// File → New from Template: any readable file (at `path`, if it is one: its links are looked for
-/// from there) as a new untitled document.
+/// from there) as a new untitled document. SVG sizing follows the File Handling preference.
 pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&str>) -> Result<Value> {
-    let mut loaded = load(name, bytes)?;
+    let opts = LoadOptions {
+        svg_sizing: if s.prefs.svg_import_standard_sizing { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy },
+        ..Default::default()
+    };
+    let mut loaded = load_with(name, bytes, &opts)?;
     if loaded.preview_only {
         return Err(err(
             "only this Affinity file's embedded preview could be read: use File › Open to see it with its warning, or export SVG or PDF from Affinity first",
@@ -1136,7 +1140,7 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let policy_changed = apply_policies(&mut loaded);
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
-    open_loaded(s, loaded, links, path.map(str::to_string), &LoadOptions::default(), true, policy_changed)
+    open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)
 }
 
 /// Make a loaded file the new active document; `links` is what became of its linked files, `opts`
@@ -1152,7 +1156,18 @@ fn open_loaded(
     policy_changed: bool,
 ) -> Result<Value> {
     let Loaded {
-        mut doc, format, warnings, restored, converted, native_pdf_compatible, svg_physical_size, native_editable_eps, editing_data, editor_copy, text_as, ..
+        mut doc,
+        format,
+        warnings,
+        restored,
+        converted,
+        native_pdf_compatible,
+        svg_physical_size,
+        native_editable_eps,
+        editing_data,
+        editor_copy,
+        text_as,
+        ..
     } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     // EPS now has an ordinary Save path. Its preview, partial-program and damaged-editing
     // fallbacks must ask before overwriting the richer source they could not fully read. Every

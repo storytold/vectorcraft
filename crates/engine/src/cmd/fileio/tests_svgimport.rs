@@ -45,6 +45,38 @@ fn svg_open_sizing_prefers_the_command_then_the_file_handling_setting() {
     }
 }
 
+/// Templates use the selected SVG scale and carry it into later saves, without overwriting
+/// the template. A failed read leaves the current document and its sizing unchanged.
+#[test]
+fn svg_templates_follow_the_sizing_preference_and_keep_it_for_save_as() {
+    let source = br#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
+    let folder = Folder::new("template-sizing");
+    let template = folder.file("template.svg");
+    std::fs::write(&template, source).unwrap();
+    for standard in [false, true] {
+        let mut session = Session::new();
+        session.execute("prefs.set", &json!({"key": "svgImportStandardSizing", "value": standard})).unwrap();
+        session.execute("file.newFromTemplate", &json!({"path": template})).unwrap();
+        let state = session.doc().unwrap();
+        let rect = state.doc.artboards[0].rect;
+        assert_eq!(rect.width(), if standard { 72.0 } else { 96.0 });
+        assert!(state.path.is_none(), "a template opens as an untitled document");
+        let uid = state.uid;
+        let tabs = session.docs.len();
+        let broken = json!({"name": "broken.svg", "dataBase64": vectorcraft_format::base64_encode(b"<svg")});
+        assert!(session.execute("file.newFromTemplate", &broken).is_err());
+        assert_eq!(session.docs.len(), tabs);
+        assert_eq!(session.doc().unwrap().uid, uid);
+        assert_eq!(session.doc().unwrap().doc.artboards[0].rect, rect);
+        let saved = folder.file(if standard { "standard.svg" } else { "legacy.svg" });
+        session.execute("file.saveAs", &json!({"path": saved})).unwrap();
+        let mut reopened = Session::new();
+        reopened.execute("document.open", &json!({"path": saved, "svgSizing": if standard { "standard" } else { "legacy" }})).unwrap();
+        assert_eq!(reopened.doc().unwrap().doc.artboards[0].rect, rect);
+        assert_eq!(std::fs::read(&template).unwrap(), source);
+    }
+}
+
 #[test]
 fn standard_svg_open_keeps_preserved_editing_document_size() {
     let folder = Folder::new("native-sizing");
