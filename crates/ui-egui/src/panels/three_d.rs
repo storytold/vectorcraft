@@ -718,12 +718,15 @@ pub(crate) fn mark_mixed(app: &VectorcraftApp, fields: &mut DialogFields) {
         }
     }
     let Some(first) = effects.first() else { return };
+    // The form writes whole numbers as integers; unchanged effects may keep a float. As in
+    // effect.setParams, these are the same setting when their numeric values match.
+    let differs = |a: &Value, b: &Value| a != b && !((a.is_f64() || b.is_f64()) && a.as_f64().is_some_and(|number| b.as_f64() == Some(number)));
     for other in effects.iter().skip(1) {
         let differing: Vec<&String> = other
             .as_object()
             .into_iter()
             .flatten()
-            .filter(|(key, value)| key.as_str() != "lights" && first.get(key.as_str()).is_some_and(|v| v != *value))
+            .filter(|(key, value)| key.as_str() != "lights" && first.get(key.as_str()).is_some_and(|v| differs(v, value)))
             .map(|(key, _)| key)
             .collect();
         for key in differing {

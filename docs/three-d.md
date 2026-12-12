@@ -402,6 +402,8 @@ each view; the dialog and the 3D and Materials panel show a preset's name when t
 otherwise. Revolve has the same **Presets** menu in its **View** section, above Rotation X/Y/Z. It opens and resets
 at Front (0°, 0°, 0°); Extrude & Bevel, Inflate and Rotate open at Off-Axis Front. A preset changes only the three
 rotation angles, preserving shape, perspective, material and lighting settings.
+When selected objects have different rotations, the menu shows **Custom**. Choosing a preset applies its
+rotation to all selected 3D effects.
 
 ## Track cube
 
