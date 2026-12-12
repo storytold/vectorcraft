@@ -59,7 +59,7 @@ fn clicking_a_library_symbol_adds_it_to_the_documents_symbols_in_one_step() {
     // List rows give the natural size.
     let lib = SymbolLibraries::get(&app, "basic-shapes").unwrap().1;
     let rows = SymbolLibraries::rows(&lib, "basic-shapes");
-    let arrow = rows.iter().find(|r| r.name == "Arrow").and_then(|r| r.item).unwrap();
+    let (arrow, _) = rows.iter().find(|r| r.name == "Arrow").and_then(|r| r.item).unwrap();
     assert_eq!(SymbolLibraries::describe(arrow), "48 × 32 pt");
     assert!(app.run("window.symbolLibrary", json!({"library": "nope"})).is_err());
     app.run("window.symbolLibrary", json!({"library": null})).unwrap();

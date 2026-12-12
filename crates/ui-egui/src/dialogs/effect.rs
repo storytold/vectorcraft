@@ -148,6 +148,15 @@ pub(crate) fn normalize_set_mode(app: &VectorcraftApp, id: DialogId, params: &mu
     }
 }
 
+/// Map Art's surfaces come from a selected object, so its dialogs need one even with a layer target.
+pub(crate) fn can_open(app: &VectorcraftApp, effect: &str) -> bool {
+    !vectorcraft_effects::takes_map_art(effect) || app.session.active().is_some_and(|d| !d.selection.objects.is_empty())
+}
+
+fn check_target(app: &VectorcraftApp, effect: &str) -> Result<(), String> {
+    if can_open(app, effect) { Ok(()) } else { Err(tl!("Select artwork to open a dialog with Map Art").into()) }
+}
+
 /// `effect.dialog {effect, index?, item?}`: edit applied effect `index` of `item` (null: the
 /// object's effects; omitted: the active item's, else the object's) prefilled with its values,
 /// or add `effect`, first asking when that list already has it.
@@ -158,6 +167,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         return super::svg_filter::open(app, p);
     }
     vectorcraft_effects::effect_info(id).ok_or_else(|| format!("unknown effect `{id}`"))?;
+    check_target(app, id)?;
     // The list the effect goes to: `item` as given, else the active item's (the object's without
     // one). A new effect keeps `item` unresolved, so `effect.apply` targets each object as usual.
     let given = p.get("item").cloned();
@@ -204,6 +214,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// Last Effect…: a new dialog of `effect` opened with the values it was last applied with.
 pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -> Result<Value, String> {
     vectorcraft_effects::effect_info(effect).ok_or_else(|| format!("unknown effect `{effect}`"))?;
+    check_target(app, effect)?;
     let open = Open {
         id: DialogId::NULL,
         opening: Arc::new(()),

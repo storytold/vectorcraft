@@ -30,6 +30,50 @@ fn as_json(d: &DialogFields) -> serde_json::Value {
 }
 
 #[test]
+fn editable_eps_whole_document_can_export_in_background() {
+    let (mut app, _) = app(1);
+    let files = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let written = files.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |_: &str, bytes: &[u8]| {
+        written.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    }));
+    app.session.execute("prefs.set", &json!({"values": {"backgroundExport": true}})).unwrap();
+    app.run("file.exportAs", json!({"format": "eps"})).unwrap();
+    frame(&mut app);
+    confirm(&mut app);
+    set(&mut app, "editableEps", json!(true));
+    try_confirm(&mut app).unwrap();
+    assert!(kind(&app).is_none());
+    crate::background::wait_all(&mut app);
+    let files = files.lock().unwrap();
+    let [bytes] = files.as_slice() else { panic!("expected one editable EPS") };
+    assert!(vectorcraft_eps::has_editable_eps_data(bytes));
+}
+
+#[test]
+fn editable_eps_scope_refusal_keeps_export_options_open() {
+    for background in [false, true] {
+        for (boards, scoped) in [(2, false), (1, true)] {
+            let (mut app, written) = app(boards);
+            app.services.write_shared = Some(std::sync::Arc::new(|_, _| Err("unexpected export".into())));
+            app.session.execute("prefs.set", &json!({"values": {"backgroundExport": background}})).unwrap();
+            app.run("file.exportAs", json!({"format": "eps"})).unwrap();
+            frame(&mut app);
+            set(&mut app, "useArtboards", json!(scoped));
+            confirm(&mut app);
+            set(&mut app, "editableEps", json!(true));
+            let error = try_confirm(&mut app).unwrap_err();
+            assert!(error.contains("whole document"), "{error}");
+            assert_eq!(kind(&app).as_deref(), Some("epsOptions"));
+            assert_eq!(fields(&app).bool("editableEps"), Some(true));
+            assert!(written.borrow().is_empty());
+            assert!(app.background.jobs.is_empty());
+        }
+    }
+}
+
+#[test]
 fn export_as_eps_shows_eps_options_then_writes_and_remembers_them() {
     let (mut app, written) = app(2);
     app.run("file.exportAs", json!({"format": "eps"})).unwrap();
@@ -65,6 +109,37 @@ fn export_as_eps_shows_eps_options_then_writes_and_remembers_them() {
     assert_eq!((text(&d, "previewFormat"), text(&d, "level"), text(&d, "flattenerPreset")), ("tiffBw".into(), "2".into(), "High Resolution".into()));
     assert!(d.bool("cmykPostScript") != Some(true) && !d.contains("path"));
     assert!(app.ui.eps_options.get("useArtboards").is_none());
+}
+
+#[test]
+fn export_as_eps_can_opt_in_to_editability_for_the_whole_document() {
+    let (mut app, written) = app(1);
+    app.run("file.exportAs", json!({"format": "eps"})).unwrap();
+    frame(&mut app);
+    confirm(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("epsOptions"));
+    assert_eq!(fields(&app).bool("editableEps"), Some(false));
+    set(&mut app, "editableEps", json!(true));
+    confirm(&mut app);
+    assert!(kind(&app).is_none());
+    let written = written.borrow();
+    let [(_, bytes)] = written.as_slice() else { panic!("expected one whole-document EPS") };
+    assert!(vectorcraft_eps::has_editable_eps_data(bytes));
+    assert!(app.ui.eps_options.get("editableEps").is_none());
+}
+
+#[test]
+fn the_desktop_selection_export_refuses_an_editable_eps() {
+    let (mut app, written) = app(1);
+    let error = crate::io::export(&mut app, Some("eps"), Some("/out/selection.eps".into()), &json!({"exportSelection": true, "editableEps": true}))
+        .unwrap_err();
+    assert!(error.contains("whole document"), "{error}");
+    assert!(written.borrow().is_empty(), "a scoped editing request writes no file");
+
+    crate::io::export(&mut app, Some("eps"), Some("/out/selection.eps".into()), &json!({"exportSelection": true})).unwrap();
+    let written = written.borrow();
+    let [(_, bytes)] = written.as_slice() else { panic!("ordinary EPS writes one selection file") };
+    assert!(!vectorcraft_eps::has_editable_eps_data(bytes));
 }
 
 #[test]
