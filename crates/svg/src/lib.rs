@@ -281,7 +281,10 @@ pub struct ExportOptions {
     /// Omit `width`/`height` so the SVG scales to its container.
     pub responsive: bool,
     /// Override the document's unit for `width` and `height` (ignored when `responsive`).
-    /// Absent or `document` follows the document; explicit `px` writes bare numbers. Null is invalid.
+    /// Absent or `document` follows the document: its SVG unit, `pt` for a document in points opened from an
+    /// SVG sized in points ([`Document::svg_size_in_points`]), else bare numbers. Preserve Editing
+    /// also infers point sizing from a `pt` root on open, retaining stored provenance for
+    /// responsive roots. Explicit `px` writes bare numbers. Null is invalid.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "explicit_size_unit")]
     pub units: Option<SizeUnit>,
     /// Fonts → Convert to Outlines: text becomes paths (portable, no font needed to view it).
@@ -469,6 +472,8 @@ pub struct Editing {
     pub intact: bool,
     /// The root declares a physical width or height, independently of the native ruler units.
     pub physical_size: bool,
+    /// The root width is in points, including when older editing data lacks that provenance.
+    pub size_in_points: bool,
 }
 
 /// The native document an SVG carries, if any, and whether the SVG was edited since.
@@ -495,7 +500,7 @@ pub fn editing(svg: &str) -> Option<Editing> {
         (Some(_), None) => false,
     };
     let physical_size = import::physical_root_size(xml.root_element());
-    Some(Editing { data, intact, physical_size })
+    Some(Editing { data, intact, physical_size, size_in_points: import::root_size_in_points(xml.root_element()) })
 }
 
 /// The native document an SVG carries (base64), if any, edited since or not (see [`editing`]).

@@ -486,7 +486,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         }
         "svg" | "svgz" => {
             let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
-            let editing = vectorcraft_svg::editing(&text).map(|e| {
+            let editing = vectorcraft_svg::editing(&text);
+            let size_in_points = editing.as_ref().is_some_and(|e| e.size_in_points);
+            let editing = editing.map(|e| {
                 svg_physical_size = e.physical_size;
                 (e.intact, move || vectorcraft_format::base64_decode(&e.data))
             });
@@ -497,7 +499,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|f| f.to_string_lossy())
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
-            restore_or_import(editing, || open_svg(&text, folder.as_deref(), opts.svg_sizing))?
+            let (mut doc, warnings, restored) = restore_or_import(editing, || open_svg(&text, folder.as_deref(), opts.svg_sizing))?;
+            // A point-sized root also establishes provenance for older embedded documents.
+            // Responsive roots have no size, so retain the provenance the document carries.
+            doc.svg_size_in_points |= size_in_points;
+            (doc, warnings, restored)
         }
         "pdf" | "ai" | "ait" => {
             // The file is read and checked once, for the document it carries, its pages, the

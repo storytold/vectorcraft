@@ -1480,6 +1480,64 @@ fn a_copy_finished_after_the_folder_changed_goes_from_its_own_folder() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A pending save writes an older snapshot. Its completion must keep the newer recovery copy,
+/// including when the next save (such as Save in the close prompt) fails.
+#[test]
+fn overlapping_saves_keep_recovery_until_the_current_edits_are_written() {
+    use crate::cmd::fileio::{SaveMode, save_job, save_plan, save_with};
+
+    let dir = crate::tests_links::Folder::new("overlap-recovery");
+    for modified in [json!(null), json!(123)] {
+        let (mut s, store) = session();
+        let uid = s.doc().unwrap().uid;
+        let params = json!({"path": dir.file("overlap.vectorcraft"), "pdfCompatible": false, "modified": modified});
+        let plan = save_plan(&s, SaveMode::Save, &params).unwrap();
+        let earlier = save_job(&mut s, plan).unwrap();
+        let mut written = Vec::new();
+        earlier
+            .write(|_, bytes| {
+                written = bytes.to_vec();
+                Ok(())
+            })
+            .unwrap();
+        s.execute("shape.ellipse", &json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap();
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        let before = store.list().unwrap();
+        let nodes = s.doc().unwrap().doc.node_count();
+        assert!(nodes > vectorcraft_format::load(&written).unwrap().node_count());
+        // A clean tab in front must not make this document's unsaved edits count as saved.
+        s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        earlier.complete(&mut s, uid);
+        assert!(s.documents()[0].is_dirty());
+        assert!(s.documents()[0].recovery.is_some());
+        assert_eq!(store.list().unwrap(), before, "the older save must leave the newer copy intact");
+
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        let plan = save_plan(&s, SaveMode::Save, &params).unwrap();
+        let error = save_with(&mut s, plan, |_, _| Err(EngineError::Other("disk full".into()))).unwrap_err();
+        assert_eq!(error.to_string(), "disk full");
+        assert!(s.doc().unwrap().is_dirty());
+        assert_eq!(store.list().unwrap(), before, "a failed later save must keep the copy too");
+        drop(s);
+
+        let mut recovered = relaunch(&store);
+        assert_eq!(restored(recovered.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        assert_eq!(recovered.doc().unwrap().doc.node_count(), nodes, "recovery includes the edits after the earlier snapshot");
+        let plan = save_plan(&recovered, SaveMode::Save, &params).unwrap();
+        let current = save_job(&mut recovered, plan).unwrap();
+        current.write(|_, _| Ok(())).unwrap();
+        let uid = recovered.doc().unwrap().uid;
+        // An unsaved tab in front must not prevent cleanup of the document that was saved.
+        recovered.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        recovered.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        current.complete(&mut recovered, uid);
+        assert!(!recovered.documents()[0].is_dirty());
+        assert!(recovered.documents()[0].recovery.is_none());
+        assert!(recovered.doc().unwrap().is_dirty());
+        assert!(copies(store.as_ref()).is_empty(), "writing the current edits removes the copy");
+    }
+}
+
 #[test]
 fn saving_reverting_or_closing_removes_the_copy() {
     let dir = std::env::temp_dir().join(format!("vc-recovery-save-{}", std::process::id()));
