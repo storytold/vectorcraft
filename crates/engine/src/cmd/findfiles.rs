@@ -13,5 +13,5 @@ mod rules;
 mod tests;
 mod walk;
 
-pub use rules::{Rules, plain};
+pub use rules::{Rules, plain, real_path, same_path};
 pub use walk::{End, Limits, Progress, Search, Visitor, start, threads};
