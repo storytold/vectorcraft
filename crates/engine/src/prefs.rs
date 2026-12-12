@@ -249,6 +249,8 @@ pub struct Prefs {
     /// User Interface › Color Scheme: "modern" (with the accent above) or "classic" (neutral
     /// greys and a blue accent, the default).
     pub ui_color_scheme: String,
+    /// User Interface › Contrast: standard or high contrast for interface chrome.
+    pub ui_contrast: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
     pub show_artboard_shadows: bool,
@@ -707,6 +709,7 @@ impl Default for Prefs {
             ui_brightness: s("mediumDark"),
             ui_accent: s("coral"),
             ui_color_scheme: s("classic"),
+            ui_contrast: s("standard"),
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,

@@ -266,6 +266,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     // User Interface
     ("uiBrightness", "How light or dark the interface is."),
     ("uiColorScheme", "The set of colors the interface is drawn in."),
+    ("uiContrast", "Increases contrast for interface text, control borders and keyboard focus indicators."),
     ("uiAccent", "The color of controls that are on, chosen or focused; the menu is dimmed while the Color Scheme has an accent of its own."),
     (
         "canvasColor",

@@ -257,6 +257,94 @@ fn classic_is_the_default_scheme_and_a_saved_modern_is_kept() {
     assert_eq!(root_theme(&unknown.session.prefs).0, root_theme(&fresh.session.prefs).0, "an unknown scheme");
 }
 
+#[test]
+fn interface_contrast_updates_focus_tokens_and_round_trips_through_preferences() {
+    use craft::theme::{ColorToken, Contrast, contrast_ratio, non_text_contrast_min};
+    use craft::ui::runtime::env::Env;
+
+    let mut a = app();
+    a.ui.engine_prefs = json!({"uiBrightness": "mediumDark", "uiColorScheme": "modern", "uiAccent": "blue", "canvasColor": "darkGray"});
+    restore(&mut a);
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let chrome = |a: &mut VectorcraftApp| {
+        let mut seen = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0))),
+            focused: true,
+            ..Default::default()
+        };
+        crate::testing::part_frame(a, &ctx, raw, |a, ui| {
+            a.tick(ui.ctx());
+            a.ui(ui);
+            let env = Env::of(ui);
+            let tokens = env.tokens.tokens();
+            let ratio = contrast_ratio(tokens.color(ColorToken::LineFocus), tokens.color(ColorToken::SurfacePanel));
+            seen = Some((env.tokens.key(), ratio));
+        });
+        seen.expect("the app frame's tokens")
+    };
+    let standard = chrome(&mut a);
+    let appearance = crate::theme::root_theme(&a.session.prefs);
+
+    open(&mut a, Some("User Interface"));
+    assert_eq!(field(&a, "uiContrast"), json!("standard"));
+    assert!(row_state(&mut a, "uiContrast").expect("visible Contrast control").0);
+    set_field(&mut a, "uiContrast", json!("high")).unwrap();
+    assert_eq!(field(&a, "uiContrast"), json!("high"));
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.ui_contrast, "high");
+    let (high_key, focus_ratio) = chrome(&mut a);
+    assert_ne!(high_key, standard.0);
+    assert!(focus_ratio >= non_text_contrast_min(Contrast::High), "focus on the panel: {focus_ratio}:1");
+    assert_eq!(crate::theme::root_theme(&a.session.prefs), appearance);
+    assert_eq!(a.session.prefs.canvas_color, "darkGray");
+
+    snapshot(&mut a);
+    let mut reopened = app();
+    reopened.ui.engine_prefs = a.ui.engine_prefs.clone();
+    restore(&mut reopened);
+    open(&mut reopened, Some("User Interface"));
+    assert_eq!(field(&reopened, "uiContrast"), json!("high"));
+    assert_eq!(crate::theme::root_theme(&reopened.session.prefs), appearance);
+
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiContrast", json!("standard")).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.ui_contrast, "standard");
+    assert_eq!(chrome(&mut a), standard);
+}
+
+#[test]
+fn high_interface_contrast_keeps_the_paper_and_artboard_export() {
+    let _proof = crate::testing::DefaultProofView::new();
+    let mut a = app();
+    a.run("file.new", json!({"width": 80, "height": 40})).unwrap();
+    a.run("document.setup", json!({"gridColors": ["#cc6633", "#ffffff"], "simulatePaper": true})).unwrap();
+    for (x, color) in [(8, "#f04050"), (48, "#3060e0")] {
+        let node = a.run("shape.rectangle", json!({"x": x, "y": 8, "width": 24, "height": 24})).unwrap();
+        a.run("paint.setFill", json!({"ids": [node["id"]], "color": color})).unwrap();
+    }
+    let export = |a: &mut VectorcraftApp| {
+        let png = a.run("document.export", json!({"format": "png", "useArtboards": true})).unwrap();
+        let bytes = vectorcraft_format::base64_decode(png["dataBase64"].as_str().unwrap()).unwrap();
+        image::load_from_memory(&bytes).unwrap().to_rgba8()
+    };
+    let paper = a.session.active().unwrap().doc.setup.paper();
+    let before = export(&mut a);
+    assert_eq!(before.dimensions(), (80, 40));
+    assert_ne!(before.get_pixel(20, 20), before.get_pixel(60, 20));
+    assert_ne!(before.get_pixel(20, 20), before.get_pixel(2, 2));
+    assert_ne!(before.get_pixel(60, 20), before.get_pixel(2, 2));
+
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiContrast", json!("high")).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.ui_contrast, "high");
+    assert!(a.session.active().unwrap().doc.setup.simulate_paper);
+    assert_eq!(a.session.active().unwrap().doc.setup.paper(), paper);
+    assert_eq!(export(&mut a), before);
+}
+
 /// A Render Threads change made after the preferences were applied restarts the canvas renderer at
 /// the next push.
 #[test]
