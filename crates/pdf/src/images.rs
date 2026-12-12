@@ -879,7 +879,7 @@ impl RecodeHeader {
     }
 }
 
-/// PNG chunks before the first pixel-data chunk, borrowed directly from the input.
+/// PNG chunks with valid CRCs before the first pixel-data chunk, borrowed from the input.
 fn png_chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     let mut rest = bytes.get(8..).unwrap_or_default();
     std::iter::from_fn(move || {
@@ -889,8 +889,15 @@ fn png_chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
             return None;
         }
         let data = rest.get(8..8usize.checked_add(len)?)?;
+        let checksum = u32::from_be_bytes(rest.get(8 + len..12usize.checked_add(len)?)?.try_into().ok()?);
         rest = rest.get(12usize.checked_add(len)?..)?;
-        Some((kind, data))
+        Some((kind, data, checksum))
+    })
+    .filter_map(|(kind, data, checksum)| {
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        (crc.sum() == checksum).then_some((kind, data))
     })
 }
 
@@ -907,10 +914,15 @@ fn recode_icc(bytes: &[u8], codec_bytes: u64, budget: &ImageBudget) -> image::Im
         let extra = budget.reserve(budget.remaining.get());
         let available = codec_bytes + extra.as_ref().map_or(0, |r| r.bytes);
         // Bound Vec growth, including simultaneous old and new capacities, and inflate scratch.
-        let cap = (available / 4).min(MAX_ICC as u64);
+        let budget_cap = available / 4;
+        let cap = budget_cap.min(MAX_ICC as u64);
         let mut profile = Vec::new();
         let inflated = flate2::read::ZlibDecoder::new(&data[name + 2..]).take(cap + 1).read_to_end(&mut profile);
         if profile.len() as u64 > cap {
+            if budget_cap >= MAX_ICC as u64 {
+                // Optional metadata beyond the supported profile size does not invalidate pixels.
+                return Ok(None);
+            }
             return Err(image::ImageError::Limits(image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory)));
         }
         // Corrupt optional metadata does not invalidate the pixels. Discard partial profiles too.
@@ -1100,8 +1112,7 @@ pub(crate) fn recode(
         for rule in std::iter::once(&color_rule).chain(mono_rule.as_ref()) {
             peak = peak.max(recode_peak(fitted, rule, size, jpeg, convert, source.as_ref().map(|(_, t)| *t), oversize)?);
         }
-        // While decoding, the JPEG decoder holds its own copy of the data and, for a progressive
-        // frame, its coefficients; its limits don't cover either.
+        // Compatibility packing can retain native sample depth, so reserve its peak too.
         if compatibility && !oversize && (kept(&color_rule) || mono_rule.as_ref().is_some_and(&kept)) {
             let deep = sixteen_bit && original.bits_per_pixel() > 8 * u16::from(original.channel_count());
             peak = peak.max(native_peak(input, deep)?);
@@ -1378,27 +1389,32 @@ fn decoded_within(bytes: &[u8]) -> Result<DynamicImage, bool> {
 }
 
 /// The bytes the JPEG decoder holds besides its output while it decodes JPEG `bytes` of `w` × `h`
-/// pixels and `channels` components: its copy of `bytes`, and for a progressive frame two bytes
-/// a coefficient for each component of every pixel, the sides rounded up to 32 (the largest
-/// MCU). `None` when that overflows.
+/// pixels and `channels` components: its input copy, and for progressive or separate-component
+/// scans two bytes a coefficient for each component of every pixel, with sides rounded up to
+/// 32 (the largest MCU). `None` when that overflows.
 fn jpeg_decoder_bytes(bytes: &[u8], (w, h): (u32, u32), channels: u8) -> Option<u64> {
     let copy = u64::try_from(bytes.len()).ok()?;
-    let Some(components) = progressive_components(bytes) else { return Some(copy) };
+    let Some(components) = coefficient_components(bytes) else { return Some(copy) };
     let pad = |n: u32| u64::from(n).div_ceil(32) * 32;
     let coefficients = (pad(w) * pad(h)).checked_mul(2 * u64::from(components.max(channels)))?;
     copy.checked_add(coefficients)
 }
 
-/// The component count of the progressive frame header of JPEG `bytes` (SOF2, SOF6, SOF10 or
-/// SOF14), read up to the first start-of-scan; `None` for a baseline or extended frame, or
-/// when the headers end first.
-fn progressive_components(bytes: &[u8]) -> Option<u8> {
-    let (marker, frame) = jpeg_segments(bytes).find(|(marker, _)| matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf))?;
-    matches!(marker, 0xc2 | 0xc6 | 0xca | 0xce).then(|| frame.get(5).copied()).flatten()
+/// The frame component count when the decoder needs whole-image coefficient buffers:
+/// progressive frames, or sequential frames whose first scan omits components.
+fn coefficient_components(bytes: &[u8]) -> Option<u8> {
+    let mut segments = jpeg_segments(bytes);
+    let (marker, frame) = segments.find(|(marker, _)| matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf))?;
+    let components = *frame.get(5)?;
+    if matches!(marker, 0xc2 | 0xc6 | 0xca | 0xce) {
+        return Some(components);
+    }
+    let (_, scan) = segments.find(|(marker, _)| *marker == 0xda)?;
+    (*scan.first()? < components).then_some(components)
 }
 
-/// Borrow JPEG marker payloads before the first scan. Truncated and invalid segments stop the
-/// iterator without reading pixel data or making a copy of the input.
+/// Borrow JPEG marker payloads through the first scan header. Truncated and invalid segments
+/// stop the iterator without reading pixel data or making a copy of the input.
 fn jpeg_segments(bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
     let mut rest = bytes.get(2..).unwrap_or_default();
     std::iter::from_fn(move || {
@@ -1409,7 +1425,7 @@ fn jpeg_segments(bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
             rest = rest.get(1..)?;
         }
         let marker = *rest.first()?;
-        if matches!(marker, 0 | 0xda | 0xd9) {
+        if matches!(marker, 0 | 0xd9) {
             return None;
         }
         let len = usize::from(u16::from_be_bytes(rest.get(1..3)?.try_into().ok()?));
@@ -1417,7 +1433,7 @@ fn jpeg_segments(bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
             return None;
         }
         let data = rest.get(3..1usize.checked_add(len)?)?;
-        rest = rest.get(1usize.checked_add(len)?..)?;
+        rest = if marker == 0xda { &[] } else { rest.get(1usize.checked_add(len)?..)? };
         Some((marker, data))
     })
 }

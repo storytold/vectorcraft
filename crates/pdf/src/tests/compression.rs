@@ -339,7 +339,7 @@ fn images_declaring_more_than_the_allowance_are_not_decoded() {
         None,
         crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb: None, sixteen_bit: true },
     );
-    assert!(r.image.is_none(), "kept as it is");
+    assert!(r.image.is_none() && r.budget_refused.is_some(), "the declared raster exceeds the budget");
 }
 
 fn export_with_image_limits(d: &Document, settings: Value, pixels: u64, bytes: u64) -> ExportReport {
@@ -681,20 +681,23 @@ fn png_scanline_storage_is_reserved_before_decoder_construction() {
 fn corrupt_optional_png_profiles_do_not_skip_image_processing() {
     let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 16, image::Rgb([60, 120, 200])));
     let plain = encoded(pixels.clone(), ImageFormat::Png);
-    for checksum in [false, true] {
+    for corruption in ["header", "zlib checksum", "chunk CRC"] {
         let mut png = tagged(&pixels, &icc_profile(b"RGB ", 600), ImageFormat::Png);
         let kind = png.windows(4).position(|w| w == b"iCCP").unwrap();
         let len = u32::from_be_bytes(png[kind - 4..kind].try_into().unwrap()) as usize;
         let end = kind + 4 + len;
         let name = png[kind + 4..end].iter().position(|&b| b == 0).unwrap();
-        if checksum {
+        if corruption == "zlib checksum" {
             png[end - 1] ^= 1; // A bad zlib checksum after otherwise valid profile bytes.
-        } else {
+        } else if corruption == "header" {
             png[kind + 4 + name + 2] = 0; // An invalid zlib header.
         }
         let mut crc = flate2::Crc::new();
         crc.update(&png[kind..end]);
         png[end..end + 4].copy_from_slice(&crc.sum().to_be_bytes());
+        if corruption == "chunk CRC" {
+            png[end] ^= 1;
+        }
         assert!(image::load_from_memory(&png).is_ok(), "pixels remain decodable");
         assert!(crate::images::decoded_image(&png, false, true, crate::images::SourceProfiles::Keep).is_some(), "fallback decoding");
         let corrupt = image_doc(png, "image/png", (16, 16));
@@ -706,11 +709,83 @@ fn corrupt_optional_png_profiles_do_not_skip_image_processing() {
         ] {
             let expected = export_with_image_limits(&untagged, settings.clone(), limit, 1 << 20);
             let actual = export_with_image_limits(&corrupt, settings, limit, 1 << 20);
-            assert_eq!(image_sizes(&actual.bytes), image_sizes(&expected.bytes), "checksum={checksum}, limit={limit}: {:?}", actual.warnings);
+            assert_eq!(image_sizes(&actual.bytes), image_sizes(&expected.bytes), "corruption={corruption}, limit={limit}: {:?}", actual.warnings);
             assert_eq!(image_spaces(&actual.bytes), image_spaces(&expected.bytes));
             assert_eq!(image_data(&actual.bytes), image_data(&expected.bytes));
         }
     }
+}
+
+#[test]
+fn png_transparency_preflight_ignores_chunks_with_bad_crcs() {
+    for valid in [true, false] {
+        let pixels = image::RgbImage::from_fn(8, 8, |_, y| image::Rgb([if y < 4 { 60 } else { 70 }, 120, 200]));
+        let mut png = encoded(pixels.into(), ImageFormat::Png);
+        let mut chunk = Vec::from(6u32.to_be_bytes());
+        chunk.extend_from_slice(b"tRNS");
+        chunk.extend_from_slice(&[0, 60, 0, 120, 0, 200]);
+        let mut crc = flate2::Crc::new();
+        crc.update(&chunk[4..]);
+        chunk.extend_from_slice(&(crc.sum() ^ u32::from(!valid)).to_be_bytes());
+        png.splice(33..33, chunk);
+        assert_eq!(image::load_from_memory(&png).unwrap().color().has_alpha(), valid);
+        let report = export_with_image_limits(&image_doc(png, "image/png", (8, 8)), json!({}), 16, 1 << 20);
+        let spaces = image_spaces(&report.bytes);
+        assert!(spaces.len() == 1 && spaces[0].space == "DeviceRGB", "{spaces:?}");
+        assert_eq!(spaces[0].smask, valid);
+        // A valid transparency chunk writes both color samples and a soft-mask image.
+        let expected = if valid { vec![(4, 4), (4, 4)] } else { vec![(4, 4)] };
+        assert_eq!(image_sizes(&report.bytes), expected);
+        assert!(!has_budget_warning(&report, "8 × 8"));
+    }
+}
+
+#[test]
+fn an_oversized_optional_png_profile_is_discarded_without_refusing_pixels() {
+    let pixels = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([60, 120, 200])));
+    let profile = icc_profile(b"RGB ", crate::images::MAX_ICC + 1);
+    let d = image_doc(tagged(&pixels, &profile, ImageFormat::Png), "image/png", (8, 8));
+    let plain = image_doc(encoded(pixels, ImageFormat::Png), "image/png", (8, 8));
+    for profiles in ["all", "none"] {
+        let settings = json!({"output": {"profiles": profiles}});
+        // Equality must classify MAX_ICC, rather than the budget, as the limiting cap.
+        for budget in [4 * crate::images::MAX_ICC as u64 + 8 * 8 * 3, 80 << 20] {
+            let expected = export_with_image_limits(&plain, settings.clone(), 16, budget);
+            let actual = export_with_image_limits(&d, settings.clone(), 16, budget);
+            assert_eq!(image_sizes(&actual.bytes), [(4, 4)], "{:?}", actual.warnings);
+            assert_eq!(image_spaces(&actual.bytes), image_spaces(&expected.bytes));
+            assert_eq!(image_data(&actual.bytes), image_data(&expected.bytes));
+            assert!(!has_budget_warning(&actual, "8 × 8"));
+        }
+        let refused = export_with_image_limits(&d, settings, 16, 1 << 20);
+        assert!(has_budget_warning(&refused, "8 × 8"));
+        assert!(image_sizes(&refused.bytes).is_empty());
+    }
+}
+
+#[test]
+fn sequential_jpeg_scans_share_the_coefficient_budget() {
+    let mut jpeg = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 90);
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_4_1);
+    encoder.encode(&[60, 120, 200].repeat(16 * 16), 16, 16, jpeg_encoder::ColorType::Rgb).unwrap();
+    let scan = jpeg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    assert!(jpeg[scan + 4] < 3, "the first scan does not contain every component");
+    assert!(image::load_from_memory(&jpeg).is_ok());
+    let settings = json!({"compression": {"color": {"compression": "zip"}}});
+    let d = image_doc(jpeg.clone(), "image/jpeg", (16, 16));
+    let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+    let refused = export_with_image_limits(&d, settings.clone(), 256, 4096);
+    assert!(has_budget_warning(&refused, "16 × 16"));
+    assert!(image_sizes(&refused.bytes).is_empty());
+    assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before);
+    let written = export_with_image_limits(&d, settings.clone(), 256, 32 << 10);
+    assert_eq!(image_sizes(&written.bytes), [(16, 16)], "{:?}", written.warnings);
+    jpeg.truncate(scan + 5);
+    let broken = export_with_image_limits(&image_doc(jpeg, "image/jpeg", (16, 16)), settings, 64, 32 << 10);
+    assert!(image_sizes(&broken.bytes).is_empty());
+    assert!(!has_budget_warning(&broken, "16 × 16"));
+    assert!(!broken.warnings.is_empty());
 }
 
 #[test]
