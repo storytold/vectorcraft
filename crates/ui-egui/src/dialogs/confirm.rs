@@ -269,8 +269,9 @@ pub(crate) fn ask_replace_files_then(app: &mut VectorcraftApp, doc: u64, files: 
 /// tool names in `p` (`token`, `missing` and `style`: "family style" names, `more`: how many more
 /// there are). The detail names each font (family and style, the family's own names, which are
 /// not translated). OK starts the edit where the type was clicked; Cancel and Escape start nothing.
-/// While another dialog is open (a press sent with `ui.pointer` reaches the tool then), that dialog
-/// stays and the Type tool forgets the edit, as Cancel would.
+/// While another dialog or a popup is open (a press sent with `ui.pointer` reaches the tool then),
+/// it stays and the Type tool forgets the edit, as Cancel would. A panel in an icon column's flyout
+/// does not count, and the question asks over it ([`VectorcraftApp::dialog_has_keys`]).
 pub(crate) fn ask_missing_font_edit(app: &mut VectorcraftApp, p: &Value) {
     let Some(token) = p.get("token").and_then(Value::as_u64) else {
         return;
@@ -279,7 +280,7 @@ pub(crate) fn ask_missing_font_edit(app: &mut VectorcraftApp, p: &Value) {
         answer_missing_font_edit(app, token, false);
         return;
     };
-    if app.any_dialog_open() && !dialogs.with(|host| host.is_open::<MissingFontQuestion>()) {
+    if app.dialog_has_keys() && !dialogs.with(|host| host.is_open::<MissingFontQuestion>()) {
         answer_missing_font_edit(app, token, false);
         return;
     }

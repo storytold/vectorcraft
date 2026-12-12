@@ -21,6 +21,7 @@ pub mod char_style_options;
 pub mod check_spelling;
 pub mod circle_options;
 pub mod color_balance;
+mod color_context;
 pub mod color_group_options;
 pub mod color_guide_options;
 pub(crate) mod color_picker;

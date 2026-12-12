@@ -65,6 +65,72 @@ fn the_cmyk_check_runs_again_when_a_linked_file_changes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A linked file rewritten with the same size and modification time it was placed with (a write
+/// within the file system's time step) is found modified, and preflight checks it again.
+#[test]
+fn a_linked_file_rewritten_with_the_same_size_and_time_is_checked_again() {
+    let exports = || CMYK_EXPORTS.with(std::cell::Cell::get);
+    let dir = vectorcraft_testkit::TempDir::new("preflight-cmyk-same-stamp");
+    let path = dir.join("red.png");
+    let (red, green) = (png([200, 50, 10]), png([10, 200, 50]));
+    assert_eq!(red.len(), green.len());
+    std::fs::write(&path, &red).unwrap();
+    let placed_at = std::fs::metadata(&path).unwrap().modified().unwrap();
+    // The links' clock stays at the file's time, within its time step, for the whole test.
+    let ms = placed_at.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let _clock = super::super::links::test_clock::at(ms);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({ "width": 200, "height": 100, "colorMode": "cmyk" })).unwrap();
+    s.execute("file.place", &json!({ "path": path.to_string_lossy(), "link": true })).unwrap();
+    let before = exports();
+    s.execute("document.preflight", &json!({})).unwrap();
+    assert_eq!(exports(), before + 1);
+
+    std::fs::write(&path, &green).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(placed_at).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), placed_at);
+    let check = s.execute("links.check", &json!({})).unwrap();
+    assert_eq!(check["links"][0]["status"], "modified", "{check}");
+    s.execute("document.preflight", &json!({})).unwrap();
+    assert_eq!(exports(), before + 2, "the linked file changed");
+}
+
+/// A link placed with no trusted time must still read its bytes after an unchanged probe
+/// observes an older time. Reusing that probe's hash would hide a later same-stamp rewrite.
+#[test]
+fn a_timestamp_less_link_is_rechecked_after_an_unchanged_settled_probe() {
+    let dir = vectorcraft_testkit::TempDir::new("preflight-cached-stamp");
+    let path = dir.join("photo.png");
+    let (red, green) = (png([200, 50, 10]), png([10, 200, 50]));
+    assert_eq!(red.len(), green.len());
+    std::fs::write(&path, &red).unwrap();
+    let placed_at = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let ms = placed_at.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let _clock = super::super::links::test_clock::at(ms);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+    let old = placed_at - std::time::Duration::from_secs(10);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+    let exports = || CMYK_EXPORTS.with(std::cell::Cell::get);
+    let before = exports();
+    for _ in 0..2 {
+        let check = s.execute("links.check", &json!({})).unwrap();
+        assert_eq!(check["links"][0]["status"], "ok", "{check}");
+        s.execute("document.preflight", &json!({})).unwrap();
+    }
+    assert_eq!(exports(), before + 1, "unchanged content reuses preflight");
+    std::fs::write(&path, &green).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+    let check = s.execute("links.check", &json!({})).unwrap();
+    assert_eq!(check["links"][0]["status"], "modified", "{check}");
+    s.execute("document.preflight", &json!({})).unwrap();
+    assert_eq!(exports(), before + 2, "changed content invalidates preflight");
+    std::fs::remove_file(&path).unwrap();
+    let check = s.execute("links.check", &json!({})).unwrap();
+    assert_eq!(check["links"][0]["status"], "missing", "{check}");
+}
+
 #[test]
 fn modified_preview_links_refresh_warnings_for_later_file_contents() {
     let exports = || CMYK_EXPORTS.with(std::cell::Cell::get);
@@ -131,7 +197,9 @@ fn preview_links_refresh_warnings_when_file_metadata_matches() {
     let rgb = pad_png(rgb, rgb_padding);
     assert_eq!(gray.len(), rgb.len());
     std::fs::write(&path, &gray).unwrap();
-    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    // A time the link keeps: older than the file system's time step.
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 600, "colorMode": "cmyk"})).unwrap();
     s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
