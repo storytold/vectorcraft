@@ -1,0 +1,1 @@
+Blend anchor picking skips retained source paths while keeping generated result indices stable. Isolating the source container restores its anchor picks and excludes the generated result, following hit testing.

@@ -1,9 +1,11 @@
 //! Blend tool (W) and Mesh tool (U).
 //!
 //! - Blend: click object A, then object B → `object.blend.make {ids: [A, B]}`; clicking an anchor
-//!   point blends from that point (`starts`), on any subpath of a path, a compound path's member
+//!   point blends from that point (`starts`; open paths offer only endpoints), on any subpath of a path, a compound path's member
 //!   or a path in a group. Each further click adds the object as one
-//!   more key of the new blend (as does clicking a blend first). Double-click or Alt-click opens
+//!   more key of the new blend (as does clicking a blend first). Clicking an anchor of one of a
+//!   blend's key objects and then an anchor of another of its keys makes the blend start from
+//!   those two anchors (`object.blend.options {id, starts}`). Double-click or Alt-click opens
 //!   Blend Options (dialog `blendOptions`). Clicking empty canvas or pressing Escape starts over.
 //!   A press on a widget of the selected blend drags it ([`crate::blendwidget`]).
 //! - Mesh: click inside a filled path → `object.mesh.create {ids, at}` (1×1 mesh plus lines through
@@ -43,33 +45,75 @@ fn hit_top(cx: &ToolContext, p: Point) -> Option<(NodeId, NodeId)> {
 /// The dialog the Blend tool's double-click, Alt-click and toolbar button open.
 const BLEND_OPTIONS: &str = "blendOptions";
 
-/// What the Blend tool picks: an object and the anchor clicked, if any, counted through the
-/// object's paths and subpaths ([`vectorcraft_doc::blend::start_paths`]).
-type Pick = (NodeId, Option<usize>);
+/// What the Blend tool picks: an object and the anchor clicked, if any.
+type Pick = (NodeId, Option<Start>);
+
+/// The anchor a Blend tool click picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    /// An anchor of the object, counted through its paths and subpaths
+    /// ([`vectorcraft_doc::blend::start_paths`]).
+    Object(usize),
+    /// An anchor of a blend's key object: the key's index and the anchor counted through that key.
+    Key(usize, usize),
+}
+
+impl Start {
+    /// The start `object.blend.make` takes for the picked object: a blend's keys keep their own.
+    fn make_start(self) -> Option<usize> {
+        match self {
+            Start::Object(i) => Some(i),
+            Start::Key(..) => None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct BlendTool {
     first: Option<Pick>,
-    /// A blend was just made: the next click adds to it (the selected blend).
+    /// A blend was just made: the next click adds to the selected result.
     chained: bool,
-    /// `first` and `chained` when the button went down: a dropped press puts them back, unless
-    /// the press picked an object or made a blend.
-    before_press: Option<(Option<Pick>, bool)>,
+    /// The existing blend just updated, independent of the current selection.
+    continuation: Option<NodeId>,
+    /// Picks and continuation when the button went down: a dropped press puts them back, unless
+    /// the press picked an object or made or updated a blend.
+    before_press: Option<(Option<Pick>, bool, Option<NodeId>)>,
     /// A press on a widget of the selected blend, and its drag.
     widget: Option<BlendWidgetDrag>,
 }
 
 /// The anchor of object `id` nearest `p`, within the click tolerance: on any of its paths (a
 /// path, a compound path's members, the paths in a group) and any of their subpaths, counted as
-/// [`vectorcraft_doc::blend::start_paths`] counts them. Hidden paths are not picked.
-fn anchor_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<usize> {
+/// [`vectorcraft_doc::blend::start_paths`] counts them. Hidden or locked paths, clipped-away
+/// anchors and open interior anchors are not picked.
+/// On a blend, the anchors are those of its key objects ([`Start::Key`]).
+fn anchor_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<Start> {
     let n = cx.doc.node(id)?;
     let tol = cx.tol(5.0);
-    let anchors = vectorcraft_doc::blend::start_paths(n)
-        .into_iter()
-        .flat_map(|(path, shown)| path.subpaths.iter().flat_map(|s| &s.anchors).map(move |a| (a.p, shown)));
-    let (i, d) = anchors.enumerate().filter(|(_, (_, shown))| *shown).map(|(i, (a, _))| (i, a.distance(p))).min_by(|x, y| x.1.total_cmp(&y.1))?;
-    (d <= tol).then_some(i)
+    let opt = vectorcraft_doc::hit::HitOptions { outline: vectorcraft_doc::hit::object_outline(cx.doc, id, cx.hit_options()), ..cx.hit_options() };
+    let clips = vectorcraft_doc::hit::AncestorClips::new(cx.doc, id, cx.hit_options());
+    // The anchor of `n` nearest `p` and its distance, counted as `start_paths` counts them.
+    let nearest = |n: &vectorcraft_doc::Node, transform: craft_geom::Affine| {
+        vectorcraft_doc::blend::placed_start_points(n, opt, transform, |a| (transform * a).distance(p) <= tol)
+            .into_iter()
+            .map(|(i, a)| (i, transform * a))
+            .filter(|(_, a)| clips.contains_inclusive(*a))
+            .map(|(i, a)| (i, a.distance(p)))
+            .min_by(|x, y| x.1.total_cmp(&y.1))
+    };
+    let (start, d) = match &n.kind {
+        NodeKind::Blend { children, spec } => {
+            let transforms = vectorcraft_doc::blend::blend_key_transforms(children, spec);
+            children
+                .iter()
+                .zip(transforms)
+                .enumerate()
+                .filter_map(|(k, (key, transform))| nearest(key, transform).map(|(i, d)| (Start::Key(k, i), d)))
+                .min_by(|x, y| x.1.total_cmp(&y.1))?
+        }
+        _ => nearest(n, craft_geom::Affine::IDENTITY).map(|(i, d)| (Start::Object(i), d))?,
+    };
+    (d <= tol).then_some(start)
 }
 
 /// The object the Blend tool picks at `p` (the top object hit) and the anchor clicked.
@@ -78,13 +122,29 @@ fn pick(cx: &ToolContext, p: Point) -> Option<Pick> {
     Some((top, anchor_at(cx, top, p)))
 }
 
+/// Where the anchor `start` of object `n` is.
+fn start_point(n: &vectorcraft_doc::Node, start: Start) -> Option<Point> {
+    match (start, &n.kind) {
+        (Start::Object(i), _) => vectorcraft_doc::blend::start_point(n, i),
+        (Start::Key(k, i), NodeKind::Blend { children, spec }) => {
+            let point = vectorcraft_doc::blend::start_point(children.get(k)?, i)?;
+            vectorcraft_doc::blend::blend_key_transforms(children, spec).get(k).map(|transform| *transform * point)
+        }
+        (Start::Key(..), _) => None,
+    }
+}
+
 impl BlendTool {
-    /// The object picked first: the clicked one, or the blend just made.
+    /// The object picked first: the clicked one, the blend just updated, or the blend just made.
     fn first(&self, cx: &ToolContext) -> Option<Pick> {
-        self.first.or_else(|| match cx.selection.objects.as_slice() {
-            [b] if self.chained && cx.doc.node(*b).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. })) => Some((*b, None)),
-            _ => None,
-        })
+        self.first
+            .or_else(|| {
+                self.continuation.filter(|id| cx.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. }))).map(|id| (id, None))
+            })
+            .or_else(|| match cx.selection.objects.as_slice() {
+                [b] if self.chained && cx.doc.node(*b).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. })) => Some((*b, None)),
+                _ => None,
+            })
     }
 }
 
@@ -94,13 +154,13 @@ impl Tool for BlendTool {
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let options = |t: &mut Self| {
-            (t.first, t.chained, t.before_press) = (None, false, None);
+            (t.first, t.chained, t.before_press, t.continuation) = (None, false, None, None);
             vec![Action::Dialog(BLEND_OPTIONS.into(), json!({}))]
         };
         // A first pick whose object is no longer in the document (deleted, or undone away) is
         // dropped, so the click picks the object it hits as the new first pick.
         if self.first.is_some_and(|(a, _)| cx.doc.node(a).is_none()) {
-            (self.first, self.chained) = (None, false);
+            (self.first, self.chained, self.continuation) = (None, false, None);
         }
         // The selected blend's widgets take a press before the picks, and its drag.
         match (ev.kind, &mut self.widget) {
@@ -119,10 +179,10 @@ impl Tool for BlendTool {
             PointerKind::DoubleClick => options(self),
             PointerKind::Down if ev.mods.alt => options(self),
             PointerKind::Down => {
-                self.before_press = Some((self.first, self.chained));
+                self.before_press = Some((self.first, self.chained, self.continuation));
                 match (self.first(cx), pick(cx, ev.pos)) {
                     (_, None) => {
-                        (self.first, self.chained) = (None, false);
+                        (self.first, self.chained, self.continuation) = (None, false, None);
                         vec![]
                     }
                     (None, Some((top, start))) => {
@@ -130,12 +190,26 @@ impl Tool for BlendTool {
                         vec![Action::Exec("select.set".into(), json!({"ids": [top.0]}))]
                     }
                     (Some((a, sa)), Some((b, sb))) if a != b && cx.doc.node(a).is_some() => {
-                        (self.first, self.chained, self.before_press) = (None, true, None);
+                        (self.first, self.chained, self.before_press, self.continuation) = (None, true, None, None);
                         let mut p = json!({"ids": [a.0, b.0]});
+                        let (sa, sb) = (sa.and_then(Start::make_start), sb.and_then(Start::make_start));
                         if sa.is_some() || sb.is_some() {
                             p["starts"] = json!([sa, sb]);
                         }
                         vec![Action::Exec("object.blend.make".into(), p)]
+                    }
+                    // Anchors on two key objects of one blend: the blend starts from them.
+                    (Some((a, Some(Start::Key(ka, sa)))), Some((b, Some(Start::Key(kb, sb))))) if a == b && ka != kb => {
+                        // Continue this blend even if selection changed between the anchor clicks.
+                        (self.first, self.chained, self.before_press, self.continuation) = (None, false, None, Some(a));
+                        let mut starts = vec![None; ka.max(kb) + 1];
+                        (starts[ka], starts[kb]) = (Some(sa), Some(sb));
+                        vec![Action::Exec("object.blend.options".into(), json!({"id": a.0, "starts": starts}))]
+                    }
+                    // An anchor of one of the blend's key objects is picked in place of the blend.
+                    (Some(_), Some(b @ (_, Some(Start::Key(..))))) => {
+                        (self.first, self.before_press) = (Some(b), None);
+                        vec![]
                     }
                     (Some(_), Some(_)) => vec![],
                 }
@@ -153,7 +227,7 @@ impl Tool for BlendTool {
         }
         let Some((id, start)) = self.first(cx) else { return vec![] };
         let Some(n) = cx.doc.node(id) else { return vec![] };
-        let at = start.and_then(|i| vectorcraft_doc::blend::start_point(n, i));
+        let at = start.and_then(|s| start_point(n, s));
         let Some(p) = at.or_else(|| n.geometric_bounds().map(|b| b.center())) else { return vec![] };
         vec![Overlay::Anchor { p, color: FEEDBACK, filled: true, size: 6.0 }]
     }
@@ -197,7 +271,7 @@ impl Tool for BlendTool {
             };
         }
         if key == crate::ToolKey::Escape {
-            (self.first, self.chained, self.before_press) = (None, false, None);
+            (self.first, self.chained, self.before_press, self.continuation) = (None, false, None, None);
         }
         vec![]
     }
@@ -205,8 +279,8 @@ impl Tool for BlendTool {
     /// were when the button went down, so the picks of earlier clicks stay. An object the press
     /// picked stays picked and selected, and a blend the press made stays made.
     fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
-        if let Some((first, chained)) = self.before_press.take() {
-            (self.first, self.chained) = (first, chained);
+        if let Some((first, chained, continuation)) = self.before_press.take() {
+            (self.first, self.chained, self.continuation) = (first, chained, continuation);
         }
         // A dropped widget drag puts its value back.
         match self.widget.take() {
@@ -215,7 +289,7 @@ impl Tool for BlendTool {
         }
     }
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
-        (self.first, self.chained, self.before_press) = (None, false, None);
+        (self.first, self.chained, self.before_press, self.continuation) = (None, false, None, None);
         match self.widget.take() {
             Some(d) if d.adjusting() => vec![Action::Cancel],
             _ => vec![],
@@ -230,7 +304,7 @@ impl Tool for BlendTool {
     /// An edit, Undo or Redo made outside the tool drops the object picked first and stops adding to
     /// the blend just made, so the next click picks a new first object.
     fn history_moved(&mut self) {
-        (self.first, self.chained) = (None, false);
+        (self.first, self.chained, self.before_press, self.continuation) = (None, false, None, None);
     }
 }
 
@@ -519,7 +593,7 @@ mod tests {
 
     /// An anchor click reaches a path in a group, a compound path's later member and a path's later
     /// subpath: the start counts the anchors before it (each square has 4), and the feedback
-    /// marks the clicked anchor. An existing blend has no anchors to click.
+    /// marks the clicked anchor.
     #[test]
     fn blend_tool_anchor_clicks_reach_nested_paths() {
         use craft_geom::{PathData, Rect, shapes::rectangle};
@@ -555,14 +629,329 @@ mod tests {
             let acts = t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 200.0));
             assert_eq!(acts, vec![Action::Exec("object.blend.make".into(), json!({"ids": [k.0, a.0], "starts": [4, 2]}))]);
         }
-        // A blend's keys are not picked by their anchors.
-        let (mut d, _) = doc_with_rect();
+    }
+
+    /// Anchors on two key objects of a blend set where that blend starts on each; a key's anchor
+    /// followed by another object adds the object, and the keys keep their own starts.
+    #[test]
+    fn blend_tool_anchor_clicks_on_a_blends_keys_set_its_starts() {
+        use craft_geom::{Rect, shapes::rectangle};
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Node};
+        let leaf = |id: NodeId, x: f64| Arc::new(Node::path(id, rectangle(Rect::new(x, 300.0, x + 50.0, 350.0)), Appearance::default_art()));
+        let (mut d, a) = doc_with_rect();
         let l = d.layers[0].id;
         let (g, k1, k2) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
-        let blend = Node::new(g, NodeKind::Blend { children: vec![leaf(k1, 0.0), leaf(k2, 100.0)], spec: Default::default() });
+        let blend = Node::new(g, NodeKind::Blend { children: vec![leaf(k1, 0.0), leaf(k2, 300.0)], spec: Default::default() });
         d.insert(Some(l), 1, blend).unwrap();
         let (s, p) = (Selection::default(), paint());
-        assert_ne!(BlendTool::default().cursor(&cx(&d, &s, &p), Point::new(100.0, 300.0), Mods::default()), Cursor::BlendAnchor);
+        let c = cx(&d, &s, &p);
+        let down = |x: f64, y: f64| PointerEvent::new(PointerKind::Down, x, y);
+        let marker = |t: &BlendTool| match t.overlays(&c).as_slice() {
+            [Overlay::Anchor { p, .. }] => Some(*p),
+            _ => None,
+        };
+        // The second key's top left shows the anchor pointer; the blend's middle does not.
+        assert_eq!(BlendTool::default().cursor(&c, Point::new(300.0, 300.0), Mods::default()), Cursor::BlendAnchor);
+        let mut t = BlendTool::default();
+        assert_eq!(t.pointer(&c, &down(1.0, 301.0)), vec![Action::Exec("select.set".into(), json!({"ids": [g.0]}))]);
+        assert_eq!(marker(&t), Some(Point::new(0.0, 300.0)), "the marker sits on the first key's top left");
+        // Another anchor of the same key picks that one instead.
+        assert!(t.pointer(&c, &down(50.0, 350.0)).is_empty());
+        assert_eq!(marker(&t), Some(Point::new(50.0, 350.0)));
+        // The second key's top left: the blend starts from the two anchors.
+        let acts = t.pointer(&c, &down(300.0, 300.0));
+        assert_eq!(acts, vec![Action::Exec("object.blend.options".into(), json!({"id": g.0, "starts": [2, 0]}))]);
+        assert_eq!(t.first(&c), Some((g, None)), "the updated blend remains the continuation target");
+        // A key's anchor and then another object: the object joins the blend, without the key's anchor.
+        let mut t = BlendTool::default();
+        t.pointer(&c, &down(300.0, 300.0));
+        let acts = t.pointer(&c, &down(200.0, 200.0));
+        assert_eq!(acts, vec![Action::Exec("object.blend.make".into(), json!({"ids": [g.0, a.0], "starts": [null, 2]}))]);
+        // An object's anchor and then a key's anchor: the blend is added with its keys' own starts.
+        let mut t = BlendTool::default();
+        t.pointer(&c, &down(100.0, 100.0));
+        let acts = t.pointer(&c, &down(300.0, 300.0));
+        assert_eq!(acts, vec![Action::Exec("object.blend.make".into(), json!({"ids": [a.0, g.0], "starts": [0, null]}))]);
+        // Inside a key, away from its anchors, the blend is picked as before.
+        let mut t = BlendTool::default();
+        t.pointer(&c, &down(25.0, 325.0));
+        assert_eq!(t.first, Some((g, None)));
+    }
+
+    #[test]
+    fn blend_tool_picks_and_marks_path_oriented_keys_at_their_displayed_anchors() {
+        use craft_geom::{Rect, shapes::rectangle};
+        use std::sync::Arc;
+        use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
+        use vectorcraft_doc::{Appearance, Node};
+
+        let (mut d, _) = doc_with_rect();
+        let l = d.layers[0].id;
+        let (g, a, b) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let key = |id, x| Arc::new(Node::path(id, rectangle(Rect::new(x, x, x + 40.0, x + 40.0)), Appearance::default_art()));
+        let keys = vec![key(a, 0.0), key(b, 200.0)];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), orientation: BlendOrientation::AlignToPath, ..Default::default() };
+        let drawn = vectorcraft_doc::blend::blend_expand(&keys, &spec);
+        let first = vectorcraft_doc::blend::start_point(&drawn[0], 0).unwrap();
+        let last = vectorcraft_doc::blend::start_point(drawn.last().unwrap(), 2).unwrap();
+        assert!(first.distance(vectorcraft_doc::blend::start_point(&keys[0], 0).unwrap()) > 5.0);
+        d.insert(Some(l), 1, Node::new(g, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut t = BlendTool::default();
+        assert_eq!(t.cursor(&c, first, Mods::default()), Cursor::BlendAnchor);
+        assert_eq!(
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, first.x, first.y)),
+            vec![Action::Exec("select.set".into(), json!({"ids": [g.0]}))]
+        );
+        assert!(t.overlays(&c).iter().any(|overlay| matches!(overlay, Overlay::Anchor { p, .. } if p.distance(first) < 1e-6)));
+        assert_eq!(
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, last.x, last.y)),
+            vec![Action::Exec("object.blend.options".into(), json!({"id": g.0, "starts": [0, 2]}))]
+        );
+    }
+
+    #[test]
+    fn blend_tool_rejects_clipped_key_anchors_and_keeps_visible_indices() {
+        use craft_geom::{Rect, shapes::rectangle};
+        use std::sync::Arc;
+        use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
+        use vectorcraft_doc::{Appearance, Node};
+
+        for orientation in [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath] {
+            let (mut d, _) = doc_with_rect();
+            let layer = d.layers[0].id;
+            let g = d.alloc_id();
+            let mut leaf = |rect| Arc::new(Node::path(d.alloc_id(), rectangle(rect), Appearance::default_art()));
+            let mask = leaf(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let art = leaf(Rect::new(5.0, 5.0, 50.0, 50.0));
+            let other = leaf(Rect::new(45.0, 45.0, 85.0, 85.0));
+            let key = Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children: vec![mask, art], clip: true }));
+            let keys = vec![key, other];
+            let spec = BlendSpec { orientation, spacing: BlendSpacing::Steps(1), ..Default::default() };
+            let transforms = vectorcraft_doc::blend::blend_key_transforms(&keys, &spec);
+            let hidden = transforms[0] * Point::new(50.0, 50.0);
+            let visible = transforms[0] * Point::new(5.0, 5.0);
+            let last = transforms[1] * Point::new(85.0, 85.0);
+            d.insert(Some(layer), 1, Node::new(g, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+            let (selection, paint) = (Selection::default(), paint());
+            let c = cx(&d, &selection, &paint);
+            assert_ne!(anchor_at(&c, g, hidden), Some(Start::Key(0, 6)), "clipped art cannot supply a start");
+            assert_eq!(anchor_at(&c, g, visible), Some(Start::Key(0, 4)), "filtering must preserve the stored index");
+            let mut t = BlendTool::default();
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, visible.x, visible.y));
+            assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Anchor { p, .. } if p.distance(visible) < 1e-6)));
+            assert_eq!(
+                t.pointer(&c, &PointerEvent::new(PointerKind::Down, last.x, last.y)),
+                vec![Action::Exec("object.blend.options".into(), json!({"id": g.0, "starts": [4, 2]}))]
+            );
+            if orientation == BlendOrientation::AlignToPage {
+                let mut t = BlendTool::default();
+                assert_eq!(t.cursor(&c, hidden, Mods::default()), Cursor::BlendObject);
+                t.pointer(&c, &PointerEvent::new(PointerKind::Down, hidden.x, hidden.y));
+                assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, last.x, last.y)).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn blend_anchor_picking_includes_internal_and_outer_mask_boundaries() {
+        use craft_geom::{Rect, shapes::rectangle};
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Node};
+
+        for internal in [false, true] {
+            let (mut d, _) = doc_with_rect();
+            let layer = d.layers[0].id;
+            let (group, blend) = (d.alloc_id(), d.alloc_id());
+            let mut leaf = |r| Arc::new(Node::path(d.alloc_id(), rectangle(r), Appearance::default_art()));
+            let mask = leaf(Rect::new(0.0, 300.0, 100.0, 400.0));
+            let art = leaf(Rect::new(50.0, 350.0, 100.0, 400.0));
+            let other = leaf(Rect::new(200.0, 350.0, 250.0, 400.0));
+            let node = if internal {
+                let key = Arc::new(Node::new(group, NodeKind::Group { children: vec![mask, art], clip: true }));
+                Node::new(blend, NodeKind::Blend { children: vec![key, other], spec: Default::default() })
+            } else {
+                let b = Arc::new(Node::new(blend, NodeKind::Blend { children: vec![art, other], spec: Default::default() }));
+                Node::new(group, NodeKind::Group { children: vec![mask, b], clip: true })
+            };
+            d.insert(Some(layer), 1, node).unwrap();
+            let (selection, paint) = (Selection::default(), paint());
+            let mut c = cx(&d, &selection, &paint);
+            if !internal {
+                c.isolation = Some(group);
+            }
+            let offset = if internal { 4 } else { 0 };
+            for (i, p) in [(1, Point::new(99.0, 351.0)), (2, Point::new(99.0, 399.0)), (3, Point::new(51.0, 399.0))] {
+                // The mask itself supplies the same corner before the artwork does.
+                let index = if internal && i == 2 { 2 } else { offset + i };
+                assert_eq!(anchor_at(&c, blend, p), Some(Start::Key(0, index)), "inward pointer can pick boundary anchor, internal={internal}");
+                let mut tool = BlendTool::default();
+                assert_eq!(tool.cursor(&c, p, Mods::default()), Cursor::BlendAnchor);
+                tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y));
+                assert!(tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Anchor { p: a, .. } if a.distance(p) < 2.0)));
+            }
+        }
+    }
+
+    #[test]
+    fn blend_internal_masks_follow_layer_preview_and_isolation() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{
+            Node,
+            live::{BlendOrientation, BlendSpec},
+        };
+
+        for orientation in [None, Some(BlendOrientation::AlignToPage), Some(BlendOrientation::AlignToPath)] {
+            let (mut d, group, _) = doc_with_moved_clip_region();
+            let layer = d.layers[0].id;
+            let (id, transform) = if let Some(orientation) = orientation {
+                let key = d.remove(group).unwrap();
+                let other = Arc::new(Node::path(
+                    d.alloc_id(),
+                    craft_geom::shapes::rectangle(craft_geom::Rect::new(700.0, 600.0, 760.0, 660.0)),
+                    Default::default(),
+                ));
+                let keys = vec![key, other];
+                let spec = BlendSpec { orientation, ..Default::default() };
+                let transform = vectorcraft_doc::blend::blend_key_transforms(&keys, &spec)[0];
+                let id = d.alloc_id();
+                d.insert(Some(layer), 1, Node::new(id, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+                (id, transform)
+            } else {
+                (group, craft_geom::Affine::IDENTITY)
+            };
+            let point = transform * Point::new(420.0, 420.0);
+            let expected = Some(if orientation.is_some() { Start::Key(0, 4) } else { Start::Object(4) });
+            let (selection, paint) = (Selection::default(), paint());
+            assert!(anchor_at(&cx(&d, &selection, &paint), id, point).is_none(), "live mask hides the plain anchor");
+            if let NodeKind::Layer { preview, .. } = &mut d.node_mut(layer).unwrap().kind {
+                *preview = false;
+            }
+            let mut c = cx(&d, &selection, &paint);
+            assert_eq!(anchor_at(&c, id, point), expected, "Preview off displays plain internal masks");
+            c.isolation = Some(layer);
+            assert!(anchor_at(&c, id, point).is_none(), "isolating the layer restores live internal masks");
+            c.isolation = Some(id);
+            assert!(anchor_at(&c, id, point).is_none(), "isolating the object ignores its outer layer Preview");
+            c.outline = true;
+            assert_eq!(anchor_at(&c, id, point), expected, "global outline also uses plain masks in isolation");
+        }
+    }
+
+    #[test]
+    fn blend_tool_rejects_key_anchors_outside_an_isolated_blends_outer_mask() {
+        use craft_geom::{Rect, shapes::rectangle};
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Node};
+
+        let (mut d, _) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let (group, blend) = (d.alloc_id(), d.alloc_id());
+        let mut leaf = |rect| Arc::new(Node::path(d.alloc_id(), rectangle(rect), Appearance::default_art()));
+        let mask = leaf(Rect::new(0.0, 290.0, 100.0, 400.0));
+        let keys = vec![leaf(Rect::new(-2.0, 300.0, 20.0, 350.0)), leaf(Rect::new(45.0, 300.0, 85.0, 350.0))];
+        let art = Arc::new(Node::new(blend, NodeKind::Blend { children: keys, spec: Default::default() }));
+        d.insert(Some(layer), 1, Node::new(group, NodeKind::Group { children: vec![mask, art], clip: true })).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let mut c = cx(&d, &selection, &paint);
+        c.isolation = Some(group);
+        let down = |x, y| PointerEvent::new(PointerKind::Down, x, y);
+        let mut t = BlendTool::default();
+        let inside = Point::new(1.0, 301.0);
+        assert_eq!(t.cursor(&c, inside, Mods::default()), Cursor::BlendObject, "a nearby clipped anchor is not picked");
+        t.pointer(&c, &down(inside.x, inside.y));
+        assert!(t.pointer(&c, &down(85.0, 350.0)).is_empty(), "a clipped first anchor cannot update starts");
+        let mut t = BlendTool::default();
+        t.pointer(&c, &down(20.0, 350.0));
+        assert_eq!(t.pointer(&c, &down(45.0, 300.0)), vec![Action::Exec("object.blend.options".into(), json!({"id": blend.0, "starts": [2, 0]}))]);
+    }
+
+    #[test]
+    fn blend_key_anchor_picking_follows_retained_source_isolation() {
+        use craft_geom::{Rect, shapes::rectangle};
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Node};
+
+        let (mut d, _) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let (sources, key, blend) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let mut leaf = |r| Arc::new(Node::path(d.alloc_id(), rectangle(r), Appearance::default_art()));
+        let source = leaf(Rect::new(0.0, 300.0, 50.0, 350.0));
+        let result = leaf(Rect::new(0.0, 300.0, 75.0, 375.0));
+        let other = leaf(Rect::new(300.0, 300.0, 350.0, 350.0));
+        let mut group = Node::group(key, vec![Arc::new(Node::group(sources, vec![source])), result]);
+        group.extras_mut().shaper = Some(Box::default());
+        d.insert(Some(layer), 1, Node::new(blend, NodeKind::Blend { children: vec![Arc::new(group), other], spec: Default::default() })).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let mut c = cx(&d, &selection, &paint);
+        let hidden = Point::new(50.0, 350.0);
+        let visible = Point::new(75.0, 375.0);
+        assert!(anchor_at(&c, blend, hidden).is_none());
+        assert_eq!(anchor_at(&c, blend, visible), Some(Start::Key(0, 6)));
+        let mut t = BlendTool::default();
+        assert_eq!(t.cursor(&c, hidden, Mods::default()), Cursor::BlendObject);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, hidden.x, hidden.y));
+        assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 350.0, 350.0)).is_empty(), "hidden source cannot update starts");
+        c.isolation = Some(sources);
+        assert_eq!(anchor_at(&c, blend, hidden), Some(Start::Key(0, 2)));
+        assert!(anchor_at(&c, blend, visible).is_none(), "source isolation hides generated results");
+    }
+
+    #[test]
+    fn blend_tool_continues_the_updated_blend_after_selection_changes() {
+        use craft_geom::{Rect, shapes::rectangle};
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Node};
+
+        let (mut d, object) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let (g, h) = (d.alloc_id(), d.alloc_id());
+        for (id, y) in [(g, 300.0), (h, 400.0)] {
+            let keys =
+                [0.0, 300.0].map(|x| Arc::new(Node::path(d.alloc_id(), rectangle(Rect::new(x, y, x + 50.0, y + 50.0)), Appearance::default_art())));
+            d.insert(Some(layer), 1, Node::new(id, NodeKind::Blend { children: keys.to_vec(), spec: Default::default() })).unwrap();
+        }
+        let (mut selection, paint) = (Selection::default(), paint());
+        let mut t = BlendTool::default();
+        let down = |x, y| PointerEvent::new(PointerKind::Down, x, y);
+        t.pointer(&cx(&d, &selection, &paint), &down(0.0, 300.0));
+        selection.set([h]);
+        let c = cx(&d, &selection, &paint);
+        assert_eq!(t.pointer(&c, &down(350.0, 350.0)), vec![Action::Exec("object.blend.options".into(), json!({"id": g.0, "starts": [0, 2]}))]);
+        assert_eq!(t.first(&c), Some((g, None)), "continuation follows the updated blend");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 350.0, 350.0));
+        assert!(!t.busy(), "continuation must allow background measurement");
+        // A canceled empty press restores continuation, without making it a pending pick.
+        t.pointer(&c, &down(700.0, 550.0));
+        t.drop_press(&c);
+        assert_eq!(t.first(&c), Some((g, None)));
+        assert!(!t.busy());
+        for reset in 0..3 {
+            let mut pending = BlendTool { continuation: Some(g), ..Default::default() };
+            match reset {
+                0 => {
+                    pending.key(&c, ToolKey::Escape, Mods::default());
+                }
+                1 => {
+                    pending.deactivate(&c);
+                }
+                _ => {
+                    pending.pointer(&c, &down(700.0, 550.0).with_mods(Mods { alt: true, ..Default::default() }));
+                }
+            }
+            assert!(pending.first(&c).is_none(), "reset clears the explicit continuation");
+            assert!(!pending.busy());
+        }
+        assert_eq!(t.pointer(&c, &down(150.0, 150.0)), vec![Action::Exec("object.blend.make".into(), json!({"ids": [g.0, object.0]}))]);
+        let mut pending = BlendTool { continuation: Some(g), ..Default::default() };
+        d.remove(g).unwrap();
+        assert_eq!(
+            pending.pointer(&cx(&d, &selection, &paint), &down(150.0, 150.0)),
+            vec![Action::Exec("select.set".into(), json!({"ids": [object.0]}))],
+            "a missing continuation target starts a new pick"
+        );
     }
 
     #[test]
@@ -677,6 +1066,68 @@ mod tests {
         let mut t = BlendTool { first: None, chained: true, ..Default::default() };
         dropped(&mut t, &c, 450.0, 450.0);
         assert_eq!(t.first(&c), Some((g, None)), "the blend just made is still added to");
+    }
+
+    #[test]
+    fn blend_history_change_discards_press_snapshots() {
+        let (d, a) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        for history in [false, true] {
+            for continuation in [false, true] {
+                let mut t = BlendTool::default();
+                if continuation {
+                    t.continuation = Some(a);
+                } else {
+                    t.first = Some((a, Some(Start::Object(0))));
+                }
+                t.pointer(&c, &PointerEvent::new(PointerKind::Down, 700.0, 550.0));
+                if history {
+                    t.history_moved();
+                }
+                t.drop_press(&c);
+                t.pointer(&c, &PointerEvent::new(PointerKind::Up, 700.0, 550.0));
+                assert_eq!(t.first.is_some() || t.continuation.is_some(), !history);
+                if history {
+                    assert!(t.overlays(&c).is_empty());
+                    assert!(!t.busy());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blend_anchor_eligibility_follows_locks_and_open_endpoints() {
+        use craft_geom::{PathData, SubPath};
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Node};
+        let (mut d, _) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        let path = PathData::single(SubPath::polyline(&[Point::new(0.0, 300.0), Point::new(25.0, 325.0), Point::new(50.0, 300.0)], false));
+        let child = Node::path(d.alloc_id(), path, Appearance::default_art());
+        let child_id = child.id;
+        let key_id = d.alloc_id();
+        let key = Arc::new(Node::group(key_id, vec![Arc::new(child)]));
+        let other = Arc::new(Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(-10.0, 290.0, 100.0, 380.0)),
+            Appearance::default_art(),
+        ));
+        d.insert(Some(layer), 1, Node::new(id, NodeKind::Blend { children: vec![key, other], spec: Default::default() })).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        for locked in [child_id, key_id] {
+            let c = cx(&d, &s, &p);
+            assert_eq!(anchor_at(&c, id, Point::new(0.0, 300.0)), Some(Start::Key(0, 0)));
+            assert_eq!(anchor_at(&c, id, Point::new(50.0, 300.0)), Some(Start::Key(0, 2)));
+            assert_eq!(anchor_at(&c, id, Point::new(25.0, 325.0)), None, "interior open anchors cannot set a start");
+            d.node_mut(locked).unwrap().locked = true;
+            let c = cx(&d, &s, &p);
+            assert_eq!(anchor_at(&c, id, Point::new(0.0, 300.0)), None, "locked paths and parents cannot supply anchors");
+            assert_eq!(BlendTool::default().cursor(&c, Point::new(0.0, 300.0), Mods::default()), Cursor::BlendObject);
+            assert_eq!(anchor_at(&c, id, Point::new(100.0, 380.0)), Some(Start::Key(1, 2)));
+            d.node_mut(locked).unwrap().locked = false;
+        }
     }
 
     #[test]
