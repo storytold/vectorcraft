@@ -672,3 +672,260 @@ fn select_all_keeps_the_whole_story_selected_when_type_flows_again() {
     assert_eq!((o["start"].as_u64(), o["end"].as_u64()), (Some(0), Some(all)), "the whole story stays selected: {o}");
     assert_eq!(o["story"], json!([a, b, c]), "{o}");
 }
+
+/// A host's font indexes (storytold/craft-contrib RFC-0034) given for one test: the set is the
+/// process's, and is taken away again when the test ends, also when a check fails. The faces that
+/// arrived stay: they are the process-wide database's for the rest of the run, so each test sets
+/// its type in families of its own, which no other test names.
+struct HostIndexes;
+
+impl HostIndexes {
+    /// Give the set listing each of `families` with one upright Regular file, the bundled Inter
+    /// under the family's name ([`host_face`]), its files at `https://fonts.test/{path}`.
+    fn give(s: &mut Session, families: &[&str]) -> Self {
+        let mut listed = s.set_host_font_indexes(vec![("page".into(), host_index(families))]).unwrap();
+        listed.sort();
+        let mut given = families.to_vec();
+        given.sort();
+        assert_eq!(listed, given, "the families listed");
+        HostIndexes
+    }
+}
+
+impl Drop for HostIndexes {
+    /// Takes the set away; the faces added from it stay in `FontDb::global()`.
+    fn drop(&mut self) {
+        let _ = FontDb::global().set_host_indexes(vec![]);
+    }
+}
+
+/// The file a host's index lists for `family`: the bundled Inter under that name, whose glyphs are
+/// wider than the fallback font's.
+fn host_face(family: &str) -> Vec<u8> {
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    named_copy(true, (family, "Regular", "Version 1.000", &postscript)).expect("the test font builds")
+}
+
+/// A host's font index in craft-font-index format listing each of `families` with its
+/// [`host_face`].
+fn host_index(families: &[&str]) -> Vec<u8> {
+    let families: Vec<String> = families
+        .iter()
+        .map(|family| {
+            let bytes = host_face(family);
+            let (size, sha256) = (bytes.len(), craft_font_store::sha256_hex(&bytes));
+            format!(
+                r#"{{"family": "{family}", "license": "OFL", "files": [
+                    {{"path": "{family}/Regular.ttf", "size": {size}, "sha256": "{sha256}", "style": "normal", "weight": 400}}]}}"#
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"schema": 1, "version": "1.0", "source": "test-host", "commit": "0000000000000000000000000000000000000000",
+            "source_info": {{"id": "test-host", "name": "A test's fonts", "file_urls": ["https://fonts.test/{{path}}"]}},
+            "families": [{}]}}"#,
+        families.join(", ")
+    )
+    .into_bytes()
+}
+
+/// The faces type has asked of the host's indexes since the host last took them, sorted by family
+/// and style.
+fn faces_asked() -> Vec<vectorcraft_text::FaceRequest> {
+    let mut asked = FontDb::global().take_face_requests(usize::MAX);
+    asked.sort_by(|a, b| (&a.family, &a.style).cmp(&(&b.family, &b.style)));
+    asked
+}
+
+/// When each open document's type was last measured, as the process's count of font changes was.
+fn stamps(s: &Session) -> Vec<u64> {
+    s.documents().iter().map(|d| d.doc.type_measured.get()).collect()
+}
+
+/// RFC-0034 sections 2 and 4: type set in families only a host's index lists, in two documents,
+/// asks for their faces once the index is given and the type is laid out again; the faces that
+/// arrive in one batch lay it out again in them, once for the batch, in each document. Neither is
+/// an edit: no undo step, nothing journaled, and a saved document stays saved.
+#[test]
+fn a_host_s_faces_lay_type_out_again_once_per_batch_without_editing() {
+    let _serial = serial();
+    const A: &str = "Host Batch Sans A";
+    const B: &str = "Host Batch Sans B";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let back = (point_type(&mut s, 40.0, A), point_type(&mut s, 80.0, B));
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let front = point_type(&mut s, 40.0, B);
+    let journal = s.journal.len();
+    let histories = |s: &Session| s.documents().iter().map(|d| (d.history.undo.len(), d.history.redo.len())).collect::<Vec<_>>();
+    for uid in s.documents().iter().map(|d| d.uid).collect::<Vec<_>>() {
+        s.document_mut(uid).unwrap().mark_saved();
+    }
+    let steps = histories(&s);
+    let fallback = width(&text(&s, front));
+
+    let _given = HostIndexes::give(&mut s, &[A, B]);
+    assert!(!s.poll_fonts(), "nothing waits");
+    let asked = faces_asked();
+    assert_eq!(asked.iter().map(|r| (r.family.as_str(), r.style.as_str())).collect::<Vec<_>>(), [(A, "Regular"), (B, "Regular")]);
+    let given = stamps(&s);
+
+    let settled = s.settle_host_faces(asked.into_iter().map(|r| (r.clone(), Ok(host_face(&r.family)))).collect());
+    assert!(settled.iter().all(|r| matches!(r, vectorcraft_text::Settled::Added(n) if *n > 0)), "{settled:?}");
+    assert!(!s.poll_fonts(), "nothing waits");
+    assert!(stamps(&s).iter().zip(&given).all(|(now, was)| *now == was + 1), "laid out once for the batch: {:?} after {given:?}", stamps(&s));
+    assert!(measured_now(&text(&s, front)) && width(&text(&s, front)) > fallback, "laid out in the face that arrived");
+    let in_back = |id| match s.documents()[0].doc.node(NodeId(id)).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => measured_now(t),
+        _ => panic!("no type object {id}"),
+    };
+    assert!(in_back(back.0) && in_back(back.1), "the document in the back too");
+    assert!(s.documents().iter().all(|d| !d.is_dirty()), "still saved");
+    assert_eq!(histories(&s), steps, "no undo step");
+    assert_eq!(s.journal.len(), journal, "nothing journaled");
+}
+
+/// A face the host couldn't fetch, or whose file isn't the one its index lists, is refused and
+/// lays nothing out again; so does a set of indexes refused (RFC-0034 sections 1.3 and 3), which
+/// leaves the set given before as it was.
+#[test]
+fn a_refused_face_or_index_lays_nothing_out_again() {
+    let _serial = serial();
+    const FAMILY: &str = "Host Refused Sans";
+    const OTHER: &str = "Host Refused Other";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    point_type(&mut s, 40.0, FAMILY);
+    point_type(&mut s, 80.0, OTHER);
+    let _given = HostIndexes::give(&mut s, &[FAMILY, OTHER]);
+    assert!(!s.poll_fonts());
+    let asked = faces_asked();
+    let doc = s.doc().unwrap().doc.clone();
+    let measured = stamps(&s);
+
+    let fetched = vec![(asked[0].clone(), Ok(host_face("Host Refused Elsewhere"))), (asked[1].clone(), Err("offline".to_string()))];
+    let settled = s.settle_host_faces(fetched);
+    assert!(matches!(settled[..], [vectorcraft_text::Settled::Refused(_), vectorcraft_text::Settled::Refused(_)]), "{settled:?}");
+    assert!(!s.poll_fonts());
+    assert_eq!(stamps(&s), measured, "nothing laid out again");
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &doc));
+
+    assert!(s.set_host_font_indexes(vec![("page".into(), b"not an index".to_vec())]).is_err());
+    assert!(!s.poll_fonts());
+    assert_eq!(stamps(&s), measured, "nothing laid out again");
+    assert_eq!(&*FontDb::global().host_families(), [OTHER, FAMILY].map(String::from), "the set given before stays");
+}
+
+/// Undo after a host's face arrived brings back type measured in the fonts now, as after Refresh
+/// Font List, with no step of its own.
+#[test]
+fn undo_after_a_host_s_face_arrived_brings_back_type_measured_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Host Undo Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let id = point_type(&mut s, 40.0, FAMILY);
+    let fallback = width(&text(&s, id));
+    s.doc_mut().unwrap().mark_saved();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let _given = HostIndexes::give(&mut s, &[FAMILY]);
+    s.poll_fonts();
+    let asked = faces_asked();
+    s.settle_host_faces(asked.into_iter().map(|r| (r, Ok(host_face(FAMILY)))).collect());
+    s.poll_fonts();
+    assert!(width(&text(&s, id)) > fallback);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let st = s.doc().unwrap();
+    assert!(measured_now(&text(&s, id)), "Undo brings back type measured in the face that arrived");
+    assert!(!st.is_dirty(), "the saved state is still the saved one");
+    assert_eq!(st.history.undo.len(), steps - 1, "no step of its own");
+}
+
+/// Only the host gives indexes and faces (RFC-0034 section 7): no command does, so no script,
+/// plug-in, control channel or MCP server can. It goes by the commands' ids, so it catches a
+/// command added for this under a name that says so (a host, a font index, settling faces), not one
+/// under another name, nor a control channel method that calls the engine API itself.
+#[test]
+fn no_command_gives_a_host_s_fonts() {
+    let s = Session::new();
+    let says = |id: &str| {
+        let id = id.to_lowercase();
+        id.contains("host") || id.contains("settle") || (id.contains("index") && id.contains("font"))
+    };
+    let found = s.commands().into_iter().map(|c| c.id).filter(|id| says(id)).collect::<Vec<_>>();
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// Faces that add nothing lay nothing out again (RFC-0034 section 4): one settled a second time,
+/// one the host's indexes no longer list, and one whose face an installed file added meanwhile
+/// (`Settled::Added(0)`).
+#[test]
+fn faces_that_add_nothing_lay_nothing_out_again() {
+    let _serial = serial();
+    const TWICE: &str = "Host Twice Sans";
+    const DROPPED: &str = "Host Dropped Sans";
+    const LISTED: &str = "Host Listed After Sans";
+    const INSTALLED: &str = "Host Installed Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    for (y, family) in [(40.0, TWICE), (80.0, DROPPED), (120.0, INSTALLED)] {
+        point_type(&mut s, y, family);
+    }
+    let _given = HostIndexes::give(&mut s, &[TWICE, DROPPED]);
+    s.poll_fonts();
+    let asked = faces_asked();
+    let (twice, dropped) = (asked[1].clone(), asked[0].clone());
+    assert_eq!((twice.family.as_str(), dropped.family.as_str()), (TWICE, DROPPED));
+
+    assert!(matches!(s.settle_host_faces(vec![(twice.clone(), Ok(host_face(TWICE)))])[..], [vectorcraft_text::Settled::Added(n)] if n > 0));
+    s.poll_fonts();
+    let measured = stamps(&s);
+    let settled = s.settle_host_faces(vec![(twice, Ok(host_face(TWICE)))]);
+    assert_eq!(settled, [vectorcraft_text::Settled::Stale], "settled already");
+    s.poll_fonts();
+    assert_eq!(stamps(&s), measured, "nothing laid out again");
+
+    let _given = HostIndexes::give(&mut s, &[LISTED, INSTALLED]);
+    s.poll_fonts();
+    let measured = stamps(&s);
+    let settled = s.settle_host_faces(vec![(dropped, Ok(host_face(DROPPED)))]);
+    assert_eq!(settled, [vectorcraft_text::Settled::Stale], "no longer listed");
+    s.poll_fonts();
+    assert_eq!(stamps(&s), measured, "nothing laid out again");
+
+    let installed = faces_asked();
+    assert_eq!(installed.iter().map(|r| r.family.as_str()).collect::<Vec<_>>(), [INSTALLED]);
+    // Installed meanwhile, as a font file is, without telling any session.
+    assert!(FontDb::global().add_font(host_face(INSTALLED)) > 0);
+    let settled = s.settle_host_faces(installed.into_iter().map(|r| (r, Ok(host_face(INSTALLED)))).collect());
+    assert_eq!(settled, [vectorcraft_text::Settled::Added(0)], "its face is there already");
+    s.poll_fonts();
+    assert_eq!(stamps(&s), measured, "nothing laid out again");
+}
+
+/// A batch with a face added and a face refused lays type out again once: the added face's type
+/// in it, the refused face's type still in the fallback.
+#[test]
+fn a_batch_with_a_face_added_and_one_refused_lays_type_out_once() {
+    let _serial = serial();
+    const ADDED: &str = "Host Mixed Added Sans";
+    const REFUSED: &str = "Host Mixed Refused Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let added = point_type(&mut s, 40.0, ADDED);
+    let refused = point_type(&mut s, 80.0, REFUSED);
+    let fallback = (width(&text(&s, added)), width(&text(&s, refused)));
+    let _given = HostIndexes::give(&mut s, &[ADDED, REFUSED]);
+    s.poll_fonts();
+    let asked = faces_asked();
+    let measured = stamps(&s);
+    let fetched = asked.into_iter().map(|r| if r.family == ADDED { (r, Ok(host_face(ADDED))) } else { (r, Err("offline".to_string())) }).collect();
+    let settled = s.settle_host_faces(fetched);
+    assert!(matches!(settled[..], [vectorcraft_text::Settled::Added(n), vectorcraft_text::Settled::Refused(_)] if n > 0), "{settled:?}");
+    s.poll_fonts();
+    assert_eq!(stamps(&s), measured.iter().map(|was| was + 1).collect::<Vec<_>>(), "laid out once");
+    assert!(width(&text(&s, added)) > fallback.0, "in the face that arrived");
+    assert_eq!(width(&text(&s, refused)), fallback.1, "still in the fallback");
+}

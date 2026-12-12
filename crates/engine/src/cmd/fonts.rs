@@ -1,6 +1,7 @@
 //! Type → Find Font: the fonts a document uses (flagging missing ones), replacing one font with
 //! another everywhere or in the selection, and selecting the text that uses a font. Also the fonts
-//! available (the bundled and installed ones) and rescanning the installed fonts.
+//! available (the bundled and installed ones), rescanning the installed fonts, and the fonts a
+//! build's host supplies ([`Session::set_host_font_indexes`], [`Session::settle_host_faces`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -1358,6 +1359,53 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
         s.notify_text_tool("text.relayout");
     }
     Ok(json!({ "families": db.menu_family_list().len(), "faces": faces }))
+}
+
+/// Fonts a build's host supplies (storytold/craft-contrib RFC-0034): the host's font indexes and
+/// the faces it fetched of them, given to the process's font database
+/// ([`vectorcraft_text::FontDb::set_host_indexes`]). Engine API for the host that embeds the
+/// engine, and nothing else: neither is a command, so no script, plug-in, control channel or MCP
+/// server can give an index (section 7). Neither is an edit either: no undo step, nothing
+/// journaled, and a saved document stays saved (section 4). A host calls them between edits, as
+/// Refresh Font List runs: the type of every open document, in every session of the process, is
+/// laid out again in the fonts now by the next command ([`Session::execute`]) or app frame
+/// ([`Session::poll_fonts`]), once a drag, a dialog's preview or typing under way has ended.
+impl Session {
+    /// Give the host's whole set of font indexes, in place of the set it gave before: each `(id,
+    /// bytes)` an index in craft-font-index format, all or nothing
+    /// ([`vectorcraft_text::FontDb::set_host_indexes`]). Every open document's type is then laid
+    /// out again, and type set in a family the set lists asks for its face: the host takes the
+    /// faces asked for ([`vectorcraft_text::FontDb::take_face_requests`]) once the type has been
+    /// laid out, fetches them and hands them to [`Session::settle_host_faces`]. → the families the
+    /// set lists, sorted. A set refused changes nothing, and nothing is laid out again.
+    ///
+    /// Every set accepted, one the same as the last included, measures the type of every open
+    /// document again and drops the face requests not taken yet (`FontDb::set_host_indexes`):
+    /// a host gives its set when it changes. Next, it calls [`Session::poll_fonts`] (or runs a
+    /// command), and then takes the faces asked for.
+    pub fn set_host_font_indexes(&mut self, list: Vec<(String, Vec<u8>)>) -> std::result::Result<Vec<String>, vectorcraft_text::HostIndexError> {
+        let families = vectorcraft_text::FontDb::global().set_host_indexes(list)?;
+        fonts_changed();
+        Ok(families)
+    }
+
+    /// The faces the host fetched for the requests it took, each with its file's bytes or why it
+    /// couldn't fetch it, settled in order ([`vectorcraft_text::FontDb::settle`], which adds a face
+    /// only when its file passes its checks) → how each was settled, in the same order. When some
+    /// face was added, the type of every open document is laid out again once for the whole batch
+    /// (section 4); a batch that adds nothing (only failures, refusals and faces settled already)
+    /// lays out nothing.
+    pub fn settle_host_faces(
+        &mut self,
+        fetched: Vec<(vectorcraft_text::FaceRequest, std::result::Result<Vec<u8>, String>)>,
+    ) -> Vec<vectorcraft_text::Settled> {
+        let db = vectorcraft_text::FontDb::global();
+        let settled: Vec<_> = fetched.into_iter().map(|(req, bytes)| db.settle(&req, bytes)).collect();
+        if settled.iter().any(|s| matches!(s, vectorcraft_text::Settled::Added(n) if *n > 0)) {
+            fonts_changed();
+        }
+        settled
+    }
 }
 
 #[cfg(test)]
