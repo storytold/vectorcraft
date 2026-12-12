@@ -40,7 +40,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     let opts = app.session.tool_options();
     let mode = opts["mode"].as_str().unwrap_or("free").to_string();
     let constrain = opts["constrain"].as_bool().unwrap_or(false);
-    let canvas = space.view.rect;
+    let canvas = crate::canvas::clear_of_scroll_bars(app, ui, space.view.rect);
+    // A canvas this small has no room for the toolbar.
+    if !canvas.is_positive() {
+        return;
+    }
     let at = canvas.min + Vec2::splat(Env::of(ui).tokens.space.gap.section);
     let mut set: Option<(&str, Value)> = None;
     let _ = Popover::new("Free Transform", Bind::given(true))
