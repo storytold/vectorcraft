@@ -287,7 +287,7 @@ fn guide_moves(s: &Session, p: &Value, r: Rect, h: Option<&str>, v: Option<&str>
     let to = align_to(s, p);
     let move_guides = match to {
         Some("key" | "artboard") => true,
-        Some("selection") => st.selection.is_empty(),
+        None | Some("selection") => st.selection.is_empty(),
         _ => false,
     };
     if !move_guides {
