@@ -476,7 +476,7 @@ pub(super) fn word_pieces(s: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Is `c` in one of Unicode's private use areas (Unicode Standard §23.5)?
-fn private_use(c: char) -> bool {
+pub(super) fn private_use(c: char) -> bool {
     matches!(u32::from(c), 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
 }
 
