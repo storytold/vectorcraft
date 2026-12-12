@@ -1198,8 +1198,39 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke),
     };
     let colorization = brush.kind.colorization();
+    // Attribution follows only solid paints that colorization changes. Gradient and pattern
+    // paints keep their own inks, and omitted pieces are never reported by the exporter.
+    fn attribute(n: &mut Node, sources: &vectorcraft_doc::PaintSources) {
+        for item in &mut n.appearance.items {
+            if matches!(item.paint(), Paint::Solid { .. }) {
+                match item {
+                    vectorcraft_doc::AppearanceItem::Fill(f) => f.source_inks = sources.clone(),
+                    vectorcraft_doc::AppearanceItem::Stroke(s) => s.source_inks = sources.clone(),
+                }
+            }
+        }
+        if let NodeKind::Text(t) = &mut n.kind {
+            for run in &mut t.runs {
+                if matches!(run.style.fill, Paint::Solid { .. }) {
+                    run.style.fill_source_inks = sources.clone();
+                }
+                if matches!(run.style.stroke, Paint::Solid { .. }) {
+                    run.style.stroke_source_inks = sources.clone();
+                }
+            }
+        }
+        for child in n.children_mut().into_iter().flatten() {
+            attribute(Arc::make_mut(child), sources);
+        }
+    }
+    let uses_color = matches!(stroke.paint, Paint::Solid { .. })
+        && (colorization != Colorization::None || matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)));
+    let sources = vectorcraft_doc::symbol_overrides::paint_sources(&stroke.paint, &stroke.source_inks);
     for n in &mut out {
         colorize(n, colorization, &stroke.paint);
+        if uses_color {
+            attribute(n, &sources);
+        }
     }
     // One piece per copy, in the order the copies run along the path.
     if let BrushKind::Scatter(s) = &brush.kind {

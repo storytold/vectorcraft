@@ -808,6 +808,7 @@ fn filled_stroke(piece: &Node, ap: &mut Appearance) -> Option<Node> {
         return None;
     }
     let fill = vectorcraft_doc::FillLayer {
+        source_inks: st.source_inks.clone(),
         opacity: st.opacity,
         blend: st.blend,
         effects: st.effects.clone(),

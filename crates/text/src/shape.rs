@@ -1158,6 +1158,9 @@ fn source_run_at(runs: &[(Range<usize>, &CharStyle)], span: &Range<usize>, byte:
 fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
     // Exhaustive, like `shapes_alike`: compare borrowed fields without copying feature lists.
     let CharStyle {
+        // Export diagnostics do not change shaping or cluster boundaries.
+        fill_source_inks: _,
+        stroke_source_inks: _,
         font_family,
         font_style,
         file_font_id,
@@ -1294,6 +1297,9 @@ pub(crate) fn warichu_alike(a: &CharStyle, b: &CharStyle) -> bool {
 fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
     // Every field is named, so that a new attribute has to be sorted into one group or the other.
     let CharStyle {
+        // Export diagnostics do not change shaping or cluster boundaries.
+        fill_source_inks: _,
+        stroke_source_inks: _,
         font_family,
         font_style,
         file_font_id,

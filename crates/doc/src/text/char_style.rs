@@ -69,6 +69,12 @@ pub struct CharStyle {
     #[serde(default)]
     pub rotation: f64,
     pub fill: Paint,
+    /// Transient source inks of a stained character fill; never serialized.
+    #[serde(skip)]
+    pub fill_source_inks: crate::PaintSources,
+    /// Transient source inks of a stained character stroke; never serialized.
+    #[serde(skip)]
+    pub stroke_source_inks: crate::PaintSources,
     #[serde(default)]
     pub stroke: Paint,
     #[serde(default)]
@@ -657,6 +663,8 @@ pub(super) fn yes() -> bool {
 impl Default for CharStyle {
     fn default() -> Self {
         Self {
+            fill_source_inks: None,
+            stroke_source_inks: None,
             font_family: "Source Sans 3".into(),
             font_style: "Regular".into(),
             file_font_id: None,
@@ -765,6 +773,7 @@ impl CharStyle {
     /// and export.
     pub fn stroke_layer(&self) -> StrokeLayer {
         StrokeLayer {
+            source_inks: self.stroke_source_inks.clone(),
             overprint: self.overprint_stroke,
             cap: self.stroke_cap,
             join: self.stroke_join,
@@ -779,6 +788,7 @@ impl CharStyle {
     /// profiles, are dropped).
     pub fn set_stroke_layer(&mut self, st: &StrokeLayer) {
         self.stroke = st.paint.clone();
+        self.stroke_source_inks = st.source_inks.clone();
         self.stroke_width = st.width;
         self.stroke_cap = st.cap;
         self.stroke_join = st.join;
@@ -800,7 +810,7 @@ impl CharStyle {
     }
     /// The character fill as a fill layer, overprinting as the characters do.
     fn fill_layer(&self) -> FillLayer {
-        FillLayer { overprint: self.overprint_fill, ..FillLayer::new(self.fill.clone()) }
+        FillLayer { source_inks: self.fill_source_inks.clone(), overprint: self.overprint_fill, ..FillLayer::new(self.fill.clone()) }
     }
     /// The characters' paint as an object appearance (their outlines'): the fill, plus the
     /// stroke when it draws one, overprinting as the characters do.

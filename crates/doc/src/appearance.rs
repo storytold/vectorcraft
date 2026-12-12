@@ -12,8 +12,11 @@ pub use layers::{Effect, FillLayer, StrokeGradientMode, StrokeLayer, stroke_pain
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 
+/// Source inks of a transient generated paint, retained only for export diagnostics.
+pub type PaintSources = Option<std::sync::Arc<Vec<(Color, Option<String>)>>>;
+
 /// One entry of the appearance stack.
-// A stroke takes 328 bytes and a fill 104; an appearance holds a few of each.
+// Stroke layers are larger than fills; an appearance holds a few of each.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]

@@ -108,7 +108,7 @@ fn spot_gradient_stops_are_reported_in_fills_and_along_strokes() {
     let mut d = doc_with(vec![Appearance::basic(g(), Paint::None, 0.0)]);
     spot(&mut d);
     assert_eq!(converted(&d), vec![format!("{PREFIX} 1 CMYK, Lab or spot color is written as sRGB")]);
-    // Along the stroke: written as slices, whose stops carry no swatch link.
+    // Along the stroke: copied stops in the slices retain the original spot link.
     let mut a = Appearance::basic(Paint::None, g(), 10.0);
     if let AppearanceItem::Stroke(s) = &mut a.items[1] {
         s.gradient_mode = StrokeGradientMode::Along;
@@ -414,4 +414,245 @@ fn a_spot_swatch_counts_once_whatever_its_tints() {
 fn rgb_and_gray_art_gets_no_warning() {
     let d = doc_with(vec![Appearance::basic(Paint::solid(Color::rgb8(10, 20, 30)), Paint::solid(Color::gray(0.4)), 2.0)]);
     assert!(converted(&d).is_empty());
+}
+
+fn ink() -> Paint {
+    Paint::Solid { color: Color::rgb(1.0, 0.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 }
+}
+
+fn rgb_gradient() -> Paint {
+    Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Linear,
+        vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+    ))))
+}
+
+fn square(d: &mut Document, paint: Paint) -> Node {
+    Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0))
+}
+
+fn stained_symbol(d: &mut Document, name: &str, art: Node, stain: Paint, amount: f32) -> Node {
+    d.symbols.push(Symbol { dynamic: false, name: name.into(), art: std::sync::Arc::new(art) });
+    let mut inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    inst.appearance = Appearance::basic(stain, Paint::None, 0.0).into();
+    inst.appearance.fill_mut().unwrap().opacity = amount;
+    inst
+}
+
+fn insert_ink(d: &mut Document, node: Node) {
+    d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), global: true, spot: true });
+    d.insert(Some(d.layers[0].id), 0, node).unwrap();
+}
+
+fn assert_inks(d: &Document, count: usize) {
+    let warnings = converted(d);
+    if count == 0 {
+        assert!(warnings.is_empty(), "{warnings:?}");
+    } else {
+        let expected = if count == 1 {
+            format!("{PREFIX} 1 CMYK, Lab or spot color is written as sRGB")
+        } else {
+            format!("{PREFIX} {count} CMYK, Lab or spot colors are written as sRGB")
+        };
+        assert_eq!(warnings, vec![expected]);
+    }
+}
+
+#[test]
+fn baked_stains_keep_only_written_source_inks() {
+    for (amount, visible, paint, count) in
+        [(0.5, true, Paint::solid(Color::cmyk(0.8, 0.1, 0.4, 0.0)), 1), (1.0, true, ink(), 0), (0.5, false, ink(), 0), (0.5, true, rgb_gradient(), 0)]
+    {
+        let mut d = Document::new(200.0, 200.0);
+        let mut art = square(&mut d, paint);
+        art.visible = visible;
+        art.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+        let inst = stained_symbol(&mut d, "Moved", art, Paint::solid(Color::rgb8(0, 0, 255)), amount);
+        insert_ink(&mut d, inst);
+        assert_inks(&d, count);
+        // Exporting must not mutate the original document or retain attribution in a later run.
+        assert_inks(&d, count);
+    }
+}
+
+#[test]
+fn stained_fill_does_not_borrow_an_unused_brush_stroke_ink() {
+    for method in [Colorization::None, Colorization::TintsAndShades] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut art = square(&mut d, Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        let mut stroke = StrokeLayer::new(ink(), 8.0);
+        stroke.brush = Some("Tile".into());
+        art.appearance.items.push(AppearanceItem::Stroke(stroke));
+        vectorcraft_brush::store(
+            &mut d,
+            &[Brush { name: "Tile".into(), kind: BrushKind::Art(ArtBrush { colorization: method, ..ArtBrush::default() }) }],
+        );
+        let inst = stained_symbol(&mut d, "Fill and stroke", art, Paint::solid(Color::rgb8(0, 0, 255)), 0.5);
+        insert_ink(&mut d, inst);
+        assert_inks(&d, usize::from(method != Colorization::None));
+    }
+}
+
+#[test]
+fn gradient_only_or_omitted_brush_tiles_do_not_use_stroke_ink() {
+    for (paint, visible, count) in [(rgb_gradient(), true, 0), (Paint::solid(Color::BLACK), true, 1), (Paint::solid(Color::BLACK), false, 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut tile = square(&mut d, paint);
+        tile.visible = visible;
+        let mut stroke = StrokeLayer::new(ink(), 8.0);
+        stroke.brush = Some("Tile".into());
+        let mut art = square(&mut d, Paint::None);
+        art.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+        vectorcraft_brush::store(
+            &mut d,
+            &[Brush { name: "Tile".into(), kind: BrushKind::Art(ArtBrush { art: tile, colorization: Colorization::Tints, ..ArtBrush::default() }) }],
+        );
+        insert_ink(&mut d, art);
+        assert_inks(&d, count);
+    }
+}
+
+#[test]
+fn sliced_spot_stops_keep_their_source_identity() {
+    for mode in [StrokeGradientMode::Along, StrokeGradientMode::Across] {
+        for linked in [true, false] {
+            let mut middle = GradientStop::new(0.5, Color::cmyk(0.8, 0.1, 0.4, 0.0));
+            middle.swatch = linked.then(|| "Ink".into());
+            let gradient =
+                Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), middle, GradientStop::new(1.0, Color::WHITE)]);
+            let mut stroke = StrokeLayer::new(Paint::Gradient(Box::new(GradientPaint::new(gradient))), 8.0);
+            stroke.gradient_mode = mode;
+            let mut d = Document::new(200.0, 200.0);
+            let mut art = square(&mut d, Paint::None);
+            art.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+            insert_ink(&mut d, art);
+            assert_inks(&d, 1);
+        }
+    }
+}
+
+#[test]
+fn nested_stains_pass_inner_ink_to_written_leaf_paints() {
+    for (paint, visible, count) in [(Paint::solid(Color::BLACK), true, 1), (rgb_gradient(), true, 0), (Paint::solid(Color::BLACK), false, 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut leaf = square(&mut d, paint);
+        leaf.visible = visible;
+        let inner = stained_symbol(&mut d, "Inner", leaf, ink(), 1.0);
+        let outer = stained_symbol(&mut d, "Outer", inner, Paint::solid(Color::rgb8(0, 0, 255)), 0.5);
+        insert_ink(&mut d, outer);
+        assert_inks(&d, count);
+    }
+}
+
+#[test]
+fn repeated_mesh_patches_do_not_take_stains_but_solid_paths_do() {
+    for (solid, visible, count) in [(false, true, 0), (true, true, 1), (true, false, 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mesh =
+            GradientMesh::for_path(&shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), 1, 1, Color::WHITE, MeshAppearance::Flat, 0.0).unwrap();
+        let mut source = vec![std::sync::Arc::new(Node::new(d.alloc_id(), NodeKind::Mesh(mesh)))];
+        if solid {
+            let mut path = square(&mut d, Paint::solid(Color::BLACK));
+            path.visible = visible;
+            source.push(std::sync::Arc::new(path));
+        }
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(source, 3, Some(40.0))));
+        let inst = stained_symbol(&mut d, "Repeated", repeat, Paint::solid(Color::cmyk(0.8, 0.1, 0.4, 0.0)), 0.5);
+        insert_ink(&mut d, inst);
+        assert_inks(&d, count);
+    }
+}
+
+#[test]
+fn repeated_partial_stains_keep_source_inks_across_new_ids() {
+    for (amount, visible, count) in [(0.5, true, 1), (1.0, true, 0), (0.5, false, 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut path = square(&mut d, ink());
+        path.visible = visible;
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(vec![std::sync::Arc::new(path)], 3, Some(40.0))));
+        let inst = stained_symbol(&mut d, "Repeated ink", repeat, Paint::solid(Color::rgb8(0, 0, 255)), amount);
+        insert_ink(&mut d, inst);
+        assert_inks(&d, count);
+    }
+}
+
+#[test]
+fn placed_meshes_report_points_before_expansion() {
+    use vectorcraft_doc::{LinkInfo, PlacedDocument};
+    fn placed(key: &str) -> PlacedDocument {
+        PlacedDocument {
+            link: LinkInfo::new("synthetic.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        }
+    }
+    fn load(_: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+        if bytes == b"missing" {
+            return None;
+        }
+        let mut d = Document::new(100.0, 100.0);
+        let mut mesh = GradientMesh::for_path(&shapes::rectangle(Rect::new(10.0, 10.0, 80.0, 80.0)), 1, 1, Color::WHITE, MeshAppearance::Flat, 0.0)?;
+        mesh.points[0].color = Color::lab(50.0, 60.0, 40.0);
+        if bytes == b"invalid" {
+            mesh.points.pop();
+        }
+        let mut art = Node::new(d.alloc_id(), NodeKind::Mesh(mesh));
+        if bytes == b"hidden" {
+            art.visible = false;
+        }
+        if bytes == b"nested" {
+            d.images.insert("inner-mesh".into(), vectorcraft_doc::ImageBlob::new("application/json", b"valid".to_vec()));
+            art = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed("inner-mesh"))));
+        }
+        Some((d, art, Rect::new(0.0, 0.0, 100.0, 100.0)))
+    }
+    vectorcraft_doc::placed_document::set_loader(load);
+    for (bytes, count) in [("valid", 1), ("invalid", 0), ("hidden", 0), ("nested", 1), ("missing", 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let key = format!("mesh-{bytes}");
+        d.images.insert(key.clone(), vectorcraft_doc::ImageBlob::new("application/json", bytes.as_bytes().to_vec()));
+        let art = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed(&key))));
+        d.insert(Some(d.layers[0].id), 0, art).unwrap();
+        assert_inks(&d, count);
+    }
+}
+
+#[test]
+fn baked_stroke_outlines_retain_only_contributing_source_inks() {
+    for (amount, width, count) in [(0.5, 8.0, 1), (1.0, 8.0, 0), (0.5, 0.0, 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut art = square(&mut d, Paint::None);
+        art.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(ink(), width))];
+        let inst = stained_symbol(&mut d, "Outlined", art.clone(), Paint::solid(Color::rgb8(0, 0, 255)), amount);
+        let stained = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_brush::instance_art(&art, &inst));
+        let baked = vectorcraft_effects::bake_appearance(Some(&d), &stained).unwrap_or(stained);
+        insert_ink(&mut d, baked);
+        assert_inks(&d, count);
+    }
+}
+
+#[test]
+fn outlined_character_strokes_retain_source_inks_under_unequal_scaling() {
+    for (amount, weight, count) in [(0.5, 1.0, 1), (1.0, 1.0, 0), (0.5, 0.0, 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let style = CharStyle { fill: Paint::solid(Color::BLACK), stroke: ink(), stroke_width: weight, size: 24.0, ..Default::default() };
+        let mut text = TextObject::point(Point::new(10.0, 50.0), "Ink", style);
+        text.xf = Affine::scale_non_uniform(2.0, 1.0);
+        let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let inst = stained_symbol(&mut d, "Text outlines", art, Paint::solid(Color::rgb8(0, 0, 255)), amount);
+        insert_ink(&mut d, inst);
+        let out = export_full(&d, &ExportOptions { outline_text: true, ..Default::default() }, None);
+        assert!(out.svg.contains("<path"), "the characters produce outlines");
+        let warnings: Vec<_> = out.warnings.into_iter().filter(|w| w.starts_with(PREFIX)).collect();
+        if count == 0 {
+            assert!(warnings.is_empty(), "{warnings:?}");
+        } else {
+            assert_eq!(warnings, vec![format!("{PREFIX} 1 CMYK, Lab or spot color is written as sRGB")]);
+        }
+    }
 }

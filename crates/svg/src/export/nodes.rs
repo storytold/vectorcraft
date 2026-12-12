@@ -270,7 +270,7 @@ impl Writer<'_> {
                         self.line(&format!("<{tag}{geom}{a}/>"));
                     }
                 }
-                (AppearanceItem::Stroke(s), Some(StrokePlan::Brush { art, colorization, uses_stroke_color })) => {
+                (AppearanceItem::Stroke(s), Some(StrokePlan::Brush { art })) => {
                     // The brush art takes the stroke's opacity and blend mode as a group.
                     if s.opacity < 1.0 {
                         p.push(("opacity", fmt_num(s.opacity as f64, 3)));
@@ -278,30 +278,11 @@ impl Writer<'_> {
                     if s.blend != BlendMode::Normal {
                         p.push(("mix-blend-mode", blend_css(s.blend).into()));
                     }
-                    // A brush that colorizes its art with the solid stroke color can change that
-                    // color's model or drop its swatch link (other brushes leave the art's colors).
-                    if !art.is_empty()
-                        && colorization != vectorcraft_brush::Colorization::None
-                        && let Paint::Solid { color, swatch, .. } = &s.paint
-                    {
-                        self.note_color(color, swatch.as_deref());
-                    }
-                    // The pieces are new objects, so a stain on the stroke is noted for this object.
-                    if uses_stroke_color
-                        && !art.is_empty()
-                        && let Paint::Solid { color, .. } = &s.paint
-                    {
-                        self.note_stains(color);
-                    }
                     let a = self.attrs(&p);
                     self.line(&format!("<g{a}>"));
                     self.depth += 1;
-                    let stains = if !uses_stroke_color { Some(std::mem::take(&mut self.symbol_stains)) } else { None };
                     for piece in &art {
                         self.node(piece);
-                    }
-                    if let Some(stains) = stains {
-                        self.symbol_stains = stains;
                     }
                     self.depth -= 1;
                     self.line("</g>");
@@ -341,7 +322,7 @@ impl Writer<'_> {
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
                             if let Some(ws) = bp.as_ref().and_then(|bp| stroke::written_slices(bp, rule, s, outlines)) {
-                                // The slices' stops carry no swatch links.
+                                // Note original stops as well as colors derived for the slices.
                                 self.note_paint(&s.paint);
                                 p.extend(opacity);
                                 p.extend(blend);
@@ -349,6 +330,7 @@ impl Writer<'_> {
                             }
                         }
                         (WrittenShape::Fill(outlines), _) => {
+                            self.note_sources(&s.paint, &s.source_inks);
                             let paint = self.paint(&s.paint, paint_bounds(s));
                             let ds: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), self.xf)).collect();
                             let opacity = (s.opacity < 1.0).then(|| fmt_num(s.opacity as f64, 3));
@@ -397,14 +379,12 @@ impl Writer<'_> {
         self.depth += 1;
         self.line(&format!("<g clip-path=\"url(#{cid})\">"));
         self.depth += 1;
-        let stains = std::mem::take(&mut self.symbol_stains);
         for (shape, paint) in &ws.slices {
             let fill = self.paint(paint, None);
             let fill = self.attrs(&vec![("fill", fill)]);
             let d = self.path_d(&PathData::from_bezpath(shape), self.xf);
             self.line(&format!("<path d=\"{d}\"{fill}/>"));
         }
-        self.symbol_stains = stains;
         self.depth -= 1;
         self.line("</g>");
         self.depth -= 1;
@@ -428,9 +408,7 @@ impl Writer<'_> {
         let region = self.region_attrs(&[&bare, &m.art]);
         // Mask art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
-        let stains = std::mem::take(&mut self.symbol_stains);
         let art = self.detached(2, |w| w.node(&m.art));
-        self.symbol_stains = stains;
         self.knockout = knockout;
         let inv = m.invert.then(|| {
             let fid = self.fresh_id("invert");
@@ -924,12 +902,6 @@ impl Writer<'_> {
     }
 
     pub(super) fn node_body(&mut self, n: &Node) {
-        let saved = self.current_node.replace(n.id);
-        self.node_body_scoped(n);
-        self.current_node = saved;
-    }
-
-    fn node_body_scoped(&mut self, n: &Node) {
         // Hidden layers and objects are left out, unless the options keep them (hidden). Template
         // layers never print.
         if !(n.visible || self.opts.hidden_layers) {
@@ -1062,11 +1034,6 @@ impl Writer<'_> {
                 if self.symbol_nest > MAX_SYMBOL_NEST {
                     return;
                 }
-                let stains = std::mem::take(&mut self.symbol_stains);
-                if vectorcraft_brush::stain(n).is_some() {
-                    self.symbol_stains = stains.clone();
-                }
-                // Keep all exits inside the scope so the enclosing art's stains are restored.
                 'instance_art: {
                     let id = self.id_attr(n);
                     let a = self.attrs(&css::transparency(n));
@@ -1077,9 +1044,6 @@ impl Writer<'_> {
                     // it past that is left out, as the canvas leaves it out.
                     if let Some(map) = doc.symbol_slice_map(symbol, self.xf * *xf).filter(|_| !inline) {
                         let stained = vectorcraft_brush::instance_art(&sym.art, n);
-                        if let Some(stain) = super::SymbolStain::new(&sym.art, n, &stained) {
-                            self.symbol_stains.push(stain);
-                        }
                         let most = map.most_placed(&stained, doc);
                         let Some(art) = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
                             let a = map.place(&stained, doc);
@@ -1111,9 +1075,6 @@ impl Writer<'_> {
                     // An instance of its own: the (stained) art moved by the instance, its pattern
                     // paints and unlinked masks left in place as on the canvas.
                     let mut art = vectorcraft_brush::instance_art(&sym.art, n);
-                    if let Some(stain) = super::SymbolStain::new(&sym.art, n, &art) {
-                        self.symbol_stains.push(stain);
-                    }
                     let moved = self.instance_xf * *xf;
                     if moved.determinant().abs() > 1e-12 {
                         pin_to_page(&mut art, moved.inverse());
@@ -1133,7 +1094,6 @@ impl Writer<'_> {
                     self.line("</g>");
                     (self.xf, self.instance_xf) = saved;
                 }
-                self.symbol_stains = stains;
             }
             // Live blends/envelopes/meshes (and distorted images) export their evaluated
             // (expanded) form.
@@ -1144,7 +1104,6 @@ impl Writer<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
-                self.note_mesh_colors(n);
                 let mut g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 // A distorted image inside instances that scale it is cut as finely on the page as
                 // one placed directly.
@@ -1159,15 +1118,7 @@ impl Writer<'_> {
                     *only = std::sync::Arc::new(art);
                 }
                 self.share_images(&g);
-                let stains = if matches!(n.kind, NodeKind::Mesh(_) | NodeKind::PlacedDocument(_) | NodeKind::Image(_)) {
-                    Some(std::mem::take(&mut self.symbol_stains))
-                } else {
-                    None
-                };
                 self.node_body(&g);
-                if let Some(stains) = stains {
-                    self.symbol_stains = stains;
-                }
             }
         }
     }

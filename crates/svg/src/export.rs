@@ -40,6 +40,10 @@ use text::FontUse;
 const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";
 
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
+    vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native))
+}
+
+fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
@@ -154,8 +158,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         bound: HashMap::new(),
         spot_swatches: doc.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect(),
         converted_colors: HashSet::new(),
-        symbol_stains: Vec::new(),
-        current_node: None,
+        noted_sources: paint::SourceInkLists::default(),
     };
     w.assign_name_ids();
     w.assign_bound_ids();
@@ -377,87 +380,6 @@ struct Writer<'a> {
     spot_swatches: HashSet<&'a str>,
     /// The CMYK, Lab and spot colors written as sRGB, each once ([`Writer::note_color`]).
     converted_colors: HashSet<String>,
-    /// Stains affecting the art being written, with each instance's solid-fill swatch name, if any.
-    /// Noted only when a solid paint is written; art from separate definitions uses an empty list.
-    symbol_stains: Vec<SymbolStain>,
-    /// The object whose body is being written, used to attribute stained paints to their sources.
-    current_node: Option<NodeId>,
-}
-
-/// An instance's stain and the source solid paints that still contribute to its written colors.
-/// Sources belong to individual objects, so unwritten objects cannot contribute source inks
-/// through a stained color shared with written art.
-#[derive(Clone)]
-struct SymbolStain {
-    color: Color,
-    swatch: Option<String>,
-    /// Per stained object id and stained color (its `Debug` text), the distinct source colors and
-    /// source swatches of paired solid appearance paints and text run fills and strokes.
-    sources: HashMap<(NodeId, String), Vec<StainSource>>,
-}
-
-/// A source color and its swatch name, if any, that mixes into a stained color.
-type StainSource = (Color, Option<String>);
-
-impl SymbolStain {
-    /// Track `inst`'s stain, pairing its art before and after staining only when source paints
-    /// still contribute, by stained object id. `stained` is the instance art before placement
-    /// changes its geometry; painted objects retain their ids through placement.
-    fn new(art: &Node, inst: &Node, stained: &Node) -> Option<Self> {
-        let (color, amount) = vectorcraft_brush::stain(inst)?;
-        let swatch = inst.appearance.fill().and_then(|f| match &f.paint {
-            Paint::Solid { swatch, .. } => swatch.clone(),
-            _ => None,
-        });
-        let mut stain = Self { color, swatch, sources: HashMap::new() };
-        if amount < 1.0 {
-            let source = vectorcraft_doc::symbol_overrides::dynamic_art(art, inst);
-            stain.pair_sources(&source, stained);
-        }
-        Some(stain)
-    }
-
-    /// Pair corresponding solid paints by stained object id, including text run fills and
-    /// strokes, stopping at any subtree whose node kinds, appearance items, text runs or
-    /// children do not line up. Hidden appearance items, strokes with no width and character
-    /// strokes with no weight are skipped. Object visibility is handled when writing paints.
-    fn pair_sources(&mut self, source: &Node, stained: &Node) {
-        if std::mem::discriminant(&source.kind) != std::mem::discriminant(&stained.kind)
-            || source.appearance.items.len() != stained.appearance.items.len()
-            || source.children().map(Vec::len) != stained.children().map(Vec::len)
-            || source.appearance.items.iter().zip(&stained.appearance.items).any(|(a, b)| std::mem::discriminant(a) != std::mem::discriminant(b))
-        {
-            return;
-        }
-        if let (NodeKind::Text(a), NodeKind::Text(b)) = (&source.kind, &stained.kind)
-            && a.runs.len() != b.runs.len()
-        {
-            return;
-        }
-        let id = stained.id;
-        let mut pair = |source: &Paint, stained: &Paint| {
-            if let (Paint::Solid { color: source, swatch, .. }, Paint::Solid { color, .. }) = (source, stained) {
-                let sources = self.sources.entry((id, format!("{color:?}"))).or_default();
-                if !sources.iter().any(|(c, s)| c == source && s == swatch) {
-                    sources.push((*source, swatch.clone()));
-                }
-            }
-        };
-        for (a, b) in source.appearance.items.iter().zip(&stained.appearance.items).filter(|(a, _)| vectorcraft_effects::paints(a)) {
-            pair(a.paint(), b.paint());
-        }
-        if let (NodeKind::Text(a), NodeKind::Text(b)) = (&source.kind, &stained.kind) {
-            for (a, b) in a.runs.iter().zip(&b.runs) {
-                pair(&a.style.fill, &b.style.fill);
-                if a.style.has_stroke() {
-                    pair(&a.style.stroke, &b.style.stroke);
-                }
-            }
-        }
-        if let (Some(a), Some(b)) = (source.children(), stained.children()) {
-            for (a, b) in a.iter().zip(b) {
-                self.pair_sources(a, b);
-            }
-        }
-    }
+    /// Shared source lists already reported by this export, retained while temporary art is dropped.
+    noted_sources: paint::SourceInkLists,
 }

@@ -50,6 +50,7 @@ impl Writer<'_> {
         {
             self.warn("dithered gradients on characters are written without dither");
         }
+        self.note_sources(&st.fill, &st.fill_source_inks);
         let fill = self.paint(&st.fill, Some(bounds));
         p.push(("fill", fill));
         // An inside or outside stroke is drawn on the glyph outlines instead
@@ -223,9 +224,7 @@ impl Writer<'_> {
                     ));
                 }
                 if let Some(art) = g.placed_colour(Affine::IDENTITY) {
-                    let stains = std::mem::take(&mut self.symbol_stains);
                     self.node(&art);
-                    self.symbol_stains = stains;
                 }
             }
             if bp.elements().is_empty() {
