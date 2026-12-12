@@ -5,10 +5,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use super::{
-    BindingFlow, File, Hit, Rule, Target, WINDOWS_TARGET, angle_end, blank, block_close, block_tail, cfg_spans_of, cfg_value_in_build, cfgs_at,
-    closure_body_end, closure_body_start, closure_params_end, conditional_body, contains, find, guard_arg_count, ident_char, in_regions,
-    inner_binding, is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, macro_calls, matching, name_at, norm_words,
-    skip_turbofish, skip_ws, split_args, tuple_elements, unescape, value_bindings_for, words,
+    BindingFlow, File, Hit, Rule, Target, WINDOWS_TARGET, after_let, angle_end, assignment_reaches, async_move_copy_end, blank, block_close,
+    block_tail, cfg_spans_of, cfg_value_in_build, cfgs_at, closure_body_end, closure_body_start, closure_call_sites, closure_params_end,
+    conditional_body, contains, enclosing_open, exits_before, expression_call, find, guard_arg_count, ident_char, in_regions, inner_binding,
+    is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, macro_calls, matching, move_closure_copy_end, name_at,
+    norm_words, parenthesized_closure_binding_head, pattern_names, runs_with_assertion_within, skip_turbofish, skip_ws, split_args,
+    strip_closure_keywords, tuple_elements, unescape, value_bindings_for, words,
 };
 
 /// The engine's and the app's code that reads, writes and grants access to files. The
@@ -577,6 +579,53 @@ impl Source<'_> {
         self.binding_values(open, close, self.path_parameters(at, open, close))
     }
 
+    /// When a captured write takes effect outside its deferred body. Each crossed closure
+    /// needs a definite call, and the write must reach the end of that closure's body.
+    fn assignment_completion(
+        &self,
+        at: usize,
+        open: usize,
+        to: usize,
+        known: &[usize],
+        deferred: (&[(usize, usize, usize)], &[u8]),
+    ) -> Option<(usize, usize)> {
+        let m = &self.m;
+        let (closures, execution) = deferred;
+        if let Some(&(pipe, body, end)) =
+            closures.iter().filter(|&&(_, body, end)| body <= at && at < end && end < to).min_by_key(|&&(_, body, _)| body)
+        {
+            self.assignment_completion(at, body, end, known, deferred)?;
+            if m[body] == b'{' && exits_before(execution, body, at, false, false) {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&m[..pipe]);
+            let (head, asynchronous) = strip_closure_keywords(&text);
+            let literal = skip_ws(m, head.len());
+            let head = parenthesized_closure_binding_head(m, 0, body, head).unwrap_or(head);
+            let binding = head.strip_suffix('=').and_then(after_let).and_then(|binding| pattern_names(binding).last());
+            let calls = if let Some(name) = binding {
+                let bound = words(m, b"let", open, pipe).last().copied()?;
+                closure_call_sites(execution, &name, bound, end, to, asynchronous)
+                    .into_iter()
+                    .filter_map(|site| site.gates.into_iter().find(|&gate| m[gate] == b'('))
+                    .collect::<Vec<_>>()
+            } else if !asynchronous {
+                expression_call(m, literal, end + 1).map(|(_, call, _)| vec![call]).unwrap_or_default()
+            } else {
+                vec![]
+            };
+            // Execution is relative to entry into the scope containing the read. This
+            // lets an invoked write affect reads within a conditional body without escaping it.
+            let scope = enclosing_open(m, to).map_or(open, |scope| if m[scope] == b'{' { scope } else { open });
+            return calls
+                .into_iter()
+                .filter(|&call| assignment_reaches(m, call, to, known) && runs_with_assertion_within(execution, scope, to, call, &[], false))
+                .filter_map(|call| matching(m, call).filter(|&close| close < to).map(|close| (call, close + 1)))
+                .min_by_key(|&(_, completion)| completion);
+        }
+        assignment_reaches(m, at, to, known).then_some((at, at))
+    }
+
     /// Extend parameter values with active declarations and assignments in the body.
     fn binding_values(&self, open: usize, close: usize, mut out: Vec<Local>) -> Vec<Local> {
         let m = &self.m;
@@ -598,14 +647,64 @@ impl Source<'_> {
             .collect();
         let known: Vec<_> = self.branches.iter().filter(|branch| branch.taken).map(|branch| branch.body).chain(cfg_blocks.iter().copied()).collect();
         let flow = BindingFlow { active: &active, known: &known };
-        let mut bindings: Vec<_> = value_bindings_for(m, open, close, close, &flow).into_iter().map(|binding| (binding, close)).collect();
-        for &branch in known.iter().filter(|&&branch| open < branch && branch < close) {
+        let closures = closure_spans(&m[..close], open + 1);
+        // Optional or disabled calls cannot establish a definite captured write.
+        let mut execution = m.clone();
+        for &(from, to) in &self.excluded {
+            blank(&mut execution, from, to + 1);
+        }
+        for cfg in self.cfgs.iter().filter(|cfg| cfg_value_in_build(&cfg.pred, &self.target, self.test_build) != Some(true)) {
+            blank(&mut execution, cfg.span.0, cfg.span.1 + 1);
+        }
+        // Collect inside deferred scopes too: their writes can become visible both locally
+        // and at a later invocation, even when the function-wide execution scan omits them.
+        // Build-specific branches already proven to run must not look optional to the
+        // generic execution checker. Preserve their operands and brace positions.
+        for branch in self.branches.iter().filter(|branch| branch.taken) {
+            for &(from, _) in &branch.gates {
+                if m[from..].starts_with(b"if") {
+                    blank(&mut execution, from, from + 2);
+                }
+                let before = m[..from].trim_ascii_end();
+                if before.ends_with(b"else") {
+                    blank(&mut execution, before.len() - 4, before.len());
+                }
+            }
+            let before = m[..branch.body].trim_ascii_end();
+            if before.ends_with(b"else") {
+                blank(&mut execution, before.len() - 4, before.len());
+            }
+        }
+        let mut candidates = value_bindings_for(m, open, close, close, &flow);
+        let mut scopes = vec![close];
+        for branch in (open + 1..close).filter(|&at| m[at] == b'{') {
             let Some(branch_close) = matching(m, branch) else { continue };
-            // A capture write that cannot leave a closure still affects reads in its branch.
-            for binding in value_bindings_for(m, open, close, branch_close, &flow) {
-                let ((at, ..), decl) = &binding;
-                if branch < *at && at != decl && !bindings.iter().any(|(((other, ..), _), _)| other == at) {
-                    bindings.push((binding, branch_close));
+            scopes.push(branch_close);
+            candidates.extend(value_bindings_for(m, open, branch_close, branch_close, &flow).into_iter().filter(|((at, ..), decl, _)| at != decl));
+        }
+        candidates.sort_by_key(|((at, ..), _, _)| *at);
+        candidates.dedup_by_key(|((at, ..), _, _)| *at);
+        scopes.sort_unstable_by(|a, b| b.cmp(a));
+        let mut bindings = vec![];
+        for binding in candidates {
+            let ((at, ref names, _, end), decl, _) = binding;
+            if at == decl {
+                bindings.push((binding, close, (end, end)));
+                continue;
+            }
+            for &scope in &scopes {
+                if scope <= at
+                    || names.iter().any(|(name, _)| {
+                        move_closure_copy_end(m, decl, close, at, name).is_some_and(|until| until < scope)
+                            || async_move_copy_end(m, decl, at, name).is_some_and(|until| until < scope)
+                    })
+                {
+                    continue;
+                }
+                let Some((call, completion)) = self.assignment_completion(at, open, scope, &known, (&closures, &execution)) else { continue };
+                let completion = completion.max(end);
+                if !bindings.iter().any(|(((other, ..), _, _), _, other_completion)| *other == at && other_completion.1 == completion) {
+                    bindings.push((binding.clone(), scope, (call, completion)));
                 }
             }
         }
@@ -615,13 +714,16 @@ impl Source<'_> {
         let all_flow = BindingFlow { active: &|_| true, known: &all_branches };
         let dependencies = value_bindings_for(m, open, close, close, &all_flow)
             .into_iter()
-            .filter(|((at, ..), decl)| at != decl && !active(*at))
-            .filter(|((at, ..), _)| !bindings.iter().any(|(((other, ..), _), _)| at == other))
-            .map(|binding| (binding, close));
+            .filter(|((at, ..), decl, _)| at != decl && !active(*at))
+            .filter(|((at, ..), _, _)| !bindings.iter().any(|(((other, ..), _, _), _, _)| at == other))
+            .map(|binding| {
+                let completion = (binding.0.3, binding.0.3);
+                (binding, close, completion)
+            });
         let dependencies: Vec<_> = dependencies.collect();
         bindings.extend(dependencies);
-        bindings.sort_by_key(|(((.., end), _), _)| *end);
-        for (((at, names, from, end), decl), scope) in bindings {
+        bindings.sort_by_key(|(_, _, completion)| completion.1);
+        for (((at, names, from, end), decl, _), scope, completion) in bindings {
             let scope_end = (open + block_close(body, decl - open)).min(scope);
             let tuple = if names.iter().any(|(_, pos)| pos.is_some()) { tuple_elements(m, from, end) } else { vec![] };
             for (name, pos) in names {
@@ -646,8 +748,24 @@ impl Source<'_> {
                     value.bound.push((at, end));
                 }
                 value.bound.extend(self.branch_gates(at));
+                if end < completion.0 {
+                    value.bound.push((completion.0, completion.1 - 1));
+                    value.bound.extend(self.branch_gates(completion.0));
+                    // Nested calls inside an outer callback also contribute to the write.
+                    for &(_, body, until) in &closures {
+                        if body <= at
+                            && at < until
+                            && until < completion.0
+                            && let Some((call, end)) = self.assignment_completion(at, body, until, &known, (&closures, &execution))
+                            && at < call
+                        {
+                            value.bound.push((call, end - 1));
+                            value.bound.extend(self.branch_gates(call));
+                        }
+                    }
+                }
                 let to = if active(at) { scope_end } else { previous.map_or(scope_end, |l| l.to.min(scope)) };
-                out.push(Local { name, body: (open, close), from: end, to, value });
+                out.push(Local { name, body: (open, close), from: completion.1, to, value });
             }
         }
         out
@@ -890,7 +1008,11 @@ impl Source<'_> {
 }
 
 /// The bodies of the closures in `m` from `from`.
-fn closure_bodies(m: &[u8], mut from: usize) -> Vec<(usize, usize)> {
+fn closure_bodies(m: &[u8], from: usize) -> Vec<(usize, usize)> {
+    closure_spans(m, from).into_iter().map(|(_, body, close)| (body, close)).collect()
+}
+
+fn closure_spans(m: &[u8], mut from: usize) -> Vec<(usize, usize, usize)> {
     let mut out = vec![];
     while let Some(pipe) = find(m, b"|", from) {
         from = pipe + 1;
@@ -902,7 +1024,7 @@ fn closure_bodies(m: &[u8], mut from: usize) -> Vec<(usize, usize)> {
         from = end + 1;
         let body = closure_body_start(m, end, m.len());
         let close = if m.get(body) == Some(&b'{') { matching(m, body) } else { closure_body_end(m, pipe, m.len()) };
-        out.extend(close.map(|close| (body, close)));
+        out.extend(close.map(|close| (pipe, body, close)));
     }
     out
 }
@@ -1848,6 +1970,149 @@ p.to_string_lossy();
             "if cfg!(windows) && ready() { p = dir.canonicalize().unwrap(); }",
         ] {
             assert_eq!(in_test(&format!(r#"let mut p = PathBuf::from("relative"); {branch} p.to_string_lossy();"#)), []);
+        }
+    }
+
+    #[test]
+    fn review_conditional_path_writes_stay_in_their_scope() {
+        for (prefix, suffix) in [
+            ("if ready() {", "}"),
+            ("if ready() {} else {", "}"),
+            ("if ready() { if again() {", "} }"),
+            ("for _ in items {", "}"),
+            ("while ready() {", "}"),
+            ("match choice { Some(_) => {", "}, _ => {} }"),
+            ("let clear = || {", "};"),
+        ] {
+            for (initial, assigned, inside, outside) in [
+                (r#"dir.canonicalize().unwrap()"#, r#"PathBuf::from("relative")"#, false, true),
+                (r#"PathBuf::from("relative")"#, r#"dir.canonicalize().unwrap()"#, true, false),
+            ] {
+                let src = format!("let mut p = {initial}; {prefix} p = {assigned}; p.to_string_lossy(); {suffix}");
+                assert_eq!(!in_test(&src).is_empty(), inside, "inside: {src}");
+                let src = format!("let mut p = {initial}; {prefix} p = {assigned}; {suffix} p.to_string_lossy();");
+                assert_eq!(!in_test(&src).is_empty(), outside, "outside: {src}");
+            }
+        }
+    }
+
+    #[test]
+    fn review_invoked_closures_propagate_captured_path_writes() {
+        for (head, tail) in [
+            ("let mut set = || {", "}; set();"),
+            ("let mut set = |_: ()| {", "}; set(());"),
+            ("let mut set = || {", "}; (&mut (set))();"),
+            ("let mut set = || {", "}; (&mut(set))();"),
+            ("let mut set = || {", "}; if cfg!(windows) { set(); }"),
+            ("let mut set = || {", "}; if cfg!(unix) {} else { set(); }"),
+            ("let mut set = async || {", "}; set().await;"),
+            ("(|| {", "})();"),
+            ("let mut set = || if cfg!(windows) {", "}; set();"),
+            ("let mut set = || { let mut inner = || {", "}; inner(); }; set();"),
+        ] {
+            for (initial, assigned, expected) in [
+                (r#"PathBuf::from("relative")"#, "dir.canonicalize().unwrap()", true),
+                ("dir.canonicalize().unwrap()", r#"PathBuf::from("relative")"#, false),
+            ] {
+                let src = format!("let mut p = {initial}; {head} p = {assigned}; {tail} p.to_string_lossy();");
+                assert_eq!(!in_test(&src).is_empty(), expected, "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn review_path_calls_inside_conditional_scopes_stay_local() {
+        for (prefix, suffix) in [("if ready() {", "}"), ("for _ in items {", "}"), ("match choice { Some(_) => {", "}, _ => {} }")] {
+            let src = format!(
+                r#"let mut p = PathBuf::from("relative"); let mut set = || {{ p = dir.canonicalize().unwrap(); }};
+{prefix} set(); p.to_string_lossy(); {suffix}
+p.to_string_lossy();"#
+            );
+            assert_eq!(in_test(&src), [(4, "verbatim-path")], "{src}");
+        }
+    }
+
+    #[test]
+    fn review_captured_path_writes_require_a_prior_definite_call() {
+        for (body, call) in [
+            ("p = dir.canonicalize().unwrap();", ""),
+            ("p = dir.canonicalize().unwrap();", "if ready() { set(); }"),
+            ("p = dir.canonicalize().unwrap();", "if false { set(); }"),
+            ("p = dir.canonicalize().unwrap();", "#[cfg(unix)] set();"),
+            ("if ready() { p = dir.canonicalize().unwrap(); }", "set();"),
+            ("return; p = dir.canonicalize().unwrap();", "set();"),
+            ("if ready() { return; } p = dir.canonicalize().unwrap();", "set();"),
+            ("p = dir.canonicalize().unwrap();", "#[cfg(unix)] set(); unrelated();"),
+            ("p = dir.canonicalize().unwrap();", "let set = || {}; set();"),
+            ("p = dir.canonicalize().unwrap();", "other.set();"),
+            ("p = dir.canonicalize().unwrap();", "accept(set); unrelated();"),
+            ("p = dir.canonicalize().unwrap();", "other_mut(set); unrelated();"),
+            ("p = dir.canonicalize().unwrap();", "#[cfg(feature = \"optional\")] set(); unrelated();"),
+        ] {
+            let src = format!(r#"let mut p = PathBuf::from("relative"); let mut set = || {{ {body} }}; {call} p.to_string_lossy();"#);
+            assert_eq!(in_test(&src), [], "{src}");
+        }
+        for initial in [r#"PathBuf::from("relative")"#, "dir.canonicalize().unwrap()"] {
+            let src = format!(
+                r#"let mut p = {initial}; let mut set = || {{ p = dir.canonicalize().unwrap(); }};
+p.to_string_lossy();
+set();
+p.to_string_lossy();"#
+            );
+            let expected = if initial.starts_with("dir") { vec![(4, "verbatim-path"), (6, "verbatim-path")] } else { vec![(6, "verbatim-path")] };
+            assert_eq!(in_test(&src), expected, "{src}");
+        }
+        assert_eq!(
+            in_test(
+                r#"let mut p = dir.canonicalize().unwrap(); let mut set = || { p = PathBuf::from("relative"); };
+p.to_string_lossy();
+set();
+p.to_string_lossy();"#
+            ),
+            [(4, "verbatim-path")]
+        );
+        assert_eq!(
+            in_test(
+                r#"let mut p = PathBuf::from("relative"); let mut set = async || { p = dir.canonicalize().unwrap(); }; set(); p.to_string_lossy();"#
+            ),
+            []
+        );
+        assert_eq!(
+            in_test(
+                r#"let mut p = PathBuf::from("relative"); let mut set = move || { p = dir.canonicalize().unwrap(); }; set(); p.to_string_lossy();"#
+            ),
+            []
+        );
+        assert_eq!(
+            in_test(
+                r#"let mut p = PathBuf::from("relative"); let mut set = || { p = dir.canonicalize().unwrap(); }; set(); p = PathBuf::from("relative"); p.to_string_lossy();"#
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn review_captured_path_invocations_contribute_changed_lines() {
+        let src = concat!(
+            "#[test] fn t() {\n",
+            "let mut p = PathBuf::from(\"relative\");\n",
+            "let mut set = || { p = dir.canonicalize().unwrap(); };\n",
+            "unrelated();\n",
+            "set();\n",
+            "p.to_string_lossy();\n}\n",
+        );
+        let found = lint_file("crates/x/src/tests.rs", src, &Ctx::default());
+        let hit = found.iter().find(|h| h.rule == Rule::VerbatimPath).unwrap();
+        assert!(touches(hit, Some(&[5].into_iter().collect())));
+        assert!(!touches(hit, Some(&[4].into_iter().collect())));
+        let nested = "#[test] fn t() {\nlet mut p = PathBuf::from(\"relative\");\nlet mut set = || {\nlet mut inner = || { p = dir.canonicalize().unwrap(); };\nunrelated();\ninner();\n};\nunrelated();\nset();\np.to_string_lossy();\n}";
+        let found = lint_file("crates/x/src/tests.rs", nested, &Ctx::default());
+        let hit = found.iter().find(|h| h.rule == Rule::VerbatimPath).unwrap();
+        for line in [6, 9] {
+            assert!(touches(hit, Some(&[line].into_iter().collect())));
+        }
+        for line in [5, 8] {
+            assert!(!touches(hit, Some(&[line].into_iter().collect())));
         }
     }
 

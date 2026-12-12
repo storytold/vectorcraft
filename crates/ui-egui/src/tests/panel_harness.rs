@@ -504,6 +504,11 @@ impl Panel {
         self.texts().into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).collect()
     }
 
+    /// The bounds, clip rectangle and elision state of each run matching the full source `text` in the latest frame.
+    pub(crate) fn painted_runs(&self, text: &str) -> Vec<(Rect, Rect, bool)> {
+        self.fixture.texts().iter().filter(|t| t.text == text).map(|t| (t.rect, t.clip, t.elided)).collect()
+    }
+
     /// The full texts of the runs the latest frame painted cut, with an ellipsis.
     pub(crate) fn cut_texts(&self) -> Vec<String> {
         self.fixture.texts().iter().filter(|t| t.elided).map(|t| t.text.clone()).collect()
