@@ -361,8 +361,8 @@ pub(crate) struct EffectGalleryDialog {
     held: HeldAnswer<Value>,
     /// A Browse press waiting for the app's file dialog, with the layer it belongs to.
     asked: Option<LayerId>,
-    /// The canvas the gallery previews on (from [`preview_canvas`]): the modal layer leaves it undimmed, and the
-    /// wheel still moves its view.
+    /// The canvas the gallery previews on (from [`preview_canvas`]): the wheel still moves its view under the modal
+    /// layer.
     canvas: Option<egui::Id>,
 }
 

@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
+            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
             has_doc,
             create_in_path
         ),
@@ -1850,11 +1850,11 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(v) => Some(finite_numbers::<2>(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be a point: [x, y]"))?),
     };
-    let start = match at {
-        Some(at) if on_path => craft_geom::ArcPath::new(path).fraction_at(at).unwrap_or(0.0),
-        _ => 0.0,
-    };
-    let kind = if on_path { TextKind::OnPath { path: path.clone(), start, end: None } } else { TextKind::Area { frame: path.clone() } };
+    let flip = switch_or(p, "flip", false, C)?;
+    if flip && !on_path {
+        return Err(bad(C, "`flip` is for type along a path: it needs `mode` onPath"));
+    }
+    let kind = if on_path { TextKind::OnPath { path: path.clone(), start: 0.0, end: None } } else { TextKind::Area { frame: path.clone() } };
     let mut t = TextObject {
         vertical: switch_or(p, "vertical", false, C)?,
         kind,
@@ -1882,6 +1882,13 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         cached_baselines: Vec::new(),
         cached_ink: None,
     };
+    // The type starts at the point of the path nearest `at` as the path runs, flipped or not.
+    if flip {
+        t.flip_on_path();
+    }
+    if let (Some(at), TextKind::OnPath { path, start, .. }) = (at, &mut t.kind) {
+        *start = craft_geom::ArcPath::new(path).fraction_at(at).unwrap_or(0.0);
+    }
     super::create::new_type_alignment(s, p, C, &mut t)?;
     if !on_path {
         super::create::new_area_fit(s, p, C, &mut t)?;

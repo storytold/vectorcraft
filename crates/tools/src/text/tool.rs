@@ -1,8 +1,8 @@
 use super::plain::{char_range_to_bytes, plain_ceil_boundary, plain_chars_after, plain_chars_before, plain_floor_boundary, plain_len};
 use super::ports::{ported, ports, ports_shown};
 use super::{
-    Action, BezPath, Cursor, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit, Range, Rect, Shape, SurroundingUnit, TextKind,
-    TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeTool, Value, edit, json,
+    Action, BezPath, Cursor, HoverTarget, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit, Range, Rect, Shape,
+    SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeTool, Value, edit, json,
 };
 
 /// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`].
@@ -715,9 +715,7 @@ impl Tool for TypeTool {
             (Some(_), Some(held)) => held,
             _ => self.acting(m),
         };
-        // While type is being edited a click on a path only ends the editing.
-        let in_path = if self.editing.is_some() { None } else { Self::in_path(cx, p, mode) };
-        match (in_path, vertical) {
+        match (self.click_path(cx, p, mode), vertical) {
             (Some((_, false)), false) => Cursor::TypeArea,
             (Some((_, false)), true) => Cursor::TypeAreaVertical,
             (Some((_, true)), false) => Cursor::TypeOnPath,
@@ -725,5 +723,12 @@ impl Tool for TypeTool {
             (None, false) => Cursor::Text,
             (None, true) => Cursor::TypeVertical,
         }
+    }
+    /// The path a click there would set type in or along, with an arrow to the side the type takes
+    /// when it goes along the path ([`PathSide::arrow`]).
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
+        let (id, on_path) = self.click_path(cx, p, self.acting(mods).0)?;
+        let arrow = if on_path { Self::side_of(cx, id, p).map(|s| s.arrow(cx.zoom)) } else { None };
+        Some(HoverTarget { id, arrow })
     }
 }

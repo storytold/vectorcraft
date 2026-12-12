@@ -1096,6 +1096,100 @@ fn the_type_tool_makes_type_in_or_along_a_clicked_path() {
     assert_eq!(tool.editing, Some(tid));
 }
 
+/// What hovering `at` with `mods` held shows: the path the click would use, and the tip of the arrow
+/// to the side type along it takes.
+fn hover(tool: &TypeTool, c: &ToolContext, at: (f64, f64), mods: Mods) -> Option<(NodeId, Option<Point>)> {
+    let target = tool.hover_object(c, Point::new(at.0, at.1), mods)?;
+    // The arrow's shaft comes first: from the path to the tip.
+    let tip = target.arrow.map(|a| match a.elements() {
+        [_, craft_geom::PathEl::LineTo(tip), ..] => *tip,
+        e => panic!("no shaft: {e:?}"),
+    });
+    Some((target.id, tip))
+}
+
+/// While the pointer hovers where a click sets type in or along a path, the tool names that path,
+/// selected or not, with an arrow to the pointer's side when the type goes along it. The path is the
+/// one the click then uses and the arrow's side the one it takes. Over empty canvas, inside a shape,
+/// over type and while type is being edited there is none.
+#[test]
+fn hovering_names_the_path_the_click_uses_and_the_side_the_type_takes() {
+    let (mut d, rect, line) = doc_with_rect_and_line();
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    // The line runs to the right, so its left is above it: there the click does not flip the type.
+    for (id, at, mods, path, above) in [
+        ("type", (250.0, 398.0), Mods::default(), line, Some(true)),
+        ("type", (250.0, 402.0), Mods::default(), line, Some(false)),
+        ("type", (250.0, 400.0), Mods::default(), line, Some(true)),
+        ("verticalType", (250.0, 402.0), Mods::default(), line, Some(false)),
+        ("areaType", (250.0, 402.0), ALT, line, Some(false)),
+        ("type", (100.0, 150.0), Mods::default(), rect, None),
+        ("typeOnPath", (100.0, 150.0), ALT, rect, None),
+    ] {
+        let mut tool = TypeTool::new(id);
+        let (hovered, tip) = hover(&tool, &c, at, mods).unwrap_or_else(|| panic!("{id} {at:?}"));
+        assert_eq!((hovered, tip.map(|t| t.y < 400.0)), (path, above), "{id} {at:?}");
+        let acts = gesture(&mut tool, &c, at, None, mods, Mods::default());
+        let (_, params) = made(&acts).unwrap_or_else(|| panic!("{acts:?}"));
+        assert_eq!((&params["path"], params["flip"].as_bool()), (&json!(path.0), above.map(|a| !a)), "{id} {at:?}");
+    }
+    for (id, at) in [("type", (450.0, 450.0)), ("typeOnPath", (150.0, 150.0)), ("areaType", (250.0, 400.0))] {
+        assert_eq!(hover(&TypeTool::new(id), &c, at, Mods::default()), None, "{id} {at:?}");
+    }
+    // Large type over the rectangle's left side, well above its baseline: a click on the characters edits them also
+    // with Type Object Selection by Path Only on.
+    let l = d.layers[0].id;
+    let tid = d.alloc_id();
+    let t = TextObject::point(Point::new(70.0, 175.0), "MMM", CharStyle { size: 60.0, ..Default::default() });
+    d.insert(Some(l), 2, Node::new(tid, NodeKind::Text(Box::new(t)))).unwrap();
+    let mut c = cx(&d, &sel, &p);
+    c.type_path_only = true;
+    let mut tool = TypeTool::new("type");
+    assert_eq!(hover(&tool, &c, (100.0, 150.0), Mods::default()), None, "the click edits the type over the outline");
+    assert_eq!(tool.cursor(&c, Point::new(100.0, 150.0), Mods::default()), Cursor::Text);
+    assert!(made(&gesture(&mut TypeTool::new("type"), &c, (100.0, 150.0), None, Mods::default(), Mods::default())).is_none());
+    assert!(hover(&tool, &c, (250.0, 400.0), Mods::default()).is_some());
+    tool.start_editing(tid, 0);
+    assert_eq!(hover(&tool, &c, (250.0, 400.0), Mods::default()), None, "the click only ends the editing");
+}
+
+/// The arrow keeps its size on screen at any zoom, and points away from the corner of a path, between
+/// the directions its two segments give.
+#[test]
+fn the_side_arrow_keeps_its_screen_size_and_splits_a_corner() {
+    let corner = craft_geom::PathData::from_bezpath(&BezPath::from_svg("M0 100 L100 100 L100 200").unwrap());
+    let outside = PathSide::of(&corner, Point::new(103.0, 97.0)).unwrap();
+    let inside = PathSide::of(&corner, Point::new(97.0, 110.0)).unwrap();
+    assert!(!outside.flip && inside.flip);
+    let shaft = |zoom: f64| {
+        let b = outside.arrow(zoom).bounding_box();
+        assert!(b.x1 > 100.0 && b.y0 < 100.0, "away from the corner: {b:?}");
+        assert!(((b.x1 - 100.0) - (100.0 - b.y0)).abs() < 1e-6, "between the two segments: {b:?}");
+        (b.x1 - 100.0) * zoom
+    };
+    assert!((shaft(1.0) - shaft(8.0)).abs() < 1e-6);
+}
+
+/// Which side of a sharp point the pointer is on does not depend on which of its two segments the
+/// nearest point is found on, also at the seam of a closed path and past an anchor doubled up on the
+/// point.
+#[test]
+fn the_side_at_a_sharp_point_is_the_outside() {
+    // A thin spike to the right, drawn clockwise: outside is the left of its direction.
+    for d in ["M0 0 L100 10 L0 20 Z", "M100 10 L0 20 L0 0 Z", "M0 0 L100 10 L100 10 L0 20 Z"] {
+        let spike = craft_geom::PathData::from_bezpath(&BezPath::from_svg(d).unwrap());
+        for p in [(103.0, 9.0), (103.0, 10.0), (103.0, 11.0)] {
+            assert!(!PathSide::of(&spike, p.into()).unwrap().flip, "{d} {p:?}");
+        }
+        assert!(PathSide::of(&spike, Point::new(50.0, 10.0)).unwrap().flip, "{d}: inside");
+    }
+    let point = craft_geom::PathData::from_bezpath(&BezPath::from_svg("M5 5 L5 5").unwrap());
+    assert!(PathSide::of(&point, Point::new(6.0, 5.0)).is_none(), "a path with no length has no sides");
+    let after_a_point = craft_geom::PathData::from_bezpath(&BezPath::from_svg("M100 100 L100 100 M100 100 L500 100").unwrap());
+    assert!(PathSide::of(&after_a_point, Point::new(99.0, 102.0)).unwrap().flip, "below the line, past the piece with no length");
+}
+
 /// A guide is no path to set type in or along while guides are hidden or locked: the click makes
 /// point type, as it does on the selection tools' terms.
 #[test]

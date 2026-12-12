@@ -2686,6 +2686,31 @@ fn confined_clipboard_svg_refuses_a_linked_image_file_outside_the_read_roots() {
     assert!(svg.contains(&format!("xlink:href=\"{photo}\"")), "{svg}");
 }
 
+/// A script's Copy, run in the read roots `script.run` came in, decides then whether the clipboard's
+/// SVG names a linked image's file outside them: the report says so with `copySvgRefused`, for the
+/// desktop app to leave the SVG out after the run, when the roots are no longer in force. A run
+/// without roots copies the SVG as it is.
+#[test]
+fn a_scripts_copy_reports_an_svg_that_names_a_file_outside_the_runs_read_roots() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let away = Folder::new("script-copy-away");
+    let home = Folder::new("script-copy-home");
+    let photo = away.file("photo.png");
+    write(&photo, &png(60, 30, RED));
+    let mut s = session();
+    let a = place(&mut s, &photo);
+    without_pixels(&mut s, a);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    let copy = json!({"source": "vc.run('edit.copy', {});", "name": "t.js"});
+    let r = confine(roots.as_ref(), || s.execute("script.run", &copy)).unwrap();
+    assert_eq!((&r["copied"], &r["copySvgRefused"]), (&json!(true), &json!(true)), "{r}");
+    assert!(!s.clipboard_svg_refused(), "outside the roots the SVG would name the file");
+    let r = s.execute("script.run", &copy).unwrap();
+    assert_eq!((&r["copied"], &r["copySvgRefused"]), (&json!(true), &Value::Null), "{r}");
+}
+
 /// `clipboard.flavours` and the session's flavors leave out the SVG, and its markup as text, that
 /// `clipboard.exportSvg` withholds from a confined caller; the PDF and the PNG are still listed. The SVG is listed
 /// while its image's pixels are held, and for a caller with no read roots.
