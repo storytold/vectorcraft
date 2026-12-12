@@ -170,40 +170,33 @@ impl Unsaved {
     }
 }
 
-/// The keys, at any depth of the saved settings, that hold what the app records as the user works (recent
-/// files, documents, fonts, glyphs, commands and tools, tutorial progress) rather than settings the user chose.
-const RECORDED_KEYS: [&str; 12] = [
-    "recent_files",
-    "recentNewDocs",
-    "last_folders",
-    "recent_fonts",
-    "recent",
-    "recent_commands",
-    "command_uses",
-    "learn_progress",
-    "group_tool",
-    "tools_last_used",
-    "toolsLastUsed",
-    "last_used",
-];
-
-/// `settings` as they are saved, without the [`RECORDED_KEYS`].
+/// The saved settings without histories recorded while working. Clear fields by their schema
+/// locations so user-named workspace records and arbitrary command parameters remain intact.
 fn chosen_settings(settings: &AppSettings) -> Option<serde_json::Value> {
-    let mut value = serde_json::to_value(settings).ok()?;
-    remove_recorded(&mut value);
-    Some(value)
-}
-
-/// Removes the [`RECORDED_KEYS`] inside `value`.
-fn remove_recorded(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(map) => {
-            map.retain(|key, _| !RECORDED_KEYS.contains(&key.as_str()));
-            map.values_mut().for_each(remove_recorded);
-        }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(remove_recorded),
-        _ => {}
+    let mut settings = settings.clone();
+    let ui = &mut settings.ui;
+    ui.recent_files.clear();
+    ui.last_folders.clear();
+    ui.recent_fonts.clear();
+    ui.recent_commands.clear();
+    ui.command_uses = Default::default();
+    ui.learn_progress = Default::default();
+    ui.group_tool.clear();
+    ui.tools_last_used = Default::default();
+    ui.glyphs_panel.recent.clear();
+    if let Some(prefs) = ui.engine_prefs.as_object_mut() {
+        prefs.remove("recentNewDocs");
     }
+    for toolbar in &mut ui.custom_toolbars {
+        toolbar.last_used = Default::default();
+    }
+    for record in ui.workspaces.records.values_mut().chain(ui.workspaces.edited.values_mut()) {
+        record.tools_last_used = Default::default();
+        for toolbar in &mut record.toolbars {
+            toolbar.last_used = Default::default();
+        }
+    }
+    serde_json::to_value(settings).ok()
 }
 
 /// How often [`save_tick`] samples the UI state for changes.
@@ -214,7 +207,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(2);
 /// the dialog, #4625), then let the store write what it holds. The store decides when to write and
 /// merges another window's changes; a sample equal to what it holds saves nothing. A file that does
 /// not take the changes is reported in the status bar ([`Unsaved`]). Returns when the next frame is
-/// due: `now` to draw that report, later to write what waits in the store.
+/// due: `now` to draw that report, later to sample preferences or write what waits in the store.
 pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved, now: Instant) -> Option<Instant> {
     let confirmed = app.take_prefs_changed();
     // The app puts what it loaded in order, so the first sample is not compared with the file.
@@ -240,7 +233,8 @@ pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSett
         }
         SaveStatus::Idle | SaveStatus::Pending => unsaved.show(app, changed),
     };
-    if redraw { Some(now) } else { tick.next_deadline }
+    let sample_due = unsaved.sampled.unwrap_or(now) + SAVE_EVERY;
+    if redraw { Some(now) } else { Some(tick.next_deadline.map_or(sample_due, |due| due.min(sample_due))) }
 }
 
 /// On exit: save the app's last state, with what changed since the last sample.
@@ -286,6 +280,24 @@ mod tests {
             for name in names {
                 self.app.ui.actions.new_set(name).unwrap();
             }
+        }
+    }
+
+    /// A sampling clock that moves only when the test advances it. Its origin is also late enough
+    /// for tests to seed a store write without relying on how long fixture setup takes.
+    struct SampleClock(Instant);
+
+    impl SampleClock {
+        fn new() -> Self {
+            Self(Instant::now() + Duration::from_secs(3600))
+        }
+
+        fn now(&self) -> Instant {
+            self.0
+        }
+
+        fn advance(&mut self, by: Duration) {
+            self.0 += by;
         }
     }
 
@@ -391,6 +403,115 @@ mod tests {
         assert_eq!(app.ui.status, notice);
     }
 
+    /// Overwriting a named workspace changes a preference even when its name matches a history field.
+    #[test]
+    fn user_named_workspace_settings_are_not_filtered_out() {
+        let dir = temp();
+        std::fs::write(dir.path().join("config.toml"), "schema_version = 999\n").unwrap();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut now = Instant::now();
+        for name in [
+            "recent_files",
+            "recentNewDocs",
+            "last_folders",
+            "recent_fonts",
+            "recent",
+            "recent_commands",
+            "command_uses",
+            "learn_progress",
+            "group_tool",
+            "tools_last_used",
+            "toolsLastUsed",
+            "last_used",
+            "mine",
+        ] {
+            vectorcraft_ui_egui::workspaces::save_as(&mut app.ui, name).unwrap();
+            app.ui.help_bar = !app.ui.help_bar;
+            now += SAVE_EVERY;
+            save_tick(&mut app, &store, &mut unsaved, now);
+            app.ui.status = "Opened".into();
+            vectorcraft_ui_egui::workspaces::save_as(&mut app.ui, name).unwrap();
+            now += SAVE_EVERY;
+            save_tick(&mut app, &store, &mut unsaved, now);
+            assert!(app.ui.status.contains("not saved"), "{name}: {}", app.ui.status);
+            app.ui.status = "Opened".into();
+            now += SAVE_EVERY;
+            save_tick(&mut app, &store, &mut unsaved, now);
+            assert_eq!(app.ui.status, "Opened", "unchanged workspace {name}");
+        }
+    }
+
+    /// History field names inside tool settings remain preferences; histories at schema paths do not.
+    #[test]
+    fn history_names_inside_tool_settings_are_preserved() {
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut before = from_app(&app);
+        before.ui.engine_prefs["toolSettings"] = serde_json::json!({"pen": {"last_used": true}});
+        let mut after = before.clone();
+        after.ui.engine_prefs["toolSettings"]["pen"]["last_used"] = serde_json::json!(false);
+        assert_ne!(chosen_settings(&before), chosen_settings(&after));
+        after = before.clone();
+        after.ui.recent_files.push("drawing.svg".into());
+        after.ui.glyphs_panel.recent.push("A".into());
+        after.ui.engine_prefs["recentNewDocs"] = serde_json::json!([{"name": "Drawing"}]);
+        assert_eq!(chosen_settings(&before), chosen_settings(&after), "histories at their schema paths do not count");
+    }
+
+    /// Tool histories in both saved and remembered workspaces are excluded without dropping their settings.
+    #[test]
+    fn workspace_and_toolbar_histories_do_not_count_as_choices() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.custom_toolbars.push(serde_json::from_value(serde_json::json!({"id": 1, "name": "Tools", "slots": [["pen", "curvature"]]})).unwrap());
+        vectorcraft_ui_egui::workspaces::save_as(&mut app.ui, "recent").unwrap();
+        let record = app.ui.workspaces.records["recent"].clone();
+        app.ui.workspaces.edited.insert("recent".into(), record);
+        let before = from_app(&app);
+        let mut after = before.clone();
+        let slot = 0;
+        after.ui.custom_toolbars[0].last_used.set(slot, "curvature".into());
+        for record in after.ui.workspaces.records.values_mut().chain(after.ui.workspaces.edited.values_mut()) {
+            record.tools_last_used.set(slot, "curvature".into());
+            record.toolbars[0].last_used.set(slot, "curvature".into());
+        }
+        assert_eq!(chosen_settings(&before), chosen_settings(&after), "remembered tool choices are history");
+        after.ui.custom_toolbars[0].name = "Drawing".into();
+        assert_ne!(chosen_settings(&before), chosen_settings(&after), "a renamed toolbar is a preference");
+        after = before.clone();
+        after.ui.workspaces.edited.get_mut("recent").unwrap().help_bar = !before.ui.workspaces.edited["recent"].help_bar;
+        assert_ne!(chosen_settings(&before), chosen_settings(&after), "remembered workspace settings remain preferences");
+    }
+
+    /// A deferred UI preference change wakes an idle window even when the read-only store has no write due.
+    #[test]
+    fn the_next_sample_wakes_an_idle_read_only_window() {
+        let dir = temp();
+        std::fs::write(dir.path().join("config.toml"), "schema_version = 999\n").unwrap();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut clock = SampleClock::new();
+        let now = clock.now();
+        app.ui.status.clear();
+        assert_eq!(save_tick(&mut app, &store, &mut unsaved, now), Some(now), "draw the startup notice now");
+        app.ui.status = "Opened".into();
+        app.run("window.helpBar", serde_json::Value::Null).unwrap();
+        app.ui.status = "Opened".into();
+        clock.advance(Duration::from_millis(100));
+        let due = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+        assert!(due > clock.now() && due <= now + SAVE_EVERY, "the next sample has a deadline");
+        assert_eq!(app.ui.status, "Opened", "not sampled early");
+        clock.advance(due.duration_since(clock.now()));
+        assert_eq!(save_tick(&mut app, &store, &mut unsaved, clock.now()), Some(clock.now()), "draw the changed-preference notice now");
+        assert!(app.ui.status.contains("not saved"), "{}", app.ui.status);
+        app.ui.status = "Opened".into();
+        clock.advance(SAVE_EVERY);
+        let next = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+        assert!(next > clock.now(), "unchanged settings schedule another sample without a redraw loop");
+        assert_eq!(app.ui.status, "Opened");
+    }
+
     /// The first preference changed after a save began to fail brings the message back.
     #[test]
     fn the_first_change_after_a_failed_save_is_reported() {
@@ -422,29 +543,45 @@ mod tests {
         let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
         let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let now = Instant::now();
-        assert!(save_tick(&mut app, &store, &mut unsaved, now).is_some());
+        let clock = SampleClock::new();
+        let now = clock.now();
+        store.lock().update_at(now, |settings| *settings = from_app(&app));
+        let due = save_tick(&mut app, &store, &mut unsaved, now).unwrap();
+        let write_due = store.lock().tick(now).next_deadline.unwrap();
+        assert_eq!(due, write_due, "keep the earlier pending-write deadline");
+        assert!(due < now + SAVE_EVERY);
         assert!(!dir.path().join("config.toml").exists(), "the change waits");
     }
 
-    /// A save that fails and then works: the message leaves the status bar with the save that works.
+    /// Recovery clears its own notice immediately and preserves a newer status message.
     #[test]
     fn a_save_that_works_again_takes_the_message_away() {
-        let dir = temp();
-        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
-        // A folder in the file's place.
-        let in_the_way = dir.path().join("config.toml");
-        std::fs::create_dir(&in_the_way).unwrap();
-        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.ui.status.clear();
-        let mut now = Instant::now() + Duration::from_secs(3600);
-        save_tick(&mut app, &store, &mut unsaved, now);
-        assert!(app.ui.status.contains("not being saved"), "{}", app.ui.status);
-        std::fs::remove_dir(&in_the_way).unwrap();
-        now += Duration::from_secs(3600);
-        assert!(save_tick(&mut app, &store, &mut unsaved, now).is_some(), "a frame clears the message");
-        assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+        for replace_notice in [false, true] {
+            let dir = temp();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            // A folder in the file's place.
+            let in_the_way = dir.path().join("config.toml");
+            std::fs::create_dir(&in_the_way).unwrap();
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.ui.status.clear();
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(app.ui.status.contains("not being saved"), "{}", app.ui.status);
+            if replace_notice {
+                app.ui.status = "Opened".into();
+            }
+            std::fs::remove_dir(&in_the_way).unwrap();
+            clock.advance(Duration::from_secs(3600));
+            let due = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+            if replace_notice {
+                assert_eq!(app.ui.status, "Opened", "recovery preserves the newer message");
+                assert!(due > clock.now(), "no status redraw is needed");
+            } else {
+                assert_eq!(due, clock.now(), "draw the cleared notice immediately");
+                assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+            }
+        }
     }
 
     /// A save that fails for another reason than the last one: the message gives the new reason.
