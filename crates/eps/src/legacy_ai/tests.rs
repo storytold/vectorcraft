@@ -2144,6 +2144,36 @@ fn type_is_written_as_text_objects() {
     assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
 }
 
+/// The legacy writer's default encoding keeps the original text even when the font's PostScript
+/// name would otherwise trigger GBK decoding.
+#[test]
+fn legacy_ai_roundtrip_keeps_latin_text_with_a_chinese_font_using_default_encoding() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 40.0), "ÖÐÎÄ", style(18.0, red()));
+    let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    doc.insert(Some(layer), usize::MAX, node).unwrap();
+
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    let written = std::str::from_utf8(&out.bytes).unwrap();
+    assert!(written.contains("(\\326\\320\\316\\304) Tx"));
+    // Use the real setup writer with an explicit non-TrueType choice to avoid system font
+    // dependencies. Retarget the export's one text run to that setup entry.
+    let font = written.lines().find_map(|line| line.strip_prefix("%%DocumentFonts: ")).unwrap();
+    let setup_start = written.find("%%IncludeFont: ").unwrap();
+    let setup_end = written.find("%%EndSetup").unwrap();
+    let mut setup = String::new();
+    super::prolog::fonts(&mut setup, &[("SimSun".into(), false)]);
+    assert!(setup.contains("[/_SimSun/SimSun 0 0 1 TZ"));
+    let header = written[..setup_start].replace(&format!("%%DocumentFonts: {font}"), "%%DocumentFonts: SimSun");
+    let body = written[setup_end..].replace(&format!("/_{font} "), "/_SimSun ");
+    assert!(body.contains("\n/_SimSun "));
+    let file = format!("{header}{setup}{body}");
+    let reopened = crate::import(file.as_bytes()).unwrap().document;
+    let runs: Vec<_> = texts(&reopened).iter().map(|(_, t)| t.plain_text()).collect();
+    assert_eq!(runs, ["ÖÐÎÄ"]);
+}
+
 /// A legacy `.ai` text object names a font, not a setting of its variation axes: type with
 /// Variable Font settings is written in the font's style, with the warning that they are left out.
 #[test]
