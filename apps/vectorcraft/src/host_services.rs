@@ -838,6 +838,16 @@ fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     fileio::write_atomic(std::path::Path::new(path), bytes).map_err(|e| e.to_string())
 }
 
+/// Create an unapproved export destination without replacing a file that appeared meanwhile.
+fn write_new_file(path: &str, bytes: &[u8]) -> Result<bool, String> {
+    use std::io::Write;
+    match fileio::write_new_file_with(path, |f| f.write_all(bytes)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// The host's services. File dialogs, the clipboard, URLs, the pen and the screen color picker are
 /// the framework's.
 pub(crate) fn services(window: Parent) -> Services {
@@ -863,6 +873,7 @@ pub(crate) fn services(window: Parent) -> Services {
         exists: Some(std::sync::Arc::new(|p: &str| std::path::Path::new(p).exists())),
         // Background Save and Export write from a worker thread.
         write_shared: Some(std::sync::Arc::new(write_file)),
+        write_new: Some(std::sync::Arc::new(write_new_file)),
         save_write: Some(std::sync::Arc::new(fileio::write_save_file)),
         save_stream: Some(std::sync::Arc::new(fileio::write_save_file_with)),
         // Native saves stream into the file as they are encoded.
@@ -1579,4 +1590,34 @@ mod editor_paste_tests {
         }
         ctx.set_text_cut_publisher(None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn exclusive_export_writes_preserve_existing_files_and_report_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("export.svg");
+    let name = path.to_string_lossy();
+    assert!(write_new_file(&name, b"new export").unwrap());
+    assert!(!write_new_file(&name, b"replacement").unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), b"new export");
+    let missing = dir.path().join("missing").join("export.svg");
+    assert!(write_new_file(&missing.to_string_lossy(), b"new export").is_err());
+    assert!(!missing.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn exclusive_export_writer_obeys_automation_write_roots() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let roots = AutomationRoots::new(&[], &[&root]).unwrap();
+    confine(roots.as_ref(), || {
+        assert!(write_new_file(&root.join("export.svg").to_string_lossy(), b"new").unwrap());
+        let outside = dir.path().join("outside.svg");
+        assert!(write_new_file(&outside.to_string_lossy(), b"refused").is_err());
+        assert!(!outside.exists());
+    });
 }

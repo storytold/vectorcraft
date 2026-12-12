@@ -579,6 +579,18 @@ fn app_with_worker(artboards: usize, gate: &Gate) -> (VectorcraftApp, Log, Files
     (app, log, files)
 }
 
+/// A scripted exclusive writer using the test's existing recording and failure callbacks.
+fn exclusive_writer(app: &mut VectorcraftApp) {
+    if let Some(write) = app.services.write_shared.clone() {
+        app.services.write_new = Some(Arc::new(move |p, b| {
+            if std::path::Path::new(p).exists() {
+                return Ok(false);
+            }
+            write(p, b).map(|()| true)
+        }));
+    }
+}
+
 fn background_export(app: &mut VectorcraftApp, on: bool) {
     app.session.execute("prefs.set", &json!({"values": {"backgroundExport": on}})).unwrap();
 }
@@ -787,6 +799,7 @@ fn export_asks_before_replacing_files_that_are_there() {
         let (mut app, _, files) = app_with_worker(2, &gate);
         background_export(&mut app, background);
         app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        exclusive_writer(&mut app);
         let dir = vectorcraft_testkit::TempDir::new("screens-replace");
         let folder = dir.to_string_lossy().replace('\\', "/");
         let there = format!("{folder}/Artboard-1.png");
@@ -836,6 +849,7 @@ fn an_export_queued_behind_another_asks_about_its_files() {
         std::fs::write(p, b).map_err(|e| e.to_string())
     }));
     app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    exclusive_writer(&mut app);
     let p = json!({"folder": folder, "formats": [{"format": "svg"}]});
     let file = format!("{folder}/Artboard-1.svg");
     for fill in ["#ff0000", "#00ff00"] {
@@ -868,6 +882,7 @@ fn queued_exports_do_not_journal_cancellation_or_failure() {
             if fail { Err("write refused".into()) } else { std::fs::write(p, b).map_err(|e| e.to_string()) }
         }));
         app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        exclusive_writer(&mut app);
         let p = json!({"folder": folder, "formats": [{"format": "svg"}]});
         let before = app.session.journal.len();
         app.run("file.exportForScreens", p.clone()).unwrap();
@@ -903,6 +918,7 @@ fn confirm_export(app: &mut VectorcraftApp) {
 fn export_asks_about_the_zip_it_writes() {
     let (mut app, _) = app(1, false);
     app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    exclusive_writer(&mut app);
     let dir = vectorcraft_testkit::TempDir::new("screens-replace-zip");
     let folder = dir.to_string_lossy().replace('\\', "/");
     let p = json!({"folder": folder, "zip": true, "formats": [{"format": "svg"}]});
@@ -2201,6 +2217,7 @@ fn queued_exports_remember_settings_only_after_success() {
             std::fs::write(p, b).map_err(|e| e.to_string())
         }));
         app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        exclusive_writer(&mut app);
         let mut p = json!({"folder": folder, "formats": [{"format": "svg"}], "openLocation": false});
         app.run("file.exportForScreens", p.clone()).unwrap();
         p["openLocation"] = json!(true);
@@ -2238,14 +2255,178 @@ fn a_write_only_presets_replacement_can_be_confirmed() {
         background_export(&mut app, worker);
         app.services.write_shared = Some(Arc::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
         app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        exclusive_writer(&mut app);
         let roots = AutomationRoots::new(&[read.as_path()], &[write.as_path()]).unwrap();
         confine(roots.as_ref(), || app.run("file.exportForScreens", json!({"exportPreset": "Kept"}))).unwrap();
         background::wait_all(&mut app);
         assert_eq!(std::fs::read(&file).unwrap(), b"old picture");
-        assert_eq!(super::confirm::open_replace_files(&app), Some(vec![file.to_string_lossy().into_owned()]));
+        let asked = super::confirm::open_replace_files(&app).expect("the file needs confirmation");
+        assert!(asked.iter().map(std::path::Path::new).eq([file.as_path()]));
         crate::tests::picks::answer_replace(&mut app, true);
         background::wait_all(&mut app);
         assert!(std::fs::read_to_string(&file).unwrap().contains("<svg"), "{}", app.ui.status);
         assert!(super::confirm::open_replace_files(&app).is_none());
+    }
+}
+
+/// A file appearing at commit is preserved, and approval resumes the encoded snapshot.
+#[test]
+fn background_exports_preserve_files_created_at_commit() {
+    for zip in [false, true] {
+        for outcome in ["cancel", "accept", "fail", "unsupported"] {
+            let (mut app, _) = app(1, false);
+            let dir = vectorcraft_testkit::TempDir::new("screens-commit-collision");
+            let folder = dir.to_string_lossy().replace('\\', "/");
+            app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+            app.services.write_shared = Some(Arc::new(|p, b| std::fs::write(p, b).map_err(|e| e.to_string())));
+            if outcome != "unsupported" {
+                app.services.write_new = Some(Arc::new(move |p, _| {
+                    if outcome == "fail" {
+                        return Err("disk full".into());
+                    }
+                    std::fs::write(p, b"late file").map_err(|e| e.to_string())?;
+                    Ok(false)
+                }));
+            }
+            app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+            let r = app.run("file.exportForScreens", json!({"folder": folder, "zip": zip, "formats": [{"format": "svg"}]})).unwrap();
+            assert_eq!(r["background"], true);
+            background::wait_all(&mut app);
+            if outcome == "fail" || outcome == "unsupported" {
+                assert!(super::confirm::open_replace_files(&app).is_none());
+                assert!(app.ui.status.contains(if outcome == "fail" { "disk full" } else { "cannot create files" }), "{}", app.ui.status);
+                assert!(app.session.active().unwrap().doc.export_settings.is_empty());
+                assert!(files_under(&dir).is_empty(), "failed creation leaves no output");
+                continue;
+            }
+            let paths = super::confirm::open_replace_files(&app).expect("exclusive creation found the collision");
+            assert_eq!(paths.len(), 1);
+            let path = &paths[0];
+            assert_eq!(std::fs::read(path).unwrap(), b"late file");
+            app.run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
+            crate::tests::picks::answer_replace(&mut app, outcome == "accept");
+            background::wait_all(&mut app);
+            let bytes = std::fs::read(path).unwrap();
+            if outcome == "accept" {
+                if zip {
+                    assert!(bytes.starts_with(b"PK"));
+                } else {
+                    let svg = String::from_utf8(bytes).unwrap();
+                    assert!(svg.contains("red") || svg.contains("#ff0000"), "{svg}");
+                }
+                assert!(!app.session.active().unwrap().doc.export_settings.is_empty());
+            } else {
+                assert_eq!(bytes, b"late file");
+                assert!(app.session.active().unwrap().doc.export_settings.is_empty());
+            }
+        }
+    }
+}
+
+/// A late collision after a completed output tells keyboard users what Cancel still skips.
+#[test]
+fn a_late_collision_explains_completed_files_and_escape_skips_the_rest() {
+    let (mut app, _) = app(2, false);
+    let dir = vectorcraft_testkit::TempDir::new("screens-partial-commit");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+    app.services.write_shared = Some(Arc::new(|p, b| std::fs::write(p, b).map_err(|e| e.to_string())));
+    app.services.write_new = Some(Arc::new(|p, b| {
+        if p.ends_with("Artboard-2.svg") {
+            std::fs::write(p, b"late file").map_err(|e| e.to_string())?;
+            Ok(false)
+        } else {
+            std::fs::write(p, b).map_err(|e| e.to_string()).map(|()| true)
+        }
+    }));
+    app.run("file.exportForScreens", json!({"folder": folder, "formats": [{"format": "svg"}]})).unwrap();
+    background::wait_all(&mut app);
+    let first = dir.join("Artboard-1.svg");
+    let second = dir.join("Artboard-2.svg");
+    let written = std::fs::read(&first).unwrap();
+    assert!(written.starts_with(b"<svg") || String::from_utf8_lossy(&written).contains("<svg"));
+    let mut window = Window::default();
+    let names = window.names(&mut app);
+    assert!(names.iter().any(|n| n.contains("already been exported") && n.contains("remaining files")), "{names:?}");
+    window.key(&mut app, egui::Key::Escape);
+    background::wait_all(&mut app);
+    assert!(super::confirm::open_replace_files(&app).is_none());
+    assert_eq!(std::fs::read(&first).unwrap(), written);
+    assert_eq!(std::fs::read(&second).unwrap(), b"late file");
+    assert!(app.session.active().unwrap().doc.export_settings.is_empty());
+}
+
+/// Commit failures preserve unreadable preset folder privacy, while explicit destinations stay visible.
+#[test]
+fn background_write_errors_hide_only_unreadable_preset_folders() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    for given in [false, true] {
+        for existing in [false, true] {
+            let (mut app, _) = app(1, false);
+            let dir = vectorcraft_testkit::TempDir::new("preset-commit-error");
+            let (read, write) = (dir.join("read"), dir.join("write"));
+            std::fs::create_dir(&read).unwrap();
+            std::fs::create_dir(&write).unwrap();
+            let folder = write.to_string_lossy().replace('\\', "/");
+            let path = write.join("Artboard-1.svg");
+            if existing {
+                std::fs::write(&path, b"old picture").unwrap();
+            }
+            app.run("document.exportPresets.save", json!({"name": "Kept", "settings": {"folder": folder, "formats": [{"format": "svg"}]}})).unwrap();
+            app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+            app.services.write_shared = Some(Arc::new(|p, _| Err(format!("{p}: disk full"))));
+            app.services.write_new = Some(Arc::new(|p, _| Err(format!("{p}: disk full"))));
+            let mut params = json!({"exportPreset": "Kept"});
+            if given {
+                params["folder"] = json!(folder);
+            }
+            let roots = AutomationRoots::new(&[read.as_path()], &[write.as_path()]).unwrap();
+            confine(roots.as_ref(), || app.run("file.exportForScreens", params)).unwrap();
+            background::wait_all(&mut app);
+            if existing {
+                crate::tests::picks::answer_replace(&mut app, true);
+                background::wait_all(&mut app);
+                assert_eq!(std::fs::read(&path).unwrap(), b"old picture");
+            } else {
+                assert!(!path.exists());
+            }
+            assert!(app.ui.status.contains("disk full"), "{}", app.ui.status);
+            assert_eq!(app.ui.status.contains(&folder), given, "{}", app.ui.status);
+            assert!(app.session.active().unwrap().doc.export_settings.is_empty());
+        }
+    }
+}
+
+/// Both writer contracts preserve the failed file's name without repeating an existing path prefix.
+#[test]
+fn background_write_errors_name_the_failed_file_once() {
+    for named in [false, true] {
+        for existing in [false, true] {
+            let (mut app, _) = app(1, false);
+            let dir = vectorcraft_testkit::TempDir::new("screens-write-error-name");
+            let folder = dir.to_string_lossy().replace('\\', "/");
+            let path = dir.join("Artboard-1.svg");
+            if existing {
+                std::fs::write(&path, b"old picture").unwrap();
+            }
+            app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+            let message = Arc::new(move |p: &str| if named { format!("{p}: disk full") } else { "disk full".to_string() });
+            let error = message.clone();
+            app.services.write_shared = Some(Arc::new(move |p, _| Err(error(p))));
+            app.services.write_new = Some(Arc::new(move |p, _| Err(message(p))));
+            app.run("file.exportForScreens", json!({"folder": folder, "formats": [{"format": "svg"}]})).unwrap();
+            background::wait_all(&mut app);
+            if existing {
+                crate::tests::picks::answer_replace(&mut app, true);
+                background::wait_all(&mut app);
+                assert_eq!(std::fs::read(&path).unwrap(), b"old picture");
+            } else {
+                assert!(!path.exists());
+            }
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert_eq!(app.ui.status.matches(name.as_ref()).count(), 1, "{}", app.ui.status);
+            assert!(app.ui.status.contains("disk full"));
+            assert!(app.session.active().unwrap().doc.export_settings.is_empty());
+        }
     }
 }

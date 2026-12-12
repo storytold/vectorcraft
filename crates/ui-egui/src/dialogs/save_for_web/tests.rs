@@ -507,6 +507,26 @@ fn save_asks_before_replacing_the_images_beside_the_page() {
     assert_eq!(exports(&app), 1);
 }
 
+/// A request before a window is ready must fail explicitly rather than lose its continuation.
+#[test]
+fn an_early_web_export_refuses_a_replacement_without_a_window() {
+    for exists in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("sfw-early-request");
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({})).unwrap();
+        app.services.exists = Some(Arc::new(move |_| exists));
+        let path = dir.join("page.gif");
+        let result = app.run("file.saveForWeb", json!({"path": path.to_string_lossy(), "format": "gif"}));
+        if exists {
+            assert!(result.unwrap_err().contains("window is not ready"));
+            assert!(!path.exists());
+        } else {
+            result.unwrap();
+            assert!(std::fs::read(path).unwrap().starts_with(b"GIF89a"));
+        }
+    }
+}
+
 /// OK of the replace question writes nothing once the drawing was reverted.
 #[test]
 fn save_asks_again_after_file_revert() {
@@ -1012,7 +1032,7 @@ fn params_text_names_the_dialog_key_ui_inspect_lists() {
     assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
 }
 
-/// Picker approval applies only to a page present at the initial picker answer.
+/// Picker approval covers an existing page, while image approval never approves a newly created page.
 #[test]
 fn a_picked_page_appearing_during_confirmation_is_checked() {
     for (existing, outcome) in [(false, "cancel"), (false, "accept"), (false, "fail"), (true, "accept")] {
@@ -1031,7 +1051,10 @@ fn a_picked_page_appearing_during_confirmation_is_checked() {
         picker.answer_saved(&page.to_string_lossy(), None);
         let ctx = app.ui_ctx.clone().unwrap();
         crate::tests::picks::poll(&mut app, &ctx);
-        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![image.to_string_lossy().into_owned()]));
+        let asked = crate::dialogs::confirm::open_replace_files(&app).unwrap();
+        assert_eq!(asked.len(), 1);
+        assert!(asked.iter().any(|p| std::path::Path::new(p) == image));
+        assert!(!asked.iter().any(|p| std::path::Path::new(p) == page));
         if !existing {
             std::fs::write(&page, b"late page").unwrap();
         }
@@ -1039,7 +1062,7 @@ fn a_picked_page_appearing_during_confirmation_is_checked() {
         if !existing {
             assert_eq!(std::fs::read(&page).unwrap(), b"late page");
             assert_eq!(std::fs::read(&image).unwrap(), b"other art");
-            assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![page.to_string_lossy().into_owned()]));
+            assert!(crate::dialogs::confirm::open_replace_files(&app).unwrap().iter().map(std::path::Path::new).eq([page.as_path()]));
             if outcome == "fail" {
                 std::fs::remove_file(&page).unwrap();
                 std::fs::create_dir(&page).unwrap();

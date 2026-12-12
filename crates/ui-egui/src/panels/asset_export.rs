@@ -363,10 +363,16 @@ fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Optio
         let mut files = asking.files(&mesh_paths);
         files.extend(asking.files(&picture_paths));
         if !files.is_empty() {
-            asking.ask(app, &files, Box::new(move |app| write_assets(app, meshes, pictures).map(|()| Value::Null)));
+            asking.ask(app, &files, Box::new(move |app| write_assets(app, meshes, pictures).map(|()| Value::Null)))?;
             return Ok(());
         }
-        return write_both(app, meshes, pictures, asking.allowed());
+        let staged = io::export::stage_joint_assets(app, m.clone(), p.clone())?;
+        let files = staged.replaced(&asking);
+        if !files.is_empty() {
+            asking.ask(app, &files, Box::new(move |app| write_assets(app, meshes, pictures).map(|()| Value::Null)))?;
+            return Ok(());
+        }
+        return staged.write(app, asking);
     }
     write_both(app, meshes, pictures, &[])
 }

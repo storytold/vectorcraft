@@ -2601,7 +2601,7 @@ and `assets.settings.set` check the rows and settings they are given.
 
 In the desktop app, `file.exportForScreens` and the Asset Export panel's Export ask before they replace files that are in
 the folder, and `file.saveForWeb` before it replaces output files other than the file confirmed by the save panel.
-The reply is `{"pending": "replaceFiles"}`, and nothing is written until the question is answered (`replaceFiles` in
+The reply is `{"pending": "replaceFiles"}`. A collision found before writing leaves every output untouched; a collision during the final writes preserves the colliding file and explains that Cancel skips only the remaining files (`replaceFiles` in
 [control-protocol.md](control-protocol.md)). The engine's `document.exportForScreens`, `assets.export`,
 `assets.export3D` and `document.exportForWeb` replace them without asking.
 The Asset Export panel rejects mesh and picture outputs that resolve to the same file before writing either.

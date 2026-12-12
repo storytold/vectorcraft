@@ -1374,12 +1374,18 @@ pub(super) fn ask_to_replace_files(
     command: &str,
     params: &Value,
     asked: (ScopeHandle, bool),
-) -> Value {
+) -> Result<Value, String> {
+    replacement_window(app)?;
     let (scope, automated) = asked;
     scope.run(|| {
         file_asks::as_automated(app, automated, |app| dialogs::confirm::ask_replace_files(app, doc, files, allowed, command, params.clone()));
     });
-    json!({ "pending": dialogs::confirm::REPLACE_FILES })
+    Ok(json!({ "pending": dialogs::confirm::REPLACE_FILES }))
+}
+
+/// Pending replacement replies require a window that can retain their continuation.
+pub(super) fn replacement_window(app: &VectorcraftApp) -> Result<(), String> {
+    if app.dialogs().is_some() { Ok(()) } else { Err(tl!("The window is not ready to ask about replacing files. Try again.").to_string()) }
 }
 
 /// How an export of the active document asks before it replaces files that are there: the question
@@ -1387,7 +1393,7 @@ pub(super) fn ask_to_replace_files(
 pub(crate) struct ReplaceAsk {
     /// Whether to ask about a file.
     check: Option<fileio::ReplaceCheck>,
-    /// The files an earlier OK allowed.
+    /// The files the save panel or an earlier OK allowed.
     allowed: Vec<String>,
     /// The document's uid and revert count.
     doc: Option<(u64, u64)>,
@@ -1400,7 +1406,10 @@ pub(crate) struct ReplaceAsk {
 impl ReplaceAsk {
     /// `path` is the file whose replacement the save panel approved, or empty without that approval.
     pub(crate) fn new(app: &mut VectorcraftApp, path: &str) -> Self {
-        let (exists, allowed) = checks_replaced(app);
+        let (exists, mut allowed) = checks_replaced(app);
+        if !path.is_empty() && !allowed.iter().any(|p| p == path) {
+            allowed.push(path.to_string());
+        }
         let (path, known) = (path.to_string(), allowed.clone());
         let check =
             exists.map(|exists| -> fileio::ReplaceCheck { Arc::new(move |p: &str| !replaced_files(Some(&exists), &path, &known, [p]).is_empty()) });
@@ -1408,7 +1417,7 @@ impl ReplaceAsk {
         Self { check, allowed, doc, scope: ScopeHandle::capture(), automated: app.automation_asked() }
     }
 
-    /// Files an earlier confirmation allowed this export to replace.
+    /// Files the save panel or an earlier confirmation allowed this export to replace.
     pub(crate) fn allowed(&self) -> &[String] {
         &self.allowed
     }
@@ -1439,7 +1448,13 @@ impl ReplaceAsk {
 
     /// Asks whether `files` may be replaced: OK runs `again` on the document, unless it has been
     /// reverted since, and Cancel writes nothing → `{pending}`.
-    pub(crate) fn ask(self, app: &mut VectorcraftApp, files: &[String], again: dialogs::confirm::Then) -> Value {
+    pub(crate) fn ask(self, app: &mut VectorcraftApp, files: &[String], again: dialogs::confirm::Then) -> Result<Value, String> {
+        self.ask_noting(app, files, "", again)
+    }
+
+    /// A replacement question that also explains output already committed by this export.
+    pub(crate) fn ask_noting(self, app: &mut VectorcraftApp, files: &[String], note: &str, again: dialogs::confirm::Then) -> Result<Value, String> {
+        replacement_window(app)?;
         let Self { allowed, doc, scope, automated, .. } = self;
         let (uid, reverts) = doc.unwrap_or_default();
         let again: dialogs::confirm::Then = Box::new(move |app| {
@@ -1452,10 +1467,10 @@ impl ReplaceAsk {
         });
         scope.run(|| {
             file_asks::as_automated(app, automated, |app| {
-                dialogs::confirm::ask_replace_files_then(app, uid, files, &allowed, again);
+                dialogs::confirm::ask_replace_files_noting(app, uid, files, &allowed, note, again);
             });
         });
-        json!({ "pending": dialogs::confirm::REPLACE_FILES })
+        Ok(json!({ "pending": dialogs::confirm::REPLACE_FILES }))
     }
 }
 
@@ -1853,7 +1868,7 @@ fn write_plan(
         // Nothing written either: asked first.
         if let Some(files) = r.get("replaces").and_then(Value::as_array) {
             let files: Vec<String> = files.iter().filter_map(Value::as_str).map(str::to_string).collect();
-            return Ok(ask_to_replace_files(app, uid, &files, &allowed, again.0, &again.1, (asked_scope, by_control)));
+            return ask_to_replace_files(app, uid, &files, &allowed, again.0, &again.1, (asked_scope, by_control));
         }
         // The document may have closed meanwhile: the file is written all the same.
         done.complete(&mut app.session, uid);

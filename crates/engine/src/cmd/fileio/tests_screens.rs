@@ -1619,3 +1619,36 @@ fn prepared_exports_do_not_remember_after_revert_or_close() {
         assert!(s.document_mut(uid).is_none_or(|st| st.doc.export_settings.is_empty()));
     }
 }
+
+/// A collision at preparation must not discard settings when the file disappears before writing.
+#[test]
+fn collision_bearing_prepared_exports_keep_settings_until_success() {
+    for fail in [false, true] {
+        let mut s = session(1);
+        let dir = vectorcraft_testkit::TempDir::new("prepared-collision-settings");
+        let path = dir.join("proof-Artboard-1.svg");
+        std::fs::write(&path, b"old picture").unwrap();
+        s.replace_check = Some(std::sync::Arc::new(|p| std::path::Path::new(p).exists()));
+        let mut export = s
+            .prepare_screen_export(
+                "document.exportForScreens",
+                &json!({
+                    "folder": dir.to_string_lossy(), "formats": [{"format": "svg"}], "prefix": "proof-"
+                }),
+            )
+            .unwrap();
+        assert!(!export.replaced(s.replace_check.as_ref()).is_empty());
+        let settings = export.take_settings().expect("settings survive the preparation collision");
+        assert!(s.active().unwrap().doc.export_settings.is_empty());
+        std::fs::remove_file(path).unwrap();
+        assert!(export.replaced(s.replace_check.as_ref()).is_empty());
+        let result = export.write(&mut |_, _| if fail { Err(EngineError::Other("disk full".into())) } else { Ok(()) });
+        if result.is_ok() {
+            settings.remember(&mut s);
+        }
+        assert_eq!(s.active().unwrap().doc.export_settings.is_empty(), fail);
+        if !fail {
+            assert_eq!(s.active().unwrap().doc.export_settings["prefix"], "proof-");
+        }
+    }
+}

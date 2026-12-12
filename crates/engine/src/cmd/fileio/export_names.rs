@@ -308,22 +308,44 @@ mod tests {
 }
 
 /// A destination compared by its resolved parent, including parents not yet created.
-/// Case folding follows export naming on every platform.
+/// File names follow export case folding; resolved parent identities keep their case.
 pub fn export_destination_key(path: &str) -> String {
     #[cfg(not(target_arch = "wasm32"))]
     let path = crate::file_access::resolve(path)
         .ok()
         .or_else(|| dangling_target(path))
         .or_else(|| std::path::absolute(path).ok())
-        .unwrap_or_else(|| std::path::PathBuf::from(path))
-        .to_string_lossy()
-        .into_owned();
-    super::screens::fold(&path)
+        .unwrap_or_else(|| std::path::PathBuf::from(path));
+    #[cfg(target_arch = "wasm32")]
+    let path = std::path::PathBuf::from(path);
+    match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
+        _ => path,
+    }
+    .to_string_lossy()
+    .into_owned()
 }
 
 #[cfg(all(test, unix))]
 mod destination_tests {
     use super::export_destination_key;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn destinations_keep_case_sensitive_parent_identity() {
+        let dir = vectorcraft_testkit::TempDir::new("export-parent-case");
+        for parent in ["A", "a"] {
+            std::fs::create_dir(dir.join(parent)).unwrap();
+        }
+        std::os::unix::fs::symlink("A/result", dir.join("picture.png")).unwrap();
+        std::os::unix::fs::symlink("a/result", dir.join("model.obj")).unwrap();
+        let key = |p: &str| export_destination_key(&dir.join(p).to_string_lossy());
+        assert_ne!(key("picture.png"), key("model.obj"));
+        assert_eq!(key("picture.png"), key("A/RESULT"));
+        std::os::unix::fs::symlink("A", dir.join("alias")).unwrap();
+        assert_eq!(key("alias/result"), key("A/result"));
+        assert_ne!(key("missing/result"), key("A/result"));
+    }
 
     #[test]
     fn destinations_resolve_aliases_above_missing_parents() {

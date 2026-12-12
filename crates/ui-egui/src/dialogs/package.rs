@@ -224,7 +224,7 @@ fn write_package(
             let asking = io::ReplaceAsk::new(app, "");
             write_package(app, package, label, enabled, Rc::new(Cell::new(enabled)), asking)
         };
-        Ok(asking.ask(app, &replaces, Box::new(again)))
+        asking.ask(app, &replaces, Box::new(again))
     })
 }
 

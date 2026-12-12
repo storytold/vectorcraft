@@ -237,7 +237,7 @@ fn write_export(app: &mut VectorcraftApp, r: Value, path: String, approved: bool
     pictures.push(path.clone());
     let there = asking.files(&pictures);
     if !there.is_empty() {
-        return Ok(asking.ask(app, &there, Box::new(move |app| write_export(app, r, path, approved))));
+        return asking.ask(app, &there, Box::new(move |app| write_export(app, r, path, approved)));
     }
     io::write_to(&mut app.services, &path, r["data"].as_str().unwrap_or_default().as_bytes())?;
     let mut images = Vec::new();

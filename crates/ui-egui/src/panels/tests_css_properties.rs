@@ -264,15 +264,15 @@ fn export_keeps_every_note_for_the_hover() {
     assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes)));
 }
 
-/// A new picked sheet that appears during its picture question needs its own approval.
+/// The picked sheet is approved if present; one appearing during the picture question needs approval.
 #[test]
 fn a_picked_stylesheet_appearing_during_confirmation_is_checked() {
-    for outcome in ["cancel", "accept", "fail"] {
+    for (existing, outcome) in [(false, "cancel"), (false, "accept"), (false, "fail"), (true, "accept")] {
         let (app, log) = app();
         let mut app = crate::testing::windowed(app);
         app.run("shape.star", json!({"cx": 100, "cy": 50, "radius1": 30, "radius2": 15})).unwrap();
         let picker = crate::tests::picks::scripted(&mut app);
-        let late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(existing));
         let exists = late.clone();
         app.services.exists = Some(std::sync::Arc::new(move |p: &str| p.ends_with("star.png") || exists.load(std::sync::atomic::Ordering::SeqCst)));
         app.run("css.exportFile", json!({"scope": "all", "rasterize": true})).unwrap();
@@ -282,12 +282,16 @@ fn a_picked_stylesheet_appearing_during_confirmation_is_checked() {
         assert!(crate::dialogs::confirm::open_replace_files(&app).unwrap().iter().all(|p| p.ends_with("star.png")));
         late.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::tests::picks::answer_replace(&mut app, true);
-        assert!(log.borrow().is_empty());
-        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec!["/tmp/site/site.css".to_string()]));
-        if outcome == "fail" {
-            app.services.write = Some(Box::new(|_, _| Err("write refused".into())));
+        if !existing {
+            assert!(log.borrow().is_empty());
+            assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec!["/tmp/site/site.css".to_string()]));
+            if outcome == "fail" {
+                app.services.write = Some(Box::new(|_, _| Err("write refused".into())));
+            }
+            crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
+        } else {
+            assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
         }
-        crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
         assert_eq!(!log.borrow().is_empty(), outcome == "accept");
         if outcome == "fail" {
             assert!(app.ui.status.contains("write refused"), "{}", app.ui.status);

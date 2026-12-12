@@ -155,6 +155,8 @@ mod formats;
 pub(crate) use access::FILES_READ;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
+#[cfg(not(target_arch = "wasm32"))]
+pub use access::write_new_file_with;
 pub(crate) use access::{READ_TOO_LARGE, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
@@ -177,6 +179,12 @@ pub(crate) use access::{drive_share_path, share_path, touched};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{may_read, may_write};
 pub use commands::specs;
+
+/// An export failure for a folder obtained from saved settings: hide its path outside the read roots.
+pub fn name_export_error(error: EngineError, folder: &str) -> EngineError {
+    access::naming_in_error(error, folder)
+}
+
 pub use export_names::{
     ReplaceCheck, artboard_file_names, export_destination_key, in_document_portal, portal_grants_only, replaced, with_black_output,
 };

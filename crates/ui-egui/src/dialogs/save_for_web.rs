@@ -317,7 +317,7 @@ fn write(app: &mut VectorcraftApp, p: Value, path: String, approved: bool) -> Re
     let r = io::run_asking(app, &asking, "document.exportForWeb", p)?;
     let replaces = io::ReplaceAsk::replaces(&r);
     if !replaces.is_empty() {
-        return Ok(asking.ask(app, &replaces, Box::new(move |app| write(app, again, path, approved))));
+        return asking.ask(app, &replaces, Box::new(move |app| write(app, again, path, approved)));
     }
     let n = r["files"].as_array().map_or(0, Vec::len);
     if n > 1 && !has_warnings(&r) {

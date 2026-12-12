@@ -787,15 +787,13 @@ pub(super) fn export_for_screens(s: &mut Session, p: &Value) -> Result<Value> {
     {
         export.hidden = Some((folder.to_string(), super::access::error_name(folder)));
     }
-    if r.get("replaces").is_none() {
-        if s.screens_hand_off.is_some() {
-            let settings = ScreenExportSettings::prepare(s, &p);
-            if let Some(Some(export)) = s.screens_hand_off.as_mut() {
-                export.settings = settings;
-            }
-        } else {
-            remember(s, &p);
+    if s.screens_hand_off.is_some() {
+        let settings = ScreenExportSettings::prepare(s, &p);
+        if let Some(Some(export)) = s.screens_hand_off.as_mut() {
+            export.settings = settings;
         }
+    } else if r.get("replaces").is_none() {
+        remember(s, &p);
     }
     if !given && let Some(folder) = str_param(&p, "folder").filter(|f| !f.is_empty()) {
         leave_out_unreadable_folder(&mut r, folder);
