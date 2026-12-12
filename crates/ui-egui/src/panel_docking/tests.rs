@@ -1077,6 +1077,40 @@ fn tab_strip_buttons_are_named_by_their_labels() {
     assert!(ids.is_empty(), "buttons named by a command id: {ids:?}");
 }
 
+/// F7 opens the Layers flyout with the key focus on a control of the panel, not in its search field, so a second F7
+/// still closes it.
+#[test]
+fn a_key_opened_flyout_leaves_its_search_field_unfocused() {
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    assert!(in_iconic_column(&h.layout(), "layers"));
+    h.f7();
+    h.frames(2);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "F7 opens the Layers flyout");
+    let focused = h.focused_node().map(|node| (node.role(), node.label()));
+    assert_eq!(focused, Some((egui::accesskit::Role::Button, Some("Filter"))), "the control after the search field takes the focus");
+    h.f7();
+    assert_eq!(h.app.ui.open_panel, None, "a second F7 closes the flyout");
+}
+
+/// A click on the icon of a panel with display sizes opens its flyout with the key focus in the panel's body, not on
+/// the Cycle Display Sizes button at the start of the group's tab strip.
+#[test]
+fn an_icon_flyout_opens_with_the_focus_off_cycle_display_sizes() {
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    assert!(in_iconic_column(&h.layout(), "transform"));
+    let icon = h.icon("transform").expect("the Transform icon");
+    h.click(icon.center());
+    h.frames(2);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "the icon opens its flyout");
+    assert!(h.node_named("Cycle Display Sizes").is_some(), "the flyout's tab strip shows Cycle Display Sizes");
+    let focused = h.focused_node().map(|node| (node.role(), node.label()));
+    assert_eq!(focused, Some((egui::accesskit::Role::CheckBox, Some("Scale Corners"))), "the first enabled control of the body takes the focus");
+}
+
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
 /// and Fold Lines, and every Image Trace control down to the top of its Advanced section, lies
 /// between the body's top and bottom, none scrolled or clipped away.
