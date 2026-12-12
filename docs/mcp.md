@@ -9273,9 +9273,12 @@ and `layerRows`, the rows highlighted in the panel.
   `visible` and `locked`. They can be changed while the guide's layer is hidden or locked, and the guide shows
   or can be edited only when its layer allows it as well. Alt-click on a guide row's eye or lock acts on the other
   layers, as on any row in that layer. A click on a guide row selects the guide (`guide.select`) and clears the
-  highlighted rows (`layer.highlight {ids: [], mode: "set"}`), so Delete then runs `edit.clear` on the guide; with no
-  row highlighted, the trash button runs `edit.clear` on the selected guides and art, and guide rows dropped on the
-  trash are deleted (`guide.remove {indexes}`).
+  highlighted rows (`layer.highlight {ids: [], mode: "set"}`), so only the guide's row is highlighted and Delete or
+  Backspace then deletes the guide (`guide.remove {indexes}`), never the current layer (#10599); with no row
+  highlighted, the trash button runs `edit.clear` on the selected guides and art (as Delete Selection does while
+  guides or blends are selected), and guide rows
+  dropped on the trash are deleted (`guide.remove {indexes}`). A blend spine's row stands for its blend: Delete on it
+  deletes the blend.
 - **Dragging rows**: `layer.move {ids, target, place?: above|below|inside, copy?}` moves rows beside a row or into a
   layer, group or Intertwine group (on top of its contents), keeping their stacking order; `copy` (Alt-drag) moves
   copies. Layers go only in layers or at the top level and objects in layers, groups and Intertwine groups (see
@@ -9305,7 +9308,10 @@ and `layerRows`, the rows highlighted in the panel.
   locked or nested art included, dialog `confirm` asks "Delete this layer and its artwork?" for one layer, else "Delete
   the selected items and their artwork?"; OK deletes the rows it asked about in that document, one undo step, and
   Cancel keeps them; an empty layer, a layer with only guides, and groups or objects alone are deleted at once; in
-  isolation mode, with no row highlighted, a current layer outside the isolated art is an error and nothing is deleted,
+  isolation mode, with no row highlighted, a current layer outside the isolated art is an error and nothing is deleted;
+  with no row given or highlighted, selected blends, or selected ruler guides outside isolation mode, make it run
+  `edit.clear`, as the trash does, rather than delete the current layer (in isolation mode selected guides are not
+  deleted),
   and so is a row outside it, given as `ids` or `id`, dropped on the trash or asked about before isolation mode
   started),
   `layer.locate {id?, layersOnly?}` (highlights the selected object's row, or with several selected the row of the

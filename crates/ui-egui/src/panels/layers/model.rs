@@ -631,12 +631,13 @@ impl LayerTree for LayerRows {
         }
     }
 
-    /// The highlighted rows, else the current layer's; the selected ruler guides; the spines of the
-    /// selected blends.
+    /// The highlighted rows; the selected ruler guides; the spines of the selected blends; with none
+    /// of them, the current layer's row, so Delete in the rows never takes the current layer in
+    /// place of a selected guide or blend (#10599).
     fn selection(&self) -> LayerSelection<RowId> {
         let mut rows: Vec<RowId> = self.highlighted.iter().copied().map(RowId::Node).collect();
         let current = self.current.map(RowId::Node);
-        if rows.is_empty() {
+        if rows.is_empty() && self.guides.is_empty() && self.blends.is_empty() {
             rows.extend(current);
         }
         rows.extend(self.guides.iter().map(|i| RowId::Guide(*i)));
