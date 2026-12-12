@@ -1211,11 +1211,15 @@ fn font_applied(h: &Host, item: Item, (a, b): (usize, usize), (family, style): (
         }
         kept
     });
-    if kept > 0 {
-        let noun = if kept == 1 { "character, which keeps its" } else { "characters, which keep their" };
-        return Err(HostError::Error(format!("textFont: the font has no glyph for {kept} {noun} font because Missing Glyph Protection is on")));
+    match kept {
+        0 => Ok(()),
+        n @ 1 => Err(HostError::Error(format!(
+            "textFont: the font has no glyph for {n} character, which keeps its font because Missing Glyph Protection is enabled"
+        ))),
+        n => Err(HostError::Error(format!(
+            "textFont: the font has no glyph for {n} characters, which keep their font because Missing Glyph Protection is enabled"
+        ))),
     }
-    Ok(())
 }
 
 // ---- paragraph attributes ----
