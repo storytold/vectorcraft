@@ -295,7 +295,8 @@ pub struct ExportOptions {
     /// the native document cannot be read) restores. Pixel documents with no retained guides omit
     /// the settings when the root reopens in pixels. An artboard export omits guides on other
     /// artboards; an all-art export restores artboard guides as canvas guides when the document
-    /// has multiple artboards.
+    /// has multiple artboards. Root transforms move the settings with the root user space;
+    /// transformed guides that are diagonal or collapsed are omitted with a warning.
     pub preserve_editing: bool,
     /// Write `<metadata>` with the document's title, format and File Info (Dublin Core).
     pub metadata: bool,

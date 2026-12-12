@@ -1531,7 +1531,9 @@ SVG also keeps the document's units and ruler guides in a `<vectorcraft:settings
 that plain read restores them (at most 10,000 valid guides, each on the first matching layer depth first, else
 on the default layer). Pixel documents with no retained guides omit the element when the root reopens in pixels.
 A single-artboard export omits guides on other artboards; an all-art export keeps them but restores artboard
-guides as canvas guides when the document has multiple artboards. No other option writes this element.
+guides as canvas guides when the document has multiple artboards. Root transforms apply to settings and page
+bounds; transforms on child art groups do not. Transformed guides that are diagonal or collapsed are omitted
+with a warning. No other option writes this element.
 
 Saving beyond `save_file` goes through `run_command`: `file.saveAs {path?, format?, options?, svg?}` (the document takes
 on the new file and format; for `format: "ait"`, or a `.ait` path without `format`, it fails with an error that names

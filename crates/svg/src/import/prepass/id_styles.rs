@@ -35,6 +35,32 @@ fn append(out: &mut String, declaration: &simplecss::Declaration<'_>, remaining:
     Ok(())
 }
 
+/// Only declarations that place root coordinates. Keep their order and importance for usvg
+/// to resolve, using the same selector adapter as the artwork pre-pass.
+pub(in crate::import) fn root_geometry_style(xml: &roxmltree::Document) -> Result<String, SvgError> {
+    let mut sheet = simplecss::StyleSheet::new();
+    // This XML has already passed through the artwork pre-pass. Read the same stylesheet
+    // text node as usvg, including its handling of comments within a style element.
+    for style in xml.descendants().filter(|n| n.has_tag_name("style") && n.attribute("type").is_none_or(|t| t == "text/css")) {
+        if let Some(text) = style.text() {
+            sheet.parse_more(text);
+        }
+    }
+    let root = xml.root_element();
+    let mut out = String::new();
+    let mut remaining = usize::try_from(crate::MAX_SVGZ).unwrap_or(usize::MAX);
+    let relevant = |name: &str| matches!(name, "transform" | "transform-origin" | "font" | "font-size");
+    for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(root))) {
+        for declaration in rule.declarations.iter().filter(|d| relevant(d.name)) {
+            append(&mut out, declaration, &mut remaining)?;
+        }
+    }
+    for declaration in simplecss::DeclarationTokenizer::from(root.attribute("style").unwrap_or_default()).filter(|d| relevant(d.name)) {
+        append(&mut out, &declaration, &mut remaining)?;
+    }
+    Ok(out)
+}
+
 pub(super) fn preserve_matches(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, warnings: &mut Vec<String>) -> Result<(), SvgError> {
     preserve_with_limit(svg, xml, edits, warnings, usize::try_from(crate::MAX_SVGZ).unwrap_or(usize::MAX))
 }

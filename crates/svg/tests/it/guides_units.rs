@@ -1,6 +1,6 @@
 //! The document's units and ruler guides that Preserve Editing (`preserve_editing`) keeps in an
 //! SVG's `<metadata>` beside the native document: an import of the SVG as plain art restores them
-//! (#4646), where the art is.
+//! (#4646), where the art is. All SVG inputs here are synthetic and authored for these tests.
 
 use craft_geom::{Rect, shapes};
 use vectorcraft_doc::{Appearance, Artboard, Document, Guide, Node, Unit};
@@ -94,15 +94,26 @@ fn a_transformed_art_group_leaves_the_guides_in_place() {
 }
 
 /// Guides and a shape at the same root coordinates share the viewport mapping, regardless
-/// of alignment, stretching, a malformed attribute, or a rejected view box.
+/// of alignment, stretching, root transforms, a malformed attribute, or a rejected view box.
 #[test]
 fn settings_guides_follow_the_root_viewport_mapping() {
-    for view_box in ["", "0 0 0 100", "0 0 -100 100", "0 0 1e300 100", "invalid", "10.1 20.2 100.1 80.2"] {
-        for aspect in ["none", "xMinYMin", "xMidYMin", "xMaxYMin", "xMinYMid", "xMidYMid", "xMaxYMid", "xMinYMax", "xMidYMax", "xMaxYMax", "invalid"]
-        {
-            for mode in ["meet", "slice"] {
-                let svg = format!(
-                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160" viewBox="{view_box}" preserveAspectRatio="{aspect} {mode}">
+    for root_transform in [
+        "",
+        r#"transform="matrix(1 0 0 1 0 0)""#,
+        r#"transform="translate(20 10)""#,
+        r#"transform="translate(20 10) scale(2 3)""#,
+        r#"transform="invalid""#,
+        r#"transform="translate(20 10)" background-color="red""#,
+        r#"transform="translate(20 10)" background-color="invalid""#,
+        r#"transform="translate(999 999)" style="transform: translate(20px, 10px) scale(2, 3); transform-origin: 10px 20px""#,
+    ] {
+        for view_box in ["", "0 0 0 100", "0 0 -100 100", "0 0 1e300 100", "invalid", "10.1 20.2 100.1 80.2"] {
+            for aspect in
+                ["none", "xMinYMin", "xMidYMin", "xMaxYMin", "xMinYMid", "xMidYMid", "xMaxYMid", "xMinYMax", "xMidYMax", "xMaxYMax", "invalid"]
+            {
+                for mode in ["meet", "slice"] {
+                    let svg = format!(
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160" viewBox="{view_box}" preserveAspectRatio="{aspect} {mode}" {root_transform}>
   <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
     <vc:guide orientation="vertical" position="40"/>
     <vc:guide orientation="horizontal" position="50"/>
@@ -112,24 +123,221 @@ fn settings_guides_follow_the_root_viewport_mapping() {
   </s:namedview>
   <g transform="translate(20 30)"><rect x="20" y="20" width="10" height="10"/></g>
 </svg>"#
-                );
-                let d = import(&svg).unwrap();
-                let mut bounds = None;
-                d.walk(|n| {
-                    if n.path_data().is_some() {
-                        bounds = n.geometric_bounds();
+                    );
+                    let d = import(&svg).unwrap();
+                    let mut bounds = None;
+                    d.walk(|n| {
+                        if n.path_data().is_some() {
+                            bounds = n.geometric_bounds();
+                        }
+                    });
+                    let bounds = bounds.unwrap();
+                    let page = d.artboards[0].rect;
+                    assert!(
+                        [page.x0 - bounds.x0, page.y0 - bounds.y0, page.x1 - bounds.x1, page.y1 - bounds.y1].iter().all(|d| d.abs() < 1e-4),
+                        "{root_transform}, {view_box}, {aspect} {mode}: {page:?}, {bounds:?}"
+                    );
+                    let guides = d.ruler_guides();
+                    assert_eq!(guides.len(), 2, "{view_box}, {aspect} {mode}");
+                    for (guide, edge) in guides.iter().zip([bounds.x0, bounds.y0]) {
+                        assert!((guide.pos - edge).abs() < 1e-4, "{view_box}, {aspect} {mode}: {guides:?}, {bounds:?}");
                     }
-                });
-                let bounds = bounds.unwrap();
-                let page = d.artboards[0].rect;
-                assert!((page.x0 - bounds.x0).abs() < 1e-4 && (page.y0 - bounds.y0).abs() < 1e-4, "{page:?}, {bounds:?}");
-                let guides = d.ruler_guides();
-                assert_eq!(guides.len(), 2, "{view_box}, {aspect} {mode}");
-                for (guide, edge) in guides.iter().zip([bounds.x0, bounds.y0]) {
-                    assert!((guide.pos - edge).abs() < 1e-4, "{view_box}, {aspect} {mode}: {guides:?}, {bounds:?}");
                 }
             }
         }
+    }
+}
+
+/// Root transforms still place settings in a document that contains only metadata.
+#[test]
+fn settings_without_art_follow_the_root_transform() {
+    for (root, x, y) in [
+        ("", 12.0, 15.0),
+        (r#"transform="translate(20 10)""#, 32.0, 25.0),
+        (r#"transform="scale(2 3)" style="transform-origin: 10px 20px""#, 14.0, 5.0),
+        (r#"transform="translate(20 10)" display="none""#, 32.0, 25.0),
+        (r#"transform="invalid""#, 12.0, 15.0),
+        (r#"transform="translate(1e300 0)""#, 12.0, 15.0),
+        (r#"transform="scale(0)""#, 12.0, 15.0),
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" {root}>
+  <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+    <vc:guide orientation="vertical" position="12"/>
+    <vc:guide orientation="horizontal" position="15"/>
+  </vc:settings></metadata>
+</svg>"#
+        );
+        let d = import(&svg).unwrap();
+        let guides = d.ruler_guides();
+        assert_eq!(guides.len(), 2, "{root}");
+        assert!((guides[0].pos - x).abs() < 1e-4 && (guides[1].pos - y).abs() < 1e-4, "{root}: {guides:?}");
+    }
+}
+
+/// Root CSS is resolved as for artwork even when it removes the root wrapper or adds a background.
+#[test]
+fn root_selector_cascade_does_not_take_a_child_transform() {
+    for rule in [
+        "svg:first-child { transform: matrix(1 0 0 1 0 0) }",
+        "svg:first-child { transform: translate(30px, 10px) }",
+        "svg:first-child { background-color: red }",
+        "svg:first-child { transform: matrix(1 0 0 1 0 0) !important }",
+    ] {
+        for view_box in ["", r#"viewBox="0 0 50 50""#] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" {view_box} transform="translate(20 0)">
+<style>{rule}</style>
+<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="112"/></vc:settings></metadata>
+<s:namedview xmlns:s="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:i="http://www.inkscape.org/namespaces/inkscape"><i:page x="112" y="15" width="10" height="10"/></s:namedview>
+<g transform="translate(100 0)"><rect x="12" y="15" width="10" height="10"/></g>
+</svg>"#
+            );
+            let d = import(&svg).unwrap();
+            let mut bounds = None;
+            d.walk(|n| {
+                if n.path_data().is_some() {
+                    bounds = n.geometric_bounds();
+                }
+            });
+            let bounds = bounds.unwrap();
+            let page = d.artboards[0].rect;
+            assert!(
+                [page.x0 - bounds.x0, page.y0 - bounds.y0, page.x1 - bounds.x1, page.y1 - bounds.y1].iter().all(|d| d.abs() < 1e-4),
+                "{rule}, {view_box}: {page:?}, {bounds:?}"
+            );
+            assert!((d.ruler_guides()[0].pos - bounds.x0).abs() < 1e-4, "{rule}, {view_box}");
+        }
+    }
+}
+
+/// Suppressing rendering must not change the origin used for metadata, including percentage
+/// and font-relative origins in a scaled viewport. Pages and guides share that mapping.
+#[test]
+fn hidden_root_keeps_the_transform_origin() {
+    for origin in ["10px 20px", "10% 20%", "1em 2em"] {
+        for view_box in ["", r#"viewBox="0 0 50 50""#] {
+            let svg = |display| {
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" {view_box} display="{display}" transform="scale(2 3)" style="font-size:10px; transform-origin:{origin}">
+<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12"/><vc:guide orientation="horizontal" position="15"/></vc:settings></metadata>
+<s:namedview xmlns:s="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:i="http://www.inkscape.org/namespaces/inkscape"><i:page x="12" y="15" width="10" height="10"/></s:namedview>
+</svg>"#
+                )
+            };
+            let shown = import(&svg("inline")).unwrap();
+            let hidden = import(&svg("none")).unwrap();
+            assert_eq!(hidden.ruler_guides(), shown.ruler_guides(), "{origin}, {view_box}");
+            assert_eq!(hidden.artboards[0].rect, shown.artboards[0].rect, "{origin}, {view_box}");
+        }
+    }
+}
+
+/// Percentage origins use the initial viewport, before an omitted dimension is inferred
+/// from artwork bounds. Settings and artwork must still share that coordinate mapping.
+#[test]
+fn root_percentage_origin_precedes_inferred_document_size() {
+    for size in ["", r#"width="75%" height="60%""#, r#"width="100" height="100""#] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" {size} transform="scale(2)" style="transform-origin:10% 20%">
+<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="40"/><vc:guide orientation="horizontal" position="50"/></vc:settings></metadata>
+<rect x="40" y="50" width="10" height="10"/>
+</svg>"#
+        );
+        let d = import(&svg).unwrap();
+        let mut bounds = None;
+        d.walk(|n| {
+            if n.path_data().is_some() {
+                bounds = n.geometric_bounds();
+            }
+        });
+        let bounds = bounds.unwrap();
+        for (guide, edge) in d.ruler_guides().iter().zip([bounds.x0, bounds.y0]) {
+            assert!((guide.pos - edge).abs() < 1e-4, "{size}: {guide:?}, {bounds:?}");
+        }
+    }
+}
+
+/// Two root-space guides in a synthetic document with the requested root transform.
+fn transformed_guides(transform: &str) -> (Document, Vec<String>) {
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" transform="{transform}">
+  <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+    <vc:guide orientation="vertical" position="12"/>
+    <vc:guide orientation="horizontal" position="15"/>
+  </vc:settings></metadata>
+  <rect width="10" height="10"/>
+</svg>"#
+    );
+    vectorcraft_svg::import_with_report(&svg).unwrap()
+}
+
+/// Axis swaps and reflections preserve a guide's line without a warning.
+#[test]
+fn settings_guides_follow_transformed_axes() {
+    for (transform, expected) in [
+        ("translate(20 30)", [(true, 32.0), (false, 45.0)]),
+        ("translate(80 0) rotate(90)", [(false, 12.0), (true, 65.0)]),
+        ("translate(80 70) scale(-1 -1)", [(true, 68.0), (false, 55.0)]),
+    ] {
+        let (d, warnings) = transformed_guides(transform);
+        let guides = d.ruler_guides();
+        assert_eq!(guides.len(), expected.len(), "{transform}: {guides:?}");
+        for (g, (vertical, pos)) in guides.iter().zip(expected) {
+            assert_eq!(g.vertical, vertical, "{transform}");
+            assert!((g.pos - pos).abs() < 1e-4, "{transform}: {guides:?}");
+        }
+        assert!(warnings.is_empty(), "{transform}: {warnings:?}");
+    }
+}
+
+/// Authored SVGs exercise both output axes: viewport scaling must scale the quarter-turn
+/// rounding allowance too, without making a small real rotation axis-aligned.
+#[test]
+fn settings_guides_keep_quarter_turns_in_nonuniform_viewports() {
+    for (width, height) in [(1000, 10), (10, 1000)] {
+        for (angle, sign) in [(90, 1.0), (-90, -1.0), (270, -1.0)] {
+            let svg = |angle: &str| {
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 100 100" preserveAspectRatio="none" transform="rotate({angle})">
+  <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+    <vc:guide orientation="vertical" position="12"/>
+    <vc:guide orientation="horizontal" position="15"/>
+  </vc:settings></metadata>
+  <rect width="10" height="10"/>
+</svg>"#
+                )
+            };
+            let (doc, warnings) = vectorcraft_svg::import_with_report(&svg(&angle.to_string())).unwrap();
+            let guides = doc.ruler_guides();
+            assert_eq!(guides.len(), 2, "{width}x{height}, {angle}: {guides:?}, {warnings:?}");
+            for (guide, (vertical, pos)) in
+                guides.iter().zip([(false, sign * 12.0 * f64::from(height) / 100.0), (true, -sign * 15.0 * f64::from(width) / 100.0)])
+            {
+                assert_eq!(guide.vertical, vertical);
+                assert!((guide.pos - pos).abs() < 1e-4, "{width}x{height}, {angle}: {guides:?}");
+            }
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let diagonal = (f64::from(angle) + 0.000001).to_string();
+            let (doc, warnings) = vectorcraft_svg::import_with_report(&svg(&diagonal)).unwrap();
+            assert!(doc.ruler_guides().is_empty(), "{width}x{height}, {diagonal}");
+            assert!(warnings.iter().any(|w| w.contains("root transform")), "{warnings:?}");
+        }
+    }
+}
+
+/// A diagonal line cannot be a ruler guide. Warn once and keep any axis-aligned guides.
+#[test]
+fn settings_guides_report_unrepresentable_lines() {
+    for (transform, retained) in [("matrix(1 0 1 1 0 0)", 1), ("rotate(0.000001)", 0), ("rotate(45)", 0)] {
+        let (d, warnings) = transformed_guides(transform);
+        let guides = d.ruler_guides();
+        assert_eq!(guides.len(), retained, "{transform}: {guides:?}");
+        if retained > 0 {
+            assert!(!guides[0].vertical && (guides[0].pos - 15.0).abs() < 1e-4, "{guides:?}");
+        }
+        assert_eq!(warnings.len(), 1, "{transform}: {warnings:?}");
+        assert!(warnings[0].contains("root transform"), "{warnings:?}");
     }
 }
 

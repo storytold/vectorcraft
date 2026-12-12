@@ -246,8 +246,8 @@ pub(crate) fn import_finding(
     // usvg wraps everything in an id-less group carrying the viewBox transform when needed.
     let mut top = tree.root();
     let mut base = Affine::scale(k) * aff(top.transform());
-    // Root metadata uses the viewport mapping, independently of any anonymous art group.
-    let user = Affine::scale(k) * layers::root_viewport(xml.root_element(), size);
+    // Root metadata uses the root element's mapping, independently of any child art group.
+    let user = Affine::scale(k) * layers::root_mapping(&xml, &tree)?;
     if let Some(g) = im.wrapper(top) {
         base *= aff(g.transform());
         top = g;

@@ -156,6 +156,38 @@ impl RootUnits {
     }
 }
 
+/// Root user units → viewport coordinates, including the root element's own transform.
+/// A transform on a child art group belongs to the artwork, not to root metadata.
+pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree) -> Result<Affine, crate::SvgError> {
+    let root = xml.root_element();
+    let viewport = root_viewport(root, tree.size());
+    let style = super::prepass::root_geometry_style(xml)?;
+    if root.attribute("transform").is_none() && style.is_empty() {
+        return Ok(viewport);
+    }
+    // Resolve geometry in an isolated root with one path. usvg owns both the cascade and
+    // origin/length conversion; artwork groups and rendering suppression cannot affect it.
+    // Preserve the initial viewport: with missing dimensions, usvg may replace tree.size()
+    // with artwork bounds after resolving percentage origins. Those bounds are not the origin's base.
+    let mut probe = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg""#);
+    for name in ["width", "height", "viewBox", "preserveAspectRatio", "transform", "transform-origin", "font-size"] {
+        if let Some(value) = root.attribute(name) {
+            probe.push_str(&format!(" {name}=\"{}\"", crate::xml_escape(value)));
+        }
+    }
+    probe.push_str(&format!(r#" style="{style}"><rect width="1" height="1"/></svg>"#));
+    let opt = usvg::Options { dpi: RootUnits::of(root).dpi as f32, font_size: DEFAULT_FONT_SIZE as f32, ..usvg::Options::default() };
+    let resolved = usvg::Tree::from_str(&probe, &opt).map_err(|e| crate::SvgError::Parse(e.to_string()))?;
+    fn path_mapping(group: &usvg::Group) -> Option<Affine> {
+        group.children().iter().find_map(|node| match node {
+            usvg::Node::Path(path) => Some(super::convert::aff(path.abs_transform())),
+            usvg::Node::Group(group) => path_mapping(group),
+            _ => None,
+        })
+    }
+    Ok(path_mapping(resolved.root()).unwrap_or(viewport))
+}
+
 /// Root user units → viewport coordinates. Use the same f32 rectangle validation and
 /// arithmetic as usvg, including rounded rectangle edges, so metadata and art share a mapping.
 /// Missing or invalid view boxes use the viewport itself and therefore the identity mapping.
@@ -278,7 +310,8 @@ pub(super) struct SavedGuide {
 /// kept in a `<vectorcraft:settings>` element of `<metadata>`, the guides' positions taken through
 /// `user` (user units → document points). `None` when the file has no such element. Unknown units
 /// read as none, and guides with an unknown orientation or a position that isn't a finite number
-/// are skipped. Only the first [`MAX_GUIDES`] valid guides are kept, and a warning in `warnings`
+/// are skipped. Root transforms can swap guide axes; diagonal or collapsed guides are skipped
+/// with a warning. Only the first [`MAX_GUIDES`] valid guides are kept, and a warning in `warnings`
 /// says so when more were left out.
 pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: &mut Vec<String>) -> Option<(Option<Unit>, Vec<SavedGuide>)> {
     let el = xml.descendants().find(|n| {
@@ -287,6 +320,7 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
             && n.parent_element().is_some_and(|p| p.tag_name().name() == "metadata")
     })?;
     let units = el.attribute("units").and_then(Unit::named);
+    let mut skipped_direction = false;
     let mut valid = el.children().filter(|n| n.tag_name().namespace() == Some(crate::EDITING_NS) && n.tag_name().name() == "guide").filter_map(|g| {
         let vertical = match g.attribute("orientation")? {
             "vertical" => true,
@@ -294,7 +328,22 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
             _ => return None,
         };
         let at = g.attribute("position")?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
-        let p = user * craft_geom::Point::new(at, at);
+        let [a, b, c, d, ..] = user.as_coeffs();
+        let (dx, dy) = if vertical { (c, d) } else { (a, b) };
+        // Scale the quarter-turn rounding allowance by each output coordinate's mapping,
+        // not the guide's length: a nonuniform viewport can amplify its tiny off-axis residue.
+        let tolerance_x = a.hypot(c) * 16.0 * f64::EPSILON;
+        let tolerance_y = b.hypot(d) * 16.0 * f64::EPSILON;
+        let mapped_vertical = if dx.abs() <= tolerance_x && dy.abs() > tolerance_y {
+            true
+        } else if dy.abs() <= tolerance_y && dx.abs() > tolerance_x {
+            false
+        } else {
+            skipped_direction = true;
+            return None;
+        };
+        let p = user * if vertical { craft_geom::Point::new(at, 0.0) } else { craft_geom::Point::new(0.0, at) };
+        let vertical = mapped_vertical;
         let pos = if vertical { p.x } else { p.y };
         pos.is_finite().then(|| SavedGuide {
             vertical,
@@ -309,6 +358,9 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
     let guides = valid.by_ref().take(MAX_GUIDES).collect();
     if valid.next().is_some() {
         warnings.push(format!("Only the first {MAX_GUIDES} valid ruler guides in the SVG settings were imported; additional guides were left out."));
+    }
+    if skipped_direction {
+        warnings.push("Ruler guides that the root transform makes diagonal or collapses were left out.".into());
     }
     Some((units, guides))
 }
