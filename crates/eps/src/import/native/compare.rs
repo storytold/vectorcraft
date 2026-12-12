@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::build::Frame;
 use super::slots::{OUTLINE_REACH, drawn_box};
 use super::{Arc, Document, Node, NodeKind, Rect};
@@ -699,6 +701,46 @@ pub(super) fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Diff
     compared(&x, &y, &areas, &[])
 }
 
+/// The raster of one visible page, reused while weighing its candidate artboards.
+pub(super) struct PageComparison<'a> {
+    page: vectorcraft_render::Rendered,
+    layers: Cow<'a, Document>,
+    scale: f64,
+    samples: u32,
+}
+
+impl<'a> PageComparison<'a> {
+    pub(super) fn new(visible: &Document, page: Rect, layers: &'a Document) -> Self {
+        let layers = as_printed(layers).map_or(Cow::Borrowed(layers), Cow::Owned);
+        let scale = compare_scale(page);
+        let samples = comparison_samples(visible);
+        #[cfg(test)]
+        REFERENCE_PAGE_DRAWS.with(|draws| draws.set(draws.get() + 1));
+        let rendered = comparison_render(&mut vectorcraft_render::Renderer::new(), visible, page, scale, samples);
+        Self { page: rendered, layers, scale, samples }
+    }
+
+    /// The share of differing pixels. Choosing an artboard uses the total alone.
+    pub(super) fn difference(&self, board: Rect) -> f64 {
+        // The two documents' images can share their keys and have different pixels.
+        let rendered = comparison_render(&mut vectorcraft_render::Renderer::new(), &self.layers, board, self.scale, self.samples);
+        let Some(pixels) = comparable_pixels(&self.page, &rendered) else { return 1.0 };
+        let area = self.page.width as usize * self.page.height as usize;
+        let different = pixels.take(area).filter(|(a, b)| differ(a, b)).count();
+        different as f64 / area as f64
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REFERENCE_PAGE_DRAWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_reference_page_draws() -> usize {
+    REFERENCE_PAGE_DRAWS.with(|draws| draws.replace(0))
+}
+
 /// How two drawings of the same size differ, each drawn on nothing and seen on white, away from
 /// the type in `areas` (pixels), pixels in `skip` counting as alike. Pixels are compared by lightness, and by whether they are inked
 /// at all ([`differ`]): the page of an RGB document is written in the colours' CMYK equivalents,
@@ -729,14 +771,11 @@ fn differing_pixels(
     areas: &[Rect],
     skip: &[Rect],
 ) -> Option<(Vec<bool>, Vec<bool>, Vec<bool>)> {
-    if x.width == 0 || x.height == 0 || x.width != y.width || x.height != y.height {
-        return None;
-    }
+    let pixels = comparable_pixels(x, y)?;
     let (w, h) = (x.width as usize, x.height as usize);
     // Pixels in `skip` count as alike.
     let skipped = in_areas(skip, w, h);
-    let differs: Vec<bool> =
-        x.pixels.as_chunks::<4>().0.iter().zip(y.pixels.as_chunks::<4>().0).zip(&skipped).map(|((p, q), s)| !*s && differ(p, q)).collect();
+    let differs: Vec<bool> = pixels.zip(&skipped).map(|((p, q), s)| !*s && differ(p, q)).collect();
     if !differs.contains(&true) {
         return Some((differs, vec![false; w * h], vec![false; w * h]));
     }
@@ -753,6 +792,17 @@ fn differing_pixels(
         *s = !typed.get(k).copied().unwrap_or(true) && [k - w, k, k + w].iter().all(|n| across.get(*n).copied().unwrap_or(false));
     }
     Some((differs, typed, solid))
+}
+
+/// Corresponding pixels of two nonempty drawings of the same dimensions.
+fn comparable_pixels<'a>(
+    x: &'a vectorcraft_render::Rendered,
+    y: &'a vectorcraft_render::Rendered,
+) -> Option<impl Iterator<Item = (&'a [u8; 4], &'a [u8; 4])>> {
+    if x.width == 0 || x.height == 0 || x.width != y.width || x.height != y.height {
+        return None;
+    }
+    Some(x.pixels.as_chunks::<4>().0.iter().zip(y.pixels.as_chunks::<4>().0))
 }
 
 /// Where the type that shows in `nodes` is, in pixels of `region` drawn at `scale` (with a margin
