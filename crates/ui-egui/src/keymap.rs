@@ -188,6 +188,19 @@ fn defaults_of(key: &str, p: Platform) -> Vec<Binding> {
     out
 }
 
+/// Returns canvas paste bindings from the active keymap, or the defaults before the keymap is built.
+pub fn paste_bindings(keymap: Option<&craft::keymap::Keymap>, platform: Platform) -> Vec<Binding> {
+    if let Some(keymap) = keymap {
+        keymap.catalog().iter().filter(|def| def.command.id.starts_with("edit.paste")).flat_map(|def| keymap.bindings(&def.command)).collect()
+    } else {
+        vectorcraft_engine::command_specs()
+            .iter()
+            .filter(|spec| spec.id.starts_with("edit.paste"))
+            .flat_map(|spec| defaults_of(spec.id, platform))
+            .collect()
+    }
+}
+
 /// Every listed entry as the crate sees it, in dispatch priority: commands (engine, then UI),
 /// panels, tools. Each tool is its own group: tools never cycle.
 pub(crate) fn catalog_defs(platform: Platform, snapshot: &Snapshot) -> Vec<CommandDef> {

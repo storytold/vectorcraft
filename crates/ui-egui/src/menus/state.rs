@@ -193,6 +193,7 @@ pub(crate) fn shown_state_with(
                 app.session.active().is_some_and(|d| !d.selection.is_empty())
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
+        && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
     // Keep conversion labels in the catalog while leaving unavailable rows out of the Type menu.
     let hide_disabled = hidden_when_disabled(id) || matches!(id, "type.convertToAreaType" | "type.convertToPointType");
@@ -259,7 +260,7 @@ pub(crate) fn waits_for_ime(app: &VectorcraftApp, id: &str) -> bool {
 /// targeted layer, group or object, else the selection). Without `ids` (or with an empty list) and
 /// without a subject they are off, as the panel's buttons are: in menus, in the command palette and
 /// on their keys.
-pub(super) const SUBJECT_COMMANDS: [&str; 3] = ["appearance.addFill", "appearance.addStroke", "svgFilter.apply"];
+pub(super) const SUBJECT_COMMANDS: [&str; 4] = ["appearance.addFill", "appearance.addStroke", "effect.apply", "svgFilter.apply"];
 
 /// Is there an Appearance panel subject: a targeted layer, group or object, or a selected one?
 pub(super) fn has_subject(app: &VectorcraftApp) -> bool {
@@ -299,6 +300,9 @@ pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> 
     }
     if let Some(b) = crate::panels::align::button(id) {
         return crate::panels::align::why_off(app, &b);
+    }
+    if id == "path.join" {
+        return vectorcraft_engine::cmd::can_join_selection(&app.session).err().map(Some);
     }
     if let Some(c) = vectorcraft_engine::find_command(id) {
         return match (c.enabled)(&app.session) {
@@ -349,7 +353,7 @@ fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
 fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
     match id {
         // Presentation Mode shows no panel.
-        "window.panel" => app.ui.screen_mode < 3,
+        "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
         // Save is off for a clean document that already has its own file.
         "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || d.is_dirty()),
         "type.bold"
@@ -397,12 +401,15 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         }
         id if saved_selection_slot(id).is_some() => saved_selection_name(app, id).is_some(),
         id if saved_view_slot(id).is_some() => saved_view(app, id).is_some(),
-        "effect.dialog" | "ui.recolorDialog" | "ui.effectGalleryDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        "ui.livePaintGapOptions" => crate::dialogs::live_paint_gaps::can_open(app),
+        "effect.dialog" => has_subject(app),
+        "ui.recolorDialog" | "ui.effectGalleryDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.cropImage" => selected_image(app, |_| true),
         crate::panels::concept_vector::OPEN => crate::panels::concept_vector::eligible(app).is_ok(),
         crate::panels::concept_vector::GENERATE => crate::panels::concept_vector::eligible(app).is_ok(),
         crate::panels::concept_vector::CANCEL => app.concept_runs.busy(),
-        "effect.applyLast" | "effect.last" => app.last_effect.is_some() && app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        "effect.applyLast" => app.last_effect.is_some() && has_subject(app),
+        "effect.last" => app.last_effect.as_ref().is_some_and(|(effect, _)| has_subject(app) && crate::dialogs::effect::can_open(app, effect)),
         "pathfinder.repeat" => app.last_pathfinder.as_ref().is_some_and(|op| {
             let min = crate::panels::pathfinder::minimum_operands(op);
             crate::panels::pathfinder::operands(app) >= min

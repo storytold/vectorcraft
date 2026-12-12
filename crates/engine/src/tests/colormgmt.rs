@@ -532,8 +532,8 @@ fn new_colors_convert_through_the_front_documents_own_profile() {
 }
 
 /// Freeform points in different models, sampled for a CMYK document whose assigned RGB profile is
-/// not the working one, mix and store through the document's own profiles, so the stored ink shows
-/// the color the document displays there.
+/// not the working one, are separated through the document's own profiles and mix as inks, as the
+/// canvas draws them.
 #[test]
 fn mixed_freeform_points_store_through_the_documents_own_profiles() {
     if !super::in_own_process("tests::colormgmt::mixed_freeform_points_store_through_the_documents_own_profiles") {
@@ -562,14 +562,15 @@ fn mixed_freeform_points_store_through_the_documents_own_profiles() {
     // Another session's document puts the working spaces in place as the active settings.
     Session::new().execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let (stored, _) = cmd::expand::gradient_sampler(&g, bounds, d)(at);
-    assert!(matches!(stored, Color::Cmyk { .. }), "stored as CMYK: {stored:?}");
-    let freeform = g.freeform_on(bounds);
-    let (shown, _) = freeform.field_with(vectorcraft_color::freeform::spread_scale(bounds), &|c| own.display_rgb(c)).sample(at);
-    let [r, gr, b] = own.srgb_to_rgb(shown);
-    assert_eq!(stored, own.convert(&Color::rgb(r, gr, b), cms::Model::Cmyk, own.settings().intent), "converted through the document's profiles");
-    let back = own.display_rgb(&stored);
-    assert_eq!(back.len(), shown.len(), "both are RGB triples");
-    assert!(back.iter().zip(shown).all(|(x, y)| (x - y).abs() < 0.02), "the stored ink shows the mixed color: {back:?} vs {shown:?}");
+    let Color::Cmyk { c, m, y, k } = stored else { panic!("stored as CMYK: {stored:?}") };
+    // Halfway between the two points: the mean of their inks, the green separated through the
+    // document's own profiles.
+    let intent = own.settings().intent;
+    let [gc, gm, gy, gk] = own.to_cmyk(&green, intent);
+    let want = [(gc + 0.1) / 2.0, (gm + 0.7) / 2.0, (gy + 0.2) / 2.0, gk / 2.0];
+    assert!([c, m, y, k].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "mixed as inks: {stored:?} vs {want:?}");
+    let working = cms::working().to_cmyk(&green, intent);
+    assert!(working.iter().zip([gc, gm, gy, gk]).any(|(a, b)| (a - b).abs() > 1e-3), "the working profiles separate green differently");
 }
 
 #[test]

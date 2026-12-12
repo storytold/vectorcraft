@@ -27,7 +27,7 @@ use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::recolor::ColorKey;
-use vectorcraft_color::{Color, GradientKind, GradientStop, Paint};
+use vectorcraft_color::{Color, GradientStop, Paint};
 use vectorcraft_doc::{ColorMode, NodeId};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
@@ -47,8 +47,9 @@ pub(crate) enum Target {
     Fill { document: Option<u64>, reverts: u64 },
     /// The stroke proxy of the document it opened in (`None` with no document open).
     Stroke { document: Option<u64>, reverts: u64 },
-    /// The active stop of the gradient in the fill or stroke proxy.
-    GradientStop { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, index: usize },
+    /// The active stop of the gradient in the fill or stroke proxy; `defaults_only`: the gradient is
+    /// the default for new art, and no object changes.
+    GradientStop { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, defaults_only: bool, index: usize },
     /// The active point of the freeform gradient in the fill or stroke proxy.
     FreeformPoint { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, index: usize },
     /// The background colour of this artboard.
@@ -86,12 +87,16 @@ impl Target {
 
     /// A gradient picker edits one appearance row by index: when the proxy no longer shows the node
     /// and row it opened on (the selection changed, or a row was removed or reordered so another
-    /// row sits at its index), its preview and OK would land on an unrelated gradient.
+    /// row sits at its index), its preview and OK would land on an unrelated gradient. The same goes
+    /// for one opened on the default for new art when art comes behind the proxy.
     fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
-        let (Self::GradientStop { stroke, owner: Some(owner), .. } | Self::FreeformPoint { stroke, owner: Some(owner), .. }) = self else {
-            return None;
+        let (stroke, owner, defaults_only) = match self {
+            Self::GradientStop { stroke, owner, defaults_only, .. } => (*stroke, *owner, *defaults_only),
+            Self::FreeformPoint { stroke, owner, .. } => (*stroke, *owner, false),
+            _ => return None,
         };
-        (app.session.proxy_source_id(*stroke) != Some(*owner))
+        let current_owner = app.session.proxy_source_id(stroke);
+        (current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner))
             .then(|| tl!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
     }
 }
@@ -125,30 +130,42 @@ pub(crate) struct ColorDialogs {
     pub pickers: Vec<Open>,
 }
 
+/// The proxy shows the default for new art when the active tool paints with its color.
+/// Otherwise, a proxy without an owner shows the default unless it shows a symbol instance's object.
+fn gradient_defaults_only(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<usize>)>) -> bool {
+    if app.session.tool_paints(stroke) {
+        return true;
+    }
+    owner.is_none() && !app.session.active().is_some_and(|st| st.selection.symbol_part.is_some())
+}
+
 /// What the fill or stroke proxy opens on, its starting colour, and whether the proxy holds a
 /// gradient: when the proxy holds a gradient, the active stop (or freeform point) so picking a
-/// colour edits that stop instead of replacing the gradient with a solid colour.
+/// colour edits that stop instead of replacing the gradient with a solid colour. A freeform gradient
+/// on no object (the default for new art) has stops to edit and no points.
 fn proxy_target(app: &VectorcraftApp, stroke: bool) -> (Target, Color, bool) {
     let (document, reverts) = app.session.active().map_or((None, 0), |st| (Some(st.uid), st.reverts));
     let (f, s) = crate::panels::current_paints(app);
     let paint = if stroke { s } else { f };
     let fallback = if stroke { Target::Stroke { document, reverts } } else { Target::Fill { document, reverts } };
+    // The selected stop or point is one of the active proxy's gradient.
+    let in_front = stroke != app.session.fill_active;
+    let owner = app.session.proxy_source_id(stroke);
+    let defaults_only = gradient_defaults_only(app, stroke, owner);
     match paint {
         Paint::Solid { color, .. } => (fallback, color, false),
-        Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && !app.session.tool_paints(stroke) => {
+        Paint::Gradient(g) if !defaults_only && crate::panels::gradient::proxy_edits_points(app, &g, stroke) => {
             let f = crate::panels::gradient::shown_points(&g);
             if !f.points.is_empty() {
-                let index = app.session.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
-                let owner = app.session.proxy_source_id(stroke);
+                let index = app.session.selected_freeform_point().filter(|i| in_front && *i < f.points.len()).unwrap_or(0);
                 return (Target::FreeformPoint { document, reverts, stroke, owner, index }, f.points[index].color, true);
             }
             (fallback, app.session.last_solid, true)
         }
         Paint::Gradient(g) if !g.gradient.stops.is_empty() => {
-            let index = app.session.selected_stop().unwrap_or(0).min(g.gradient.stops.len() - 1);
-            let owner = app.session.proxy_source_id(stroke);
+            let index = app.session.selected_stop().filter(|_| in_front).unwrap_or(0).min(g.gradient.stops.len() - 1);
             let color = g.gradient.stops[index].color;
-            (Target::GradientStop { document, reverts, stroke, owner, index }, color, true)
+            (Target::GradientStop { document, reverts, stroke, owner, defaults_only, index }, color, true)
         }
         Paint::Gradient(_) => (fallback, app.session.last_solid, true),
         Paint::None | Paint::Pattern { .. } => (fallback, app.session.last_solid, false),
@@ -602,6 +619,9 @@ fn finish(
                 app.status(rows_changed());
                 return;
             }
+            if r.swatch.is_none() && r.picked.color == open.start && super::recolor::is_recolor(dialogs, *parent) {
+                return;
+            }
             // Over Recolor Artwork, a colour picked from a swatch carries the swatch to the row.
             if let Some(swatch) = r.swatch.and_then(|p| picked_row_swatch(app, &open.view, p))
                 && super::recolor::is_recolor(dialogs, *parent)
@@ -663,13 +683,16 @@ fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static s
         Target::Artboard { index, .. } => ("artboard.setProps", json!({ "index": index, "color": color_json(&c) })),
         Target::Stroke { .. } => ("paint.setStroke", json!({ "color": color_json(&c) })),
         Target::Fill { .. } | Target::Answer { .. } | Target::Script { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
-        Target::GradientStop { stroke, owner, index, .. } => {
+        Target::GradientStop { stroke, owner, defaults_only, index, .. } => {
             let mut updated = current_gradient_stops(app, *stroke, *owner).unwrap_or_default();
             if let Some(s) = updated.get_mut(*index) {
                 s.set_color(c, None);
             }
             let mut params = json!({ "stroke": stroke, "stops": stops_json(&updated), "keepModel": true });
             set_owner(&mut params, *owner);
+            if *defaults_only {
+                params["defaultsOnly"] = json!(true);
+            }
             ("paint.editGradient", params)
         }
         Target::FreeformPoint { stroke, owner, index, .. } => {
@@ -701,7 +724,7 @@ fn in_model(cmyk: bool, c: Color) -> Color {
 fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
     // A picker over a command dialog only fills a row; the dialog previews it. A script's picker
     // only answers the script.
-    if matches!(open.target, Target::Answer { .. } | Target::Script { .. })
+    if matches!(open.target, Target::Answer { .. } | Target::Script { .. } | Target::GradientStop { defaults_only: true, .. })
         || !open.target.in_active_document(app)
         || open.target.paint_row_problem(app).is_some()
     {

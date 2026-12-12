@@ -318,6 +318,91 @@ fn a_selection_drag_draws_its_bounding_box_in_the_frame_the_pointer_moves() {
     selection_drag_marks_follow(app);
 }
 
+/// Selection & Anchor Display › Size sets the side of the bounding box's handles, as it sets the anchors': the handle
+/// at the middle of the box's top edge, where a rectangle has no anchor, is drawn smaller at Size 1 and bigger at
+/// Size 7 than at the default Size 3.
+#[test]
+fn the_bounding_box_handles_follow_the_anchor_display_size() {
+    let mut app = drag_app();
+    let id = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let top = app.canvas_view().unwrap().to_screen(Point::new(180.0, 100.0));
+    let mut side_at = |size: u32| {
+        app.session.execute("prefs.set", &json!({"key": "anchorSize", "value": size})).unwrap();
+        let (shapes, mut delta) = frame_output(&mut app, &ctx);
+        delta.clear();
+        // The squares centered on the top edge's middle; the edge's own line there is not square.
+        let squares: Vec<f32> = shapes
+            .iter()
+            .map(Shape::visual_bounding_rect)
+            .filter(|r| r.is_finite() && r.center().distance(top) < 1.0 && (r.width() - r.height()).abs() < 0.5)
+            .map(|r| r.width())
+            .collect();
+        assert!(!squares.is_empty(), "Size {size}: a handle is drawn at the top edge's middle, {top:?}");
+        squares.into_iter().fold(0.0_f32, f32::max)
+    };
+    let (small, default, large) = (side_at(1), side_at(3), side_at(7));
+    assert!(small < default, "Size 1 draws a smaller handle than Size 3: {small} against {default}");
+    assert!(default < large, "Size 7 draws a bigger handle than Size 3: {large} against {default}");
+}
+
+/// A press just inside the outer corner of the drawn bottom-right handle at Selection & Anchor Display › Size 7, where
+/// the handle is drawn bigger than at the default Size, takes the handle: the drag scales the rectangle instead of
+/// turning it.
+#[test]
+fn a_press_on_the_rim_of_a_large_bounding_box_handle_scales() {
+    let mut app = drag_app();
+    let id = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "anchorSize", "value": 7})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let corner = app.canvas_view().unwrap().to_screen(Point::new(210.0, 140.0));
+    let (shapes, mut delta) = frame_output(&mut app, &ctx);
+    delta.clear();
+    let handle = shapes
+        .iter()
+        .map(Shape::visual_bounding_rect)
+        .filter(|r| r.is_finite() && r.center().distance(corner) < 1.0 && (r.width() - r.height()).abs() < 0.5)
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .unwrap_or_else(|| panic!("a handle is drawn at the box's bottom-right corner, {corner:?}"));
+    let rim = handle.max - vec2(0.5, 0.5);
+    assert!(rim.distance(corner) > 5.0 * std::f32::consts::SQRT_2, "the rim is past the default reach: {rim:?} from {corner:?}");
+    let bounds = |app: &VectorcraftApp| app.session.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id)], false).unwrap();
+    let before = bounds(&app);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(rim)]);
+    frame(&mut app, &ctx, vec![press(rim, true)]);
+    for i in 1..=4 {
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(rim + vec2(10.0, 0.0) * i as f32)]);
+    }
+    frame(&mut app, &ctx, vec![press(rim + vec2(40.0, 0.0), false)]);
+    let after = bounds(&app);
+    assert!(after.width() > before.width() + 20.0, "the drag widens the rectangle: {before:?} to {after:?}");
+    // A scale from the bottom-right handle keeps the opposite corner in place; a turn about the centre moves it.
+    assert!((after.x0 - before.x0).abs() < 1e-6 && (after.y0 - before.y0).abs() < 1e-6, "the top-left corner stays: {before:?} to {after:?}");
+}
+
+/// The tools take the bounding box's handles at the side the canvas draws them: from the theme's handle size the last
+/// canvas pass read, grown by Selection & Anchor Display › Size.
+#[test]
+fn the_tools_take_the_box_handles_at_the_side_the_canvas_draws() {
+    let mut app = drag_app();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    assert!(app.canvas.theme_handle_side.is_some(), "the canvas pass reads the theme's handle size");
+    app.canvas.theme_handle_side = Some(10.0);
+    app.session.execute("prefs.set", &json!({"key": "anchorSize", "value": 6})).unwrap();
+    let drawn = super::selection::box_handle_side(&app.session.prefs, 10.0);
+    let info = app.view_info();
+    let taken = app.session.with_tool_context(info, |cx| cx.box_handle_side());
+    assert!((taken - f64::from(drawn)).abs() < 1e-6, "the tools take {taken}, the canvas draws {drawn}");
+    assert!(drawn > super::selection::box_handle_side(&app.session.prefs, 8.0), "a bigger theme handle draws bigger: {drawn}");
+}
+
 /// Drags a selected rectangle with the Selection tool in six frames and checks each frame that moved it: a mark at
 /// its corner after the frame's event, none at its corner before.
 fn selection_drag_marks_follow(mut app: VectorcraftApp) {
@@ -2192,7 +2277,7 @@ fn the_first_view_reports_the_plug_in_effects_it_deferred() {
 /// The render worker's side of a controlled worker: the test thread renders the jobs the canvas
 /// queues, with [`crate::render_worker::render`] and the worker's own renderer and last frame.
 struct WorkerSide {
-    jobs: std::sync::mpsc::Receiver<crate::render_worker::Job>,
+    jobs: crate::render_worker::Jobs,
     done: std::sync::mpsc::Sender<crate::render_worker::Done>,
     renderer: vectorcraft_render::Renderer,
     kept: Option<crate::canvas::KeptFrame>,
@@ -2209,7 +2294,7 @@ impl WorkerSide {
     /// 50 ms: the canvas then keeps sending the document's frames to the worker. False when no job
     /// is queued.
     fn render(&mut self) -> bool {
-        let Some(job) = self.jobs.try_iter().last() else { return false };
+        let Ok(job) = self.jobs.try_recv() else { return false };
         let done = crate::render_worker::render(&mut self.renderer, &mut self.kept, job);
         self.done.send(crate::render_worker::Done { ms: 50.0, ..done }).is_ok()
     }
@@ -2548,7 +2633,7 @@ fn a_pen_drag_over_a_worker_frame_draws_each_move_in_its_frame() {
     // on the worker too.
     app.canvas.whole_frames = true;
     drag(&mut app);
-    let job = side.jobs.try_iter().last().expect("the move is on the worker");
+    let job = side.jobs.try_recv().expect("the move is on the worker");
     let done = crate::render_worker::render(&mut side.renderer, &mut side.kept, job);
     side.done.send(crate::render_worker::Done { ms: 50.0, view_sized: true, ..done }).unwrap();
     drag(&mut app);
@@ -2974,7 +3059,7 @@ fn a_pan_fills_the_area() {
     app.view_mut().unwrap().outline = true;
     app.view_mut().unwrap().center = Point::new(400.0, 150.0);
     frame(&mut app);
-    assert!(jobs.try_iter().last().is_some_and(|j| j.key.outline), "the outline frame is on the worker");
+    assert!(jobs.try_recv().is_ok_and(|j| j.key.outline), "the outline frame is on the worker");
     assert!(fill_jobs.try_recv().is_err() && app.canvas.fill.is_none(), "no fill");
     app.canvas.worker = None;
     app.canvas.fill_worker = None;
@@ -4629,6 +4714,8 @@ fn a_press_on_type_in_a_missing_font_keeps_an_open_dialog() {
     assert_eq!(app.session.tool_options()["editing"], json!(null));
 }
 
+/// Double-clicks still reach the text inside an isolated group when the task bar disappears.
+/// Escape then ends editing before a second Escape leaves isolation.
 #[test]
 fn escape_while_editing_in_isolation_returns_to_selection_tool_and_keeps_isolation_until_second_escape() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -7681,6 +7768,52 @@ fn the_render_worker_thread_copies_a_pan() {
     assert!(wait(&mut worker).reused);
 }
 
+/// While a frame renders, a newer job takes the place of the one waiting: the document of every
+/// job in between is freed at once, and the worker gets only the newest job.
+#[test]
+fn a_newer_job_frees_the_document_of_the_one_waiting() {
+    let (doc, key) = pan_doc();
+    let (mut worker, jobs, _done) = crate::render_worker::Worker::test_channel();
+    let mut submit = |revision: u64| {
+        let doc = std::sync::Arc::new((*doc).clone());
+        let snapshot = std::sync::Arc::downgrade(&doc);
+        let key = CacheKey { revision, ..key.clone() };
+        assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))), "revision {revision} is queued");
+        snapshot
+    };
+    let running = submit(1000);
+    // The frame that renders, not finished while the document goes on changing.
+    let first = jobs.try_recv().expect("the first job starts");
+    let edits: Vec<_> = (1001..1101).map(&mut submit).collect();
+    let kept: Vec<usize> = (0..edits.len()).filter(|i| edits[*i].upgrade().is_some()).collect();
+    assert_eq!(kept, [99], "only the newest job that waits keeps its document");
+    assert!(running.upgrade().is_some(), "and the job that renders");
+    drop(first);
+    assert_eq!(jobs.try_recv().map(|j| j.key.revision).ok(), Some(1100), "the newest job is next");
+    assert!(jobs.try_recv().is_err(), "nothing waits after it");
+    assert!(edits[99].upgrade().is_none(), "nothing keeps its document once it is done");
+}
+
+/// A worker that stops frees the document of the job that waits, and one that has stopped keeps no
+/// document: the canvas is told its job was not queued.
+#[test]
+fn a_stopped_render_worker_keeps_no_document() {
+    let (doc, key) = pan_doc();
+    let (mut worker, jobs, _done) = crate::render_worker::Worker::test_channel();
+    let mut submit = |dx: f64| {
+        let edited = std::sync::Arc::new((*doc).clone());
+        let snapshot = std::sync::Arc::downgrade(&edited);
+        (worker.submit(pan_job(&edited, &key, (dx, 0.0))), snapshot)
+    };
+    let (queued, waiting) = submit(0.0);
+    assert!(queued && waiting.upgrade().is_some(), "the job waits");
+    drop(jobs);
+    assert!(waiting.upgrade().is_none(), "the worker frees the document of the job that waits");
+    let (queued, late) = submit(10.0);
+    assert!(!queued, "not queued");
+    assert!(late.upgrade().is_none(), "its document is freed");
+}
+
 /// #4155: a document's first frame renders on the render worker, not on the UI thread, where a
 /// heavy one froze the window for seconds while it opened. The canvas shows the document's paper
 /// meanwhile, does not queue the frame again while it renders, and shows it once it lands.
@@ -7967,7 +8100,7 @@ struct WorkerCanvas {
     app: VectorcraftApp,
     group: serde_json::Value,
     square: serde_json::Value,
-    jobs: std::sync::mpsc::Receiver<crate::render_worker::Job>,
+    jobs: crate::render_worker::Jobs,
     done: std::sync::mpsc::Sender<crate::render_worker::Done>,
 }
 
@@ -7976,7 +8109,7 @@ struct WorkerCanvas {
 fn finish_worker_frames(
     app: &mut VectorcraftApp,
     ctx: &egui::Context,
-    jobs: &std::sync::mpsc::Receiver<crate::render_worker::Job>,
+    jobs: &crate::render_worker::Jobs,
     done: &std::sync::mpsc::Sender<crate::render_worker::Done>,
 ) {
     for _ in 0..8 {
