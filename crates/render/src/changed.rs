@@ -177,7 +177,15 @@ struct Diff<'a, 'r> {
 impl Diff<'_, '_> {
     /// Members in the same order compare one by one. Members added, removed or restacked count
     /// before and after, except those that kept their place unchanged.
-    fn children(&mut self, old: &[Arc<Node>], new: &[Arc<Node>]) {
+    fn children(&mut self, mut old: &[Arc<Node>], mut new: &[Arc<Node>]) {
+        if old.len() == new.len() {
+            // The unchanged ends already agree in order and draw identically.
+            let same_node = |(a, b)| Arc::ptr_eq(a, b);
+            let Some(first) = old.iter().zip(new).position(|pair| !same_node(pair)) else { return };
+            let suffix = old[first..].iter().zip(&new[first..]).rev().take_while(|&pair| same_node(pair)).count();
+            let end = old.len() - suffix;
+            (old, new) = (&old[first..end], &new[first..end]);
+        }
         if old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.id == b.id) {
             for (a, b) in old.iter().zip(new) {
                 self.node(a, b);
