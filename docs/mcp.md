@@ -1562,8 +1562,8 @@ styles and brushes.
 `edit.colorSettings`, `file.documentColorMode`, `color.convert`, `color.gamutCheck`, `color.loadProfile`,
 `color.removeProfile`, `color.installedProfiles`, `view.proofSetup`, `view.proofSetup.save`, `view.proofColors`,
 `view.overprintPreview`, `view.separationsPreview` and `swatch.setSpot` reject a param of the wrong type, such as
-`"bpc": "no"`, `"on": 1`, `"to": 5` or `"colors": "#fff"`, and change nothing. Omitting a param or giving null keeps
-its default.
+`"bpc": "no"`, `"on": 1`, `"to": 5` or `"colors": "#fff"`, and change nothing. Omitting an optional parameter that defines
+a default, or giving it null, keeps that default. Required parameters must still be provided.
 The desktop app and vectorcraft-cli also list the RGB and CMYK ICC profiles installed in the operating system (#11164):
 `color.installedProfiles {kind?, rescan?}` returns them as `{profiles: [{name, kind, path}], folders, warnings}`. The
 folders read are `System32\spool\drivers\color` on Windows, the system, computer and user ColorSync `Profiles` folders
@@ -1577,22 +1577,23 @@ by its description, or by its file name without the extension when it has none.
 Input, display, output and color space profiles in RGB or CMYK that convert
 both to and from sRGB are listed; gray, device link, abstract and named color profiles are not, and neither is a
 profile with the name of a built-in profile, of a loaded one or of an installed one listed before it. Edit › Color
-Settings, Assign Profile, Document Setup and Proof Setup offer them with the other profiles of their kind, and Print
-and Save PDF list them with the other profiles (`edit.colorSettings` lists them with `system: true`). A setting names
-one by its name. The file is read in place and not copied, and `color.removeProfile` leaves it. VectorCraft reads
+Settings, Assign Profile and Document Setup offer them in the matching RGB or CMYK lists. Proof Setup, Print
+and Save PDF combine the RGB and CMYK profiles (`edit.colorSettings` lists them with `system: true`). A setting names
+one by its name. The file is read in place and not copied. `color.removeProfile` keeps both installed and document-carried profiles. VectorCraft reads
 the folders at most every 5 seconds unless `rescan: true` requests an immediate reading. A lookup by an unlisted
 name refreshes the listing once it is 5 seconds old. If a setting cannot load a listed profile, the next reading
 tries the file again and leaves the profile out if it still cannot read it. A later use of the name starts another
 reading once the listing is 5 seconds old, even if the last reading left the profile out. These retries continue
-until the profile loads or the app restarts. The active document uses a recovered assigned profile on the next color
-conversion when the configured RGB and CMYK working profiles can both load in their expected color spaces.
+until the profile loads or the app restarts. After a successful retry or rescan, the active document uses a recovered
+assigned profile on the next color conversion when the configured RGB and CMYK working profiles can both load in their expected color spaces.
 `rescan: true` re-reads eligible files even when their size and modification time match the previous scan.
 A profile a setting has used stays as it was
 first read until the next start, even when its file changes or is removed. Its entry remains listed while discovery
 is enabled. Saved Color Settings that name an installed profile whose file was removed leave the defaults, and the
 desktop app shows a message naming the profile, also when a profile of the other kind has that name. Document-carried
 profiles in Assign Profile, Document Setup and profile-mismatch messages show their description followed by
-“(document profile)” beside the name.
+“(document profile)” beside the name. Carried bytes stay available while their document, snapshots, clipboard data
+or conversion contexts need them; the registry does not keep them alive on its own.
 OS profile discovery is disabled in the web build and when the desktop control channel or headless server
 has automation roots, including when agent control is enabled in an already open window.
 Previously loaded profiles can still be used from memory for drawing and export after discovery stops.

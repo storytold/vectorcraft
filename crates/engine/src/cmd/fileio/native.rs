@@ -271,7 +271,8 @@ pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Ve
         .into_iter()
         .take(MAX_PROFILES)
         .filter_map(|(name, icc)| match cms::register_document_icc(&icc, &name) {
-            Ok(info) => {
+            Ok((info, owner)) => {
+                doc.carried_profiles.extend(owner);
                 for tag in [&mut doc.color_profiles.rgb, &mut doc.color_profiles.cmyk] {
                     if tag.as_deref() == Some(&name) {
                         *tag = Some(info.name.clone());

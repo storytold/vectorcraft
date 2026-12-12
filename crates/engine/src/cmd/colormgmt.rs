@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Color Profile…",
             [],
             None,
-            "{name} forget a profile color.loadProfile loaded, and the copy kept of it (built-in profiles, profiles installed in the operating system and the working spaces stay) → {removed: name}",
+            "{name} forget a profile color.loadProfile loaded, and the copy kept of it (built-in profiles, document-carried profiles, profiles installed in the operating system and the working spaces stay) → {removed: name}",
             always,
             remove_profile
         ),
@@ -249,7 +249,13 @@ fn touch_all(s: &mut Session) {
 /// in place of the working spaces (none, or no document open: the working spaces). The open
 /// documents redraw when the active settings change.
 pub(crate) fn use_front_profiles(s: &mut Session) {
-    let (rgb, cmyk) = s.active().map(|d| doc_profiles(&d.doc)).unwrap_or_default();
+    let (rgb, cmyk) = s
+        .active()
+        .map(|d| {
+            d.doc.retain_carried_profiles();
+            doc_profiles(&d.doc)
+        })
+        .unwrap_or_default();
     if cms::use_document_profiles(rgb.as_deref(), cmyk.as_deref()) {
         touch_all(s);
     }
@@ -302,7 +308,13 @@ fn load_profile(s: &mut Session, p: &Value) -> Result<Value> {
     // hold the old one. A profile the front document is assigned, loaded after it was removed, is
     // in use again.
     let active = cms::active_settings();
-    let (rgb, cmyk) = s.active().map(|d| doc_profiles(&d.doc)).unwrap_or_default();
+    let (rgb, cmyk) = s
+        .active()
+        .map(|d| {
+            d.doc.retain_carried_profiles();
+            doc_profiles(&d.doc)
+        })
+        .unwrap_or_default();
     let front = [rgb, cmyk].iter().any(|n| n.as_deref() == Some(info.name.as_str()));
     if front || [&working.rgb, &working.cmyk, &active.rgb, &active.cmyk].contains(&&info.name) {
         cms::set_active(&working).map_err(|e| bad(C, e.to_string()))?;
@@ -322,7 +334,7 @@ fn load_profile(s: &mut Session, p: &Value) -> Result<Value> {
 fn remove_profile(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "color.removeProfile";
     let name = text_param(p, "name", C)?.ok_or_else(|| bad(C, "missing `name`"))?;
-    let info = cms::profiles().into_iter().find(|i| i.name == name).ok_or_else(|| bad(C, format!("no profile named `{name}`")))?;
+    let info = cms::profile(name).ok_or_else(|| bad(C, format!("no profile named `{name}`")))?;
     if info.builtin {
         return Err(bad(C, format!("`{name}` is a built-in profile and stays")));
     }
@@ -335,6 +347,9 @@ fn remove_profile(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let active = cms::active_settings();
     if !cms::unregister_icc(&info.name) {
+        if cms::carried_profile(&info.name).is_some() {
+            return Err(bad(C, "The profile is part of document data and cannot be removed here."));
+        }
         return Err(bad(C, format!("no profile named `{name}`")));
     }
     s.unstore_profile(&info.name);
@@ -404,6 +419,7 @@ pub fn doc_profiles(d: &vectorcraft_doc::Document) -> (Option<String>, Option<St
 /// assigned profiles in place of the working spaces, whether or not it is in front
 /// ([`cms::for_document`]).
 pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
+    d.retain_carried_profiles();
     let (rgb, cmyk) = doc_profiles(d);
     cms::for_document(rgb.as_deref(), cmyk.as_deref())
 }
@@ -411,15 +427,18 @@ pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
 fn assign_profile(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.assignProfile";
     let (mut rgb, mut cmyk) = doc_profiles(&s.doc()?.doc);
-    let pick = |key: &str, cur: &mut Option<String>, kind: cms::ProfileKind| -> Result<bool> {
+    let mut chosen_owners = Vec::new();
+    let mut pick = |key: &str, cur: &mut Option<String>, kind: cms::ProfileKind| -> Result<bool> {
         match p.get(key) {
             None => Ok(false),
             Some(Value::Null) => Ok(cur.take().is_some()),
             Some(Value::String(n)) => {
+                let owner = cms::carried_profile(n);
                 let Some(info) = cms::profile(n).filter(|k| k.kind == kind) else {
                     return Err(bad(C, format!("unknown {key} profile `{n}`")));
                 };
                 cms::validate_profile(&info.name, kind).map_err(|e| bad(C, e.to_string()))?;
+                chosen_owners.extend(owner);
                 let changed = cur.as_deref() != Some(info.name.as_str());
                 *cur = Some(info.name);
                 Ok(changed)
@@ -432,12 +451,16 @@ fn assign_profile(s: &mut Session, p: &Value) -> Result<Value> {
         let profiles = vectorcraft_doc::ColorProfiles { rgb: rgb.clone(), cmyk: cmyk.clone() };
         s.edit("Assign Profile", |d, _| {
             d.color_profiles = profiles;
+            d.retain_carried_profiles();
             Ok(())
         })?;
         // The document draws through its profiles now, and a Document Color Mode later in the same
         // batch converts through them. The working spaces stay as they are.
         use_front_profiles(s);
+    } else {
+        s.doc()?.doc.retain_carried_profiles();
     }
+    drop(chosen_owners);
     Ok(json!({"rgb": rgb, "cmyk": cmyk}))
 }
 
@@ -1023,6 +1046,7 @@ pub(crate) fn apply_open_policies_choosing(
         changed = true;
     }
     if rgb_do.is_none() && cmyk_do.is_none() {
+        d.retain_carried_profiles();
         return Ok((notes, changed));
     }
     let (from_rgb, from_cmyk) = (rgb_do.as_ref().and_then(|s| s.as_ref()), cmyk_do.as_ref().and_then(|s| s.as_ref()));
@@ -1042,6 +1066,7 @@ pub(crate) fn apply_open_policies_choosing(
     if cmyk_do.is_some() {
         d.color_profiles.cmyk = None;
     }
+    d.retain_carried_profiles();
     Ok((notes, true))
 }
 

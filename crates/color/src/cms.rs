@@ -24,8 +24,8 @@ pub mod lab;
 pub mod measured;
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -278,7 +278,84 @@ pub fn characterization(name: &str) -> Option<(&'static str, &'static str)> {
 
 static USER: RwLock<Vec<Arc<IccProfile>>> = RwLock::new(Vec::new());
 // Collision identities resolve by name for document actions, but aren't global picker choices.
-static DOCUMENT_ALIASES: RwLock<Vec<Arc<IccProfile>>> = RwLock::new(Vec::new());
+static DOCUMENT_ALIASES: RwLock<Vec<Weak<IccProfile>>> = RwLock::new(Vec::new());
+
+/// Owns carried profile bytes for a document, its snapshots, or clipboard data.
+#[derive(Clone)]
+pub struct DocumentProfile(Arc<IccProfile>);
+
+impl std::fmt::Debug for DocumentProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DocumentProfile").field(&self.0.name).finish()
+    }
+}
+
+fn document_profile(name: &str) -> Option<Arc<IccProfile>> {
+    DOCUMENT_ALIASES.read().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).find(|p| p.name == name)
+}
+
+/// Retain carried data by its registered identity, without discovering or reading files.
+pub fn carried_profile(name: &str) -> Option<DocumentProfile> {
+    document_profile(canonical_name(name)).map(DocumentProfile)
+}
+
+#[derive(Default)]
+struct ProfileOwnerState {
+    names: Vec<String>,
+    owners: Vec<DocumentProfile>,
+}
+
+impl ProfileOwnerState {
+    fn refresh(&mut self) {
+        self.owners = self.names.iter().filter_map(|name| carried_profile(name)).collect();
+    }
+}
+
+/// Runtime ownership of the carried profiles a document version or clipboard needs.
+/// Each clone has its own handles, and adopts newly available data before making a snapshot.
+#[derive(Default)]
+pub struct ProfileOwners(Mutex<ProfileOwnerState>);
+
+impl Clone for ProfileOwners {
+    fn clone(&self) -> Self {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.refresh();
+        Self(Mutex::new(ProfileOwnerState { names: state.names.clone(), owners: state.owners.clone() }))
+    }
+}
+
+impl std::fmt::Debug for ProfileOwners {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_list().entries(state.owners.iter()).finish()
+    }
+}
+
+// Ownership is runtime state, not document or clipboard content.
+impl PartialEq for ProfileOwners {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Extend<DocumentProfile> for ProfileOwners {
+    fn extend<T: IntoIterator<Item = DocumentProfile>>(&mut self, profiles: T) {
+        let state = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        for profile in profiles {
+            state.names.push(profile.0.name.clone());
+            state.owners.push(profile);
+        }
+    }
+}
+
+impl ProfileOwners {
+    /// Keep only the named carried resources. The replacement owns them before old handles drop.
+    pub fn retain_named<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.names = names.into_iter().map(str::to_owned).collect();
+        state.refresh();
+    }
+}
 /// Counts the profiles [`register_icc`] has registered ([`profiles_generation`]).
 static PROFILES_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -296,9 +373,7 @@ fn builtin_rgb_cache(name: &str) -> Option<Arc<IccProfile>> {
 /// A profile the user loaded, else one installed in the operating system, by name.
 fn user_profile(name: &str) -> Option<Arc<IccProfile>> {
     let loaded = USER.read().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.name == name).cloned();
-    loaded
-        .or_else(|| DOCUMENT_ALIASES.read().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.name == name).cloned())
-        .or_else(|| installed::load(name).and_then(Result::ok))
+    loaded.or_else(|| document_profile(name)).or_else(|| installed::load(name).and_then(Result::ok))
 }
 
 /// Whether a carried profile should defer to a builtin or a profile explicitly registered by
@@ -327,7 +402,7 @@ pub fn validate_profile(name: &str, kind: ProfileKind) -> Result<(), CmsError> {
     }
 }
 
-/// The installed profiles changed: conversions through a profile looked up by name are made again.
+/// The profile catalog changed: conversions through a profile looked up by name are made again.
 fn installed_changed() {
     PROFILES_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
@@ -373,19 +448,12 @@ pub fn profile(name: &str) -> Option<ProfileInfo> {
     profiles()
         .into_iter()
         .find(|p| p.name == name)
-        .or_else(|| {
-            DOCUMENT_ALIASES.read().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.name == name).map(|p| ProfileInfo {
-                name: p.name.clone(),
-                kind: p.kind,
-                builtin: false,
-                system: false,
-            })
-        })
+        .or_else(|| document_profile(name).map(|p| ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: false }))
         .or_else(|| installed::pinned_kind(name).map(|kind| ProfileInfo { name: name.into(), kind, builtin: false, system: true }))
 }
 
-/// Every profile available: built-in first, then user-loaded, then installed in the operating
-/// system ([`installed::list`]) except those with the name of a loaded one.
+/// Every picker profile: built-in first, then explicitly loaded and noncolliding carried
+/// profiles, then installed profiles ([`installed::list`]) except names already offered.
 pub fn profiles() -> Vec<ProfileInfo> {
     let mut v: Vec<ProfileInfo> = BUILTIN_RGB
         .iter()
@@ -394,6 +462,12 @@ pub fn profiles() -> Vec<ProfileInfo> {
         .collect();
     for p in USER.read().unwrap_or_else(|e| e.into_inner()).iter() {
         v.push(ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: false });
+    }
+    // Noncolliding carried names remain available while their documents own them.
+    for p in DOCUMENT_ALIASES.read().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade) {
+        if document_profile_name(&p.name).is_none() && !v.iter().any(|info| info.name == p.name) {
+            v.push(ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: false });
+        }
     }
     let loaded = v.len();
     for p in installed::list().iter() {
@@ -450,9 +524,10 @@ fn register_parsed_icc(p: IccProfile, working: Option<&ColorSettings>) -> Result
 /// Register a native document's carried bytes without shadowing an installed profile.
 /// Built-ins and explicitly registered names retain precedence. On an OS-name collision only
 /// the document's tag changes, to a deterministic identity that native saves embed again.
-pub fn register_document_icc(bytes: &[u8], name: &str) -> Result<ProfileInfo, CmsError> {
+/// Keep the returned owner with the document and any snapshots or transfers that need its profile.
+pub fn register_document_icc(bytes: &[u8], name: &str) -> Result<(ProfileInfo, Option<DocumentProfile>), CmsError> {
     if registered_or_builtin(name) {
-        return profile(name).ok_or_else(|| CmsError::UnknownProfile(name.into()));
+        return profile(name).map(|info| (info, None)).ok_or_else(|| CmsError::UnknownProfile(name.into()));
     }
     let digest = format!("{:x}", Sha256::digest(bytes));
     let saved = document_profile_identity(name);
@@ -461,48 +536,65 @@ pub fn register_document_icc(bytes: &[u8], name: &str) -> Result<ProfileInfo, Cm
     {
         return Err(CmsError::BadProfile(format!("{label}: the embedded bytes differ from the document profile's identity")));
     }
-    let saved_alias = saved.is_some();
-    if !saved_alias && profile(name).is_none() {
-        return register_icc(bytes, Some(name.into()));
+    // The strong reference covers both the comparison and the returned registration.
+    if let Some(existing) = document_profile(name)
+        && existing.bytes()? == bytes
+    {
+        return Ok(owned_document_profile(existing));
     }
-    if icc_bytes(name).is_ok_and(|installed| installed.as_ref() == bytes) {
-        return profile(name).ok_or_else(|| CmsError::UnknownProfile(name.into()));
-    }
-    let alias = if saved_alias { name.into() } else { format!("{name} (document ICC {digest})") };
-    // The key is reserved for carried bytes. Check the transform before recording the profile.
-    let p = IccProfile::from_bytes(Some(alias.clone()), bytes)?;
+    let mut p = IccProfile::from_bytes(Some(name.into()), bytes)?;
     if p.kind == ProfileKind::Gray || !p.usable() {
         return Err(CmsError::Unsupported(format!("{name}: no usable RGB or CMYK transform to/from sRGB")));
     }
-    let info = ProfileInfo { name: alias.clone(), kind: p.kind, builtin: false, system: false };
-    let mut u = DOCUMENT_ALIASES.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = u.iter().find(|p| p.name == alias) {
+    let system = installed::load(name).and_then(Result::ok);
+    let mut aliases = DOCUMENT_ALIASES.write().unwrap_or_else(|e| e.into_inner());
+    aliases.retain(|p| p.strong_count() > 0);
+    // Another opening may have registered the name while these bytes were parsed.
+    let existing = aliases.iter().filter_map(Weak::upgrade).find(|p| p.name == name);
+    if let Some(existing) = existing.as_ref()
+        && existing.bytes()? == bytes
+    {
+        return Ok(owned_document_profile(existing.clone()));
+    }
+    let system_name = installed::contains_name(name);
+    if existing.is_none()
+        && system_name
+        && let Some(system) = system.as_ref().filter(|p| p.bytes().is_ok_and(|installed| installed == bytes))
+    {
+        return Ok((ProfileInfo { name: system.name.clone(), kind: system.kind, builtin: false, system: true }, None));
+    }
+    let collision = system_name || existing.is_some();
+    p.name = if saved.is_some() || !collision { name.into() } else { format!("{name} (document ICC {digest})") };
+    if let Some(existing) = aliases.iter().filter_map(Weak::upgrade).find(|existing| existing.name == p.name) {
         if existing.bytes()? != bytes {
             return Err(CmsError::BadProfile("the embedded profile key already names different bytes".into()));
         }
-        return Ok(info);
+        return Ok(owned_document_profile(existing));
     }
-    u.push(Arc::new(p));
-    drop(u);
+    let p = Arc::new(p.with_document_lifetime());
+    aliases.push(Arc::downgrade(&p));
+    drop(aliases);
     clear_proof_cache();
     PROFILES_GENERATION.fetch_add(1, Ordering::Relaxed);
-    Ok(info)
+    Ok(owned_document_profile(p))
+}
+
+fn owned_document_profile(p: Arc<IccProfile>) -> (ProfileInfo, Option<DocumentProfile>) {
+    let info = ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: false };
+    (info, Some(DocumentProfile(p)))
 }
 
 /// Forget a profile [`register_icc`] registered (by its name); `false` when there is none of that
-/// name (the built-in profiles can't be removed). Settings that name it no longer resolve, so a
-/// caller checks [`active_settings`] first.
+/// name. Built-in and carried profiles belong to their owners and cannot be removed here.
+/// Callers check [`active_settings`] first and refresh settings that used the removed profile.
 pub fn unregister_icc(name: &str) -> bool {
     let mut u = USER.write().unwrap_or_else(|e| e.into_inner());
     let before = u.len();
     u.retain(|x| x.name != name);
-    let mut removed = u.len() != before;
+    let removed = u.len() != before;
     drop(u);
-    let mut aliases = DOCUMENT_ALIASES.write().unwrap_or_else(|e| e.into_inner());
-    let before = aliases.len();
-    aliases.retain(|p| p.name != name);
-    removed |= aliases.len() != before;
-    drop(aliases);
+    // Carried registrations belong to their owners, not the explicitly loaded profile store.
+    DOCUMENT_ALIASES.write().unwrap_or_else(|e| e.into_inner()).retain(|p| p.strong_count() > 0);
     if removed {
         clear_proof_cache();
         PROFILES_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -510,9 +602,9 @@ pub fn unregister_icc(name: &str) -> bool {
     removed
 }
 
-/// A number that changes whenever [`register_icc`] registers a profile, [`unregister_icc`]
-/// removes one or the installed profiles change ([`installed`]): conversions through a profile looked up by name, such as those of a
-/// [`ProofTarget::Cmyk`] proof, give the same colors as long as the number stays the same.
+/// Changes when a named profile is registered, removed, or finally released, and when the
+/// installed catalog changes or is explicitly rescanned. Conversions through a profile looked
+/// up by name, such as a [`ProofTarget::Cmyk`] proof, give the same colors while it stays the same.
 pub fn profiles_generation() -> u64 {
     PROFILES_GENERATION.load(Ordering::Relaxed)
 }
@@ -1388,6 +1480,7 @@ struct ActiveCms {
     requested: [Option<String>; 2],
 }
 
+static ACTIVE_PENDING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: RwLock<Option<ActiveCms>> = RwLock::new(None);
 static WORKING: RwLock<Option<Arc<Cms>>> = RwLock::new(None);
 const RGB_IS_SRGB: u8 = 1;
@@ -1419,6 +1512,19 @@ pub fn active() -> Arc<Cms> {
 /// The active settings of the process, as [`use_document_profiles`] or [`set_active`] last put them
 /// in place.
 fn installed() -> Arc<Cms> {
+    if ACTIVE_PENDING.load(Ordering::Acquire) {
+        let pending = ACTIVE.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(current) = pending {
+            for (requested, actual, kind) in [
+                (&current.requested[0], &current.cms.settings.rgb, ProfileKind::Rgb),
+                (&current.requested[1], &current.cms.settings.cmyk, ProfileKind::Cmyk),
+            ] {
+                if let Some(name) = requested.as_deref().filter(|name| canonical_name(name) != actual) {
+                    let _ = validate_profile(name, kind);
+                }
+            }
+        }
+    }
     let previous = {
         let active = ACTIVE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(current) = active.as_ref().filter(|current| current.cms.generation == profiles_generation()) {
@@ -1435,23 +1541,12 @@ fn installed() -> Arc<Cms> {
     if old.cms.generation == profiles_generation() {
         return old.cms;
     }
-    let working = installed_working();
     let [rgb, cmyk] = old.requested.each_ref().map(|name| name.as_deref());
-    let settings = document_settings(&working.settings, rgb, cmyk);
-    let next = if settings == working.settings {
-        working
-    } else {
-        match Cms::new(&settings) {
-            Ok(mut c) => {
-                c.working = Some(working);
-                Arc::new(c)
-            }
-            Err(_) => working,
-        }
-    };
+    let next = document_context(rgb, cmyk);
     let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
     if let Some(current) = active.as_mut().filter(|current| Arc::ptr_eq(&current.cms, &old.cms) && current.requested == old.requested) {
         current.cms = next.clone();
+        publish_pending(current);
         publish_active_flags(&current.cms);
     }
     active.as_ref().map(|current| current.cms.clone()).unwrap_or(next)
@@ -1527,27 +1622,48 @@ pub fn set_active(settings: &ColorSettings) -> Result<(), CmsError> {
 /// is not of its model, leaves the working space. The working settings stay as they are. True when
 /// the active settings changed.
 pub fn use_document_profiles(rgb: Option<&str>, cmyk: Option<&str>) -> bool {
-    let working = installed_working();
-    let st = document_settings(&working.settings, rgb, cmyk);
     let old = installed();
-    let requested = [rgb.map(str::to_owned), cmyk.map(str::to_owned)];
-    if st == old.settings {
-        let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(current) = active.as_mut().filter(|current| Arc::ptr_eq(&current.cms, &old)) {
-            current.requested = requested;
+    let next = document_context(rgb, cmyk);
+    let changed = next.settings != old.settings;
+    install(next, [rgb.map(str::to_owned), cmyk.map(str::to_owned)]);
+    changed
+}
+
+/// Select assignments and construct their context in one profile generation.
+fn document_context(rgb: Option<&str>, cmyk: Option<&str>) -> Arc<Cms> {
+    document_context_selecting(rgb, cmyk, || {})
+}
+
+fn document_context_selecting(rgb: Option<&str>, cmyk: Option<&str>, mut after_selection: impl FnMut()) -> Arc<Cms> {
+    loop {
+        let generation = profiles_generation();
+        let working = installed_working();
+        let settings = document_settings(&working.settings, rgb, cmyk);
+        after_selection();
+        // Repeated command syncs must retain the context identity used by rendering caches.
+        // Validate assignments first so pending profiles can still recover, and only reuse a
+        // context from this generation and these working spaces.
+        let reusable =
+            ACTIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|active| active.cms.clone()).filter(|cms| {
+                cms.generation == generation && cms.settings == settings && cms.working.as_ref().is_some_and(|w| Arc::ptr_eq(w, &working))
+            });
+        let next = if settings == working.settings {
+            working
+        } else if let Some(cms) = reusable {
+            cms
+        } else {
+            match Cms::new(&settings) {
+                Ok(mut cms) => {
+                    cms.working = Some(working);
+                    Arc::new(cms)
+                }
+                Err(_) => working,
+            }
+        };
+        if generation == profiles_generation() {
+            return next;
         }
-        return false;
     }
-    if st == working.settings {
-        install(working, requested);
-        return true;
-    }
-    // The working settings were checked when they were set; a working profile removed since then
-    // leaves the active settings as they are.
-    let Ok(mut cms) = Cms::new(&st) else { return false };
-    cms.working = Some(working);
-    install(Arc::new(cms), requested);
-    true
 }
 
 /// The working settings `working` with the profiles a document is assigned (`None`: none) in place
@@ -1563,38 +1679,33 @@ fn document_settings(working: &ColorSettings, rgb: Option<&str>, cmyk: Option<&s
     st
 }
 
-/// How many contexts [`for_document`] keeps.
+/// How many live contexts [`for_document`] can reuse.
 const DOCUMENT_CONTEXTS: usize = 8;
 
 /// The color-management context a document assigned the profiles `rgb` and `cmyk` (`None`: none)
 /// draws through: the one [`use_document_profiles`] would make active for it. A context that is the
-/// active or the working one is that one; the others are kept for the same working settings and
-/// loaded profiles, so the same document gets the same context again. A profile that cannot be
-/// loaded gives the working settings.
+/// active or the working one is that one; other live contexts are reused for the same working
+/// settings and loaded profiles. Weak cache entries let unused contexts release their carried
+/// profile data. A profile that cannot be loaded gives the working settings.
 pub fn for_document(rgb: Option<&str>, cmyk: Option<&str>) -> Arc<Cms> {
-    static KEPT: Mutex<Vec<(u64, Arc<Cms>)>> = Mutex::new(Vec::new());
-    let working = installed_working();
-    let st = document_settings(&working.settings, rgb, cmyk);
+    static KEPT: Mutex<Vec<(u64, Weak<Cms>)>> = Mutex::new(Vec::new());
+    let next = document_context(rgb, cmyk);
     let installed = installed();
-    if st == installed.settings {
+    if next.settings == installed.settings && next.generation == installed.generation {
         return installed;
     }
-    if st == working.settings {
-        return working;
-    }
-    let generation = profiles_generation();
+    let Some(working) = next.working.as_ref() else { return next };
+    let generation = next.generation;
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    kept.retain(|(g, c)| *g == generation && c.working.as_ref().is_some_and(|w| Arc::ptr_eq(w, &working)));
-    if let Some((_, c)) = kept.iter().find(|(_, c)| c.settings == st) {
-        return c.clone();
+    kept.retain(|(g, c)| *g == generation && c.upgrade().is_some_and(|c| c.working.as_ref().is_some_and(|w| Arc::ptr_eq(w, working))));
+    if let Some(c) = kept.iter().filter_map(|(_, c)| c.upgrade()).find(|c| c.settings == next.settings) {
+        return c;
     }
-    let Ok(mut cms) = Cms::new(&st) else { return working };
-    cms.working = Some(working);
-    let cms = Arc::new(cms);
+    let cms = next;
     if kept.len() >= DOCUMENT_CONTEXTS {
         kept.remove(0);
     }
-    kept.push((generation, cms.clone()));
+    kept.push((generation, Arc::downgrade(&cms)));
     cms
 }
 
@@ -1622,7 +1733,16 @@ pub fn with_active<R>(cms: Arc<Cms>, f: impl FnOnce() -> R) -> R {
 fn install(cms: Arc<Cms>, requested: [Option<String>; 2]) {
     let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
     let current = active.insert(ActiveCms { cms, requested });
+    publish_pending(current);
     publish_active_flags(&current.cms);
+}
+
+fn publish_pending(current: &ActiveCms) {
+    let names = [&current.cms.settings.rgb, &current.cms.settings.cmyk];
+    ACTIVE_PENDING.store(
+        current.requested.iter().zip(names).any(|(requested, actual)| requested.as_deref().is_some_and(|name| canonical_name(name) != actual)),
+        Ordering::Release,
+    );
 }
 
 fn conversion_flags(cms: &Cms) -> u8 {
@@ -1640,6 +1760,9 @@ fn active_conversion_flags() -> u8 {
     let scoped = SCOPED_FLAGS.with(Cell::get);
     if scoped & SCOPED_SET != 0 {
         return scoped;
+    }
+    if ACTIVE_PENDING.load(Ordering::Acquire) {
+        return conversion_flags(&installed());
     }
     let published = ACTIVE_FLAGS.load(Ordering::Acquire);
     if published >> ACTIVE_FLAG_BITS == profiles_generation() {

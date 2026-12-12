@@ -69,8 +69,8 @@ pub(crate) enum InkSpace {
     Proofed(u32),
 }
 
-/// What [`Ink::Proofed`] paints with: its number, the color settings and the proof setup.
-type Proof = (u32, Arc<Cms>, vectorcraft_color::cms::ProofSetup, u64);
+/// What [`Ink::Proofed`] paints with: its number, source context, setup, profile generation, and pinned device.
+type Proof = (u32, Arc<Cms>, vectorcraft_color::cms::ProofSetup, u64, Arc<Cms>);
 
 /// The proofs [`proofed_ink`] registered last, the newest last: a few, for renderers drawing with
 /// different ones.
@@ -93,7 +93,14 @@ pub(crate) struct ProofHold(#[allow(dead_code)] Arc<Proof>);
 /// loaded profiles ([`cms::profiles_generation`]), and a new one when any of them changes. The
 /// proof stays registered while the hold returned with it is kept.
 pub(crate) fn proofed_ink(proof: &vectorcraft_color::cms::ProofSetup) -> (Ink, ProofHold) {
-    let (c, profiles) = (cms::active(), cms::profiles_generation());
+    let (c, profiles, device) = loop {
+        let c = cms::active();
+        let profiles = cms::profiles_generation();
+        let device = Arc::new(c.resolved_proof(proof));
+        if profiles == cms::profiles_generation() {
+            break (c, profiles, device);
+        }
+    };
     let mut proofs = PROOFS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(p) = proofs.iter().find(|p| Arc::ptr_eq(&p.1, &c) && p.2 == *proof && p.3 == profiles) {
         return (Ink::Proofed(p.0), ProofHold(p.clone()));
@@ -105,7 +112,7 @@ pub(crate) fn proofed_ink(proof: &vectorcraft_color::cms::ProofSetup) -> (Ink, P
     {
         proofs.remove(i);
     }
-    let p = Arc::new((number, c, proof.clone(), profiles));
+    let p = Arc::new((number, c, proof.clone(), profiles, device));
     proofs.push(p.clone());
     (Ink::Proofed(number), ProofHold(p))
 }
@@ -125,7 +132,7 @@ fn proofed_rgb(number: u32, c: &Color) -> [f32; 3] {
         p
     });
     match proof {
-        Some(p) => p.1.proof_color(c, &p.2),
+        Some(p) => p.4.proof_color(c, &p.2),
         None => c.to_rgb(),
     }
 }
@@ -923,5 +930,26 @@ mod tests {
         assert_eq!(Ink::Display.fixed8([12, 34, 56, 78]), [12, 34, 56, 78]);
         assert_eq!(Ink::K.rgb(&Color::gray(0.25)), [0.75; 3]);
         assert_eq!(Ink::Cmy.rgb(&Color::cmyk(0.1, 0.2, 0.3, 0.4)), [0.9, 0.8, 0.7]);
+    }
+    #[test]
+    fn solid_proof_frames_pin_success_and_failure_until_the_next_generation() {
+        let name = "Solid Frame Proof RGB";
+        let proof = cms::ProofSetup { target: cms::ProofTarget::Rgb(name.into()), preserve_numbers: true, ..Default::default() };
+        let color = Color::rgb(0.3, 0.5, 0.7);
+        let (missing, _hold) = proofed_ink(&proof);
+        let Ink::Proofed(number) = missing else { panic!("proof ink") };
+        let before = proofed_rgb(number, &color);
+        let bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+        cms::register_icc(&bytes, Some(name.into())).unwrap();
+        assert_eq!(proofed_rgb(number, &color), before, "the failed frame keeps its unavailable device");
+        let (recovered, _hold) = proofed_ink(&proof);
+        let Ink::Proofed(next) = recovered else { panic!("proof ink") };
+        let after = proofed_rgb(next, &color);
+        assert_ne!(after, before, "a later frame resolves the recovered device");
+        cms::unregister_icc(name);
+        assert_eq!(proofed_rgb(next, &color), after, "a successful frame retains its device after removal");
+        let (missing_again, _hold) = proofed_ink(&proof);
+        let Ink::Proofed(last) = missing_again else { panic!("proof ink") };
+        assert_eq!(proofed_rgb(last, &color), before);
     }
 }

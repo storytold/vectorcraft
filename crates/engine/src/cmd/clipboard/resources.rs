@@ -1203,6 +1203,7 @@ impl Imported {
 impl Clipboard {
     /// `nodes` (from `src`) and the resources of `src` they use.
     pub(crate) fn gather(src: &Document, nodes: Vec<Node>) -> Self {
+        src.retain_carried_profiles();
         let library = OnceCell::new();
         let used = Used::of(&Defs::of(src, &library), &nodes);
         Self::with_used(src, &used, &library, nodes)
@@ -1218,6 +1219,7 @@ impl Clipboard {
             _ => vec![],
         };
         Self {
+            carried_profiles: src.carried_profiles.clone(),
             images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
             symbols: src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect(),
             symbol_options: src

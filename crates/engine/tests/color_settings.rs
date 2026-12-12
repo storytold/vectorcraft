@@ -2214,6 +2214,9 @@ fn removing_a_user_shadow_refreshes_current_contexts_and_keeps_snapshots() {
 
 #[test]
 fn native_carried_profiles_isolate_os_collisions_and_round_trip() {
+    if check_carried_profile_reopen_in_child().unwrap() {
+        return;
+    }
     let _r = restored_settings();
     let folder = installed_folder("installed-carried");
     let reference = "Carried reference RGB #11316";
@@ -2327,7 +2330,15 @@ fn assert_carried_profile_round_trip(
         let saved = folder.join(format!("isolated.{ext}"));
         exec(s, "file.saveAs", json!({"path": saved}));
         exec(s, "file.close", json!({}));
-        assert!(cms::unregister_icc(alias), "reopen must read the carried bytes without a cached alias");
+        assert!(!cms::unregister_icc(alias), "the retained document snapshot still owns its carried profile");
+        // A fresh process proves the saved file supplies its profile without evicting a live
+        // snapshot's registration. Check both cold and already-registered reopen paths.
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "native_carried_profiles_isolate_os_collisions_and_round_trip"])
+            .env("VC_CARRIED_REOPEN", json!({"path": saved, "alias": alias, "sample": sample, "color": color}).to_string())
+            .output()?;
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
         exec(s, "document.open", json!({"path": saved}));
         let reopened = &s.doc()?.doc;
         assert_eq!(reopened.color_profiles.rgb.as_deref(), Some(alias));
@@ -2336,6 +2347,23 @@ fn assert_carried_profile_round_trip(
         assert_eq!(vectorcraft_engine::cmd::colormgmt::doc_cms(reopened).rgb_to_srgb(sample), color);
     }
     Ok(())
+}
+
+fn check_carried_profile_reopen_in_child() -> Result<bool, Box<dyn std::error::Error>> {
+    let Some(input) = std::env::var_os("VC_CARRIED_REOPEN") else { return Ok(false) };
+    let input: serde_json::Value = serde_json::from_str(&input.to_string_lossy())?;
+    let alias = input["alias"].as_str().ok_or("missing carried profile alias")?;
+    let sample: [f32; 3] = serde_json::from_value(input["sample"].clone())?;
+    let color: [f32; 3] = serde_json::from_value(input["color"].clone())?;
+    assert!(cms::profile(alias).is_none(), "cold reopen starts without the carried registration");
+    let mut s = session();
+    exec(&mut s, "document.open", json!({"path": input["path"]}));
+    let reopened = &s.doc()?.doc;
+    assert_eq!(reopened.color_profiles.rgb.as_deref(), Some(alias));
+    assert_eq!(cms::icc_bytes(alias)?, cms::icc_bytes(cms::WIDE_GAMUT_RGB)?);
+    assert!(!cms::profiles().iter().any(|p| p.name == alias));
+    assert_eq!(vectorcraft_engine::cmd::colormgmt::doc_cms(reopened).rgb_to_srgb(sample), color);
+    Ok(true)
 }
 
 /// Inspect the actual PDF output through the importer and renderer independently of the front
@@ -2390,4 +2418,119 @@ fn open_convert_keeps_an_unreadable_source_tag_and_converts_the_other_model() {
         assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("RGB") && w.as_str().unwrap().contains("not converted")));
         assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("CMYK colors were converted")));
     }
+}
+
+#[test]
+fn carried_profile_ownership_follows_document_snapshots_and_clipboard_data() {
+    let _r = restored_settings();
+    let name = "Clipboard Lifetime RGB #11316";
+    let bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let (info, owner) = cms::register_document_icc(&bytes, name).unwrap();
+    let mut s = session();
+    rect(&mut s, 1.0, 1.0, 10.0, 10.0);
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    doc.carried_profiles.extend(owner);
+    doc.color_profiles.rgb = Some(info.name.clone());
+    let snapshot = doc.clone();
+    let clipboard = vectorcraft_engine::cmd::clipboard::Clipboard::from_document(&doc);
+    drop(doc);
+    assert!(cms::profile(&info.name).is_some(), "snapshots and clipboard retain the source");
+    drop(snapshot);
+    assert_eq!(cms::icc_bytes(&info.name).unwrap().as_ref(), bytes.as_ref(), "clipboard outlives the closed document");
+    let transfer = clipboard.to_document();
+    drop(clipboard);
+    assert!(cms::profile(&info.name).is_some(), "clipboard documents retain ownership too");
+    drop(transfer);
+    assert!(cms::profile(&info.name).is_none(), "the last owner releases the profile");
+}
+
+/// Replace the explicitly chosen working context without discarding document data.
+fn release_previous_color_contexts() -> Result<(), cms::CmsError> {
+    cms::set_active(&cms::ColorSettings::default())
+}
+
+#[test]
+fn assigned_carried_profiles_survive_source_close_and_undo_snapshots() {
+    let _r = restored_settings();
+    let name = "Assigned Carried RGB #11316";
+    let bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let (info, owner) = cms::register_document_icc(&bytes, name).unwrap();
+    let mut source = vectorcraft_doc::Document::new(20.0, 20.0);
+    source.color_profiles.rgb = Some(info.name.clone());
+    source.carried_profiles.extend(owner);
+    let mut s = session();
+    exec(&mut s, "edit.assignProfile", json!({"rgb": info.name}));
+    let assigned = s.doc().unwrap().doc.clone();
+    let rejected = s.execute("color.removeProfile", &json!({"name": info.name})).unwrap_err();
+    assert!(rejected.to_string().contains("document data"));
+    assert!(!cms::unregister_icc(&info.name), "forgetting loaded profiles does not remove carried registrations");
+    assert!(s.execute("edit.assignProfile", &json!({"rgb": "No Such Carried RGB"})).is_err());
+    assert!(std::sync::Arc::ptr_eq(&assigned, &s.doc().unwrap().doc), "a rejected assignment keeps the current snapshot");
+    drop(source);
+    exec(&mut s, "edit.undo", json!({}));
+    drop(assigned);
+    release_previous_color_contexts().unwrap();
+    let retained = cms::icc_bytes(&info.name);
+    assert!(retained.is_ok(), "the redo snapshot retains its carried profile");
+    assert_eq!(retained.unwrap().as_ref(), bytes.as_ref());
+    exec(&mut s, "edit.redo", json!({}));
+    let snapshot = s.doc().unwrap().doc.clone();
+    s.close_document(0);
+    release_previous_color_contexts().unwrap();
+    assert_eq!(cms::icc_bytes(&info.name).unwrap().as_ref(), bytes.as_ref(), "a snapshot outlives both documents");
+    drop(snapshot);
+    assert!(cms::profile(&info.name).is_none());
+}
+
+#[test]
+fn late_carried_data_is_adopted_without_dirtying_the_document() {
+    let _r = restored_settings();
+    let name = "Late Carried RGB #11316";
+    let mut doc = vectorcraft_doc::Document::new(20.0, 20.0);
+    doc.color_profiles.rgb = Some(name.into());
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    assert_eq!(vectorcraft_engine::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc).settings().rgb, cms::SRGB);
+    let bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let (_, owner) = cms::register_document_icc(&bytes, name).unwrap();
+    let snapshot = (*s.doc().unwrap().doc).clone();
+    drop(owner);
+    release_previous_color_contexts().unwrap();
+    let retained = cms::icc_bytes(name);
+    assert!(retained.is_ok(), "cloning a version adopts newly available carried data");
+    assert_eq!(retained.unwrap().as_ref(), bytes.as_ref());
+    assert!(!s.doc().unwrap().is_dirty(), "adopting profile data is not a document edit");
+    let decoded: vectorcraft_doc::Document = serde_json::from_value(serde_json::to_value(&snapshot).unwrap()).unwrap();
+    assert_eq!(snapshot, decoded, "runtime ownership is not serialized document content");
+    s.close_document(0);
+    release_previous_color_contexts().unwrap();
+    assert!(cms::profile(name).is_some(), "the independent snapshot retains its assigned data");
+    drop(snapshot);
+    assert!(cms::profile(name).is_none());
+}
+
+#[test]
+fn clipboard_retains_a_carried_working_profile_after_working_spaces_change() {
+    let _r = restored_settings();
+    let name = "Clipboard Working RGB #11316";
+    let bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let (_, owner) = cms::register_document_icc(&bytes, name).unwrap();
+    cms::set_active(&cms::ColorSettings { rgb: name.into(), ..Default::default() }).unwrap();
+    let mut s = Session::new();
+    s.add_document(vectorcraft_doc::Document::new(20.0, 20.0), None);
+    let art = rect(&mut s, 1.0, 1.0, 10.0, 10.0);
+    select(&mut s, &[art]);
+    exec(&mut s, "edit.copy", json!({}));
+    let clipboard = std::mem::take(&mut s.clipboard);
+    let transfer = clipboard.to_document();
+    drop(owner);
+    s.close_document(0);
+    release_previous_color_contexts().unwrap();
+    let retained = cms::icc_bytes(name);
+    assert!(retained.is_ok(), "the clipboard retains the carried working profile");
+    assert_eq!(retained.unwrap().as_ref(), bytes.as_ref());
+    drop(clipboard);
+    assert!(cms::profile(name).is_some(), "a transfer keeps its source resources");
+    drop(transfer);
+    assert!(cms::profile(name).is_none());
 }

@@ -601,6 +601,39 @@ fn with_active_keeps_its_working_settings_while_another_thread_sets_them() {
 }
 
 #[test]
+fn repeated_document_sync_preserves_context_until_settings_or_profiles_change() {
+    const CHILD: &str = "VC_COLOR_CONTEXT_REUSE_CHILD";
+    const TEST: &str = "cms::tests::repeated_document_sync_preserves_context_until_settings_or_profiles_change";
+    if std::env::var_os(CHILD).is_none() {
+        // Active settings and profile generations are process-wide.
+        let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", TEST]).env(CHILD, "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    set_active(&ColorSettings::default()).unwrap();
+    assert!(use_document_profiles(Some(DISPLAY_P3), Some(DEVICE_CMYK)));
+    let first = active();
+    assert!(!use_document_profiles(Some(DISPLAY_P3), Some(DEVICE_CMYK)));
+    assert!(Arc::ptr_eq(&first, &active()), "command syncs preserve ink and proof cache identity");
+    assert!(Arc::ptr_eq(&first, &document_context(Some(DISPLAY_P3), Some(DEVICE_CMYK))), "selection reuses the active context before construction");
+    assert!(Arc::ptr_eq(&first, &for_document(Some(DISPLAY_P3), Some(DEVICE_CMYK))));
+
+    assert!(use_document_profiles(Some(PROPHOTO_RGB), Some(DEVICE_CMYK)));
+    let changed = active();
+    assert!(!Arc::ptr_eq(&first, &changed), "changed assignments replace the context");
+    let bytes = icc::builtin_rgb_bytes(DISPLAY_P3).unwrap();
+    let profile = register_icc(&bytes, Some("Context reuse generation".into())).unwrap();
+    assert!(!use_document_profiles(Some(PROPHOTO_RGB), Some(DEVICE_CMYK)));
+    let refreshed = active();
+    assert!(!Arc::ptr_eq(&changed, &refreshed), "a new profile generation invalidates the context");
+    assert_eq!(refreshed.generation, profiles_generation());
+    assert!(!use_document_profiles(Some(PROPHOTO_RGB), Some(DEVICE_CMYK)));
+    assert!(Arc::ptr_eq(&refreshed, &active()), "the refreshed context can be reused");
+    assert!(unregister_icc(&profile.name));
+}
+
+#[test]
 fn a_document_gets_the_same_context_for_the_same_profiles() {
     // Other tests load profiles meanwhile, and a load makes the contexts again: try until one pair
     // of calls sees none.

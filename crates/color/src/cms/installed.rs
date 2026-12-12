@@ -145,6 +145,12 @@ pub(super) fn pinned_kind(name: &str) -> Option<ProfileKind> {
     state().pinned(name).map(|p| p.kind)
 }
 
+/// Whether the current installed catalog names this profile, without discovery or file I/O.
+pub(super) fn contains_name(name: &str) -> bool {
+    let st = state();
+    st.pinned(name).is_some() || st.listed.iter().any(|entry| entry.name == name)
+}
+
 /// The operating system's color profile folders: `%SystemRoot%\System32\spool\drivers\color` on
 /// Windows; `/System/Library/ColorSync/Profiles`, `/Library/ColorSync/Profiles` and
 /// `~/Library/ColorSync/Profiles` on macOS; `/usr/share/color/icc`, `/usr/local/share/color/icc`,
@@ -1072,5 +1078,142 @@ mod tests {
         assert!(load(name).is_none());
         let st = state();
         assert!(st.loaded.is_empty() && st.failed.is_empty() && st.retry_names.is_empty());
+    }
+    #[test]
+    fn active_assignments_retry_only_after_the_failed_listing_expires() {
+        let f = Folders::new("active-retry");
+        let name = "Retry Active RGB";
+        let path = f.dir.join("rgb.icc");
+        let bytes = described(cms::DISPLAY_P3, name);
+        std::fs::write(&path, &bytes).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        std::fs::remove_file(&path).unwrap();
+        cms::set_active(&cms::ColorSettings::default()).unwrap();
+        cms::use_document_profiles(Some(name), Some(cms::DEVICE_CMYK));
+        assert_eq!(cms::active().settings().rgb, cms::SRGB);
+        std::fs::write(&path, b"invalid").unwrap();
+        set_listing_age(FRESH + Duration::from_secs(1));
+        assert_eq!(cms::active().settings().rgb, cms::SRGB, "a failed retry keeps the working space");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(cms::active().settings().rgb, cms::SRGB, "a fresh failure remains cached");
+        set_listing_age(FRESH + Duration::from_secs(1));
+        let sample = [0.3, 0.5, 0.7];
+        let expected = cms::Cms::new(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap().rgb_to_srgb(sample);
+        assert_eq!(crate::Color::rgb(sample[0], sample[1], sample[2]).to_rgb(), expected, "implicit conversions retry pending assignments too");
+        assert_eq!(cms::active().settings().rgb, name, "headless conversion retries without an explicit rescan");
+        assert_eq!(cms::active().settings().cmyk, cms::DEVICE_CMYK);
+        let new_name = "New Active RGB";
+        cms::use_document_profiles(Some(new_name), None);
+        assert_eq!(cms::active().settings().rgb, cms::SRGB);
+        std::fs::write(f.dir.join("new.icc"), described(cms::DISPLAY_P3, new_name)).unwrap();
+        set_listing_age(FRESH + Duration::from_secs(1));
+        assert_eq!(cms::active().settings().rgb, new_name, "an assignment absent from the original catalog can recover too");
+        cms::set_active(&cms::ColorSettings::default()).unwrap();
+        let readings = state().readings;
+        set_listing_age(FRESH + Duration::from_secs(1));
+        cms::active();
+        assert_eq!(state().readings, readings, "contexts without pending assignments keep the fast path");
+    }
+
+    #[test]
+    fn assignment_selection_restarts_when_a_profile_recovers_during_construction() {
+        let f = Folders::new("selection-generation");
+        let name = "Recovered Selection RGB";
+        let path = f.dir.join("rgb.icc");
+        let bytes = described(cms::DISPLAY_P3, name);
+        std::fs::write(&path, &bytes).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        std::fs::remove_file(&path).unwrap();
+        cms::set_active(&cms::ColorSettings::default()).unwrap();
+        let mut repaired = false;
+        let context = cms::document_context_selecting(Some(name), Some(cms::DEVICE_CMYK), || {
+            if !repaired {
+                repaired = true;
+                std::fs::write(&path, &bytes).unwrap();
+                rescan();
+            }
+        });
+        assert_eq!(context.settings().rgb, name, "retry the requested name instead of the selected fallback");
+        assert_eq!(context.settings().cmyk, cms::DEVICE_CMYK);
+        assert_eq!(context.generation, cms::profiles_generation());
+        assert_eq!(cms::document_context(Some("Unavailable RGB"), Some(cms::DEVICE_CMYK)).settings().rgb, cms::SRGB);
+        cms::set_active(&cms::ColorSettings::default()).unwrap();
+    }
+
+    #[test]
+    fn carried_profiles_live_only_while_an_owner_or_context_needs_them() {
+        let _f = Folders::new("carried-lifetime");
+        let name = "Carried Lifetime RGB";
+        let bytes = described(cms::DISPLAY_P3, name);
+        assert!(cms::register_document_icc(b"invalid", name).is_err());
+        let (info, owner) = cms::register_document_icc(&bytes, name).unwrap();
+        let owner = owner.unwrap();
+        assert!(!cms::unregister_icc(&info.name), "live carried registrations belong to their owners");
+        let (_, duplicate) = cms::register_document_icc(&bytes, name).unwrap();
+        let other_bytes = described(cms::WIDE_GAMUT_RGB, name);
+        let different = cms::register_document_icc(&other_bytes, name);
+        assert!(different.is_ok(), "different carried bytes keep independent identities");
+        let (other, other_owner) = different.unwrap();
+        assert_ne!(info.name, other.name);
+        assert_eq!(cms::icc_bytes(&other.name).unwrap().as_ref(), other_bytes);
+        assert!(cms::register_document_icc(&bytes, &other.name).is_err(), "an identity cannot name different carried bytes");
+        drop(other_owner);
+        assert!(cms::profile(&other.name).is_none());
+        let snapshot = owner.clone();
+        drop(owner);
+        drop(snapshot);
+        assert_eq!(cms::icc_bytes(&info.name).unwrap().as_ref(), bytes, "a second registration owns the same bytes");
+        let context = cms::for_document(Some(&info.name), None);
+        assert_eq!(context.settings().rgb, info.name);
+        drop(duplicate);
+        assert!(cms::profile(&info.name).is_some(), "a live context owns its source profile");
+        drop(context);
+        assert!(cms::profile(&info.name).is_none(), "the registry does not own carried bytes");
+        assert!(cms::icc_bytes(&info.name).is_err());
+        assert!(!cms::unregister_icc(&info.name), "expired registry entries are not registered profiles");
+    }
+
+    #[test]
+    fn carried_profile_release_invalidates_proof_tables_after_the_last_snapshot() {
+        let _f = Folders::new("carried-proof-release");
+        let name = "Expired Proof Device RGB";
+        let bytes = described(cms::DISPLAY_P3, name);
+        let (_, owner) = cms::register_document_icc(&bytes, name).unwrap();
+        let snapshot = owner.clone();
+        let context = cms::Cms::default();
+        let proof = cms::ProofSetup { target: cms::ProofTarget::Rgb(name.into()), preserve_numbers: true, ..Default::default() };
+        let before = context.proof_lut(&proof);
+        drop(owner);
+        assert!(Arc::ptr_eq(&before, &context.proof_lut(&proof)), "a live snapshot keeps the same device");
+        let gray = cms::icc_bytes(cms::GRAY).unwrap();
+        assert!(cms::register_document_icc(&gray, "Invalid Carried RGB").is_err());
+        assert!(Arc::ptr_eq(&before, &context.proof_lut(&proof)), "a rejected profile does not invalidate the device");
+        drop(snapshot);
+        assert!(cms::profile(name).is_none(), "numeric tables do not keep profile bytes alive");
+        let after = context.proof_lut(&proof);
+        assert!(!Arc::ptr_eq(&before, &after), "the expired device invalidates cached proof tables");
+        assert_ne!(before.apply([0.3, 0.5, 0.7]), after.apply([0.3, 0.5, 0.7]));
+    }
+
+    #[test]
+    fn carried_profiles_stay_separate_from_an_unreadable_installed_name() {
+        let f = Folders::new("carried-unreadable-name");
+        let name = "Unavailable Installed RGB";
+        let path = f.dir.join("rgb.icc");
+        std::fs::write(&path, described(cms::DISPLAY_P3, name)).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        set_listing_age(Duration::ZERO);
+        std::fs::remove_file(&path).unwrap();
+        let bytes = described(cms::WIDE_GAMUT_RGB, name);
+        let (info, owner) = cms::register_document_icc(&bytes, name).unwrap();
+        assert_ne!(info.name, name, "a listed but unreadable installed name stays separate");
+        assert!(cms::profile(name).unwrap().system);
+        assert!(cms::validate_profile(name, ProfileKind::Rgb).is_err());
+        assert_eq!(cms::icc_bytes(&info.name).unwrap().as_ref(), bytes);
+        drop(owner);
+        assert!(cms::profile(&info.name).is_none());
     }
 }

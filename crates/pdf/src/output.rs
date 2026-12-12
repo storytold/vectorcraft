@@ -163,6 +163,7 @@ impl Default for ColorOut {
 /// the defaults), so the two can differ. An assigned profile that isn't available leaves its
 /// working space, with a warning in the second value.
 pub(crate) fn document_cms(doc: &Document) -> (Arc<Cms>, Vec<String>) {
+    doc.retain_carried_profiles();
     let mut source = cms::active();
     let mut notes = vec![];
     let assigned = [(&doc.color_profiles.rgb, ProfileKind::Rgb, "RGB"), (&doc.color_profiles.cmyk, ProfileKind::Cmyk, "CMYK")];

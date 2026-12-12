@@ -35,6 +35,12 @@ impl ColorProfiles {
 }
 
 impl Document {
+    /// Retain assigned carried profiles without changing document content or saved state.
+    /// Read-only consumers can adopt a profile that became available after this version opened.
+    pub fn retain_carried_profiles(&self) {
+        self.carried_profiles.retain_named([self.color_profiles.rgb.as_deref(), self.color_profiles.cmyk.as_deref()].into_iter().flatten());
+    }
+
     /// Files before format v3 kept the assigned profiles under [`LEGACY_PROFILES_KEY`] in
     /// `unknown`: move them to [`Document::color_profiles`].
     pub fn migrate_color_profiles(&mut self) {

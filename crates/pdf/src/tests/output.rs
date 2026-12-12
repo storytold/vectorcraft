@@ -759,7 +759,7 @@ fn an_unavailable_assigned_profile_keeps_the_other_models_pinned_source() {
         // A carried source with its own identity also survives the other model's failure.
         std::fs::write(&path, &bytes).unwrap();
         cms::installed::rescan();
-        let carried = cms::register_document_icc(&original, name).unwrap();
+        let (carried, _owner) = cms::register_document_icc(&original, name).unwrap();
         let _profile = RemoveProfile(carried.name.clone());
         assert_eq!(cms::document_profile_name(&carried.name), Some(name));
         d.color_profiles.rgb = Some(carried.name.clone());

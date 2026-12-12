@@ -122,6 +122,8 @@ pub struct Clipboard {
     /// from outside an open document. Paste compares them with the destination's
     /// ([`super::colormgmt::paste_mismatches`]).
     pub source_profiles: Option<[String; 2]>,
+    /// Keeps carried source profiles available after closing the source document.
+    pub carried_profiles: vectorcraft_color::cms::ProfileOwners,
     /// The colors were converted for this paste ([`super::colormgmt::paste_profiles`]): back in the
     /// source document its resources of the same names are compared with them, as another
     /// document's are, while its layers are still found by id.
@@ -291,9 +293,10 @@ impl Clipboard {
     /// One newly made clipboard object and the source document resources it uses. Type-range
     /// Copy builds an object from selected runs rather than copying a whole document node.
     pub fn from_node(st: &DocState, node: Node) -> Self {
+        let context = super::colormgmt::doc_cms(&st.doc);
         let mut clip = Self::gather(&st.doc, vec![node]);
         clip.source_doc = Some(st.uid);
-        clip.source_profiles = Some(super::colormgmt::effective_profiles(&st.doc));
+        clip.keep_source_profiles(&context);
         clip
     }
 
@@ -352,13 +355,21 @@ impl Clipboard {
         let bounds = nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
         // Art on no artboard has no source artboard: in-place pastes put it back where it was (#1924).
         let board = bounds.and_then(|b| d.artboard_at(b.center()));
-        Self {
+        let context = super::colormgmt::doc_cms(d);
+        let mut clip = Self {
             source_artboard: board.and_then(|i| d.artboards.get(i)).map(|a| a.rect),
             source_layers,
             source_doc: Some(st.uid),
-            source_profiles: Some(super::colormgmt::effective_profiles(d)),
             ..Self::gather(d, nodes)
-        }
+        };
+        clip.keep_source_profiles(&context);
+        clip
+    }
+
+    fn keep_source_profiles(&mut self, context: &vectorcraft_color::cms::Cms) {
+        let profiles = [context.settings().rgb.clone(), context.settings().cmyk.clone()];
+        self.carried_profiles.retain_named(profiles.iter().map(String::as_str));
+        self.source_profiles = Some(profiles);
     }
 
     /// Every object of `src` (each top-level layer's contents) with its resources, for Place and
@@ -400,6 +411,7 @@ impl Clipboard {
     /// A standalone document holding the objects and their resources (SVG export).
     pub fn to_document(&self) -> Document {
         let mut d = Document::new(100.0, 100.0);
+        d.carried_profiles = self.carried_profiles.clone();
         d.images = self.images.clone();
         d.symbols = self.symbols.clone();
         d.patterns = self.patterns.clone();
@@ -490,6 +502,7 @@ impl Clipboard {
             guides: self.guides.clone(),
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
+            carried_profiles: self.carried_profiles.clone(),
             colors_converted: self.colors_converted,
             units: self.units,
         }
