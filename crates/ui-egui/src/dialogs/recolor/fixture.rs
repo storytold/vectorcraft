@@ -82,14 +82,9 @@ fn open_over_app() -> (VectorcraftApp, impl FnMut(&mut VectorcraftApp, Vec<Event
     (app, draw)
 }
 
-/// The rects of the modal scrim that the frame `out` painted over the canvas of `app`, at a point of the canvas that
-/// no dialog covers. The frame must also paint the scrim somewhere, so the search can find it.
-fn scrims_over_canvas(app: &VectorcraftApp, out: &egui::FullOutput) -> usize {
-    use craft::ui::runtime::env::Env;
-    use craft::ui::style::rgba_color;
-    let mut scrim = egui::Color32::TRANSPARENT;
-    let mut theme = crate::testing::ui_context().run_ui(Default::default(), |ui| scrim = rgba_color(Env::of(ui).tokens.tokens().color.surface.scrim));
-    theme.textures_delta.clear();
+/// The translucent rects that the frame `out` painted over the window behind the dialogs of `app`: those that cover a
+/// point of the canvas no dialog covers, or the window's top corner.
+fn scrims_behind_dialogs(app: &VectorcraftApp, out: &egui::FullOutput) -> usize {
     let at = app.canvas_view().expect("a canvas").rect.left_top() + egui::vec2(20.0, 20.0);
     let nodes = out.platform_output.accesskit_update.as_ref().map(|u| u.nodes.clone()).unwrap_or_default();
     for bounds in nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Dialog).filter_map(|(_, n)| n.bounds()) {
@@ -97,23 +92,21 @@ fn scrims_over_canvas(app: &VectorcraftApp, out: &egui::FullOutput) -> usize {
         assert!(!covers, "the probe {at:?} lies on the canvas outside every dialog, not in {bounds:?}");
     }
     let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
-    let scrims: Vec<Rect> = shapes
+    let corner = Pos2::new(1.0, 1.0);
+    shapes
         .iter()
         .filter_map(|shape| if let egui::Shape::Rect(rect) = shape { Some(rect) } else { None })
-        .filter(|rect| rect.fill.a() > 0 && rect.fill.to_opaque() == scrim.to_opaque())
-        .map(|rect| rect.rect)
-        .collect();
-    assert!(!scrims.is_empty(), "the modal layer still dims the window around the canvas");
-    scrims.iter().filter(|rect| rect.contains(at)).count()
+        .filter(|rect| (1..u8::MAX).contains(&rect.fill.a()) && (rect.rect.contains(at) || rect.rect.contains(corner)))
+        .count()
 }
 
-/// Recolor Artwork previews its colors on the art, so its modal layer leaves the canvas undimmed (#10590).
+/// Recolor Artwork previews its colors on the art, so it leaves the window behind it undimmed (#10590).
 #[test]
-fn recolor_artwork_leaves_the_canvas_undimmed() {
+fn recolor_artwork_leaves_the_window_undimmed() {
     let (mut app, mut draw) = open_over_app();
     assert!(app.dialogs().unwrap().with(|host| host.is_open::<RecolorDialog>()), "Recolor Artwork is open");
     let out = draw(&mut app, vec![]);
-    assert_eq!(scrims_over_canvas(&app, &out), 0, "no scrim over the canvas while Recolor Artwork previews");
+    assert_eq!(scrims_behind_dialogs(&app, &out), 0, "no scrim over the window while Recolor Artwork previews");
     // A click on the canvas stays blocked: it does not reach the tool and clear the selection.
     let at = app.canvas_view().unwrap().rect.left_top() + egui::vec2(20.0, 20.0);
     let selected = app.session.doc().unwrap().selection.clone();
@@ -148,10 +141,10 @@ fn a_theme_picker_click_on_the_canvas_is_a_pick() {
     assert!(at.len() == 2 && (at[0] - 20.0).abs() < 0.5 && (at[1] - 20.0).abs() < 0.5, "at the point clicked: {at:?}");
 }
 
-/// A Color Picker opened from a row of Recolor Artwork leaves the canvas undimmed too: neither its own scrim nor the
-/// one of the dialog below it covers the canvas (#10590).
+/// A Color Picker opened from a row of Recolor Artwork leaves the window undimmed too, as the dialog below it does
+/// (#10590).
 #[test]
-fn a_row_color_picker_leaves_the_canvas_undimmed() {
+fn a_row_color_picker_leaves_the_window_undimmed() {
     use craft::color_ui::ui::ColorPickerDialog;
     use craft::ui::runtime::requests::ColorRequest;
     let (mut app, mut draw) = open_over_app();
@@ -164,7 +157,7 @@ fn a_row_color_picker_leaves_the_canvas_undimmed() {
     assert!(dialogs.with(|host| host.get::<ColorPickerDialog>().is_some()), "the row's Color Picker is open");
     assert!(dialogs.with(|host| host.is_open::<RecolorDialog>()), "over Recolor Artwork");
     let out = draw(&mut app, vec![]);
-    assert_eq!(scrims_over_canvas(&app, &out), 0, "no scrim over the canvas while the row's picker is open");
+    assert_eq!(scrims_behind_dialogs(&app, &out), 0, "no scrim over the window while the row's picker is open");
 }
 
 /// Recolor Artwork over an app, in a window-sized fixture.
