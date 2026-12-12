@@ -113,8 +113,10 @@ pub(crate) struct Unsaved {
     sampled: Option<Instant>,
     /// The last accepted local snapshot, kept separate from values merged from other windows.
     local: Option<AppSettings>,
-    /// The last rejected local snapshot, kept until a corrected or reverted sample is accepted.
+    /// The last rejected local snapshot, kept until a later sample is accepted.
     rejected: Option<AppSettings>,
+    /// The last write failure, separate from a newer sample that could not be submitted.
+    write_error: Option<String>,
 }
 
 impl Unsaved {
@@ -133,22 +135,25 @@ impl Unsaved {
         format!("Changes to the preferences are not being saved: {why}")
     }
 
-    /// A save failed with `e`. A save that begins to fail is news, shown at once.
-    fn failed(&mut self, e: &SettingsError) -> bool {
+    fn error_message(e: &SettingsError) -> String {
         let why = match e {
             SettingsError::ReadOnly(why) | SettingsError::Serialize(why) => why.clone(),
             SettingsError::Io(e) => e.to_string(),
         };
-        let message = Self::because(&why);
+        Self::because(&why)
+    }
+
+    /// A save that begins to fail is news, shown at once.
+    fn failed(&mut self, message: String) -> bool {
         if self.message.as_ref() == Some(&message) {
             return false;
         }
-        log::warn!("the preferences were not saved: {e}");
+        log::warn!("{message}");
         self.message = Some(message);
         true
     }
 
-    /// The file took the changes: the message leaves the status bar. Says whether it was there.
+    /// The failure no longer applies: clear its message if it is still in the status bar.
     fn saved(&mut self, app: &mut VectorcraftApp) -> bool {
         self.shown = false;
         let was_up = self.message.take().is_some_and(|message| message == app.ui.status);
@@ -228,24 +233,33 @@ pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSett
         changed |= unsaved.rejected.as_ref().or(unsaved.local.as_ref()).is_some_and(|last| unsaved.changed(last, &settings));
         if let Err(e) = submit(&mut store, &mut unsaved.local, &settings) {
             unsaved.rejected = Some(settings);
-            let failed = unsaved.failed(&e);
-            let redraw = unsaved.show(app, changed || failed);
-            return Some(if redraw { now } else { now + SAVE_EVERY });
-        }
-        if unsaved.rejected.take().is_some() && !store.is_dirty() && !store.is_read_only() {
-            // Reverting a rejected edit can recover without scheduling a write.
-            redraw = unsaved.saved(app);
+            changed |= unsaved.failed(Unsaved::error_message(&e));
+        } else if unsaved.rejected.take().is_some() {
+            // A corrected sample exposes the accepted write's outstanding error, if any.
+            if let Some(message) = unsaved.write_error.clone() {
+                changed |= unsaved.failed(message);
+            } else if !store.is_read_only() {
+                redraw = unsaved.saved(app);
+            }
         }
     }
+    // Even a rejected sample must leave older accepted changes able to retry.
     let tick = store.tick(now);
-    redraw |= match tick.status {
-        SaveStatus::Saved => unsaved.rejected.is_none() && unsaved.saved(app),
-        SaveStatus::Failed(e) => {
-            let failed = unsaved.failed(&e);
-            unsaved.show(app, changed || failed)
+    match tick.status {
+        SaveStatus::Saved => {
+            unsaved.write_error = None;
+            redraw |= unsaved.rejected.is_none() && unsaved.saved(app);
         }
-        SaveStatus::Idle | SaveStatus::Pending => unsaved.show(app, changed),
-    };
+        SaveStatus::Failed(e) => {
+            let message = Unsaved::error_message(&e);
+            unsaved.write_error = Some(message.clone());
+            if unsaved.rejected.is_none() {
+                changed |= unsaved.failed(message);
+            }
+        }
+        SaveStatus::Idle | SaveStatus::Pending => {}
+    }
+    redraw |= unsaved.show(app, changed);
     let sample_due = unsaved.sampled.unwrap_or(now) + SAVE_EVERY;
     if redraw { Some(now) } else { Some(tick.next_deadline.map_or(sample_due, |due| due.min(sample_due))) }
 }
@@ -286,14 +300,20 @@ fn submit(store: &mut SettingsStore<AppSettings>, local: &mut Option<AppSettings
     Ok(())
 }
 
-/// On exit: save the app's last state, with what changed since the last sample.
+/// On exit: submit the final sample, then save accepted changes even if that sample was rejected.
 pub(crate) fn flush(app: &VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved) {
     let mut store = store.lock();
     if !store.is_persistent() {
         return;
     }
     // Preferences are best effort: a failed write is logged, never fatal at exit.
-    if let Err(e) = submit(&mut store, &mut unsaved.local, &from_app(app)).and_then(|()| store.flush()) {
+    if let Err(e) = submit(&mut store, &mut unsaved.local, &from_app(app)) {
+        log::warn!("the final preferences sample was rejected: {e}");
+        if !store.is_dirty() {
+            return;
+        }
+    }
+    if let Err(e) = store.flush() {
         log::warn!("the preferences were not saved: {e}");
     }
 }
@@ -796,6 +816,11 @@ mod tests {
             assert!(notice.contains("not being saved"), "{notice}");
             std::fs::remove_dir(&file).unwrap();
             clock.advance(Duration::from_millis(1));
+            let retry = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+            assert!(store.lock().is_dirty(), "the sampling retry started a new backoff period");
+            assert!(retry > clock.now(), "the pending write has a future deadline");
+            assert_eq!(app.ui.status, notice, "waiting for retry preserves the rejection");
+            clock.advance(retry.duration_since(clock.now()));
             let due = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
             assert!(!store.lock().is_dirty(), "the older valid snapshot was saved");
             assert_eq!(app.ui.status, notice, "saving older settings does not dismiss the rejection");
@@ -823,6 +848,154 @@ mod tests {
             assert!(app.ui.status.is_empty(), "recovery dismisses the notice");
             assert!(unsaved.message.is_none());
             assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar, "the accepted settings reach disk");
+        }
+    }
+
+    /// Rejected samples retain the earlier write deadline and allow both failed and successful
+    /// retries of accepted settings. Repeated sampling alone must also make progress.
+    #[test]
+    fn rejected_samples_keep_accepted_writes_running() {
+        let dir = temp();
+        Window::open(dir.path()).save();
+        let (store, report) =
+            SettingsStore::<AppSettings>::open_with(OpenOptions::new(Location::Dir(dir.path().into())).debounce(SAVE_EVERY + Duration::from_secs(1)));
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        let mut app = Window::open(dir.path()).app;
+        let mut clock = SampleClock::new();
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        app.ui.help_bar = !app.ui.help_bar;
+        clock.advance(SAVE_EVERY);
+        store.lock().update_at(clock.now(), |settings| *settings = from_app(&app));
+        let file = dir.path().join("config.toml");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        let notice = app.ui.status.clone();
+        clock.advance(SAVE_EVERY);
+        let due = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+        assert!(due > clock.now() && due < clock.now() + SAVE_EVERY, "keep the earlier accepted-write deadline");
+        clock.advance(due.duration_since(clock.now()));
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        assert!(store.lock().is_dirty(), "the failed write remains pending");
+        assert_eq!(app.ui.status, notice, "an older write failure cannot replace the rejection");
+        std::fs::remove_dir(&file).unwrap();
+        clock.advance(SAVE_EVERY);
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        assert!(!store.lock().is_dirty(), "a sampling frame retries the accepted write");
+        assert_eq!(app.ui.status, notice, "saving older settings preserves the rejection");
+        assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar);
+        assert!(!saved_prefs(dir.path()).tool_settings.contains_key("pen"));
+        app.session.prefs.tool_settings.remove("pen");
+        clock.advance(SAVE_EVERY);
+        save_tick(&mut app, &store, &mut unsaved, clock.now());
+        assert!(app.ui.status.is_empty(), "correction after write recovery clears the rejection");
+        assert!(unsaved.write_error.is_none(), "the recovered write leaves no stale error");
+    }
+
+    /// A newer rejection takes precedence over write failures, including repeated retries. A
+    /// correction before the next retry must immediately reveal the outstanding write error.
+    #[test]
+    fn correcting_a_rejection_restores_the_pending_write_error() {
+        for becomes_read_only in [false, true] {
+            let dir = temp();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            let file = dir.path().join("config.toml");
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            app.ui.help_bar = !app.ui.help_bar;
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            let write_notice = app.ui.status.clone();
+            app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            let rejection = app.ui.status.clone();
+            assert_ne!(rejection, write_notice, "serialization and write failures have different reasons");
+            if becomes_read_only {
+                std::fs::remove_dir(&file).unwrap();
+                std::fs::write(&file, "schema_version = 999\n").unwrap();
+            }
+            clock.advance(Duration::from_millis(1));
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(app.ui.status, rejection, "a nonsampling write retry preserves the rejection reason");
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(app.ui.status, rejection, "repeated rejected samples do not alternate reasons");
+            let outstanding = unsaved.write_error.clone().unwrap();
+            if becomes_read_only {
+                assert!(outstanding.contains("schema version 999"), "the accepted write discovers the new read-only reason");
+            } else {
+                assert_eq!(outstanding, write_notice);
+            }
+            app.session.prefs.tool_settings.remove("pen");
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(unsaved.rejected.is_none());
+            assert!(store.lock().is_dirty(), "the corrected snapshot still awaits a write");
+            assert_eq!(app.ui.status, outstanding, "the outstanding write error is shown after correction");
+            if becomes_read_only {
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "schema_version = 999\n", "the newer file is preserved");
+                continue;
+            }
+            std::fs::remove_dir(&file).unwrap();
+            clock.advance(Duration::from_secs(3600));
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(app.ui.status.is_empty(), "write recovery clears its own notice");
+            assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar);
+        }
+    }
+
+    /// Exit flushes accepted edits even if the final sample is rejected. A clean store stays
+    /// untouched, and an obstructed dirty store retains its accepted snapshot for another attempt.
+    #[test]
+    fn exit_with_a_rejected_sample_preserves_accepted_settings() {
+        for (dirty, blocked) in [(false, false), (true, false), (true, true)] {
+            let dir = temp();
+            Window::open(dir.path()).save();
+            let file = dir.path().join("config.toml");
+            let original = std::fs::read_to_string(&file).unwrap();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut app = Window::open(dir.path()).app;
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            if dirty {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+                app.ui.help_bar = !app.ui.help_bar;
+                clock.advance(SAVE_EVERY);
+                save_tick(&mut app, &store, &mut unsaved, clock.now());
+                assert!(store.lock().is_dirty());
+                if !blocked {
+                    std::fs::remove_dir(&file).unwrap();
+                }
+            } else {
+                // No accepted changes: even a now-missing file must not be recreated on rejection.
+                std::fs::remove_file(&file).unwrap();
+            }
+            app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+            flush(&app, &store, &mut unsaved);
+            if !dirty {
+                assert!(!file.exists(), "a rejected sample without accepted edits writes nothing");
+                std::fs::write(&file, &original).unwrap();
+                flush(&app, &store, &mut unsaved);
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), original, "an existing clean file is untouched too");
+                continue;
+            }
+            if blocked {
+                assert!(file.is_dir(), "a failed exit write preserves the obstruction");
+                assert!(store.lock().is_dirty(), "accepted settings survive the failed exit write");
+                std::fs::remove_dir(&file).unwrap();
+                flush(&app, &store, &mut unsaved);
+            }
+            assert!(!store.lock().is_dirty(), "exit saved the accepted snapshot");
+            assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar);
+            assert!(!saved_prefs(dir.path()).tool_settings.contains_key("pen"), "rejected data never reaches disk");
         }
     }
 
