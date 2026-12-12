@@ -1,4 +1,4 @@
-//! Keeps the custom title bar's undecorated window truly borderless on Windows (#1758).
+//! Resolves startup title bars and keeps undecorated windows borderless.
 //!
 //! winit 0.30 gives an undecorated window the `WS_CAPTION | WS_BORDER` styles, and on some systems
 //! the desktop compositor still reserves that frame for the window surface: the content is drawn
@@ -16,6 +16,126 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use craft::host::target::{Os, Runtime, WindowKind};
+use craft::window::policy::{Backend, CaptionFamily, Decision, DesktopKind, Frame, LayoutWatch, TitleBarPref, decide};
+use craft::window::{Layout, Prefix};
+use serde_json::Value;
+
+/// Resolve the saved main-window preferences. On Linux and the BSDs, the app-drawn frame on
+/// desktops that supply their own is an opt-in. The shared policy supplies captions and overrides.
+pub(crate) fn startup_titlebar(
+    backend: Backend,
+    desktop_titlebar_preference: bool,
+    engine_pref: impl Fn(&str) -> Option<Value>,
+    read_env: impl Fn(&str) -> Option<String>,
+    shared_policy: impl FnOnce(TitleBarPref) -> Decision,
+) -> (Decision, bool) {
+    let enabled = |key| engine_pref(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    let pref = if enabled("systemTitleBar") { TitleBarPref::System } else { TitleBarPref::Integrated };
+    let mut decision = shared_policy(pref);
+    if !desktop_titlebar_preference {
+        return (decision, false);
+    }
+
+    let desktop_keeps_frame = backend != Backend::Wayland || decision.desktop.ssd != Some(false) || decision.desktop.kind == DesktopKind::Tiling;
+    if decision.overridden.is_none() && pref == TitleBarPref::Integrated {
+        let app_titlebar = enabled("appTitleBar");
+        if !app_titlebar && desktop_keeps_frame {
+            decision.frame = Frame::Native;
+        } else if app_titlebar && decision.desktop.kind == DesktopKind::Tiling {
+            decision.frame = opted_into_tiling_frame(backend, &decision, read_env);
+        }
+    }
+    (decision, desktop_keeps_frame)
+}
+
+/// The shared policy only integrates the frame on a tiling desktop when forced. Reuse that
+/// decision for the saved opt-in while preserving the caption settings the normal launch reads.
+fn opted_into_tiling_frame(backend: Backend, decision: &Decision, read_env: impl Fn(&str) -> Option<String>) -> Frame {
+    let mut frame = decide(Os::Linux, Runtime::Native, backend, &decision.desktop, WindowKind::Main, TitleBarPref::Integrated, Some("app")).frame;
+    if let Frame::Integrated(captions) = &mut frame {
+        captions.layout = LayoutWatch::new(decision).layout().clone();
+        let app = Prefix::new("VECTORCRAFT");
+        let shared = Prefix::default();
+        let env = |app: String, shared: String| read_env(&app).or_else(|| read_env(&shared));
+        if let Some(family) = env(app.caption_style_var(), shared.caption_style_var()).as_deref().and_then(CaptionFamily::parse) {
+            captions.family = family;
+        }
+        if let Some(layout) = caption_layout(read_env) {
+            captions.layout = layout;
+        }
+    }
+    frame
+}
+
+fn caption_layout(read_env: impl Fn(&str) -> Option<String>) -> Option<Layout> {
+    read_env(&Prefix::new("VECTORCRAFT").caption_layout_var())
+        .or_else(|| read_env(&Prefix::default().caption_layout_var()))
+        .as_deref()
+        .map(Layout::parse)
+        .filter(|l| !l.left.is_empty() || !l.right.is_empty())
+}
+
+/// Install after the shared runtime. Keep the app's explicit layout through desktop refreshes,
+/// and record focus loss as well as gain so later desktop layout changes still reach the frame.
+pub(crate) fn install_caption_layout(ctx: &egui::Context, read_env: impl Fn(&str) -> Option<String>) {
+    let host = craft::ui::runtime::windows::WindowHost::of(ctx);
+    if let Some(desktop) = host.desktop() {
+        let decision = Decision { frame: host.frame(), overridden: None, desktop };
+        ctx.add_plugin(CaptionLayout { layouts: LayoutWatch::new(&decision), explicit: caption_layout(read_env), focused: false });
+    }
+}
+
+/// The host also forwards input when a hidden window runs logic without a UI pass.
+pub(crate) fn caption_layout_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if let Some(layouts) = ctx.plugin_opt::<CaptionLayout>() {
+        egui::Plugin::input_hook(&mut *layouts.lock(), ctx, raw);
+    }
+}
+
+struct CaptionLayout {
+    layouts: LayoutWatch,
+    explicit: Option<Layout>,
+    focused: bool,
+}
+
+impl egui::Plugin for CaptionLayout {
+    fn debug_name(&self) -> &'static str {
+        "vectorcraft.caption_layout"
+    }
+
+    fn input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if raw.viewport_id != egui::ViewportId::ROOT {
+            return;
+        }
+        let focused = raw.viewports.get(&egui::ViewportId::ROOT).and_then(|info| info.focused).unwrap_or(raw.focused);
+        let gained = focused && !self.focused;
+        // Record loss too, even though only a gain rereads desktop settings.
+        self.focused = focused;
+        if gained {
+            self.layouts.on_focus();
+        }
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        use craft::ui::runtime::windows::WindowHost;
+
+        let ctx = ui.ctx();
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
+        let layout = self.explicit.as_ref().unwrap_or(self.layouts.layout());
+        let host = WindowHost::of(ctx);
+        if let Frame::Integrated(mut captions) = host.frame()
+            && captions.layout != *layout
+            && let Some(desktop) = host.desktop()
+        {
+            captions.layout = layout.clone();
+            host.set_root_frame(Decision { frame: Frame::Integrated(captions), overridden: None, desktop });
+        }
+    }
+}
 
 /// Run once per frame with whether the window is in full screen; a no-op once the window is
 /// borderless.
@@ -138,6 +258,27 @@ impl<H> Viewports<H> {
 #[cfg(test)]
 mod tests {
     use super::Viewports;
+
+    #[test]
+    fn caption_layout_without_an_installed_desktop_keeps_the_embedded_frame() {
+        use craft::host::target::{Os, ShellInfo, WindowChrome, WindowInfo, WindowKind};
+        use craft::ui::runtime::windows::WindowHost;
+
+        let ctx = egui::Context::default();
+        let shell = ShellInfo::default().os(Os::Linux).window(WindowInfo::new(WindowKind::Main).chrome(WindowChrome::Integrated));
+        craft::ui::install(&ctx, craft::ui::InstallSpec::new(shell, std::sync::Arc::new(craft::window::system::NoWindows))).unwrap();
+        let host = WindowHost::of(&ctx);
+        let before = host.frame();
+        assert!(matches!(before, super::Frame::Integrated(_)));
+        super::install_caption_layout(&ctx, |key| (key == "VECTORCRAFT_CAPTION_LAYOUT").then(|| "close:".into()));
+        let mut raw = egui::RawInput { focused: false, ..Default::default() };
+        super::caption_layout_input(&ctx, &mut raw);
+        let _ = ctx.run_logic(&raw, |_| {});
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        assert_eq!(host.desktop(), None);
+        assert_eq!(host.frame(), before, "an embedded frame has no desktop decision to replace");
+    }
 
     fn viewport(name: &str) -> egui::ViewportId {
         egui::ViewportId::from_hash_of(name)

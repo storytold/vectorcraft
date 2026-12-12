@@ -2,6 +2,7 @@
 
 The **Dimension Tool** is in the Modify section of the toolbar. Its strip offers **Linear**,
 **Angular**, **Radial** and **Tool Options…** (double-clicking the tool opens Tool Options too).
+The floating strip's placement area excludes the scroll bar strips in modes that show them.
 
 - **Linear:** hover a path segment and drag outwards: releasing places the dimension. Or click two
   points (anchors snap, Shift constrains to 45°), then click to place. A click within 8 pixels of
