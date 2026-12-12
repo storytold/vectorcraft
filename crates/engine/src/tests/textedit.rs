@@ -4249,3 +4249,51 @@ fn tool_set_option_answers_the_missing_font_question() {
     assert!(s.tool_wants_text());
     assert_eq!(s.tool_options()["editing"], json!(id.0));
 }
+
+/// Paragraph indexing uses the same UTF-8 boundary as the inserted runs.
+#[test]
+fn edit_range_paragraphs_follow_normalized_offsets() {
+    for (start, end) in [(0, 0), (1, 1), (2, 1), (99, 99)] {
+        let mut s = session();
+        let id = text(&mut s, "漢字");
+        let paras = [
+            vectorcraft_doc::ParaStyle { left_indent: 5.0, ..Default::default() },
+            vectorcraft_doc::ParaStyle { left_indent: 6.0, ..Default::default() },
+        ];
+        s.execute("text.editRange", &json!({"id": id.0, "start": start, "end": end, "insert": "\n", "paras": paras})).unwrap();
+        let t = obj(&s, id);
+        assert_eq!(t.plain_text(), if start == 99 { "漢字\n" } else { "\n漢字" });
+        assert_eq!(t.paragraph_styles(), paras);
+        let before = t.clone();
+        assert!(s.execute("text.editRange", &json!({"id": id.0, "start": start, "end": end, "insert": "\n", "paras": []})).is_err());
+        assert_eq!(obj(&s, id), before);
+    }
+}
+
+/// With deferred drawing, a same-text paste retains its semantic attributes on the next edit.
+#[test]
+fn deferred_same_text_paste_keeps_paragraphs_and_ruby() {
+    for realtime in [false, true] {
+        let mut s = session();
+        s.prefs.real_time_drawing = realtime;
+        let id = text(&mut s, "a");
+        let original = obj(&s, id);
+        let para = vectorcraft_doc::ParaStyle { left_indent: 9.0, ..original.para.clone() };
+        let ruby = vectorcraft_doc::RubySpan::new(0, 1, "aye");
+        let f = vectorcraft_doc::TypeFragment { runs: original.runs.clone(), paras: vec![para.clone()], ruby: vec![ruby.clone()] };
+        let v = ViewInfo::default();
+        s.select_tool("type", v).unwrap();
+        s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": 1}));
+        s.set_tool_option("copy", &json!(f));
+        s.tool_text("a", v).unwrap();
+        s.set_tool_option("copy", &json!([]));
+        s.tool_text("!", v).unwrap();
+        s.keep_typing().unwrap();
+        let pasted = obj(&s, id);
+        assert_eq!(pasted.plain_text(), "a!");
+        assert_eq!(pasted.para_at(0), &para);
+        assert_eq!(pasted.ruby, [ruby]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(obj(&s, id), original);
+    }
+}

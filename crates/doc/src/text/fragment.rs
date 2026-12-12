@@ -42,8 +42,11 @@ impl TypeFragment {
         if scale == (TextStyleScale { points: 1.0, horizontal: 1.0 }) {
             return Some(self);
         }
-        // A size scaled up and down again by the same amount comes back exactly.
-        let near = |v: f64| if v.abs() < 1e9 { (v * 1e6).round() / 1e6 } else { v };
+        // Remove ordinary rounding noise without erasing very small dimensions.
+        let near = |v: f64| {
+            let rounded = if v.abs() < 1e9 { (v * 1e6).round() / 1e6 } else { v };
+            if rounded == 0.0 { v } else { rounded }
+        };
         for run in &mut self.runs {
             let mut st = TextObject::scaled_char_style(&run.style, scale)?;
             st.stroke_width = near(st.stroke_width * scale.points);
@@ -54,8 +57,10 @@ impl TypeFragment {
             for v in [&mut st.size, &mut st.baseline_shift, &mut st.tcy_up_down, &mut st.tcy_left_right, &mut st.warichu_gap, &mut st.h_scale] {
                 *v = near(*v);
             }
-            st.keep_dimensions_in_range();
             run.style = st;
+            if let Some(inline) = &mut run.inline {
+                inline.baseline_shift = near(inline.baseline_shift * scale.points);
+            }
         }
         let across = scale.points * scale.horizontal;
         let (along, between) = if vertical { (scale.points, across) } else { (across, scale.points) };
@@ -69,7 +74,6 @@ impl TypeFragment {
             for tab in &mut para.tabs {
                 tab.position = near(tab.position * along);
             }
-            para.keep_spacing_in_range();
         }
         Some(self)
     }
@@ -85,9 +89,19 @@ impl TextObject {
     /// `f`, at its size in the document, as this object stores it: it then shows at that size
     /// through the object's scale.
     pub fn fragment_from_document(&self, f: TypeFragment) -> TypeFragment {
-        self.style_scale()
+        let mut f = self
+            .style_scale()
             .map(|s| TextStyleScale { points: 1.0 / s.points, horizontal: 1.0 / s.horizontal })
             .and_then(|s| f.clone().scaled(s, self.vertical))
-            .unwrap_or(f)
+            .unwrap_or(f);
+        // Clipboard distances are in document units. Only destination-local values have the
+        // storage limits, including an identity-scaled destination.
+        for run in &mut f.runs {
+            run.style.keep_dimensions_in_range();
+        }
+        for para in &mut f.paras {
+            para.keep_spacing_in_range();
+        }
+        f
     }
 }

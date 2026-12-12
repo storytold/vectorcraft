@@ -835,8 +835,8 @@ fn new_type(app: &mut VectorcraftApp, text: &str) -> u64 {
     run(app, "text.create", json!({"x": 20, "y": 200, "text": text, "size": 12}))["id"].as_u64().unwrap()
 }
 
-/// Two paragraphs, the first with indents, spacing and a tab stop and the second right-aligned
-/// with ruby over "漢字".
+/// Two paragraphs, the first with indents, spacing and a tab stop and the second with space
+/// before it and ruby over "漢字".
 fn formatted_paragraphs(app: &mut VectorcraftApp) -> u64 {
     let id = new_type(app, "a\tb\n漢字");
     let end = "a\tb\n漢字".len();

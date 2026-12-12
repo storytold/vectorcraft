@@ -206,6 +206,8 @@ pub fn slice_runs(runs: &[TextRun], start: usize, end: usize) -> Vec<TextRun> {
 /// paragraph attributes and ruby follow the edit ([`TextObject::splice_paras`],
 /// [`TextObject::ruby_after_replace`]). Returns the caret after the insertion.
 pub fn replace_text(t: &mut TextObject, start: usize, end: usize, insert: &str, runs: Option<&[TextRun]>) -> usize {
+    let plain = t.plain_text();
+    let (start, end) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
     let styled: Option<String> = runs.map(|r| r.iter().map(|r| r.text.as_str()).collect());
     let inserted = styled.as_deref().unwrap_or(insert);
     t.splice_paras(start, end, inserted);

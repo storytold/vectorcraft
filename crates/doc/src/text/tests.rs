@@ -871,3 +871,73 @@ fn file_fonts_draw_type_only_while_its_text_is_the_files() {
     t.file_fonts.as_mut().unwrap().fonts = vec![font; MAX_FILE_FONTS + 5];
     assert_eq!(t.file_fonts_in_use().len(), MAX_FILE_FONTS);
 }
+
+/// Clipboard conversion preserves small dimensions instead of rounding them to defaults.
+#[test]
+fn fragment_scaling_keeps_small_positive_dimensions() {
+    let mut t = TextObject::point(Point::ZERO, "a", CharStyle { size: 20.0, ..Default::default() });
+    t.xf = Affine::scale(1e-8);
+    t.runs[0].style.baseline_shift = -2.0;
+    let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ruby: vec![] };
+    let shown = t.fragment_to_document(f.clone());
+    assert!(shown.runs[0].style.size > 0.0 && shown.runs[0].style.size < 1e-6);
+    assert!(shown.runs[0].style.baseline_shift < 0.0);
+    assert_eq!(shown.runs[0].style.tcy_up_down, 0.0);
+    assert!((t.fragment_from_document(shown).runs[0].style.size - f.runs[0].style.size).abs() < 1e-6);
+    t.xf = Affine::scale_non_uniform(1e-10, 1.0);
+    let shown = t.fragment_to_document(f.clone());
+    assert!(shown.runs[0].style.h_scale > 0.0 && shown.runs[0].style.h_scale < 1e-6);
+    assert!((t.fragment_from_document(shown).runs[0].style.h_scale - f.runs[0].style.h_scale).abs() < 1e-6);
+}
+
+/// Inline art's extra raise is independent of character size in either writing direction.
+#[test]
+fn fragment_scaling_keeps_inline_art_raise() {
+    for vertical in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.vertical = vertical;
+        t.xf = Affine::scale(2.0);
+        let mut art = InlineArt::new("mark");
+        art.baseline_shift = -4.0;
+        let f = TypeFragment { runs: vec![TextRun::inline(art, CharStyle::default())], paras: vec![], ruby: vec![] };
+        let shown = t.fragment_to_document(f.clone());
+        assert_eq!(shown.runs[0].inline.as_ref().unwrap().baseline_shift, -8.0);
+        assert_eq!(t.fragment_from_document(shown), f);
+        t.xf = Affine::IDENTITY;
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+    }
+}
+
+/// Clipboard distances may exceed local storage limits before destination conversion.
+#[test]
+fn fragment_scaling_keeps_large_intermediate_distances() {
+    for (vertical, xf, along, between) in [
+        (false, Affine::scale(2.0), 2.0, 2.0),
+        (false, Affine::scale_non_uniform(4.0, 2.0), 4.0, 2.0),
+        (true, Affine::scale_non_uniform(4.0, 2.0), 2.0, 4.0),
+    ] {
+        let mut t = TextObject::point(Point::ZERO, "a", CharStyle::default());
+        t.xf = xf;
+        t.vertical = vertical;
+        t.runs[0].style.size = crate::MAX_COORD * 0.8;
+        t.para.left_indent = crate::MAX_COORD * 0.8;
+        t.para.space_before = 5.0;
+        t.para.tabs = vec![TabStop { position: 80_000.0, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+        let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ruby: vec![RubySpan::new(0, 1, "aye")] };
+        let shown = t.fragment_to_document(f.clone());
+        assert_eq!(shown.paras[0].tabs[0].position, f.paras[0].tabs[0].position * along);
+        assert_eq!(shown.paras[0].space_before, f.paras[0].space_before * between);
+        assert!(shown.paras[0].tabs[0].position > 100_000.0);
+        assert!(shown.runs[0].style.size > crate::MAX_COORD);
+        assert!(shown.paras[0].left_indent > crate::MAX_COORD);
+        assert_eq!(t.fragment_from_document(shown.clone()), f);
+        let identity = TextObject::point(Point::ZERO, "", CharStyle::default());
+        assert_eq!(identity.fragment_from_document(shown).paras[0].tabs[0].position, 100_000.0);
+        // Unrepresentable transforms leave the fragment unchanged.
+        t.xf = Affine::scale(0.0);
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+        assert_eq!(t.fragment_from_document(f.clone()), f);
+        t.xf = Affine::scale(1e308);
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+    }
+}

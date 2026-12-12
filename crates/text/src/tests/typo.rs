@@ -505,8 +505,6 @@ fn replace_range_takes_replaced_style_and_normalizes() {
     assert_eq!(runs[0].style.size, 12.0);
 }
 
-/// #2119: deleting all of the text with no runs to insert (Backspace over a full selection, an IME
-/// clearing its marked text) keeps the first replaced character's style, not the default one.
 /// Type with `text`, its paragraphs' left indents counting up from `first`.
 fn indented(text: &str, first: f64) -> TextObject {
     let mut t = TextObject::point(Point::ZERO, text, CharStyle::default());
@@ -585,6 +583,8 @@ fn copies_of_a_storys_frames_join_into_one() {
     assert_eq!((all.ruby[0].start, all.ruby[0].end), (8, 13));
 }
 
+/// #2119: deleting all of the text with no runs to insert (Backspace over a full selection, an IME
+/// clearing its marked text) keeps the first replaced character's style, not the default one.
 #[test]
 fn replace_range_styled_with_nothing_keeps_the_style_of_emptied_text() {
     let mut runs = vec![run("Chair", 36.0), run(" 123", 48.0)];
@@ -2230,4 +2230,17 @@ fn glyph_forms_draw_the_fonts_east_asian_forms() {
     let ids: Vec<u32> = layout(db(), &t).glyphs.iter().map(|g| g.gid).collect();
     let (plain, traditional) = (gids("亜", GlyphForm::Default), gids("亜", GlyphForm::Traditional));
     assert_eq!(ids, [plain[0], traditional[0], plain[0]]);
+}
+
+/// Ruby moves by the actual replacement length when endpoints split UTF-8 characters.
+#[test]
+fn replace_text_normalizes_offsets_before_moving_ruby() {
+    for (start, end) in [(0, 0), (1, 1), (2, 1), (99, 99)] {
+        let mut t = TextObject::point(Point::ZERO, "漢字", CharStyle::default());
+        t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 3, "kan")];
+        edit::replace_text(&mut t, start, end, "\n", None);
+        assert_eq!(t.plain_text(), if start == 99 { "漢字\n" } else { "\n漢字" });
+        let ruby = &t.ruby[0];
+        assert_eq!(&t.plain_text()[ruby.start..ruby.end], "漢");
+    }
 }

@@ -70,6 +70,9 @@ enum Mode {
 struct Typing {
     base: Vec<TextRun>,
     cur: Vec<TextRun>,
+    /// Paragraph attributes and ruby after the latest edit, including an unapplied preview.
+    paras: Vec<vectorcraft_doc::ParaStyle>,
+    ruby: Vec<vectorcraft_doc::RubySpan>,
     /// The first byte any edit of the session touched (the text before it is unchanged): the
     /// previewed span starts no later, so Return at a paragraph's end splits that paragraph (its
     /// style continues), not the next one.
@@ -88,7 +91,29 @@ struct Typing {
 impl Typing {
     /// A session on `t` that also removes the text of the frames in `clear`.
     fn new(t: &TextObject, clear: Vec<NodeId>) -> Self {
-        Self { base: t.runs.clone(), cur: t.runs.clone(), lo: usize::MAX, clear, tail: usize::MAX, pasted: false }
+        Self {
+            base: t.runs.clone(),
+            cur: t.runs.clone(),
+            paras: t.paragraph_styles(),
+            ruby: t.ruby.clone(),
+            lo: usize::MAX,
+            clear,
+            tail: usize::MAX,
+            pasted: false,
+        }
+    }
+
+    /// Restore the session's semantic text even when its preview has not reached the document.
+    fn apply_to(&self, t: &mut TextObject) {
+        t.runs.clone_from(&self.cur);
+        t.set_paragraph_styles(self.paras.clone());
+        t.ruby.clone_from(&self.ruby);
+    }
+
+    fn keep(&mut self, t: &TextObject) {
+        self.cur.clone_from(&t.runs);
+        self.paras = t.paragraph_styles();
+        self.ruby.clone_from(&t.ruby);
     }
 
     /// An edit of bytes `a..b` of the text, `len` bytes long before it.
@@ -459,7 +484,7 @@ impl TypeTool {
         if let Some(ty) = &self.typing
             && ty.cur == t.runs
         {
-            t.runs = ty.cur.clone();
+            ty.apply_to(&mut t);
         }
         Some(t)
     }
@@ -538,8 +563,9 @@ impl TypeTool {
         let len = edit::runs_len(&ty.cur);
         let (a, b) = (self.caret.min(self.anchor).min(len), self.caret.max(self.anchor).min(len));
         ty.touch(a, b, len);
-        // The session's runs are the object's here, so its paragraphs and ruby are the session's too.
+        // The document may still hold the text from before a deferred preview.
         let mut after = t.clone();
+        ty.apply_to(&mut after);
         let caret = match styled {
             Some(f) => {
                 ty.pasted = true;
@@ -551,7 +577,7 @@ impl TypeTool {
             }
             None => edit::replace_text(&mut after, a, b, insert, None),
         };
-        ty.cur.clone_from(&after.runs);
+        ty.keep(&after);
         let (params, before, now) = ty.preview(id, &after);
         self.caret = caret;
         self.anchor = caret;
@@ -681,7 +707,7 @@ impl TypeTool {
         let (Some(id), Some(ty)) = (self.editing, &self.typing) else { return vec![] };
         let Some(mut t) = Self::text(cx, id).cloned() else { return vec![] };
         // The document does not have the space yet (its preview is applied after this input).
-        t.runs = ty.cur.clone();
+        ty.apply_to(&mut t);
         let at = self.caret;
         let Some((start, list)) = t.typed_list_at(at) else { return vec![] };
         let mut out = self.commit();
@@ -1064,6 +1090,7 @@ impl TypeTool {
         self.goal_x = None;
         let ty = self.typing.get_or_insert_with(|| Typing::new(t, vec![]));
         let mut after = t.clone();
+        ty.apply_to(&mut after);
         // Delete from the end so earlier offsets stay valid; each call floors to a char boundary
         // and the one Preview below still makes the whole session one undo step.
         let mut len = len;
@@ -1072,7 +1099,7 @@ impl TypeTool {
             len -= b - a;
             edit::replace_text(&mut after, a, b, "", None);
         }
-        ty.cur.clone_from(&after.runs);
+        ty.keep(&after);
         // One preview for the whole session, exactly as `replace` does.
         let (params, before, now) = ty.preview(id, &after);
         out.push(Action::Preview("text.editRange".into(), params));

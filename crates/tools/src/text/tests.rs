@@ -2261,3 +2261,34 @@ fn generic_families_and_a_dropped_press_ask_nothing_more() {
     assert!(tool.drop_press(&c).is_empty());
     assert_eq!(tool.editing, Some(generic));
 }
+
+/// A deferred paste whose runs match the document still owns its paragraphs and ruby.
+#[test]
+fn deferred_paste_keeps_attributes_for_typing_and_deletion() {
+    for delete in [false, true] {
+        let (d, id, mut tool) = editing("ab");
+        let (sel, p) = (Selection::default(), paint());
+        let c = cx(&d, &sel, &p);
+        let t = TypeTool::text(&c, id).unwrap();
+        let para = vectorcraft_doc::ParaStyle { left_indent: 9.0, ..t.para.clone() };
+        let ruby = vectorcraft_doc::RubySpan::new(0, 1, "aye");
+        let fragment = TypeFragment { runs: t.runs.clone(), paras: vec![para.clone()], ruby: vec![ruby.clone()] };
+        tool.anchor = 0;
+        tool.caret = 2;
+        tool.replace(&c, "", Some(fragment));
+        assert_eq!(tool.current(&c).unwrap().para_at(0), &para);
+        assert_eq!(tool.current(&c).unwrap().ruby.as_slice(), std::slice::from_ref(&ruby));
+        let actions = if delete { tool.delete_ranges(&c, &[(1, 2)]) } else { tool.replace(&c, "!", None) };
+        let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
+        assert_eq!(serde_json::from_value::<Vec<vectorcraft_doc::ParaStyle>>(params["paras"].clone()).unwrap(), [para]);
+        assert_eq!(serde_json::from_value::<Vec<vectorcraft_doc::RubySpan>>(params["ruby"].clone()).unwrap(), [ruby]);
+        // An external text edit invalidates the session.
+        let mut changed = d.clone();
+        let NodeKind::Text(t) = &mut changed.node_mut(id).unwrap().kind else { panic!("text") };
+        t.runs[0].text = "external".into();
+        let changed_cx = cx(&changed, &sel, &p);
+        tool.replace(&changed_cx, "?", None);
+        assert!(!tool.typing.as_ref().unwrap().pasted);
+        assert!(tool.current(&changed_cx).unwrap().ruby.is_empty());
+    }
+}
