@@ -16,6 +16,7 @@ use craft::behavior::dock::{
     Workspace, node_at,
 };
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use craft::behavior::{Axis, DockSide, IconId};
@@ -341,6 +342,19 @@ pub(crate) fn float_origin_beside(app: &VectorcraftApp, panel: &str, beside: &st
 /// Is the dock's outer column of panels (Properties · Layers · Libraries) collapsed to icons?
 pub(crate) fn dock_collapsed(ui: &UiState) -> bool {
     dock_columns(layout_of(ui)).first().is_some_and(|c| c.iconic)
+}
+
+/// What the menus read from the dock: which panels show ([`showing`]), how many columns each
+/// panel's column lays out (a toolbar's) and whether the dock is collapsed. A floating window's
+/// place isn't part of it, so moving or resizing one doesn't rebuild the menus.
+pub(crate) fn menu_key(ui: &UiState) -> u64 {
+    let layout = layout_of(ui);
+    let mut hasher = DefaultHasher::new();
+    for panel in layout.panels() {
+        (panel, showing(ui, panel), column_of(layout, panel).map(|(_, column)| column.steps)).hash(&mut hasher);
+    }
+    dock_collapsed(ui).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// A floating window's panels, first to last.
@@ -992,7 +1006,8 @@ fn show_actions(ws: &Workspace<String>, space: &FloatSpace<String>, panel: &str,
         (None, true) => vec![Action::open(id, first_dock_panel(layout, panel))],
         (None, false) => {
             let size = space.size_of(&DragUnit::Panel(id.clone()), None);
-            let rect = cascaded_float_rect(layout, space, size).unwrap_or_else(|| space.place(size));
+            let placed = space.place(size);
+            let rect = cascaded_float_rect(layout, space, placed.size()).unwrap_or(placed);
             vec![Action::float(id, rect)]
         }
     }

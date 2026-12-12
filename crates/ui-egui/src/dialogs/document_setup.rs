@@ -688,6 +688,16 @@ mod tests {
         assert!(!is_open(&app), "{}", app.ui.status);
     }
 
+    /// The bleed fields show a length with the document unit's decimals, four in millimeters.
+    #[test]
+    fn the_bleed_shows_the_document_units_decimals() {
+        let mut panel = setup_panel("General");
+        set(&panel.app(), panel.ctx(), "units", json!("Millimeters"));
+        set(&panel.app(), panel.ctx(), "bleed", json!([10, 10, 10, 10]));
+        panel.frame();
+        assert!(panel.shows_value("3.5278 mm"), "{:?}", panel.values());
+    }
+
     /// A language highlighted in the Language menu changes neither the language nor the quotes, and
     /// Escape closes the menu with the dialog open and its values as they were.
     #[test]

@@ -2,9 +2,10 @@
 //!
 //! * **Proof Colors** post-processes the rendered frame: every pixel goes display sRGB → proof
 //!   space (CMYK press or RGB/colour-blindness simulation) → display, through a cached 17³ LUT.
-//!   With Preserve CMYK or RGB Numbers ([`preserves`]) each color is proofed from its own numbers
-//!   as it is painted instead ([`crate::ink::Ink::Proofed`]), and placed images from their own
-//!   inks or pixels ([`plate_image`]).
+//!   With Preserve CMYK or RGB Numbers ([`preserves`]) each color of an RGB document is proofed
+//!   from its own numbers as it is painted instead ([`crate::ink::Ink::Proofed`]), and placed images
+//!   from their own inks or pixels ([`plate_image`]); a CMYK document's ink planes are composed and
+//!   their inks shown through the proof ([`crate::ink::compose`]).
 //! * **Separations Preview** recolours the *document* before rendering: each paint colour is split
 //!   into process inks (colour-managed), or a spot ink at the colour's tint when it's linked to a
 //!   spot swatch (solid colours and gradient stops alike), with the process plates a gradient stop
