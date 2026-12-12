@@ -1194,13 +1194,17 @@ impl crate::TextObject {
     /// pinned to the original geometry and stroke bounds before scaling the appearance when refitting
     /// would not follow `a`. SVG filter origins move with the type path.
     pub fn transform_type_path_paint(&mut self, a: Affine, sc: &Scaling) {
+        if self.type_path_paint.is_none() {
+            return;
+        }
         let k = Scaling::factor(a);
-        let frame = self.type_path_outline().and_then(|p| p.bounds());
-        let Some(ap) = self.type_path_paint.as_deref_mut() else { return };
-        if !keeps_gradient_fit(a)
+        // The frame's bounds are measured only when a gradient is pinned to them.
+        let pin = !keeps_gradient_fit(a)
             && !(sc.keep_fit_when_flat && flattens(a))
-            && let Some(b) = frame
-        {
+            && self.type_path_paint.as_deref().is_some_and(|ap| ap.gradients().next().is_some());
+        let frame = if pin { self.type_path_outline().and_then(|p| p.bounds()) } else { None };
+        let Some(ap) = self.type_path_paint.as_deref_mut() else { return };
+        if let Some(b) = frame {
             ap.pin_gradients(b);
         }
         if let Some(k) = k

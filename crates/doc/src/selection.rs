@@ -435,8 +435,10 @@ impl Selection {
         self.objects.retain(|id| found.contains_key(id));
         // A type path stays selected while its type is and still has a type path outside
         // perspective, and while the selected objects are all type paths.
+        let objects: std::collections::HashSet<NodeId> =
+            if self.type_paths.is_empty() { Default::default() } else { self.objects.iter().copied().collect() };
         self.type_paths.retain(|id| {
-            self.objects.contains(id)
+            objects.contains(id)
                 && found.get(id).and_then(|p| doc.node_at(p)).is_some_and(|n| {
                     n.extras().perspective.is_none() && matches!(&n.kind, crate::NodeKind::Text(t) if t.type_path_outline().is_some())
                 })
