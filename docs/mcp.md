@@ -2933,7 +2933,11 @@ end a table cell or make a link, an image or HTML. A reference larger than 1 MiB
 ## Checking scripts written for the reference app
 
 `script.check {path? | data? | dataBase64?, name?, includes?}` reads a script written for the reference app
-(`.jsx`, `.jsxinc`, `.js`, or a compiled `.jsxbin`) and reports what it uses. The check does not run any of the
+(`.jsx`, `.jsxinc`, `.js`, or a compiled `.jsxbin`) and reports what it uses. For `path`, `data`, `dataBase64`,
+`name` and `includes`, `null` is treated as omitted. Any other value of `path`, `data`, `dataBase64` or `name`
+must be a string, and any other value of `includes` must be true or false. A value of the wrong type (such as
+`"includes": "true"` or `"includes": 1`) is an error that names the key, given before any file is read.
+The check does not run any of the
 script, and it does not change the document or the preferences. The reply's `kind` is `script`, `compiled` (a
 `.jsxbin` file, or text that starts with `@JSXBIN@`, which the check doesn't read), `module` (a file with a
 top-level `import` or `export`, such as a React `.jsx` file), `notText` (a NUL byte, or more than one byte in ten a
