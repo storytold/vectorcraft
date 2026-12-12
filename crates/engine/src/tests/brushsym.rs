@@ -1317,7 +1317,8 @@ fn brush_freehand_paints_with_a_brush_in_one_step() {
 
 /// `brush.freehand` refuses a `brush` that is not a string or names no brush in the document,
 /// and a `style` other than "pencil" or "brush", before it draws: the document, the selection
-/// and the undo history stay as they were. A `brush` left out or null draws the plain path.
+/// and the undo history stay as they were; so is a null `brush`. A `brush` left out draws the plain
+/// path.
 #[test]
 fn brush_freehand_refuses_a_brush_or_style_it_cannot_use() {
     let mut s = session();
@@ -1330,6 +1331,7 @@ fn brush_freehand_refuses_a_brush_or_style_it_cannot_use() {
         (json!({"brush": 5}), "`brush` must be a string"),
         (json!({"brush": {"name": "Charcoal"}}), "`brush` must be a string"),
         (json!({"brush": true}), "`brush` must be a string"),
+        (json!({"brush": null}), "`brush` must be a string"),
         (json!({"brush": "Charcoal", "style": "marker"}), "`style` must be \"pencil\" or \"brush\", not \"marker\""),
         (json!({"brush": "Charcoal", "style": 1}), "`style` must be \"pencil\" or \"brush\", not 1"),
     ] {
@@ -1342,7 +1344,7 @@ fn brush_freehand_refuses_a_brush_or_style_it_cannot_use() {
         assert_eq!(s.doc().unwrap().selection.objects, [a], "{extra} leaves the selection");
         assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{extra} records no undo step");
     }
-    for extra in [json!({}), json!({"brush": null, "style": null})] {
+    for extra in [json!({}), json!({"style": null})] {
         let mut p = extra.clone();
         p["points"] = points.clone();
         let id = NodeId(s.execute("brush.freehand", &p).unwrap()["id"].as_u64().unwrap());
@@ -1479,7 +1481,7 @@ fn brush_freehand_refuses_a_brush_on_a_path_without_a_stroke() {
         assert_eq!(selected(&s), [p], "{what}: the selection stays");
         assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{what}: no undo step");
     }
-    let r = s.execute("brush.freehand", &json!({"points": [[20, 90], [0, 120], [-10, 150]], "extend": extend, "brush": null})).unwrap();
+    let r = s.execute("brush.freehand", &json!({"points": [[20, 90], [0, 120], [-10, 150]], "extend": extend})).unwrap();
     assert_eq!(r["id"], json!(p.0));
     assert_eq!(brush_of(&s, p), None, "without a brush the path is continued as it is");
 }
@@ -3265,14 +3267,15 @@ fn symbol_stainer_refuses_a_keep_model_given_as_text() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`keepModel` must be true or false"), "{p}: {r:?}");
         assert_eq!(state(&s), before, "{p}");
     }
-    s.execute("symbol.adjust", &json!({"tool": "stain", "points": at, "color": "#ff0000", "intensity": 10, "keepModel": null})).unwrap();
+    s.execute("symbol.adjust", &json!({"tool": "stain", "points": at, "color": "#ff0000", "intensity": 10})).unwrap();
     let red = cms::active().convert(&Color::rgb(1.0, 0.0, 0.0), cms::Model::Cmyk, cms::active().settings().intent);
     assert_eq!(node(&s, inst).appearance.fill().map(|f| f.paint.clone()), Some(Paint::solid(red)));
 }
 
 /// Place Symbol Instance, Delete Symbol, the Symbol Sprayer and the symbolism tools refuse a number
 /// or an on/off option given as text or as another value of the wrong kind, naming the key; the
-/// document and the undo history stay as they were. Numbers, true, false and null still work.
+/// document and the undo history stay as they were; so does a null. Numbers, true and false still
+/// work.
 #[test]
 fn symbol_commands_refuse_a_number_or_boolean_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -3287,6 +3290,7 @@ fn symbol_commands_refuse_a_number_or_boolean_given_as_text() {
         ("symbol.spray", json!({"name": name, "points": at, "scale": true}), "scale"),
         ("symbol.adjust", json!({"tool": "size", "points": at, "radius": "40"}), "radius"),
         ("symbol.adjust", json!({"tool": "size", "points": at, "intensity": "10"}), "intensity"),
+        ("symbol.place", json!({"name": name, "x": 200, "y": null}), "y"),
     ]
     .into_iter()
     .map(|(cmd, p, key)| not_a_number(cmd, p, key))
@@ -3301,7 +3305,7 @@ fn symbol_commands_refuse_a_number_or_boolean_given_as_text() {
     );
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("symbol.place", &json!({"name": name, "x": 200, "y": null})).unwrap();
+    s.execute("symbol.place", &json!({"name": name, "x": 200})).unwrap();
     s.execute("symbol.spray", &json!({"name": name, "points": at, "radius": 40, "alt": false})).unwrap();
     s.execute("symbol.delete", &json!({"name": name, "expandInstances": true})).unwrap();
     assert!(s.doc().unwrap().doc.symbols.is_empty());
