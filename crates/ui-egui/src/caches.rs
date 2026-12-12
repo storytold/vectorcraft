@@ -95,7 +95,7 @@ pub struct CanvasCache {
     pub worker_started: bool,
     /// The slices as laid out for (document uid, revision): the canvas draws them every frame.
     pub slices: Option<SliceCache>,
-    /// The print tiling's pages for (document uid, revision) (View → Show Print Tiling).
+    /// The print tiling's pages for the document revision and PPD file stamp (View → Show Print Tiling).
     pub print_tiling: Option<PrintTilingCache>,
     /// The gap lines View → Show Live Paint Gaps draws for (document uid, revision).
     pub live_paint_gaps: Option<LivePaintGapsCache>,
@@ -378,8 +378,8 @@ pub struct SymbolInstances {
     pub shared: Option<Option<String>>,
 }
 
-/// [`CanvasCache::print_tiling`]: the print tiling of (document uid, revision).
-pub type PrintTilingCache = ((u64, u64), std::sync::Arc<Vec<vectorcraft_pdf::TilingPage>>);
+/// [`CanvasCache::print_tiling`]: pages for (document uid, revision) and the external PPD file stamp.
+pub type PrintTilingCache = (((u64, u64), Option<crate::print::PpdStamp>), std::sync::Arc<Vec<vectorcraft_pdf::TilingPage>>);
 
 /// [`CanvasCache::shape_angle`]: the selected live shape's angle, for (document uid, revision, kind
 /// of shape).

@@ -71,6 +71,108 @@ fn pages_follow_dsc_and_repeat_for_copies() {
     assert!(back.warnings.iter().any(|w| w.contains("first of the file's 4 pages")), "{:?}", back.warnings);
 }
 
+/// A 200 × 100 pt document that places the same 64 × 64 RGB noise image at each x position.
+fn image_doc(xs: &[f64]) -> Document {
+    let mut d = Document::new(200.0, 100.0);
+    let pixels: Vec<u8> = (0u32..64 * 64 * 3).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(64, 64, pixels).unwrap())
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    d.images.insert("noise".into(), vectorcraft_doc::ImageBlob::png(png));
+    for (i, &x) in xs.iter().enumerate() {
+        let im = vectorcraft_doc::ImageObject {
+            key: "noise".into(),
+            width: 64,
+            height: 64,
+            xf: Affine::translate((x, 10.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        d.insert(d.default_layer(), i, n).unwrap();
+    }
+    d
+}
+
+/// The bounds of the images the PostScript reader imports from `bytes`.
+fn images_read_back(bytes: &[u8]) -> Vec<Rect> {
+    let back = crate::import(bytes).unwrap();
+    let mut bounds = Vec::new();
+    back.document.walk(|n| {
+        if matches!(&n.kind, NodeKind::Image(_)) {
+            bounds.push(n.geometric_bounds().unwrap());
+        }
+    });
+    bounds
+}
+
+#[test]
+fn binary_data_sends_the_image_bytes_as_they_are() {
+    let d = image_doc(&[10.0]);
+    for level in [Level::Two, Level::Three] {
+        let ascii = print(&[page(&d, None)], &[0, 0], &PrintJob { level, ..PrintJob::default() }).unwrap();
+        let binary = print(&[page(&d, None)], &[0, 0], &PrintJob { level, data: DataFormat::Binary, ..PrintJob::default() }).unwrap();
+        let a = text(&ascii);
+        assert!(a.contains("%%DocumentData: Clean7Bit\n") && a.contains("/ASCII85Decode") && !a.contains("%%BeginData"));
+        // Binary: no ASCII85, a counted block per page (the sheet repeats for its copy).
+        let b = &binary.bytes;
+        let count = |s: &str| b.windows(s.len()).filter(|w| *w == s.as_bytes()).count();
+        assert_eq!(count("%%DocumentData: Binary\n"), 1, "level {level:?}");
+        assert_eq!(count("/ASCII85Decode") + count("%%DocumentData: Clean7Bit"), 0, "level {level:?}");
+        assert_eq!(count("%%EndData\n"), 2, "level {level:?}");
+        assert_eq!(count("/SubFileDecode filter def\n"), 2, "level {level:?}");
+        assert!(b.len() * 10 < ascii.bytes.len() * 9, "binary {} vs ASCII {}", b.len(), ascii.bytes.len());
+        // The block holds exactly the bytes `%%BeginData:` counts, then `%%EndData`.
+        let begin = b.windows(13).position(|w| w == b"%%BeginData: ").unwrap();
+        let line_end = begin + b[begin..].iter().position(|c| *c == b'\n').unwrap();
+        let n: usize = std::str::from_utf8(&b[begin + 13..line_end]).unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert_eq!(&b[line_end + 1 + n..line_end + 1 + n + 11], b"\n%%EndData\n", "level {level:?}");
+        // The PostScript reader reads the binary file back as it reads the ASCII one.
+        let images = images_read_back(&ascii.bytes);
+        assert_eq!(images.len(), 1, "level {level:?}");
+        assert_eq!(images_read_back(b), images, "level {level:?}");
+    }
+}
+
+#[test]
+fn binary_data_reports_reused_level_two_image_arrays() {
+    let d = image_doc(&[10.0, 90.0]);
+    let pages = [page(&d, None)];
+    let job = PrintJob { level: Level::Two, data: DataFormat::Binary, ..PrintJob::default() };
+    let binary = print(&pages, &[0, 0], &job).unwrap();
+    assert_eq!(binary.setting_notes, ["Binary output sends Level 2 images placed more than once as ASCII85 text"]);
+    assert!(text(&binary).contains("/VCim0 [\n<~"));
+
+    let ascii = print(&pages, &[0, 0], &PrintJob { data: DataFormat::Ascii, ..job.clone() }).unwrap();
+    assert!(ascii.setting_notes.is_empty());
+    let images = images_read_back(&ascii.bytes);
+    assert_eq!(images.len(), 2);
+    assert_ne!(images[0], images[1]);
+    assert_eq!(images_read_back(&binary.bytes), images);
+
+    let level_three = print(&pages, &[0, 0], &PrintJob { level: Level::Three, ..job }).unwrap();
+    assert!(level_three.setting_notes.is_empty());
+}
+
+#[test]
+fn binary_data_adds_no_note_for_a_single_level_two_image_placement() {
+    let d = image_doc(&[10.0]);
+    let job = PrintJob { level: Level::Two, data: DataFormat::Binary, ..PrintJob::default() };
+    let out = print(&[page(&d, None)], &[0], &job).unwrap();
+    assert!(out.setting_notes.is_empty());
+}
+
+#[test]
+fn binary_data_leaves_a_file_without_images_as_text() {
+    let d = doc();
+    let out = print(&[page(&d, None)], &[0], &PrintJob { data: DataFormat::Binary, ..PrintJob::default() }).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("%%DocumentData: Clean7Bit\n") && !ps.contains("%%BeginData"));
+    assert_eq!(out.bytes, print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap().bytes);
+}
+
 #[test]
 fn copies_on_a_sheet_draw_the_art_and_marks_once_each() {
     let d = doc();

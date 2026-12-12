@@ -60,7 +60,7 @@ pub fn pages(doc: &Document) -> Result<Vec<TilingPage>> {
 
 fn pages_with(doc: &Document, p: &Value) -> Result<Vec<TilingPage>> {
     const C: &str = "print.tiling";
-    let set = settings(C, doc, p)?;
+    let (set, _) = super::print::laid_out(C, settings(C, doc, p)?)?;
     let pv = vectorcraft_pdf::preview(doc, &set).map_err(|e| pdf_error(C, e))?;
     Ok(vectorcraft_pdf::tiling(&pv, &set))
 }

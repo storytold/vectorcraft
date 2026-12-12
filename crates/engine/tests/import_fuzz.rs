@@ -4545,6 +4545,50 @@ proptest! {
     }
 }
 
+// ---------- PostScript Printer Descriptions ----------
+
+/// A PPD with quoted values over several lines, translations, comments and an imageable area.
+const PPD_SAMPLE: &str = "*PPD-Adobe: \"4.3\"\n*% A comment\n*NickName: \"Fuzz Setter\"\n*LanguageLevel: \"2\"\n*DefaultResolution: 600x1200dpi\n\
+    *OpenUI *PageSize/Media Size: PickOne\n*DefaultPageSize: Letter\n*PageSize Letter/US Letter: \"<</PageSize[612 792]>>\nsetpagedevice\"\n*End\n\
+    *PageSize A4/A4: \"<</PageSize [595 842]>>setpagedevice\"\n*CloseUI: *PageSize\n*ImageableArea Letter/US Letter: \"18 36 570 720\"\n\
+    *ImageableArea A4: \"12 12 583 830\"\n*PaperDimension Letter/US Letter: \"612 792\"\n";
+
+/// Read the PPD `bytes`; when it reads, lay out and print a job on each of its page sizes.
+fn ppd(what: &str, bytes: &[u8]) -> Result<(), TestCaseError> {
+    let read = catch_quiet(|| vectorcraft_eps::parse_ppd(bytes).ok()).map_err(|msg| TestCaseError::fail(format!("{what}: panicked: {msg}")))?;
+    let Some(read) = read else { return Ok(()) };
+    let path = std::env::temp_dir().join(format!("vc-fuzz-ppd-{}-{:?}.ppd", std::process::id(), std::thread::current().id()));
+    std::fs::write(&path, bytes).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let mut s = rich_session();
+    let _ = no_panic(s.execute("print.ppd", &json!({"path": path})));
+    for size in read.page_sizes.iter().take(4) {
+        let settings = json!({"ppd": {"path": path, "pageSize": size.name}, "scaling": "fit"});
+        let _ = no_panic(s.execute("print.preview", &json!({"settings": settings})));
+        let _ = no_panic(s.execute("file.print", &json!({"format": "postscript", "dataFormat": "binary", "settings": settings})));
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn ppd_garbage_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..600), head in prop::sample::select(vec!["", "*PPD-Adobe: \"4.3\"\n", "*PPD-Adobe: \"4.3\"\n*PageSize X/Y: \""])) {
+        let mut data = head.as_bytes().to_vec();
+        data.extend(bytes);
+        ppd("ppd garbage", &data)?;
+    }
+
+    #[test]
+    fn mutated_ppds_never_panic(
+        cut in 0usize..2_000,
+        edits in prop::collection::vec((0usize..2_000, prop::sample::select(vec!['"', '*', '%', ':', '/', '\n', '\r', ' ', '[', ']', '-', '0', '9', '.', 'e', 'x'])), 0..12),
+    ) {
+        ppd("mutated ppd", mutate_text(PPD_SAMPLE, cut, &edits).as_bytes())?;
+    }
+}
+
 // ---------- perspective grid presets files ----------
 
 /// Import perspective grid presets from `data`, then apply each one and draw on its grid.

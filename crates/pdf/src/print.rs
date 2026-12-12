@@ -119,6 +119,8 @@ pub struct PageSummary {
     /// down (the first is where `transform` puts it).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<[f64; 4]>,
+    /// The imageable area on the page, `[x0, y0, x1, y1]`: inside the margin, or the PPD's.
+    pub imageable: [f64; 4],
 }
 
 /// What a job prints, without printing it.
@@ -554,6 +556,7 @@ pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfE
                 area: [l.area.x0, l.area.y0, l.area.x1, l.area.y1],
                 trim: [l.page_trim.x0, l.page_trim.y0, l.page_trim.x1, l.page_trim.y1],
                 copies: l.copies.iter().map(|m| l.view.transform_rect_bbox(l.trim + *m)).map(|r| [r.x0, r.y0, r.x1, r.y1]).collect(),
+                imageable: [l.imageable.x0, l.imageable.y0, l.imageable.x1, l.imageable.y1],
             })
         })
         .collect();
