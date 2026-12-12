@@ -97,14 +97,14 @@ fn icc_for(icc: Option<Vec<u8>>, space: ImageColorspace) -> Option<Arc<Vec<u8>>>
 /// to 16 MiB), another format's as its decoder reads it. `None` without one.
 pub(crate) fn source_icc(bytes: &[u8]) -> Option<Vec<u8>> {
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    #[cfg(test)]
+    if reader.format() != Some(ImageFormat::Png) {
+        TEST_RECODE_CONSTRUCTS.with(|count| count.set(count.get() + 1));
+    }
     if reader.format() == Some(ImageFormat::Tiff) {
         #[cfg(test)]
         TEST_RECODE_PROFILE_READS.with(|count| count.set(count.get() + 1));
         return vectorcraft_doc::cmyk::tiff_icc_profile(bytes);
-    }
-    #[cfg(test)]
-    if reader.format() == Some(ImageFormat::Jpeg) {
-        TEST_RECODE_CONSTRUCTS.with(|count| count.set(count.get() + 1));
     }
     let mut decoder = reader.into_decoder().ok()?;
     decoder.icc_profile().ok().flatten().filter(|icc| !icc.is_empty())
@@ -194,9 +194,10 @@ pub(crate) fn decoded_image(bytes: &[u8], interpolate: bool, sixteen_bit: bool, 
         opaque: !header.color.has_alpha(),
     };
     let deep = sixteen_bit && header.color.bits_per_pixel() > 8 * u16::from(header.color.channel_count());
-    let _output = budget.reserve(native_peak(input, deep)?.saturating_sub(decoded_bytes + codec_bytes))?;
+    // The profile is read before the pixels are packed, so the two scratch peaks never coexist.
     let icc = if profiles == SourceProfiles::Keep && header.profile { recode_icc(bytes, codec_bytes, &budget).ok()? } else { None };
     let _profile = budget.reserve(icc.as_ref().map_or(0, |p| p.capacity() as u64 + p.len() as u64 * 2))?;
+    let _output = budget.reserve(native_peak(input, deep)?.saturating_sub(decoded_bytes + codec_bytes))?;
     let codec_alloc = budget.remaining.get() + _output.bytes + _codec.bytes;
     from_decoded(reread_recode(bytes, decoded_bytes, codec_bytes, codec_alloc).ok()?, icc, interpolate, sixteen_bit)
 }
@@ -330,16 +331,19 @@ impl Drop for Reservation<'_> {
     }
 }
 
-/// The bytes resampling `from` pixels of `bpp` bytes (with or without `alpha`) to `to` pixels
-/// with `how` holds besides the input: the output and the resampler's scratch. `None` when that
-/// overflows.
-fn resize_bytes(from: (u32, u32), to: (u32, u32), bpp: u64, alpha: bool, how: Resample) -> Option<u64> {
+/// The peak bytes besides the input when resampling `from` pixels of `bpp` bytes to `to` with
+/// `how`: output, scratch and any conversion. `clear` means pixels may be nonopaque; `rgba8`
+/// means their buffer moves into filtered resampling. Other clear inputs are dropped after
+/// conversion, before resize scratch is allocated. Opaque pixels keep their sample format.
+/// `None` when the estimate overflows.
+fn resize_bytes(from: (u32, u32), to: (u32, u32), bpp: u64, clear: bool, rgba8: bool, how: Resample) -> Option<u64> {
     if from == to {
         return Some(0);
     }
-    let output = raster_bytes(to, if alpha { bpp.max(4) } else { bpp })?;
+    let weighted = clear && how != Resample::Filter(FilterType::Nearest);
+    let output = raster_bytes(to, if weighted { 4 } else { bpp })?;
     match how {
-        Resample::Average if alpha => {
+        Resample::Average if clear => {
             // A cropped source row and its RGBA copy, plus five f64 sums per output column.
             output.checked_add(u64::from(from.0) * (bpp + 4))?.checked_add(u64::from(to.0) * 40)
         }
@@ -349,8 +353,13 @@ fn resize_bytes(from: (u32, u32), to: (u32, u32), bpp: u64, alpha: bool, how: Re
             // Each pass grows one vector of f32 weights, with at most one weight per input
             // sample along its axis. Allow for capacity growth and the old allocation.
             let weights = 12 * u64::from(from.0.max(from.1).max(4));
-            let rgba = if alpha && filter != FilterType::Nearest { raster_bytes(from, 4)? } else { 0 };
-            output.checked_add(raster_bytes((from.0, to.1), 16)?)?.checked_add(weights)?.checked_add(rgba)
+            let resizing = output.checked_add(raster_bytes((from.0, to.1), 16)?)?.checked_add(weights)?;
+            if clear && filter != FilterType::Nearest && !rgba8 {
+                let copy = raster_bytes(from, 4)?;
+                Some(copy.max(copy.checked_add(resizing)?.saturating_sub(raster_bytes(from, bpp)?)))
+            } else {
+                Some(resizing)
+            }
         }
     }
 }
@@ -743,7 +752,7 @@ struct Raster {
     alpha: bool,
     /// The source uses gray samples.
     gray: bool,
-    /// The source has no alpha, so conversion and fitting cannot introduce clear pixels.
+    /// The pixels are known to be opaque; conversion and fitting preserve that property.
     opaque: bool,
 }
 
@@ -753,9 +762,9 @@ impl Raster {
         raster_bytes(self.dims, self.bpp)
     }
 
-    /// [`resize_bytes`] of these pixels resampled to `to` with `how`.
+    /// Peak bytes besides these pixels when resampled to `to` with `how`, preserving known opacity.
     fn resize_bytes(self, to: (u32, u32), how: Resample) -> Option<u64> {
-        resize_bytes(self.dims, to, self.bpp, self.alpha, how)
+        resize_bytes(self.dims, to, self.bpp, self.alpha && !self.opaque, self.alpha && !self.gray && self.bpp == 4, how)
     }
 }
 
@@ -864,7 +873,7 @@ fn unreadable_header(bytes: &[u8], keep: Recoded) -> Recoded {
     Recoded { oversize, ..keep }
 }
 
-/// Header facts obtained without constructing a PNG or JPEG decoder.
+/// Header facts obtained without constructing a PNG, JPEG or GIF decoder.
 struct RecodeHeader {
     dims: (u32, u32),
     color: image::ColorType,
@@ -873,21 +882,164 @@ struct RecodeHeader {
 
 impl RecodeHeader {
     /// Decoder storage in addition to the destination raster. PNG filtering retains rows and
-    /// a growing inflate window; allow old and new capacities plus fixed inflate scratch.
+    /// a growing inflate window; allow old and new capacities plus fixed inflate scratch. A PNG
+    /// decoder also buffers and copies its text, EXIF and compressed profile chunks, and a GIF
+    /// decoder its profile and XMP extensions. [`jpeg_decoder_bytes`] and [`webp_decoder_bytes`]
+    /// count the others' storage. TIFF JPEG chunks are charged separately; only their decoded
+    /// storage bypasses the decoder's limits.
     fn codec_bytes(&self, bytes: &[u8]) -> Option<u64> {
         if bytes.starts_with(b"\x89PNG") {
             let row = u64::from(self.dims.0).checked_mul(u64::from(self.color.bytes_per_pixel()))?.checked_add(1)?;
-            row.checked_mul(24)?.checked_add(512 << 10)
+            // One doubling buffer takes each chunk, with its old allocation live, before the CRC
+            // is checked. Text and EXIF are then copied, text at up to two bytes a character.
+            let (mut longest, mut copied) = (0, 0);
+            for (kind, data, _) in png_raw_chunks(bytes) {
+                let len = data.len() as u64;
+                if [b"tEXt", b"zTXt", b"iTXt", b"eXIf"].iter().any(|k| kind == *k) {
+                    copied += len;
+                } else if kind != b"iCCP" {
+                    continue;
+                }
+                longest = len.max(longest);
+            }
+            row.checked_mul(24)?.checked_add(512 << 10)?.checked_add(longest * 3 + copied * 2)
         } else if bytes.starts_with(&[0xff, 0xd8]) {
             jpeg_decoder_bytes(bytes, self.dims, self.color.channel_count())
+        } else if is_gif(bytes) {
+            // Each is put together in a doubling buffer, with the old allocation live.
+            gif_extension_bytes(bytes, GIF_ICC).checked_add(gif_extension_bytes(bytes, b"XMP DataXMP"))?.checked_mul(3)
+        } else if is_webp(bytes) {
+            webp_decoder_bytes(bytes, self.dims, self.color.has_alpha())
+        } else if bytes.starts_with(b"II") || bytes.starts_with(b"MM") {
+            let (decoded, compressed) = vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(bytes)?;
+            // tiff 0.11.3 ModernJPEG retains a doubling vector, with capacity under twice the compressed length.
+            decoded.checked_add(compressed.checked_mul(2)?)
         } else {
             Some(0)
         }
     }
 }
 
+/// Does `bytes` start with a WebP signature?
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
+}
+
+/// The kind, declared length and data of each chunk of WebP `bytes`; the data of the last one may
+/// be cut short.
+fn webp_chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], u64, &[u8])> {
+    let mut rest = bytes.get(12..).unwrap_or_default();
+    std::iter::from_fn(move || {
+        let kind = rest.get(..4)?;
+        let len = u32::from_le_bytes(rest.get(4..8)?.try_into().ok()?);
+        let data = rest.get(8..)?;
+        let data = data.get(..usize::try_from(len).ok()?).unwrap_or(data);
+        rest = rest.get(8 + data.len() + data.len() % 2..).unwrap_or_default();
+        Some((kind, u64::from(len), data))
+    })
+}
+
+/// The bytes the decoder of WebP `bytes` of `w` × `h` pixels holds besides its output, which has
+/// `alpha` or not. `None` when that overflows.
+/// Still lossy images use 15/8 bytes per padded pixel for planes and macroblocks, plus alpha.
+/// Animations peak at the largest of reading a lossy frame (its compressed data and three bytes
+/// per padded pixel), decoding one (five bytes per padded pixel for lossy RGB, eight otherwise)
+/// and drawing it (the RGBA canvas plus three bytes per padded frame pixel for lossy RGB, four
+/// otherwise). Each step drops what the one before it held.
+/// Lossless data is streamed without a copy; other first frames charge the first ANMF payload.
+/// Metadata and later frames are not counted.
+/// The lookup tables of a lossless image's entropy codes depend on its pixel data and are not counted.
+fn webp_decoder_bytes(bytes: &[u8], (w, h): (u32, u32), alpha: bool) -> Option<u64> {
+    // Lossy planes and lossless transforms are held in blocks of up to 16 × 16 pixels.
+    let pixels = u64::from(w).checked_add(15)?.checked_mul(u64::from(h).checked_add(15)?)?;
+    let find = |kind: &[u8]| webp_chunks(bytes).find(|(k, ..)| *k == kind).map(|(_, _, data)| data);
+    // An animation's first frame is decoded on its own and drawn on an RGBA canvas.
+    let (raster, data) = if let Some(data) = find(b"ANMF") {
+        let size = data.get(6..12).map(|size| {
+            let width = u32::from_le_bytes([size[0], size[1], size[2], 0]) + 1;
+            let height = u32::from_le_bytes([size[3], size[4], size[5], 0]) + 1;
+            (width.min(w), height.min(h))
+        });
+        let (fw, fh) = size.unwrap_or((w, h));
+        let frame_pixels = u64::from(fw).checked_add(15)?.checked_mul(u64::from(fh).checked_add(15)?)?.min(pixels);
+        let (decode, drawn, compressed) = match data.get(16..20) {
+            Some(b"VP8 ") => (5, 3, data.len()),
+            Some(b"VP8L") => (8, 4, 0),
+            _ => (8, 4, data.len()),
+        };
+        // The compressed data is held beside the planes, macroblocks and alpha only.
+        let reading = frame_pixels.checked_mul(3)?.checked_add(compressed as u64 * 3)?;
+        let decoding = frame_pixels.checked_mul(decode)?.max(reading);
+        let drawing = raster_bytes((w, h), 4)?.checked_add(frame_pixels.checked_mul(drawn)?)?;
+        (decoding.max(drawing), &[][..])
+    } else if let Some(data) = find(b"VP8 ") {
+        // The luma and two quarter-size chroma planes use 3/2 bytes per padded pixel. Each 16 × 16
+        // block also keeps a 30-byte MacroBlock in a doubling vector: 90 bytes with the old
+        // allocation live, under 3/8 byte per pixel. Compressed alpha is decoded from RGBA.
+        let plane = match find(b"ALPH").filter(|_| alpha).and_then(<[u8]>::first) {
+            Some(flags) if flags & 3 == 0 => 1,
+            Some(_) => 6,
+            None => 0,
+        };
+        (pixels.checked_mul(15)?.div_ceil(8).checked_add(pixels.checked_mul(plane)?)?, data)
+    } else {
+        // The transforms, and the RGBA pixels that opaque ones are copied from.
+        (pixels.checked_mul(if alpha { 1 } else { 5 })?, &[][..])
+    };
+    // Compressed lossy data is read into a doubling buffer, then copied.
+    raster.checked_add(data.len() as u64 * 3)
+}
+
+/// The name of the GIF application extension that holds an ICC profile.
+const GIF_ICC: &[u8] = b"ICCRGBG1012";
+
+/// Does `bytes` start with a GIF signature?
+fn is_gif(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
+}
+
+/// The longest application extension named `name` before the first image of GIF `bytes`, counted
+/// in data bytes plus one for each block's length. The decoder drops the previous vector before each replacement.
+fn gif_extension_bytes(bytes: &[u8], name: &[u8]) -> u64 {
+    let palette = match bytes.get(10) {
+        Some(flags) if flags & 0x80 != 0 => 3 << ((flags & 7) + 1),
+        _ => 0,
+    };
+    let mut rest = bytes.get(13 + palette..).unwrap_or_default();
+    let mut longest = 0;
+    while let [0x21, label, blocks @ ..] = rest {
+        rest = blocks;
+        let mut named = None;
+        let mut total = 0;
+        while let Some((&len, data)) = rest.split_first() {
+            let Some((block, after)) = data.split_at_checked(usize::from(len)) else { return longest };
+            rest = after;
+            match named {
+                _ if len == 0 => break,
+                None => named = Some(*label == 0xff && block == name),
+                Some(true) => {
+                    total += u64::from(len) + 1;
+                    longest = longest.max(total);
+                }
+                Some(false) => {}
+            }
+        }
+    }
+    longest
+}
+
 /// PNG chunks with valid CRCs before the first pixel-data chunk, borrowed from the input.
 fn png_chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    png_raw_chunks(bytes).filter_map(|(kind, data, checksum)| {
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        (crc.sum() == checksum).then_some((kind, data))
+    })
+}
+
+/// The kind, data and declared CRC of each PNG chunk before the first pixel-data chunk.
+fn png_raw_chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8], u32)> {
     let mut rest = bytes.get(8..).unwrap_or_default();
     std::iter::from_fn(move || {
         let len = usize::try_from(u32::from_be_bytes(rest.get(..4)?.try_into().ok()?)).ok()?;
@@ -900,19 +1052,13 @@ fn png_chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
         rest = rest.get(12usize.checked_add(len)?..)?;
         Some((kind, data, checksum))
     })
-    .filter_map(|(kind, data, checksum)| {
-        let mut crc = flate2::Crc::new();
-        crc.update(kind);
-        crc.update(data);
-        (crc.sum() == checksum).then_some((kind, data))
-    })
 }
 
 /// Read metadata under the decoder storage reservation, before the pixel decoder is created.
 fn recode_icc(bytes: &[u8], codec_bytes: u64, budget: &ImageBudget) -> image::ImageResult<Option<Vec<u8>>> {
     if bytes.starts_with(b"\x89PNG") {
         // The PNG reader silently ignores a profile that exceeds its metadata limit. Read the
-        // compressed chunk here so that a budget refusal cannot silently discard a valid profile.
+        // compressed chunk here so that a budget refusal cannot silently discard a supported profile.
         let Some((_, data)) = png_chunks(bytes).find(|(kind, _)| *kind == b"iCCP") else { return Ok(None) };
         let Some(name) = data.iter().position(|&b| b == 0) else { return Ok(None) };
         if !(1..=79).contains(&name) || data.get(name + 1) != Some(&0) {
@@ -930,6 +1076,23 @@ fn recode_icc(bytes: &[u8], codec_bytes: u64, budget: &ImageBudget) -> image::Im
                 // Optional metadata beyond the supported profile size does not invalidate pixels.
                 return Ok(None);
             }
+            // Discard the partial allocation before measuring without retaining the profile. An
+            // oversized or corrupt optional profile does not justify refusing the pixels.
+            drop(profile);
+            let mut decoder = flate2::read::ZlibDecoder::new(&data[name + 2..]).take(MAX_ICC as u64 + 1);
+            let mut scratch = [0; 4096];
+            let mut measured = 0;
+            loop {
+                match decoder.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(len) => measured += len,
+                    Err(_) => return Ok(None),
+                }
+                if measured > MAX_ICC {
+                    return Ok(None);
+                }
+            }
+            // A supported profile still has to fit the budget to be retained.
             return Err(image::ImageError::Limits(image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory)));
         }
         // Corrupt optional metadata does not invalidate the pixels. Discard partial profiles too.
@@ -938,18 +1101,39 @@ fn recode_icc(bytes: &[u8], codec_bytes: u64, budget: &ImageBudget) -> image::Im
         }
         return Ok(Some(profile));
     }
-    // JPEG probes assemble an ICC profile while its chunks remain live; account for Vec
-    // growth as well as decoder storage. TIFF extraction holds the tag buffer and its copy.
-    let profile_bytes = vectorcraft_doc::cmyk::tiff_icc_profile_len(bytes).unwrap_or_else(|| {
-        jpeg_segments(bytes)
-            .filter(|(marker, data)| *marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0"))
-            .map(|(_, data)| data.len() as u64 + 1024)
-            .sum()
-    });
-    let _metadata = budget
-        .reserve(profile_bytes * 2)
+    // Optional metadata that can't be read does not invalidate the pixels.
+    let Some(extraction) = profile_extraction_bytes(bytes) else { return Ok(None) };
+    let _extraction = budget
+        .reserve(extraction)
         .ok_or_else(|| image::ImageError::Limits(image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory)))?;
     Ok(source_icc(bytes))
+}
+
+/// The most bytes [`source_icc`] holds while it reads the profile of image `bytes`, from the length
+/// the file declares. What a JPEG or GIF decoder itself holds is counted by
+/// [`RecodeHeader::codec_bytes`] instead. `None` without a profile that lies within the file.
+fn profile_extraction_bytes(bytes: &[u8]) -> Option<u64> {
+    match image::guess_format(bytes).ok()? {
+        // The assembled profile starts at 1000 bytes and doubles, with the old allocation live.
+        ImageFormat::Jpeg => {
+            let len = jpeg_segments(bytes).filter(is_icc_segment).map(|(_, data)| data.len() as u64).sum::<u64>();
+            (len > 0).then(|| (len * 3).max(1000))
+        }
+        // The tag's value buffer and its copy.
+        ImageFormat::Tiff => vectorcraft_doc::cmyk::tiff_icc_profile_len(bytes).filter(|&len| len <= bytes.len() as u64)?.checked_mul(2),
+        ImageFormat::WebP => {
+            let (_, len, data) = webp_chunks(bytes).find(|(kind, ..)| *kind == b"ICCP")?;
+            (data.len() as u64 == len).then_some(len)
+        }
+        // The copy of the profile the decoder holds.
+        ImageFormat::Gif => Some(gif_extension_bytes(bytes, GIF_ICC)).filter(|&len| len > 0),
+        _ => None,
+    }
+}
+
+/// Is this JPEG segment (its marker and payload) a part of an ICC profile?
+fn is_icc_segment((marker, data): &(u8, &[u8])) -> bool {
+    *marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0")
 }
 
 fn recode_header(bytes: &[u8]) -> Option<RecodeHeader> {
@@ -975,14 +1159,15 @@ fn recode_header(bytes: &[u8]) -> Option<RecodeHeader> {
         return Some(RecodeHeader { dims: (be(16)?, be(20)?), color, profile: png_chunks(bytes).any(|(kind, _)| kind == b"iCCP") });
     }
     if bytes.starts_with(&[0xff, 0xd8]) {
-        let (_, frame) = jpeg_segments(bytes).find(|(marker, _)| matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf))?;
+        let (_, frame) = jpeg_segments(bytes).find(|&(marker, _)| is_frame(marker))?;
         let be = |at: usize| Some(u32::from(u16::from_be_bytes(frame.get(at..at + 2)?.try_into().ok()?)));
         let color = if *frame.get(5)? == 1 { C::L8 } else { C::Rgb8 };
-        return Some(RecodeHeader {
-            dims: (be(3)?, be(1)?),
-            color,
-            profile: jpeg_segments(bytes).any(|(marker, data)| marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0")),
-        });
+        return Some(RecodeHeader { dims: (be(3)?, be(1)?), color, profile: jpeg_segments(bytes).any(|s| is_icc_segment(&s)) });
+    }
+    if is_gif(bytes) {
+        // Constructing the decoder reads the profile and XMP extensions.
+        let le = |at: usize| Some(u32::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)));
+        return Some(RecodeHeader { dims: (le(6)?, le(8)?), color: C::Rgba8, profile: gif_extension_bytes(bytes, GIF_ICC) > 0 });
     }
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let decoder = reader.into_decoder().ok()?;
@@ -1069,9 +1254,11 @@ pub(crate) fn recode(
     // Converted to the destination as sRGB, as before, when the profile can't be read; an image
     // scaled down to fit reports the failed conversion as a note.
     let mut note = None;
-    let source_icc = if header.profile && (profiles == SourceProfiles::Keep || to_srgb.is_some()) {
+    // A profile that is neither converted from nor kept is not read.
+    let source_icc = if header.profile && (to_srgb.is_some() || (profiles == SourceProfiles::Keep && convert.is_none())) {
         match recode_icc(bytes, codec_bytes, &budget) {
-            Ok(profile) => profile,
+            // One of another color space, or malformed, is not used either.
+            Ok(profile) => profile.filter(|icc| valid_icc(icc, if grey { *b"GRAY" } else { *b"RGB " })),
             Err(image::ImageError::Limits(_)) => return refused_early(),
             Err(_) => return keep,
         }
@@ -1129,6 +1316,7 @@ pub(crate) fn recode(
                 peak = peak.max(recode_peak(fitted, rule, size, jpeg, convert, source.as_ref().map(|(_, t)| *t), oversize)?);
             }
             // Compatibility packing can retain native sample depth, so reserve its peak too.
+            // Pixels that are converted are not packed at that depth.
             if compatibility && !oversize && convert.is_none() && source.is_none() && (kept(writing) || alternate.is_some_and(&kept)) {
                 let deep = sixteen_bit && original.bits_per_pixel() > 8 * u16::from(original.channel_count());
                 peak = peak.max(native_peak(input, deep)?);
@@ -1143,7 +1331,7 @@ pub(crate) fn recode(
     let Some(mut workspace) = initial.and_then(|bytes| budget.reserve(bytes)) else { return refused() };
 
     // The raster reservation covers the destination of the decode. Codec-private scratch is
-    // subject to the decoder's own limits where supported.
+    // charged separately when it bypasses the decoder's limits.
     let decode_failure = |err| {
         if matches!(err, image::ImageError::Limits(_)) {
             refused()
@@ -1479,27 +1667,83 @@ fn decoded_within(bytes: &[u8]) -> Result<DynamicImage, bool> {
 }
 
 /// The bytes the JPEG decoder holds besides its output while it decodes JPEG `bytes` of `w` × `h`
-/// pixels and `channels` components: its input copy and decoder metadata, plus two bytes a
-/// coefficient of each component of every pixel for progressive or separate-component scans,
-/// with sides rounded up to 32 (the largest MCU). `None` when that overflows.
+/// pixels and `channels` components: its input copy, its copies of the metadata segments, its row
+/// buffers ([`jpeg_row_bytes`]), and for progressive or separate-component scans two bytes a
+/// coefficient for each component of every pixel, with sides rounded up to 32 (the largest MCU).
+/// `None` when that overflows.
 fn jpeg_decoder_bytes(bytes: &[u8], (w, h): (u32, u32), channels: u8) -> Option<u64> {
-    // APP1 holds EXIF or XMP, APP2 holds ICC chunks, and APP13 holds IPTC. Allow
-    // two payload copies and per-segment capacity growth for metadata and assembly.
-    let metadata = jpeg_segments_inner(bytes, true)
-        .filter(|(marker, _)| matches!(marker, 0xe1 | 0xe2 | 0xed))
-        .try_fold(0u64, |total, (_, data)| total.checked_add((data.len() as u64).checked_mul(2)?.checked_add(256)?))?;
-    let copy = u64::try_from(bytes.len()).ok()?.checked_add(metadata)?;
+    let copy = u64::try_from(bytes.len()).ok()?.checked_add(jpeg_metadata_bytes(bytes))?.checked_add(jpeg_row_bytes(bytes, w)?)?;
     let Some(components) = coefficient_components(bytes) else { return Some(copy) };
     let pad = |n: u32| u64::from(n).div_ceil(32) * 32;
     let coefficients = (pad(w) * pad(h)).checked_mul(2 * u64::from(components.max(channels)))?;
     copy.checked_add(coefficients)
 }
 
+/// The bytes the decoder of JPEG `bytes` of `w` pixels a row holds for one row of MCUs: two bytes a
+/// sample of each component and, when the components are sampled differently, the rows before and
+/// after it and the enlarged rows. `None` without a frame that can be read.
+fn jpeg_row_bytes(bytes: &[u8], w: u32) -> Option<u64> {
+    let (_, frame) = jpeg_segments(bytes).find(|&(marker, _)| is_frame(marker))?;
+    let factors = || frame.get(6..).unwrap_or_default().as_chunks::<3>().0.iter().map(|c| (u64::from(c[1] >> 4).max(1), u64::from(c[1] & 15).max(1)));
+    let (h_max, v_max) = factors().fold((1, 1), |(h, v), c| (h.max(c.0), v.max(c.1)));
+    let mcus = u64::from(w).div_ceil(8 * h_max);
+    let upsampled = (h_max, v_max) != (1, 1);
+    let samples = |(h, v): (u64, u64)| {
+        let row = h * mcus * 8;
+        let enlarged = (h_max / h) * (v_max / v);
+        // One block row, then the two kept rows, the first enlarged row and the enlarged block
+        // rows, which the decoder doubles for some samplings.
+        row * v * 8 + if upsampled { row * (2 * v + v * enlarged + 16 * enlarged) } else { 0 }
+    };
+    let scratch = if upsampled { h_max * mcus * 64 } else { 0 };
+    Some((factors().map(samples).sum::<u64>() + scratch) * 2)
+}
+
+/// Is this JPEG marker a start of frame?
+fn is_frame(marker: u8) -> bool {
+    matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf)
+}
+
+/// The bytes of the metadata segments of JPEG `bytes` the decoder copies while it reads the headers
+/// and the markers between scans. Other segments are skipped without a copy.
+fn jpeg_metadata_bytes(bytes: &[u8]) -> u64 {
+    /// The marker and first bytes of each kind of segment it copies, and whether it keeps every
+    /// one of them, rather than the last.
+    const COPIED: [(u8, &[u8], bool); 7] = [
+        (0xe1, b"Exif\0\0", false),
+        (0xe1, b"http://ns.adobe.com/xap/1.0/\0", false), // brand-ok: XMP namespace
+        (0xed, b"Photoshop 3.0\0", false),                // brand-ok: APP13 signature
+        (0xe2, b"MPF\0", false),
+        (0xe1, b"http://ns.adobe.com/xmp/extension/\0", true), // brand-ok: XMP namespace
+        (0xe2, b"urn:iso:std:iso:ts:21496:-1\0", true),
+        (0xe2, b"ICC_PROFILE\0", true),
+    ];
+    /// An entry in a list of the decoder's, whose old and new allocations are live while it grows.
+    const ENTRY: u64 = 256;
+    let mut held = [(0u64, 0u64); COPIED.len()];
+    for (marker, data) in jpeg_segments_inner(bytes, true) {
+        let kind = COPIED.iter().position(|(m, prefix, _)| *m == marker && data.starts_with(prefix));
+        if let Some((total, longest)) = kind.and_then(|k| held.get_mut(k)) {
+            let len = data.len() as u64 + ENTRY;
+            *total += len;
+            *longest = len.max(*longest);
+        }
+    }
+    // Extended XMP is put together from its parts while those are held. A segment that replaces
+    // an earlier one is copied before that one is dropped.
+    let bytes = |(&(total, longest), &(marker, _, all)): (&(u64, u64), &(u8, &[u8], bool))| match (all, marker) {
+        (true, 0xe1) => total * 2,
+        (true, _) => total,
+        (false, _) => total.min(longest * 2),
+    };
+    held.iter().zip(&COPIED).map(bytes).sum()
+}
+
 /// The frame component count when the decoder needs whole-image coefficient buffers:
 /// progressive frames, or sequential frames whose first scan omits components.
 fn coefficient_components(bytes: &[u8]) -> Option<u8> {
     let mut segments = jpeg_segments(bytes);
-    let (marker, frame) = segments.find(|(marker, _)| matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf))?;
+    let (marker, frame) = segments.find(|&(marker, _)| is_frame(marker))?;
     let components = *frame.get(5)?;
     if matches!(marker, 0xc2 | 0xc6 | 0xca | 0xce) {
         return Some(components);
@@ -1579,8 +1823,23 @@ fn reread_recode(bytes: &[u8], decoded_bytes: u64, codec_bytes: u64, codec_alloc
     }
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut codec_limits = limits();
-    // PNG and JPEG are covered by preflight; TIFF also limits its private output and scratch.
-    let max_alloc = if reader.format() == Some(ImageFormat::Jpeg) { decoded_bytes } else { codec_alloc };
+    // TIFF limits its private output and compressed chunks; decoded JPEG chunks bypass the limits.
+    let max_alloc = match reader.format() {
+        Some(ImageFormat::Jpeg) => decoded_bytes,
+        Some(ImageFormat::Tiff) => {
+            let insufficient = || image::ImageError::Limits(image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory));
+            let (decoded, _) = vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(bytes).ok_or_else(insufficient)?;
+            let streamed = vectorcraft_doc::cmyk::tiff_uncompressed_chunk_bytes(bytes).ok_or_else(insufficient)?;
+            if streamed > 0 && codec_alloc < decoded_bytes {
+                return Err(insufficient());
+            }
+            // Uncompressed chunks stream into the private output without a chunk allocation, but
+            // tiff checks their declared length against the intermediate limit after image reserves
+            // that output. Allow the streamed bytes only after checking that the private output fits.
+            codec_alloc.saturating_sub(decoded).saturating_add(streamed)
+        }
+        _ => codec_alloc,
+    };
     codec_limits.max_alloc = Some(max_alloc);
     reader.limits(codec_limits);
     decode_recode(reader.into_decoder()?, max_alloc)
@@ -1756,6 +2015,69 @@ mod tests {
         invalid[5..7].copy_from_slice(&[0, 1]);
         assert!(recode_header(&invalid).is_none());
         assert!(recode_header(b"not an image").is_none());
+    }
+
+    /// The profile and XMP of a GIF are measured without the decoder that puts them together: the
+    /// header of a file cut short within them can still be read.
+    #[test]
+    fn gif_headers_are_read_without_a_decoder() {
+        let mut gif = b"GIF89a\x09\0\x05\0\x80\0\0".to_vec(); // 9 × 5 pixels, a palette of two colors.
+        gif.extend([0; 6]);
+        gif.extend(b"\x21\xfe\x03abc\0"); // A comment.
+        gif.extend(b"\x21\xff\x0bICCRGBG1012\x02ab\x01c\0");
+        gif.extend(b"\x21\xff\x0bXMP DataXMP\x04abcd\0");
+        gif.extend(b"\x21\xff\x0bICCRGBG1012\x01d\0");
+        gif.extend(b"\x21\xff\x0bXMP DataXMP\x01e\0");
+        let header = recode_header(&gif).unwrap();
+        assert_eq!((header.dims, header.color, header.profile), ((9, 5), image::ColorType::Rgba8, true));
+        assert_eq!((gif_extension_bytes(&gif, GIF_ICC), gif_extension_bytes(&gif, b"XMP DataXMP")), (5, 5));
+        assert_eq!(header.codec_bytes(&gif), Some(30));
+        assert!(ImageReader::new(Cursor::new(&gif)).with_guessed_format().unwrap().into_decoder().is_err());
+        for end in 0..gif.len() {
+            assert_eq!(recode_header(&gif[..end]).is_some(), end >= 10, "{end}");
+        }
+        assert!(!recode_header(&gif[..28]).unwrap().profile);
+    }
+
+    /// What a WebP decoder holds follows from its chunks: lossy planes and macroblocks, with raw or compressed
+    /// alpha, the first frame and canvas of an animation, and lossless pixels.
+    #[test]
+    fn webp_decoder_storage_follows_the_chunks() {
+        let webp = |chunks: &[(&[u8; 4], &[u8])]| {
+            let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
+            for (kind, data) in chunks {
+                out.extend_from_slice(*kind);
+                out.extend((data.len() as u32).to_le_bytes());
+                out.extend_from_slice(data);
+                out.extend(std::iter::repeat_n(0, data.len() % 2));
+            }
+            out
+        };
+        let at = |bytes: &[u8], alpha: bool| webp_decoder_bytes(bytes, (85, 35), alpha); // 100 × 50 with the block edges.
+        assert_eq!(at(&webp(&[(b"VP8L", &[0; 9])]), false), Some(25_000));
+        assert_eq!(at(&webp(&[(b"VP8L", &[0; 9])]), true), Some(5_000));
+        assert_eq!(at(&webp(&[(b"VP8 ", &[0; 9])]), false), Some(9_402));
+        assert_eq!(at(&webp(&[(b"ICCP", &[0; 3]), (b"ALPH", &[0]), (b"VP8 ", &[0; 9])]), true), Some(14_402));
+        assert_eq!(at(&webp(&[(b"ALPH", &[1]), (b"VP8 ", &[0; 9])]), true), Some(39_402));
+        let animated = webp(&[(b"ANIM", &[0; 6]), (b"ANMF", &[0; 40]), (b"XMP ", &[0; 100]), (b"ANMF", &[0; 80])]);
+        assert_eq!(at(&animated, true), Some(85 * 35 * 4 + 16 * 16 * 4));
+        for (kind, drawn, full, long) in [(b"VP8 ", 3, 26_900, 75_000), (b"VP8L", 4, 40_000, 40_000), (b"ALPH", 4, 40_000, 75_000)] {
+            let mut frame = vec![0; 40];
+            frame[16..20].copy_from_slice(kind);
+            assert_eq!(at(&webp(&[(b"ANMF", &frame)]), true), Some(85 * 35 * 4 + 16 * 16 * drawn));
+            frame[6] = 84;
+            frame[9] = 34;
+            assert_eq!(at(&webp(&[(b"ANMF", &frame)]), true), Some(full));
+            frame.resize(20_000, 0);
+            assert_eq!(at(&webp(&[(b"ANMF", &frame)]), true), Some(long));
+        }
+        assert_eq!(at(&webp(&[(b"ANMF", &[0; 6])]), true), Some(40_000));
+        assert_eq!(webp_decoder_bytes(&[], (u32::MAX, u32::MAX), false), None);
+        // A profile that the file cuts short is not read.
+        let mut tagged = webp(&[(b"VP8X", &[0; 10]), (b"ICCP", &[7; 5])]);
+        assert_eq!(profile_extraction_bytes(&tagged), Some(5));
+        tagged.truncate(tagged.len() - 3);
+        assert_eq!(profile_extraction_bytes(&tagged), None);
     }
 
     #[test]

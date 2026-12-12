@@ -617,6 +617,50 @@ fn tiff_icc(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<Vec<u8>> {
     Some(buf.as_bytes().to_vec())
 }
 
+/// JPEG strip or tile storage read from the first TIFF directory: the largest decoded chunk's
+/// bytes outside the decoder's limits, and its compressed bytes plus tables within the limits.
+/// The declared chunk length is clamped to the file's length.
+/// Returns `(0, 0)` for other compressions.
+pub fn tiff_jpeg_chunk_bytes(bytes: &[u8]) -> Option<(u64, u64)> {
+    use tiff::decoder::ChunkType;
+    use tiff::tags::Tag;
+    let mut d = tiff_decoder(bytes)?;
+    let (compression, compressed) = tiff_chunk_bytes(&mut d, bytes.len() as u64)?;
+    if compression != 7 {
+        return Some((0, 0));
+    }
+    let (w, h) = d.chunk_dimensions();
+    let samples = if planar(&mut d) { 1 } else { d.find_tag_unsigned::<u64>(Tag::SamplesPerPixel).ok()?.unwrap_or(1) };
+    // A strip may declare more rows than the image has.
+    let h = match d.get_chunk_type() {
+        ChunkType::Strip => h.min(d.dimensions().ok()?.1),
+        ChunkType::Tile => h,
+    };
+    let tables = d.image_ifd().find_entry(Tag::JPEGTables).map_or(0, |entry| entry.count());
+    Some((u64::from(w).checked_mul(u64::from(h))?.checked_mul(samples)?, compressed.checked_add(tables)?))
+}
+
+/// The largest declared strip or tile length of an uncompressed TIFF's first image, clamped to
+/// the file's length; zero for other compressions. Compression 1 and an absent tag are uncompressed.
+/// `tiff` checks this length against its intermediate limit even though it streams these bytes
+/// into its output without allocating a chunk buffer.
+pub fn tiff_uncompressed_chunk_bytes(bytes: &[u8]) -> Option<u64> {
+    let (compression, largest) = tiff_chunk_bytes(&mut tiff_decoder(bytes)?, bytes.len() as u64)?;
+    Some(if compression == 1 { largest } else { 0 })
+}
+
+/// The first directory's compression and largest declared chunk length, at most `file_len`.
+fn tiff_chunk_bytes(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, file_len: u64) -> Option<(u16, u64)> {
+    use tiff::decoder::ChunkType;
+    use tiff::tags::Tag;
+    let compression = d.find_tag_unsigned::<u16>(Tag::Compression).ok()?.unwrap_or(1);
+    let tag = match d.get_chunk_type() {
+        ChunkType::Strip => Tag::StripByteCounts,
+        ChunkType::Tile => Tag::TileByteCounts,
+    };
+    Some((compression, d.get_tag_u64_vec(tag).ok()?.into_iter().max()?.min(file_len)))
+}
+
 /// The ICC profile of TIFF `bytes`' first image (tag 34675), up to [`MAX_TIFF_ICC`] bytes whatever
 /// the size of the image; `None` for other images, TIFFs without one and a longer one.
 pub fn tiff_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
