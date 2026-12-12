@@ -41,6 +41,13 @@ pub struct HistoryEntry {
     /// The selected gradient stop, midpoint diamond and freeform point as they were, put back with `doc`; `None` for a
     /// step that keeps them as they are when it is undone or redone.
     pub(crate) gradient_marks: Option<crate::cmd::gradient::GradientMarks>,
+    /// Active Appearance row restored with this step; the outer `None` leaves session state alone.
+    /// Subject IDs share their immutable allocation with the panel and neighboring snapshots.
+    pub(crate) appearance_item: Option<Option<crate::cmd::appearance::ActiveItem>>,
+    /// The step remapped rows; ordinary paint edits leave gradient-mark restoration in charge.
+    pub(crate) appearance_item_changed: bool,
+    /// Row edits accumulated by an open group, so a scope can distinguish its own remaps.
+    pub(crate) appearance_item_remaps: u64,
 }
 
 impl Clone for HistoryEntry {
@@ -61,6 +68,9 @@ impl Clone for HistoryEntry {
             color_mode_bytes: self.color_mode_bytes,
             unrecorded: self.unrecorded.clone(),
             gradient_marks: self.gradient_marks,
+            appearance_item: self.appearance_item.clone(),
+            appearance_item_changed: self.appearance_item_changed,
+            appearance_item_remaps: self.appearance_item_remaps,
         }
     }
 }
@@ -115,6 +125,9 @@ impl HistoryEntry {
             color_mode_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(next)),
             gradient_marks: None,
+            appearance_item: None,
+            appearance_item_changed: false,
+            appearance_item_remaps: 0,
         }
     }
 
@@ -163,6 +176,9 @@ impl HistoryEntry {
             color_mode_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(now)),
             gradient_marks: None,
+            appearance_item: None,
+            appearance_item_changed: false,
+            appearance_item_remaps: 0,
         }
     }
 

@@ -1805,12 +1805,13 @@ fn a_fixed_eraser_drag_keeps_its_cut_shape_with_fewer_anchors() {
         .collect();
     let mut sampled = session();
     rect(&mut sampled, 45.0, 55.0, 195.0, 165.0);
-    line(&mut sampled, 45.0, 235.0, 240.0, 235.0);
+    // The long line needs outline crossings after the even samples reach their limit.
+    line(&mut sampled, -50000.0, 235.0, 50000.0, 235.0);
     sampled.execute("select.none", &json!({})).unwrap();
     sampled.execute("path.eraseRegion", &json!({"points": points, "size": 10})).unwrap();
     let mut fitted = session();
     let source = rect(&mut fitted, 45.0, 55.0, 195.0, 165.0);
-    let source_line = line(&mut fitted, 45.0, 235.0, 240.0, 235.0);
+    let source_line = line(&mut fitted, -50000.0, 235.0, 50000.0, 235.0);
     let original = path(&fitted, source);
     let original_line = path(&fitted, source_line);
     fitted.execute("select.none", &json!({})).unwrap();
@@ -2227,8 +2228,8 @@ fn scissors_refuse_a_t_outside_the_segment() {
 
 #[test]
 fn a_narrow_eraser_finds_a_long_line_between_its_samples() {
-    // A 200 pt line from x = 300 used to be tested every 200 / 24 pt (at 400 and 408.33 near
-    // here), so a tip or a Path Eraser band that fits between two of those points missed it.
+    // With 24 even t samples, this straight cubic was sampled at x = 400 and about 412.47,
+    // so a narrow tip or Path Eraser band between those points missed it.
     let left_after = |command: &str, p: serde_json::Value| {
         let mut s = session();
         line(&mut s, 300.0, 150.0, 500.0, 150.0);
@@ -2250,6 +2251,45 @@ fn a_narrow_eraser_finds_a_long_line_between_its_samples() {
     s.execute("path.eraseRegion", &json!({"points": [[496.3, 150]], "size": 5})).unwrap();
     let len = paths(&s).iter().map(|p| p.1.length()).sum::<f64>();
     assert!((len - 195.0).abs() < 0.2, "the tip left {len} pt of the curve");
+}
+
+#[test]
+fn a_narrow_eraser_finds_a_very_long_line_between_its_most_samples() {
+    // The straight cubic has handles on its endpoints, so its 4096 even t samples are about
+    // 3.66 pt apart near the midpoint. A 1 pt tip at 5001.5 fits between those samples.
+    let erased = |command: &str, p: serde_json::Value| {
+        let mut s = session();
+        line(&mut s, 0.0, 100.0, 10000.0, 100.0);
+        let original = paths(&s);
+        let undo = undo_steps(&s);
+        s.execute(command, &p).unwrap();
+        let ps = paths(&s);
+        assert_eq!(ps.len(), 2, "{command} {p}: the line is cut in two");
+        assert_eq!(undo_steps(&s), undo + 1);
+        let gone = 10000.0 - ps.iter().map(|p| p.1.length()).sum::<f64>();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(paths(&s), original, "undo restores the long line");
+        let mut miss = p.clone();
+        miss["points"] = json!([[5001.5, 400], [5001.5, 500]]);
+        assert_eq!(s.execute(command, &miss).unwrap(), json!({"ids": []}));
+        assert_eq!(paths(&s), original, "a missed sweep keeps the path");
+        assert_eq!(undo_steps(&s), undo, "a missed sweep adds no undo step");
+        let mut invalid = p.clone();
+        invalid[if command == "path.eraseSegments" { "width" } else { "size" }] = json!(0);
+        assert!(s.execute(command, &invalid).is_err());
+        assert_eq!(paths(&s), original, "a rejected width keeps the path");
+        assert_eq!(undo_steps(&s), undo);
+        gone
+    };
+    for across in [json!([[5001.5, 0], [5001.5, 200]]), json!([[5001.5, 100]])] {
+        let gone = erased("path.eraseRegion", json!({"points": across, "size": 1}));
+        assert!((gone - 1.0).abs() < 0.01, "the fixed tip erased {gone} pt");
+        let gone = erased("path.eraseSegments", json!({"points": across, "width": 1}));
+        assert!((gone - 1.0).abs() < 0.01, "the Path Eraser erased {gone} pt");
+        // A tip whose angle varies is swept as a brush nib; it is round, so it is still 1 pt across.
+        let gone = erased("path.eraseRegion", json!({"points": across, "size": 1, "angleMode": "random", "angleVariation": 30}));
+        assert!((gone - 1.0).abs() < 0.1, "the varied tip erased {gone} pt");
+    }
 }
 
 #[test]
@@ -4516,6 +4556,8 @@ fn path_commands_refuse_a_boolean_given_as_text() {
         ("path.curvature", json!({"points": [{"x": 100, "y": 300, "corner": "true"}, [150, 340], [200, 300]]}), "corner"),
         ("path.curvatureEdit", json!({"id": id.0, "op": "move", "anchor": 1, "x": 300, "y": 150, "corner": "true"}), "corner"),
         ("path.reshapeSegment", json!({"id": id.0, "segment": 0, "dy": 20, "perpendicular": "true"}), "perpendicular"),
+        ("path.reshapeSegment", json!({"id": id.0, "segment": 0, "dy": 20, "keepAngles": "true"}), "keepAngles"),
+        ("path.reshapeSegment", json!({"id": id.0, "segment": 0, "dy": 20, "keepAngles": null}), "keepAngles"),
         ("path.blob", json!({"points": stroke, "keepSelected": "true"}), "keepSelected"),
         ("path.blob", json!({"points": stroke, "mergeOnlySelection": 1}), "mergeOnlySelection"),
         ("path.blob", json!({"points": stroke, "merge": "false"}), "merge"),

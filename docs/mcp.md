@@ -1951,7 +1951,17 @@ Imported colours keep their model:
 DeviceCMYK and CMYK ICC colours stay CMYK (a file painted mostly in CMYK opens as a CMYK document), DeviceGray is Gray,
 and Separation and DeviceN inks become spot swatches the art links to at its tint (gradient stops too). CMYK images
 (DeviceCMYK, or ICC-based with four components) keep their ink amounts: a CMYK JPEG as it is, any other as a CMYK TIFF
-(masked CMYK images keep their inks, the mask coming in as an opacity mask; ones with 1, 2 or 4 bits per sample open in RGB with a warning). In a file with a CMYK
+(masked CMYK images keep their inks, the mask coming in as an opacity mask; ones with 1, 2 or 4 bits per sample open in RGB with a warning). An Indexed image of 1, 2, 4 or 8 bits per sample whose
+palette is CMYK or a DeviceN of two or more process plates opens as a CMYK TIFF of each pixel's palette entry, and one
+whose palette is a single ink (a Separation, or a DeviceN of one colorant) opens colorized by that ink at each entry's
+tint. An Indexed image that an image codec decodes (JPEG, JPEG 2000, JBIG2, CCITT) opens in RGB, and one whose
+palette or samples can't be read is left to the RGB reader with a warning. An incomplete Indexed color-space
+definition also gives a warning when the image cannot be drawn. Resource-named palettes are resolved in
+scope. If the same image's name resolves differently between resource scopes on one page, its draws open in RGB
+with a warning. Different pages retain their own resolved palettes.
+Indexed images on a page with image transfer functions, and those interpreted in pattern cells, soft masks, or Type 3 glyph artwork,
+open in RGB so each draw keeps its transfer function. Images whose soft mask declares `/Matte` also use
+the decoded path, leaving color unpreblending to the decoder. Ordinary masks still preserve supported inks. In a file with a CMYK
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
 `/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
@@ -2802,7 +2812,7 @@ naming the key, and leave the document and its undo history as they were: `opaci
 The blend and envelope commands refuse a string, a number or another value that is not true or false with
 `` `smooth` must be true or false ``, naming the key, and leave the document, its undo history and the options new
 blends and envelopes start with as they were: `smooth` in `object.blend.make` and `object.blend.options`;
-`independent`, `symmetric` and `link` in `object.blend.spine.moveAnchor`; `perpendicular` in `object.blend.spine.reshapeSegment`; `horizontal`
+`independent`, `symmetric` and `link` in `object.blend.spine.moveAnchor`; `perpendicular` and `keepAngles` in `object.blend.spine.reshapeSegment`; `horizontal`
 in `object.envelope.makeWithWarp`, `resetWithWarp` and `options`, also when an `orientation` is given; `maintainShape`
 in `object.envelope.resetWithMesh`; `antiAlias`, `distortAppearance`, `distortLinearGradients` and
 `distortPatternFills` in `object.envelope.options`; and `editing` in `object.envelope.editContents`. A null is read as
@@ -6848,7 +6858,12 @@ already walks Image Trace. Short agent entry points:
   graph variable `Sales`, and a cell without a prefix defines a text variable. The cells of a `%` column are paths of
   graph data files, as the set-up page's example shows. Each file is read as the Graph Data window's Import Data reads
   one ([add graph data](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/visualize-data/add-graph-data.html)):
-  at most 1 MB; tab-separated when any line holds a tab, else comma-separated; the first row holds the series labels
+  at most 1 MB; tab-separated when any line holds a tab outside quoted cells, whether its cells are read as tab- or
+  comma-separated, else comma-separated. In the comma reading, a quote hides a tab only when another straight quote
+  follows the tab. A cell whose first character other than spaces is a straight quote runs to its closing quote,
+  commas, tabs and line breaks included, with `""` for a quote in it. A number in quotes stays a label, including
+  after the 256-character cell limit is applied; quote wrappers fit within that limit. Interior carriage returns
+  become spaces; CRLF outside quotes ends a record. The first row holds the series labels
   and the first column the category labels; UTF-16 by the rule below, else UTF-8. The data becomes the data set's
   graph value, which `dataset.select` applies as `graph.setData` applies it, so the graph gets the data that Import
   Data and Apply give it. The files are read at import. A relative path is taken from `dataset.import`'s `base`
@@ -9204,8 +9219,27 @@ Alt+Shift-click samples only the color at the pointer into the active paint defa
 `eyedropper.setOptions {sampleSize?, pickUp?, apply?}` (or `prefs.get`/`prefs.set` with key `eyedropper`) reads and
 sets them; a tree names flags under `appearance` (`transparency`, `fill` `{color, transparency, overprint}`, `stroke`
 `{color, transparency, overprint, weight, cap, join, miter, dash}`), `character` and `paragraph`, and a bool for a
-branch sets all of it. `paint.sampleColor {color}` puts a sampled color into the active proxy (in a CMYK document an
-RGB color is stored as CMYK, as `paint.setFill` stores it). `paint.sampleColor {color, stop}` recolors that stop of
+branch sets all of it. With every fill and stroke attribute picked up and applied, a copy without `append` replaces
+the whole appearance stack of each path, compound path and type object it reaches, whichever Appearance panel row is
+active. A copy onto the selection makes an exception for type with an active object paint row: even a whole copy
+writes its focal rows and keeps its characters' paint of the kinds its stack holds. Type with rows of its own
+otherwise gets the picked rows below its Characters row, and its characters keep no fill or stroke.
+An explicit `ids` whole copy follows that replacement rule and clears the active row on a replaced stack;
+Undo and Redo restore the row with its stack and bring that row's fill or stroke proxy forward. A copy of some
+fill or stroke attributes without `append` onto the selection writes the focal fill and stroke of each selected path, compound path
+and type object: the Appearance panel's active row where it is a row of that kind (in the other selected objects, the row equal to it, else the row at the same place, as a swatch click
+picks it), otherwise the topmost row of that kind, and leaves the other rows as they are. A selected group's members
+take the copy on their topmost rows. On a path directly in a graph series, an axis line, a tick mark or a radar ring,
+a partial copy without `append` writes the topmost rows, which the graph keeps; a whole copy replaces the stack,
+and `append` adds rows. For a copy to focal rows, type whose own stack has a fill row takes the picked fill attributes
+on its focal fill row and keeps its characters' fill, and the same holds for a stroke row. Without `append`, a graph
+label takes the paints on its characters, which the graph keeps for its kind of label, and leaves its own rows as
+they are; `append` adds rows and leaves its characters as they were. Type with rows of its own, as `source`, gives those rows, with its
+characters' painted fill or stroke for a kind it has no row of. Which row a copy writes is VectorCraft's own rule.
+`paint.sampleColor {color}` puts a sampled color into the active proxy, the fill or the stroke
+([copying a sampled color](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-graphic-styles/copy-appearance-attributes-between-objects.html)
+goes to whichever of the two is active), and into the active Appearance row of that kind when there is one, so type
+keeps its characters' paint (in a CMYK document an RGB color is stored as CMYK, as `paint.setFill` stores it). `paint.sampleColor {color, stop}` recolors that stop of
 the gradient behind the proxy; with objects in `ids` it recolors that stop in the topmost fill (or stroke) gradient of
 the first object `paint.editGradient` edits for them, whatever tool is active. Clicking an image samples its pixels: a CMYK image (a
 four-component JPEG, or an 8- or 16-bit chunky CMYK TIFF) gives its ink amounts as they are, and an RGB image's sRGB
@@ -9968,11 +10002,13 @@ path centers the compound path's strokes; strokes already centered are left as t
 held over a selected path's handle, anchor or segment works as the Anchor Point tool, except that an Alt-drag on a
 handle still moves that handle alone. `press_key` Escape between two
 `pointer_gesture` calls of an Anchor Point drag cancels it: the path goes back and no undo step is added. `path.reshapeSegment {id,
-subpath?, segment, t, dx, dy, perpendicular?}` (a segment dragged with Direct Selection or the Anchor Point tool) moves the segment's
-point at `t` by `dx`, `dy`: a smooth anchor at either end stays smooth, its other handle turning with the moved one.
+subpath?, segment, t, dx, dy, perpendicular?, keepAngles?}` (a segment dragged with Direct Selection or the Anchor Point tool) moves the segment's
+point at `t` by `dx`, `dy`: without `keepAngles`, a smooth anchor at either end stays smooth, its other handle turning with the moved one.
 With `perpendicular: true` (Shift held during the drag) both of the segment's handles stand at right angles to the
 line between its anchors, on the same side and at the same length, and the point at `t` lies as far from that line
 as the point moved by `dx`, `dy` does; a segment whose anchors coincide bends as it does without `perpendicular`.
+With `keepAngles: true` (default: the `reshapeKeepsHandleAngles` preference; `perpendicular` wins over it) both
+handles keep their directions and only change length, as that preference describes.
 `path.reshapeSegment` refuses a delta of 1e9 pt or longer ("invalid delta"), as `object.blend.spine.reshapeSegment`
 does. `path.convertAnchor` (its `x`, `y`) and `path.freehand` (each of its `points`) refuse a point whose x or y is
 1e9 pt or more in size ("x and y must be finite"). The canvas check after an edit measures a segment of a selected
@@ -10194,7 +10230,7 @@ These commands refuse a string, a number or another value that is not true or fa
 `` `closed` must be true or false ``, naming the key; the document does not change and no undo step is recorded:
 `independent` in `path.close` and `path.setHandle`; `symmetric` and `link` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected` and
 `fill` in `path.freehand` (and in `brush.freehand`); `closed` and the `corner` of a point in `path.curvature`; `corner`
-in `path.curvatureEdit`; `perpendicular` in `path.reshapeSegment`; and `keepSelected`, `mergeOnlySelection` and
+in `path.curvatureEdit`; `perpendicular` and `keepAngles` in `path.reshapeSegment`; and `keepSelected`, `mergeOnlySelection` and
 `merge` in `path.blob`. An explicit null is refused; omit the key to keep its default.
 
 `path.freehand` (and `brush.freehand`, which runs it) refuses a `style` other than "pencil" or "brush" with
@@ -11375,7 +11411,9 @@ are named this way:
   New… (file.new), and Type › Fit Headline is `text.fitHeadline` and `type.fitHeadline` is Type › Fit Headline
   (type.fitHeadline). `file.exportInBackground`, `file.openInBackground` and `file.saveInBackground` are File ›
   Continue in Background (file.exportInBackground), File › Continue in Background (file.openInBackground) and File ›
-  Continue in Background (file.saveInBackground).
+  Continue in Background (file.saveInBackground). On the desktop, `file.openInBackground` also applies to files
+  waiting in the same picker batch. PDF import options and color profile questions still ask for confirmation.
+  The file read then continues in the background.
 
 `shortcuts.list` gives such a row's group in `group` and the command's own label in `label`, so the rows that show
 their id have the same `group` and `label` there, and `id` tells them apart. `shortcuts.exportText` writes these
@@ -11696,6 +11734,19 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   as it did when it was recorded. Align and
   Distribute, and the anchors of type paths and area type frames (`text.reshapePath`, `text.reshapeArea`), move as
   before. Off, the handles of a moved anchor move with it and the other handles stay where they are.
+- `reshapeKeepsHandleAngles` (Selection & Anchor Display › Keep Handle Angles When Reshaping Segments, off by default): the default of
+  the `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved segment dragged
+  with Direct Selection, the Anchor Point tool or the Pen with Alt). Direct Selection and the Anchor Point tool
+  also reshape a selected blend's spine; the Pen with Alt adds an anchor there instead. Smart Pen uses
+  `addon.pen.reshape` and its Alt-controlled `mode` independently of this preference. On, both of the segment's handles keep their
+  directions and only change length, so that the point at `t` follows the pointer; a retracted handle points from its
+  anchor to the other handle's end. A handle that keeps pointing its way leaves a smooth anchor smooth; one pushed
+  through its anchor makes the anchor a corner, so the segment beside it stays as it is. The lengths are a damped
+  least-squares fit: the point misses the pointer by a fraction of a percent of the drag on handles at a clear angle,
+  and on handles that are (nearly) parallel, which can only move it along them, it lags across them instead of the
+  handles growing without bound. A straight segment
+  bends as with the preference off, and Shift (`perpendicular`) wins over the preference. The value used joins the
+  command's journal entry; a saved step without `keepAngles` bends as with the preference off.
 - `deleteKeepsPathsJoined` (General › Delete Removes Anchor Points and Keeps Paths Joined, off by default): the
   default of the `keepJoined` param of `edit.clear` (Delete, Backspace, Edit › Clear, and the Layers panel's Delete
   button while no row is highlighted). On, Delete removes the direct-selected anchors of a path as `path.removeAnchors` does, refitting the curve
@@ -18750,8 +18801,8 @@ A blend's spine is the straight lines between its key centres until it is edited
 (`spine.anchors`, `keyAnchors`: the point each key sits on). `object.blend.spine.addAnchor {x, y}` adds a point where
 the spine passes nearest, `object.blend.spine.moveAnchor {anchor, x, y}` moves a point (a key on it moves along; with
 `handle: "in" | "out"` it places that handle, and with `symmetric: true` also the other handle opposite it at the
-same length, as `path.setHandle` does; `symmetric` needs `handle` and cannot go with `independent`), `object.blend.spine.convertAnchor {anchor, to: "smooth" | "corner", x?, y?}` converts a point's handles (a Smooth drag with `x, y` creates opposite handles; Corner retracts both), `object.blend.spine.reshapeSegment {segment, t, dx, dy, perpendicular?}` bends a segment
-so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`perpendicular` works as in `path.reshapeSegment`), and `object.blend.spine.removeAnchor
+same length, as `path.setHandle` does; `symmetric` needs `handle` and cannot go with `independent`), `object.blend.spine.convertAnchor {anchor, to: "smooth" | "corner", x?, y?}` converts a point's handles (a Smooth drag with `x, y` creates opposite handles; Corner retracts both), `object.blend.spine.reshapeSegment {segment, t, dx, dy, perpendicular?, keepAngles?}` bends a segment
+so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`perpendicular` and `keepAngles` work as in `path.reshapeSegment`), and `object.blend.spine.removeAnchor
 {anchor}` deletes a point no key sits on; the first edit turns the spine into a path. Moving a key moves its end of the spine. Release
 (`object.blend.release`) leaves the spine of a blend that has one as a path that paints nothing (`spines` in the result):
 

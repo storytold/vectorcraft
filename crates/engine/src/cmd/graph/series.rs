@@ -700,6 +700,12 @@ fn graph_labels(doc: &Document) -> HashMap<NodeId, (NodeId, Role)> {
     out
 }
 
+/// The labels a graph generates among `ids` (see [`graph_label_of`]), each graph's labels read once.
+pub(crate) fn graph_labels_among(doc: &Document, ids: &[NodeId]) -> std::collections::HashSet<NodeId> {
+    let mut own = HashMap::new();
+    ids.iter().copied().filter(|id| graph_label_of(doc, *id, &mut own).is_some()).collect()
+}
+
 /// The graph and kind of generated label `id`, as [`graph_labels`] finds it. Only the graphs among its parent and
 /// grandparent are read, with no pass over the document; `own` keeps each graph's labels read so far.
 fn graph_label_of(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<NodeId, Role>>) -> Option<(NodeId, Role)> {

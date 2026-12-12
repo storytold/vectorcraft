@@ -98,6 +98,7 @@ mod interpolate_handles;
 mod intertwine;
 mod isolation_removed;
 mod journal;
+mod keep_handle_angles;
 mod keyanchor;
 mod keyguide;
 mod knockout;

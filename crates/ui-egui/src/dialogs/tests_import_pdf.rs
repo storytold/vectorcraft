@@ -1,7 +1,7 @@
 //! The Import PDF dialog: opening and placing multi-page and password-protected PDFs.
 
 use craft::ui::dialog::{HeldOk, StackDialog};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
@@ -128,6 +128,29 @@ fn confirming_a_desktop_pdf_import_queues_the_read_and_closes_the_dialog() {
         assert!(!is_open(&app));
         assert_eq!(app.opening.pending.len(), 1);
         assert_eq!(app.opening.pending[0].path, "three.pdf");
+        assert!(crate::opening::any_shown(&app));
+    });
+}
+
+#[test]
+fn files_picked_together_keep_background_visibility_through_pdf_confirmation() {
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        let drawing = vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false);
+        let pdf = three_pages();
+        app.services.read = Some(Box::new(move |path: &str| Ok(if path.ends_with(".pdf") { pdf.clone() } else { drawing.clone() })));
+        crate::opening::queue(&mut app, ["/art/first.vectorcraft", "/art/three.pdf"].map(|name| (name.to_string(), None)));
+        assert!(crate::opening::any_shown(&app));
+        assert_eq!(app.run("file.openInBackground", json!({})).unwrap()["hidden"], 2);
+        crate::opening::tests::open_ready(&mut app);
+        assert!(is_open(&app), "the PDF options still ask for pages");
+        assert!(app.opening.pending.is_empty());
+
+        confirm(&mut app).unwrap();
+        assert_eq!(app.opening.pending.len(), 1);
+        assert!(!crate::opening::any_shown(&app), "the PDF read stays in the background");
+        crate::opening::tests::open_ready(&mut app);
+        assert_eq!(artboard_widths(&app), [100.0, 200.0, 300.0]);
     });
 }
 
@@ -1027,4 +1050,166 @@ fn a_page_the_field_refuses_on_tab_places_the_page_it_restores() {
     assert!(!is_open(&panel.app()));
     let (_, bounds) = placed(&panel.app());
     assert_eq!((bounds.width(), bounds.height()), (100.0, 100.0), "the first page is placed");
+}
+
+/// Two multi-page PDFs picked together in File › Open ask for their pages one at a time: the second
+/// file's Import PDF dialog opens once the first one's OK has opened it, and both files open (#11373).
+#[test]
+fn pdfs_picked_together_ask_for_their_pages_in_turn() {
+    // The files exist on disk: the pages placed from them link to them, and a missing link would ask
+    // a question of its own before the next file opens.
+    let base = std::env::temp_dir().join(format!("vc-pdfs-picked-together-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let (one, two) = (base.join("one.pdf"), base.join("two.pdf"));
+    std::fs::write(&one, three_pages()).unwrap();
+    std::fs::write(&two, three_pages()).unwrap();
+    let (one, two) = (one.to_string_lossy().into_owned(), two.to_string_lossy().into_owned());
+    let mut app = app();
+    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+    let picker = crate::tests::picks::scripted(&mut app);
+    crate::tests::picks::asks(&mut app, "file.open");
+    picker.answer(&[&one, &two]);
+    let ui = ctx(&app);
+    crate::tests::picks::poll(&mut app, &ui);
+    assert!(is_open(&app), "the first file asks for its pages");
+    assert_eq!(app.opening.queued.len(), 1, "the second file waits for the first one's answer");
+    confirm(&mut app).unwrap();
+    crate::opening::poll(&mut app);
+    assert!(is_open(&app), "the second file asks once the first opened");
+    assert!(app.opening.queued.is_empty());
+    confirm(&mut app).unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+    // A PDF opens as a new, unsaved document named after its file.
+    let titles: Vec<String> = app.session.documents().iter().map(|d| d.title()).collect();
+    assert_eq!(titles.len(), 3, "{titles:?}");
+    assert!(titles[1].starts_with("one") && titles[2].starts_with("two"), "{titles:?}");
+}
+
+/// The batch action remains reachable in Import PDF; its ordinary Cancel skips just this PDF.
+#[test]
+fn import_pdf_can_cancel_waiting_files_or_skip_only_the_current_file() {
+    for action in ["batch", "skip", "failure", "single", "place"] {
+        let mut app = app();
+        let mut drawing = vectorcraft_doc::Document::new(120.0, 80.0);
+        drawing.title = "Later picked drawing".into();
+        let later = vectorcraft_format::save(&drawing, false);
+        let mut files = vec![("first.pdf".into(), Some(three_pages()))];
+        if action != "single" {
+            files.push(("later.vectorcraft".into(), Some(later)));
+        }
+        if action == "failure" {
+            app.services.read = Some(Box::new(|_: &str| Err("cannot read".into())));
+            files[1] = ("bad.vectorcraft".into(), None);
+        }
+        if action == "place" {
+            place(&mut app, &three_pages(), json!({"link": false})).unwrap();
+            files.remove(0);
+        }
+        crate::opening::queue(&mut app, files);
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(
+            move |ui, app: &mut VectorcraftApp| {
+                if !std::mem::replace(&mut fonts, true) {
+                    crate::testing::install(ui.ctx());
+                    return;
+                }
+                app.dialogs().unwrap().with(|host| host.run(ui));
+                super::import_pdf::pump(app, ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(4);
+        assert_eq!(crate::menus::enabled(h.state(), "file.cancelOpen"), action != "single");
+        if matches!(action, "single" | "place") {
+            assert!(h.query_by_label("Cancel Opening").is_none(), "a single open or a place has no batch action");
+        } else if action == "batch" {
+            h.get_by_label("Cancel Opening").focus();
+            h.run_steps(2);
+            assert!(h.get_by_label("Cancel Opening").accesskit_node().is_focused());
+            h.get_by_label("Cancel Opening").click_accesskit();
+        } else {
+            h.get_by_label("Cancel").click();
+        }
+        h.run_steps(4);
+        if matches!(action, "single" | "place") {
+            continue;
+        }
+        assert!(!is_open(h.state()));
+        crate::opening::poll(h.state_mut());
+        assert!(h.state().opening.queued.is_empty());
+        if action == "skip" {
+            assert_eq!(h.state().session.doc().unwrap().title(), "Later picked drawing");
+        } else {
+            assert_eq!(h.state().session.documents().len(), 1, "no additional document opened");
+            assert_eq!(crate::dialogs::confirm::open_message(h.state()).is_some(), action == "failure");
+        }
+        assert!(!crate::menus::enabled(h.state(), "file.cancelOpen"));
+    }
+}
+
+/// Both password and page questions keep batch cancellation separate from skipping one file.
+#[test]
+fn protected_pdf_batch_actions_work_before_and_after_unlocking() {
+    for action in ["cancel", "skip", "wrong", "unlock", "single"] {
+        let mut app = app();
+        let before = app.session.documents().len();
+        let protected = pdf(&[PdfPage::new(100.0, 100.0, ""), PdfPage::new(200.0, 100.0, "")], Some("pw"));
+        let mut files = vec![("protected.pdf".into(), Some(protected))];
+        if action != "single" {
+            let mut drawing = vectorcraft_doc::Document::new(120.0, 80.0);
+            drawing.title = "Later picked drawing".into();
+            files.push(("later.vectorcraft".into(), Some(vectorcraft_format::save(&drawing, false))));
+        }
+        crate::opening::queue(&mut app, files);
+        let original_password = field(&app, "password");
+        assert!(try_set(&app, "password", json!(42)).is_err());
+        assert_eq!(field(&app, "password"), original_password, "an invalid field edit keeps the password");
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(
+            move |ui, app: &mut VectorcraftApp| {
+                if !std::mem::replace(&mut fonts, true) {
+                    crate::testing::install(ui.ctx());
+                    return;
+                }
+                app.dialogs().unwrap().with(|host| host.run(ui));
+                super::import_pdf::pump(app, ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(4);
+        assert_eq!(field(h.state(), "__locked"), true);
+        if action == "single" {
+            assert!(h.query_by_label("Cancel Opening").is_none());
+        } else {
+            assert!(h.query_by_label("Cancel Opening").is_some(), "the password question offers batch cancellation");
+        }
+        if matches!(action, "wrong" | "unlock") {
+            h.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Password").focus();
+            h.run_steps(2);
+            assert!(h.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Password").accesskit_node().is_focused());
+            h.input_mut().events.push(egui::Event::Text((if action == "wrong" { "bad" } else { "pw" }).into()));
+            h.run_steps(2);
+            assert_eq!(field(h.state(), "password"), original_password, "typing does not publish an unsubmitted password");
+            h.get_by_label("Open").click();
+            h.run_steps(4);
+            assert_eq!(field(h.state(), "__locked"), action == "wrong");
+            assert_eq!(h.state().session.documents().len(), before, "unlocking asks for pages before opening the file");
+            assert!(!h.state().opening.queued.is_empty(), "the next file still waits");
+        }
+        if matches!(action, "skip" | "single") {
+            h.get_by_label("Cancel").click();
+        } else {
+            h.get_by_label("Cancel Opening").focus();
+            h.run_steps(2);
+            h.get_by_label("Cancel Opening").click_accesskit();
+        }
+        h.run_steps(4);
+        assert!(!is_open(h.state()));
+        crate::opening::poll(h.state_mut());
+        assert!(h.state().opening.queued.is_empty());
+        assert_eq!(h.state().session.documents().len(), before + usize::from(action == "skip"));
+        if action == "skip" {
+            assert_eq!(h.state().session.doc().unwrap().title(), "Later picked drawing");
+        }
+    }
 }

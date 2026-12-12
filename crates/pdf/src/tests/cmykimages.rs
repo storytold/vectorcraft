@@ -42,15 +42,27 @@ fn pdf_with_images(images: &[(String, Vec<u8>)], extra: &[Vec<u8>]) -> Vec<u8> {
 /// [`pdf_with_images`] with `catalog` added to the catalog's entries and `resources` to the
 /// page's resources.
 fn pdf_with(images: &[(String, Vec<u8>)], extra: &[Vec<u8>], catalog: &str, resources: &str) -> Vec<u8> {
-    let xobjects: String = (0..images.len()).map(|i| format!("/Im{i} {} 0 R ", 5 + i)).collect();
     let mut content = String::from("0 1 0.6 0.2 k 0 80 300 20 re f\n");
     for i in 0..images.len() {
         content.push_str(&format!("q 50 0 0 50 {} 10 cm /Im{i} Do Q\n", 10 + 60 * i));
     }
+    pdf_with_content(images, extra, catalog, resources, &content, "")
+}
+
+/// [`pdf_with`] with explicit page content, for inline images and graphics-state changes.
+fn pdf_with_content(
+    images: &[(String, Vec<u8>)],
+    extra: &[Vec<u8>],
+    catalog: &str,
+    resources: &str,
+    content: &str,
+    xobject_entries: &str,
+) -> Vec<u8> {
+    let xobjects: String = (0..images.len()).map(|i| format!("/Im{i} {} 0 R ", 5 + i)).collect();
     let mut objs = vec![
         format!("<< /Type /Catalog /Pages 2 0 R {catalog}>>").into_bytes(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /XObject << {xobjects}>> {resources}>> /Contents 4 0 R >>")
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /XObject << {xobjects}{xobject_entries}>> {resources}>> /Contents 4 0 R >>")
             .into_bytes(),
         stream("", content.as_bytes()),
     ];
@@ -247,6 +259,110 @@ fn cmyk_images_with_odd_samples_open_in_rgb_with_a_warning() {
     let r = import_with_report(&pdf_with_images(&[(four_bits, vec![0x0F; 8])], &[]), &ImportOptions::default()).unwrap();
     assert_eq!(blobs(&r.document)[0].mime, "image/png");
     assert!(r.warnings.iter().any(|w| w == crate::import_image::UNREAD), "{:?}", r.warnings);
+}
+
+/// An Indexed image whose palette is CMYK, or whose base is a DeviceN of process plates, opens in
+/// CMYK with each pixel's palette entry: the palette in a string or a compressed stream with a
+/// predictor, 8 bits a sample or packed in fewer, and a Decode array that runs the index
+/// backwards. An ICC-based base's profile is kept. An Indexed image with an RGB palette still
+/// opens in RGB.
+#[test]
+fn indexed_images_with_a_cmyk_or_process_palette_keep_their_inks() {
+    let entries = [[255, 0, 0, 0], [0, 255, 255, 0], [0, 0, 0, 128], [51, 102, 0, 26]];
+    let hex: String = entries.concat().iter().map(|v| format!("{v:02X}")).collect();
+    let indexed = |space: &str, bpc: u8, more: &str| format!("/Width 2 /Height 2 /ColorSpace {space} /BitsPerComponent {bpc} {more}");
+    // Objects 5 to 9 are the images; 10 the palette stream, 11 the profile, 12 the tint transform.
+    let images = [
+        (indexed(&format!("[/Indexed /DeviceCMYK 3 <{hex}>]"), 8, ""), vec![0, 1, 2, 3]),
+        // Two pixels of 2 bits in each row's byte.
+        (indexed("[/Indexed /DeviceCMYK 3 10 0 R]", 2, ""), vec![0b0001_0000, 0b1011_0000]),
+        (indexed(&format!("[/Indexed [/ICCBased 11 0 R] 3 <{hex}>]"), 8, "/Decode [255 0]"), vec![255, 254, 253, 252]),
+        // Cyan and Black; one bit a pixel: entries 1, 0, then 0, 1.
+        (indexed("[/Indexed [/DeviceN [/Cyan /Black] /DeviceCMYK 12 0 R] 1 <FF000080>]", 1, ""), vec![0b1000_0000, 0b0100_0000]),
+        (indexed("[/Indexed /DeviceRGB 1 <FF00000000FF>]", 8, ""), vec![0, 1, 1, 0]),
+    ];
+    let icc = cmyk_profile(|_| {});
+    let tint = "{ 0 0 3 -1 roll }";
+    // The palette stream compressed with a PNG predictor: a tag byte before each entry's four.
+    let tagged: Vec<u8> = entries.iter().flat_map(|e| [0].into_iter().chain(*e)).collect();
+    let lookup = stream("/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 4 >>", &crate::output::deflate(&tagged).unwrap());
+    let extra = [lookup, stream("/N 4", &icc), stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", tint.as_bytes())];
+    let r = import_with_report(&pdf_with_images(&images, &extra), &ImportOptions::default()).unwrap();
+    let b = blobs(&r.document);
+    assert_eq!(b.len(), 5, "{:?}", r.warnings);
+    let palette = entries.concat();
+    for (i, want) in [
+        (0, palette.clone()),
+        (1, palette.clone()),
+        (2, palette.clone()),
+        (3, [[0, 0, 0, 128], [255, 0, 0, 0], [255, 0, 0, 0], [0, 0, 0, 128]].concat()),
+    ] {
+        assert_eq!(b[i].mime, "image/tiff", "image {i}: {:?}", r.warnings);
+        assert_eq!(b[i].cmyk().unwrap().data, want, "image {i}");
+    }
+    assert_eq!(b[2].cmyk_icc_profile().as_deref(), Some(icc.as_slice()), "the ICC-based base's profile");
+    assert_eq!(b[0].cmyk_icc_profile(), None, "DeviceCMYK without an output intent");
+    assert_eq!(b[4].mime, "image/png", "an RGB palette");
+    assert!(!r.warnings.iter().any(|w| w == crate::import_image::UNREAD), "{:?}", r.warnings);
+    // Written as CMYK, they open with the same inks.
+    let back = import(&export_with_report(&r.document, &opts(json!({}))).unwrap().bytes).unwrap();
+    assert_eq!(blobs(&back)[0].cmyk().unwrap().data, palette);
+}
+
+/// An Indexed image over DeviceCMYK in a file with a PDF/X output intent of CMYK opens tagged with
+/// the intent's profile, as a DeviceCMYK image does.
+#[test]
+fn an_indexed_device_cmyk_image_takes_the_output_intent() {
+    let intent = cmyk_profile(|_| {});
+    let image = [("/Width 2 /Height 1 /ColorSpace [/Indexed /DeviceCMYK 1 <00FF000000000080>] /BitsPerComponent 8".to_string(), vec![1, 0])];
+    let pdfx = "/OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier (Test) /DestOutputProfile 6 0 R >>] ";
+    let d = import(&pdf_with(&image, &[stream("/N 4", &intent)], pdfx, "")).unwrap();
+    let b = blobs(&d);
+    assert_eq!(b[0].cmyk().unwrap().data, [0, 0, 0, 128, 0, 255, 0, 0]);
+    assert_eq!(b[0].cmyk_icc_profile().as_deref(), Some(intent.as_slice()));
+}
+
+/// An Indexed image's index past `hival` takes the last entry, a fractional one rounds to the
+/// nearest, and a lookup table longer than `hival` + 1 entries gives only its first ones.
+#[test]
+fn an_indexed_cmyk_image_clamps_and_rounds_its_indices() {
+    // Two bits a sample, 0 to 3, read through Decode [0 2.4] as 0, 0.8, 1.6 and 2.4; hival is 1.
+    let image = [(
+        "/Width 4 /Height 1 /ColorSpace [/Indexed /DeviceCMYK 1 <FF00000000FF00000000FF00>] /BitsPerComponent 2 /Decode [0 2.4]".to_string(),
+        vec![0b0001_1011],
+    )];
+    let r = import_with_report(&pdf_with_images(&image, &[]), &ImportOptions::default()).unwrap();
+    let b = blobs(&r.document);
+    assert_eq!(b[0].cmyk().unwrap().data, [[255, 0, 0, 0], [0, 255, 0, 0], [0, 255, 0, 0], [0, 255, 0, 0]].concat(), "{:?}", r.warnings);
+}
+
+/// An Indexed image over a CMYK base whose palette or samples can't be read as the format writes
+/// them (a table, string or stream, shorter than its entries, a `hival` that isn't a number or
+/// isn't an integer from 0 to 255, 16 bits a sample or a BitsPerComponent that isn't a small integer,
+/// fewer samples than its rows) opens without its inks and with a warning.
+#[test]
+fn indexed_cmyk_images_that_cant_be_read_open_in_rgb_with_a_warning() {
+    let palette = "<00FF000000000080>";
+    let cases = [
+        ("[/Indexed /DeviceCMYK 1 <00FF0000>]".to_string(), 8, 1, vec![1, 0]),
+        (format!("[/Indexed /DeviceCMYK 1.5 {palette}]"), 8, 1, vec![1, 0]),
+        ("[/Indexed /DeviceCMYK 300 <00FF0000>]".to_string(), 8, 1, vec![1, 0]),
+        ("[/Indexed /DeviceCMYK 1 6 0 R]".to_string(), 8, 1, vec![1, 0]),
+        (format!("[/Indexed /DeviceCMYK /One {palette}]"), 8, 1, vec![1, 0]),
+        (format!("[/Indexed /DeviceCMYK 1 {palette}]"), 16, 1, vec![0, 1, 0, 0]),
+        (format!("[/Indexed /DeviceCMYK 1 {palette}]"), 300, 1, vec![1, 0]),
+        (format!("[/Indexed /DeviceCMYK 1 {palette}]"), 8, 2, vec![1, 0]),
+        // Process plates whose palette is shorter than its two entries of two colorants.
+        ("[/Indexed [/DeviceN [/Cyan /Black] /DeviceCMYK 7 0 R] 1 <FF00>]".to_string(), 8, 1, vec![1, 0]),
+    ];
+    // Object 6: a lookup stream of one entry where two are needed; 7: the tint transform.
+    let extra = [stream("", &[0, 255, 0, 0]), stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", b"{ 0 0 3 -1 roll }")];
+    for (space, bpc, height, data) in cases {
+        let image = [(format!("/Width 2 /Height {height} /ColorSpace {space} /BitsPerComponent {bpc}"), data)];
+        let r = import_with_report(&pdf_with_images(&image, &extra), &ImportOptions::default()).unwrap();
+        assert!(blobs(&r.document).iter().all(|b| b.mime != "image/tiff"), "{space} {bpc} {height}");
+        assert!(r.warnings.iter().any(|w| w == crate::import_image::UNREAD), "{space} {bpc} {height}: {:?}", r.warnings);
+    }
 }
 
 /// An opacity mask's image: its blob and pixel size.
@@ -1678,6 +1794,435 @@ fn press_quality_writes_cmyk_in_an_rgb_document_too() {
         if what == "CMYK image" {
             let back = import(&out.bytes).unwrap();
             assert_eq!(all_images(&back)[0].cmyk().unwrap().data, flat(ink, 16), "{what} inks");
+        }
+    }
+}
+
+/// Image blobs at every group depth and on every imported page, in paint order.
+fn indexed_blobs(d: &Document) -> Vec<ImageBlob> {
+    let mut out = vec![];
+    for layer in &d.layers {
+        layer.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                out.push(d.images[&im.key].clone());
+            }
+        });
+    }
+    out
+}
+
+/// Resource names and inline abbreviations reach the same palette reader as explicit arrays.
+/// Short named palettes still warn.
+#[test]
+fn indexed_named_palettes_keep_their_inks_and_reject_short_tables() {
+    let bases = [
+        ("/DeviceCMYK", "FF00000000FF0000", "FF000000"),
+        ("[/DeviceN [/Cyan /Magenta] /DeviceCMYK 6 0 R]", "FF0000FF", "FF00"),
+        ("[/Separation /TestInk /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]", "0080", "00"),
+        ("[/DeviceN [/TestInk] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]", "0080", "00"),
+    ];
+    for (base, palette, short) in bases {
+        for inline in [false, true] {
+            let read = |table: &str, named: bool| {
+                let space = format!("[/Indexed {base} 1 <{table}>]");
+                let cs = if named { "/CS0" } else { &space };
+                let resources = format!("/ColorSpace << /CS0 {space} >>");
+                let images = [(format!("/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace {cs}"), vec![0, 1])];
+                let content = if inline {
+                    format!("q 50 0 0 50 10 10 cm BI /W 2 /H 1 /BPC 8 /CS {cs} /F /AHx ID 0001> EI Q")
+                } else {
+                    "q 50 0 0 50 10 10 cm /Im0 Do Q".to_string()
+                };
+                import_with_report(
+                    &pdf_with_content(
+                        &images,
+                        &[stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", b"{ 0 0 }")],
+                        "",
+                        &resources,
+                        &content,
+                        "",
+                    ),
+                    &ImportOptions::default(),
+                )
+                .unwrap()
+            };
+            let explicit = read(palette, false);
+            let named = read(palette, true);
+            let (want, got) = (indexed_blobs(&explicit.document), indexed_blobs(&named.document));
+            assert_eq!(got.len(), 1, "{base} inline={inline}: {:?}", named.warnings);
+            assert_eq!(got[0].bytes, want[0].bytes, "{base} inline={inline}");
+            assert!(!named.warnings.iter().any(|w| w == crate::import_image::INCOMPLETE_INDEXED));
+            let colored = |d: &Document| {
+                let mut paints = vec![];
+                for layer in &d.layers {
+                    layer.walk(&mut |n| {
+                        if matches!(n.kind, NodeKind::Image(_)) {
+                            paints.push(n.extras().colorize.clone());
+                        }
+                    });
+                }
+                paints
+            };
+            assert_eq!(colored(&named.document), colored(&explicit.document));
+            assert!(got[0].is_cmyk() || colored(&named.document).iter().all(Option::is_some));
+            let bad = read(short, true);
+            assert!(!indexed_blobs(&bad.document)[0].is_cmyk());
+            assert!(colored(&bad.document).iter().all(Option::is_none));
+            assert!(bad.warnings.iter().any(|w| w == crate::import_image::UNREAD || w == crate::import_image::UNREAD_TINTS), "{:?}", bad.warnings);
+        }
+    }
+}
+
+/// Inverting transfers apply to each Indexed draw, including repeated images and form content.
+#[test]
+fn indexed_transfer_functions_decode_each_draw_without_reusing_inks() {
+    let spot = "[/Separation /TestInk /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]";
+    let spaces = [
+        "[/Indexed /DeviceCMYK 1 <19000000004C0000>]".to_string(),
+        "[/Indexed [/DeviceN [/Cyan /Magenta] /DeviceCMYK 7 0 R] 1 <1900004C>]".to_string(),
+        format!("[/Indexed {spot} 1 <194C>]"),
+        "[/Indexed [/DeviceN [/TestInk] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>] 1 <194C>]".to_string(),
+    ];
+    for space in spaces {
+        for tr in ["TR", "TR2"] {
+            for nested in [false, true] {
+                for inline in [false, true] {
+                    let images = [(format!("/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace {space}"), vec![0, 1])];
+                    let lower_priority = if tr == "TR2" { "/TR /Identity" } else { "" };
+                    let resources = format!(
+                        "/ColorSpace << /CS0 {space} >> /ExtGState << /Invert << /{tr} << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> {lower_priority} >> >>"
+                    );
+                    let draw = if inline { "BI /W 2 /H 1 /BPC 8 /CS /CS0 /F /AHx ID 0001> EI" } else { "/Im0 Do" };
+                    let content =
+                        format!("q 50 0 0 50 10 10 cm /Invert gs {draw} Q q 50 0 0 50 70 10 cm {draw} Q q 50 0 0 50 130 10 cm /Invert gs {draw} Q");
+                    let extra = [
+                        stream(
+                            &format!("/Type /XObject /Subtype /Form /BBox [0 0 300 100] /Resources << /XObject << /Im0 5 0 R >> {resources} >>"),
+                            content.as_bytes(),
+                        ),
+                        stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", b"{ 0 0 }"),
+                    ];
+                    let pdf = pdf_with_content(
+                        &images,
+                        &extra,
+                        "",
+                        &resources,
+                        if nested { "/Form Do" } else { &content },
+                        if nested { "/Form 6 0 R" } else { "" },
+                    );
+                    let d = import(&pdf).unwrap();
+                    let b = indexed_blobs(&d);
+                    assert_eq!(b.len(), 3, "{space} {tr} nested={nested} inline={inline}");
+                    assert!(b.iter().all(|b| !b.is_cmyk()));
+                    let mut colored = false;
+                    for layer in &d.layers {
+                        layer.walk(&mut |n| colored |= n.extras().colorize.is_some());
+                    }
+                    assert!(!colored);
+                    let rgba = |i: usize| craft_image_codecs::decode(&b[i].bytes).unwrap().to_rgba8();
+                    let expected: Vec<_> = rgba(1).as_chunks::<4>().0.iter().flat_map(|p| [255 - p[0], 255 - p[1], 255 - p[2], p[3]]).collect();
+                    assert_eq!(rgba(0), expected, "{space} {tr} nested={nested} inline={inline}");
+                    assert_eq!(rgba(0), rgba(2));
+                }
+            }
+        }
+    }
+}
+
+/// A shared name may have different palettes on different pages or in form resource scopes.
+/// Conflicting scopes decode each draw instead of reusing another scope's inks or pixels.
+#[test]
+fn indexed_named_palettes_do_not_cross_resource_scopes() {
+    for (pages, same) in [(true, false), (false, false), (false, true)] {
+        let palettes = [
+            "[/Indexed /DeviceCMYK 1 <FF00000000800000>]",
+            if same { "[/Indexed /DeviceCMYK 1 <FF00000000800000>]" } else { "[/Indexed /DeviceCMYK 1 <0000FF0000000080>]" },
+        ];
+        let resources = |space: &str| format!("/ColorSpace << /CS0 {space} >>");
+        let draw = "q 50 0 0 50 10 10 cm BI /W 2 /H 1 /BPC 8 /CS /CS0 /F /AHx ID 0001> EI Q";
+        let page = |space: &str, content: u32| {
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << {} >> /Contents {content} 0 R >>", resources(space))
+                .into_bytes()
+        };
+        let page0 = if pages {
+            page(palettes[0], 5)
+        } else {
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /XObject << /F0 8 0 R /F1 9 0 R >> >> /Contents 5 0 R >>".to_vec()
+        };
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            if pages { b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec() } else { b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec() },
+            page0,
+            page(palettes[1], 6),
+            stream("", if pages { draw.as_bytes() } else { b"/F0 Do q 1 0 0 1 60 0 cm /F1 Do Q q 1 0 0 1 120 0 cm /F0 Do Q" }),
+            stream("", draw.as_bytes()),
+            b"null".to_vec(),
+            stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << {} >>", resources(palettes[0])), draw.as_bytes()),
+            stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << {} >>", resources(palettes[1])), draw.as_bytes()),
+        ];
+        let report = import_with_report(&pdf_of(&objects), &ImportOptions::default()).unwrap();
+        let b = indexed_blobs(&report.document);
+        assert_eq!(b.len(), if pages { 2 } else { 3 }, "pages={pages} same={same}: {:?}", report.warnings);
+        if pages || same {
+            assert!(b.iter().all(|b| b.is_cmyk()));
+            assert_eq!(b[0].cmyk().unwrap().data, [255, 0, 0, 0, 0, 128, 0, 0]);
+            if pages {
+                assert_eq!(b[1].cmyk().unwrap().data, [0, 0, 255, 0, 0, 0, 0, 128]);
+            } else {
+                assert_eq!(b[0].bytes, b[2].bytes);
+            }
+        } else {
+            assert!(b.iter().all(|b| !b.is_cmyk()));
+            let rgba = |i: usize| craft_image_codecs::decode(&b[i].bytes).unwrap().to_rgba8();
+            assert_ne!(rgba(0), rgba(1));
+            assert_eq!(rgba(0), rgba(2));
+            assert!(report.warnings.iter().any(|w| w.contains("conflicting resource color space")));
+        }
+    }
+}
+
+/// Codec-backed Indexed streams are routed to the interpreter before reading any palette
+/// samples. These empty synthetic streams test dispatch without invoking the codecs.
+#[test]
+fn indexed_codec_filters_are_left_to_the_interpreter() {
+    for base in ["/DeviceCMYK", "[/Separation /TestInk /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]"] {
+        for filter in ["DCTDecode", "JPXDecode", "JBIG2Decode", "CCITTFaxDecode"] {
+            let source = pdf_with_images(
+                &[(format!("/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace [/Indexed {base} 1 <00000000FFFFFFFF>] /Filter /{filter}"), vec![])],
+                &[],
+            );
+            let pdf = Pdf::new(Arc::new(source)).unwrap();
+            let st = pdf
+                .objects()
+                .into_iter()
+                .find_map(|o| match o {
+                    Object::Stream(st) if st.dict().get::<Name<'_>>(b"Subtype").is_some_and(|n| n.as_ref() == b"Image") => Some(st),
+                    _ => None,
+                })
+                .unwrap();
+            let cs = st.dict().get::<Object<'_>>(b"ColorSpace");
+            assert!(crate::import_image::cmyk(&st, cs.as_ref(), 2, 1, None).unwrap().is_none(), "{base} {filter}");
+            assert!(crate::import_image::one_ink_space(&st, cs.as_ref()).is_none(), "{base} {filter}");
+        }
+    }
+}
+
+/// The transfer fallback is specific to Indexed images; direct process and one-ink images
+/// keep their existing handling on pages that have transfers.
+#[test]
+fn indexed_transfer_guard_keeps_direct_ink_images_unchanged() {
+    for (space, data) in [
+        ("/DeviceCMYK", vec![25, 0, 0, 0, 0, 76, 0, 0]),
+        ("[/DeviceN [/Cyan /Magenta] /DeviceCMYK 6 0 R]", vec![25, 0, 0, 76]),
+        ("[/Separation /TestInk /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]", vec![25, 76]),
+    ] {
+        let images = [(format!("/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace {space}"), data)];
+        let extra = [stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", b"{ 0 0 }")];
+        let resources = "/ExtGState << /Invert << /TR << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >> >>";
+        let read = |content| import(&pdf_with_content(&images, &extra, "", resources, content, "")).unwrap();
+        let normal = read("q 50 0 0 50 10 10 cm /Im0 Do Q");
+        let transfer = read("/Invert gs q 50 0 0 50 10 10 cm /Im0 Do Q");
+        let (normal, transfer) = (indexed_blobs(&normal), indexed_blobs(&transfer));
+        assert_eq!(normal.len(), 1);
+        assert_eq!(transfer.len(), 1);
+        assert_eq!(normal[0].bytes, transfer[0].bytes, "{space}");
+    }
+}
+
+/// Distinct image objects may share every dictionary entry but paint different indices.
+#[test]
+fn indexed_xobjects_with_identical_dictionaries_keep_their_own_samples() {
+    let dict = "/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace [/Indexed /DeviceCMYK 1 <FF00000000800000>]";
+    let images = [(dict.to_string(), vec![0, 1]), (dict.to_string(), vec![1, 0])];
+    let d = import(&pdf_with_images(&images, &[])).unwrap();
+    let b = indexed_blobs(&d);
+    assert_eq!(b.len(), images.len());
+    let (first, second) = (b[0].cmyk().unwrap(), b[1].cmyk().unwrap());
+    assert_ne!(first.data, second.data);
+    assert_eq!(first.data.as_chunks::<4>().0.iter().rev().copied().collect::<Vec<_>>(), second.data.as_chunks::<4>().0);
+}
+
+/// A non-Indexed named space stays on the decoded path. A missing resource uses the
+/// interpreter's default gray space, with a warning that its color space could not be resolved.
+#[test]
+fn indexed_resource_resolution_failure_warns_without_preserving_inks() {
+    let content = "q 50 0 0 50 10 10 cm BI /W 2 /H 1 /BPC 8 /CS /CS0 /F /AHx ID 1020> EI Q";
+    let mut previous = None;
+    for resources in ["/ColorSpace << /CS0 /DeviceGray >>", ""] {
+        let source = pdf_with_content(&[], &[], "", resources, content, "");
+        let report = import_with_report(&source, &ImportOptions::default()).unwrap();
+        let images = indexed_blobs(&report.document);
+        assert_eq!(images.len(), 1, "{:?}", report.warnings);
+        assert!(!images[0].is_cmyk());
+        if let Some(bytes) = previous {
+            assert_eq!(images[0].bytes, bytes);
+        }
+        previous = Some(images[0].bytes.clone());
+        assert_eq!(report.warnings.iter().any(|w| w.contains("unresolved or conflicting resource color space")), resources.is_empty());
+    }
+}
+
+/// Pattern cells are interpreted without the page scan. A named sRGB ICC space there is not
+/// an unresolved ink space, and its pixels match a direct RGB image.
+#[test]
+fn named_rgb_images_in_pattern_cells_import_without_ink_warnings() {
+    let read = |space| {
+        let pattern = stream(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << /ColorSpace << /CS0 [/ICCBased 6 0 R] >> >>",
+            format!("q 10 0 0 10 0 0 cm BI /W 2 /H 1 /BPC 8 /CS {space} /F /AHx ID FF00000000FF> EI Q").as_bytes(),
+        );
+        let source = pdf_with_content(
+            &[],
+            &[pattern, stream("/N 3", &cms::icc_bytes(SRGB).unwrap())],
+            "",
+            "/ColorSpace << /CS0 [/ICCBased 6 0 R] >> /Pattern << /P0 5 0 R >>",
+            "/Pattern cs /P0 scn 0 0 100 100 re f",
+            "",
+        );
+        import_with_report(&source, &ImportOptions::default()).unwrap()
+    };
+    let explicit = read("/DeviceRGB");
+    let named = read("/CS0");
+    assert!(
+        !named.warnings.iter().any(|w| w.contains("unresolved or conflicting resource color space")),
+        "a named RGB image in a pattern cell should not warn about inks: {:?}",
+        named.warnings
+    );
+    assert_eq!(named.document.images.len(), 1, "the pattern's image must be imported");
+    assert_eq!(explicit.document.images.len(), 1);
+    assert_eq!(named.document.images.values().next().unwrap().bytes, explicit.document.images.values().next().unwrap().bytes);
+}
+
+/// Missing palette definitions can prevent the interpreter from reporting an image at all.
+/// The preflight scan reports those definitions, whether direct or named, even with no pixels.
+#[test]
+fn indexed_missing_palette_definitions_warn_before_image_dispatch() {
+    let spot = "[/Separation /TestInk /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]";
+    let device_n = "[/DeviceN [/TestInk] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]";
+    for base in ["/DeviceCMYK", spot, device_n] {
+        for named in [false, true] {
+            let space = format!("[/Indexed {base} 2]");
+            let cs = if named { "/CS0" } else { &space };
+            let content = format!("q 50 0 0 50 10 10 cm BI /W 2 /H 1 /BPC 8 /CS {cs} /F /AHx ID 0001> EI Q");
+            let resources = format!("/ColorSpace << /CS0 {space} >>");
+            let source = pdf_with_content(&[], &[], "", &resources, &content, "");
+            let report = import_with_report(&source, &ImportOptions::default()).unwrap();
+            assert!(indexed_blobs(&report.document).is_empty(), "{base} named={named}");
+            assert!(report.warnings.iter().any(|w| w == crate::import_image::INCOMPLETE_INDEXED), "{base} named={named}: {:?}", report.warnings);
+            assert!(!report.document.swatches.iter().any(|s| s.spot));
+        }
+    }
+}
+
+/// Preblended Indexed palettes must use decoded colors, while ordinary soft masks keep inks.
+/// Repeated draws must retain both their alpha and their choice of decoded or native colors.
+#[test]
+fn indexed_matte_masks_decode_colors_but_ordinary_masks_keep_inks() {
+    let bases = [
+        ("/DeviceCMYK", "8000000000400000", "0 0 0 0"),
+        ("[/DeviceN [/Cyan /Magenta] /DeviceCMYK 7 0 R]", "80000040", "0 0"),
+        ("[/Separation /TestInk /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]", "4080", "0"),
+        ("[/DeviceN [/TestInk] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]", "4080", "0"),
+    ];
+    for (base, table, matte) in bases {
+        for named in [false, true] {
+            for mask in ["none", "ordinary", "matte"] {
+                let space = format!("[/Indexed {base} 1 <{table}>]");
+                let cs = if named { "/CS0" } else { &space };
+                let smask = if mask == "none" { "" } else { "/SMask 6 0 R" };
+                let matte = if mask == "matte" { format!("/Matte [{matte}]") } else { String::new() };
+                let images = [(format!("/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace {cs} {smask}"), vec![0, 1])];
+                let extra = [
+                    stream(
+                        &format!("/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray {matte}"),
+                        &[128, 128],
+                    ),
+                    stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", b"{ 0 0 }"),
+                ];
+                let content = "q 50 0 0 50 10 10 cm /Im0 Do Q q 50 0 0 50 70 10 cm /Im0 Do Q";
+                let report = import_with_report(
+                    &pdf_with_content(&images, &extra, "", &format!("/ColorSpace << /CS0 {space} >>"), content, ""),
+                    &ImportOptions::default(),
+                )
+                .unwrap();
+                let blobs = indexed_blobs(&report.document);
+                assert_eq!(blobs.len(), 2, "{base} named={named} mask={mask}: {:?}", report.warnings);
+                assert_eq!(blobs[0].bytes, blobs[1].bytes);
+                let mut colorized = vec![];
+                for layer in &report.document.layers {
+                    layer.walk(&mut |n| {
+                        if matches!(n.kind, NodeKind::Image(_)) {
+                            colorized.push(n.extras().colorize.is_some());
+                        }
+                    });
+                }
+                assert_eq!(colorized.len(), blobs.len());
+                if mask == "matte" {
+                    assert!(blobs.iter().all(|b| !b.is_cmyk()), "{base} named={named}");
+                    assert!(colorized.iter().all(|c| !c), "{base} named={named}");
+                    let rgba = craft_image_codecs::decode(&blobs[0].bytes).unwrap().to_rgba8();
+                    assert_eq!(rgba.len(), 8);
+                    assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 128), "{base}: {rgba:?}");
+                } else {
+                    assert!(blobs.iter().all(ImageBlob::is_cmyk) || colorized.iter().all(|c| *c), "{base} named={named} mask={mask}");
+                }
+            }
+        }
+    }
+}
+
+/// A Matte fallback whose samples cannot be decoded must report the skipped image.
+#[test]
+fn indexed_matte_images_with_unreadable_samples_warn_and_are_skipped() {
+    for base in ["/DeviceCMYK", "[/Separation /TestInk /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]"] {
+        let images = [(
+            format!("/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace [/Indexed {base} 1 <00000000FFFFFFFF>] /SMask 6 0 R /Filter /DCTDecode"),
+            b"invalid JPEG".to_vec(),
+        )];
+        let mask = stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Matte [0]", &[128, 128]);
+        let report = import_with_report(&pdf_with_images(&images, &[mask]), &ImportOptions::default()).unwrap();
+        assert!(indexed_blobs(&report.document).is_empty(), "{base}");
+        assert!(report.warnings.iter().any(|w| w == "an image could not be decoded and was skipped"), "{base}: {:?}", report.warnings);
+        assert!(!report.document.swatches.iter().any(|s| s.spot));
+    }
+}
+
+/// Direct process and single-ink samples can be preblended too; extracting only mask alpha
+/// must not retain those samples as native inks. Ordinary masks still preserve them.
+#[test]
+fn direct_matte_masks_decode_colors_but_ordinary_masks_keep_inks() {
+    for (space, samples, matte) in [
+        ("/DeviceCMYK", vec![128, 0, 0, 0, 0, 64, 0, 0], "0 0 0 0"),
+        ("[/DeviceN [/Cyan /Magenta] /DeviceCMYK 7 0 R]", vec![128, 0, 0, 64], "0 0"),
+        ("[/Separation /TestInk /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]", vec![64, 128], "0"),
+        ("[/DeviceN [/TestInk] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>]", vec![64, 128], "0"),
+    ] {
+        for preblended in [false, true] {
+            let images = [(format!("/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace {space} /SMask 6 0 R"), samples.clone())];
+            let matte = if preblended { format!("/Matte [{matte}]") } else { String::new() };
+            let extra = [
+                stream(
+                    &format!("/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray {matte}"),
+                    &[128, 128],
+                ),
+                stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", b"{ 0 0 }"),
+            ];
+            let d = import(&pdf_with_images(&images, &extra)).unwrap();
+            let blobs = indexed_blobs(&d);
+            assert_eq!(blobs.len(), 1, "{space} matte={preblended}");
+            let mut colorized = false;
+            for layer in &d.layers {
+                layer.walk(&mut |n| colorized |= n.extras().colorize.is_some());
+            }
+            if preblended {
+                assert!(!blobs[0].is_cmyk(), "{space}");
+                assert!(!colorized, "{space}");
+                let rgba = craft_image_codecs::decode(&blobs[0].bytes).unwrap().to_rgba8();
+                assert_eq!(rgba.len(), 8);
+                assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 128), "{space}: {rgba:?}");
+            } else {
+                assert!(blobs[0].is_cmyk() || colorized, "{space}");
+            }
         }
     }
 }

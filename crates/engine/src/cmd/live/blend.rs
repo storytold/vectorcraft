@@ -351,8 +351,15 @@ pub(super) fn spine_reshape_segment(s: &mut Session, p: &Value) -> Result<Value>
         return Err(bad(C, "t, dx and dy must be finite"));
     }
     let perpendicular = switch_or(p, "perpendicular", false, C)?;
+    let keep_angles = crate::cmd::path::keeps_handle_angles(s, p, C)?;
     edit_spine(s, p, C, "Reshape Spine", |sp, _, _| {
-        let bent = if perpendicular { sp.bend_segment_perpendicular(seg, t, dv) } else { sp.bend_segment(seg, t, dv) };
+        let bent = if perpendicular {
+            sp.bend_segment_perpendicular(seg, t, dv)
+        } else if keep_angles {
+            sp.bend_segment_keeping_angles(seg, t, dv)
+        } else {
+            sp.bend_segment(seg, t, dv)
+        };
         if bent { Ok(()) } else { Err(bad(C, "no such spine segment")) }
     })?;
     ok()

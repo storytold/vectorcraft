@@ -163,13 +163,35 @@ fn rect_cut_crops_to_real_geometry() {
 
 #[test]
 fn rect_cut_keeps_a_long_line_through_a_narrow_rectangle() {
-    // A 200 pt line used to be tested every 200 / 24 pt (at 400 and 408.33 near here), so a
-    // rectangle between two of those points kept nothing of it.
+    // With 24 even t samples, this straight cubic was sampled at x = 400 and about 412.47,
+    // so a narrow rectangle between those points kept nothing of it.
     let mut s = session();
     let line = path(&mut s, &[(300.0, 150.0), (500.0, 150.0)], false);
     select(&mut s, &[line]);
     s.execute("path.rectCut", &json!({"rect": [402, 100, 4, 100]})).unwrap();
     assert!(near(bounds(&s, line), Rect::new(402.0, 150.0, 406.0, 150.0)));
+}
+
+#[test]
+fn rect_cut_keeps_a_very_long_line_through_a_narrow_rectangle() {
+    // The straight cubic has handles on its endpoints, so its 4096 even t samples are about
+    // 3.66 pt apart near the midpoint. A 1 pt rectangle between them used to keep nothing.
+    let mut s = session();
+    let line = path(&mut s, &[(0.0, 150.0), (10000.0, 150.0)], false);
+    select(&mut s, &[line]);
+    let original = geometry(&s, line);
+    let undo = undo_depth(&s);
+    assert!(s.execute("path.rectCut", &json!({"rect": [5001, 100, 0, 100]})).is_err());
+    assert_eq!(geometry(&s, line), original, "a rejected rectangle keeps the long line");
+    assert_eq!(undo_depth(&s), undo);
+    s.execute("path.rectCut", &json!({"rect": [-1, 100, 10002, 100]})).unwrap();
+    assert_eq!(geometry(&s, line), original, "a containing rectangle keeps the long line");
+    assert_eq!(undo_depth(&s), undo);
+    s.execute("path.rectCut", &json!({"rect": [5001, 100, 1, 100]})).unwrap();
+    assert!(near(bounds(&s, line), Rect::new(5001.0, 150.0, 5002.0, 150.0)), "{:?}", bounds(&s, line));
+    assert_eq!(undo_depth(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(geometry(&s, line), original, "undo restores the long line");
 }
 
 #[test]

@@ -41,10 +41,11 @@ use craft::ui::display::{Picture, PictureSize, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::ThumbSize;
-use craft::ui::patterns::form_dialogs::{FormDialog, PasswordDialog, PasswordPurpose};
+use craft::ui::patterns::form_dialogs::{FormDialog, PasswordFields, PasswordWords};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::textures::Revision;
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
+use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::NumberField;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio;
@@ -150,6 +151,7 @@ struct State {
     place: Option<Value>,
     name: String,
     path: Option<String>,
+    open_in_background: bool,
     file: Arc<DialogFile>,
     page_count: usize,
     /// The page shown (1-based).
@@ -335,15 +337,31 @@ pub(super) struct ImportPdfDialog {
     preview: Option<(Revision, Option<Arc<egui::ColorImage>>)>,
     /// One preview at a time. Page changes coalesce while the worker finishes.
     pending_preview: Option<(Revision, std::sync::mpsc::Receiver<Option<Arc<egui::ColorImage>>>)>,
+    /// The password being edited, kept out of dialog inspection until submitted.
+    password_input: String,
     /// Why the last password did not open the file.
     password_error: Option<String>,
     /// The OK the pump has not answered.
     held: HeldAnswer<State>,
+    /// The waiting picker batch can be canceled without confirming this file.
+    cancel_batch_available: bool,
+    cancel_batch: bool,
 }
 
 impl ImportPdfDialog {
-    fn new(s: State) -> Self {
-        ImportPdfDialog { id: dialog_id(KIND), s, preview: None, pending_preview: None, password_error: None, held: HeldAnswer::new() }
+    fn new(s: State, cancel_batch_available: bool) -> Self {
+        let password_input = s.password.clone();
+        ImportPdfDialog {
+            id: dialog_id(KIND),
+            s,
+            preview: None,
+            pending_preview: None,
+            password_input,
+            password_error: None,
+            held: HeldAnswer::new(),
+            cancel_batch_available,
+            cancel_batch: false,
+        }
     }
 
     /// The preview to render next: the revision of the shown page, crop and text, when the stored one differs.
@@ -373,6 +391,8 @@ impl ImportPdfDialog {
     /// OK: unlocks a locked file (and shows its pages when it has several), else holds the values for the pump.
     fn ok(&mut self) {
         if self.s.locked {
+            self.s.password.clone_from(&self.password_input);
+            self.password_input.clear();
             match self.s.unlock() {
                 Err(e) => {
                     self.password_error = Some(e);
@@ -391,20 +411,32 @@ impl ImportPdfDialog {
 
     fn show_locked(&mut self, ui: &mut egui::Ui) -> Option<DialogResult<()>> {
         let file_name = std::path::Path::new(&self.s.name).file_name().map_or(self.s.name.clone(), |f| f.to_string_lossy().into_owned());
-        let mut dialog = PasswordDialog::new(PasswordPurpose::open(file_name));
-        if let Some(error) = &self.password_error {
-            dialog = dialog.error(Label::from(error.clone()));
+        let env = Env::of(ui);
+        let words = env.words::<PasswordWords>();
+        let message = words.open_message.fill(&[("name", file_name.as_str())]);
+        let error = self.password_error.clone().map(Label::from);
+        let waiting = self.held.is_waiting();
+        let extra = self.cancel_batch_available.then(|| FooterButton::new(tl!("Cancel Opening"), DialogRole::Other).stays_open(true));
+        let out = FormDialog::new(words.open_title.clone(), Bind::bound(&mut self.password_input))
+            .ok_label(words.open.clone())
+            .ok_enabled(!waiting)
+            .accept_stays_open(true)
+            .alt_resets(false)
+            .extra_buttons(extra)
+            .shaped(|dialog| dialog.title_icon(IconId::new("lock")))
+            .show(ui, |ui, _, password| {
+                Text::new(message.clone()).show(ui);
+                PasswordFields::new(words.password.clone(), Bind::bound(password)).bare(true).error(error.clone()).show(ui).valid
+            });
+        if out.closed.is_some() {
+            return Some(DialogResult::Cancel);
         }
-        let out = dialog.show(ui);
-        match (out.answer, out.closed) {
-            (Some(answer), _) => {
-                self.s.password = answer.secret.expose().to_string();
-                self.ok();
-                None
-            }
-            (None, Some(_)) => Some(DialogResult::Cancel),
-            (None, None) => None,
+        match out.picked {
+            Some(0) => self.ok(),
+            Some(2) => self.cancel_batch = true,
+            _ => {}
         }
+        None
     }
 
     fn show_pages(&mut self, ui: &mut egui::Ui) -> Option<DialogResult<()>> {
@@ -413,13 +445,21 @@ impl ImportPdfDialog {
         let preview = self.preview.as_ref().and_then(|(revision, image)| Some((*revision, image.clone()?)));
         let token = self.s.file.token;
         let waiting = self.held.is_waiting();
-        let out =
-            FormDialog::new(title, Bind::bound(&mut self.s)).ok_enabled(!waiting).accept_stays_open(true).alt_resets(false).show(ui, |ui, _, s| {
+        let extra = self.cancel_batch_available.then(|| FooterButton::new(tl!("Cancel Opening"), DialogRole::Other).stays_open(true));
+        let out = FormDialog::new(title, Bind::bound(&mut self.s))
+            .ok_enabled(!waiting)
+            .accept_stays_open(true)
+            .alt_resets(false)
+            .extra_buttons(extra)
+            .show(ui, |ui, _, s| {
                 pages_body(ui, s, preview.as_ref(), token, refusal.as_ref());
                 true
             });
         if self.held.refusal().is_some_and(|(_, refused)| *refused != self.s) {
             self.held.clear_refusal();
+        }
+        if out.picked == Some(2) {
+            self.cancel_batch = true;
         }
         if out.closed.is_some() {
             return Some(DialogResult::Cancel);
@@ -468,7 +508,11 @@ impl StackDialog for ImportPdfDialog {
     }
 
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
-        self.s.set_field(field, value)
+        self.s.set_field(field, value)?;
+        if field == "password" {
+            self.password_input.clone_from(&self.s.password);
+        }
+        Ok(())
     }
 }
 
@@ -593,6 +637,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         place: None,
         name: name.to_string(),
         path,
+        open_in_background: place.is_none() && app.opening.queued_in_background,
         file: DialogFile::new(bytes.to_vec()),
         page_count: pages,
         page: 1,
@@ -639,7 +684,8 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         }
         state.place = Some(rest);
     }
-    dialogs.with(|host| host.open(ImportPdfDialog::new(state)));
+    let cancel_batch_available = state.place.is_none() && !app.opening.queued.is_empty();
+    dialogs.with(|host| host.open(ImportPdfDialog::new(state, cancel_batch_available)));
     true
 }
 
@@ -783,7 +829,7 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if crate::opening::available()
             && let Some(path) = s.path.as_deref()
         {
-            crate::opening::start_then(app, path, s.file.bytes.clone(), p, then);
+            crate::opening::start_then(app, path, s.file.bytes.clone(), p, s.open_in_background, then);
             return Ok(());
         }
         return io::open_document_then(app, &s.name, &s.file.bytes, s.path.clone(), &p, Some(Box::new(then))).map(|_| ());
@@ -807,6 +853,18 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // PLAN: wg.A17's `open_held` / `HoldsOk` are not visible; the dialog's own `take_ok` / `answer_ok` through the
     // host stand in for them.
     let Some(dialogs) = app.dialogs() else { return };
+    let cancel_batch = dialogs.with(|host| {
+        let Some(dialog) = host.get_mut::<ImportPdfDialog>() else { return false };
+        dialog.cancel_batch_available = dialog.s.place.is_none() && !app.opening.queued.is_empty();
+        std::mem::take(&mut dialog.cancel_batch)
+    });
+    if cancel_batch {
+        let _ = app.run("file.cancelOpen", json!({}));
+        dialogs.with(|host| {
+            host.cancel_by_id(ctx, dialog_id(KIND));
+        });
+        return;
+    }
     if let Some(held) = dialogs.with(|host| host.get_mut::<ImportPdfDialog>().and_then(ImportPdfDialog::take_ok)) {
         let answer = confirm(app, &held).map_err(Label::from);
         dialogs.with(|host| {

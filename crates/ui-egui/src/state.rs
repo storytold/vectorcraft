@@ -1026,6 +1026,9 @@ pub struct UiState {
     /// show first.
     #[serde(skip)]
     pub pending_fonts: Vec<u64>,
+    /// The graphics context whose Missing Fonts question has not been settled.
+    #[serde(skip)]
+    pub(crate) pending_font_answer: Option<u64>,
     /// The plug-ins the last launch was loading when it stopped (`{item, items}`, each
     /// `{id, file, name, label}`, `item` the first of `items`), while the user has not chosen what
     /// to do about them.
@@ -1672,6 +1675,7 @@ impl Default for UiState {
             text_import: Value::Null,
             text_opens: vec![],
             pending_fonts: vec![],
+            pending_font_answer: None,
             stopped_plugin: None,
             proof_setup: None,
             dialog_search: None,
