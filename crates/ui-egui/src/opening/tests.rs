@@ -174,6 +174,205 @@ pub(crate) fn open_ready(app: &mut VectorcraftApp) {
     poll(app);
 }
 
+/// Files picked together and read off the UI thread are read one at a time, the next once the one
+/// before it has opened, so they open in the order picked (#11373).
+#[test]
+fn files_picked_together_are_read_and_opened_in_turn() {
+    with_threads(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let bytes = vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false);
+        app.services.read = Some(Box::new(move |_: &str| Ok(bytes.clone())));
+        queue(&mut app, [("/art/first.vectorcraft".to_string(), None), ("/art/second.vectorcraft".to_string(), None)]);
+        assert_eq!(app.opening.pending.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["/art/first.vectorcraft"]);
+        assert_eq!(app.opening.queued.len(), 1, "the second file waits while the first is read");
+        open_ready(&mut app);
+        assert_eq!(app.opening.pending.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["/art/second.vectorcraft"]);
+        open_ready(&mut app);
+        let paths: Vec<Option<String>> = app.session.documents().iter().map(|d| d.path.clone()).collect();
+        assert_eq!(paths, [Some("/art/first.vectorcraft".to_string()), Some("/art/second.vectorcraft".to_string())]);
+    });
+}
+
+/// Continue in Background, chosen while one of the files picked together is read, holds for the
+/// files that wait their turn: they are read in the status bar only, with no progress window.
+#[test]
+fn files_picked_together_stay_in_the_background_once_it_is_chosen() {
+    with_threads(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let bytes = vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false);
+        app.services.read = Some(Box::new(move |_: &str| Ok(bytes.clone())));
+        let files = ["/art/first.vectorcraft", "/art/second.vectorcraft", "/art/third.vectorcraft"];
+        queue(&mut app, files.map(|f| (f.to_string(), None)));
+        assert!(any_shown(&app), "the first file shows in the progress window");
+        assert_eq!(hide_all(&mut app)["hidden"], 3, "the file being read and the two that wait");
+        open_ready(&mut app);
+        assert_eq!(app.opening.pending.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["/art/second.vectorcraft"]);
+        assert!(!any_shown(&app), "the next file is read in the background too");
+        open_ready(&mut app);
+        assert!(!any_shown(&app));
+        open_ready(&mut app);
+        assert_eq!(app.session.documents().len(), 3);
+    });
+}
+
+/// Cancel drops both the current read and the rest of the selection, including ready results.
+#[test]
+fn canceling_files_picked_together_discards_the_whole_batch() {
+    with_threads(|| {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.services.read = Some(Box::new(|_: &str| Ok(bytes("Picked"))));
+        queue(&mut app, ["/art/first.vectorcraft", "/art/second.vectorcraft"].map(|path| (path.into(), None)));
+        wait_read(&mut app);
+        assert_eq!(cancel_all(&mut app)["cancelled"], 2);
+        poll(&mut app);
+        assert!(app.session.documents().is_empty(), "neither the ready result nor the queued file opens");
+        assert!(app.opening.pending.is_empty() && app.opening.queued.is_empty());
+        assert_eq!(cancel_all(&mut app)["cancelled"], 0, "canceling again has nothing left to discard");
+        queue(&mut app, [("/art/later.vectorcraft".into(), None)]);
+        open_ready(&mut app);
+        assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/later.vectorcraft"), "a fresh selection still opens");
+    });
+}
+
+/// Text options deferred behind the previous file's progress must settle before another file
+/// starts. A later read error keeps its own message and does not discard the remaining file.
+#[test]
+fn files_picked_together_wait_for_deferred_text_options() {
+    for confirm in [false, true] {
+        with_threads(|| {
+            let drawing = bytes("First");
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+            app.services.read = Some(Box::new(move |path: &str| match path {
+                "/art/notes.txt" => Ok(b"one two".to_vec()),
+                "/art/bad.vectorcraft" => Err("read failed".into()),
+                _ => Ok(drawing.clone()),
+            }));
+            let ctx = app.ui_ctx.clone().unwrap();
+            queue(&mut app, ["/art/first.vectorcraft", "/art/notes.txt", "/art/bad.vectorcraft", "/art/last.vectorcraft"].map(|p| (p.into(), None)));
+            age(&mut app);
+            progress(&mut app, &ctx);
+            progress(&mut app, &ctx);
+            assert!(app.any_dialog_open() && !app.asking_dialog_open());
+            open_ready(&mut app);
+            assert_eq!(app.ui.text_opens.len(), 1, "text options wait behind progress");
+            assert_eq!(app.opening.queued.len(), 2, "later files wait for the deferred text options");
+            assert!(crate::dialogs::confirm::open_message(&app).is_none());
+            progress(&mut app, &ctx);
+            crate::dialogs::host::pump(&mut app, &ctx);
+            assert_eq!(dialog_keys(&app), [crate::dialogs::text_import::KIND]);
+            let options = open_dialogs(&app).pop().unwrap().id;
+            if confirm {
+                crate::tests::picks::answer_dialog(&mut app, options, &[], true);
+            } else {
+                cancel_dialog(&mut app, options);
+            }
+            poll(&mut app);
+            assert_eq!(app.session.documents().len(), 1 + usize::from(confirm), "only a confirmed text file opens");
+            assert_eq!(crate::dialogs::confirm::open_message(&app), Some(("Can't open “bad.vectorcraft”.".into(), "read failed".into())));
+            assert_eq!(app.opening.queued.len(), 1, "the failed read holds the last file");
+            let message = open_dialogs(&app).pop().unwrap().id;
+            cancel_dialog(&mut app, message);
+            poll(&mut app);
+            open_ready(&mut app);
+            assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/last.vectorcraft"));
+        });
+    }
+}
+
+/// Deferred text options can interrupt opening progress even with two reads already started.
+#[test]
+fn deferred_text_options_supersede_progress_for_independent_reads() {
+    for confirm in [false, true] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        let ctx = app.ui_ctx.clone().unwrap();
+        start(&mut app, "/art/first.vectorcraft", bytes("First"));
+        start(&mut app, "/art/second.vectorcraft", bytes("Second"));
+        wait_read(&mut app);
+        age(&mut app);
+        progress(&mut app, &ctx);
+        progress(&mut app, &ctx);
+        assert!(app.any_dialog_open() && !app.asking_dialog_open());
+        crate::io::open_bytes(&mut app, "/art/notes.txt", b"one two", Some("/art/notes.txt".into())).unwrap();
+        assert_eq!(app.ui.text_opens.len(), 1);
+        poll(&mut app);
+        assert_eq!(app.opening.pending.len(), 2, "the reads wait for text options");
+        progress(&mut app, &ctx);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(dialog_keys(&app), [crate::dialogs::text_import::KIND], "text options supersede progress without hiding or canceling reads");
+        let options = open_dialogs(&app).pop().unwrap().id;
+        if confirm {
+            crate::tests::picks::answer_dialog(&mut app, options, &[], true);
+        } else {
+            cancel_dialog(&mut app, options);
+        }
+        open_ready(&mut app);
+        assert!(app.opening.pending.is_empty(), "both independent reads finish after the answer");
+        assert_eq!(app.session.documents().len(), 2 + usize::from(confirm));
+        assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/second.vectorcraft"));
+    }
+}
+
+/// Missing Fonts also waits for the dialog slot while it blocks later ready reads.
+#[test]
+fn deferred_missing_fonts_supersede_progress_for_independent_reads() {
+    let mut maker = VectorcraftApp::new(Session::new(), Services::default());
+    maker.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    maker.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "No Such Font Family"})).unwrap();
+    let asks = vectorcraft_format::save(&maker.session.doc().unwrap().doc, false);
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    start(&mut app, "/art/asks.vectorcraft", asks);
+    start(&mut app, "/art/second.vectorcraft", bytes("Second"));
+    wait_read(&mut app);
+    age(&mut app);
+    progress(&mut app, &ctx);
+    progress(&mut app, &ctx);
+    assert!(app.any_dialog_open() && !app.asking_dialog_open());
+    poll(&mut app);
+    assert_eq!(app.opening.pending.len(), 1, "the second read waits for Missing Fonts");
+    progress(&mut app, &ctx);
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert_eq!(dialog_keys(&app), [crate::dialogs::missing_fonts::KIND], "Missing Fonts supersedes progress");
+    let question = open_dialogs(&app).pop().unwrap().id;
+    assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, question)));
+    poll(&mut app);
+    assert_eq!(app.opening.pending.len(), 1, "the closed font question still waits for its answer to be consumed");
+    for _ in 0..10 {
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    }
+    assert!(!ctx.has_requested_repaint(), "the context is idle before the answer is consumed");
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert!(ctx.has_requested_repaint(), "the released read gets a frame without further input");
+    open_ready(&mut app);
+    assert!(app.opening.pending.is_empty());
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/second.vectorcraft"));
+}
+
+/// Pending font entries for a plain or closed document cannot suppress a read's progress.
+#[test]
+fn stale_missing_font_entries_leave_opening_progress_visible() {
+    for closed in [false, true] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.run("file.new", json!({"width": 120, "height": 80})).unwrap();
+        let uid = app.session.doc().unwrap().uid;
+        if closed {
+            app.session.execute("file.close", &json!({})).unwrap();
+        }
+        app.ui.pending_fonts.push(uid);
+        start(&mut app, "/art/next.vectorcraft", bytes("Next"));
+        assert!(shown(&mut app).is_some(), "a stale entry does not hide progress");
+        open_ready(&mut app);
+        assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/next.vectorcraft"));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(app.ui.pending_fonts.is_empty(), "the stale entry is retired");
+        assert!(dialog_keys(&app).is_empty(), "no font question was needed");
+    }
+}
+
 fn install_importer(app: &mut VectorcraftApp, src: &str) {
     let wasm = wat::parse_str(src).unwrap();
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
@@ -217,6 +416,56 @@ fn open_with_runs_the_importer_off_the_ui_thread() {
     assert!(crate::dialogs::confirm::open_message(&app).is_some(), "the failure is reported in a dialog");
     assert!(app.ui.recent_files.is_empty());
     app.run("plugin.remove", json!({"id": "test.opening.with"})).unwrap();
+}
+
+/// Import options that just closed still own their file until the callback consumes the answer.
+/// Confirm opens its art first; Cancel and a failed read release the later file too.
+#[test]
+fn files_picked_together_wait_for_importer_option_answers() {
+    use vectorcraft_plugins::wat as tpl;
+    let rect = r#"{"objects":[{"type":"path","path":{"subpaths":[{"closed":true,"anchors":[{"p":[10,20]},{"p":[110,20]},{"p":[110,70]},{"p":[10,70]}]}]}}]}"#;
+    for outcome in ["confirm", "cancel", "failure"] {
+        let (_dir, file) = importer_file(&format!("pending-{outcome}"));
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+        let params = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
+        install_importer(&mut app, &tpl::returning(&tpl::importer("test.opening.waiting", r#"["tob"]"#, params), rect));
+        crate::io::open_with_on(&mut app, &json!({"importer": "plugin.test.opening.waiting", "path": file}), false).unwrap();
+        let later = vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false);
+        queue(&mut app, [("later.vectorcraft".into(), Some(later))]);
+        assert_eq!(app.opening.queued.len(), 1, "the later file waits for the live question");
+        let options = open_dialogs(&app).pop().unwrap().id;
+        if outcome == "failure" {
+            std::fs::remove_file(&file).unwrap();
+        }
+        assert!(
+            app.dialogs()
+                .unwrap()
+                .with(|host| { if outcome == "cancel" { host.cancel_by_id(&ctx, options) } else { host.confirm_by_id(&ctx, options) } })
+        );
+        poll(&mut app);
+        assert_eq!(app.opening.queued.len(), 1, "the closed question still waits for its answer to be consumed");
+        assert!(app.session.documents().is_empty());
+        assert!(app.plugin_dialog.is_some());
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(app.plugin_dialog.is_none(), "the callback is retired, including when its read fails");
+        if outcome == "failure" {
+            poll(&mut app);
+            assert_eq!(app.opening.queued.len(), 1, "the error holds the later file");
+            assert!(crate::dialogs::confirm::open_message(&app).is_some_and(|(title, _)| title.contains("a.tob")));
+            let message = open_dialogs(&app).pop().unwrap().id;
+            cancel_dialog(&mut app, message);
+        }
+        poll(&mut app);
+        assert!(app.opening.queued.is_empty());
+        assert_eq!(app.session.documents().len(), 1 + usize::from(outcome == "confirm"));
+        if outcome == "confirm" {
+            assert!(!app.session.documents()[0].doc.layers[0].children().unwrap().is_empty(), "the imported artwork opens first");
+        }
+        assert!(app.session.doc().unwrap().doc.layers[0].children().unwrap().is_empty(), "the later drawing opens last");
+        app.run("plugin.remove", json!({"id": "test.opening.waiting"})).unwrap();
+    }
 }
 
 /// Cancel stops an importer that never returns, on the thread reading the file.

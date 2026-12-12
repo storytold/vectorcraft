@@ -8778,6 +8778,7 @@ dependencies = [
  "skrifa 0.47.0",
  "smallvec",
  "thiserror 2.0.21",
+ "unicode-script",
  "vectorcraft-brush",
  "vectorcraft-color",
  "vectorcraft-doc",

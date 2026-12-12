@@ -489,6 +489,12 @@ impl Panel {
         (shapes, images)
     }
 
+    /// One frame with no input; the shapes it painted, nested shapes flattened, each with the clip it paints under.
+    pub(crate) fn clipped_shapes(&mut self) -> Vec<(Rect, egui::Shape)> {
+        self.take_input();
+        self.fixture.frame_clipped_shapes()
+    }
+
     /// The runs of text the latest frame painted, with their rects.
     pub(crate) fn texts(&self) -> Vec<(String, Rect)> {
         self.fixture.texts().iter().map(|t| (t.text.clone(), t.rect)).collect()
@@ -502,6 +508,11 @@ impl Panel {
     /// Where the latest frame painted `text` as a whole run.
     pub(crate) fn painted(&self, text: &str) -> Vec<Rect> {
         self.texts().into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).collect()
+    }
+
+    /// The bounds, clip rectangle and elision state of each run matching the full source `text` in the latest frame.
+    pub(crate) fn painted_runs(&self, text: &str) -> Vec<(Rect, Rect, bool)> {
+        self.fixture.texts().iter().filter(|t| t.text == text).map(|t| (t.rect, t.clip, t.elided)).collect()
     }
 
     /// The full texts of the runs the latest frame painted cut, with an ellipsis.

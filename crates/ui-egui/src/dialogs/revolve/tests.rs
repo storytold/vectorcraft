@@ -927,6 +927,71 @@ fn light_list_stops_at_ten_and_cancel_restores_the_source() {
 }
 
 #[test]
+fn revolve_rotation_presets_preview_reset_cancel_and_commit_in_one_step() {
+    for confirm in [false, true] {
+        let mut app = app_with(SQUARE);
+        app.session.doc_mut().unwrap().mark_saved();
+        let before = app.session.doc().unwrap().doc.clone();
+        let history = app.session.doc().unwrap().history.undo.len();
+        let mut h = opened(app, json!({"effect": REVOLVE, "item": null}));
+        let angles = |h: &ThreeD| ["rotationX", "rotationY", "rotationZ"].map(|key| number(h, key));
+        assert_eq!(angles(&h), [0.0; 3], "Revolve still opens with an unrotated view");
+        h.set("angle", json!(240.0));
+        h.set("offset", json!(12.0));
+        h.set("perspectiveAngle", json!(25.0));
+        let mut unchanged = stored(&h, REVOLVE);
+
+        h.set("preview", json!(false));
+        h.press("Presets");
+        // The long popup scrolls. Reach the isometric entries before pointing at one.
+        for _ in 0..ROTATION_PRESETS.len() {
+            if h.fixture.by_label("Isometric Right").is_some() {
+                break;
+            }
+            h.fixture.key(Key::ArrowDown, Modifiers::NONE);
+        }
+        h.press("Isometric Right");
+        h.settle();
+        assert_eq!(h.shown("Presets").as_deref(), Some("Isometric Right"));
+        assert_ne!(angles(&h), [0.0; 3]);
+        assert_eq!(doc(&h), before, "choosing a view with Preview off leaves the document alone");
+        h.set("preview", json!(true));
+        let preview = stored(&h, REVOLVE);
+        for key in ["rotationX", "rotationY", "rotationZ"] {
+            assert_eq!(preview[key].as_f64(), Some(number(&h, key)), "the preview follows the chosen view");
+            unchanged[key] = preview[key].clone();
+        }
+        assert_eq!(preview, unchanged, "a view preset preserves shape, perspective, material and lighting");
+
+        h.set("rotationX", json!(11.0));
+        assert_eq!(h.shown("Presets").as_deref(), Some("Custom"));
+        h.press("Reset all");
+        h.settle();
+        assert_eq!(angles(&h), [0.0; 3]);
+        assert_eq!(h.shown("Presets").as_deref(), Some("Front"));
+        h.choose("Presets", "Front", "Off-Axis Front");
+        let changed = doc(&h);
+        assert_ne!(changed, before);
+        if confirm {
+            h.ok();
+            assert_eq!(doc(&h), changed);
+            assert_eq!(h.app().session.doc().unwrap().history.undo.len(), history + 1);
+            undo(&h);
+            assert_eq!(doc(&h), before);
+            assert!(!h.app().session.doc().unwrap().is_dirty());
+            h.app().run("edit.redo", json!({})).unwrap();
+            h.settle();
+            assert_eq!(doc(&h), changed);
+        } else {
+            h.cancel();
+            assert_eq!(doc(&h), before);
+            assert_eq!(h.app().session.doc().unwrap().history.undo.len(), history);
+            assert!(!h.app().session.doc().unwrap().is_dirty());
+        }
+    }
+}
+
+#[test]
 fn lighting_presets_preview_custom_edits_reset_and_commit_as_one_undo_step() {
     let mut h = drawn(SQUARE, REVOLVE);
     let before = source(&h);

@@ -38,8 +38,10 @@ fn image_ext(mime: &str) -> &str {
 
 /// How one stroke is written.
 pub(super) enum StrokePlan {
-    /// Its brush art (document space).
-    Brush(Vec<Node>),
+    /// Its brush art in document space after applying the stroke's brush options.
+    Brush {
+        art: Vec<Node>,
+    },
     Written(Written),
 }
 
@@ -59,7 +61,89 @@ fn walk_drawn<'a>(n: &'a Node, hidden: bool, f: &mut impl FnMut(&'a Node)) {
     }
 }
 
+type SourceInkList = std::sync::Arc<Vec<(Color, Option<String>)>>;
+
+/// Track list identity rather than contents so shared mesh and brush inks cost one scan.
+/// Retaining each Arc prevents its address being reused when temporary art is dropped.
+#[derive(Default)]
+pub(super) struct SourceInkLists {
+    lists: HashMap<usize, SourceInkList>,
+}
+
+impl SourceInkLists {
+    fn unnoted<'a>(&mut self, paint: &Paint, sources: &'a vectorcraft_doc::PaintSources) -> &'a [(Color, Option<String>)] {
+        if matches!(paint, Paint::Solid { .. })
+            && let Some(sources) = sources
+            && let std::collections::hash_map::Entry::Vacant(entry) = self.lists.entry(std::sync::Arc::as_ptr(sources) as usize)
+        {
+            entry.insert(sources.clone());
+            return sources;
+        }
+        &[]
+    }
+}
+
 impl Writer<'_> {
+    /// Note `color` (linked to `swatch`, when it is) as written to the file in sRGB: a CMYK or Lab
+    /// color, or any color of a spot swatch (counted once by name, whatever its tint), goes into
+    /// [`Self::warn_converted_colors`]'s count. RGB and gray colors that are not linked to a spot
+    /// swatch are not counted. Colors the writer derives from noted ones (blend steps, mesh
+    /// patches, brush tints) are counted too when they are CMYK or Lab. Symbol stains are counted
+    /// when a solid paint affected by them is written.
+    pub(super) fn note_color(&mut self, color: &Color, swatch: Option<&str>) {
+        if let Some(name) = swatch.filter(|name| self.spot_swatches.contains(name)) {
+            self.converted_colors.insert(format!("spot {name}"));
+        } else if matches!(color, Color::Cmyk { .. } | Color::Lab { .. }) {
+            self.converted_colors.insert(format!("{color:?}"));
+        }
+    }
+
+    /// Source inks are noted once per shared list, only when an associated solid paint is written.
+    pub(super) fn note_sources(&mut self, paint: &Paint, sources: &vectorcraft_doc::PaintSources) {
+        for (color, swatch) in self.noted_sources.unnoted(paint, sources) {
+            self.note_color(color, swatch.as_deref());
+        }
+    }
+
+    /// `#rrggbb` for `color`, noted with [`Self::note_color`].
+    fn hex(&mut self, color: &Color, swatch: Option<&str>) -> String {
+        self.note_color(color, swatch);
+        color.to_hex()
+    }
+
+    /// Note each of gradient `g`'s own stops with [`Self::note_color`] (the in-between stops the
+    /// file adds are mixes of them).
+    fn note_gradient_colors(&mut self, g: &vectorcraft_color::Gradient) {
+        for s in &g.stops {
+            self.note_color(&s.color, s.swatch.as_deref());
+        }
+    }
+
+    /// Note the source colors of paint `p` with [`Self::note_color`]: a solid color, or a
+    /// gradient's stops (a freeform gradient's own points when it has them). Generated slices
+    /// can also contain derived colors in addition to these original stops.
+    pub(super) fn note_paint(&mut self, p: &Paint) {
+        match p {
+            Paint::Solid { color, swatch, .. } => self.note_color(color, swatch.as_deref()),
+            Paint::Gradient(g) => self.note_gradient_paint(g),
+            Paint::None | Paint::Pattern { .. } => {}
+        }
+    }
+
+    /// Note gradient paint `g`'s source colors with [`Self::note_color`]: a freeform gradient's
+    /// own points, or else the stops (a freeform gradient without points of its own samples its
+    /// automatic points from them).
+    fn note_gradient_paint(&mut self, g: &GradientPaint) {
+        match g.freeform.as_ref().filter(|f| g.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) {
+            Some(f) => {
+                for p in &f.points {
+                    self.note_color(&p.color, None);
+                }
+            }
+            None => self.note_gradient_colors(&g.gradient),
+        }
+    }
+
     pub(super) fn count_colorized_images(&mut self, art: &Node) {
         walk_drawn(art, self.opts.hidden_layers, &mut |n| {
             let NodeKind::Image(im) = &n.kind else { return };
@@ -81,7 +165,8 @@ impl Writer<'_> {
 
     /// Colorize the decoded gray pixels without changing the source blob. The white pixels of the
     /// coverage image contribute their alpha to an alpha mask; Tiny uses the same alpha in RGBA.
-    pub(super) fn colorized_image(&mut self, n: &Node, im: &vectorcraft_doc::ImageObject, color: Color, blob: &ImageBlob) {
+    /// `swatch` is the swatch `color` is linked to, if any.
+    pub(super) fn colorized_image(&mut self, n: &Node, im: &vectorcraft_doc::ImageObject, color: Color, swatch: Option<&str>, blob: &ImageBlob) {
         let key = self.colorized_key(im, color);
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
         let href = if let Some(href) = self.colorized_hrefs.get(&key) {
@@ -141,6 +226,7 @@ impl Writer<'_> {
         let transform = self.matrix(self.xf * im.xf);
         let outer = self.attrs(&css::transparency(n));
         let sampling = if n.extras().pixelated { " image-rendering=\"pixelated\"" } else { "" };
+        self.note_color(&color, swatch);
         if self.tiny() {
             if let Some(shared) = shared {
                 self.line(&format!("<use{id} transform=\"{transform}\"{outer}{sampling} xlink:href=\"#{shared}\"/>"));
@@ -236,7 +322,7 @@ impl Writer<'_> {
                 Some(id) => format!("url(#{id})"),
                 None => "none".into(),
             },
-            Paint::Solid { color, .. } => color.to_hex(),
+            Paint::Solid { color, swatch, .. } => self.hex(color, swatch.as_deref()),
             Paint::Gradient(g) => format!("url(#{})", self.gradient_def(g, bounds.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0)))),
         }
     }
@@ -344,6 +430,7 @@ impl Writer<'_> {
             vectorcraft_color::GradientSpread::Reflect => format!("{attrs} spreadMethod=\"reflect\""),
             _ => format!("{attrs} spreadMethod=\"repeat\""),
         };
+        self.note_gradient_colors(&g.gradient);
         let stops: Vec<String> = g
             .gradient
             .expanded()
@@ -371,6 +458,7 @@ impl Writer<'_> {
     }
 
     pub(super) fn fill_props(&mut self, f: &FillLayer, rule: FillRule, bounds: Option<Rect>, p: &mut Props) {
+        self.note_sources(&f.paint, &f.source_inks);
         let paint = self.paint(&f.paint, bounds);
         p.push(("fill", paint));
         if f.opacity < 1.0 {
@@ -382,6 +470,7 @@ impl Writer<'_> {
     }
 
     pub(super) fn stroke_props(&mut self, s: &StrokeLayer, width: f64, bounds: Option<Rect>, p: &mut Props) {
+        self.note_sources(&s.paint, &s.source_inks);
         let paint = self.paint(&s.paint, bounds);
         p.push(("stroke", paint));
         if s.opacity < 1.0 {
@@ -424,7 +513,7 @@ impl Writer<'_> {
         let doc = self.doc;
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
         match st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
-            Some(b) => StrokePlan::Brush(vectorcraft_brush::stroke_pieces(doc, b, bp, st)),
+            Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, b, bp, st) },
             None => StrokePlan::Written(stroke::for_writer(bp, st)),
         }
     }
@@ -567,6 +656,8 @@ impl Writer<'_> {
             });
             Some(self.blob_href(&ImageBlob::new("image/png", png)))
         };
+        // Written as an image or as wedges: the gradient's colors reach the file in sRGB.
+        self.note_gradient_paint(g);
         let cid = self.fresh_id("clip-path");
         let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
         self.def(1, &format!("<clipPath id=\"{cid}\">"));
@@ -767,6 +858,9 @@ impl Writer<'_> {
                 None => String::new(),
             };
             let sd = |blur: f64| fmt_num((blur / 2.0).max(0.0), 3);
+            if let RasterFx::DropShadow { color, darkness: None, .. } | RasterFx::OuterGlow { color, .. } | RasterFx::InnerGlow { color, .. } = f {
+                self.note_color(color, None);
+            }
             let flood = |c: &vectorcraft_color::Color, o: f32| {
                 format!("<feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>", c.to_hex(), fmt_num(o as f64, 3))
             };
@@ -893,4 +987,54 @@ fn live_svg_filter(effects: &[vectorcraft_doc::Effect]) -> Option<vectorcraft_ef
 /// Any visible raster effect (shadow, glow, blur, feather) in `effects`?
 pub(super) fn has_raster(effects: &[vectorcraft_doc::Effect]) -> bool {
     effects.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id))
+}
+
+#[cfg(test)]
+mod source_ink_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn shared_source_inks_are_scanned_once_per_export() {
+        let sources = Some(Arc::new(vec![(Color::cmyk(0.2, 0.3, 0.4, 0.0), None); 1024]));
+        let solid = Paint::solid(Color::BLACK);
+        let mut noted = SourceInkLists::default();
+        let mut visited = 0;
+        for _ in 0..4096 {
+            for _ in noted.unnoted(&solid, &sources) {
+                visited += 1;
+            }
+        }
+        assert_eq!(visited, sources.as_ref().unwrap().len());
+        // Each export reports its own inks even when its document shares the same list.
+        assert!(!SourceInkLists::default().unnoted(&solid, &sources).is_empty());
+    }
+
+    #[test]
+    fn unused_source_inks_do_not_consume_the_list() {
+        let sources = Some(Arc::new(vec![(Color::lab(50.0, 20.0, -30.0), None)]));
+        let mut noted = SourceInkLists::default();
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(vectorcraft_color::Gradient::new(GradientKind::Linear, vec![]))));
+        for paint in [Paint::None, gradient, Paint::Pattern { pattern: "unused".into(), xf: Affine::IDENTITY }] {
+            assert!(noted.unnoted(&paint, &sources).is_empty());
+        }
+        assert!(noted.unnoted(&Paint::solid(Color::BLACK), &None).is_empty());
+        assert!(!noted.unnoted(&Paint::solid(Color::BLACK), &sources).is_empty());
+    }
+
+    #[test]
+    fn temporary_source_inks_stay_alive_and_changed_lists_are_scanned() {
+        let mut sources = Arc::new(vec![(Color::lab(50.0, 20.0, -30.0), None)]);
+        let weak = Arc::downgrade(&sources);
+        let mut noted = SourceInkLists::default();
+        let solid = Paint::solid(Color::BLACK);
+        assert!(!noted.unnoted(&solid, &Some(sources.clone())).is_empty());
+        // Copy-on-write must give the changed list its own scan.
+        let original_len = sources.len();
+        Arc::make_mut(&mut sources).push((Color::cmyk(0.0, 0.1, 0.2, 0.3), None));
+        assert!(noted.unnoted(&solid, &Some(sources)).len() > original_len);
+        assert!(weak.upgrade().is_some());
+        drop(noted);
+        assert!(weak.upgrade().is_none());
+    }
 }
