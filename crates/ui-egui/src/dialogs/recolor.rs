@@ -1079,7 +1079,12 @@ fn sync_theme(app: &mut VectorcraftApp, d: &mut Fields) {
     // The art as it is, not as the preview shows it; the preview runs again afterwards.
     cancel_preview(app);
     let colors = match app.session.execute("recolor.pickTheme", &json!({"picks": picks, "colors": active.len().min(64)})) {
-        Ok(r) => r["colors"].as_array().map(|a| a.iter().filter_map(color_value).collect::<Vec<_>>()).unwrap_or_default(),
+        Ok(r) => {
+            if r["clipWorkLimited"].as_bool() == Some(true) {
+                app.status(crate::i18n::msg(tl!("Color theme is incomplete because the clipping work limit was reached")));
+            }
+            r["colors"].as_array().map(|a| a.iter().filter_map(color_value).collect::<Vec<_>>()).unwrap_or_default()
+        }
         Err(e) => return app.status(e.to_string()),
     };
     if colors.is_empty() {

@@ -1,7 +1,7 @@
 //! Hit testing over the document tree.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -2822,6 +2822,8 @@ enum Probe {
     ClippedRect {
         rect: Rect,
         parts: Vec<Vec<(BezPath, FillRule)>>,
+        /// Query boundary clipped once, shared across objects and clones of this probe.
+        boundary: Rc<OnceCell<Option<Probe>>>,
     },
     Path {
         segs: Rc<[(Point, Point)]>,
@@ -2852,18 +2854,33 @@ impl Probe {
                 let crosses = (b.width() == 0.0 || b.height() == 0.0) && b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1;
                 b.intersect(*r).area() > 0.0 || r.contains(b.origin()) || crosses
             }
-            Self::ClippedRect { rect, parts } => {
+            Self::ClippedRect { rect, parts, .. } => {
                 if !Self::Rect(*rect).meets_box(b) {
                     return false;
                 }
                 let shared = Rect::new(rect.x0.max(b.x0), rect.y0.max(b.y0), rect.x1.min(b.x1), rect.y1.min(b.y1));
                 // A frame edge in every region, or a region edge in the frame, witnesses
                 // their common area, including a region wholly enclosed by the frame.
-                constrained_segments(&shared.to_path(0.1), shared, parts).is_some()
-                    || parts.iter().flatten().any(|(bp, _)| constrained_segments(&close_open_subpaths(bp), shared, parts).is_some())
+                constrained_segments(&shared.to_path(0.1), shared, parts).is_some() || self.clipped_boundary().is_some_and(|p| p.meets_box(b))
             }
             Self::Path { segs, bounds } => segs_meet_box(segs, *bounds, b),
         }
+    }
+
+    /// The marquee and mask edges inside every constraint. A new constraint gets a new cache.
+    fn clipped_boundary(&self) -> Option<&Probe> {
+        let Self::ClippedRect { rect, parts, boundary } = self else { return None };
+        boundary
+            .get_or_init(|| {
+                #[cfg(test)]
+                tests::MARQUEE_BOUNDARY_BUILDS.set(tests::MARQUEE_BOUNDARY_BUILDS.get() + 1);
+                let mut edges = rect.to_path(0.1);
+                for (bp, _) in parts.iter().flatten() {
+                    edges.extend(close_open_subpaths(bp).elements().iter().copied());
+                }
+                constrained_segments(&edges, *rect, parts)
+            })
+            .as_ref()
     }
 
     fn meets_reach(&self, b: Rect) -> bool {
@@ -2876,7 +2893,7 @@ impl Probe {
     fn touches_outline_path(&self, path: &PathData) -> bool {
         match self {
             Self::Rect(r) => craft_geom::hit::intersects_rect(path, *r),
-            Self::ClippedRect { rect, parts } => constrained_segments(&path.to_bezpath(), *rect, parts).is_some(),
+            Self::ClippedRect { rect, parts, .. } => constrained_segments(&path.to_bezpath(), *rect, parts).is_some(),
             Self::Path { segs, bounds } => path_touches_bezpath(&path.to_bezpath(), None, StrokeTest::None, segs, *bounds),
         }
     }
@@ -3592,9 +3609,13 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
             let _off = DrawnOff::set();
             return art.iter().any(|a| a.visible && touches(a, s, probe, None, rules, false));
         }
-        if let Probe::ClippedRect { rect, parts } = probe
+        if let Probe::ClippedRect { rect, parts, .. } = probe
             && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         {
+            // Reject off-marquee art before computing any shared mask edges. Reach includes strokes.
+            if !n.reach_bounds_with(s).is_some_and(|b| probe.meets_reach(b.inflate(1e-6, 1e-6))) {
+                return false;
+            }
             // Rectangular probes select path contours, including isolated anchors, under every mask.
             // Other objects keep their frame, painted-item and instance-art selection rules.
             let anchor_touches = |path: &PathData| {
@@ -3618,17 +3639,16 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
             if anchors_touch {
                 return true;
             }
-            let mut edges = match &n.kind {
+            let edges = match &n.kind {
                 NodeKind::Path { path, .. } => vec![path.to_bezpath()],
                 NodeKind::Compound { children, .. } => {
                     vec![crate::node::presized_bezpath(children.iter().filter(|c| !rules.skips(c)).filter_map(|c| c.path_data()))]
                 }
                 _ => vec![],
             };
-            edges.push(rect.to_path(0.1));
-            edges.extend(parts.iter().flatten().map(|(bp, _)| close_open_subpaths(bp).into_owned()));
             let rules = Rules { ignore_fills: true, ..rules };
-            return edges.iter().any(|bp| constrained_segments(bp, *rect, parts).is_some_and(|p| touches(n, s, &p, scope, rules, true)));
+            return edges.iter().any(|bp| constrained_segments(bp, *rect, parts).is_some_and(|p| touches(n, s, &p, scope, rules, true)))
+                || probe.clipped_boundary().is_some_and(|p| touches(n, s, p, scope, rules, true));
         }
         match &n.kind {
             NodeKind::Path { path, rule, .. } => match probe {
@@ -3920,7 +3940,7 @@ fn probe_in_regions(regions: &[(BezPath, FillRule)], probe: &Probe) -> Option<Pr
                 _ => vec![],
             };
             parts.push(regions.to_vec());
-            Some(Probe::ClippedRect { rect: r.intersect(bounds), parts })
+            Some(Probe::ClippedRect { rect: r.intersect(bounds), parts, boundary: Rc::new(OnceCell::new()) })
         }
         Probe::Path { segs, bounds } => clip_probe_to_regions(segs, *bounds, regions),
     }

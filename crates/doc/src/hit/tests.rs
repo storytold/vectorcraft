@@ -4702,3 +4702,86 @@ fn review_rectangular_probe_keeps_symbol_frame_constraints() {
     d.node_mut(a_id).unwrap().visible = false;
     assert!(!picked(&d).contains(&id) && !picked(&d).contains(&large_id), "an empty mask exposes no frame");
 }
+
+/// Shared boundaries retain the common region, cache empty results, and reset for nested masks.
+#[test]
+fn clipped_marquee_boundary_reuses_only_its_own_constraints() {
+    let rect = Rect::new(0.0, 0.0, 20.0, 20.0);
+    assert!(Probe::Rect(rect).clipped_boundary().is_none(), "unclipped rectangles need no shared clipping boundary");
+    let region = |r: Rect| vec![(r.to_path(0.1), FillRule::NonZero)];
+    let probe = probe_in_regions(&region(Rect::new(0.0, 0.0, 10.0, 10.0)), &Probe::Rect(rect)).unwrap();
+    let Probe::ClippedRect { boundary, .. } = &probe else { panic!("expected a constrained rectangular probe") };
+    assert!(!probe.meets_box(Rect::new(30.0, 30.0, 40.0, 40.0)));
+    assert!(boundary.get().is_none(), "off-marquee frames do not compute the mask edges");
+    let first = probe.clipped_boundary().unwrap();
+    assert!(first.meets_box(Rect::new(9.0, 4.0, 11.0, 6.0)));
+    assert!(!first.meets_box(Rect::new(14.0, 4.0, 16.0, 6.0)));
+    let clone = probe.clone();
+    assert!(std::ptr::eq(first, clone.clipped_boundary().unwrap()), "every object reuses the same clipped boundary");
+    let nested = probe_in_regions(&region(Rect::new(5.0, 0.0, 15.0, 10.0)), &clone).unwrap();
+    let cut = nested.clipped_boundary().unwrap();
+    assert!(cut.meets_box(Rect::new(4.0, 4.0, 6.0, 6.0)));
+    assert!(!cut.meets_box(Rect::new(0.0, 4.0, 1.0, 6.0)), "a new constraint cannot reuse the outer boundary");
+    // Overlapping bounding boxes do not imply any common filled region.
+    let triangle = |points: &[(f64, f64)]| {
+        let mut bp = BezPath::new();
+        bp.move_to(points[0]);
+        for &p in &points[1..] {
+            bp.line_to(p);
+        }
+        bp.close_path();
+        vec![(bp, FillRule::NonZero)]
+    };
+    let a = triangle(&[(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)]);
+    let b = triangle(&[(10.0, 10.0), (6.0, 10.0), (10.0, 6.0)]);
+    let outer = probe_in_regions(&a, &Probe::Rect(rect)).unwrap();
+    let empty = probe_in_regions(&b, &outer).unwrap();
+    assert!(empty.clipped_boundary().is_none());
+    let Probe::ClippedRect { boundary, .. } = &empty else { panic!("expected a constrained rectangular probe") };
+    assert!(boundary.get().is_some(), "an empty common boundary is cached too");
+    assert!(!empty.meets_box(rect));
+    assert!(outer.clipped_boundary().is_some(), "nested failure leaves the outer query intact");
+}
+
+thread_local! {
+    pub(super) static MARQUEE_BOUNDARY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Offscreen and empty paths skip mask work; candidates in one query share a boundary build.
+#[test]
+fn clipped_marquee_culls_paths_before_building_shared_boundaries() {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let a = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), Appearance::default_art());
+    let mut b = a.clone();
+    b.id = d.alloc_id();
+    let ids = [a.id, b.id];
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(a), Arc::new(b)], clip: true });
+    d.insert(Some(layer), 0, group).unwrap();
+    let query = |d: &Document| {
+        MARQUEE_BOUNDARY_BUILDS.set(0);
+        let picked = marquee(d, Rect::new(1.0, 1.0, 4.0, 4.0), None, true);
+        (picked, MARQUEE_BOUNDARY_BUILDS.get())
+    };
+    let (picked, work) = query(&d);
+    assert!(ids.iter().all(|id| !picked.contains(id)), "offscreen paths stay out");
+    assert_eq!(work, 0, "offscreen paths do not evaluate mask boundaries");
+    for id in ids {
+        *d.node_mut(id).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(-5.0, -5.0, 15.0, 15.0));
+    }
+    let (picked, work) = query(&d);
+    assert!(ids.iter().all(|id| !picked.contains(id)), "enclosing contours stay outside the marquee");
+    assert_eq!(work, 1, "both candidate paths share one boundary build");
+    for id in ids {
+        *d.node_mut(id).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(2.0, 2.0, 3.0, 3.0));
+    }
+    let (picked, _) = query(&d);
+    assert!(ids.iter().all(|id| picked.contains(id)), "inside contours still select");
+    for id in ids {
+        *d.node_mut(id).unwrap().path_data_mut().unwrap() = PathData::default();
+    }
+    let (picked, work) = query(&d);
+    assert!(ids.iter().all(|id| !picked.contains(id)), "paths without bounds do not select");
+    assert_eq!(work, 0, "missing path geometry does not evaluate mask boundaries");
+}

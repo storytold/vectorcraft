@@ -103,9 +103,9 @@ pub struct NodeExtras {
     /// to where all of its visible members overlap, not to their union ([`Node::clip_parts`]).
     /// Groups without it, such as imported ones, clip to their union.
     pub clip_intersect: bool,
-    /// As a clip group made by Object › Clipping Mask › Make: Object › Clipping Mask › Release
-    /// takes the group apart and puts its members back where it was. Clip groups without it, such
-    /// as imported ones, stay as plain groups after Release.
+    /// Marks a clip group made by Object › Clipping Mask › Make as eligible for Release to take
+    /// apart and put its members back where it was. Groups with settings of their own, or without
+    /// this mark (such as imported ones), stay as plain groups after Release.
     pub clip_wrapper: bool,
     /// As an image after Perspective Distort or Free Distort, where its pixel rectangle's corners
     /// (top left, top right, bottom right, bottom left in pixel space) stand on the page when they

@@ -154,3 +154,44 @@ fn review_cleanup_preserves_compound_mask_contours() {
         assert!(alpha(&s) > 0, "removing either contour would reveal the artwork");
     }
 }
+
+/// An open mask clips by its implicitly closed fill, including picks across the closing edge.
+#[test]
+fn theme_picker_keeps_art_across_an_open_masks_closing_edge() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 20, "height": 20}));
+    let art = rect(&mut s, 2.0, 3.0, 2.0, 2.0);
+    run(&mut s, "paint.setFill", json!({"ids": [art.0], "color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"ids": [art.0], "none": true}));
+    let mask = NodeId(
+        run(&mut s, "path.create", json!({"closed": false, "anchors": [{"x": 0, "y": 0}, {"x": 10, "y": 0}, {"x": 10, "y": 10}]}))["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    run(&mut s, "select.set", json!({"ids": [art.0, mask.0]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    assert!(!s.doc().unwrap().doc.node(mask).unwrap().path_data().unwrap().subpaths[0].closed, "the closing edge is implicit");
+    let pick = |s: &mut Session, rect: [f64; 4]| run(s, "recolor.pickTheme", json!({"picks": [{"rect": rect}]}))["colors"].clone();
+    assert_eq!(
+        pick(&mut s, [2.0, 3.0, 4.0, 5.0]),
+        json!(["rgb 255 0 0"]),
+        "the closing edge crosses visible art although the pick center is outside"
+    );
+    assert_eq!(pick(&mut s, [2.0, 4.0, 2.5, 4.5]), json!([]), "a pick wholly outside the filled triangle reads nothing");
+    assert!(!s.doc().unwrap().doc.node(mask).unwrap().path_data().unwrap().subpaths[0].closed, "picking leaves the document path open");
+    s.edit("stroke beside the closing edge", |d, _| {
+        *d.node_mut(art).unwrap().path_data_mut().unwrap() =
+            craft_geom::PathData::single(craft_geom::SubPath::polyline(&[craft_geom::Point::new(2.0, 2.1), craft_geom::Point::new(4.0, 4.1)], false));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "paint.setFill", json!({"ids": [art.0], "none": true}));
+    run(&mut s, "paint.setStroke", json!({"ids": [art.0], "color": "#ff0000", "width": 0.4}));
+    assert_eq!(pick(&mut s, [1.0, 1.0, 5.0, 5.0]), json!(["rgb 255 0 0"]), "the stroke reaches the fill across the implicit closing edge");
+    s.edit("empty mask", |d, _| {
+        *d.node_mut(mask).unwrap().path_data_mut().unwrap() = craft_geom::PathData::default();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(pick(&mut s, [1.0, 1.0, 5.0, 5.0]), json!([]), "an empty mask reads nothing");
+}

@@ -223,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Clipping Mask"],
             Some("Cmd+Alt+7"),
-            "{ids?: [id…] (selected first; default: the selection)} a selected clip group made by Make is taken apart: its members take its place and become the selection, the clipping path on top of the art it clipped. Other clip groups (opened or imported, or hidden or with transparency settings, an appearance, an opacity mask or another setting such as a text wrap of their own) become plain groups. The clipping path keeps the paint it has (none unless painted after Make)",
+            "{ids?: [id…] (selected first; default: the selection)} a selected clip group made by Make is taken apart: its members take its place and become the selection, the clipping path on top of the art it clipped. Other clip groups (made another way, or hidden or with transparency settings, an appearance, an opacity mask or another setting such as a text wrap of their own) become plain groups. The clipping path keeps the paint it has (none unless painted after Make)",
             has_selection,
             clip_release
         ),

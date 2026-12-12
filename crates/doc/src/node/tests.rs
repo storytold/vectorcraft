@@ -1081,3 +1081,25 @@ fn changed_nodes_pairs_moved_nodes_by_id() {
     assert!(changed_nodes(&[], &after).map(|(_, _, b)| b).all(|b| b.is_none()), "every node is new against an empty list");
     assert_eq!(changed_nodes(&[], &after).count(), 3);
 }
+
+/// Clipping marks survive on their intended containers, with old files and wrong kinds staying plain.
+#[test]
+fn clipping_marks_read_only_for_their_container_kind() {
+    let path = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let plain = Node::group(NodeId(2), vec![Arc::new(path.clone())]);
+    let mut clip = plain.clone();
+    clip.set_clips(true);
+    for (node, overlap, wrapper) in [(path, false, false), (plain, true, false), (clip, false, true)] {
+        let mut value = serde_json::to_value(&node).unwrap();
+        let old: Node = serde_json::from_value(value.clone()).unwrap();
+        assert!(!old.extras().clip_intersect && !old.extras().clip_wrapper, "old files have no marks");
+        value["clip_intersect"] = true.into();
+        value["clip_wrapper"] = true.into();
+        let back: Node = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!((back.extras().clip_intersect, back.extras().clip_wrapper), (overlap, wrapper));
+        let roundtrip: Node = serde_json::from_value(serde_json::to_value(&back).unwrap()).unwrap();
+        assert_eq!(roundtrip, back);
+        value["clip_intersect"] = "invalid".into();
+        assert!(serde_json::from_value::<Node>(value).is_err(), "malformed marks fail to read");
+    }
+}
