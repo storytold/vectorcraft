@@ -661,6 +661,11 @@ pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut history = std::mem::take(&mut st.history);
     history.put_back(mark);
+    // A drawing refused before it changed anything (a bad param) leaves the revision as it was.
+    if st.revision == before.revision {
+        st.history = history;
+        return r;
+    }
     // Past the newest revision the drawing reached, so the restored document redraws; the node ID
     // the shape took may name another object later.
     let (revision, rollbacks, replaced) = (st.revision, st.rollbacks, !Arc::ptr_eq(&st.doc, &before.doc));

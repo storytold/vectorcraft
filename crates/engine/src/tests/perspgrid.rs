@@ -594,6 +594,10 @@ fn a_refused_drawing_in_perspective_leaves_the_document_and_its_history_as_they_
     };
     let before = state(&s);
     assert_eq!(before.4, 1, "a step to redo");
+    // Refused before it changes anything, it leaves the revision too: nothing needs redrawing.
+    let revision = s.doc().unwrap().revision;
+    assert!(s.execute("perspective.draw", &json!({})).is_err());
+    assert!(state(&s) == before && s.doc().unwrap().revision == revision, "a bad param changes nothing");
     for select in [true, false] {
         let error = draw(&mut s, width, select).unwrap_err();
         assert!(out_of_range(&error), "{select}: {error}");
