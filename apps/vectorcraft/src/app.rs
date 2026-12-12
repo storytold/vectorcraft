@@ -114,7 +114,7 @@ impl App {
         // of a stall the interface came back from is removed.
         let log_dir = super::prefs::log_dir().filter(|_| super::prefs::prefs_enabled());
         super::hang_watch::closing(log_dir.as_deref(), &super::hang_watch::CLOSING, &BEACON);
-        file_access::unconfined(|| flush(&self.app, &self.settings));
+        file_access::unconfined(|| flush(&self.app, &self.settings, &mut self.unsaved));
         // A ready update installs once the process has exited. The macOS exit below skips
         // dropping the app, so the helper is started here.
         self.app.start_pending_update();

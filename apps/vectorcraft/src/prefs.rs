@@ -110,6 +110,10 @@ pub(crate) struct Unsaved {
     shown: bool,
     /// When [`save_tick`] last sampled the settings.
     sampled: Option<Instant>,
+    /// The last accepted local snapshot, kept separate from values merged from other windows.
+    local: Option<AppSettings>,
+    /// A rejected snapshot, used only to avoid repeating the same failure notice.
+    rejected: Option<AppSettings>,
 }
 
 impl Unsaved {
@@ -205,27 +209,35 @@ const SAVE_EVERY: Duration = Duration::from_secs(2);
 /// Once per frame: hand the store the current settings when a preference was confirmed (#1747) or
 /// every [`SAVE_EVERY`] (the workspace, panels, toolbars and the other UI settings change without
 /// the dialog, #4625), then let the store write what it holds. The store decides when to write and
-/// merges another window's changes; a sample equal to what it holds saves nothing. A file that does
+/// merges another window's changes; an unchanged local sample submits no changes. A file that does
 /// not take the changes is reported in the status bar ([`Unsaved`]). Returns when the next frame is
 /// due: `now` to draw that report, later to sample preferences or write what waits in the store.
 pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved, now: Instant) -> Option<Instant> {
     let confirmed = app.take_prefs_changed();
-    // The app puts what it loaded in order, so the first sample is not compared with the file.
-    let first = unsaved.sampled.is_none();
     let sample = confirmed || unsaved.sampled.is_none_or(|t| now.duration_since(t) >= SAVE_EVERY);
     if sample {
         unsaved.sampled = Some(now);
     }
     let mut store = store.lock();
     let mut changed = confirmed;
+    let mut redraw = false;
     if sample && store.is_persistent() {
         let settings = from_app(app);
-        // The store holds the last sample, saved or not.
-        changed |= !first && unsaved.changed(store.get(), &settings);
-        store.set(settings);
+        // Compare local observations, including rejected ones, rather than merged store values.
+        changed |= unsaved.rejected.as_ref().or(unsaved.local.as_ref()).is_some_and(|last| unsaved.changed(last, &settings));
+        if let Err(e) = submit(&mut store, &mut unsaved.local, &settings) {
+            unsaved.rejected = Some(settings);
+            let failed = unsaved.failed(&e);
+            let redraw = unsaved.show(app, changed || failed);
+            return Some(if redraw { now } else { now + SAVE_EVERY });
+        }
+        if unsaved.rejected.take().is_some() && !store.is_dirty() && !store.is_read_only() {
+            // Reverting a rejected edit can recover without scheduling a write.
+            redraw = unsaved.saved(app);
+        }
     }
     let tick = store.tick(now);
-    let redraw = match tick.status {
+    redraw |= match tick.status {
         SaveStatus::Saved => unsaved.saved(app),
         SaveStatus::Failed(e) => {
             let failed = unsaved.failed(&e);
@@ -237,15 +249,50 @@ pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSett
     if redraw { Some(now) } else { Some(tick.next_deadline.map_or(sample_due, |due| due.min(sample_due))) }
 }
 
+/// Submits only changes since the last local snapshot, preserving merged values even when
+/// the window still displays its old values. Keep the prior snapshot on failure so the next sample retries.
+fn submit(store: &mut SettingsStore<AppSettings>, local: &mut Option<AppSettings>, sample: &AppSettings) -> Result<(), SettingsError> {
+    if local.as_ref() == Some(sample) {
+        return Ok(());
+    }
+    // These edits stay in memory; the known read-only reason still explains why they cannot save.
+    if store.is_read_only() {
+        store.set(sample.clone());
+        *local = Some(sample.clone());
+        return Ok(());
+    }
+    use craft::settings::document::{deserialize_sections, merge_changes, merge_into, new_document};
+    let document = |settings: &AppSettings| {
+        let mut doc = new_document(<AppSettings as craft::settings::Settings>::SCHEMA_VERSION);
+        merge_into(&mut doc, settings).map_err(|e| SettingsError::Serialize(e.to_string()))?;
+        Ok::<_, SettingsError>(doc)
+    };
+    // Validate the first writable snapshot too, before it can replace the store's readable value.
+    let sample_document = document(sample)?;
+    let next = if let Some(last) = local.as_ref() {
+        let mut merged = document(store.get())?;
+        merge_changes::<AppSettings>(&document(last)?, &sample_document, &mut merged);
+        let (next, errors) = deserialize_sections::<AppSettings>(&merged);
+        if !errors.is_empty() {
+            return Err(SettingsError::Serialize(format!("{errors:?}")));
+        }
+        next
+    } else {
+        sample.clone()
+    };
+    store.set(next);
+    *local = Some(sample.clone());
+    Ok(())
+}
+
 /// On exit: save the app's last state, with what changed since the last sample.
-pub(crate) fn flush(app: &VectorcraftApp, store: &SharedSettings<AppSettings>) {
+pub(crate) fn flush(app: &VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved) {
     let mut store = store.lock();
     if !store.is_persistent() {
         return;
     }
-    store.set(from_app(app));
     // Preferences are best effort: a failed write is logged, never fatal at exit.
-    if let Err(e) = store.flush() {
+    if let Err(e) = submit(&mut store, &mut unsaved.local, &from_app(app)).and_then(|()| store.flush()) {
         log::warn!("the preferences were not saved: {e}");
     }
 }
@@ -337,12 +384,19 @@ mod tests {
         now += SAVE_EVERY;
         save_tick(&mut app, &store, &mut unsaved, now);
         assert_eq!(app.ui.status, notice);
+        let prefs = app.session.prefs.clone();
+        app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+        app.ui.status = "Saved".into();
+        now += SAVE_EVERY;
+        save_tick(&mut app, &store, &mut unsaved, now);
+        assert_eq!(app.ui.status, notice, "the known read-only reason survives an unserializable in-memory edit");
+        app.session.prefs = prefs;
         app.run("prefs.set", serde_json::json!({"key": "showToolTips", "value": true})).unwrap();
         app.ui.status = "quit".to_string();
         now += SAVE_EVERY;
         save_tick(&mut app, &store, &mut unsaved, now);
         assert_eq!(app.ui.status, "quit", "File › Exit still ends the app");
-        flush(&app, &store);
+        flush(&app, &store, &mut unsaved);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "the newer file is left as it was");
     }
 
@@ -602,6 +656,117 @@ mod tests {
         now += Duration::from_secs(3600);
         save_tick(&mut app, &store, &mut unsaved, now);
         assert!(app.ui.status.contains("schema version 999"), "{}", app.ui.status);
+    }
+
+    /// Real files exercise merging, failed writes and retries across two windows. Idle samples,
+    /// later edits and exit must preserve the other window's settings.
+    #[test]
+    fn local_samples_preserve_merged_preferences() {
+        for fail_write in [false, true] {
+            let dir = temp();
+            Window::open(dir.path()).save();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let mut app = Window::open(dir.path()).app;
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            let mut other = Window::open(dir.path());
+            other.app.ui.status_bar = !app.ui.status_bar;
+            other.save();
+            app.ui.help_bar = !app.ui.help_bar;
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(saved(dir.path()).ui.status_bar, other.app.ui.status_bar, "the first write merges the other window's edit");
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(!store.lock().is_dirty(), "an idle sample does not resubmit stale values");
+            assert_eq!(saved(dir.path()).ui.status_bar, other.app.ui.status_bar);
+            let file = dir.path().join("config.toml");
+            if fail_write {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+            }
+            app.ui.help_bar = !app.ui.help_bar;
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            if fail_write {
+                assert!(app.ui.status.contains("not being saved"), "{}", app.ui.status);
+                assert!(store.lock().is_dirty(), "the failed change waits for retry");
+                std::fs::remove_dir(&file).unwrap();
+                clock.advance(SAVE_EVERY);
+                save_tick(&mut app, &store, &mut unsaved, clock.now());
+            }
+            let back = saved(dir.path());
+            assert_eq!(back.ui.help_bar, app.ui.help_bar, "later local edits are saved");
+            assert_eq!(back.ui.status_bar, other.app.ui.status_bar, "later local edits preserve merged values");
+            app.ui.help_bar = !app.ui.help_bar;
+            flush(&app, &store, &mut unsaved);
+            let back = saved(dir.path());
+            assert_eq!(back.ui.help_bar, app.ui.help_bar, "exit saves unsampled local edits");
+            assert_eq!(back.ui.status_bar, other.app.ui.status_bar, "exit preserves merged values");
+        }
+    }
+
+    /// Real files exercise rejection and write recovery in one lifecycle. A rejected snapshot
+    /// preserves the stored settings and baseline; correcting it still saves the local edits.
+    #[test]
+    fn an_invalid_local_sample_keeps_the_baseline_for_retry() {
+        for (reject_first, keep_edit) in [(false, true), (false, false), (true, true)] {
+            let dir = temp();
+            Window::open(dir.path()).save();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut app = Window::open(dir.path()).app;
+            let mut clock = SampleClock::new();
+            if !reject_first {
+                save_tick(&mut app, &store, &mut unsaved, clock.now());
+            }
+            let baseline = unsaved.local.clone();
+            let file = dir.path().join("config.toml");
+            let original = std::fs::read_to_string(&file).unwrap();
+            // TOML integers cannot hold an unsigned value above i64::MAX.
+            app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+            app.ui.help_bar = !app.ui.help_bar;
+            clock.advance(SAVE_EVERY);
+            assert_eq!(save_tick(&mut app, &store, &mut unsaved, clock.now()), Some(clock.now()));
+            assert!(app.ui.status.contains("not being saved"), "{}", app.ui.status);
+            assert_eq!(unsaved.local, baseline, "a rejected sample does not advance the baseline");
+            app.ui.status = "Opened".into();
+            clock.advance(SAVE_EVERY);
+            let due = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+            assert!(due > clock.now(), "a repeated serialization failure waits before retrying");
+            assert_eq!(app.ui.status, "Opened", "an unchanged rejected sample does not repeat the notice");
+            app.session.prefs.tool_settings.get_mut("pen").unwrap().insert("size".into(), serde_json::json!(u64::MAX - 1));
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(app.ui.status.contains("not being saved"), "a changed rejected sample brings the notice back");
+            app.ui.status = "quit".into();
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(app.ui.status, "quit", "a serialization failure does not prevent exit");
+            flush(&app, &store, &mut unsaved);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original, "exit also preserves the file on failure");
+            app.session.prefs.tool_settings.remove("pen");
+            if !keep_edit {
+                app.ui.help_bar = !app.ui.help_bar;
+            }
+            app.ui.status = unsaved.message.clone().unwrap();
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(app.ui.status.is_empty(), "correcting or reverting the rejected edit clears its notice");
+            assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar, "the corrected sample retries the local edit");
+            assert!(unsaved.message.is_none(), "a successful retry clears the failure");
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            app.ui.help_bar = !app.ui.help_bar;
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(app.ui.status.contains("not being saved"), "a later write failure is reported");
+            app.ui.status = "Opened".into();
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert_eq!(app.ui.status, "Opened", "the earlier rejected sample no longer counts as a local change");
+        }
     }
 
     /// The status line and open palette reset at start: a window that has them up neither saves
