@@ -203,8 +203,38 @@ opt-level = 2
 debug = false
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
+
+# Keep hot render and stack-bounded / wasmi host crates at opt-level = 1.
+[profile.dev.package.vectorcraft-render]
+opt-level = 1
+
+[profile.dev.package.vectorcraft-plugins]
+opt-level = 1
+
+[profile.dev.package.vectorcraft-js]
+opt-level = 1
+[profile.dev.package.vectorcraft-doc]
+opt-level = 1
+
+[profile.dev.package.vectorcraft-scriptcheck]
+opt-level = 1
+
+[profile.dev.package.vectorcraft-eps]
+opt-level = 1
+
+[profile.dev.package.vectorcraft-svg]
+opt-level = 1
+
+[profile.dev.package.vectorcraft-pdf]
+opt-level = 1
+
+[profile.dev.package.vectorcraft-format]
+opt-level = 1
+
+[profile.dev.package.vectorcraft-engine]
+opt-level = 1
 
 [profile.release]
 lto = "thin"
