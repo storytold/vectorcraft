@@ -12,6 +12,7 @@ use craft::ui::contract::{Bind, Props as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::form::Field;
 use craft::ui::patterns::form_dialogs::FormDialog;
+use craft::ui::runtime::overlay::Backdrop;
 use craft::ui::runtime::requests::ColorRequest;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
@@ -81,32 +82,38 @@ impl StackDialog for NavigatorOptionsDialog {
         Some(KEY)
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<NavigatorOptionsValue>> {
+    fn show(&mut self, ui: &mut egui::Ui, stack: &DialogStack) -> Option<DialogResult<NavigatorOptionsValue>> {
+        let id = self.id;
         let requested = RefCell::new(None);
-        let shown =
-            FormDialog::new(tl!("Navigator Panel Options"), Bind::bound(&mut self.value)).opened(Bind::bound(&mut self.open)).show(ui, |ui, _, v| {
-                Field::new(tl!("Color:")).id_salt("color").show(ui, |ui, _| {
-                    let presets: Vec<(&str, [u8; 3])> = view_box_colors().collect();
-                    let preset = presets.iter().find(|(_, c)| *c == v.rgb);
-                    let chosen = preset.map_or(ChosenColor::Custom, |(name, _)| ChosenColor::Named((*name).to_owned()));
-                    let named = presets.iter().map(|&(name, c)| NamedColor::new(name, name.to_string(), Some(srgb(c))));
-                    let custom = preset.is_none().then(|| srgb(v.rgb));
-                    let out = ColorChoice::new(tl!("Color:"), &chosen).named(named).custom(custom).show(ui);
-                    if let Some(ChosenColor::Named(picked)) = out.chosen
-                        && let Some((_, c)) = presets.iter().find(|(name, _)| *name == picked)
-                    {
-                        v.rgb = *c;
-                    }
-                    // A second pass of the frame has no press: only a request keeps what the first pass asked for.
-                    if let Some(request) = out.pick_color {
-                        *requested.borrow_mut() = Some(request);
-                    }
-                });
-                if let Some(on) = check(ui, tl!("Draw Dashed Lines as Solid Lines"), v.solid_dashes, true) {
-                    v.solid_dashes = on;
+        let mut form = FormDialog::new(tl!("Navigator Panel Options"), Bind::bound(&mut self.value)).opened(Bind::bound(&mut self.open));
+        // The Color Picker opened over this one samples the window around the canvas, so a scrim of this one under
+        // it would darken every colour it picks.
+        if stack.has_child(id) {
+            form = form.shaped(|dialog| dialog.backdrop(Backdrop::None));
+        }
+        let shown = form.show(ui, |ui, _, v| {
+            Field::new(tl!("Color:")).id_salt("color").show(ui, |ui, _| {
+                let presets: Vec<(&str, [u8; 3])> = view_box_colors().collect();
+                let preset = presets.iter().find(|(_, c)| *c == v.rgb);
+                let chosen = preset.map_or(ChosenColor::Custom, |(name, _)| ChosenColor::Named((*name).to_owned()));
+                let named = presets.iter().map(|&(name, c)| NamedColor::new(name, name.to_string(), Some(srgb(c))));
+                let custom = preset.is_none().then(|| srgb(v.rgb));
+                let out = ColorChoice::new(tl!("Color:"), &chosen).named(named).custom(custom).show(ui);
+                if let Some(ChosenColor::Named(picked)) = out.chosen
+                    && let Some((_, c)) = presets.iter().find(|(name, _)| *name == picked)
+                {
+                    v.rgb = *c;
                 }
-                true
+                // A second pass of the frame has no press: only a request keeps what the first pass asked for.
+                if let Some(request) = out.pick_color {
+                    *requested.borrow_mut() = Some(request);
+                }
             });
+            if let Some(on) = check(ui, tl!("Draw Dashed Lines as Solid Lines"), v.solid_dashes, true) {
+                v.solid_dashes = on;
+            }
+            true
+        });
         if let Some(request) = requested.into_inner() {
             self.color_request = Some(request);
         }

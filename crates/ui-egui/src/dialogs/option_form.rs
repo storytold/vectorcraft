@@ -15,7 +15,7 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{FormDialog, HostRequests};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind};
-use craft::ui::runtime::overlay::CloseReason;
+use craft::ui::runtime::overlay::{Backdrop, CloseReason};
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::text::NumberField;
 use egui::{Context, Ui};
@@ -247,7 +247,8 @@ impl StackDialog for OptionForm {
         Some(self.spec.key)
     }
 
-    fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Self::Result>> {
+    fn show(&mut self, ui: &mut Ui, stack: &DialogStack) -> Option<DialogResult<Self::Result>> {
+        let id = self.id;
         let measuring = craft::ui::runtime::measure::active(ui.ctx());
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = self.held.is_accepted() && !measuring;
@@ -264,6 +265,11 @@ impl StackDialog for OptionForm {
             .answers(answers);
         if spec.preview {
             form = form.preview(Some(Bind::bound(preview)));
+        }
+        // The Color Picker opened over this one samples the window around the canvas, so a scrim of this one under
+        // it would darken every colour it picks.
+        if stack.has_child(id) {
+            form = form.shaped(|dialog| dialog.backdrop(Backdrop::None));
         }
         let shown = form.show(ui, |ui, form, values| {
             let answers = form.take_answers();
