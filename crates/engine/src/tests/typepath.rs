@@ -406,7 +406,7 @@ fn type_path_appearance_refuses_invalid_blends_atomically() {
     let before = s.doc().unwrap().doc.clone();
     let selection = s.doc().unwrap().selection.clone();
     let n = undo_len(&s);
-    for blend in [json!("bogus"), json!(42), Value::Null] {
+    for blend in [json!("bogus"), json!(42)] {
         let params = json!({"index": 0, "opacity": 40, "blend": blend});
         let err = s.execute("appearance.setItem", &params).unwrap_err().to_string();
         assert!(err.contains(&format!("unknown blend mode {blend}")), "{params}: {err}");
@@ -982,6 +982,35 @@ fn null_targets_keep_paint_on_the_selected_type_path() {
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(text(&s, id).type_path_paint.is_none());
         assert_eq!(text(&s, id).runs, runs);
+    }
+}
+
+/// Null target keys let transparency edit the selected type path row in one reversible step.
+#[test]
+fn null_targets_keep_transparency_on_the_selected_type_path() {
+    for target in [json!({"ids": null}), json!({"id": null}), json!({"ids": null, "id": null})] {
+        let mut s = session();
+        let id = area(&mut s);
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let selection = s.doc().unwrap().selection.clone();
+        let runs = text(&s, id).runs;
+        let mut expected = type_path(&s, id);
+        expected.fill_mut().unwrap().opacity = 0.4;
+        let n = undo_len(&s);
+        let mut params = target;
+        params["item"] = json!(0);
+        params["opacity"] = json!(40);
+        s.execute("transparency.set", &params).unwrap();
+        assert_eq!(type_path(&s, id), expected, "{params}");
+        assert_eq!(text(&s, id).runs, runs);
+        assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance, before.node(id).unwrap().appearance);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(undo_len(&s), n + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_len(&s), n);
     }
 }
 

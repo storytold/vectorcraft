@@ -1008,13 +1008,13 @@ default `span: "object"` fits each path separately; invalid span values are refu
 path's visible fill or stroke reaches the type. The Appearance panel lists it as Path with its fill and stroke rows,
 which `appearance.setItem` edits. Its `index` names
 the first listed type path's row; each other type path edits the row of the same kind and rank in paint order, and a
-type path without that row is skipped. A missing first row is an error. For selected type paths,
-`appearance.setItem` refuses invalid blend mode names and non-string blends before editing. `transparency.set`
-without `ids` or `id` edits only that row's `opacity` and `blend`, using `item` or the Appearance panel's active row
-and the same row matching, and the proxies and the Transparency panel read the type path's row. Invalid blend mode
-names, non-string blends, and requests with neither `opacity` nor `blend` are refused before editing. Object
-transparency (no row or `item: null`), object-only keys such as `isolate`, `knockout` and `knockoutShape`, and `target: "contents"` are refused; give
-the type object's id to edit its own transparency. `appearance.setActiveItem` also supports selected type paths and
+type path without that row is skipped. A missing first row is an error. For every target, `appearance.setItem`
+refuses invalid blend mode names and non-string blends before editing, and a null `blend` counts as omitted.
+`transparency.set` without non-null `ids` or `id` edits only that row's `opacity` and `blend`, using `item` or the
+Appearance panel's active row and the same row matching, and the proxies and the Transparency panel read the type
+path's row. Invalid blend mode names, non-string blends, and requests with neither `opacity` nor `blend` are refused
+before editing. Object transparency (no row or `item: null`), object-only keys such as `isolate`, `knockout` and
+`knockoutShape`, and `target: "contents"` are refused; give the type object's id to edit its own transparency. `appearance.setActiveItem` also supports selected type paths and
 sets their active fill or stroke row. Other `appearance.*` commands without `ids` are refused while type paths are
 selected. Create Outlines keeps a painted type path as a path behind the outlined characters. The type path
 draws behind the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai`

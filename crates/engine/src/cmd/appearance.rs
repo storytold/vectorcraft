@@ -37,7 +37,7 @@ use super::paint::paint_from;
 use super::{AppearanceAttrs, EyedropperAttrs, FillAttrs, StrokeAttrs};
 use super::{
     CommandSpec, NodeId, Result, Session, bad, check_numbers, check_switches, cmd, has_doc, has_selection, ids_param, index, leaf_targets,
-    object_param, ok, paint_targets, str_param, switch_or, targets, u64_req,
+    object_param, ok, paint_targets, switch_or, targets, u64_req,
 };
 use crate::EngineError;
 
@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Appearance Item",
             [],
             None,
-            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|gradient? (as paint.setFill), tint?: 0..100, keepModel?: bool (both as paint.setFill), aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack (with type paths selected (select.typePath) and no ids, of each type path's own fills and strokes: index names the first listed type path's row, matched by kind and rank in paint order in each other path, skipping paths without that row; a missing first row or an invalid blend mode name or non-string blend is an error). On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
+            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|gradient? (as paint.setFill), tint?: 0..100, keepModel?: bool (both as paint.setFill), aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack (with type paths selected (select.typePath) and no ids, of each type path's own fills and strokes: index names the first listed type path's row, matched by kind and rank in paint order in each other path, skipping paths without that row; a missing first row is an error). Invalid blend mode names and non-string blends are errors before editing any target; a null blend counts as omitted. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
             has_doc,
             set_item
         ),
@@ -1465,23 +1465,21 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Edit each target's fill or stroke row. Selected type paths match the first listed path's row
 /// by kind and rank, skipping paths without that row, and record all changes in one undo step.
-/// Invalid `target` and `aligned` parameters are refused for type paths too, and their blend
-/// values must parse as blend mode names before any edit.
+/// Invalid `target` and `aligned` parameters are refused for type paths too. Supplied blends
+/// must parse as blend mode names before either route edits; a null blend counts as omitted.
 pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
     let idx = index_param(p, "index", "appearance.setItem")?;
     super::paint::check_keep_model(p, "appearance.setItem")?;
     check_numbers(p, &["weight", "opacity"], "appearance.setItem")?;
     check_switches(p, &["visible"], "appearance.setItem")?;
     let paint = paint_from(s, p)?;
-    let blend = str_param(p, "blend").and_then(BlendMode::parse);
-    // Selected type paths: the row of each one's own fills and strokes, as the panel lists them.
     let type_paths = super::typepath::targets(s, p)?;
+    let blend = match p.get("blend") {
+        None | Some(Value::Null) => None,
+        Some(b) => Some(b.as_str().and_then(BlendMode::parse).ok_or_else(|| bad("appearance.setItem", format!("unknown blend mode {b}")))?),
+    };
+    // Selected type paths: the row of each one's own fills and strokes, as the panel lists them.
     if !type_paths.is_empty() {
-        if let Some(b) = p.get("blend")
-            && b.as_str().and_then(BlendMode::parse).is_none()
-        {
-            return Err(bad("appearance.setItem", format!("unknown blend mode {b}")));
-        }
         aligned(p, "appearance.setItem")?;
         targets_contents(p)?;
         let rows = super::typepath::rows(s, &type_paths, idx, "appearance.setItem")?;

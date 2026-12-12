@@ -623,6 +623,44 @@ fn set_item_and_remove_item() {
     assert!(n.appearance.fill().is_none() && n.appearance.stroke().is_some());
 }
 
+/// An invalid blend rejects an ordinary row edit before opacity, the document, or history changes.
+#[test]
+fn set_item_refuses_invalid_blends_on_ordinary_objects_atomically() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0);
+    select_with_a_step_to_redo(&mut s, &[id]);
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let steps = history(&s);
+    for blend in [json!("bogus"), json!(42), json!(false), json!([]), json!({})] {
+        let params = json!({"index": 0, "opacity": 40, "blend": blend});
+        let err = s.execute("appearance.setItem", &params).unwrap_err().to_string();
+        assert!(err.contains(&format!("unknown blend mode {blend}")), "{params}: {err}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(history(&s), steps);
+    }
+}
+
+/// Null blend leaves an ordinary row's mode unchanged, including an opacity-only transparency edit.
+#[test]
+fn set_item_null_blend_keeps_the_ordinary_row_blend() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0);
+    run(&mut s, "appearance.setItem", json!({"index": 0, "blend": "multiply"}));
+    let before = node(&s, id).appearance;
+    let steps = history(&s);
+    run(&mut s, "appearance.setItem", json!({"index": 0, "opacity": 40, "blend": null}));
+    let after = node(&s, id).appearance;
+    assert!(after.items[0].opacity() < before.items[0].opacity());
+    assert_eq!(after.fill().unwrap().blend, before.fill().unwrap().blend);
+    assert_eq!(history(&s).0, steps.0 + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(node(&s, id).appearance, before);
+    run(&mut s, "transparency.set", json!({"item": 0, "opacity": 40}));
+    assert_eq!(node(&s, id).appearance, after);
+}
+
 #[test]
 fn clear_and_reduce_to_basic() {
     let mut s = session();
