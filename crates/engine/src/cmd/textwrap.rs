@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Text Wrap Options…",
             ["Object", "Text Wrap"],
             None,
-            "{offset?: pt, invert?: bool, ids?} set the options of the selected wrap objects, leaving out the type selected below them as Make does (offset -1000 to 1000; a negative one lets text into the objects); an offset outside that range or not a number, or an invert that is not true or false, is an error; no options (or null ones) → the current {offset, invert}",
+            "{offset?: pt, invert?: bool, ids?} set the options of the selected wrap objects, leaving out the type selected below them as Make does (offset -1000 to 1000; a negative one lets text into the objects); an offset outside that range or not a number, or an invert that is not true or false, is an error; no options → the current {offset, invert}",
             has_selection,
             options
         ),
@@ -42,7 +42,7 @@ pub const NO_AREA_TYPE_BELOW: &str = "Text Wrap: no area type lies below these o
 /// The Offset a wrap object takes, in points.
 pub const TEXT_WRAP_OFFSET_RANGE: std::ops::RangeInclusive<f64> = -1000.0..=1000.0;
 
-/// The options `p` gives, with `base` for an omitted or null `offset` or `invert`. An `offset` that is
+/// The options `p` gives, with `base` for an omitted `offset` or `invert`. An `offset` that is
 /// not a number or lies outside [`TEXT_WRAP_OFFSET_RANGE`], or an `invert` that is not true or false,
 /// is an error. `base`'s offset is kept as it is.
 fn wrap_param(p: &Value, base: TextWrap, cmd: &str) -> Result<TextWrap> {
@@ -154,7 +154,7 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
         let current = ids.iter().find_map(|i| d.node(*i).and_then(|n| n.extras().wrap)).unwrap_or_default();
         (ids, current)
     };
-    if ["offset", "invert"].iter().all(|k| p.get(k).is_none_or(Value::is_null)) {
+    if ["offset", "invert"].iter().all(|k| super::given(p, k).is_none()) {
         return Ok(json!({ "offset": current.offset, "invert": current.invert }));
     }
     let w = wrap_param(p, current, "object.textWrap.options")?;
@@ -294,7 +294,8 @@ mod tests {
 
     /// An offset that is not a number or lies outside -1000 to 1000 pt, or an invert that is not
     /// true or false, is an error for Make and Options, and leaves the options and the history as
-    /// they were. Omitted and null values take the default, and the range's ends are accepted.
+    /// they were. A null is refused the same way. Omitted values take the default, and the range's
+    /// ends are accepted.
     #[test]
     fn text_wrap_commands_refuse_bad_offsets_and_inverts_without_editing() {
         let mut s = Session::new();
@@ -313,6 +314,8 @@ mod tests {
             (json!({"offset": 5000}), "`offset` must be from -1000 to 1000"),
             (json!({"offset": 12, "invert": "true"}), "`invert` must be true or false"),
             (json!({"offset": 12, "invert": 1}), "`invert` must be true or false"),
+            (json!({"offset": null}), "`offset` must be a number, not null"),
+            (json!({"offset": 12, "invert": null}), "`invert` must be true or false"),
             (json!({"invert": "false"}), "`invert` must be true or false"),
         ];
         let start = undo(&s);
@@ -322,8 +325,8 @@ mod tests {
             assert!(wrap(&s).is_none(), "make {p} made a wrap");
             assert_eq!(undo(&s), start, "make {p} added history");
         }
-        // Omitted and null values: Make's 6 pt default.
-        s.execute("object.textWrap.make", &json!({"offset": null, "invert": null})).unwrap();
+        // Omitted values: Make's 6 pt default.
+        s.execute("object.textWrap.make", &json!({})).unwrap();
         assert_eq!(wrap(&s), Some(vectorcraft_doc::TextWrap { offset: 6.0, invert: false }));
         s.execute("object.textWrap.options", &json!({"offset": 40, "invert": true})).unwrap();
         let before = undo(&s);
@@ -333,13 +336,10 @@ mod tests {
             assert_eq!(wrap(&s), Some(vectorcraft_doc::TextWrap { offset: 40.0, invert: true }), "options {p}");
             assert_eq!(undo(&s), before, "options {p} added history");
         }
-        // Null options read the current ones without an undo step; a null one keeps its value.
-        assert_eq!(s.execute("object.textWrap.options", &json!({"offset": null, "invert": null})).unwrap(), json!({"offset": 40.0, "invert": true}));
+        // No options read the current ones without an undo step; one left out keeps its value.
+        assert_eq!(s.execute("object.textWrap.options", &json!({})).unwrap(), json!({"offset": 40.0, "invert": true}));
         assert_eq!(undo(&s), before);
-        assert_eq!(
-            s.execute("object.textWrap.options", &json!({"offset": null, "invert": false})).unwrap(),
-            json!({"offset": 40.0, "invert": false})
-        );
+        assert_eq!(s.execute("object.textWrap.options", &json!({"invert": false})).unwrap(), json!({"offset": 40.0, "invert": false}));
         // The range's ends are accepted by both commands.
         for (command, offset) in
             [("object.textWrap.options", 1000), ("object.textWrap.options", -1000), ("object.textWrap.make", 1000), ("object.textWrap.make", -1000)]

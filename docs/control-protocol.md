@@ -221,7 +221,7 @@ Tool options: double-clicking a tool button runs `tool.options {tool}`. For `gra
 for `eyedropper` it opens Eyedropper Options, an `eyedropperOptions` dialog (fields `sampleSize` 1/3/5, `pickUp` and
 `apply`, the attribute trees of `eyedropper.setOptions`) whose `ui.dialog.confirm` runs `eyedropper.setOptions` (what
 `appearance.copyFrom` copies). For `hand` it fits the artboard in the window (`view.fitArtboard`) and for `zoom` it
-shows 100% (`view.actualSize`). For `rotate`, `scale`, `reflect` and `shear` it opens the same dialog as Object ›
+shows 100% (`view.actualSize`). For `rotateView` it resets the view's rotation (`view.rotateReset`). For `rotate`, `scale`, `reflect` and `shear` it opens the same dialog as Object ›
 Transform (`key` in `ui.inspect`: `object.<tool>`, such as `object.rotate`), or fails with `nothing selected`.
 The returned `dialog` field holds `rotate`, `scale`, `reflect` or `shear`, respectively. For `selection`, `directSelection` and
 `groupSelection` it opens the Move dialog (`key` in `ui.inspect`: `object.move`), with the same failure, and returns

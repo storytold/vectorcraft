@@ -522,7 +522,7 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     // An `id` given is used as given: one that isn't an object id fails (#785).
-    let given = match p.get("id").filter(|v| !v.is_null()) {
+    let given = match crate::cmd::given(p, "id") {
         Some(v) => Some(checked_id(s, v, "layer.clippingMask.toggle")?),
         None => None,
     };
@@ -602,7 +602,7 @@ fn new_sublayer(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let row = st.highlighted_rows().last().and_then(|r| st.doc.layer_containing(*r));
     // A `parent` given is used as given: one that isn't an object id fails (#785).
-    let given = match p.get("parent").filter(|v| !v.is_null()) {
+    let given = match crate::cmd::given(p, "parent") {
         Some(v) => Some(checked_id(s, v, C)?),
         None => None,
     };
@@ -1003,7 +1003,11 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
 fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "node.move";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
-    let parent = object_param(p, "parent", C)?;
+    // A null `parent` moves the node to the top level, as the params text says.
+    let parent = match p.get("parent") {
+        Some(Value::Null) => None,
+        _ => object_param(p, "parent", C)?,
+    };
     let index = p.get("index").and_then(Value::as_u64).map_or(usize::MAX, index);
     let d = &s.doc()?.doc;
     let n = d.node(id).ok_or(EngineError::NoNode(id))?;
@@ -1136,22 +1140,19 @@ fn artboard_guide_label(p: &Value, cmd: &str) -> Result<Option<Option<LayerColor
     }
 }
 
-/// An artboard command's text param `key`: None when absent or null, else the string. Any other
-/// value, such as 5, is an error: "`{key}` must be a string".
+/// An artboard command's text param `key`, read by [`text_param`](super::text_param): None when
+/// absent, else the string. Any other value, such as null or 5, is an error: "`{key}` must be a
+/// string".
 fn artboard_str<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(v)) => Ok(Some(v)),
-        Some(_) => Err(bad(cmd, format!("`{key}` must be a string"))),
-    }
+    super::text_param(p, key, cmd)
 }
 
-/// An artboard command's `side` param: None when absent or null, else the side it names. Any other
+/// An artboard command's `side` param: None when absent, else the side it names. Any other
 /// value is an error that names the four sides.
 pub(crate) fn artboard_side(p: &Value, cmd: &str) -> Result<Option<ArtboardSide>> {
     let bad_side = || bad(cmd, "`side` must be \"left\", \"right\", \"top\" or \"bottom\"");
-    match p.get("side") {
-        None | Some(Value::Null) => Ok(None),
+    match super::given(p, "side") {
+        None => Ok(None),
         Some(Value::String(v)) => ArtboardSide::parse(v).map(Some).ok_or_else(bad_side),
         Some(_) => Err(bad_side()),
     }
@@ -1186,14 +1187,14 @@ fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
             if ["x", "y", "width", "height"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
                 return Err(bad("artboard.new", "`side` places the artboard: leave out x, y, width and height"));
             }
-            let beside = match p.get("beside") {
-                None | Some(Value::Null) => d0.artboards.len().saturating_sub(1),
+            let beside = match super::given(p, "beside") {
+                None => d0.artboards.len().saturating_sub(1),
                 Some(_) => super::appearance::index_param(p, "beside", "artboard.new")?,
             };
             let src = d0.artboards.get(beside).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             src + side.offset(src)
         }
-        None if p.get("beside").is_some_and(|v| !v.is_null()) => return Err(bad("artboard.new", "`beside` needs `side`")),
+        None if super::given(p, "beside").is_some() => return Err(bad("artboard.new", "`beside` needs `side`")),
         None => rect_unclamped(p, def),
     };
     // A size taken from another artboard (`side`, or width or height left out) keeps to the limit too.

@@ -89,7 +89,12 @@ impl Session {
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
         self.poll_fonts();
-        let r = self.revealing(|s| s.execute_unwatched(id, params));
+        // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
+        // anything else that gives null where a value is optional is refused.
+        let r = self.revealing(|s| {
+            let saved = s.replaying;
+            cmd::reading_saved_step(saved, || s.execute_unwatched(id, params))
+        });
         if let Some((uid, selections, summary)) = before
             && let Some(st) = self.document_mut(uid)
             && st.selections == selections
@@ -396,7 +401,10 @@ impl Session {
     /// [`Session::execute`] for saved steps: a journal entry or an action's steps, recorded by this
     /// version or an older one. Keys a command's params description doesn't name (a key it no longer
     /// reads, an effect parameter it no longer takes) are taken, by the commands it runs too, so what
-    /// was recorded still plays (#1442). Everything else is checked as `execute` checks it.
+    /// was recorded still plays (#1442). An explicit null for an optional value that the shared
+    /// param readers read (a switch, a number, a string, an index, a color or the objects) reads as
+    /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
+    /// checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
         let outer = self.set_replaying(true);
         let r = self.execute(id, params);
