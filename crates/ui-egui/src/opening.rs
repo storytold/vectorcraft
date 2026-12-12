@@ -288,8 +288,12 @@ pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
     if app.asking_dialog_open() || crate::dialogs::missing_fonts::waiting(app) {
         return false;
     }
+    !edit_in_progress(app)
+}
+
+fn edit_in_progress(app: &VectorcraftApp) -> bool {
     let s = &app.session;
-    !(s.in_interaction() || (s.tool_busy() && s.pointer_held()))
+    s.in_interaction() || (s.tool_busy() && s.pointer_held())
 }
 
 /// Open the files that are ready (each frame). Not while a dialog is open: a document that opens
@@ -416,6 +420,11 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
 /// The progress window's entry for the first file being read, or drawing being converted, it
 /// shows.
 pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
+    // The pending job waits for the edit to finish. The modal progress window would block the
+    // input that finishes the edit.
+    if edit_in_progress(app) {
+        return None;
+    }
     let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started));
     let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started));
     let waiting: Vec<(&String, f64)> = pending.chain(converting).collect();

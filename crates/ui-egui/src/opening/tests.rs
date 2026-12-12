@@ -335,6 +335,9 @@ fn a_file_ready_during_a_preview_waits_for_it_to_end() {
     };
     for case in ["slider", "slider between clicks", "line"] {
         let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.now_override = Some(0.0);
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         if case != "slider" {
             app.select_tool("dimension");
@@ -350,6 +353,10 @@ fn a_file_ready_during_a_preview_waits_for_it_to_end() {
         start(&mut app, "/art/Second.vectorcraft", vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false));
         open_ready(&mut app);
         assert!(app.session.documents().len() == 1 && app.session.in_interaction(), "the file waits for the preview: {case}");
+        age(&mut app);
+        progress(&mut app, &ctx); // The first pass measures a new window.
+        assert_eq!(progress(&mut app, &ctx), "", "the opening window would block the preview: {case}");
+        assert!(!app.any_dialog_open(), "the preview must still receive input: {case}");
         if case == "line" {
             click(&mut app, 50.0);
         } else {
