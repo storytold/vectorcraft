@@ -245,7 +245,9 @@ pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
 /// Whether document `uid`'s save has to wait: the document shows a dialog's preview or a drag not
 /// yet committed, which the save would write (typing in progress is saved, as by any Save), or
 /// writing it activates its document, which would put it under an open dialog or file picker of
-/// another document, cancel a drag in progress in the active one, or fail while a script runs.
+/// another document, cancel a drag in progress in the active one, or fail while a script runs. A
+/// panel shown in an icon column's flyout asks nothing, so the save does not wait for it to close
+/// ([`VectorcraftApp::dialog_has_keys`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn held(app: &VectorcraftApp, uid: u64) -> bool {
     if app.session.documents().iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label != "Typing")) {
@@ -253,7 +255,7 @@ fn held(app: &VectorcraftApp, uid: u64) -> bool {
     }
     let active = app.session.active();
     active.map(|d| d.uid) != Some(uid)
-        && (app.any_dialog_open()
+        && (app.dialog_has_keys()
             || app.file_dialog_open()
             || active.is_some_and(|d| d.interaction.is_some())
             || app.canvas.grab.is_some()
