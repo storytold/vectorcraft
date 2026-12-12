@@ -463,7 +463,7 @@ pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
         _ => {
             // A file can ask import questions before opening. Keep the rest in their original
             // order until the open pump can safely continue.
-            crate::opening::queue_paths(app, paths.into_iter().map(|path| path.to_string_lossy().into_owned()));
+            crate::opening::queue_picker_paths(app, paths.into_iter().map(|path| path.to_string_lossy().into_owned()));
             Ok(Value::Null)
         }
     })

@@ -102,6 +102,15 @@ fn long_operation_busy_while_a_file_opens_or_a_background_save_runs() {
     assert!(!long_operation_busy(&app));
 }
 
+/// Replace the ready first picker result with a deterministic decoder failure.
+pub(crate) fn fail_picker_read(app: &mut VectorcraftApp, e: &str) {
+    let [pending] = &mut app.opening.pending[..] else { panic!("one picker read should be active") };
+    assert!(pending.done.try_recv().is_ok(), "the held decode has finished");
+    let (sender, done) = std::sync::mpsc::channel();
+    sender.send(Err(e.to_owned())).unwrap();
+    pending.done = done;
+}
+
 /// Wait until every file being opened has been read, keeping each result for [`poll`].
 fn wait_read(app: &mut VectorcraftApp) {
     for p in &mut app.opening.pending {

@@ -496,6 +496,78 @@ fn file_open_keeps_each_pdf_import_question_with_its_file() {
     assert_eq!(sources, [Some(a), Some(b)]);
 }
 
+/// The second file can be decoded immediately, but the picker waits for the first file's
+/// background decode and any error question before asking the reader for the second.
+#[test]
+fn file_open_waits_for_a_background_pdf_before_reading_the_next_pick() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    crate::opening::tests::with_threads(|| {
+        for outcome in ["open", "fail", "cancel"] {
+            let mut app = app();
+            let jobs = Arc::new(craft::host::ManualJobs::new());
+            app.host = Arc::new(Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
+            let a = "/art/slow.pdf";
+            let b = "/art/ready.vectorcraft";
+            let first = pdf(&[PdfPage::new(100.0, 100.0, "0 0 10 10 re f"), PdfPage::new(120.0, 100.0, "0 0 10 10 re f")], None);
+            let second = vectorcraft_format::save(&vectorcraft_doc::Document::new(200.0, 100.0), false);
+            let read_second = Rc::new(std::cell::Cell::new(false));
+            let read = read_second.clone();
+            app.services.read = Some(Box::new(move |path| match path {
+                path if path == a => Ok(first.clone()),
+                path if path == b => {
+                    read.set(true);
+                    Ok(second.clone())
+                }
+                _ => Err("unexpected test path".into()),
+            }));
+            let picker = scripted(&mut app);
+            asks(&mut app, "file.open");
+            picker.answer(&[a, b]);
+            settle(&mut app);
+            crate::opening::poll(&mut app);
+
+            let first_dialog = find(&app, "importPdf").expect("the first PDF asks");
+            assert_eq!(fields_of(&app, first_dialog).unwrap()["path"], json!(a));
+            answer_dialog(&mut app, first_dialog, &[("textAs", json!("outlines"))], true);
+            assert!(open_dialogs(&app).is_empty(), "the PDF options closed");
+            assert_eq!(jobs.waiting(), 1, "the first decode is held");
+            crate::opening::poll(&mut app);
+            assert!(!read_second.get(), "{outcome}: the later file was not read ahead of the first");
+            assert_eq!(jobs.waiting(), 1);
+            assert!(app.session.documents().is_empty());
+
+            if outcome == "cancel" {
+                assert_eq!(crate::opening::cancel_all(&mut app)["cancelled"], 1);
+            }
+            assert_eq!(jobs.run_all(), 1);
+            if outcome == "fail" {
+                crate::opening::tests::fail_picker_read(&mut app, "the PDF is damaged");
+            }
+            crate::opening::poll(&mut app);
+            if outcome == "fail" {
+                let error = top(&app);
+                assert!(app.ui.status.contains("the PDF is damaged"));
+                crate::opening::poll(&mut app);
+                assert!(!read_second.get(), "the later file waits for the first file's error to be dismissed");
+                answer_dialog(&mut app, error, &[], true);
+                crate::opening::poll(&mut app);
+            }
+            if outcome == "open" {
+                assert_eq!(app.session.documents().len(), 1);
+                assert_eq!(app.session.active().unwrap().doc.artboards[0].rect.width(), 100.0);
+            } else {
+                assert!(app.session.documents().is_empty());
+            }
+            assert!(read_second.get(), "{outcome}: the picker advanced");
+            assert_eq!(jobs.run_all(), 1, "the later file was scheduled");
+            crate::opening::poll(&mut app);
+            assert_eq!(app.session.active().unwrap().path.as_deref(), Some(b), "{outcome}: the later file opened");
+            assert_eq!(app.session.documents().len(), if outcome == "open" { 2 } else { 1 });
+        }
+    });
+}
+
 /// Save as PDF with View PDF after Saving, asked for by automation without a path: the save panel
 /// it opened answers as automation's, so the PDF is written but not opened in the viewer, even
 /// when a person picked the file. The person's own Save as PDF opens it.

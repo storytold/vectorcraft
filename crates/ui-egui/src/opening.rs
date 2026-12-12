@@ -101,15 +101,23 @@ pub struct Opening {
     pub pending: Vec<Pending>,
     /// DWG drawings being converted before their import options open.
     pub converting: Vec<Converting>,
-    /// Selected paths waiting until the active document can change ([`may_switch`]).
+    /// Deferred activations waiting until the active document can change ([`may_switch`]).
     /// Retain each request's file access and automation context while it waits.
     pub queued_paths: VecDeque<(String, ScopeHandle, bool)>,
+    /// File picker paths, opened in selection order through their reads and questions.
+    picker_paths: VecDeque<(String, ScopeHandle, bool)>,
 }
 
 pub(crate) fn queue_paths(app: &mut VectorcraftApp, paths: impl IntoIterator<Item = String>) {
     let scope = ScopeHandle::capture();
     let automated = app.automation_asked();
     app.opening.queued_paths.extend(paths.into_iter().map(|path| (path, scope.clone(), automated)));
+}
+
+pub(crate) fn queue_picker_paths(app: &mut VectorcraftApp, paths: impl IntoIterator<Item = String>) {
+    let scope = ScopeHandle::capture();
+    let automated = app.automation_asked();
+    app.opening.picker_paths.extend(paths.into_iter().map(|path| (path, scope.clone(), automated)));
 }
 
 /// Is a long operation running that should show the busy cursor and status spinner (background
@@ -280,8 +288,7 @@ pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
 /// waiting between its clicks (the Dimension tool after its first point): the file opens, and the
 /// tool starts afresh, as when the user switches documents.
 pub fn poll(app: &mut VectorcraftApp) {
-    // One at a time: a selected file can ask import questions, or opening it can ask about
-    // links or fonts. The remaining paths wait until that dialog finishes.
+    // A document that was closed while its activation waited can ask about links or fonts.
     loop {
         if !may_switch(app) {
             return;
@@ -345,6 +352,19 @@ pub fn poll(app: &mut VectorcraftApp) {
         if !may_switch(app) {
             return;
         }
+    }
+    // An outstanding read can leave the document free to switch. A picker batch must also
+    // wait for conversion, decoding and any import or profile questions.
+    while may_switch(app)
+        && app.opening.pending.is_empty()
+        && !app.opening.converting.iter().any(Converting::opens)
+        && app.pending_profile_open.is_none()
+        && app.queued_profile_opens.is_empty()
+    {
+        let Some((path, scope, automated)) = app.opening.picker_paths.pop_front() else {
+            break;
+        };
+        let _ = scope.run(|| crate::file_asks::as_automated(app, automated, |app| crate::io::open_reporting(app, &path)));
     }
 }
 
