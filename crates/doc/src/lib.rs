@@ -392,6 +392,11 @@ pub struct Document {
     /// is set, so documents without any pay nothing for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dimensions: bool,
+    /// The SVG this document was opened from gave its root `width` in points (`216pt`): while
+    /// the document is in Points, an SVG export without `units` writes its size in `pt`, not as
+    /// bare numbers a browser reads as pixels (#11605). Native files keep it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub svg_size_in_points: bool,
     /// Where each node is in the tree, for lookups by id ([`id_index`]): a cache, never saved.
     #[serde(skip)]
     index: id_index::IdIndex,

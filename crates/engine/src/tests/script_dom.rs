@@ -1772,6 +1772,15 @@ fn a_startup_preset_alone_gives_its_first_size() {
 }
 
 #[test]
+fn a_film_and_video_startup_preset_shows_the_transparency_grid() {
+    let mut s = Session::new();
+    log(&mut s, "app.documents.addDocument('Film & Video');");
+    assert!(s.doc().unwrap().transparency_grid);
+    log(&mut s, "app.documents.addDocument('Print');");
+    assert!(!s.doc().unwrap().transparency_grid);
+}
+
+#[test]
 fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     let (mut s, _, _) = doc();
     for source in [

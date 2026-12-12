@@ -867,8 +867,9 @@ pub type StrokeArt<'a> = &'a mut dyn FnMut(&mut Document, &PathData, FillRule, &
 /// copy stroked by that stroke alone (its weight, caps, joins, dashes, arrowheads, alignment and
 /// width profile stay stroke attributes, which Object → Expand or Outline Stroke outline later,
 /// #3089), or for a brushed stroke the brush art `stroke_art` makes of it; each with its fill's or
-/// stroke's opacity and blend mode as its own, in paint order, as the members of a group that keeps
-/// `n`'s id, name, transparency, opacity mask and remaining (raster) effects. A single piece
+/// stroke's opacity and blend mode as its own (they stay on a fill or stroke that casts shadows or
+/// outer glows), in paint order, as the members of a group that keeps `n`'s id, name,
+/// transparency, opacity mask and remaining (raster) effects. A single piece
 /// without transparency or effects of its own takes `n`'s place itself. Hidden fills, strokes and
 /// effects are dropped. `None` for other kinds of objects.
 pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<Node> {
@@ -902,11 +903,16 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
 }
 
 /// `p` with the opacity and blend mode of its only fill or stroke as its own (the same look, and a
-/// basic appearance).
+/// basic appearance). They stay on a fill or stroke whose raster effects all paint below it:
+/// its shadows and outer glows show through it, and would not through the object.
 fn hoist_transparency(mut p: Node) -> Node {
     if p.has_default_transparency()
         && let [item] = p.appearance.items.as_mut_slice()
     {
+        let fx = crate::raster_effects(item.effects());
+        if !fx.is_empty() && fx.iter().all(crate::RasterFx::is_below) {
+            return p;
+        }
         let (opacity, blend) = match item {
             AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend),
             AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend),

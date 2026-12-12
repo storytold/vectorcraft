@@ -1254,7 +1254,8 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
             })
             .collect();
         if !partial.is_empty() {
-            steps.push(("select.anchorsMany".into(), json!({ "items": partial, "mode": "subtract" })));
+            // A path selected beside the group around it leaves that group selected.
+            steps.push(("select.anchorsMany".into(), json!({ "items": partial, "mode": "subtract", "openGroups": false })));
         }
         steps.extend(every);
         for (id, refs) in &selection.segments {

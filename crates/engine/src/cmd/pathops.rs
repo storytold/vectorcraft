@@ -364,6 +364,22 @@ fn each_leaf(n: &Node, f: &mut impl FnMut(&Node)) {
     }
 }
 
+/// Calls `f` with each leaf shape of [`leaves`] that is shown: a hidden object, and everything
+/// inside a hidden group, is skipped.
+fn each_shown_leaf(n: &Node, f: &mut impl FnMut(&Node)) {
+    if !n.visible {
+        return;
+    }
+    match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            for c in children {
+                each_shown_leaf(c, f);
+            }
+        }
+        _ => each_leaf(n, f),
+    }
+}
+
 /// [`leaves`] as a Pathfinder operation takes them: a compound shape is one shape, the area it
 /// draws painted as it is, with the symbol instances among its members as their symbols' art from
 /// `d` (its members as they are past a live Pathfinder's budget).
@@ -899,7 +915,7 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
 // ---------- Trap ----------
 
 /// Pathfinder panel › Trap ([`vectorcraft_render::effects::trap`]): the traps between the selected
-/// objects' leaf shapes, as one group of overprinting paths above the topmost selected object.
+/// objects' shown leaf shapes (hidden ones do not print), as one group of overprinting paths above the topmost selected object.
 fn trap(s: &mut Session, p: &Value) -> Result<Value> {
     use vectorcraft_render::effects::trap::{TRAP_LABEL, TrapOptions, TrapSource, trap_appearance, try_traps};
     const ID: &str = "object.pathfinder.trap";
@@ -931,7 +947,7 @@ fn trap(s: &mut Session, p: &Value) -> Result<Value> {
         let mut sources = vec![];
         for id in &roots {
             let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
-            each_leaf(n, &mut |l| {
+            each_shown_leaf(n, &mut |l| {
                 if let Some((path, rule)) = node_path(l) {
                     sources.push(TrapSource { path, rule, fill: style_of(l).appearance.fill_paint() });
                 }

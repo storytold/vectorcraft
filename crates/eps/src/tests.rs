@@ -38,6 +38,91 @@ fn text(out: &EpsOutput) -> String {
     String::from_utf8(sections(&out.bytes).unwrap().0.to_vec()).unwrap()
 }
 
+#[test]
+fn editable_eps_marker_requires_adjacent_complete_lines() {
+    for newline in ["\n", "\r\n"] {
+        let eps = |body: &str| format!("%!PS-Adobe-3.0 EPSF-3.0{newline}{body}{newline}"); // brand-ok: DSC EPS header
+        let markers = format!("%AI9_PrintingDataEnd{newline}%AI9_PrivateDataBegin");
+        assert!(has_editable_eps_data(eps(&markers).as_bytes()));
+        for body in [
+            format!("prefix{markers}"),
+            format!("{markers}suffix"),
+            format!("%AI9_PrintingDataEnd{newline}other{newline}%AI9_PrivateDataBegin"),
+            "%AI9_PrivateDataBegin".into(),
+        ] {
+            assert!(!has_editable_eps_data(eps(&body).as_bytes()), "{body:?}");
+        }
+    }
+    assert!(!has_editable_eps_data(b"not an EPS"));
+}
+
+#[test]
+fn editable_eps_keeps_live_area_type_without_a_native_attachment() {
+    let board = Rect::new(0.0, 0.0, 200.0, 200.0);
+    editable_area_roundtrip(board, board, Point::new(0.0, 200.0));
+}
+
+#[test]
+fn editable_eps_aligns_a_fractional_print_page_with_large_canvas_art() {
+    let board = Rect::new(-25.25, -15.75, 17_000.0, 220.0);
+    let page = Rect::new(-2.25, 5.5, 198.125, 155.75);
+    editable_area_roundtrip(board, page, Point::new(-40.25, 190.75));
+}
+
+fn editable_area_roundtrip(board: Rect, page: Rect, origin: Point) {
+    use craft_geom::SubPath;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let points = [Point::new(40.0, 40.0), Point::new(165.0, 40.0), Point::new(148.0, 98.0), Point::new(25.0, 98.0)];
+    let mut d = doc_with(|d| {
+        let mut text = TextObject::point(Point::ZERO, "Editable area", CharStyle::default());
+        text.kind = TextKind::Area { frame: PathData::single(SubPath::polyline(&points, true)) };
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
+    });
+    d.artboards[0].rect = board;
+    Arc::make_mut(&mut d.layers[0]).name = Some("Type layer".into());
+    d.swatches = vec![Swatch { name: "Test ink".into(), paint: Paint::solid(Color::rgb(0.25, 0.5, 0.75)), global: true, spot: false }].into();
+
+    let options = EpsOptions { region: page, origin, ..opts(&d) };
+    let ordinary = export(&d, &options, None, None).unwrap();
+    let (editing, write_warnings) = eps_editing_data(&d, &AiEditingOptions::default(), options.region).unwrap();
+    let editable = export(&d, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    assert!(native(&editable.bytes).is_none());
+
+    let read = import_trusting(&editable.bytes, true, true).unwrap();
+    let imported = read.document;
+    let layer = imported.layers.iter().find(|l| l.name.as_deref() == Some("Type layer")).expect("recovers the named layer from the editing copy");
+    let children = layer.children().expect("the imported layer holds artwork");
+    let [node] = children.as_slice() else {
+        panic!("expected one live text object in the named layer; EPS write warnings: {write_warnings:?}; read warnings: {:?}", read.warnings);
+    };
+    let NodeKind::Text(value) = &node.kind else { panic!("expected editable text") };
+    let TextKind::Area { frame } = &value.kind else { panic!("expected a live Area Type frame") };
+    assert_eq!(value.plain_text(), "Editable area");
+    let [path] = frame.subpaths.as_slice() else { panic!("expected one frame contour") };
+    assert!(path.closed);
+    assert_eq!(path.anchors.len(), points.len());
+    // The reader can move the document origin. Match every corner relative to its bounds.
+    let relative_corners = |mut points: Vec<Point>| {
+        let x = points.iter().map(|p| p.x).reduce(f64::min).unwrap();
+        let y = points.iter().map(|p| p.y).reduce(f64::min).unwrap();
+        let mut relative: Vec<_> = points.drain(..).map(|p| p - Point::new(x, y)).collect();
+        relative.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        relative
+    };
+    let actual = relative_corners(path.anchors.iter().map(|anchor| anchor.p).collect());
+    let expected = relative_corners(points.to_vec());
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        assert!((actual - expected).hypot() < 0.001);
+    }
+    assert!(imported.swatches.iter().any(|swatch| swatch.name == "Test ink"));
+
+    let output = text(&editable);
+    let (drawing, _) = output.split_once("%AI9_PrintingDataEnd\n").expect("editable EPS keeps a separate printing program");
+    let metadata = format!("%%AI8_CreatorVersion: {CREATOR_VERSION}\n%AI9_PrintingDataBegin\n");
+    assert_eq!(drawing.replace(&metadata, ""), text(&ordinary), "editability leaves the printing program unchanged");
+}
+
 fn page_of(d: &Document, o: &EpsOptions) -> String {
     checked_page(&text(&export(d, o, None, None).unwrap()))
 }
@@ -491,6 +576,23 @@ fn transparency_is_written_opaque_with_a_warning() {
     let out = export(&d, &opts(&d), None, None).unwrap();
     assert!(text(&out).contains("1 0 0 rg"), "drawn, opaque");
     assert!(out.warnings.iter().any(|w| w.contains("written opaque")), "{:?}", out.warnings);
+}
+
+/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
+/// without one.
+#[test]
+fn a_hidden_fills_raster_effect_gives_no_warning() {
+    for visible in [true, false] {
+        let d = doc_with(|d| {
+            let mut n = red_rect(d);
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            fill.visible = visible;
+            vec![n]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
+    }
 }
 
 /// Fills, strokes, objects and layers at opacity 0 draw nothing, and EPS has no opacity: none of
@@ -1947,7 +2049,7 @@ fn a_field_taken_back_at_the_page_limit_leaves_no_image_behind() {
     // A many-sided shape whose stroke passes the limit after its fill's field was placed.
     let big = |d: &mut Document, stroke: Paint| {
         let paint = freeform(&[(60.0, 100.0, Color::rgb(0.0, 1.0, 0.0)), (140.0, 100.0, red)]);
-        path(d, shapes::polygon(Point::new(100.0, 100.0), 90.0, 2000, 0.0), paint, stroke, 1.0)
+        path(d, many_sided_outline(), paint, stroke, 1.0)
     };
     let filled = doc_with(|d| vec![big(d, Paint::None)]);
     let stroked = doc_with(|d| vec![big(d, Paint::solid(Color::rgb(0.0, 0.0, 0.0)))]);
@@ -2080,10 +2182,18 @@ fn pic_pattern(d: &mut Document, pic: Pic) -> Paint {
     Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }
 }
 
-/// A 2000-sided shape filled with each of `fills` in turn, and stroked in black when `stroked`.
+/// Two overlapping 1000-sided contours, enough stroke data to cross the rollback tests' page limit. Each polygon
+/// stays within the shape builder's side limit.
+fn many_sided_outline() -> PathData {
+    let mut outline = shapes::polygon(Point::new(100.0, 100.0), 90.0, 1000, 0.0);
+    outline.subpaths.extend(shapes::polygon(Point::new(100.0, 100.0), 90.0, 1000, 0.18).subpaths);
+    outline
+}
+
+/// A shape with two many-sided contours filled with each of `fills` in turn, and stroked in black when `stroked`.
 fn many_sided(d: &mut Document, fills: &[Paint], stroked: bool) -> Node {
     let stroke = if stroked { Paint::solid(Color::rgb(0.0, 0.0, 0.0)) } else { Paint::None };
-    let mut n = path(d, shapes::polygon(Point::new(100.0, 100.0), 90.0, 2000, 0.0), fills[0].clone(), stroke, 1.0);
+    let mut n = path(d, many_sided_outline(), fills[0].clone(), stroke, 1.0);
     let Some(AppearanceItem::Fill(first)) = n.appearance.items.first().cloned() else { panic!("a filled shape") };
     for (k, paint) in fills.iter().enumerate().skip(1) {
         let mut fill = first.clone();
