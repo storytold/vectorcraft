@@ -306,6 +306,28 @@ fn a_clipped_object_moved_past_the_canvas_is_refused() {
     assert_eq!(s.active().unwrap().doc.node(far), before.node(far));
 }
 
+/// A Shaper group's bounds leave out its original shapes, so a move that keeps the shown face
+/// inside the canvas while an original shape would go past it is refused, with nothing changed.
+#[test]
+fn a_shaper_group_whose_original_shapes_would_go_past_the_canvas_is_refused() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": []})).unwrap();
+    for x in [0.0, 50.0] {
+        s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": []})).unwrap();
+        rect(&mut s, x, 50.0, 100.0, 100.0);
+    }
+    // The scribble inside the overlap removes the front rectangle's face; the face left runs from
+    // 0 to 50, and the original shapes reach 150.
+    let g = NodeId(s.execute("shaper.scribble", &json!({"points": [[65, 70], [85, 90], [65, 110], [85, 130]]})).unwrap()["id"].as_u64().unwrap());
+    let r = s.active().unwrap().doc.bounds_of(&[g], false).unwrap();
+    assert!(r.x1 < 100.0, "the bounds leave out the original shapes: {r:?}");
+    let before = s.active().unwrap().doc.clone();
+    let e = failure(&mut s, &format!("app.activeDocument.pageItems[0].translate({}, 0);", crate::MAX_COORD - r.x1 - 1.0));
+    assert!(e.contains("past the canvas"), "{e}");
+    assert_eq!(s.active().unwrap().doc.node(g), before.node(g));
+}
+
 #[test]
 fn a_transformation_whose_bounds_reach_past_the_canvas_is_kept_when_the_art_does_not() {
     let mut s = Session::new();
