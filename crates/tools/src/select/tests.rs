@@ -318,6 +318,23 @@ fn the_anchor_search_does_not_search_the_hit_path_twice() {
     assert_eq!(SelectionTool::hover_point(&cx(&d, &s, &p), c), Some((Point::new(304.0, 304.0), "anchor")));
 }
 
+#[test]
+fn the_anchor_search_keeps_the_first_rounded_distance_tie_at_the_reach() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let first = Point::new(4.0, 5e-8);
+    let second = Point::new(4.0, 0.0);
+    let pointer = Point::ZERO;
+    assert!((first - pointer).hypot2() > (second - pointer).hypot2());
+    assert_eq!(first.distance(pointer), second.distance(pointer));
+
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[first, second], false));
+    let node = Node::path(NodeId(1), path, Appearance::default_art());
+    let mut budget = 3;
+    assert_eq!(anchor_near(&node, pointer, 4.0, &mut budget, None), Some(first));
+    assert_eq!(budget, 1);
+}
+
 /// #11235: while a mask is edited, a press on a selected Shaper original shape over the art the
 /// group shows grabs that shape by its own anchor, not by an anchor of the art shown.
 #[test]
@@ -2264,6 +2281,37 @@ fn handle_drag_scales() {
     let a = t.pointer(&cx, &ev(PointerKind::Drag, 300.0, 300.0));
     assert!(matches!(&a[0], Action::Preview(_, v) if v["matrix"][0] == 2.0));
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 300.0, 300.0)), vec![Action::Commit]);
+}
+
+/// At Selection & Anchor Display › Size 7 the canvas draws the box's handles 12 points square, so a
+/// press 5.5 screen points out from a corner handle's centre along each axis, on the drawn square,
+/// scales the selection at any zoom. At the default Size the handle is drawn 8 points square and
+/// the same press turns the selection from the rotate zone.
+#[test]
+fn a_press_on_a_large_handles_outer_rim_scales() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    for zoom in [1.0, 2.0] {
+        let rim = 200.0 + 5.5 / zoom;
+        let base = ToolContext { zoom, ..cx(&d, &s, &p) };
+        let mut t = SelectionTool::default();
+        assert_eq!(t.pointer(&base, &ev(PointerKind::Down, rim, rim)), vec![Action::Begin("Rotate".into())], "{zoom}");
+        let large = ToolContext { anchor_size: 7, ..base };
+        assert!(crate::select::bbox_handle_at(&large, Point::new(rim, rim)), "{zoom}");
+        let mut t = SelectionTool::default();
+        assert_eq!(t.cursor(&large, Point::new(rim, rim), Mods::default()), Cursor::ResizeNwSe, "{zoom}");
+        assert_eq!(t.pointer(&large, &ev(PointerKind::Down, rim, rim)), vec![Action::Begin("Scale".into())], "{zoom}");
+    }
+    // The drawn square stays square to the screen in a view turned 45°: a press 5.5 screen points
+    // right of and below the corner handle's centre, 7.8 pt along the box's own axes, scales.
+    let screen = turned_view(45.0);
+    let f = screen.unwrap_or_else(|| panic!("a turned view"));
+    let turned = ToolContext { screen, anchor_size: 7, ..cx(&d, &s, &p) };
+    let rim = Point::new(200.0, 200.0) + f.right * 5.5 + f.down * 5.5;
+    let mut t = SelectionTool::default();
+    assert_eq!(t.pointer(&turned, &ev(PointerKind::Down, rim.x, rim.y)), vec![Action::Begin("Scale".into())]);
 }
 
 #[test]

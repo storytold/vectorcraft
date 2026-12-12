@@ -47,7 +47,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, selected_hidden_at};
 use vectorcraft_doc::{NodeId, OrientedBox};
 
-use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag, slide_along};
+use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::corners::{self, CornerDrag, over_widget};
 use crate::guides::{PointSnap, Targets, distance_guides, hold_on_path};
@@ -549,6 +549,8 @@ struct BehindKey {
     /// The zoom, which sets the mesh points' and the box handles' reach.
     zoom: f64,
     show_bbox: bool,
+    handle_reach: f64,
+    screen_axes: Option<(Vec2, Vec2)>,
 }
 
 impl BehindKey {
@@ -567,6 +569,8 @@ impl BehindKey {
             handles_multiple: cx.handles_multiple,
             zoom: cx.zoom,
             show_bbox: cx.show_bbox,
+            handle_reach: bbox_handle_reach(cx),
+            screen_axes: cx.screen.map(|screen| (screen.right, screen.down)),
         }
     }
 }
@@ -713,25 +717,24 @@ pub(crate) fn shown_box(cx: &ToolContext) -> Option<OrientedBox> {
 /// by that point — it moves the selection even where no art is painted (an unfilled shape) — as
 /// Direct Selection's does (#4891).
 pub fn hit_center(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Point)> {
-    shown_centers(cx).into_iter().find(|(_, c)| c.distance(p) <= tol)
+    iter_shown_centers(cx).find(|(_, c)| c.distance(p) <= tol)
 }
 
 /// The selected objects whose centre point is drawn and takes a press ([`hit_center`]), with where it is.
 pub fn shown_centers(cx: &ToolContext) -> Vec<(NodeId, Point)> {
+    iter_shown_centers(cx).collect()
+}
+
+fn iter_shown_centers<'a>(cx: &'a ToolContext<'_>) -> impl Iterator<Item = (NodeId, Point)> + 'a {
     let (symbols, editable) = (cx.doc.symbol_boxes(), cx.doc.editable());
-    cx.selection
-        .objects
-        .iter()
-        .copied()
-        .filter_map(|id| {
-            let n = cx.doc.node(id).filter(|n| n.shows_center())?;
-            // After the center: on a locked artboard it measures the art of the layer object holding `id`.
-            if !crate::direct::in_scope(cx.doc, cx.isolation, id) || !editable(id) {
-                return None;
-            }
-            Some((id, n.center_point_with(&symbols)?))
-        })
-        .collect()
+    cx.selection.objects.iter().copied().filter_map(move |id| {
+        let n = cx.doc.node(id).filter(|n| n.shows_center())?;
+        // After the center: on a locked artboard it measures the art of the layer object holding `id`.
+        if !crate::direct::in_scope(cx.doc, cx.isolation, id) || !editable(id) {
+            return None;
+        }
+        Some((id, n.center_point_with(&symbols)?))
+    })
 }
 
 /// The bounds of object `id`, measured as [`selection_bounds`] measures the selection.
@@ -788,8 +791,9 @@ pub(crate) const ROTATE_ZONE: f64 = 18.0;
 /// the Selection tool's rotate zone does: [`rotate_pivot`]. None on a handle, on the corner itself
 /// or away from every corner.
 pub(crate) fn rotate_zone(cx: &ToolContext, b: &OrientedBox, p: Point) -> Option<Point> {
-    let (tol, lp) = (cx.tol(5.0), b.to_local(p));
-    (hit_handle(b.rect, lp, tol).is_none() && in_rotate_zone(b.rect, lp, tol, cx.tol(ROTATE_ZONE)).is_some()).then(|| rotate_pivot(cx, b))
+    let reach = bbox_handle_reach(cx);
+    (handle_within(cx, b, p, reach).is_none() && in_rotate_zone(b.rect, b.to_local(p), cx.tol(reach), cx.tol(ROTATE_ZONE)).is_some())
+        .then(|| rotate_pivot(cx, b))
 }
 
 /// The point a drag in the rotate zone of the selection's box `b` turns the selection about: the
@@ -810,13 +814,44 @@ pub fn single_shape_center(doc: &vectorcraft_doc::Document, selection: &vectorcr
     doc.node(*id)?.live_shape()?.center().filter(|c| c.x.is_finite() && c.y.is_finite())
 }
 
+/// The smallest reach (screen points, along each screen axis) from a bounding-box handle's centre
+/// within which a Selection tool press takes the handle, however small the handle is drawn:
+/// VectorCraft's own value.
+const BOX_HANDLE_REACH: f64 = 5.0;
+
+/// How far (screen points, along each screen axis) from a bounding-box handle's centre a Selection
+/// tool press takes the handle: [`BOX_HANDLE_REACH`], or half the drawn handle square
+/// ([`ToolContext::box_handle_side`]) when that is larger, so a press anywhere on the drawn handle
+/// takes it. The rotate zone starts past it.
+pub fn bbox_handle_reach(cx: &ToolContext) -> f64 {
+    BOX_HANDLE_REACH.max(cx.box_handle_side() / 2.0)
+}
+
+/// A document offset `d` in screen points: across and down the window.
+pub(crate) fn screen_offset(cx: &ToolContext, d: Vec2) -> (f64, f64) {
+    match cx.screen {
+        Some(s) if s.right.hypot2() > 0.0 && s.down.hypot2() > 0.0 => (d.dot(s.right) / s.right.hypot2(), d.dot(s.down) / s.down.hypot2()),
+        _ => (d.x * cx.zoom, d.y * cx.zoom),
+    }
+}
+
+/// The handle of box `b` whose centre is within `reach` screen points of `p` along each screen
+/// axis. The canvas draws each handle as a square that stays square to the screen when the box or
+/// the view is turned, so the reach is measured on the screen too.
+pub(crate) fn handle_within(cx: &ToolContext, b: &OrientedBox, p: Point, reach: f64) -> Option<Handle> {
+    Handle::ALL.into_iter().find(|h| {
+        let (x, y) = screen_offset(cx, p - b.to_doc() * h.pos(b.rect));
+        x.abs() <= reach && y.abs() <= reach
+    })
+}
+
 /// The bounding-box handle or rotate zone under `p`.
 fn box_hit(cx: &ToolContext, b: &OrientedBox, p: Point) -> Option<BoxHit> {
-    let (tol, lp) = (cx.tol(5.0), b.to_local(p));
-    if let Some(h) = hit_handle(b.rect, lp, tol) {
+    let reach = bbox_handle_reach(cx);
+    if let Some(h) = handle_within(cx, b, p, reach) {
         return Some(BoxHit::Handle(h));
     }
-    in_rotate_zone(b.rect, lp, tol, cx.tol(ROTATE_ZONE)).map(|_| BoxHit::Rotate)
+    in_rotate_zone(b.rect, b.to_local(p), cx.tol(reach), cx.tol(ROTATE_ZONE)).map(|_| BoxHit::Rotate)
 }
 
 /// Whether the current selection's bounding-box handle is under `p`, using the same geometry as
@@ -844,7 +879,8 @@ const ANCHOR_BUDGET: usize = 20_000;
 /// off `budget`.
 fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usize, skip: Option<NodeId>) -> Option<Point> {
     use vectorcraft_doc::NodeKind;
-    let mut best: Option<Point> = None;
+    let mut best: Option<(Point, f64)> = None;
+    let mut nearest_squared = None;
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         if *budget == 0 {
@@ -864,16 +900,23 @@ fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usi
                 for sp in &path.subpaths {
                     for a in sp.anchors.iter().take(*budget) {
                         *budget -= 1;
-                        let d = a.p.distance(p);
-                        if d <= reach && best.is_none_or(|b| d < b.distance(p)) {
-                            best = Some(a.p);
+                        let squared = (a.p - p).hypot2();
+                        if squared.is_nan() || nearest_squared.is_some_and(|nearest| squared >= nearest) {
+                            continue;
+                        }
+                        nearest_squared = Some(squared);
+                        // Only closer squared distances need a square root. Compare the rounded
+                        // distance to preserve the inclusive reach and keep the first anchor on a tie.
+                        let distance = squared.sqrt();
+                        if distance <= reach && best.is_none_or(|(_, previous)| distance < previous) {
+                            best = Some((a.p, distance));
                         }
                     }
                 }
             }
         }
     }
-    best
+    best.map(|(point, _)| point)
 }
 
 /// Where a press at `p` holds the object it hit (`h`) for a move: the nearest point of the path
@@ -1419,7 +1462,7 @@ impl Tool for SelectionTool {
             }
             (PointerKind::Up, State::Pie(d)) => {
                 self.state = State::Idle;
-                released(d, released_away, |d| d.drag(cx, p), PieDrag::finish)
+                d.finish(cx, p)
             }
             (PointerKind::Drag, State::Sides(mut d)) => {
                 let out = d.drag(cx, p);

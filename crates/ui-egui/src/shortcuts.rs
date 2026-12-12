@@ -350,11 +350,12 @@ fn clicked_row(app: &VectorcraftApp, source: FireSource, c: &CommandRef) -> Opti
     Some(crate::menus::click_target(&row.label, &c.id, &c.params))
 }
 
-/// Params used when a shortcut invokes its command. The named panel function keys retain their
-/// toggle action when their bindings are reassigned.
+/// The named panel function keys toggle the tab group even when their bindings are reassigned.
+/// This function adds `toggle` and `toggleGroup` only when the command omits `toggle`.
 fn shortcut_params(c: &CommandRef) -> serde_json::Value {
     let mut params = if c.params.is_null() { json!({}) } else { c.params.clone() };
     if c.id == "window.panel"
+        && params.get("toggle").is_none()
         && matches!(
             params.get("panel").and_then(serde_json::Value::as_str),
             Some(
