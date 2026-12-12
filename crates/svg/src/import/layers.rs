@@ -239,7 +239,7 @@ mod tests {
     fn size(svg: &str, usvg: (f32, f32)) -> (f64, f64) {
         let xml = roxmltree::Document::parse(svg).unwrap();
         let root = xml.root_element();
-        RootUnits::of(root).size(root, usvg::Size::from_wh(usvg.0, usvg.1).unwrap())
+        RootUnits::of(root, ImportSizing::Legacy).size(root, usvg::Size::from_wh(usvg.0, usvg.1).unwrap())
     }
 
     #[test]
