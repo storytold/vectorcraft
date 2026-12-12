@@ -531,9 +531,8 @@ fn new_colors_convert_through_the_front_documents_own_profile() {
     assert_eq!(swatch(&mut s, json!({"name": "Sea", "color": "#3380cc", "mode": "cmyk"})), Some(own), "a color converted to a mode");
 }
 
-/// Freeform points in different models, sampled for a CMYK document whose assigned RGB profile is
-/// not the working one, are separated through the document's own profiles and mix as inks, as the
-/// canvas draws them.
+/// Mixed models use the document profiles before mixing inks; shared RGB points keep their
+/// authoring components, even when another document has made the working spaces active.
 #[test]
 fn mixed_freeform_points_store_through_the_documents_own_profiles() {
     if !super::in_own_process("tests::colormgmt::mixed_freeform_points_store_through_the_documents_own_profiles") {
@@ -545,32 +544,75 @@ fn mixed_freeform_points_store_through_the_documents_own_profiles() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
     s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
-    let mut g = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![]));
-    g.set_freeform(Freeform {
-        points: vec![
-            FreeformPoint::new((0.0, 0.0).into(), Color::rgb(0.2, 0.6, 0.3)),
-            FreeformPoint::new((20.0, 10.0).into(), Color::cmyk(0.1, 0.7, 0.2, 0.0)),
-        ],
-        ..Default::default()
-    });
+    for second in [Color::cmyk(0.1, 0.7, 0.2, 0.0), Color::rgb(0.8, 0.2, 0.1)] {
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![]));
+        g.set_freeform(Freeform {
+            points: vec![FreeformPoint::new((0.0, 0.0).into(), Color::rgb(0.2, 0.6, 0.3)), FreeformPoint::new((20.0, 10.0).into(), second)],
+            ..Default::default()
+        });
+        let bounds = Rect::new(0.0, 0.0, 20.0, 10.0);
+        let at = Point::new(10.0, 5.0);
+        let d = &s.doc().unwrap().doc;
+        let own = cmd::colormgmt::doc_cms(d);
+        let green = Color::rgb(0.2, 0.6, 0.3);
+        assert_ne!(own.display_rgb(&green), cms::working().display_rgb(&green), "the assigned profile shows RGB differently");
+        // Another session's document puts the working spaces in place as the active settings.
+        Session::new().execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let (stored, _) = cmd::expand::gradient_sampler(&g, bounds, d)(at);
+        if let Color::Rgb { r, g, b } = second {
+            let Color::Rgb { r: sr, g: sg, b: sb } = stored else { panic!("shared RGB stays RGB: {stored:?}") };
+            assert!(
+                (sr - (0.2 + r) / 2.0).abs() < 1e-5 && (sg - (0.6 + g) / 2.0).abs() < 1e-5 && (sb - (0.3 + b) / 2.0).abs() < 1e-5,
+                "mixed in the authoring model: {stored:?}"
+            );
+        } else {
+            let Color::Cmyk { c, m, y, k } = stored else { panic!("stored as CMYK: {stored:?}") };
+            // Halfway between the two points: the mean of their inks, separated through the
+            // document's own profiles.
+            let intent = own.settings().intent;
+            let [gc, gm, gy, gk] = own.to_cmyk(&green, intent);
+            let other = own.to_cmyk(&second, intent);
+            let want: [f32; 4] = std::array::from_fn(|i| ([gc, gm, gy, gk][i] + other[i]) / 2.0);
+            assert!([c, m, y, k].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "mixed as inks: {stored:?} vs {want:?}");
+            let working = cms::working().to_cmyk(&green, intent);
+            assert!(working.iter().zip([gc, gm, gy, gk]).any(|(a, b)| (a - b).abs() > 1e-3), "the working profiles separate green differently");
+        }
+    }
+}
+
+/// A linear gradient from cyan to an RGB green, sampled for a CMYK document whose assigned RGB
+/// profile is not the working one, separates the green stop through the document's own profiles
+/// and mixes the inks.
+#[test]
+fn mixed_gradient_stops_separate_through_the_documents_own_profiles() {
+    if !super::in_own_process("tests::colormgmt::mixed_gradient_stops_separate_through_the_documents_own_profiles") {
+        return;
+    }
+    use craft_geom::{Point, Rect};
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
+    let (cyan, green) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(0.2, 0.6, 0.3));
+    let g = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, green)]));
     let bounds = Rect::new(0.0, 0.0, 20.0, 10.0);
-    let at = Point::new(10.0, 5.0);
     let d = &s.doc().unwrap().doc;
     let own = cmd::colormgmt::doc_cms(d);
-    let green = Color::rgb(0.2, 0.6, 0.3);
-    assert_ne!(own.display_rgb(&green), cms::working().display_rgb(&green), "the assigned profile shows RGB differently");
+    let ink = |cms: &cms::Cms| cms.to_cmyk(&green, cms.settings().intent);
+    let (theirs, working) = (ink(&own), ink(&cms::working()));
+    assert!(theirs.iter().zip(working).any(|(a, b)| (a - b).abs() > 0.01), "the assigned profile separates green differently");
     // Another session's document puts the working spaces in place as the active settings.
     Session::new().execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-    let (stored, _) = cmd::expand::gradient_sampler(&g, bounds, d)(at);
-    let Color::Cmyk { c, m, y, k } = stored else { panic!("stored as CMYK: {stored:?}") };
-    // Halfway between the two points: the mean of their inks, the green separated through the
-    // document's own profiles.
-    let intent = own.settings().intent;
-    let [gc, gm, gy, gk] = own.to_cmyk(&green, intent);
-    let want = [(gc + 0.1) / 2.0, (gm + 0.7) / 2.0, (gy + 0.2) / 2.0, gk / 2.0];
-    assert!([c, m, y, k].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "mixed as inks: {stored:?} vs {want:?}");
-    let working = cms::working().to_cmyk(&green, intent);
-    assert!(working.iter().zip([gc, gm, gy, gk]).any(|(a, b)| (a - b).abs() > 1e-3), "the working profiles separate green differently");
+    let sample = cmd::expand::gradient_sampler(&g, bounds, d);
+    let inks = |p: Point| match sample(p).0 {
+        Color::Cmyk { c, m, y, k } => [c, m, y, k],
+        c => panic!("CMYK expected: {c:?}"),
+    };
+    let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+    assert!(close(inks(Point::new(20.0, 5.0)), theirs), "the green stop: {:?} vs {theirs:?}", inks(Point::new(20.0, 5.0)));
+    let half: [f32; 4] = std::array::from_fn(|i| ([1.0, 0.0, 0.0, 0.0][i] + theirs[i]) / 2.0);
+    assert!(close(inks(Point::new(10.0, 5.0)), half), "halfway, half of each stop's inks: {:?} vs {half:?}", inks(Point::new(10.0, 5.0)));
 }
 
 #[test]
@@ -1523,4 +1565,34 @@ fn document_mode_index_keeps_registration_and_missing_link_fallbacks() {
         assert_eq!(fill_of(&s, mark), mode_index_link(color, REGISTRATION, 0.25));
         assert_eq!(fill_of(&s, missing), mode_index_link(to_cmyk(stored), "Missing", 0.5));
     }
+}
+
+#[test]
+fn solo_plate_color_command_changes_the_preview_and_rejects_partial_updates() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _v = DefaultView::new();
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0, json!("cmyk 100 0 0 0"));
+    let ordinary = render(&s.doc().unwrap().doc, RenderOptions::default());
+    let reply = s.execute("view.separationsPreview", &json!({"only": "Cyan", "colorSinglePlate": true})).unwrap();
+    assert_eq!(reply["colorSinglePlate"], true);
+    let preview = |s: &Session| {
+        let opts = RenderOptions {
+            proof: vectorcraft_render::proof::active_proof(),
+            color_single_plate: vectorcraft_render::proof::color_single_plate(),
+            overprint_preview: vectorcraft_render::proof::overprint_preview_on(),
+            ..Default::default()
+        };
+        render(&s.doc().unwrap().doc, opts)
+    };
+    let [r, g, b, _] = preview(&s).pixel(50, 50);
+    assert!(r < g && r < b, "the command selects the Cyan ink color");
+    let before = vectorcraft_render::proof::view();
+    refused(&mut s, "view.separationsPreview", json!({"colorSinglePlate": "false"}), "`colorSinglePlate` must be true or false");
+    refused(&mut s, "view.separationsPreview", json!({"colorSinglePlate": false, "only": "Unknown"}), "unknown plate");
+    assert_eq!(vectorcraft_render::proof::view(), before, "failed commands leave the view intact");
+    s.execute("view.separationsPreview", &json!({"colorSinglePlate": false})).unwrap();
+    let [r, g, b, _] = preview(&s).pixel(50, 50);
+    assert!(r < 30 && r == g && g == b, "clearing the option restores grayscale coverage");
+    assert_eq!(render(&s.doc().unwrap().doc, RenderOptions::default()).pixels, ordinary.pixels, "ordinary output ignores preview state");
 }
