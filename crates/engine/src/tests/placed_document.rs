@@ -1925,6 +1925,369 @@ fn flattening_reaches_the_symbols_and_placed_documents_inside_a_placed_document(
     assert!(changed(&before, &picture(&s)) < 0.005);
 }
 
+/// A small opaque or translucent image, made here for the flattening fixtures.
+fn flatten_image(alpha: u8) -> vectorcraft_doc::ImageBlob {
+    let img = craft_image_codecs::Image::from_raw(
+        4,
+        4,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        [200, 30, 30, alpha].repeat(16),
+    )
+    .unwrap();
+    vectorcraft_doc::ImageBlob::new("image/png", craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap())
+}
+
+fn flatten_image_node(id: NodeId, rect: Rect) -> Node {
+    Node::new(
+        id,
+        NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "pic".into(),
+            width: 4,
+            height: 4,
+            xf: craft_geom::Affine::translate(rect.origin().to_vec2())
+                * craft_geom::Affine::scale_non_uniform(rect.width() / 4.0, rect.height() / 4.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    )
+}
+
+#[test]
+fn flattening_regression_pattern_regions_keep_only_matching_swatch_links() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-pattern-swatches");
+    let src = dir.file("tile.vectorcraft");
+    let red = Color::rgb8(255, 0, 0);
+    let swatch = |color| vectorcraft_color::Swatch { name: "Tile ink".into(), paint: Paint::solid(color), global: true, spot: true };
+    let mut d = Document::new(100.0, 50.0);
+    d.swatches.push(swatch(red));
+    d.images.insert("pic".into(), flatten_image(255));
+    let ink = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)),
+        Appearance::basic(Paint::Solid { color: red, swatch: Some("Tile ink".into()), tint: 1.0 }, Paint::None, 0.0),
+    );
+    let mut image = flatten_image_node(d.alloc_id(), Rect::new(50.0, 0.0, 100.0, 50.0));
+    image.opacity = 0.5;
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(ink), Arc::new(image)]));
+    let n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)),
+        Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0),
+    );
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+    for (own, linked) in [(Some(red), true), (Some(Color::rgb8(0, 0, 255)), false), (None, true)] {
+        let mut s = session();
+        if let Some(color) = own {
+            Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatches.push(swatch(color));
+        }
+        let id = place(&mut s, &src);
+        let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+        assert!(r["vector"].as_u64().unwrap() > 0, "{r}");
+        let doc = &s.doc().unwrap().doc;
+        let mut links = Vec::new();
+        doc.walk(|n| {
+            for i in &n.appearance.items {
+                if let Paint::Solid { swatch: Some(name), .. } = i.paint() {
+                    links.push(name.clone());
+                }
+            }
+        });
+        assert_eq!(!links.is_empty(), linked, "{own:?}: {links:?}");
+        assert_eq!(doc.swatch("Tile ink"), Some(&swatch(own.unwrap_or(red))));
+    }
+}
+
+#[test]
+fn flattening_regression_grouped_spot_definitions_join_only_when_missing() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-grouped-swatches");
+    let src = dir.file("group.vectorcraft");
+    let red = Color::rgb8(255, 0, 0);
+    let ink = vectorcraft_color::Swatch { name: "Grouped ink".into(), paint: Paint::solid(red), global: true, spot: true };
+    let mut d = Document::new(100.0, 50.0);
+    d.swatch_groups.push(vectorcraft_color::SwatchGroup { name: "Inks".into(), swatches: vec![ink.clone()] });
+    let n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)),
+        Appearance::basic(Paint::Solid { color: red, swatch: Some(ink.name.clone()), tint: 1.0 }, Paint::None, 0.0),
+    );
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+    for own in [None, Some(ink.clone()), Some(vectorcraft_color::Swatch { paint: Paint::solid(Color::rgb8(0, 0, 255)), ..ink.clone() })] {
+        let mut s = session();
+        if let Some(w) = &own {
+            Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatches.push(w.clone());
+        }
+        let id = place(&mut s, &src);
+        let over = see_through_rect(&mut s, 200.0);
+        s.execute("object.flattenTransparency", &json!({"ids": [id.0, over]})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.swatch(&ink.name), Some(own.as_ref().unwrap_or(&ink)));
+        assert_eq!(doc.swatches_iter().filter(|w| w.name == ink.name).count(), 1);
+        let pdf = s.execute("document.exportPdf", &json!({"preserveEditing": false})).unwrap();
+        let text = String::from_utf8_lossy(&decode(&pdf)).into_owned();
+        assert_eq!(text.contains("/Separation"), own.as_ref().is_none_or(|w| w == &ink), "the surviving link exports as a spot ink");
+    }
+}
+
+#[test]
+fn flattening_regression_adjusted_alpha_images_are_detected_after_baking() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-adjusted-alpha");
+    for alpha in [128, 255] {
+        for adjusted in [false, true] {
+            let src = dir.file(&format!("image-{alpha}-{adjusted}.vectorcraft"));
+            let mut d = Document::new(100.0, 50.0);
+            d.images.insert("pic".into(), flatten_image(alpha));
+            let mut n = flatten_image_node(d.alloc_id(), Rect::new(0.0, 0.0, 100.0, 50.0));
+            if adjusted {
+                n.appearance.effects.push(vectorcraft_doc::Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true });
+            }
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            write(&src, &vectorcraft_format::save_file(&d));
+            let mut s = session();
+            let id = place(&mut s, &src);
+            let preview = s.execute("flattener.preview", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(preview["counts"]["allAffected"], 0, "pixel alpha alone does not affect ordinary preview");
+            let opts = cmd::flatten::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
+            let flat = cmd::flatten::flatten_document(&s.doc().unwrap().doc, &opts).unwrap();
+            assert_eq!(flat.is_some(), alpha < 255, "alpha {alpha}, adjusted {adjusted}");
+            let pdf = s.execute("document.exportPdf", &json!({"standard": "pdfX3"})).unwrap();
+            assert!(!String::from_utf8_lossy(&decode(&pdf)).contains("/SMask"), "alpha {alpha}, adjusted {adjusted}");
+        }
+    }
+}
+
+#[test]
+fn flattening_regression_coverage_leaves_hidden_resource_art_hidden() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for shown in [false, true] {
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(190.0, 120.0, 210.0, 180.0)), look(RED));
+        art.opacity = 0.25;
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Coverage".into(), art: Arc::new(art), dynamic: false });
+        let mut symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Coverage".into(), xf: Default::default() });
+        symbol.visible = shown;
+        let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+        let sides: Vec<_> = [150.0, 220.0]
+            .into_iter()
+            .map(|x| {
+                Arc::new(Node::path(
+                    d.alloc_id(),
+                    shapes::rectangle(Rect::new(x, 120.0, x + 30.0, 180.0)),
+                    Appearance::basic(gradient.clone(), Paint::None, 0.0),
+                ))
+            })
+            .collect();
+        let id = d.alloc_id();
+        let mut group = Node::new(id, NodeKind::Group { children: vec![sides[0].clone(), Arc::new(symbol), sides[1].clone()], clip: false });
+        group.opacity = 0.5;
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        s.execute("object.flattenTransparency", &json!({"ids": [id.0], "antiAlias": false, "lineArtPpi": 72, "gradientPpi": 72})).unwrap();
+        let img = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, false);
+        assert_eq!(img.pixel(200, 150)[3] > 0, shown, "hidden symbol coverage must not fill the gap");
+        assert!(img.pixel(160, 150)[3] > 0 && img.pixel(230, 150)[3] > 0, "visible gradients remain");
+    }
+}
+
+#[test]
+fn flattening_regression_coverage_outlines_type_in_each_placed_files_fonts() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{CompositeFont, CompositePart, CompositeParts};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-coverage-fonts");
+    let definition = |baseline| {
+        let mut part = CompositePart::new(vectorcraft_text::FALLBACK_FAMILY, "Regular");
+        part.baseline = baseline;
+        CompositeFont { name: "Coverage font".into(), parts: CompositeParts::all(part), custom: Vec::new() }
+    };
+    for defined in [false, true] {
+        let src = dir.file(&format!("type-{defined}.vectorcraft"));
+        let mut d = Document::new(100.0, 80.0);
+        if defined {
+            d.composite_fonts.push(definition(40.0));
+        }
+        let style = CharStyle { font_family: "Coverage font".into(), size: 36.0, fill: Paint::solid(Color::rgb8(200, 0, 0)), ..Default::default() };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, 60.0), "HH", style))));
+        n.opacity = 0.5;
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        write(&src, &vectorcraft_format::save_file(&d));
+        for nested in [false, true] {
+            let wrapper = dir.file(&format!("wrapper-{defined}.vectorcraft"));
+            if nested {
+                let mut outer = session();
+                Arc::make_mut(&mut outer.doc_mut().unwrap().doc).composite_fonts.push(definition(-20.0));
+                place(&mut outer, &src);
+                save(&mut outer, &wrapper);
+            }
+            let src = if nested { &wrapper } else { &src };
+            for host in [false, true] {
+                let mut s = session();
+                if host {
+                    Arc::make_mut(&mut s.doc_mut().unwrap().doc).composite_fonts.push(definition(-40.0));
+                }
+                let id = place(&mut s, src);
+                let render = |s: &Session| {
+                    vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(140.0, 100.0, 260.0, 200.0), 1.0, false)
+                };
+                let before = render(&s);
+                assert!(before.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "the fixture draws type");
+                s.execute(
+                    "object.flattenTransparency",
+                    &json!({"ids": [id.0], "balance": 0, "antiAlias": false, "preserveAlpha": true, "lineArtPpi": 72}),
+                )
+                .unwrap();
+                let after = render(&s);
+                let lost =
+                    before.pixels.as_chunks::<4>().0.iter().zip(after.pixels.as_chunks::<4>().0).filter(|(a, b)| a[3] > 100 && b[3] == 0).count();
+                assert_eq!(lost, 0, "defined {defined}, host {host}, nested {nested}: real glyph interiors must survive coverage");
+            }
+        }
+    }
+}
+
+#[test]
+fn flattening_regression_print_warnings_follow_the_selected_layers() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-print-layers");
+    let src = dir.file("pale.vectorcraft");
+    strips_source(&src, &[], &[Paint::solid(Color::rgb8(255, 0, 0))], 0.5);
+    let mut s = session();
+    place(&mut s, &src);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    for (visible, printable, which, warns) in [
+        (true, false, "visiblePrintable", false),
+        (true, false, "visible", true),
+        (false, true, "visible", false),
+        (false, true, "all", true),
+        (true, true, "visiblePrintable", true),
+    ] {
+        s.execute("layer.setProps", &json!({"id": layer.0, "visible": visible, "printable": printable})).unwrap();
+        let r = s.execute("file.print", &json!({"format": "postscript", "settings": {"printLayers": which}})).unwrap();
+        let has_note = r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("transparency is flattened"));
+        assert_eq!(has_note, warns, "visible {visible}, printable {printable}, {which}: {}", r["warnings"]);
+    }
+}
+
+#[test]
+fn flattening_regression_brush_regions_unlink_conflicting_swatches() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-brush-swatches");
+    let src = dir.file("stroke.vectorcraft");
+    let red = Color::rgb8(255, 0, 0);
+    let ink = vectorcraft_color::Swatch { name: "Brush ink".into(), paint: Paint::solid(red), global: true, spot: true };
+    let mut d = Document::new(100.0, 50.0);
+    d.swatches.push(ink.clone());
+    let art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 20.0)),
+        Appearance::basic(Paint::Solid { color: red, swatch: Some(ink.name.clone()), tint: 1.0 }, Paint::None, 0.0),
+    );
+    let brush = vectorcraft_brush::Brush {
+        name: "Ink stroke".into(),
+        kind: vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush {
+            art,
+            colorization: vectorcraft_brush::Colorization::None,
+            ..Default::default()
+        }),
+    };
+    vectorcraft_brush::store(&mut d, &[brush]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(red), 20.0);
+    appearance.stroke_mut().unwrap().brush = Some("Ink stroke".into());
+    let n = Node::path(d.alloc_id(), shapes::line(craft_geom::Point::new(0.0, 25.0), craft_geom::Point::new(100.0, 25.0)), appearance);
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+    for agrees in [false, true] {
+        let mut s = session();
+        let own = if agrees { ink.clone() } else { vectorcraft_color::Swatch { paint: Paint::solid(Color::rgb8(0, 0, 255)), ..ink.clone() } };
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatches.push(own.clone());
+        let id = place(&mut s, &src);
+        let over = see_through_rect(&mut s, 220.0);
+        s.execute("object.flattenTransparency", &json!({"ids": [id.0, over]})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let mut linked = false;
+        doc.walk(|n| {
+            linked |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Solid { swatch: Some(name), .. } if name == "Brush ink"))
+        });
+        assert_eq!(linked, agrees);
+        assert_eq!(doc.swatch(&ink.name), Some(&own));
+    }
+}
+
+#[test]
+fn flattening_regression_nested_swatches_use_their_own_definitions() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-nested-swatches");
+    let inner = dir.file("inner.vectorcraft");
+    let outer = dir.file("outer.vectorcraft");
+    let red = Color::rgb8(255, 0, 0);
+    let ink = vectorcraft_color::Swatch { name: "Shared name".into(), paint: Paint::solid(red), global: true, spot: true };
+    let mut d = Document::new(100.0, 50.0);
+    d.swatches.push(ink.clone());
+    let art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)),
+        Appearance::basic(Paint::Solid { color: red, swatch: Some(ink.name.clone()), tint: 1.0 }, Paint::None, 0.0),
+    );
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Inner ink".into(), art: Arc::new(art), dynamic: false });
+    let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner ink".into(), xf: Default::default() });
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    write(&inner, &vectorcraft_format::save_file(&d));
+    let mut src = session();
+    place(&mut src, &inner);
+    Arc::make_mut(&mut src.doc_mut().unwrap().doc)
+        .swatches
+        .push(vectorcraft_color::Swatch { paint: Paint::solid(Color::rgb8(0, 0, 255)), ..ink.clone() });
+    save(&mut src, &outer);
+    let mut s = session();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatches.push(ink.clone());
+    let id = place(&mut s, &outer);
+    let over = see_through_rect(&mut s, 240.0);
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0, over]})).unwrap();
+    let mut linked = false;
+    s.doc()
+        .unwrap()
+        .doc
+        .walk(|n| linked |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Solid { swatch: Some(name), .. } if name == "Shared name")));
+    assert!(linked, "the inner file agrees with the destination even though the outer file does not");
+}
+
+#[test]
+fn flattening_regression_documented_raster_and_placement_limits() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-documented-limits");
+    let src = dir.file("solid.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 0);
+    for own_fill in [false, true] {
+        for balance in [0, 100] {
+            let mut s = session();
+            let id = place(&mut s, &src);
+            if own_fill {
+                s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#00ff00"})).unwrap();
+            }
+            let over = see_through_rect(&mut s, 200.0);
+            let r = s
+                .execute(
+                    "object.flattenTransparency",
+                    &json!({"ids": [id.0, over], "balance": balance, "clipComplexRegions": false, "lineArtPpi": 72}),
+                )
+                .unwrap();
+            assert_eq!(r["rasterized"].as_u64().unwrap() > 0, own_fill || balance == 0, "{r}");
+            if balance == 0 {
+                assert_eq!(r["vector"], 0, "balance zero rasterizes solid paths too");
+            } else {
+                assert!(r["vector"].as_u64().unwrap() > 0, "{r}");
+            }
+            assert_eq!(counts(&s.doc().unwrap().doc).2, 0);
+        }
+    }
+}
+
 #[test]
 fn saving_a_document_refreshes_the_open_documents_that_place_it() {
     let dir = Folder::new("placed-refresh");

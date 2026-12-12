@@ -315,8 +315,10 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // What the job loses, then the notes on the options: a reply lists them in that order.
     let (mut warnings, mut setting_notes) = (vec![], bitmap_notes);
+    let mut selected = doc.clone();
+    vectorcraft_pdf::keep_layers(&mut selected.layers, set.print_layers);
     let transparent =
-        tile_images || doc.layers.iter().any(|l| l.shows_transparency()) || placed_art_shows_transparency(doc, &FlattenOptions::default());
+        tile_images || selected.layers.iter().any(|l| l.shows_transparency()) || placed_art_shows_transparency(&selected, &FlattenOptions::default());
     if !bitmap && transparent {
         warnings.push("transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string());
     }

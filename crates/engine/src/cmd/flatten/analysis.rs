@@ -13,9 +13,41 @@ pub(super) struct Scratch {
     pub(super) brushes: Vec<vectorcraft_brush::Brush>,
     /// What counts as transparency in the tiles of a placed document's patterns.
     pub(super) o: FlattenOptions,
+    alpha: ImageAlpha,
+}
+
+/// Images in a scratch document are immutable: baking inserts generated pixels under new keys.
+/// Remember opaque images too, so each image's pixels are classified only once per plan.
+#[derive(Default)]
+struct ImageAlpha {
+    checked: BTreeSet<String>,
+}
+
+impl ImageAlpha {
+    fn extend(&mut self, d: &Document, o: &mut FlattenOptions, mut classify: impl FnMut(&ImageBlob) -> bool) {
+        let Some(keys) = &mut o.no_transparency else { return };
+        for (key, blob) in &d.images {
+            if !self.checked.contains(key) {
+                self.checked.insert(key.clone());
+                if classify(blob) {
+                    keys.insert(key.clone());
+                }
+            }
+        }
+    }
 }
 
 impl Scratch {
+    pub(super) fn new(doc: Document, o: FlattenOptions) -> Self {
+        let mut sc = Self { brushes: vectorcraft_brush::library(&doc), doc, o, alpha: ImageAlpha::default() };
+        sc.refresh_image_alpha();
+        sc
+    }
+
+    pub(super) fn refresh_image_alpha(&mut self) {
+        self.alpha.extend(&self.doc, &mut self.o, see_through);
+    }
+
     /// `n` as plain filled shapes: type outlined, symbol instances and placed documents replaced by
     /// their art, live objects evaluated and strokes outlined (brush strokes as their art), each keeping the
     /// object's transparency.
@@ -77,9 +109,24 @@ impl Scratch {
             for s in self.doc.symbols.iter_mut().filter(|s| s.name.starts_with(&prefix)) {
                 vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(&mut s.art), &mut unlink);
             }
+            // Pattern tiles belong to this file; nested placements check their own definitions.
+            for source in &read.doc.patterns {
+                let name = format!("{prefix}{}", source.name);
+                if let Some(p) = self.doc.patterns.iter_mut().find(|p| p.name == name) {
+                    for a in &mut p.art {
+                        vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(a), &mut unlink);
+                    }
+                }
+            }
+            for b in &mut self.brushes {
+                for a in b.art_mut() {
+                    vectorcraft_doc::swatches::map_node_solid_paints(a, &mut unlink);
+                }
+            }
         }
         // The effects in the art weren't baked with the document.
         g = effects::bake_art(&mut self.doc, &g).unwrap_or(g);
+        self.refresh_image_alpha();
         g = self.plain(&g);
         if let Some(expanded) = self.tiles_expanded(&g) {
             g = self.plain(&expanded);
@@ -591,6 +638,42 @@ pub(super) fn flatten_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_alpha_classifies_accumulated_and_new_pixels_only_once() {
+        let mut d = Document::new(10.0, 10.0);
+        let mut o = FlattenOptions { no_transparency: Some(BTreeSet::from(["existing".into()])), ..Default::default() };
+        let mut alpha = ImageAlpha::default();
+        let mut calls = std::collections::BTreeMap::new();
+        for a in [255, 128, 255, 64, 255, 0] {
+            let key = format!("image-{}", d.images.len());
+            let img = craft_image_codecs::Image::from_raw(
+                1,
+                1,
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U8,
+                vec![d.images.len() as u8, 30, 30, a],
+            )
+            .unwrap();
+            let blob = ImageBlob::png(craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap());
+            d.images.insert(key.clone(), blob);
+            // Repeated placements reuse these resources; later effects add more image keys.
+            for _ in 0..3 {
+                alpha.extend(&d, &mut o, |b| {
+                    *calls.entry(b.content_key()).or_insert(0) += 1;
+                    see_through(b)
+                });
+            }
+            assert_eq!(o.no_transparency.as_ref().unwrap().contains(&key), a < 255);
+        }
+        assert!(o.no_transparency.as_ref().unwrap().contains("existing"));
+        assert!(!calls.is_empty());
+        assert_eq!(calls.len(), d.images.len());
+        assert!(calls.values().all(|n| *n == 1), "reused opaque and translucent pixels must not be decoded again: {calls:?}");
+        // Ordinary flattening has no pixel-alpha requirement.
+        let mut ordinary = FlattenOptions::default();
+        ImageAlpha::default().extend(&d, &mut ordinary, |_| panic!("ordinary flattening must not classify pixels"));
+    }
 
     /// What [`overlapping`] gives, comparing every pair.
     fn every_pair(bounds: &[Option<Rect>]) -> Vec<Vec<usize>> {

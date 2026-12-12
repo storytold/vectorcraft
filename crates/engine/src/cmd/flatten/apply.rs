@@ -114,9 +114,10 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
     // Geometry effects first: what is left on the art are raster effects.
     let baked = effects::bake_document(&tmp).unwrap_or(tmp);
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
-    let o = &*o.with_placed_images(&baked);
-    let mut sc = Scratch { brushes: vectorcraft_brush::library(&baked), doc: baked.clone(), o: o.clone() };
+    let mut sc = Scratch::new(baked.clone(), o.clone());
     let plain: Vec<Node> = art.iter().map(|n| sc.plain(n)).collect();
+    sc.refresh_image_alpha();
+    let o = &sc.o;
     // Each object as its clip groups and clipping layers show it.
     let clipped: Vec<Node> = plain.iter().zip(roots).map(|(n, id)| clipped_by_ancestors(src, *id, n, None)).collect();
     let reaches: Vec<Option<Rect>> = plain.iter().zip(&clipped).map(|(n, c)| reach(n).zip(reach(c)).map(|(a, b)| a.intersect(b))).collect();
@@ -128,7 +129,7 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
         kept: vec![],
         work: vec![],
         transparent: roots.iter().zip(&see_through).filter(|(_, t)| **t).map(|(id, _)| *id).collect(),
-        swatches: sc.doc.swatches.iter().filter(|w| src.swatch(&w.name).is_none()).cloned().collect(),
+        swatches: sc.doc.swatches_iter().filter(|w| src.swatch(&w.name).is_none()).cloned().collect(),
     };
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
@@ -668,6 +669,7 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
         }
     } else if !o.preserve_alpha || !o.anti_alias {
         // The art's coverage: drawn opaque, so only its own edges (and soft effects) are partial.
+        let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
         let cover: Vec<Node> = art
             .iter()
             .map(|n| {
@@ -728,7 +730,23 @@ fn raster_scale(rect: Rect, ppi: f64) -> f64 {
 /// The placed documents and symbol instances of `n`, art of `doc`, whose art shows transparency
 /// replaced by that art, for [`opaque`].
 fn expand_see_through(doc: &Document, n: &mut Node) {
+    if !n.visible {
+        return;
+    }
+    // Outline type before the coverage document restores the host's composite fonts. Each
+    // placement, including a nested one, supplies its own definitions while making its outlines.
+    let read = match &n.kind {
+        NodeKind::PlacedDocument(p) => vectorcraft_doc::placed_document::read_cached(p),
+        _ => None,
+    };
+    let _lent = read.as_ref().map(|e| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&e.doc.composite_fonts));
     let group = match &n.kind {
+        NodeKind::Text(_) => {
+            if let Some(outline) = outlined_text(n) {
+                *n = outline;
+            }
+            return;
+        }
         NodeKind::PlacedDocument(_) => Some(carry(n, vectorcraft_doc::live::expanded_group(n, None))),
         NodeKind::SymbolInstance { .. } => instance_group(doc, n),
         _ => {
@@ -810,7 +828,7 @@ pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
     }
     let mut shown = doc.with_placed_art().into_owned();
     shown.placed_as_groups();
-    let o = o.with_placed_images(&shown);
+    let o = o.with_image_alpha(&shown);
     let mut seen = BTreeSet::new();
     shown.layers.iter().any(|l| o.shows_transparency(&shown, l) || o.draws_see_through_image(l))
         || has_transparent_tile_images(&shown, &o)

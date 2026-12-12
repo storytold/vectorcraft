@@ -166,12 +166,12 @@ impl FlattenOptions {
         !self.keeps_colorize || !solid || blob.is_some_and(|b| b.gray_source().is_none())
     }
 
-    /// These options counting the see-through images that placed documents' art shows, named as
-    /// [`Document::with_placed_art`]'s copy `d` names them, with [`Self::no_transparency`]'s.
-    pub(super) fn with_placed_images(&self, d: &Document) -> Cow<'_, Self> {
+    /// These options counting all see-through images in `d`, including images added while baking
+    /// placed art, with [`Self::no_transparency`]'s existing keys.
+    pub(super) fn with_image_alpha(&self, d: &Document) -> Cow<'_, Self> {
         let Some(keys) = &self.no_transparency else { return Cow::Borrowed(self) };
-        let placed = d.images.iter().filter(|(k, b)| k.starts_with(vectorcraft_doc::placed_document::RESOURCE_PREFIX) && see_through(b));
-        let keys = keys.iter().cloned().chain(placed.map(|(k, _)| k.clone())).collect();
+        let images = d.images.iter().filter(|(_, b)| see_through(b));
+        let keys = keys.iter().cloned().chain(images.map(|(k, _)| k.clone())).collect();
         Cow::Owned(Self { no_transparency: Some(keys), ..self.clone() })
     }
 
