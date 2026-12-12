@@ -25,6 +25,35 @@ fn is_open<D: StackDialog>(app: &VectorcraftApp) -> bool {
     host(app, |h| h.is_open::<D>())
 }
 
+#[test]
+fn a_mismatching_ai_open_asks_which_artwork_to_use_or_cancels() {
+    use vectorcraft_testkit::ai;
+
+    // Two non-overlapping rectangles authored for this test, one in each part of the file.
+    let art = format!("0 0 0 1 k\n{}f\n", ai::rect(8.0, 8.0, 95.0, 92.0));
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Editable artwork", &art));
+    let bytes = ai::ai(data.as_bytes(), "1 0 0 rg 105 8 87 84 re f");
+    let mut app = app();
+    let initial = app.session.documents().len();
+    let id = dialog_id(EDITING_DATA_KIND);
+    let ask = |app: &mut VectorcraftApp| {
+        let result = crate::io::open_document(app, "mismatch.ai", &bytes, None, &json!({})).unwrap();
+        assert_eq!(result["dialog"], EDITING_DATA_KIND);
+        assert_eq!(top_id(app), id);
+        assert_eq!(fields(app, id)["source"], "pdf");
+    };
+
+    ask(&mut app);
+    answer_cancel(&mut app, id);
+    assert_eq!(app.session.documents().len(), initial);
+
+    ask(&mut app);
+    set_field(&app, id, "source", json!("editable")).unwrap();
+    assert!(answer_ok(&mut app, id));
+    let document = &app.session.doc().unwrap().doc;
+    assert!(document.layers.iter().any(|layer| layer.name.as_deref() == Some("Editable artwork")));
+}
+
 /// The id of the open dialog of type `D`.
 fn open_id<D: StackDialog>(app: &VectorcraftApp) -> DialogId {
     host(app, |h| h.get::<D>().map(|d| d.id())).expect("the dialog is open")

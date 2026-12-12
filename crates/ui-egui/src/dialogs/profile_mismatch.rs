@@ -32,6 +32,7 @@ use crate::placing::Taken;
 
 /// The key of the question opening asks (the `dialog` an open answers with).
 pub const OPEN_KIND: &str = "profileMismatchOpen";
+const EDITING_DATA_KIND: &str = "openAiEditingData";
 /// The key of the question pasting asks.
 pub const PASTE_KIND: &str = "profileMismatchPaste";
 /// The command a drag of artwork from another document runs, which asks as a paste does.
@@ -110,6 +111,31 @@ pub(crate) fn open_or_ask_then(
 /// waiting for its Swatch Conflict answer, say), the question waits for it to close too. A panel in
 /// an icon column's flyout does not count ([`VectorcraftApp::dialog_has_keys`]).
 fn ask_or_open(app: &mut VectorcraftApp, mut pending: PendingOpen) -> Result<Value, String> {
+    if pending.file.has_editable_alternative() {
+        if app.pending_profile_open.is_some() || app.dialog_has_keys() {
+            app.queued_profile_opens.push_back(pending);
+            return Ok(json!({ "dialog": EDITING_DATA_KIND, "queued": true }));
+        }
+        if let (Some(dialogs), Some(ctx)) = (app.dialogs(), app.ui_ctx.clone()) {
+            let dialog = HostedParamDialog::new(&ctx, EDITING_DATA_KIND, DialogFields::new(), |fields| {
+                let options =
+                    vec![("pdf".to_string(), Label::from(tl!("Use PDF artwork"))), ("editable".to_string(), Label::from(tl!("Use editable layers")))];
+                let params = vec![
+                    Param::read_only_text(
+                        "note",
+                        tl!("Appearance").to_string(),
+                        tl!("The editable layers look different from the PDF artwork. Choose which version to open.").to_string(),
+                    ),
+                    Param::new("source", tl!("Open from").to_string(), ParamKind::radio(options, Some("pdf".to_string()))),
+                ];
+                ParamDialog::new(EDITING_DATA_KIND, tl!("Open AI File"), params).values(Bind::bound(fields))
+            });
+            app.pending_profile_open = Some(pending);
+            dialogs.with(|h| h.open(dialog));
+            return Ok(json!({ "dialog": EDITING_DATA_KIND }));
+        }
+        pending.file.choose_editable_layers(false);
+    }
     let Some(q) = pending.file.ask() else {
         // The question is gone (or there was none): a file read off the UI thread does the rest of
         // its read there, as an answered one does.
@@ -198,6 +224,28 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
         Some(Some(answer)) => answer_open(app, answer),
         Some(None) => cancel_open(app),
         None => {}
+    }
+    let id = dialog_id(EDITING_DATA_KIND);
+    let answered = app.dialogs().and_then(|d| {
+        d.with(|h| {
+            if h.get_dyn(id).is_some() {
+                return None;
+            }
+            h.take_by_id::<HostedParamDialog>(id)
+        })
+    });
+    if let Some(result) = answered
+        && app.pending_profile_open.as_ref().is_some_and(|pending| pending.file.has_editable_alternative())
+        && let Some(mut pending) = app.pending_profile_open.take()
+        && let Some(result) = result.ok()
+    {
+        pending.file.choose_editable_layers(result.fields.text("source") == Some("editable"));
+        pending.scope = pending.scope.clone().within_current();
+        let scope = pending.scope.clone();
+        let name = pending.file.name();
+        if let Err(e) = scope.run(|| ask_or_open(app, pending)) {
+            crate::io::report_open_error(app, &name, &e);
+        }
     }
     pump_paste(app);
     if !app.dialog_has_keys() {

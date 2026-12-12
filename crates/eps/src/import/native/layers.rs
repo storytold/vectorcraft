@@ -145,6 +145,20 @@ pub fn layered_ai_from(
     unit: f64,
     names: ai::NameEncoding,
 ) -> (Document, Vec<String>, bool) {
+    let (doc, warnings, read, _) = layered_ai_with_mismatch(layers, visible, warnings, outlined, trust, unit, names);
+    (doc, warnings, read)
+}
+
+/// Like [`layered_ai_from`], also reports whether a visual mismatch forced the PDF fallback.
+pub fn layered_ai_with_mismatch(
+    layers: AiLayers,
+    visible: Document,
+    warnings: Vec<String>,
+    outlined: bool,
+    trust: bool,
+    unit: f64,
+    names: ai::NameEncoding,
+) -> (Document, Vec<String>, bool, bool) {
     let unread = |mut all: Vec<String>, why: &str| {
         all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): they come from its PDF part"));
         all
@@ -152,7 +166,7 @@ pub fn layered_ai_from(
     let AiLayers { data, structure, alone, mut text, page_widths, bounding_source } = layers;
     let data = match data {
         Ok(data) => data,
-        Err(why) => return (visible, unread(warnings, &why), false),
+        Err(why) => return (visible, unread(warnings, &why), false, false),
     };
     if !has_layers(&data) {
         let (mut visible, mut warnings) = (visible, warnings);
@@ -168,7 +182,7 @@ pub fn layered_ai_from(
         use_symbols(&data, &mut visible, own_palette, Some((unit, boards.as_slice())), &mut warnings, &mut read);
         use_variables(&data, &mut visible, &mut warnings, &mut read);
         add_notes(&mut warnings, read.notes());
-        return (visible, warnings, false);
+        return (visible, warnings, false, false);
     }
     // The PDF part, its pages placed and named as the editing data's artboards are, when the
     // layers can't be used (`why`).
@@ -193,7 +207,7 @@ pub fn layered_ai_from(
         use_symbols(&data, &mut visible, own_palette, Some((unit, boards.as_slice())), &mut all, &mut read);
         use_variables(&data, &mut visible, &mut all, &mut read);
         add_notes(&mut all, read.notes());
-        (visible, all, false)
+        (visible, all, false, false)
     };
     // The layers read, with the widths the PDF part gives the characters of its fonts.
     let read = || {
@@ -224,10 +238,11 @@ pub fn layered_ai_from(
         uncropped.artboards[0].rect = source;
         Some((uncropped, page.rect + (board.rect.origin() - source.origin())))
     });
+    let mut visual_mismatch = false;
     let built = structure.and_then(|structure| {
         count = structure.warped_type.envelope_count();
         let page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
-        build_weighing(*structure, &data, Some(page), Page::Artboard, outlined, trust, unit, &mut free, &mut text)
+        build_weighing(*structure, &data, Some(page), Page::Artboard, outlined, trust, unit, &mut free, &mut text, &mut visual_mismatch)
     });
     // Layers that waited on the page only for their envelopes of type open alone, as they would
     // have without them, unless one opened live with the layers drawing as the page. Alone, each
@@ -247,7 +262,7 @@ pub fn layered_ai_from(
         })
     {
         done.setup.bleed = visible.setup.bleed;
-        return (done, notes, true);
+        return (done, notes, true, false);
     }
     match built {
         Ok((mut done, notes)) => {
@@ -259,9 +274,12 @@ pub fn layered_ai_from(
             }
             let mut all = warnings;
             all.extend(notes.into_iter().filter(|n| !all.contains(n)).collect::<Vec<_>>());
-            (done, all, true)
+            (done, all, true, false)
         }
-        Err(why) => from_pdf_part(visible, warnings, &why, layers_read),
+        Err(why) => {
+            let (doc, notes, read, _) = from_pdf_part(visible, warnings, &why, layers_read);
+            (doc, notes, read, visual_mismatch)
+        }
     }
 }
 
