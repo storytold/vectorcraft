@@ -196,6 +196,16 @@ mod tests {
         assert_ne!(turned.image(96).expect("a strip").pixels, named("gridLinesAngle").pixels, "the strip turns with the angle's sign");
     }
 
+    /// Angles a full turn apart share a strip, an angle that rounds up to a full turn is drawn at 0°, and so is one that
+    /// is not a number.
+    #[test]
+    fn equal_angles_share_a_strip() {
+        assert_eq!(Pattern::of_shape("line", 405.0), Pattern::of_shape("line", 45.0));
+        for angle in [359.7, f64::NAN, f64::INFINITY] {
+            assert_eq!(Pattern::of_shape("line", angle), Pattern::of_shape("line", 0.0), "{angle}");
+        }
+    }
+
     /// A style or shape the effect does not know, as a newer file may store, has no strip.
     #[test]
     fn unknown_choices_have_no_strip() {
@@ -247,22 +257,25 @@ mod tests {
             }
             let undo = panel.app().session.doc().unwrap().history.undo.len();
             let doc = panel.app().session.doc().unwrap().doc.clone();
-            panel.click_role("Style", craft::ui::contract::Role::COMBO_BOX);
-            panel.frame();
-            let shown = strips_shown(&mut panel);
-            for choice in ["Custom", "Grid Dots", "Grid Dots Angle"] {
-                let at = panel.rect_role(choice, craft::ui::contract::Role::LIST_BOX_OPTION);
-                assert!(shown.iter().any(|r| at.contains_rect(*r)), "{command}: {choice} shows its strip: {shown:?}");
+            for (field, choices) in [("Style", ["Custom", "Grid Dots Angle"]), ("Shape", ["Circle", "Line"])] {
+                panel.click_role(field, craft::ui::contract::Role::COMBO_BOX);
+                // The store makes a limited number of pictures in one frame; the next ones make the rest.
+                panel.frame();
+                panel.frame();
+                let shown = strips_shown(&mut panel);
+                for choice in choices {
+                    let at = panel.rect_role(choice, craft::ui::contract::Role::LIST_BOX_OPTION);
+                    assert!(shown.iter().any(|r| at.contains_rect(*r)), "{command}: {choice} shows its strip: {shown:?}");
+                }
+                let drawn = DRAWN.get();
+                assert_eq!(strips_shown(&mut panel), shown, "{command}: the strips of {field} stay");
+                assert_eq!(DRAWN.get(), drawn, "{command}: a later frame draws no strip of {field} again");
+                panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+                panel.frame();
             }
-            // The store makes a limited number of pictures in one frame; the next one makes the rest.
-            panel.frame();
-            let shown = strips_shown(&mut panel);
-            let drawn = DRAWN.get();
-            assert_eq!(strips_shown(&mut panel), shown, "{command}: the strips stay");
-            assert_eq!(DRAWN.get(), drawn, "{command}: a later frame draws no strip again");
             let app = panel.app();
             let st = app.session.doc().unwrap();
-            assert_eq!((&st.doc, st.history.undo.len()), (&doc, undo), "{command}: the list changes nothing");
+            assert_eq!((&st.doc, st.history.undo.len()), (&doc, undo), "{command}: the lists change nothing");
         }
     }
 }
