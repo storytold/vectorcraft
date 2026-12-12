@@ -81,7 +81,7 @@ log = { workspace = true }
 brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
 # The digest of a document file's bytes as a save streams them (`src/io/save.rs`), the same SHA-256
 # the file watcher takes. Already in Cargo.lock.
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 
 # Floating panels open in OS windows of their own on the desktop; on the web they stay in the page.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
