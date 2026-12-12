@@ -7660,7 +7660,8 @@ visible again. In remote mode, `effect.dialog {effect, index, item}` opens an ap
 value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within an
 identical object effect list or within a shared fill or stroke. Copies and moves between lists require equal appearances.
 
-Effect dialogs use the targeted object, group, or layer shown in Appearance. The Transform dialog previews valid
+Effect dialogs use the targeted object, group, or layer shown in Appearance. Dialogs with Map Art require a
+selected object to supply surfaces. The Transform dialog previews valid
 numbers as they are typed, including Copies, distances with units, and rotation. With Preview off, changes apply
 on OK. Cancel restores the original artwork.
 

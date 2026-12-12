@@ -193,6 +193,7 @@ pub(crate) fn shown_state_with(
                 app.session.active().is_some_and(|d| !d.selection.is_empty())
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
+        && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
     // Keep conversion labels in the catalog while leaving unavailable rows out of the Type menu.
     let hide_disabled = hidden_when_disabled(id) || matches!(id, "type.convertToAreaType" | "type.convertToPointType");
@@ -404,7 +405,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         crate::panels::concept_vector::OPEN => crate::panels::concept_vector::eligible(app).is_ok(),
         crate::panels::concept_vector::GENERATE => crate::panels::concept_vector::eligible(app).is_ok(),
         crate::panels::concept_vector::CANCEL => app.concept_runs.busy(),
-        "effect.applyLast" | "effect.last" => app.last_effect.is_some() && has_subject(app),
+        "effect.applyLast" => app.last_effect.is_some() && has_subject(app),
+        "effect.last" => app.last_effect.as_ref().is_some_and(|(effect, _)| has_subject(app) && crate::dialogs::effect::can_open(app, effect)),
         "pathfinder.repeat" => app.last_pathfinder.as_ref().is_some_and(|op| {
             let min = crate::panels::pathfinder::minimum_operands(op);
             crate::panels::pathfinder::operands(app) >= min
