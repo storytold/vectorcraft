@@ -1264,6 +1264,48 @@ fn review_8655_scissors_marker_matches_the_fresh_split_geometry() {
     }
 }
 
+/// Two lines end at one point. Just inside one of them, the snap to the shared end stays, with
+/// either line selected: the cursor, the marker and the press agree that the end cannot be cut,
+/// and no short piece is cut off.
+#[test]
+fn scissors_cursor_marker_and_press_agree_at_a_shared_end_after_selection_changes() {
+    let (mut d, _) = doc_with_rect();
+    let above = d.alloc_id();
+    let below = d.alloc_id();
+    for (index, id, y) in [(1, above, 250.0), (2, below, 350.0)] {
+        d.insert(
+            Some(d.layers[0].id),
+            index,
+            vectorcraft_doc::Node::path(
+                id,
+                craft_geom::shapes::line(Point::new(150.0, y), Point::new(150.0, 300.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            ),
+        )
+        .unwrap();
+    }
+    let mut below_selected = Selection::default();
+    below_selected.set([below]);
+    let mut above_selected = Selection::default();
+    above_selected.set([above]);
+    let paint = paint();
+    let before = cx(&d, &below_selected, &paint);
+    let after = cx(&d, &above_selected, &paint);
+    let raw = Point::new(150.0, 300.8);
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&before, &PointerEvent::new(PointerKind::Move, raw.x, raw.y));
+    assert!(tool.current_scissors_hover(&after).is_some(), "the hover stays current across the selection change");
+    for (context, selected) in [(&before, below), (&after, above)] {
+        assert_eq!(tool.cursor(context, raw, Mods::default()), Cursor::ScissorsNotAllowed, "{selected:?} selected");
+        assert!(review_8655_markers(&tool, context).is_empty(), "{selected:?} selected");
+    }
+    let actions = tool.pointer(&after, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
+    let [Action::Exec(command, args)] = &actions[..] else { panic!("the press still reports the end: {actions:?}") };
+    assert_eq!(command, "path.split");
+    assert!(args.get("anchor").is_some() && args.get("segment").is_none(), "the press targets the end, not a segment: {args}");
+    assert_eq!(scissors_cut_at(&d, NodeId(args["id"].as_u64().unwrap()), &actions), Point::new(150.0, 300.0));
+}
+
 #[test]
 fn review_8655_scissors_selection_change_cannot_reuse_the_wrong_marker() {
     let (mut d, rectangle) = doc_with_rect();
