@@ -608,7 +608,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             let current = Insertion::of(app);
             let insertion = insertion.or_now(current.as_ref(), app, false);
             insertion.clone().set(app);
-            let r = app.session.place_read(*read).map(|r| warnings(&r)).map_err(|e| e.to_string());
+            let r = app.session.place_read(*read).map(|r| Some(Placed::of(app, &r))).map_err(|e| e.to_string());
             if let Some(current) = current {
                 current.restore_changed(&insertion, app);
             }
@@ -619,7 +619,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             .place_queue_read(read)
             .map(|r| {
                 crate::place::show_thumbnails(app, &r, asks);
-                vec![]
+                None
             })
             .map_err(|e| e.to_string()),
         Ok(Read::Paste(paste)) => return finish_paste(app, *paste),
@@ -636,17 +636,70 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
         Err(e) if p.dropped => app.status(format!("Couldn't place {name}: {e}")),
         Err(e) => app.status(e),
         // What didn't come in (a referenced drawing that went missing after its preview).
-        Ok(warnings) => report_warnings(app, warnings),
+        Ok(Some(placed)) => placed.report(app),
+        Ok(None) => {}
     }
 }
 
-/// Show the `warnings` of a place in the status bar: the first, with how many there are, and all
-/// of them in the status bar's hover ([`crate::io::show_with_notes`]). A place without warnings
-/// shows nothing.
-pub(crate) fn report_warnings(app: &mut VectorcraftApp, warnings: Vec<String>) {
-    let Some(first) = warnings.first() else { return };
-    let status = crate::i18n::msg_n(warnings.len() as u64, "Placed with {n} note: {first}", "Placed with {n} notes: {first}", &[("first", first)]);
-    crate::io::show_with_notes(app, status, warnings);
+/// What the status bar says about a place: its warnings, and whether the art went into an editable
+/// clip group.
+pub(crate) struct Placed {
+    /// The `warnings` of the `file.place` reply.
+    warnings: Vec<String>,
+    /// The art is an editable clip group ([`in_clip_group`]).
+    clip_group: bool,
+}
+
+impl Placed {
+    /// The status of `file.place` reply `r`, read right after the place.
+    pub(crate) fn of(app: &VectorcraftApp, r: &Value) -> Self {
+        Placed { warnings: warnings(r), clip_group: in_clip_group(app, r) }
+    }
+
+    /// Show it in the status bar: the first warning, with how many there are, and all of them in the
+    /// status bar's hover ([`crate::io::show_with_notes`]). Art placed in a clip group also says how
+    /// to edit its contents or release it. A place without warnings outside a clip group shows nothing.
+    pub(crate) fn report(self, app: &mut VectorcraftApp) {
+        let Placed { warnings, clip_group } = self;
+        let Some(first) = warnings.first() else {
+            if clip_group {
+                app.status(PLACED_CLIP_GROUP);
+            }
+            return;
+        };
+        let (one, other) = if clip_group {
+            (
+                "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} note: {first}",
+                "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} notes: {first}",
+            )
+        } else {
+            ("Placed with {n} note: {first}", "Placed with {n} notes: {first}")
+        };
+        let status = crate::i18n::msg_n(warnings.len() as u64, one, other, &[("first", first)]);
+        crate::io::show_with_notes(app, status, warnings);
+    }
+}
+
+/// The status after a place puts vector art in a clip group: a single click selects the whole
+/// group, so it says how to reach the art inside.
+pub(crate) const PLACED_CLIP_GROUP: &str = "Placed in a clip group: double-click it to edit its contents, or use Object › Clipping Mask › Release";
+
+/// Does `file.place` reply `r` name an editable clip group in the active document: vector art from
+/// a PDF, `.ai`, EPS or VectorCraft file placed without a link? An image clipped by its file's
+/// clipping path (the reply names its `image`), a group without a clipping path (SVG), a linked file
+/// and template art (on a locked layer) are not.
+pub(crate) fn in_clip_group(app: &VectorcraftApp, r: &Value) -> bool {
+    if r.get("image").is_some() {
+        return false;
+    }
+    let Some(id) = r["ids"].as_array().and_then(|ids| ids.first()).and_then(Value::as_u64).map(vectorcraft_doc::NodeId) else { return false };
+    app.session.active().is_some_and(|st| editable_clip_group(&st.doc, id))
+}
+
+/// Is object `id` of `doc` a clip group the user can edit ([`vectorcraft_doc::Document::is_editable`]):
+/// visible and unlocked, its layer and groups too, and not on a locked artboard?
+pub(crate) fn editable_clip_group(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> bool {
+    doc.node(id).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Group { clip: true, .. })) && doc.is_editable(id)
 }
 
 /// The `warnings` of a `file.place` result.
