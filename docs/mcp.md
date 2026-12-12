@@ -9579,10 +9579,14 @@ them, #3089); `fill` (on) expands gradient fills: with `gradient: "objects"` (th
 no seams show; concentric ellipses for a radial one, largest first; just the bands when stops are translucent), with
 `gradient: "mesh"` into a gradient mesh that paints the gradient (columns or rings where its colour changes, sharp at
 coincident stops), each inside a clip group shaped like the object. A freeform gradient becomes a mesh shaped like the
-object either way. Expanded colours keep the colour model their stops share. Expand mixes a freeform gradient's point
-colors in the model they share to color the mesh points; it mixes C, M, Y and K as inks. When the models differ, the
-colors mix in display RGB and are stored in the working RGB space. A CMYK document mixes them through its own assigned
-profiles (the working spaces where none is assigned) and stores them as CMYK through those profiles. `fill` also
+object either way. Expanded colors keep the color model their stops share, except in a CMYK document, which the
+canvas draws as ink planes: there a linear, radial, conic or diamond gradient whose expanded stops (including
+generated midpoint colors) are not all CMYK or all gray, or that a method other than Classic mixes, has its curve
+expanded into stops and separated into C, M, Y and K through the document's own profiles (the working spaces where
+none is assigned). Expand stores the mixes of those inks as CMYK, as the canvas mixes them. Freeform points
+that share CMYK, Gray, RGB or Lab mix in that model to color the mesh points, in either document mode. When the models differ, an RGB document mixes the
+colors in display RGB and stores them in the working RGB space, and a CMYK document separates each point into
+C, M, Y and K through its own profiles and mixes the inks. `fill` also
 expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like
 the object that isolates their blending, with the fill's opacity, blend mode and effects; the object's other fills
