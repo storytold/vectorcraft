@@ -66,10 +66,12 @@ enum Mode {
     OnPath,
 }
 
-/// A coalesced typing session: the runs at its start and the runs now.
+/// A coalesced typing session: its starting text and formatting and its latest semantic state.
 struct Typing {
     base: Vec<TextRun>,
     cur: Vec<TextRun>,
+    base_paras: Vec<vectorcraft_doc::ParaStyle>,
+    base_ruby: Vec<vectorcraft_doc::RubySpan>,
     /// Paragraph attributes and ruby after the latest edit, including an unapplied preview.
     paras: Vec<vectorcraft_doc::ParaStyle>,
     ruby: Vec<vectorcraft_doc::RubySpan>,
@@ -82,9 +84,7 @@ struct Typing {
     clear: Vec<NodeId>,
     /// The bytes at the end of the text that no edit of the session touched.
     tail: usize,
-    /// Copied type was pasted: the preview then gives the paragraph attributes and the ruby too,
-    /// and its span ends no earlier than the edits did (pasted text that repeats the text it
-    /// replaced may be styled differently).
+    /// Styled type was inserted, so canceling an IME composition must retain its formatting.
     pasted: bool,
 }
 
@@ -94,6 +94,8 @@ impl Typing {
         Self {
             base: t.runs.clone(),
             cur: t.runs.clone(),
+            base_paras: t.paragraph_styles(),
+            base_ruby: t.ruby.clone(),
             paras: t.paragraph_styles(),
             ruby: t.ruby.clone(),
             lo: usize::MAX,
@@ -129,7 +131,7 @@ impl Typing {
         let base: String = self.base.iter().map(|r| r.text.as_str()).collect();
         let cur: String = self.cur.iter().map(|r| r.text.as_str()).collect();
         let (p, s) = common_affixes(&base, &cur, self.lo);
-        let s = if self.pasted { s.min(self.tail) } else { s };
+        let s = s.min(self.tail);
         let (from, to) = (base.len() - s, cur.len() - s);
         let runs = edit::slice_runs(&self.cur, p, to);
         let runs = if runs.is_empty() { json!([]) } else { serde_json::to_value(&runs).unwrap_or(json!([])) };
@@ -137,10 +139,8 @@ impl Typing {
         if !self.clear.is_empty() {
             params["clear"] = json!(self.clear.iter().map(|f| f.0).collect::<Vec<_>>());
         }
-        if self.pasted {
-            params["paras"] = json!(after.paragraphs_in(p, to).map(|i| after.para_at(i)).collect::<Vec<_>>());
-            params["ruby"] = json!(after.ruby);
-        }
+        params["paras"] = json!(after.paragraphs_in(p, to).map(|i| after.para_at(i)).collect::<Vec<_>>());
+        params["ruby"] = json!(after.ruby);
         (params, (base, from), (cur, to))
     }
 }

@@ -882,7 +882,28 @@ fn try_end_typing(app: &mut VectorcraftApp) -> Result<(), String> {
 
 /// Copy the Type tool's selected text (with `cut`, for a Cut, whose caller then deletes it).
 pub(crate) fn text_copy(app: &mut VectorcraftApp, cut: bool) -> bool {
-    let Some((id, a, b)) = text_editing(app) else { return false };
+    // Validate deferred typing before settling: other commands cancel a failed preview, but
+    // Copy and Cut must leave it pending rather than read stale text or formatting.
+    if app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
+        && let Some((cmd, p)) =
+            app.session.active().and_then(|st| st.interaction.as_ref().filter(|it| Arc::ptr_eq(&it.doc, &st.doc)).and_then(|it| it.preview.clone()))
+    {
+        match app.session.preview(&cmd, &p) {
+            Ok(v) => {
+                if let Some(warning) = v.get("warning").and_then(Value::as_str) {
+                    app.status(warning);
+                }
+            }
+            Err(e) => {
+                if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
+                    it.preview = Some((cmd, p));
+                }
+                app.status(e.to_string());
+                return false;
+            }
+        }
+    }
+    let Ok(Some((id, a, b))) = text_editing_kept(app) else { return false };
     let story = text_story(app);
     // An empty selection has nothing to copy, unless the story's text is in the other frames.
     if a == b && (story.is_none() || app.session.active().is_none_or(|st| st.doc.story_text(id).is_empty())) {

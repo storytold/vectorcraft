@@ -331,8 +331,12 @@ impl Tool for TypeTool {
         self.clicks = (None, 0);
         let mut out = self.replace(cx, &text, None);
         if text.is_empty() {
-            // Cancelled before anything else was typed: no empty undo step.
-            if self.typing.as_ref().is_some_and(|ty| ty.cur == ty.base && !ty.pasted) {
+            // An empty composition must keep earlier text, formatting, and story edits.
+            if self
+                .typing
+                .as_ref()
+                .is_some_and(|ty| ty.cur == ty.base && ty.paras == ty.base_paras && ty.ruby == ty.base_ruby && !ty.pasted && ty.clear.is_empty())
+            {
                 self.typing = None;
                 out.push(Action::Cancel);
             }

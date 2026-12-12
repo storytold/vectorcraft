@@ -954,3 +954,19 @@ fn fragment_scaling_keeps_large_intermediate_distances() {
         assert_eq!(t.fragment_to_document(f.clone()), f);
     }
 }
+
+#[test]
+fn fragment_append_ignores_invalid_ruby_ranges() {
+    let style = CharStyle::default();
+    let first_reading = RubySpan::new(0, "漢".len(), "かん");
+    let next_reading = RubySpan::new(0, "字".len(), "じ");
+    let mut first = TypeFragment { runs: vec![TextRun::new("漢", style.clone())], ruby: vec![first_reading.clone()], ..Default::default() };
+    let next = TypeFragment {
+        runs: vec![TextRun::new("字", style)],
+        ruby: vec![next_reading.clone(), RubySpan::new(usize::MAX, 0, "invalid"), RubySpan::new(0, "字".len() + 1, "outside")],
+        ..Default::default()
+    };
+    first.append(next);
+    assert_eq!(first.text(), "漢字");
+    assert_eq!(first.ruby, [first_reading, RubySpan { start: "漢".len(), end: "漢字".len(), ..next_reading }]);
+}

@@ -4297,3 +4297,45 @@ fn deferred_same_text_paste_keeps_paragraphs_and_ruby() {
         assert_eq!(obj(&s, id), original);
     }
 }
+
+#[test]
+fn ordinary_same_text_edit_updates_paragraphs() {
+    for realtime in [false, true] {
+        let mut s = session();
+        let id = text(&mut s, "a\nb");
+        s.execute("text.setFormat", &json!({"id": id.0, "start": 0, "end": 1, "leftIndent": 10})).unwrap();
+        s.execute("text.setFormat", &json!({"id": id.0, "start": 2, "end": 3, "leftIndent": 20})).unwrap();
+        let before = obj(&s, id);
+        assert_ne!(before.para_at(0), before.para_at(1));
+        s.prefs.real_time_drawing = realtime;
+        let view = ViewInfo::default();
+        s.select_tool("type", view).unwrap();
+        s.set_tool_option("textSelection", &json!({"id": id.0, "start": 1, "end": 2}));
+        s.tool_text("\n", view).unwrap();
+        s.keep_typing().unwrap();
+        let after = obj(&s, id);
+        assert_eq!(after.plain_text(), before.plain_text());
+        assert_eq!(after.para_at(0), after.para_at(1));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(obj(&s, id), before);
+    }
+}
+
+#[test]
+fn failed_deferred_typing_is_canceled_when_settled() {
+    let mut s = session();
+    let id = text(&mut s, "Original");
+    let before = obj(&s, id);
+    s.prefs.real_time_drawing = false;
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": before.plain_text().len()}));
+    s.tool_text("Pending", view).unwrap();
+    s.active_mut().unwrap().interaction.as_mut().unwrap().preview.as_mut().unwrap().1["ruby"] = json!("invalid");
+    s.keep_typing().unwrap();
+    assert_eq!(obj(&s, id), before);
+    assert!(!s.in_interaction());
+    assert_ne!(s.tool_options().get("typing").and_then(Value::as_bool), Some(true));
+    s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": before.plain_text().len(), "insert": "Later"})).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "Later");
+}

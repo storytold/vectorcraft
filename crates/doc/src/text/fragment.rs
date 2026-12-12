@@ -22,7 +22,7 @@ impl TypeFragment {
 
     /// Add `next`, the range copied from the next frame of the same threaded story. When the text
     /// so far does not end its paragraph, that paragraph goes on in `next`'s first one and keeps
-    /// its own attributes.
+    /// its own attributes. Invalid ruby ranges in `next` are dropped.
     pub fn append(&mut self, next: Self) {
         let len: usize = self.runs.iter().map(|r| r.text.len()).sum();
         let starts_paragraph = self.runs.iter().rev().find(|r| !r.text.is_empty()).is_none_or(|r| r.text.ends_with('\n'));
@@ -32,7 +32,12 @@ impl TypeFragment {
         } else {
             self.paras.extend(next.paras.into_iter().skip(1));
         }
-        self.ruby.extend(next.ruby.into_iter().map(|r| RubySpan { start: r.start + len, end: r.end + len, ..r }));
+        let next_len: usize = next.runs.iter().map(|r| r.text.len()).sum();
+        self.ruby.extend(next.ruby.into_iter().filter(|r| r.start < r.end && r.end <= next_len).map(|r| RubySpan {
+            start: r.start + len,
+            end: r.end + len,
+            ..r
+        }));
         self.runs.extend(next.runs);
     }
 

@@ -15622,8 +15622,10 @@ and spacing are copied as the document shows them, so text copied from a type ob
 stored size into an unscaled one. Pasted into type being edited, each paragraph keeps its own attributes unless it
 joins text of the paragraph it is pasted into: that paragraph's attributes then apply to the first pasted paragraph
 when text stands before the caret, and to the last when text stands after it. A final pasted paragraph break leaves the
-following paragraph with the destination's attributes. On the canvas, Paste makes point type. Paste Without Formatting,
-and a paste after something else was copied, take the surrounding text's formatting.
+following paragraph with the destination's attributes. Reflow of threaded text carries ruby with its base characters,
+keeping each base together across frame boundaries. Converting a frame recovers only text beyond its rendered boundary;
+ruby spanning that cut is omitted. On the canvas, Paste makes point type. Paste Without Formatting, and a
+paste after something else was copied, take the surrounding text's formatting.
 
 `text.editRange` takes the same: `paras`, one saved paragraph style object for each paragraph the new text is in, and
 `ruby`, the object's whole ruby after the edit. Without them, the paragraphs and ruby of the object follow the edit.

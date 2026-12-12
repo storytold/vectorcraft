@@ -2244,3 +2244,14 @@ fn replace_text_normalizes_offsets_before_moving_ruby() {
         assert_eq!(&t.plain_text()[ruby.start..ruby.end], "漢");
     }
 }
+
+#[test]
+fn copied_ruby_ignores_invalid_and_partial_base_ranges() {
+    let mut t = TextObject::point(Point::ZERO, "abcd", CharStyle::default());
+    let valid = vectorcraft_doc::RubySpan::new(1, 3, "reading");
+    t.ruby = vec![valid.clone(), vectorcraft_doc::RubySpan::new(0, 2, "partial"), vectorcraft_doc::RubySpan::new(usize::MAX, 0, "invalid")];
+    let fragment = crate::edit::copy_range(&t, 1, 3);
+    assert_eq!(fragment.text(), "bc");
+    assert_eq!(fragment.ruby, [vectorcraft_doc::RubySpan { start: 0, end: 2, ..valid }]);
+    assert!(crate::edit::copy_range(&t, 2, 2).ruby.is_empty());
+}

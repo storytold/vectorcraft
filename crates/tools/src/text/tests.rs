@@ -2414,3 +2414,84 @@ fn insert_font_does_not_survive_rejected_or_malformed_input() {
         assert_eq!(text.runs, [TextRun::new("!abc", own)]);
     }
 }
+
+#[test]
+fn ordinary_same_text_replacement_replays_paragraphs_and_ruby() {
+    let (mut d, id, mut tool) = editing("a\nb");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.set_paragraph_styles(vec![
+        vectorcraft_doc::ParaStyle { left_indent: 10.0, ..Default::default() },
+        vectorcraft_doc::ParaStyle { left_indent: 20.0, ..Default::default() },
+    ]);
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 1, "aye")];
+    let ruby = t.ruby.clone();
+    let (sel, p) = (Selection::default(), paint());
+    tool.anchor = 1;
+    tool.caret = 2;
+    let actions = tool.replace(&cx(&d, &sel, &p), "\n", None);
+    let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
+    assert!(params["end"].as_u64().unwrap() > params["start"].as_u64().unwrap(), "the repeated newline remains in the edit");
+    let paras: Vec<vectorcraft_doc::ParaStyle> = serde_json::from_value(params["paras"].clone()).unwrap();
+    assert_eq!(paras, tool.current(&cx(&d, &sel, &p)).unwrap().paragraph_styles());
+    assert_eq!(paras[0], paras[1]);
+    assert_eq!(serde_json::from_value::<Vec<vectorcraft_doc::RubySpan>>(params["ruby"].clone()).unwrap(), ruby);
+}
+
+#[test]
+fn canceling_composition_keeps_prior_same_text_paragraph_edit() {
+    let (mut d, id, mut tool) = editing("a\nb");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.set_paragraph_styles(vec![vectorcraft_doc::ParaStyle::default(), vectorcraft_doc::ParaStyle { left_indent: 20.0, ..Default::default() }]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    tool.anchor = 1;
+    tool.caret = 2;
+    tool.replace(&c, "\n", None);
+    tool.ime_preedit(&c, "x", None);
+    let actions = tool.ime_preedit(&c, "", None);
+    assert!(!actions.contains(&Action::Cancel));
+    assert_eq!(tool.current(&c).unwrap().para_at(1), tool.current(&c).unwrap().para_at(0));
+}
+
+#[test]
+fn canceling_composition_keeps_story_deletions() {
+    let (mut d, id, mut tool) = editing("abc");
+    let frame = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)) };
+    let NodeKind::Text(first) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    first.kind = frame.clone();
+    let other = d.alloc_id();
+    let mut second = TextObject::point(Point::ZERO, "def", CharStyle::default());
+    second.kind = frame;
+    d.insert(Some(d.layers[0].id), 1, Node::new(other, NodeKind::Text(Box::new(second)))).unwrap();
+    d.text_threads = vec![vec![id, other]];
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    tool.set_option("selectAll", &json!({"story": [id.0, other.0]}));
+    tool.replace(&c, "abc", None);
+    tool.ime_preedit(&c, "x", None);
+    let actions = tool.ime_preedit(&c, "", None);
+    assert!(!actions.contains(&Action::Cancel));
+    let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
+    assert_eq!(params["clear"], json!([other.0]));
+}
+
+#[test]
+fn canceling_composition_keeps_prior_same_text_ruby_edit() {
+    let (mut d, id, mut tool) = editing("ab");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 1, "aye")];
+    let runs = t.runs.clone();
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    tool.anchor = 0;
+    tool.caret = 1;
+    tool.replace(&c, "", None);
+    tool.replace(&c, "a", None);
+    assert_eq!(tool.current(&c).unwrap().runs, runs);
+    assert!(tool.current(&c).unwrap().ruby.is_empty());
+    tool.ime_preedit(&c, "x", None);
+    let actions = tool.ime_preedit(&c, "", None);
+    assert!(!actions.contains(&Action::Cancel));
+    assert_eq!(tool.current(&c).unwrap().runs, runs);
+    assert!(tool.current(&c).unwrap().ruby.is_empty());
+}

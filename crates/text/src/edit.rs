@@ -250,7 +250,12 @@ pub fn copy_range(t: &TextObject, start: usize, end: usize) -> TypeFragment {
     TypeFragment {
         runs: slice_runs(&t.runs, a, b),
         paras: t.paragraphs_in(a, b).map(|i| t.para_at(i).clone()).collect(),
-        ruby: t.ruby.iter().filter(|r| a <= r.start && r.end <= b).map(|r| RubySpan { start: r.start - a, end: r.end - a, ..r.clone() }).collect(),
+        ruby: t
+            .ruby
+            .iter()
+            .filter(|r| a <= r.start && r.start < r.end && r.end <= b)
+            .map(|r| RubySpan { start: r.start - a, end: r.end - a, ..r.clone() })
+            .collect(),
     }
 }
 
