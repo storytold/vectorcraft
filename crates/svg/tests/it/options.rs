@@ -109,3 +109,39 @@ fn cmyk_tiffs_are_written_as_png() {
     let linked = export_full(&d, &ExportOptions { images: ImageMode::Link, ..Default::default() }, None);
     assert!(linked.linked[0].name.ends_with(".png"), "{}", linked.linked[0].name);
 }
+
+/// Internal CSS also writes each `fill` as a presentation attribute, which the style rules
+/// override: a reader that skips `<style>` leaves an unfilled shape unpainted and paints a filled
+/// one in its colour, not in the initial black fill, and a reader of the style sheet draws what
+/// presentation attributes draw (#10564).
+#[test]
+fn internal_css_fills_read_without_the_style_sheet() {
+    use craft_svg::tree::draw::resvg;
+    use vectorcraft_doc::{FillLayer, StrokeLayer};
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let outline =
+        Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), 4.0))], ..Default::default() };
+    let red = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(255, 0, 0))))], ..Default::default() };
+    for (r, a) in [(Rect::new(10.0, 10.0, 60.0, 60.0), outline), (Rect::new(70.0, 70.0, 90.0, 90.0), red)] {
+        let n = Node::path(d.alloc_id(), shapes::rectangle(r), a);
+        d.insert(Some(l), usize::MAX, n).unwrap();
+    }
+    let render = |svg: &str| {
+        let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("parse");
+        let mut pm = resvg::tiny_skia::Pixmap::new(100, 100).unwrap();
+        pm.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pm.as_mut());
+        pm
+    };
+    let at = |pm: &resvg::tiny_skia::Pixmap, x: u32, y: u32| pm.pixel(x, y).map(|p| [p.red(), p.green(), p.blue()]).unwrap();
+    let css = export(&d, &ExportOptions { styling: Styling::InternalCss, ..Default::default() });
+    let (start, end) = (css.find("<style").expect("a style sheet"), css.find("</style>").expect("its end") + "</style>".len());
+    let bare = render(&format!("{}{}", &css[..start], &css[end..]));
+    let [r, g, b] = at(&bare, 35, 35);
+    assert!(r > 240 && g > 240 && b > 240, "the unfilled shape stays unpainted: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 80, 80);
+    assert!(r > 200 && g < 60 && b < 60, "the filled shape keeps its colour: {:?}", [r, g, b]);
+    let plain = render(&export(&d, &ExportOptions::default()));
+    assert_eq!(render(&css).data(), plain.data(), "with the style sheet, the picture presentation attributes give");
+}
