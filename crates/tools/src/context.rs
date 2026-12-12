@@ -178,6 +178,24 @@ pub fn ordinary_isolation(doc: &Document, isolation: Option<NodeId>) -> Option<N
     })
 }
 
+/// The side (screen points) of the theme's standard handle, `size.handle.md`, that
+/// [`ToolContext::theme_handle_side`] holds when no window has read the theme (headless).
+pub const DEFAULT_THEME_HANDLE_SIDE: f64 = 8.0;
+
+/// The least side (screen points) of a bounding-box handle, however small the theme's handle and
+/// Selection & Anchor Display › Size make it: VectorCraft's own limit.
+const MIN_BOX_HANDLE_SIDE: f64 = 1.0;
+
+/// The side (screen points) the canvas draws the selection's bounding-box handles at:
+/// `theme_side` (the theme's `size.handle.md`) at the default Selection & Anchor Display › Size 3,
+/// one point bigger or smaller per step of `anchor_size` (1 to 7), as the anchors grow, and never
+/// less than 1 point. A `theme_side` that is not a positive finite number counts as
+/// [`DEFAULT_THEME_HANDLE_SIDE`], as the canvas's handles fall back to the theme's own side.
+pub fn box_handle_side(theme_side: f64, anchor_size: u32) -> f64 {
+    let theme_side = if theme_side.is_finite() && theme_side > 0.0 { theme_side } else { DEFAULT_THEME_HANDLE_SIDE };
+    (theme_side + f64::from(anchor_size.clamp(1, 7)) - 3.0).max(MIN_BOX_HANDLE_SIDE)
+}
+
 /// Read-only context a tool sees.
 pub struct ToolContext<'a> {
     pub doc: &'a Document,
@@ -288,6 +306,9 @@ pub struct ToolContext<'a> {
     pub selection_tolerance: f64,
     /// Selection & Anchor Display → Size (1–7, default 3): how big anchors and handles are drawn.
     pub anchor_size: u32,
+    /// The theme's standard handle side (screen points, `size.handle.md`) the canvas draws the
+    /// bounding box's handles from: [`Self::box_handle_side`].
+    pub theme_handle_side: f64,
     /// Selection & Anchor Display → Object Selection by Path Only: a click inside a filled path
     /// doesn't pick it, only one on its path does.
     pub path_only: bool,
@@ -389,6 +410,11 @@ impl ToolContext<'_> {
     /// [`Self::glyph_bounds`].
     pub fn bounds_measure(&self) -> vectorcraft_effects::preview::Measure {
         vectorcraft_effects::preview::Measure { preview: self.preview_bounds, glyphs: self.glyph_bounds }
+    }
+    /// The side (screen points) of the bounding box's handles as the canvas draws them:
+    /// [`box_handle_side`] of [`Self::theme_handle_side`] and [`Self::anchor_size`].
+    pub fn box_handle_side(&self) -> f64 {
+        box_handle_side(self.theme_handle_side, self.anchor_size)
     }
     /// Tolerance in document units for `px` screen pixels.
     pub fn tol(&self, px: f64) -> f64 {

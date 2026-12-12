@@ -36,15 +36,17 @@ pub fn fields() -> Value {
     json!({"style": "custom", "shape": "circle", "frequency": 20, "angle": 45, "mode": "mono", "color": "#000000", "invert": false, "clip": true, "keepOriginal": false})
 }
 
-/// The Style picker's choices: their ids and labels.
-const STYLES: [(&str, &str); 5] =
-    [("custom", "Custom"), ("grid", "Grid"), ("gridAngle", "Grid Angle"), ("gridDots", "Grid Dots"), ("gridDotsAngle", "Grid Dots Angle")];
+/// The Style picker's choices, their ids and labels: Custom, then the effect's named styles
+/// ([`vectorcraft_effects::addons::halftone::STYLES`]) in their order.
+fn styles() -> Vec<(&'static str, &'static str)> {
+    std::iter::once(("custom", "Custom")).chain(vectorcraft_effects::addons::halftone::STYLES.iter().map(|&(id, label, ..)| (id, label))).collect()
+}
 
 /// Spells a stored `style` as the picker's id, matched in any letter case as the effect reads it,
 /// so the picker shows it selected and the choice ids stay the ones the dialog accepts.
 pub(crate) fn canonical_style(values: &mut serde_json::Map<String, Value>) {
     let Some(stored) = values.get("style").and_then(Value::as_str) else { return };
-    if let Some((id, _)) = STYLES.iter().find(|(id, _)| id.eq_ignore_ascii_case(stored)) {
+    if let Some((id, _)) = styles().into_iter().find(|(id, _)| id.eq_ignore_ascii_case(stored)) {
         values.insert("style".into(), json!(id));
     }
 }
@@ -68,8 +70,9 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
         ("line", "Line"),
         ("euclidean", "Euclidean"),
         ("elliptical", "Elliptical"),
+        ("merging", "Merging"),
     ];
-    let styles = STYLES;
+    let styles = styles();
     let custom = !named_style(fields);
     let mut rows = vec![Param::new("style", tl!("Style"), ParamKind::choice(options(&styles), Some("custom".into())))];
     if custom {
@@ -321,7 +324,7 @@ mod tests {
     /// A named style sends no Shape or Angle, so the style's own apply; Custom sends both.
     #[test]
     fn a_named_style_hides_shape_and_angle() {
-        for (style, shown) in [("custom", true), ("gridDots", false)] {
+        for (style, shown) in [("custom", true), ("gridDots", false), ("gridSquaresAngle", false)] {
             let mut values = fields();
             values["style"] = json!(style);
             let rows = screen_params(false, &DialogFields::new());
@@ -334,7 +337,7 @@ mod tests {
 
     #[test]
     fn style_picker_selects_stored_styles_in_any_case() {
-        for (style, label) in [("GRIDDOTS", "Grid Dots"), ("CUSTOM", "Custom")] {
+        for (style, label) in [("GRIDDOTS", "Grid Dots"), ("CUSTOM", "Custom"), ("gridchainsangle", "Grid Chains Angle")] {
             let mut values = fields();
             values["style"] = json!(style);
             let mut values = values.as_object().unwrap().clone();
@@ -344,7 +347,7 @@ mod tests {
             let row = rows.iter().find(|p| p.key == "style").unwrap();
             let ParamKind::Choice { options, .. } = &row.kind else { panic!("Style is not a choice") };
             let ids: Vec<&str> = options.iter().map(|(id, _)| id.as_str()).collect();
-            assert_eq!(ids, STYLES.map(|(id, _)| id), "{style}: the choice ids stay as the dialog accepts them");
+            assert_eq!(ids, styles().iter().map(|(id, _)| *id).collect::<Vec<_>>(), "{style}: the choice ids stay as the dialog accepts them");
             let selected = options.iter().find(|(id, _)| Some(id.as_str()) == f.text("style"));
             assert_eq!(selected.map(|(_, label)| label.as_str()), Some(label), "{style}");
         }

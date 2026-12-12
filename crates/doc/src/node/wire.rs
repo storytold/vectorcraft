@@ -65,6 +65,7 @@ impl Serialize for Node {
             is_default(&e.clip_intersect),
             is_default(&e.clip_wrapper),
             e.image_quad.is_none(),
+            is_default(&e.embedded_profile),
             generated.is_none(),
         ];
         let mut st = s.serialize_struct("Node", skips.iter().filter(|s| !**s).count())?;
@@ -120,6 +121,7 @@ impl Serialize for Node {
         field!("clip_intersect", &e.clip_intersect);
         field!("clip_wrapper", &e.clip_wrapper);
         field!("image_quad", &e.image_quad);
+        field!("embedded_profile", &e.embedded_profile);
         field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
         st.end()
     }
@@ -282,6 +284,9 @@ pub(super) struct NodeWire {
     clip_wrapper: bool,
     #[serde(default, deserialize_with = "image_corners")]
     image_quad: Option<Box<[craft_geom::Point; 4]>>,
+    /// Kept for images only.
+    #[serde(default)]
+    embedded_profile: bool,
     /// Read as it is and checked against the node's kind and art ([`crate::generated`]).
     #[serde(default, deserialize_with = "present_value")]
     generated: Option<serde_json::Value>,
@@ -522,6 +527,7 @@ impl From<NodeWire> for Node {
             clip_intersect: w.clip_intersect && matches!(w.kind, NodeKind::Group { clip: false, .. }),
             clip_wrapper: w.clip_wrapper && matches!(w.kind, NodeKind::Group { clip: true, .. }),
             image_quad,
+            embedded_profile: w.embedded_profile && matches!(w.kind, NodeKind::Image(_)),
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
         };
         Node {
