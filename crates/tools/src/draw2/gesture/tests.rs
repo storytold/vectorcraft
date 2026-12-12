@@ -2196,6 +2196,37 @@ fn pencil_connects_a_stroke_from_one_selected_path_to_an_end_of_another() {
     assert!(v.get("extend").is_some() && v.get("connect").is_none(), "{v}");
 }
 
+/// A stroke that continues a path and wobbles where it connects to another path, or closes the path
+/// on its other end, ends on that end and leaves no point past it that would turn back.
+#[test]
+fn a_wobble_where_a_continued_stroke_connects_or_closes_does_not_turn_it() {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let mut add = |pts: &[(f64, f64)]| {
+        let id = d.alloc_id();
+        let anchors = pts.iter().map(|&(x, y)| craft_geom::Anchor::corner(Point::new(x, y))).collect::<Vec<_>>();
+        let path = craft_geom::PathData::single(craft_geom::SubPath::new(anchors, false));
+        d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        id
+    };
+    let (a, b) = (add(&[(300.0, 300.0), (400.0, 300.0)]), add(&[(500.0, 300.0), (600.0, 400.0)]));
+    let open = add(&[(500.0, 300.0), (450.0, 100.0), (400.0, 300.0)]);
+    let p = paint();
+    let mut hand: Vec<(f64, f64)> = (0..=24).map(|i| (400.0 + 4.0 * f64::from(i), 300.0)).collect();
+    hand.extend([(499.0, 300.0), (502.0, 300.0), (498.0, 300.0), (503.0, 300.0)]);
+    for (selected, key) in [(vec![a, b], "connect"), (vec![open], "closed")] {
+        let mut s = Selection::default();
+        s.set(selected);
+        let mut t = GestureTool::new("pencil");
+        let acts = drag(&mut t, &cx(&d, &s, &p), &hand, Mods::default());
+        let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
+        assert!(v[key].is_object() || v[key] == true, "{key}: {v}");
+        let pts = v["points"].as_array().unwrap();
+        assert_eq!(pts.last(), Some(&json!([500.0, 300.0])), "{key}");
+        assert!(pts.windows(2).all(|w| w[0][0].as_f64() < w[1][0].as_f64()), "{key}: {v}");
+    }
+}
+
 /// Close paths when ends are within 0 turns closing off: a stroke that ends exactly where it
 /// started stays open; at 15 px it is closed.
 #[test]

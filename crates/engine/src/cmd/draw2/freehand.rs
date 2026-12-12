@@ -640,7 +640,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
         // Paintbrush send it, by their Close Paths When Ends Are Within and Alt at the release.
         // Left out, an extending stroke that ends within four Fidelities of the path's other end
         // closes it: at least 6 pt and at most 400 pt, whatever the Fidelity it is fitted at.
-        let close_tol = (tol * 4.0).clamp(6.0, 400.0);
+        let close_tol = vectorcraft_tools::draw2::closing_reach(tol);
         let near_first = pts.last().is_some_and(|p| p.distance(first) <= close_tol);
         let wants_close = if p.get("closed").is_some_and(|v| !v.is_null()) { closed } else { near_first };
         let closing = connect.is_none() && sp.anchors.len() >= 2 && wants_close;

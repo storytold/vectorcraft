@@ -1442,11 +1442,16 @@ impl GestureTool {
     /// The Pencil's or the Paintbrush's points as [`Self::stroke_json`] writes them, both ends
     /// settled ([`settle_ends`]) so that a wobble there leaves no tiny segment pointing somewhere
     /// else. The stroke starts at `joined` before its first point, when given, and at the end of
-    /// the path it continues in place of its first point.
-    fn settled_json(&self, cx: &ToolContext, joined: Option<Point>) -> Value {
+    /// the path it continues in place of its first point. It ends at `onto` in place of its last
+    /// point, when given: where `path.freehand` ends a stroke that connects to a path or closes the
+    /// one it continues.
+    fn settled_json(&self, cx: &ToolContext, joined: Option<Point>, onto: Option<Point>) -> Value {
         let mut pts: Vec<Point> = joined.into_iter().chain(self.points.iter().copied()).collect();
         if let (Some(end), Some(first)) = (self.extend_from, pts.first_mut()) {
             *first = end;
+        }
+        if let (Some(onto), [_, .., last]) = (onto, pts.as_mut_slice()) {
+            *last = onto;
         }
         // The point it is joined at has the pen's reading of the press.
         let before = usize::from(joined.is_some());
@@ -1595,8 +1600,15 @@ impl GestureTool {
     /// ([`Self::settled_json`]) and fitted at Fidelity on screen. Only the
     /// Pencil and the Paintbrush (`draws_path`) send it; the Blob Brush's Fidelity stays in points.
     pub fn freehand_params(&self, cx: &ToolContext, closed: bool) -> Value {
+        let fidelity = fit_tolerance(cx, self.fidelity);
+        let other_end = self.close_to.filter(|to| closed && self.points.last().is_some_and(|p| p.distance(*to) <= super::closing_reach(fidelity)));
+        self.params_of(cx, closed, self.settled_json(cx, None, other_end))
+    }
+
+    /// [`Self::freehand_params`] with `points` as the stroke's points.
+    fn params_of(&self, cx: &ToolContext, closed: bool, points: Value) -> Value {
         let mut v = json!({
-            "points": self.settled_json(cx, None),
+            "points": points,
             "fidelity": fit_tolerance(cx, self.fidelity),
             "closed": closed,
             "style": if self.id == "paintbrush" { "brush" } else { "pencil" },
@@ -1617,18 +1629,15 @@ impl GestureTool {
     /// selection as they are: where the stroke ends is only known at the release, which redraws
     /// the path (`finish`).
     fn drawing_params(&self, cx: &ToolContext) -> Value {
-        let mut v = self.freehand_params(cx, false);
-        let Some((id, _)) = self.redraw else { return v };
+        let Some((id, _)) = self.redraw else { return self.freehand_params(cx, false) };
+        let on = self.points.first().and_then(|&p| cx.doc.node(id)?.path_data()?.nearest(p)).map(|n| n.3);
+        let mut v = self.params_of(cx, false, self.settled_json(cx, on, None));
         if let Some(o) = v.as_object_mut() {
             o.remove("redraw");
         }
         v["fill"] = json!(false);
         v["keepSelected"] = json!(false);
         v["preview"] = json!(true);
-        let on = self.points.first().and_then(|&p| cx.doc.node(id)?.path_data()?.nearest(p)).map(|n| n.3);
-        if on.is_some() {
-            v["points"] = self.settled_json(cx, on);
-        }
         v
     }
 
@@ -1667,10 +1676,13 @@ impl GestureTool {
                 // A Pencil stroke that continues a selected path and ends on an open end of another
                 // path selected at the press connects the two, and doesn't close.
                 let connect = pts.last().and_then(|&end| self.connects_at(cx, end));
-                let mut params = self.freehand_params(cx, closed && connect.is_none());
-                if let Some((other, at_start, _)) = connect {
+                let params = if let Some((other, at_start, onto)) = connect {
+                    let mut params = self.params_of(cx, false, self.settled_json(cx, None, Some(onto)));
                     params["connect"] = json!({"id": other.0, "end": if at_start { "start" } else { "end" }});
-                }
+                    params
+                } else {
+                    self.freehand_params(cx, closed)
+                };
                 vec![Action::Preview("path.freehand".into(), params), Action::Commit]
             }
             "blobBrush" => vec![Action::Exec(

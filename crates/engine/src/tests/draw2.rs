@@ -264,10 +264,20 @@ fn a_wobble_at_either_end_of_a_freehand_stroke_does_not_turn_it() {
         let (_, end, anchors) = end_directions(&s);
         assert!(end.abs() < 8.0 && anchors == 2, "{tool} kept: {end}°, {anchors} anchors");
 
-        // The same stroke drawn from its wobbling end.
+        // The same stroke drawn from its wobbling end, once the pointer has left the wobble.
         let mut s = session();
+        if !live_fit {
+            s.set_tool_option_cmd(&json!({"tool": tool, "values": {"liveFit": false}})).unwrap();
+        }
+        s.select_tool(tool, v).unwrap();
         let back: Vec<(f64, f64)> = line.iter().chain(&wobble).rev().copied().collect();
-        drag(&mut s, tool, &back, Mods::default());
+        s.pointer(&PointerEvent::new(PointerKind::Down, back[0].0, back[0].1), v).unwrap();
+        for &(x, y) in &back[1..] {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, y), v).unwrap();
+            let (start, ..) = end_directions(&s);
+            assert!(x > 155.0 || 180.0 - start.abs() < 8.0, "{tool} at ({x}, {y}): the line starts along {start}°");
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 100.0, 200.0), v).unwrap();
         let (start, _, anchors) = end_directions(&s);
         assert!(180.0 - start.abs() < 8.0 && anchors == 2, "{tool} from the wobble: {start}°, {anchors} anchors");
     }
