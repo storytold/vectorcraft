@@ -751,14 +751,14 @@ fn a_copy_over_the_documents_own_file_is_not_a_change_on_disk() {
     crate::background::wait_all(&mut app);
     assert!(copy.is_ok(), "the copy is written: {copy:?}");
     rect(&mut app);
-    let copy_path = format!("{}/./a.vectorcraft", d.display());
+    let copy_path = d.join(".").join("a.vectorcraft").to_string_lossy().to_string();
     let copy = app.run("file.saveCopy", json!({"path": copy_path, "format": "vectorcraft"}));
     crate::background::wait_all(&mut app);
     assert!(copy.is_ok(), "the copy is written: {copy:?}");
     // A path through `..`, which path equality does not resolve.
     std::fs::create_dir_all(d.join("sub")).unwrap();
     rect(&mut app);
-    let copy_path = format!("{}/sub/../a.vectorcraft", d.display());
+    let copy_path = d.join("sub").join("..").join("a.vectorcraft").to_string_lossy().to_string();
     let copy = app.run("file.saveCopy", json!({"path": copy_path, "format": "vectorcraft"}));
     crate::background::wait_all(&mut app);
     let copied = objects(&app);

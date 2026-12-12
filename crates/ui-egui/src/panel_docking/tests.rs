@@ -1077,6 +1077,40 @@ fn tab_strip_buttons_are_named_by_their_labels() {
     assert!(ids.is_empty(), "buttons named by a command id: {ids:?}");
 }
 
+/// F7 opens the Layers flyout with the key focus on a control of the panel, not in its search field, so a second F7
+/// still closes it.
+#[test]
+fn a_key_opened_flyout_leaves_its_search_field_unfocused() {
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    assert!(in_iconic_column(&h.layout(), "layers"));
+    h.f7();
+    h.frames(2);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "F7 opens the Layers flyout");
+    let focused = h.focused_node().map(|node| (node.role(), node.label()));
+    assert_eq!(focused, Some((egui::accesskit::Role::Button, Some("Filter"))), "the control after the search field takes the focus");
+    h.f7();
+    assert_eq!(h.app.ui.open_panel, None, "a second F7 closes the flyout");
+}
+
+/// A click on the icon of a panel with display sizes opens its flyout with the key focus in the panel's body, not on
+/// the Cycle Display Sizes button at the start of the group's tab strip.
+#[test]
+fn an_icon_flyout_opens_with_the_focus_off_cycle_display_sizes() {
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    assert!(in_iconic_column(&h.layout(), "transform"));
+    let icon = h.icon("transform").expect("the Transform icon");
+    h.click(icon.center());
+    h.frames(2);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "the icon opens its flyout");
+    assert!(h.node_named("Cycle Display Sizes").is_some(), "the flyout's tab strip shows Cycle Display Sizes");
+    let focused = h.focused_node().map(|node| (node.role(), node.label()));
+    assert_eq!(focused, Some((egui::accesskit::Role::CheckBox, Some("Scale Corners"))), "the first enabled control of the body takes the focus");
+}
+
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
 /// and Fold Lines, and every Image Trace control down to the top of its Advanced section, lies
 /// between the body's top and bottom, none scrolled or clipped away.
@@ -1256,6 +1290,40 @@ fn a_docked_column_is_never_narrower_than_the_panel_minimum() {
     h.set_layout(layout);
     h.frames(3);
     assert!(body_width(&h, "Properties") >= PANEL_MIN_WIDTH - 0.5, "saved 100 pt wide: {}", body_width(&h, "Properties"));
+}
+
+/// The flyout of a panel taller than the room above the help bar paints nothing over the bar: the window at 150% of a
+/// 1440 by 900 screen, where the Gradient panel reaches the foot of the dock.
+#[test]
+fn a_flyout_at_the_foot_of_the_dock_paints_nothing_over_the_help_bar() {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+    let frames = |h: &mut Harness| {
+        for _ in 0..4 {
+            h.time += 0.5;
+            h.run(egui::RawInput { time: Some(h.time), screen_rect: Some(screen), ..Default::default() });
+        }
+    };
+    for panel in ["gradient", "swatches"] {
+        let mut h = Harness::new();
+        h.app.ui.help_bar = true;
+        frames(&mut h);
+        let bar = h.nodes.iter().find(|(_, n)| n.label() == Some("Help Bar")).and_then(|(_, n)| n.bounds()).expect("the help bar shows");
+        let bar = Rect::from_min_max(pos2(bar.x0 as f32, bar.y0 as f32), pos2(bar.x1 as f32, bar.y1 as f32));
+        // What the frame paints inside the bar, clear of its edges.
+        let over_bar = |h: &Harness| -> Vec<Rect> {
+            crate::tests_labels::painted_shapes(&h.shapes)
+                .into_iter()
+                .map(|(shape, transform, clip)| (transform * shape.visual_bounding_rect()).intersect(clip).intersect(bar.shrink(1.0)))
+                .filter(|shown| shown.is_positive())
+                .collect()
+        };
+        let closed = over_bar(&h);
+        assert!(!closed.is_empty(), "{panel}: the help bar paints its text");
+        h.app.ui.open_panel = Some(panel.to_owned());
+        frames(&mut h);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some(panel), "the flyout is open");
+        assert_eq!(over_bar(&h), closed, "{panel}: the flyout paints nothing over the help bar {bar:?}");
+    }
 }
 
 /// The opaque rects the last frame painted inside `cell`.
@@ -1619,6 +1687,45 @@ fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
     h.frames(2);
     assert!(!popover_open(&h), "a press away closes the popover");
     assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
+}
+
+/// In an icon-column flyout short of room, a tab whose name does not fit ends its name in an ellipsis inside the tab,
+/// and hovering it shows the whole name.
+#[test]
+fn a_cut_flyout_tab_name_ends_in_an_ellipsis_and_shows_whole_on_hover() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    const NAME: &str = "Transform";
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    // A fourth tab leaves the Transform, Align and Pathfinder flyout short of room.
+    app.run("window.panel.dock", json!({"panel": "navigator", "onto": "align"})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    window.room(SCREEN.size());
+    window.app().ui.open_panel = Some("align".to_owned());
+    for _ in 0..3 {
+        window.frame();
+    }
+    let tab = window.rect_role(NAME, Role::TAB);
+    let (shapes, _) = window.paint_at(1.0);
+    let shown: Vec<String> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Text(text) if tab.expand(0.5).contains_rect(text.visual_bounding_rect()) => Some(text.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        shown.iter().any(|text| text.strip_suffix('\u{2026}').is_some_and(|kept| !kept.is_empty() && NAME.starts_with(kept))),
+        "the {NAME} tab {tab:?} shows the start of its name and an ellipsis: {shown:?}"
+    );
+    let before = window.painted(NAME).len();
+    window.frame_with(vec![Event::PointerMoved(tab.center())]);
+    window.advance(craft::ui::contract::tooltip::DELAY);
+    window.frame();
+    window.frame();
+    let after = window.painted(NAME);
+    assert_eq!(after.len(), before + 1, "hovering the tab shows its whole name once more: {after:?}");
 }
 
 /// A Stroke link click in a pass egui discards still opens Stroke Options. The click is not

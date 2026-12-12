@@ -1314,7 +1314,11 @@ own, `type.createOutlines` on labels and `object.path.outlineStroke` on the grap
 plot. Outlined labels are no longer type: moving one of them on its own, like moving a swatch, an axis or a tick mark on
 its own, can move or scale the plot at the next redraw. When all of a graph's art other than type has been deleted, or
 the art measured has no width or no height, a redraw leaves the plot where it is and does not follow a move or scale of
-the graph. A graph opened from a `.ai` file
+the graph. A rotated graph stays rotated when it is drawn again: the graph saves the angle of the axes its art is drawn
+along as `angle` (left out when it is 0), which turns when the graph is rotated, and not when only its bounding box is
+turned or reset. Its plot, `placed` and `placedArt` are measured along those axes, and a scale along them scales the
+plot along them. A graph opened from a `.ai` file, or saved without `angle`, is drawn square to the page. A graph opened
+from a `.ai` file
 saves `placedArt` too. A graph saved without `placedArt`, or with a `placedArt` that has no width or height, is
 measured on `placed`. `placed` includes the labels, so in such a graph moving an outermost label on its own can move or
 scale the plot at the next redraw.
@@ -1448,7 +1452,13 @@ fill or stroke row's, the object's and those of its groups and layer, innermost 
 the art below it inside the object, groups and layer around it, the object's rows below its row included, or with
 the background when `against` or `opacity` is given;
 inside an object, group or layer that isolates its blending, the modes blend only with the art it holds);
-`opacity` (0 to 100) replaces that opacity. A given `color` is drawn in Normal mode, at `opacity` or fully opaque.
+`opacity` (0 to 100) replaces that opacity. The live color adjustments (Effect › Color Adjustments and the Color
+Effects) of the fill or stroke row, the object, and its groups and layer recolor the color first, innermost first, as
+the canvas draws it, using each paint's own swatch link. A symbol stain replaces a solid paint with an unlinked
+color. `fix` answers a color that meets the level once the adjustments recolor it. With nothing selected, the
+proxy shows the paint new art takes, and the color is drawn as a new path drawn now would draw it: with new art's
+appearance (its row's opacity, blend mode and adjustments), opacity and blend mode, inside the group or layer it would
+go into. A given `color` is drawn in Normal mode, at `opacity` or fully opaque, without adjustments.
 While the active tool paints with the proxy's color (the Live Paint Bucket, the Shape Builder's fill), that color is
 drawn the same way, and the selected objects' opacities and blend modes do not apply.
 `against` takes a color, or `"below"` (the default, also for `null`): the color VectorCraft draws at the center of the
@@ -1456,8 +1466,8 @@ selection's bounds with the selected objects hidden, as the canvas shows it (loc
 images included; template layers and guides left out, as exports leave them out; the artboard's white where nothing
 is drawn); a picked object of a dynamic symbol instance hides only itself, and the color is read at its own center.
 These are errors: `"below"` with nothing selected; a "?" proxy (hidden objects count there, as in the Color panel);
-selected objects that draw one color with different blend modes, or at different opacities without `opacity` (with
-`"below"`, also in different groups or layers that are translucent, have a blend mode or isolate their blending, or
+selected objects that draw one color with different blend modes or live color adjustments, or at different opacities
+without `opacity` (with `"below"`, also in different groups or layers that are translucent, have a blend mode or isolate their blending, or
 with a translucent or blending row over different shown rows below it, or over a shown row that blends in objects
 that differ in isolating their blending), where hidden objects do not count, and the
 error names `opacity` when giving it settles the difference; a proxy of None, a pattern or a hidden row without `color`; and without `color`, a
@@ -1499,7 +1509,13 @@ a script does the same with those commands.
 SVG Options: `export` to SVG takes them in `options`, flat or as `{"svg": {…}}`: `styling` (`presentation`,
 `style`, `entities`, `css`), `outlineText`, `images` (`embed`, or `link`: embedded images are written next to the
 SVG, or returned as `linked`), `objectIds` (`layerNames`, `minimal`, `unique`), `decimals` (1–7), `minify`,
-`responsive`, `units` (`px`, `pt`, `mm`, `cm` or `in`: overrides the document unit for `width` and `height`; omit to retain the document unit, where a document in points writes bare numbers unless it was opened from an SVG whose root `width` is in `pt` (native saves keep this; with Preserve Editing, a point-sized root also sets this default, and a responsive root retains the stored default); explicit null is rejected; `px` means bare numbers, the `viewBox` stays in points; ignored with `responsive`), `useArtboards`, `range: "all"` (one SVG per artboard, listed in `files`, each holding only the art over its artboard), `preserveEditing` (the SVG
+`responsive`, `units` (`document`, `px`, `pt`, `mm`, `cm` or `in`: overrides the document unit for `width` and
+`height`; `document` follows the document unit, where a document in points writes bare numbers unless it was opened
+from an SVG whose root `width` is in `pt` (native saves keep this; with Preserve Editing, a point-sized root
+also sets this default, and a responsive root retains the stored default); omission follows the document
+for exports and uses the save default for saves, explicit null is rejected; `px` means bare numbers, the `viewBox` stays in points; ignored
+with `responsive`), `useArtboards`, `range: "all"` (one SVG per artboard, listed in `files`, each holding only the
+art over its artboard), `preserveEditing` (the SVG
 reopens as the full document), `metadata` and `fewerTspans` (one `<tspan>` per line of type). Unknown keys inside `svg` are rejected; `run_command document.formats`
 lists every option with its default. If `decimals` would round a positive dimension to zero, root `width`/`height` values in unitless or px form and `viewBox` sizes use enough digits to stay positive, with scientific notation when more than 14 decimal places are needed. `encoding` is `utf8`, `utf16` (big-endian after a byte order mark) or `latin1`
 (ISO 8859-1, other characters as `&#x…;` references); `document.serialize` still answers `text`, plus `dataBase64`
@@ -1600,6 +1616,9 @@ could not be read or has a file name that is not valid Unicode, and a folder tha
 at most 100 characters without path characters. These are VectorCraft's own choices: the file is VectorCraft's own JSON format (extension `.vcproof`) of
 at most 64 KiB, checked by size before it is read; a file whose device is a profile that is not loaded is refused
 with an error naming the profile, and nothing changes.
+Clear **Show Single Plates in Black** in the Separations Preview panel to see a solo plate in its ink color.
+`view.separationsPreview {colorSinglePlate: true}` sets the same canvas view option. Ordinary image export and PDF output keep their usual colors.
+
 `view.separationsPreview {soloToggle: plate}` is the Separations panel's Alt-click on a plate's eye: it shows that
 plate alone, and when that plate is already the only one of the active document's plates shown, it shows every
 plate, spot plates included ([Print color separations](https://helpx.adobe.com/illustrator/using/printing-color-separations.html)
@@ -2367,7 +2386,14 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   drag between documents, and offers only Preserve Numbers for a model that can't convert. A question about both
   models has a choice for each, each starting on its model's policy. When the profiles a paste brings or the swatch
   conflicts it raises change while the paste question or Swatch Conflict is open, OK asks again about them. New from
-  Template and File › Revert follow the policies without asking.
+  Template and File › Revert follow the policies without asking. Pasted, dropped or placed into a document in CMYK
+  mode (the paste commands, `edit.dropSelection`, a library graphic through `library.use` and a vector file embedded
+  through `file.place`), RGB colors become CMYK through that document's color settings, as Document Color Mode
+  converts them: fills, strokes, gradient stops and the swatches, symbols, patterns, styles and brushes they bring, a
+  tint of a global swatch at its tint. This step follows the profile step, so it also applies after Preserve Numbers
+  and when a profile is not available. Gray, Lab and spot colors defined in Lab keep their models, and
+  `clipboard.conflicts` compares the converted swatches. Objects pasted back into the document they were copied from
+  keep RGB colors in RGB, and a linked placed document or page keeps its file's colors.
 
 Not remembered: the document, anything else. Nothing is read or written when
 `VECTORCRAFT_NO_PREFS` is set, and a server confined with `--automation-read-root` or
@@ -6341,6 +6367,21 @@ the transformed objects. Locked or hidden guides do not
 transform, nor do guides when `ids` is given or `objects` is false. `object.rotate` with `absolute` and only ruler
 guides selected is an error, as guides have no bounding box angle.
 
+A guide path made this way gets its bounding box turned by the transform as any object's box is, starting from 0°
+for the guide as it stood. After a rotation the box lies along the line at the angle turned, so the Rotate field
+shows that angle and `object.rotate` with `absolute` sets it; a horizontal shear leaves the page's x axis, and so the
+box angle, unchanged. `guideBox: false` on the transform leaves the path's box square to the page instead, and
+Transform Again repeats the value. `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
+`object.transform`, `object.setBounds`, and `object.transformAgain` when it repeats a transform kept as a matrix, note the
+`guideBox` value used in their journal entries, whatever is selected. A saved step without `guideBox`, recorded
+before guide paths' boxes turned, leaves the box square to the page, so a later absolute rotation in the same
+recording turns as it did when recorded.
+
+With only ruler guides selected, the Transform panel and the Properties panel's Transform section show a Rotate
+field at 0°. A committed angle turns the selected guides by that angle about the center of their lines, as
+`object.rotate` does, in one undo step; a whole turn changes nothing, and while another edit is in progress the
+status bar shows "Finish the active edit first." instead.
+
 The Selection, Direct Selection and Group Selection tools pick a guide within the selection tolerance, over the art
 (an anchor on it comes first with Direct Selection), and drag the selected guides: `mods.alt` copies them,
 `mods.shift` snaps the dragged guide to the ruler's ticks, and otherwise it snaps to whole pixels, the grid or, with
@@ -9734,6 +9775,24 @@ value are within the limit, giving a new id to a tag whose id is missing, out of
 {"name":"invoke_menu","arguments":{"command":"ui.attributesPanelOptions","params":{"count":20}}}
 ```
 
+## SVG import sizing
+
+`document.open` accepts `svgSizing: "legacy"` or `"standard"` for SVG and SVGZ.
+The File Handling preference `svgImportStandardSizing` supplies the omitted choice and defaults to false.
+New from Template also uses this preference for SVG and SVGZ templates.
+Standard uses 96 CSS pixels per inch. Pixel and unitless artwork opens at 75% of its Legacy size
+when neither root dimension is physical. A physical root dimension uses CSS-pixel sizing in both modes.
+Native editing data restores its saved document size.
+
+Save, Save As, and Save a Copy retain physical dimensions for plain Standard imports when Preserve Editing
+is enabled. SVGs reopened from editing data retain physical root sizing separately from native ruler units.
+Bare roots keep their document units unless output units are selected or Preserve Editing is disabled.
+Explicit output units and Responsive override the defaults. Use `units: "document"` to select the document's
+unit values instead of the physical save default. Pixel rulers write bare dimensions; point rulers write
+`pt` when the document retains point-sized SVG provenance, otherwise bare dimensions.
+
+For SVG saves, Show Code and Show in Browser use the output units resolved by the save command.
+
 ## SVG interactivity
 
 The SVG Interactivity panel (`window.panel {panel: "svgInteractivity"}`) reads `svgInteractivity.info {ids?}`:
@@ -12566,7 +12625,7 @@ pixels still decode. Both keep the decoded pixels (except a CMYK JPEG's) in the 
 that draws the image does not decode the file again.
 Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK ICC profile, resolution, and
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
-report CMYK for these images. VectorCraft's native CMYK limit is 67,108,864 pixels. Composites with transparency,
+report CMYK for these images. VectorCraft's native CMYK limit is 536,870,912 pixels (134,217,728 on the web). Composites with transparency,
 images beyond that limit, and native samples beyond the allocation allowance use the RGB import path, subject to
 its allocation limit. Importing individual layers with `layers: true` retains its existing behavior.
 Editable art that `file.place` places (with `link: false` or from `dataBase64`) and that `links.embed` embeds brings
@@ -13447,6 +13506,11 @@ Starting or queuing a canvas worker paste sets
 the status bar to "Pasting…". Finishing an earlier paste can clear that message while a later paste remains queued
 or running. If an offer queued for a system read changes outside VectorCraft's reads, the status bar asks you to paste again. This
 includes changes caused by another app requesting a delayed format.
+A decoded bitmap waits while a dialog is open or a
+drag is held, and the status bar shows "Pasting when the dialog closes or the drag ends…". A press the canvas
+gave a tool whose release never arrived (no gesture on the canvas and no pointer button down) is dropped after the
+canvas's next pass, so the paste goes in. `file.cancelPlace` drops every queued paste with no undo step; a paste that
+asks its own Swatch Conflict or Paste Profile Mismatch question waits for that answer.
 `edit.paste*` over MCP and scripts reads the bitmap at once.
 When another app's copy is on the clipboard but can't be read (a bitmap over the size limit or one that can't be
 decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste inserts
@@ -15868,10 +15932,11 @@ on again.
 
 ## Insert Special, Whitespace and Break Characters
 
-`type.insert {char?, text?, code?, unicode?, ids?|id?}` inserts one character (`char` names it, `code` and `unicode` give
+`type.insert {char?, text?, code?, unicode?, font?, style?, ids?|id?}` inserts one character (`char` names it, `code` and `unicode` give
 its code) or the string `text`. While the Type tool edits text and neither `ids` nor `id` is given, it replaces the
 tool's selection, or inserts at its caret, and the caret goes after the insertion; otherwise it appends to the end of each
 selected text object. Each call is one undo step; an empty `text` at the Type tool's caret changes nothing and records no undo step.
+The inserted text takes the formatting of the text it goes into; `font` and `style` set its font family and style alone.
 `char: "forcedLineBreak"` (Type › Insert Break Character › Forced Line Break) inserts U+2028, which starts a new line in
 the same paragraph, as Shift+Enter does; `char: "paragraphReturn"` inserts a line feed, which starts a new paragraph. A
 `text` that holds U+2028 inserts the same break.
@@ -17926,7 +17991,7 @@ effects keep their colours.
 ## Vector halftone
 
 `object.vectorHalftone` turns the selection into vector dots, lines or shapes sized by its
-tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. An image in the
+tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. `screening` and `minDot` work as in the live effect, and an unknown screening or a `minDot` outside 1 to 20 is refused. An image in the
 art that can't be decoded is sampled as blank (no dots, or full dots with `invert`), and the result carries the
 `warning` that Flatten Transparency gives:
 
@@ -20094,7 +20159,7 @@ Object › Vector Halftone without Keep Original, and the Appearance panel reope
 
 | Parameter | Values (default) | Does |
 |---|---|---|
-| `shape` | `circle`, `ellipse`, `square`, `diamond`, `line`, `euclidean`, `elliptical`, `merging` (`circle`) | The dot shape; at partial tones `circle`, `ellipse` and `diamond` dots stay inside their cell, sized to preserve the tone's coverage; lines join along a row; `euclidean` dots are round, flatten into diamonds from 39%, meet corner to corner at 50% and turn into light holes past it, diamonds at first and round from 61%; `elliptical` dots are long, join into chains along their length at 40% and on every side at 60%, then turn into long holes; `merging` dots are round, touch their neighbors at the middle of each side at 78.5% and merge with them along the sides past it, leaving holes with curved sides on the cell corners that shrink to points at full tone, each hole sized by the tones of the four cells around it so neighbors of different tones meet along their shared side; a dot's dark runs along its sides only toward a corner whose tone (the mean of the cells around it, with `clip` only those that reach into the art, when any does) is past touching, a little over 78.5%, so a black cell in white art stays the circle that touches its sides; at full tone every shape but `line` is the cell's own square, for `euclidean`, `elliptical` and `merging` once the cells around it are at full tone too |
+| `shape` | `circle`, `ellipse`, `square`, `diamond`, `line`, `euclidean`, `elliptical`, `merging` (`circle`) | The dot shape; with AM screening from 1% up to full tone `circle`, `ellipse` and `diamond` dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; lines join along a row; `euclidean` dots are round, flatten into diamonds from 39%, meet corner to corner at 50% and turn into light holes past it, diamonds at first and round from 61%; `elliptical` dots are long, join into chains along their length at 40% and on every side at 60%, then turn into long holes; `merging` dots are round, touch their neighbors at the middle of each side at 78.5% and merge with them along the sides past it, leaving holes with curved sides on the cell corners that shrink to points at full tone, each hole sized by the tones of the four cells around it so neighbors of different tones meet along their shared side; a dot's dark runs along its sides only toward a corner whose tone (the mean of the surrounding cells, with `clip` only those that reach into the art, when any does) is past touching, a little over 78.5%, so a black cell in white art stays the circle that touches its sides; with AM at full tone every shape but `line` is the cell's own square, for `euclidean`, `elliptical` and `merging` once the surrounding cells are at full tone too |
 | `style` | `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`, `mergingDotsAngle`, `gridEllipses`, `gridEllipsesAngle`, `gridSquares`, `gridSquaresAngle`, `gridDiamonds`, `gridDiamondsAngle`, `gridLines`, `gridLinesAngle`, `gridChains`, `gridChainsAngle` (`custom`) | A named style sets the shape and angle in place of the stored ones: `grid` is `euclidean`, `gridDots` `circle`, `mergingDots` `merging`, `gridEllipses` `ellipse`, `gridSquares` `square`, `gridDiamonds` `diamond`, `gridLines` `line` and `gridChains` `elliptical`, each at 0°, and the same name ending in `Angle` (`gridAngle`, `gridDotsAngle`, `gridSquaresAngle` and so on) is that shape at 45°; the Style list shows every one of them, and the dialog hides Shape and Angle while one is chosen. Names match in any letter case, and `effect.apply` and `effect.setParams` refuse an unknown style |
 | `frequency` | lines per inch 1…300 (20) | Cells per inch of the screen |
 | `angle` | degrees (45) | The screen angle; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it |
@@ -20103,6 +20168,8 @@ Object › Vector Halftone without Keep Original, and the Appearance panel reope
 | `fromArt` | bool (false) | Mono: each dot takes the art's colour under it (one path per colour) |
 | `invert` | bool (false) | Dots for light tones |
 | `clip` | bool (true) | The dots clipped to the art's outline |
+| `screening` | `am`, `hybrid` (`am`) | `am` sizes every cell's dot by its tone. `hybrid` does the same between `minDot` and 100 − `minDot` percent. In lighter tones each dot keeps the `minDot` size and fewer cells get one; in darker tones each light hole on a cell corner keeps that size and fewer corners get one. A fixed threshold per grid point picks the cells and corners, so the same art gives the same dots and the coverage over an area follows the tone. It applies to `circle`, `ellipse`, `diamond`, `euclidean`, `elliptical` and `merging`; `square` and `line` screen as `am`. Each CMYK screen picks its own cells. Names match in any letter case, and `effect.apply` and `effect.setParams` refuse an unknown screening |
+| `minDot` | percent of the cell 1…20 (10) | The smallest dot or hole `hybrid` screening draws; `effect.apply` and `effect.setParams` refuse a value outside the range |
 
 The object is sampled as it draws with its other effects (its own transparency and opacity mask apply to the dots).
 Each screen takes at most 100000 cells: past that, or for art without area, the object draws as it is. The dots are kept
@@ -20115,7 +20182,7 @@ those paths.
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"addon.color.halftone","params":{"frequency":24,"shape":"diamond","angle":30}}}}
 ```
 
-Not yet: stochastic (FM) and radial patterns, a dot-gain curve, per-screen separation settings, and type or symbols as
+Not yet: fully stochastic (FM) screens and radial patterns, a dot-gain curve, per-screen separation settings, and type or symbols as
 dots.
 
 ### Duotone (live)

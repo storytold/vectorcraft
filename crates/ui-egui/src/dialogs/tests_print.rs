@@ -311,6 +311,33 @@ fn a_document_never_set_up_opens_print_on_the_paper_kept_last() {
 }
 
 #[test]
+fn the_done_button_keeps_the_settings_as_done_through_automation_does() {
+    let (mut app, jobs) = app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    // 100 × 150 mm, and a copy count, which stays with the document.
+    set(&mut app, "media", json!("custom"));
+    set(&mut app, "width", json!(283.4646));
+    set(&mut app, "height", json!(425.1969));
+    set(&mut app, "copies", json!(3));
+    press_control(&mut app, json!({"name": "Done", "role": "Button"}));
+    pump(&mut app);
+    assert!(!is_open(&app), "Done closes the dialog");
+    assert!(jobs.borrow().is_empty(), "Done doesn't print");
+    let saved = app.session.active().unwrap().doc.print_setup.clone().expect("Done keeps the settings with the document");
+    assert_eq!(saved["copies"], 3);
+
+    // The paper is kept for a document never set up, as after Done through automation.
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "custom", "the custom paper comes back: {f}");
+    let near = |k: &str, pt: f64| f[k].as_f64().is_some_and(|v| (v - pt).abs() < 1e-3);
+    assert!(near("width", 283.4646) && near("height", 425.1969), "{f}");
+}
+
+#[test]
 fn print_does_not_send_or_update_the_other_drawing() {
     let (mut app, jobs) = app();
     app.run("file.new", json!({"width": 180, "height": 100, "name": "Other drawing"})).unwrap();
@@ -1995,6 +2022,30 @@ fn a_canceled_ink_frequency_or_angle_restores_the_ink() {
         assert!(is_open(&panel.app()), "leaving {name} keeps the dialog open");
         assert_eq!(inks(&panel), before, "leaving {name} on text that is not a number restores the ink");
     }
+}
+
+/// A section's notes start where its controls start: under Rendering intent, the note's text starts where the menu's
+/// text does.
+#[test]
+fn a_note_starts_at_the_controls_of_its_section() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, _) = app();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1600.0, 1200.0));
+    panel.app().run("file.print", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "section", json!("Color Management"));
+    panel.frame();
+    panel.frame();
+    let intent = panel.value_role("Rendering intent", Role::COMBO_BOX).expect("the menu's value");
+    let menu = panel.painted(&intent);
+    let menu = menu.first().unwrap_or_else(|| panic!("the menu's {intent:?} is painted: {:?}", panel.texts()));
+    let note = panel.painted("How colours outside the press's gamut are separated.");
+    let note = note.first().unwrap_or_else(|| panic!("the note is painted: {:?}", panel.texts()));
+    assert!((note.left() - menu.left()).abs() <= 1.0, "the note {note:?} starts at the menu's text {menu:?}");
 }
 
 #[test]
