@@ -601,14 +601,24 @@ fn scissors_without_snapping_preserves_an_exact_endpoint_on_a_short_segment() {
     assert_eq!(session.doc().unwrap().history.redo.len(), redo);
 }
 
-/// A grid snap just past an open end must not cut a farther segment of the same subpath.
+/// A grid snap just past an open end must not cut a farther segment of the same subpath, nor a
+/// line 2 pt below the snapped point, inside the pick radius, whether that line is a separate
+/// path or a second subpath of the same path.
 #[test]
 fn scissors_grid_snap_does_not_redirect_an_endpoint_to_its_own_subpath() {
+    for second_subpath in [false, true] {
+        scissors_grid_snap_keeps_the_endpoint_error(second_subpath);
+    }
+}
+
+fn scissors_grid_snap_keeps_the_endpoint_error(second_subpath: bool) {
     let mut session = Session::new();
     session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    let id = NodeId(session.execute("path.create", &json!({"d": "M100 298 L200 298 L200 300 L120.5 300"})).unwrap()["id"].as_u64().unwrap());
-    // A separate line 2 pt below the snapped point, inside the pick radius, is not cut either.
-    session.execute("shape.line", &json!({"x1": 100, "y1": 302, "x2": 200, "y2": 302})).unwrap();
+    let d = if second_subpath { "M100 298 L200 298 L200 300 L120.5 300 M100 302 L200 302" } else { "M100 298 L200 298 L200 300 L120.5 300" };
+    let id = NodeId(session.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+    if !second_subpath {
+        session.execute("shape.line", &json!({"x1": 100, "y1": 302, "x2": 200, "y2": 302})).unwrap();
+    }
     let mut prefs = session.prefs.clone();
     prefs.gridline_every = 10.0;
     prefs.grid_subdivisions = 1;
@@ -625,10 +635,10 @@ fn scissors_grid_snap_does_not_redirect_an_endpoint_to_its_own_subpath() {
     let raw = Point::new(120.2, 300.2);
     session.pointer(&PointerEvent::new(PointerKind::Move, raw.x, raw.y), view).unwrap();
     let error = session.pointer(&PointerEvent::new(PointerKind::Down, raw.x, raw.y), view).unwrap_err();
-    assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
+    assert!(error.to_string().contains("cannot split an open path at its end point"), "second subpath {second_subpath}: {error}");
     session.pointer(&PointerEvent::new(PointerKind::Up, raw.x, raw.y), view).unwrap();
 
-    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document);
+    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document, "second subpath {second_subpath}");
     assert_eq!(session.doc().unwrap().selection, selection);
     assert_eq!(session.doc().unwrap().history.undo.len(), undo);
     assert_eq!(session.doc().unwrap().history.redo.len(), redo);
