@@ -2659,3 +2659,79 @@ fn opaque_process_tints_mix_before_eps_color_conversion() {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 }
+
+/// RGB process tints flatten alpha after conversion, as explicit RGB pixels do at both levels.
+#[test]
+fn opaque_process_alpha_flattens_in_the_output_color_space() {
+    // GUARDS: source alpha changed Lab tint conversion instead of mixing the converted tint with paper.
+    let color = Color::lab(50.0, 80.0, 70.0);
+    for alpha in [96, 255] {
+        let mut d = colorized_doc(vec![0, 127, 255], Some(Paint::solid(color)));
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let mut png = Vec::new();
+        image::GrayAlphaImage::from_raw(3, 1, vec![0, alpha, 127, alpha, 255, alpha])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        d.images.insert("gray".into(), ImageBlob::png(png));
+        let mut control = d.clone();
+        control.node_mut(id).unwrap().extras_mut().colorize = None;
+        let rgba: Vec<_> = [255u8, 128, 0]
+            .into_iter()
+            .flat_map(|dark| {
+                let [r, g, b] = color.tinted(f32::from(dark) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                [r, g, b, alpha]
+            })
+            .collect();
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(3, 1, rgba).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        control.images.insert("gray".into(), ImageBlob::png(png));
+        for level in [Level::Two, Level::Three] {
+            let (_, actual, _) = colorized_samples(&d, level);
+            let (_, expected, _) = colorized_samples(&control, level);
+            assert_eq!(actual.len(), 9);
+            assert_eq!(actual.len(), expected.len());
+            assert!(actual.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1), "{level:?} alpha {alpha}: {actual:?} vs {expected:?}");
+        }
+    }
+}
+
+/// Selected process plates use the converted source tint before alpha is flattened.
+#[test]
+fn opaque_overprint_process_tints_are_converted_before_plate_selection() {
+    // GUARDS: process overprint passes scaled converted endpoints instead of converting each tint.
+    use vectorcraft_color::cms;
+    let intent = cms::active().settings().intent;
+    for color in [Color::lab(50.0, 20.0, 30.0), Color::gray(0.7), Color::cmyk(0.2, 0.8, 0.4, 0.1)] {
+        let full = color.to_cmyk_managed(intent);
+        let channels: Vec<_> = (0..4).filter(|&i| full[i] > 0.0).collect();
+        assert!(!channels.is_empty());
+        for alpha in [96, 255] {
+            let mut d = colorized_doc(vec![127], Some(Paint::solid(color)));
+            d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+            let id = d.layers[0].children().unwrap()[0].id;
+            let node = d.node_mut(id).unwrap();
+            node.extras_mut().colorize_opaque = true;
+            node.extras_mut().colorize_overprint = true;
+            let mut png = Vec::new();
+            image::GrayAlphaImage::from_raw(1, 1, vec![127, alpha])
+                .unwrap()
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            d.images.insert("gray".into(), ImageBlob::png(png));
+            let converted = color.tinted(128.0 / 255.0).to_cmyk_managed(intent);
+            for level in [Level::Two, Level::Three] {
+                let (_, actual, _) = colorized_samples(&d, level);
+                let selected = if level == Level::Two { &channels[..1] } else { channels.as_slice() };
+                let expected: Vec<_> = selected.iter().map(|&i| (converted[i] * f32::from(alpha)).round() as u8).collect();
+                assert!(!actual.is_empty());
+                assert_eq!(actual.len(), expected.len());
+                assert!(
+                    actual.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "{color:?} {level:?} alpha {alpha}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+}

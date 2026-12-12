@@ -20,7 +20,10 @@ pub(crate) fn image_tint(doc: &Document, n: &Node, ink: Ink) -> Option<images::T
         return None;
     }
     let rgb = |c: &vectorcraft_color::Color| ink.rgb(c).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-    Some(images::Tint { rgb: rgb(&c), paper: n.colorize_opaque().then(|| rgb(&vectorcraft_color::Color::WHITE)) })
+    Some(images::Tint {
+        rgb: rgb(&c),
+        paper: n.colorize_opaque().then(|| (c.into(), ink, ink::display_lut().1, vectorcraft_color::cms::profiles_generation())),
+    })
 }
 
 impl Renderer {
@@ -180,16 +183,27 @@ impl Renderer {
         } else if let Some(pm) = mips.then(|| self.kept_mip(f, im, embedded, outline, tint, unit)).flatten() {
             Some(Shown::whole(pm))
         } else {
-            self.image_pixmap(f.doc, &im.key, im.pixels.as_deref(), embedded, outline, !mips).map(|(key, pm)| {
+            self.image_pixmap(f.doc, &im.key, im.pixels.as_deref(), embedded, outline, !mips).and_then(|(key, pm)| {
+                let level = mip_level(unit, pm.width(), pm.height());
+                if let Some(tint) = tint.filter(|t| mips && level > 0 && t.paper.is_some()) {
+                    // Opaque tint curves can be nonlinear: convert source samples before
+                    // averaging, exactly as in a stack, without a full-size converted copy.
+                    let key = images::ImageKey { tint: Some(tint), mip: level, ..key };
+                    let pm = lookup(&key, true).or_else(|| {
+                        let pm = images::stacked(&[pm], &[tint], level)?.pop()?;
+                        Some(images::store().insert(key, Arc::new(pm)))
+                    })?;
+                    return Some(Shown::whole(pm));
+                }
                 // Shrunk first, so what is made of the pixels below is made of the ones drawn: a
                 // 141-megapixel photo is separated at the size it shows, not at its own (#4155).
                 let (key, pm) = if mips { image_mip(key, pm, unit) } else { (key, pm) };
                 let blob = f.doc.image_blob(im);
                 // Zoomed in on it, only the tiles in view.
                 if let Some(window) = in_view(f, im, &key, &pm, outline, tint) {
-                    return window_pixmap(f, &key, &pm, window, outline, tint, blob);
+                    return Some(window_pixmap(f, &key, &pm, window, outline, tint, blob));
                 }
-                Shown::whole(shown_pixmap(f, key, pm, outline, tint, blob))
+                Some(Shown::whole(shown_pixmap(f, key, pm, outline, tint, blob)))
             })
         };
         if let Some(Shown { pm, level: (lw, lh), at: (ax, ay) }) = shown {
@@ -319,7 +333,7 @@ impl Renderer {
             let NodeKind::Image(im) = &n.kind else { return None };
             let shown = doc.shown_image(n, im);
             let (mut k, pm) = self.image_pixmap(doc, &shown.key, shown.pixels.as_deref(), n.extras().embedded_profile, false, true)?;
-            k.tint = n.colorize_opaque().then_some(images::Tint { rgb: [0; 3], paper: Some([0; 3]) });
+            k.tint = n.colorize_opaque().then_some(images::Tint::OPAQUE);
             own.push((k, (pm.width(), pm.height())));
             pixels.push(pm);
             let tint = image_tint(doc, n, f.ink)?;
@@ -378,7 +392,7 @@ impl Renderer {
                 None => self.image_key(f.doc, &shown.key, shown.pixels.as_deref(), embedded, false).map(|(k, _)| k),
             };
             if let Some(k) = &mut key {
-                k.tint = n.colorize_opaque().then_some(images::Tint { rgb: [0; 3], paper: Some([0; 3]) });
+                k.tint = n.colorize_opaque().then_some(images::Tint::OPAQUE);
             }
             #[cfg(test)]
             {
@@ -393,7 +407,7 @@ impl Renderer {
                 None => match self.image_pixmap(f.doc, &shown.key, shown.pixels.as_deref(), embedded, false, false) {
                     Some((mut k, pm)) if self.charge_stack_work(u64::from(pm.width()) * u64::from(pm.height())) => {
                         let b = images::bilevel(&pm, n.colorize_opaque());
-                        k.tint = n.colorize_opaque().then_some(images::Tint { rgb: [0; 3], paper: Some([0; 3]) });
+                        k.tint = n.colorize_opaque().then_some(images::Tint::OPAQUE);
                         self.bilevel.insert(k, (b, stamp));
                         Some(b)
                     }

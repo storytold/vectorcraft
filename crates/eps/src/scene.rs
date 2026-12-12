@@ -224,6 +224,7 @@ enum Ink {
 struct InkPass {
     space: String,
     values: Vec<f32>,
+    process: Vec<usize>,
 }
 
 fn unit(v: f32) -> f32 {
@@ -1990,9 +1991,9 @@ impl<'a> Scene<'a> {
         }
         if self.o.level == Level::Three {
             let GradientSpace::Inks(space, _) = self.device_n_space(&process, &[])? else { return None };
-            return Some(vec![InkPass { space, values: process.iter().map(|&i| c[i]).collect() }]);
+            return Some(vec![InkPass { space, values: process.iter().map(|&i| c[i]).collect(), process }]);
         }
-        Some(process.iter().map(|&i| InkPass { space: self.process_separation(i), values: vec![c[i]] }).collect())
+        Some(process.iter().map(|&i| InkPass { space: self.process_separation(i), values: vec![c[i]], process: vec![i] }).collect())
     }
 
     /// The name of a Separation color space of process ink `i` (an index into CMYK) alone,
@@ -2113,8 +2114,19 @@ impl<'a> Scene<'a> {
                     continue;
                 }
                 let a = f32::from(v) / 255.0;
+                let opacity = alpha.as_ref().and_then(|a| a.get(i)).map_or(1.0, |&a| f32::from(a) / 255.0);
                 if let Some(pass) = pass {
-                    let mut samples: Vec<u8> = pass.values.iter().map(|&v| (255.0 * v * a).round() as u8).collect();
+                    let converted =
+                        opaque.then(|| *tints[usize::from(v)].get_or_insert_with(|| self.cms.to_cmyk(&color.tinted(a), self.cms.settings().intent)));
+                    let mut samples: Vec<u8> = pass
+                        .values
+                        .iter()
+                        .zip(&pass.process)
+                        .map(|(&value, &channel)| {
+                            let value = converted.map_or(value * a, |tinted| tinted[channel] * opacity);
+                            (255.0 * value).round() as u8
+                        })
+                        .collect();
                     if keyed
                         && samples.iter().all(|&s| s == 0)
                         && let Some(first) = samples.first_mut()
@@ -2126,7 +2138,7 @@ impl<'a> Scene<'a> {
                 }
                 match ink {
                     Ink::Spot { tint, .. } => {
-                        let mut sample = (255.0 * tint * a).round() as u8;
+                        let mut sample = (255.0 * tint * a * opacity).round() as u8;
                         if keyed && sample == key[0] {
                             sample = 1;
                         }
@@ -2139,7 +2151,7 @@ impl<'a> Scene<'a> {
                         if opaque {
                             // Tint in the source model before converting to the output space.
                             let tinted = tints[usize::from(v)].get_or_insert_with(|| self.process_tint(color, a, components));
-                            samples = (*tinted).map(|component| (255.0 * component).round() as u8);
+                            samples = (*tinted).map(|component| (255.0 * (paper + (component - paper) * opacity)).round() as u8);
                         } else {
                             for (sample, &component) in samples.iter_mut().zip(components.iter()).take(n) {
                                 *sample = (255.0 * (paper + (component - paper) * a)).round() as u8;
@@ -2345,18 +2357,13 @@ impl<'a> Scene<'a> {
 
 /// How much of its color each pixel of colorized image `blob` shows, with the width and the
 /// height, and with `opaque` the pixels' own alpha (`None` when every pixel is opaque). An opaque
-/// image's coverage is its darkness over white: a partly transparent pixel lays its tint as much as
-/// it is opaque. Another image's coverage is also its alpha, so it has none of its own.
+/// image keeps darkness separate from alpha so conversion precedes flattening over paper.
+/// Another image's coverage is also its alpha, so it has none of its own.
 fn colorized_coverage(blob: &ImageBlob, opaque: bool) -> Option<vectorcraft_doc::DarknessAndAlpha> {
     if !opaque {
         return blob.coverage().map(|(w, h, coverage)| (w, h, coverage, None));
     }
-    let (w, h, dark, alpha) = blob.darkness_and_alpha()?;
-    let coverage = match &alpha {
-        Some(a) => dark.iter().zip(a).map(|(&d, &a)| ((u32::from(d) * u32::from(a) + 127) / 255) as u8).collect(),
-        None => dark,
-    };
-    Some((w, h, coverage, alpha))
+    blob.darkness_and_alpha()
 }
 
 /// Coverage `coverage` of a `w` by `h` image as `imagemask` samples: one bit a pixel, set where the

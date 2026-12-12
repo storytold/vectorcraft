@@ -561,40 +561,96 @@ pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
     }
 }
 
-/// Pixels `pm` colorized with `tint`: each pixel takes the color, as opaque as the pixel is dark
-/// (255 less its Rec. 709 luma) times its alpha, so white pixels are transparent. With a paper
-/// color ([`Tint::paper`]) the pixel keeps its own alpha and shows the paper where it is light, so
-/// white pixels paint the paper.
+/// Pixels `pm` colorized with `tint`: coverage masks use darkness times source alpha;
+/// opaque images tint in the source color model, then convert and keep source alpha.
 pub(crate) fn colorized(pm: &Pixmap, tint: Tint) -> Pixmap {
-    let [r, g, b] = tint.rgb;
+    let table = tint.table();
     let mut out = pm.clone();
     for px in out.data_mut() {
-        let a = coverage(*px);
-        *px = match tint.paper {
-            Some(paper) => {
-                // The paper shows as much as the pixel is light, times its alpha.
-                let light = px.a as f32 - a;
-                let mix = |c: u8, p: u8| ((c as f32 * a + p as f32 * light) / 255.0).round() as u8;
-                PremulRgba8 { r: mix(r, paper[0]), g: mix(g, paper[1]), b: mix(b, paper[2]), a: px.a }
-            }
-            None => {
-                let mul = |c: u8| (c as f32 * a / 255.0).round() as u8;
-                PremulRgba8 { r: mul(r), g: mul(g), b: mul(b), a: a.round() as u8 }
-            }
-        };
+        let [r, g, b, a] = tint.rgba(*px, table.as_ref()).map(|v| v.round() as u8);
+        *px = PremulRgba8 { r, g, b, a };
     }
     out
 }
 
-/// The color a colorized image is drawn in ([`colorized`]), and for an opaque one
-/// ([`vectorcraft_doc::NodeExtras::colorize_opaque`]) the paper color its light pixels show.
+/// Source color components as bits, so image cache keys retain the authoring model exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TintColor {
+    Rgb([u32; 3]),
+    Cmyk([u32; 4]),
+    Gray(u32),
+    Lab([u32; 3]),
+}
+
+impl From<vectorcraft_color::Color> for TintColor {
+    fn from(color: vectorcraft_color::Color) -> Self {
+        use vectorcraft_color::Color;
+        match color {
+            Color::Rgb { r, g, b } => Self::Rgb([r, g, b].map(f32::to_bits)),
+            Color::Cmyk { c, m, y, k } => Self::Cmyk([c, m, y, k].map(f32::to_bits)),
+            Color::Gray { k } => Self::Gray(k.to_bits()),
+            Color::Lab { l, a, b } => Self::Lab([l, a, b].map(f32::to_bits)),
+        }
+    }
+}
+
+impl TintColor {
+    fn color(self) -> vectorcraft_color::Color {
+        use vectorcraft_color::Color;
+        match self {
+            Self::Rgb(v) => {
+                let [r, g, b] = v.map(f32::from_bits);
+                Color::rgb(r, g, b)
+            }
+            Self::Cmyk(v) => {
+                let [c, m, y, k] = v.map(f32::from_bits);
+                Color::cmyk(c, m, y, k)
+            }
+            Self::Gray(k) => Color::gray(f32::from_bits(k)),
+            Self::Lab(v) => {
+                let [l, a, b] = v.map(f32::from_bits);
+                Color::Lab { l, a, b }
+            }
+        }
+    }
+}
+
+/// A colorized image's endpoint, with its source color and conversion identity for opaque tints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Tint {
-    /// The color, as the frame's ink paints it.
     pub rgb: [u8; 3],
-    /// Paper white as the frame's ink paints it, for an opaque colorized image; `None`: its light
-    /// pixels are clear.
-    pub paper: Option<[u8; 3]>,
+    /// Opaque tints keep the source model, frame ink, settings and loaded-profile generations.
+    /// `None` retains coverage-mask behavior, with clear white pixels.
+    pub paper: Option<(TintColor, Ink, u64, u64)>,
+}
+
+impl Tint {
+    /// Coverage-only marker in stack keys, independent of the image's displayed color.
+    pub(crate) const OPAQUE: Self = Self { rgb: [0; 3], paper: Some((TintColor::Gray(0), Ink::Display, 0, 0)) };
+
+    /// Built only when derived pixels are missing from the image cache, then shared by every
+    /// pixel of that image. Each darkness is applied before the frame's color conversion.
+    fn table(self) -> Option<[[f32; 3]; 256]> {
+        let (color, ink, _, _) = self.paper?;
+        let color = color.color();
+        Some(std::array::from_fn(|dark| ink.rgb(&color.tinted(dark as f32 / 255.0))))
+    }
+
+    /// Premultiplied channels in byte units. Transparent samples never divide by zero.
+    fn rgba(self, px: PremulRgba8, table: Option<&[[f32; 3]; 256]>) -> [f64; 4] {
+        let dark = coverage(px);
+        if let Some(table) = table {
+            if px.a == 0 {
+                return [0.0; 4];
+            }
+            let at = (dark * 255.0 / f32::from(px.a)).round().clamp(0.0, 255.0) as usize;
+            let [r, g, b] = table[at].map(|v| f64::from(v.clamp(0.0, 1.0)) * f64::from(px.a));
+            [r, g, b, f64::from(px.a)]
+        } else {
+            let [r, g, b] = self.rgb.map(|v| f64::from(v) * f64::from(dark) / 255.0);
+            [r, g, b, f64::from(dark)]
+        }
+    }
 }
 
 /// How much of pixel `px` colorizing paints ([`colorized`]), from 0 to 255: its darkness (255 less
@@ -638,7 +694,8 @@ thread_local! {
 ///
 /// One pass over the stack from the top, a source row at a time, with `t` carried down from image to
 /// image: the work grows with the pixels times the images, not their square, and the scratch with
-/// a row of the source and a row of the level for each image, however coarse the level.
+/// a row of the source and a row of the level for each image, plus a fixed tint table per opaque
+/// image, however coarse the level.
 pub(crate) fn stacked(images: &[Arc<Pixmap>], tints: &[Tint], level: u8) -> Option<Vec<Pixmap>> {
     let first = images.first()?;
     if tints.len() != images.len() || images.iter().any(|a| a.width() != first.width() || a.height() != first.height()) {
@@ -651,26 +708,22 @@ pub(crate) fn stacked(images: &[Arc<Pixmap>], tints: &[Tint], level: u8) -> Opti
     }
     let side = 1usize << level.min(16);
     let mut out: Vec<Vec<PremulRgba8>> = images.iter().map(|_| Vec::with_capacity(ow * oh)).collect();
+    let tables: Vec<_> = tints.iter().map(|t| t.table().map(Box::new)).collect();
     let mut open = vec![1.0f64; w];
     // Weighted premultiplied RGBA, unweighted RGBA for fully hidden cells, open area and count.
-    // Only one source row and one output row per image are kept.
+    // One source row and one output row per image, plus an opaque image's fixed tint table.
     let mut sums = vec![[0.0f64; 10]; ow * images.len()];
     #[cfg(test)]
-    STACKED_SCRATCH.with(|s| s.set(open.len() + 10 * sums.len()));
+    STACKED_SCRATCH.with(|s| s.set(open.len() + 10 * sums.len() + tables.iter().flatten().count() * 256 * 3));
     for oy in 0..oh {
         sums.fill([0.0; 10]);
         for y in oy * side..((oy + 1) * side).min(h) {
             open.fill(1.0);
-            for ((im, tint), row_sums) in images.iter().zip(tints).zip(sums.chunks_mut(ow.max(1))).rev() {
+            for (((im, tint), table), row_sums) in images.iter().zip(tints).zip(&tables).zip(sums.chunks_mut(ow.max(1))).rev() {
                 let row = im.data().get(y * w..(y + 1) * w).unwrap_or_default();
                 for (x, (px, t)) in row.iter().zip(open.iter_mut()).enumerate() {
-                    let dark = f64::from(coverage(*px)) / 255.0;
-                    let alpha = if tint.paper.is_some() { f64::from(px.a) / 255.0 } else { dark };
-                    let mut rgba = [0.0; 4];
-                    for (i, &ink) in tint.rgb.iter().enumerate() {
-                        rgba[i] = f64::from(ink) * dark + tint.paper.map_or(0.0, |paper| f64::from(paper[i]) * (alpha - dark));
-                    }
-                    rgba[3] = alpha * 255.0;
+                    let rgba = tint.rgba(*px, table.as_deref());
+                    let alpha = rgba[3] / 255.0;
                     if let Some(s) = row_sums.get_mut(x >> level) {
                         for (i, v) in rgba.into_iter().enumerate() {
                             s[i] += v * *t;

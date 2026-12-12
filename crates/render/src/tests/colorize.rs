@@ -724,3 +724,94 @@ fn an_opaque_colorized_midtone_draws_the_same_beside_transparency() {
     assert!(near(alone, beside, 1), "alone {alone:?}, beside transparency {beside:?}");
     assert!(alone[1] < 250 && alone[1] > 5, "a midtone, got {alone:?}");
 }
+
+/// Opaque midtones match fills tinted in the source model on each drawing plane, while
+/// coverage masks keep their darkness as opacity. The same conversion feeds stacked mips.
+#[test]
+fn opaque_tints_convert_the_source_color_before_display_and_stack_sampling() {
+    // GUARDS: converting endpoints before tinting changes CMYK and Lab midtones.
+    use crate::ink::Ink;
+    use vello_cpu::color::PremulRgba8;
+    let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::DEVICE_CMYK.into(), ..Default::default() };
+    let cms = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
+    vectorcraft_color::cms::with_active(cms, || {
+        for color in [Color::cmyk(0.5, 0.0, 0.0, 0.5), Color::lab(50.0, 80.0, 70.0), Color::gray(0.5), Color::rgb(1.0, 0.0, 0.0)] {
+            let mut d = doc(ImageBlob::new("image/tiff", gray_pixel_tiff(128)), Some(Paint::solid(color)));
+            let id = d.layers[0].children().unwrap()[1].id;
+            d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+            for ink in [Ink::Display, Ink::Cmy, Ink::K, Ink::Display.darkened(0.1)] {
+                let tint = crate::renderer::image_tint(&d, d.node(id).unwrap(), ink).unwrap();
+                for alpha in [0, 96, 255] {
+                    let gray = (128.0 * f32::from(alpha) / 255.0).round() as u8;
+                    let px = PremulRgba8 { r: gray, g: gray, b: gray, a: alpha };
+                    let pm = Arc::new(vello_cpu::Pixmap::from_parts(vec![px; 4], 2, 2));
+                    let converted = crate::images::colorized(&pm, tint);
+                    let levels = crate::images::stacked(&[pm], &[tint], 1).unwrap();
+                    assert_eq!(levels.len(), 1);
+                    let dark = if alpha == 0 { 0.0 } else { ((1.0 - f32::from(gray) / f32::from(alpha)) * 255.0).round() / 255.0 };
+                    let want = ink.rgb(&color.tinted(dark)).map(|v| (v.clamp(0.0, 1.0) * f32::from(alpha)).round() as u8);
+                    for shown in [converted.data()[0], levels[0].data()[0]] {
+                        assert_eq!(shown.a, alpha, "source alpha is independent of tint");
+                        assert!(
+                            near([shown.r, shown.g, shown.b, shown.a], [want[0], want[1], want[2], alpha], 1),
+                            "{color:?} {ink:?} {alpha}: {shown:?} vs {want:?}"
+                        );
+                    }
+                }
+            }
+            // The public drawing path and its retained pixels agree with a tinted fill.
+            let opts = RenderOptions { smooth_images: false, ..Default::default() };
+            let mut renderer = Renderer::new();
+            let want = color.tinted(127.0 / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            for kept_images_only in [false, true] {
+                let shown = renderer.render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { kept_images_only, ..opts.clone() });
+                assert!(near(shown.pixel(10, 10), [want[0], want[1], want[2], 255], 1));
+            }
+            d.node_mut(id).unwrap().extras_mut().colorize_opaque = false;
+            let mask = renderer.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+            let endpoint = color.to_rgb();
+            let want = [endpoint[0] * 127.0, endpoint[1] * 127.0 + 128.0, endpoint[2] * 127.0].map(|v| v.round() as u8);
+            assert!(near(mask, [want[0], want[1], want[2], 255], 2), "coverage masks keep their old behavior");
+            let good = d.images.insert("pic".into(), ImageBlob::png(vec![1, 2, 3])).unwrap();
+            d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+            let failed = renderer.render(&d, 40, 20, Affine::IDENTITY, &opts);
+            d.images.insert("pic".into(), good);
+            d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+            let recovered = renderer.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+            let fresh = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+            assert_eq!(recovered, fresh, "repair must not retain failed or coverage-mask pixels");
+            assert_ne!(failed.pixel(10, 10), recovered, "unreadable pixels must not reuse a cached tint");
+        }
+    });
+}
+
+/// Identical converted endpoints can have different tint curves; cached pixels must retain
+/// the source model and the active conversion, including on warm renders.
+#[test]
+fn opaque_tint_cache_distinguishes_source_models_and_color_settings() {
+    // GUARDS: endpoint-only keys reused pixels for different source tint curves.
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    let settings = ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..Default::default() };
+    let mut d = doc(ImageBlob::new("image/tiff", gray_pixel_tiff(128)), Some(Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.5))));
+    let id = d.layers[0].children().unwrap()[1].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let mut renderer = Renderer::new();
+    let opts = RenderOptions { smooth_images: false, ..Default::default() };
+    for settings in [settings, ColorSettings::default()] {
+        cms::with_active(Arc::new(Cms::new(&settings).unwrap()), || {
+            let source = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+            let [r, g, b] = source.to_rgb();
+            let endpoint = Color::rgb(r, g, b);
+            let mut seen = Vec::new();
+            for color in [source, endpoint, source] {
+                d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(Paint::solid(color)));
+                let shown = renderer.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+                let fresh = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+                assert_eq!(shown, fresh, "source or conversion changes invalidate cached tints");
+                seen.push(shown);
+            }
+            assert_ne!(seen[0], seen[1], "equal endpoints do not imply equal midtones");
+            assert_eq!(seen[0], seen[2], "the source model's cached pixels remain reusable");
+        });
+    }
+}

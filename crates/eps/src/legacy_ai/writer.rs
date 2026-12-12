@@ -1228,14 +1228,20 @@ impl<'a> Writer<'a> {
             let mut tints = [None; 256];
             let samples: Vec<u8> = coverage
                 .iter()
-                .flat_map(|&a| {
+                .enumerate()
+                .flat_map(|(i, &a)| {
                     if opaque {
+                        // Coverage already includes alpha. Recover darkness from the decoded
+                        // source instead, then flatten the converted color over paper.
+                        let [r, g, b, alpha] = image::GenericImageView::get_pixel(img.as_ref(), x0 + i as u32 % w, y0 + i as u32 / w).0;
+                        let dark = (255.0 - (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b))).clamp(0.0, 255.0).round() as u8;
                         // Scale the source inks before converting, once per darkness level.
-                        *tints[usize::from(a)].get_or_insert_with(|| {
+                        let tinted = *tints[usize::from(dark)].get_or_insert_with(|| {
                             paint
                                 .color()
-                                .map_or([0; 3], |c| c.tinted(f32::from(a) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
-                        })
+                                .map_or([0; 3], |c| c.tinted(f32::from(dark) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+                        });
+                        tinted.map(|c| over(c, alpha))
                     } else {
                         rgb.map(|c| over(c, a))
                     }

@@ -435,3 +435,51 @@ fn opaque_tint_members_hide_lower_masks_before_averaging_the_stack() {
         assert!(close(got, fresh, 1.0), "changed coverage: {got:?}, fresh {fresh:?}");
     }
 }
+
+/// Adding a clear image on the same grid cannot change a reduced image's tint curve.
+#[test]
+fn opaque_tint_mips_match_a_stack_with_a_clear_member() {
+    // GUARDS: reducing grayscale before nonlinear tint conversion changed standalone colors.
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    let settings = ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..Default::default() };
+    cms::with_active(Arc::new(Cms::new(&settings).unwrap()), || {
+        for color in [Color::cmyk(0.5, 0.0, 0.0, 0.5), Color::lab(50.0, 80.0, 70.0)] {
+            for opaque in [true, false] {
+                for alpha in [96, 255] {
+                    let mut alone = stacked_by(64, &[color], |_, x, y| (x + y) % 2 == 0);
+                    let mut together = stacked_by(64, &[color, Color::gray(0.0)], |i, x, y| i == 0 && (x + y) % 2 == 0);
+                    let mut png = Vec::new();
+                    let samples = (0..64 * 64).flat_map(|i| [if (i % 64 + i / 64) % 2 == 0 { 0 } else { 255 }, alpha]).collect();
+                    image::GrayAlphaImage::from_raw(64, 64, samples)
+                        .unwrap()
+                        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                        .unwrap();
+                    for d in [&mut alone, &mut together] {
+                        let id = d.layers[0].children().unwrap()[1].id;
+                        d.node_mut(id).unwrap().extras_mut().colorize_opaque = opaque;
+                        d.images.insert("ink0".into(), ImageBlob::png(png.clone()));
+                    }
+                    let mut r = Renderer::new();
+                    for px in [1.0, 0.5] {
+                        let opts = RenderOptions { image_mips: true, smooth_images: false, ..Default::default() };
+                        let stacked = mean(&together, px, &opts);
+                        for kept_images_only in [false, true] {
+                            let got = mean_by(&mut r, &alone, px, &RenderOptions { kept_images_only, ..opts.clone() });
+                            assert!(
+                                close(got, stacked, 2.0),
+                                "{color:?}, opaque {opaque}, alpha {alpha}, scale {px}, kept {kept_images_only}: {got:?} vs {stacked:?}"
+                            );
+                        }
+                    }
+                    let opts = RenderOptions { image_mips: true, ..Default::default() };
+                    let good = alone.images.insert("ink0".into(), ImageBlob::png(vec![1, 2, 3])).unwrap();
+                    let failed = mean_by(&mut r, &alone, 1.0, &opts);
+                    alone.images.insert("ink0".into(), good);
+                    let repaired = mean_by(&mut r, &alone, 1.0, &opts);
+                    assert!(!close(failed, repaired, 2.0), "unreadable source must not reuse tinted mips");
+                    assert!(close(repaired, mean(&together, 1.0, &opts), 2.0), "repaired source must recover converted mips");
+                }
+            }
+        }
+    });
+}

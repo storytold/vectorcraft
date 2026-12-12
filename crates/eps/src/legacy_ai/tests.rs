@@ -3059,3 +3059,47 @@ fn opaque_warped_images_cache_alpha_and_reset_for_the_next_source() {
     assert_eq!(out.warnings, [IMAGE_ALPHA, UNDECODED], "the broken source is reported and later sources still export");
     assert!(rasters(std::str::from_utf8(&out.bytes).unwrap()).len() > 3, "each source has multiple pieces");
 }
+
+/// Flattening an opaque tint over white matches explicit RGB pixels of that tint and alpha.
+#[test]
+fn opaque_tint_alpha_flattens_after_rgb_conversion() {
+    // GUARDS: multiplying darkness by alpha before conversion changes nonlinear tint colors.
+    let color = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+    let samples = |doc: &Document| {
+        let text = String::from_utf8(write(doc).bytes).unwrap();
+        let images = rasters(&text);
+        assert_eq!(images.len(), 1);
+        let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+        hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect::<Vec<_>>()
+    };
+    for alpha in [0, 96, 255] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut node = colorized_image(&mut doc, (2, 1), vec![0, 128], &Paint::solid(color), (10.0, 10.0));
+        let NodeKind::Image(im) = &node.kind else { panic!("image") };
+        let key = im.key.clone();
+        let mut png = Vec::new();
+        image::GrayAlphaImage::from_raw(2, 1, vec![0, alpha, 128, alpha])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        doc.images.insert(key.clone(), ImageBlob::png(png));
+        node.extras_mut().colorize_opaque = true;
+        let id = node.id;
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        let actual = samples(&doc);
+        let rgba: Vec<_> = [255u8, 127]
+            .into_iter()
+            .flat_map(|dark| {
+                let [r, g, b] = color.tinted(f32::from(dark) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                [r, g, b, alpha]
+            })
+            .collect();
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(2, 1, rgba).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        doc.images.insert(key, ImageBlob::png(png));
+        doc.node_mut(id).unwrap().extras_mut().colorize = None;
+        let expected = samples(&doc);
+        assert_eq!(actual.len(), 6);
+        assert_eq!(actual, expected, "alpha {alpha}: tint pixels must flatten like explicit color pixels");
+    }
+}

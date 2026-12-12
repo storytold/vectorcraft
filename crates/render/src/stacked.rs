@@ -194,7 +194,7 @@ impl Renderer {
             kept &= shown.pixels.is_some() || doc.images.contains_key(&shown.key);
             let (mut key, size) = self.stack_member_key(doc, n, &shown)?;
             // Occlusion depends on source alpha for an opaque member, darkness otherwise.
-            key.tint = n.colorize_opaque().then_some(crate::images::Tint { rgb: [0; 3], paper: Some([0; 3]) });
+            key.tint = n.colorize_opaque().then_some(crate::images::Tint::OPAQUE);
             own.push((key, size));
         }
         let cmyk = own.iter().any(|(k, _)| k.luts.0 != 0);
