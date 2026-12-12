@@ -520,6 +520,57 @@ fn an_automated_bevel_choice_enables_its_controls() {
     }
 }
 
+// Whole app frames check page changes, dependent controls, and preview rollback together.
+#[test]
+fn automated_hidden_lighting_choices_enable_their_controls() {
+    use craft::ui::dialog::StackDialog as _;
+
+    for (effect, key, off, on) in [
+        (EXTRUDE, "shade", json!(false), json!(true)),
+        (CLASSIC_EXTRUDE, "surface", json!("none"), json!("diffuse")),
+        (CLASSIC_REVOLVE, "surface", json!("none"), json!("diffuse")),
+        (CLASSIC_ROTATE, "surface", json!("none"), json!("diffuse")),
+    ] {
+        let mut h = drawn(SQUARE, effect);
+        let before = source(&h);
+        let enabled = |h: &ThreeD, label: &str| !h.fixture.tree().is_disabled_key(h.target(label).node);
+        for (value, available) in [(off, false), (on.clone(), true)] {
+            h.set("__page", json!("rotation"));
+            h.set(key, value.clone());
+            h.set("__page", json!("lighting"));
+            assert_eq!(enabled(&h, "Ambient Light"), available, "{effect}: the hidden {key} controls lighting");
+            assert_eq!(stored(&h, effect)[key], value, "the preview keeps the setting's JSON type");
+        }
+        if key == "surface" {
+            for (color, spots) in [("custom", false), ("black", true)] {
+                h.set("__page", json!("rotation"));
+                h.set("shadingColor", json!(color));
+                h.set("__page", json!("lighting"));
+                assert_eq!(enabled(&h, "Preserve Spot Colors"), spots, "{effect}: the hidden shading choice controls spot preservation");
+                assert_eq!(color_well(&h).is_some(), !spots, "the custom color row follows the hidden choice");
+            }
+            h.set("__page", json!("rotation"));
+            h.set(key, json!("invalid"));
+            h.ok();
+            assert!(h.app().three_d_dialog.is_some(), "an invalid choice cannot apply");
+            assert_eq!(doc(&h), before, "a refused preview leaves the drawing unchanged");
+        } else {
+            h.set("__page", json!("rotation"));
+            let fields = h.fields();
+            let ctx = h.fixture.ctx().clone();
+            let refused = super::super::three_d::with_fields(&mut h.app(), |d| d.set_json_field(&ctx, key, json!("invalid")));
+            assert!(refused.unwrap().is_err(), "an invalid Boolean is refused");
+            assert_eq!(h.fields(), fields, "refusal keeps the draft");
+        }
+        h.set(key, on.clone());
+        h.set("__page", json!("lighting"));
+        assert!(enabled(&h, "Ambient Light"), "a valid edit restores the controls");
+        h.ok();
+        assert!(h.app().three_d_dialog.is_none(), "a valid edit applies after refusal");
+        assert_eq!(stored(&h, effect)[key], on);
+    }
+}
+
 #[test]
 fn automated_bevel_null_clears_the_choice_and_companions() {
     for effect in [EXTRUDE, CLASSIC_EXTRUDE] {
@@ -565,7 +616,7 @@ fn automated_bevel_objects_reach_engine_validation() {
             h.set("preview", json!(true));
             let before = source(&h);
             h.set("__page", json!(page));
-            for bad in [json!({"custom": 3}), json!({"custom": "Missing"})] {
+            for bad in [json!("missing"), json!(3.25), json!(true), json!([]), json!({"custom": 3}), json!({"custom": "Missing"})] {
                 h.set("bevel", bad.clone());
                 assert_eq!(h.json("bevel"), bad, "the draft is preserved for engine validation");
                 h.ok();
@@ -603,7 +654,7 @@ fn classic_cap_values_apply_from_every_hidden_page_after_a_refused_edit() {
                 let refused = super::super::three_d::with_fields(&mut h.app(), |d| d.set_json_field(&ctx, "cap", json!("invalid")));
                 assert!(refused.unwrap().is_err(), "an invalid cap choice is refused");
                 assert_eq!(h.fields(), before, "refusal preserves the draft");
-                h.set("cap", json!(cap.to_string()));
+                h.set("cap", json!(cap));
                 h.set("__page", json!(page));
                 h.ok();
                 assert!(h.app().three_d_dialog.is_none(), "{effect}/{page} applies cap {cap}");
