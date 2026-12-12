@@ -335,7 +335,7 @@ impl Session {
             return false;
         }
         let arrow = match self.hover_tool_id(mods) {
-            "directSelection" => "selection",
+            "directSelection" | "groupSelection" => "selection",
             "selection" => "directSelection",
             _ => return false,
         };
