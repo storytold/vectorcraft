@@ -891,3 +891,50 @@ fn text_clipping_does_not_keep_the_painted_area_frame() {
     s.execute("object.clippingMask.release", &json!({})).unwrap();
     assert!(s.doc().unwrap().doc.node(id).unwrap().extras().area_frame_appearance.is_none(), "releasing the mask does not bring frame color back");
 }
+
+#[test]
+fn exports_draw_the_area_frame_paint_under_live_type() {
+    use vectorcraft_doc::Document;
+
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    let doc: Document = (*s.doc().unwrap().doc).clone();
+    let mut bare = doc.clone();
+    bare.node_mut(id).unwrap().extras_mut().area_frame_appearance = None;
+    fn svg(d: &Document) -> Vec<u8> {
+        vectorcraft_svg::export(d, &Default::default()).into_bytes()
+    }
+    fn pdf(d: &Document) -> Vec<u8> {
+        vectorcraft_pdf::export(d, &vectorcraft_pdf::PdfOptions { created: Some(0), ..vectorcraft_pdf::PdfOptions::uncompressed() }).unwrap()
+    }
+    fn eps(d: &Document) -> Vec<u8> {
+        let o = vectorcraft_eps::EpsOptions { region: Rect::new(0.0, 0.0, 240.0, 180.0), created: Some(0), ..Default::default() };
+        vectorcraft_eps::export(d, &o, None, None).unwrap().bytes
+    }
+    fn ai(d: &Document) -> Vec<u8> {
+        vectorcraft_eps::export_ai_editing(d, &vectorcraft_eps::AiEditingOptions { created: Some(0), ..Default::default() }).unwrap().program
+    }
+    type Export = fn(&Document) -> Vec<u8>;
+    let exports: [(&str, Export); 4] = [("SVG", svg), ("PDF", pdf), ("EPS", eps), ("AI", ai)];
+    for (name, export) in exports {
+        assert_eq!(export(&bare), export(&bare), "{name} writes the same bytes each time");
+        assert_ne!(export(&doc), export(&bare), "{name} writes the frame paint");
+    }
+}
+
+#[test]
+fn converting_area_type_to_point_type_drops_the_frame_paint() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let frame_paint = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().extras().area_frame_appearance.is_some();
+    s.execute("select.none", &json!({})).unwrap();
+    sel(&mut s, &[id]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    assert!(!frame_paint(&s), "point type has no frame to paint");
+    s.execute("type.convertToAreaType", &json!({})).unwrap();
+    assert!(!frame_paint(&s), "a new frame starts unpainted");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(frame_paint(&s), "undo brings the painted frame back");
+}
