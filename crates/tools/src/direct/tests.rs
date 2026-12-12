@@ -3511,6 +3511,43 @@ fn select_behind_is_measured_once_for_a_point() {
     assert_eq!(MEASURED_PARTS.get() - before, 1, "measured for the first ask only");
 }
 
+#[test]
+fn select_behind_updates_after_handle_geometry_changes() {
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let square = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+    d.insert(Some(layer), 0, Node::path(id, square, Appearance::default_art())).unwrap();
+    let back_id = d.alloc_id();
+    let back = craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 250.0, 250.0));
+    d.insert(Some(layer), 0, Node::path(back_id, back, Appearance::default_art())).unwrap();
+    let paint = paint();
+    let mut picked = Selection::default();
+    picked.add(id);
+    let memo = crate::select::PreviewMemo::default();
+    let mut c =
+        ToolContext { preview_memo: Some(&memo), select_behind: true, behind_armed: true, theme_handle_side: 12.0, ..cx(&d, &picked, &paint) };
+    let at = Point::new(194.5, 194.5);
+    assert!(!crate::select::selects_behind_at(&c, at));
+    c.theme_handle_side = 8.0;
+    assert!(crate::select::selects_behind_at(&c, at));
+    assert!(crate::select::selects_behind_at(&c, at));
+    c.theme_handle_side = 12.0;
+    assert!(!crate::select::selects_behind_at(&c, at));
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    c.screen = Some(crate::ScreenFrame {
+        origin: Point::ORIGIN,
+        right: Vec2::new(diagonal, diagonal),
+        down: Vec2::new(-diagonal, diagonal),
+        size: (400.0, 400.0),
+    });
+    assert!(crate::select::selects_behind_at(&c, at));
+    assert!(crate::select::selects_behind_at(&c, at));
+    c.screen = None;
+    assert!(!crate::select::selects_behind_at(&c, at));
+}
+
 /// With two selected groups whose anchors sit on the same point, the highlighted anchor is the one
 /// a press takes: the front group's, whatever order the groups were selected in.
 #[test]

@@ -69,7 +69,10 @@ mod cursor;
 mod input;
 mod readout;
 
-pub use context::{GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, nudge_step, ordinary_isolation};
+pub use context::{
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, nudge_step,
+    ordinary_isolation,
+};
 pub use cursor::Cursor;
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
@@ -733,6 +736,7 @@ pub(crate) mod testutil {
             auto_add_delete: true,
             selection_tolerance: 3.0,
             anchor_size: 3,
+            theme_handle_side: DEFAULT_THEME_HANDLE_SIDE,
             path_only: false,
             unfilled_interiors: false,
             type_path_only: false,

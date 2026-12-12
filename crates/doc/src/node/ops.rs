@@ -835,12 +835,24 @@ impl Node {
     }
 
     /// Fix this node's unplaced gradients to their fit on its current bounds (before a transform
-    /// or warp that refitting wouldn't reproduce). Descendants pin their own when transformed.
+    /// or warp that refitting wouldn't reproduce). Type and symbol instances in perspective fit
+    /// them to their flat bounds, as their art is drawn flat and then projected. Descendants pin
+    /// their own when transformed.
     pub fn pin_gradients(&mut self) {
         if self.appearance.has_unplaced_gradient()
-            && let Some(b) = self.geometric_bounds()
+            && let Some(b) = self.flat_geometric_bounds()
         {
             self.appearance.pin_gradients(b);
+        }
+    }
+
+    /// [`Node::geometric_bounds`], with type and symbol instances measured flat, before any
+    /// projection they are drawn through.
+    fn flat_geometric_bounds(&self) -> Option<Rect> {
+        match &self.kind {
+            NodeKind::Text(t) => t.bounds(),
+            NodeKind::SymbolInstance { xf, .. } => Some(xf.transform_rect_bbox(SYMBOL_SQUARE)),
+            _ => self.geometric_bounds(),
         }
     }
 

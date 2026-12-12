@@ -12,6 +12,7 @@ use craft::ui::canvas::canvas_space;
 use craft::ui::canvas_controls::path_runs;
 use craft::ui::contract::{Access, Bind, Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _};
 use craft::ui::primitives::{DataWidth, PaintShape, StrokeColor, StrokeWidth};
+use craft::ui::runtime::env::Env;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
 use craft_geom::shapes::CornerKind as DocCornerKind;
 use egui::{Color32, Pos2, Response, vec2};
@@ -545,7 +546,8 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &craft::u
             CornerWidgets::new("Live Corners", Bind::given(targets)).id_salt(at).reach(TransformReach::Shown).color(color).show_at(ui, rect);
         }
         if let Some(b) = &shown {
-            show_box(ui, rect, b);
+            let side = super::selection::box_handle_side(&app.session.prefs, Env::of(ui).tokens.tokens().size.handle.md);
+            show_box(ui, rect, b, side);
         }
     }
     let widgets = ShapeWidgets::of(app, tool, edges, shown.as_ref(), space.view.zoom, space.view.rotation);
@@ -567,14 +569,16 @@ pub(super) fn show_hollow_corners(app: &VectorcraftApp, ui: &mut egui::Ui, space
     }
 }
 
-/// The box and its eight handles, drawn in the layer colour and answering nothing.
-fn show_box(ui: &mut egui::Ui, rect: egui::Rect, b: &ShownBox) {
+/// The box and its eight handles, drawn in the layer colour and answering nothing. The handles are `handle_side`
+/// points square ([`super::selection::box_handle_side`]).
+fn show_box(ui: &mut egui::Ui, rect: egui::Rect, b: &ShownBox, handle_side: f32) {
     let state = BoxState::new(b.obox.corners().map(doc_point), doc_point(b.obox.center()));
     let r = b.obox.rect;
     TransformBox::new("Bounding box", Bind::given(state), Rect::new(r.x0, r.y0, r.x1, r.y1), 0.0)
         .reach(TransformReach::Shown)
         .reference_point(false)
         .color(b.color)
+        .handle_side(handle_side)
         .show_at(ui, rect);
 }
 

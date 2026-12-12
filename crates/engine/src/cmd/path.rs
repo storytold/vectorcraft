@@ -1168,6 +1168,55 @@ fn selected_paths(s: &Session) -> Result<Vec<NodeId>> {
     Ok(out)
 }
 
+/// Whether the selection can use Join from a menu. Explicit command arguments have their own validation.
+pub fn can_join_selection(s: &Session) -> std::result::Result<(), String> {
+    has_selected_path(s)?;
+    let st = s.active().ok_or("no document open")?;
+    let can_merge = st.selection.anchors.iter().any(|(id, picked)| {
+        let Some(path) = st.doc.node(*id).and_then(Node::path_data) else { return false };
+        picked.iter().any(|&(si, ai)| {
+            let Some(sp) = path.subpaths.get(si) else { return false };
+            let next = if sp.closed && sp.anchors.len() > 2 && ai == sp.anchors.len() - 1 { 0 } else { ai.saturating_add(1) };
+            picked.contains(&(si, next)) && sp.anchors.get(ai).zip(sp.anchors.get(next)).is_some_and(|(a, b)| coincident_join_anchors(a, b))
+        })
+    });
+    if can_merge {
+        return Ok(());
+    }
+    match selected_join_ends(st).as_slice() {
+        [(_, _, "both")] | [_, _] => return Ok(()),
+        [_, _, _, ..] => return Err("select exactly two path ends to join".into()),
+        _ => {}
+    }
+    let paths = selected_paths(s).map_err(|error| error.to_string())?;
+    let has_open_path =
+        paths.iter().filter_map(|id| st.doc.node(*id).and_then(Node::path_data)).any(|path| path.subpaths.iter().any(joinable_subpath));
+    if has_open_path { Ok(()) } else { Err("select paths to join".into()) }
+}
+
+fn joinable_subpath(sp: &SubPath) -> bool {
+    !sp.closed && !sp.anchors.is_empty()
+}
+
+/// Open subpaths with a direct-selected end and which end was picked.
+fn selected_join_ends(st: &crate::DocState) -> Vec<(NodeId, usize, &'static str)> {
+    let mut ends = vec![];
+    for (&id, picked) in &st.selection.anchors {
+        let Some(path) = st.doc.node(id).and_then(Node::path_data) else { continue };
+        for (si, sp) in path.subpaths.iter().enumerate().filter(|(_, sp)| joinable_subpath(sp)) {
+            let last = sp.anchors.len() - 1;
+            let end = match (picked.contains(&(si, 0)), picked.contains(&(si, last))) {
+                (true, true) if last > 0 => "both",
+                (true, _) => "first",
+                (_, true) => "last",
+                _ => continue,
+            };
+            ends.push((id, si, end));
+        }
+    }
+    ends
+}
+
 /// The paths in the subtrees of `ids` (in groups and compound paths too), each once.
 pub(super) fn paths_in(d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<NodeId> {
     let mut out = BTreeSet::new();
@@ -1295,6 +1344,10 @@ fn join_point(sp: &mut SubPath, ai: usize, smooth: bool) {
     }
 }
 
+fn coincident_join_anchors(a: &Anchor, b: &Anchor) -> bool {
+    a.p.distance(b.p) < 1e-6
+}
+
 #[cfg(test)]
 thread_local! {
     /// Anchors that [`merge_coincident`] moved to a lower index of their vector on this thread.
@@ -1305,7 +1358,6 @@ thread_local! {
 /// keeps the first one's incoming handle and the last one's outgoing handle. Returns how many
 /// anchors went.
 fn merge_coincident(sp: &mut SubPath, picked: impl Fn(usize) -> bool, join_kind: Option<bool>) -> usize {
-    let same = |a: &Anchor, b: &Anchor| a.p.distance(b.p) < 1e-6;
     let before = sp.anchors.len();
     // The closing pair of a closed path first: taking the last anchor moves no other index.
     if sp.closed
@@ -1313,7 +1365,7 @@ fn merge_coincident(sp: &mut SubPath, picked: impl Fn(usize) -> bool, join_kind:
         && picked(0)
         && picked(before - 1)
         && let (Some(&first), Some(&last)) = (sp.anchors.first(), sp.anchors.last())
-        && same(&first, &last)
+        && coincident_join_anchors(&first, &last)
     {
         if let Some(first) = sp.anchors.first_mut() {
             first.h_in = last.h_in;
@@ -1336,7 +1388,7 @@ fn merge_coincident(sp: &mut SubPath, picked: impl Fn(usize) -> bool, join_kind:
         if picked(i - 1)
             && picked(i)
             && let (Some(&a), Some(&b)) = (anchors.get(i - 1), anchors.get(i))
-            && same(&a, &b)
+            && coincident_join_anchors(&a, &b)
         {
             if let Some(a) = anchors.get_mut(i - 1) {
                 a.h_out = b.h_out;
@@ -1651,32 +1703,7 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // An explicit `ends` names the ends to join: the direct selection only decides when it is absent.
-    let direct_ends: Vec<(NodeId, usize, &'static str)> = if ends.is_some() {
-        vec![]
-    } else {
-        let st = s.doc()?;
-        let mut ends = vec![];
-        for (&id, picked) in &st.selection.anchors {
-            if let Some(pd) = st.doc.node(id).and_then(|n| n.path_data()) {
-                for (si, sp) in pd.subpaths.iter().enumerate() {
-                    if sp.closed || sp.anchors.is_empty() {
-                        continue;
-                    }
-                    let last_idx = sp.anchors.len() - 1;
-                    let f = picked.contains(&(si, 0));
-                    let l = picked.contains(&(si, last_idx));
-                    if f && l && last_idx > 0 {
-                        ends.push((id, si, "both"));
-                    } else if f {
-                        ends.push((id, si, "first"));
-                    } else if l {
-                        ends.push((id, si, "last"));
-                    }
-                }
-            }
-        }
-        ends
-    };
+    let direct_ends = if ends.is_some() { vec![] } else { selected_join_ends(s.doc()?) };
 
     // More than two selected ends can't name one join: refuse it instead of joining everything.
     // A single end (left selected by the Pen) falls through to joining the selected paths.
@@ -1743,7 +1770,7 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
         for &id in &ids {
             if let Some(pd) = st.doc.node(id).and_then(|n| n.path_data()) {
                 for (si, sp) in pd.subpaths.iter().enumerate() {
-                    if !sp.closed && !sp.anchors.is_empty() {
+                    if joinable_subpath(sp) {
                         open_subs.push((id, si));
                     }
                 }

@@ -193,6 +193,33 @@ fn selection(ids: &[NodeId]) -> Selection {
     s
 }
 
+/// Hitting the first selected center leaves the rest of the selection unmeasured.
+#[test]
+fn hitting_the_first_center_measures_only_its_object() {
+    let mut doc = Document::new(1000.0, 1000.0);
+    let mut board = doc.artboards[0].clone();
+    board.rect = Rect::new(LOCKED_X, 0.0, LOCKED_X + 1000.0, 1000.0);
+    board.locked = true;
+    doc.artboards.push(board);
+    let layer = doc.layers[0].id;
+    let mut ids = Vec::new();
+    for index in 0..128 {
+        let left = index as f64 * 5.0;
+        let mut node = rect(&mut doc, Rect::new(left, 0.0, left + 3.0, 3.0));
+        node.edit_attrs(|attrs| attrs.show_center = Some(true));
+        ids.push(node.id);
+        doc.insert(Some(layer), index, node).unwrap();
+    }
+    let selected = selection(&ids);
+    let point = pointer(&doc, &ids);
+    let paint = paint();
+    let center = cx(&doc, &selected, &paint);
+    let before = locked_artboard_measures();
+
+    assert_eq!(hit_center(&center, point, 1.0), Some((ids[0], point)));
+    assert_eq!(locked_artboard_measures() - before, 1);
+}
+
 /// `doc` with every artboard and layer unlocked and every layer shown: everything in it is
 /// editable.
 fn all_editable(doc: &Document) -> Document {
