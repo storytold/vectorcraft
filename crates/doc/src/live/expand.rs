@@ -407,11 +407,13 @@ pub fn is_drawn_live(n: &Node) -> bool {
 /// Mesh tessellation as flat-filled paths (no stroke): each patch cut `n`×`n`, its quads joined
 /// where the colour hardly changes ([`GradientMesh::pieces`]).
 pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
+    let sources = crate::symbol_overrides::source_inks(|| m.points.iter().map(|p| (p.color, None)).collect());
     m.pieces(n)
         .into_iter()
         .map(|q| {
             let mut ap = Appearance::default();
             let mut fl = FillLayer::new(Paint::solid(q.color));
+            fl.source_inks = sources.clone();
             fl.opacity = q.opacity;
             ap.items.push(AppearanceItem::Fill(fl));
             Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap)

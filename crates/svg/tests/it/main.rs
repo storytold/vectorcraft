@@ -9,6 +9,7 @@ mod colorized_images;
 mod colour_glyphs;
 mod conic;
 mod container_export;
+mod converted_colors;
 mod css_rules;
 mod dash_align;
 mod data_attributes;

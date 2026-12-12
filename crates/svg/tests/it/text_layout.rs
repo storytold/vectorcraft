@@ -38,6 +38,64 @@ fn run(text: &str, st: CharStyle) -> TextRun {
     TextRun { text: text.into(), style: st, inline: None }
 }
 
+#[test]
+fn run_decorations_do_not_spread_to_other_runs_after_empty_runs() {
+    assert_run_decorations(false);
+}
+
+#[test]
+fn path_run_decorations_do_not_spread_to_other_runs_after_empty_runs() {
+    assert_run_decorations(true);
+}
+
+fn assert_run_decorations(on_path: bool) {
+    for fewer_tspans in [false, true] {
+        for leading_empty in [false, true] {
+            for (first, second) in [
+                ((true, false), (false, false)),
+                ((false, true), (false, false)),
+                ((true, true), (true, false)),
+                ((false, false), (true, true)),
+                ((true, true), (true, true)),
+                ((false, false), (false, false)),
+            ] {
+                let decorated = |(underline, strikethrough)| CharStyle { underline, strikethrough, ..style(12.0) };
+                let mut t = TextObject::point(Point::new(20.0, 50.0), "", style(12.0));
+                t.runs.clear();
+                if leading_empty {
+                    t.runs.push(run("", style(12.0)));
+                }
+                t.runs.extend([run("Alpha", decorated(first)), run("Beta", decorated(second))]);
+                if on_path {
+                    let mut path = BezPath::new();
+                    path.move_to((20.0, 50.0));
+                    path.line_to((280.0, 50.0));
+                    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&path), start: 0.0, end: None };
+                }
+                let mut d = Document::new(300.0, 200.0);
+                let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+                d.insert(Some(d.layers[0].id), 0, n).unwrap();
+                let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+                let xml = usvg::roxmltree::Document::parse(&svg).unwrap();
+                for (content, (underline, strike)) in [("A", first), ("B", second)] {
+                    let text = xml
+                        .descendants()
+                        .find(|n| n.is_text() && n.text().is_some_and(|text| text.contains(content)))
+                        .unwrap_or_else(|| panic!("written live run containing {content}: {svg}"));
+                    // SVG decorations from any ancestor keep applying even when a descendant
+                    // sets text-decoration="none". Check the effective decoration of each run.
+                    for (token, expected) in [("underline", underline), ("line-through", strike)] {
+                        let present = text
+                            .ancestors()
+                            .any(|n| n.attribute("text-decoration").is_some_and(|value| value.split_whitespace().any(|part| part == token)));
+                        assert_eq!(present, expected, "{content} {token}, path={on_path}, fewer={fewer_tspans}, empty={leading_empty}: {svg}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The `<tspan …>` start tags.
 fn tspans(svg: &str) -> Vec<&str> {
     svg.match_indices("<tspan").map(|(i, _)| &svg[i..i + svg[i..].find('>').unwrap()]).collect()

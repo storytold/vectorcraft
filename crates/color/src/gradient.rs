@@ -855,17 +855,30 @@ impl Gradient {
             g.reverse();
             return g;
         }
+        // Expanded stops retain their source indices, so even coincident source stops with
+        // identical colors keep distinct ink identities. Derived midpoint colors have no index.
+        let copied = |offset: f32, color: Color, opacity: f32, source: Option<usize>| {
+            source.and_then(|i| self.stops.get(i)).map_or_else(
+                || GradientStop { opacity, ..GradientStop::new(offset, color) },
+                |s| GradientStop { offset, color, opacity, midpoint: 0.5, ..s.clone() },
+            )
+        };
         let stop = |offset: f32, t: f32| {
             let (color, opacity) = self.sample(t);
-            GradientStop { opacity, ..GradientStop::new(offset, color) }
+            let source = match self.stops.iter().enumerate().find(|(_, s)| t <= s.offset) {
+                Some((i, s)) if i == 0 || t == s.offset => Some(i),
+                Some(_) => None,
+                None => self.stops.len().checked_sub(1),
+            };
+            copied(offset, color, opacity, source)
         };
         let d = to - from;
-        let expanded = self.expanded_stops();
+        let expanded: Vec<_> = self.expanded_with_stops().collect();
         // Where stops share the offset `from` (a sharp step, as where the runs of a repeating
         // gradient meet), the piece starts with the color after the step; sampling gives the one
         // before it.
         let first = match expanded.iter().rev().find(|(t, ..)| *t == from) {
-            Some(&(_, color, opacity)) if d > 0.0 => GradientStop { opacity, ..GradientStop::new(0.0, color) },
+            Some(&(_, color, opacity, _, source)) if d > 0.0 => copied(0.0, color, opacity, source),
             _ => stop(0.0, from),
         };
         let mut stops = vec![first];
@@ -874,7 +887,7 @@ impl Gradient {
                 expanded
                     .into_iter()
                     .filter(|(t, ..)| *t > from && *t < to)
-                    .map(|(t, color, opacity)| GradientStop { opacity, ..GradientStop::new((t - from) / d, color) }),
+                    .map(|(t, color, opacity, _, source)| copied((t - from) / d, color, opacity, source)),
             );
         }
         stops.push(stop(1.0, to));

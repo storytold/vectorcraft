@@ -270,7 +270,7 @@ impl Writer<'_> {
                         self.line(&format!("<{tag}{geom}{a}/>"));
                     }
                 }
-                (AppearanceItem::Stroke(s), Some(StrokePlan::Brush(art))) => {
+                (AppearanceItem::Stroke(s), Some(StrokePlan::Brush { art })) => {
                     // The brush art takes the stroke's opacity and blend mode as a group.
                     if s.opacity < 1.0 {
                         p.push(("opacity", fmt_num(s.opacity as f64, 3)));
@@ -292,15 +292,19 @@ impl Writer<'_> {
                     let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
                     let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     match (&w.shape, pixel_gradient(&s.paint, false).zip(paint_bounds(s))) {
+                        // Empty outlines paint no ink, including gradients clipped to them.
+                        (WrittenShape::Fill(outlines), _) if outlines.is_empty() => {}
                         (WrittenShape::Stroke { width }, Some((g, b))) => {
                             // The stroke's outline clips the gradient's image.
                             let bp = bp.get_or_insert_with(|| doc_path(paths));
                             let outline = stroke::line_outline(bp, s, *width, OUTLINE_TOLERANCE);
-                            let clip = self.path_d(&PathData::from_bezpath(&outline), self.xf);
-                            p.extend(opacity);
-                            p.extend(blend);
-                            let reach = if outline.elements().is_empty() { b } else { b.union(craft_geom::kurbo::Shape::bounding_box(&outline)) };
-                            self.raster_paint(g, b, reach, &[clip], FillRule::NonZero, &p, &side, false);
+                            if !outline.elements().is_empty() {
+                                let clip = self.path_d(&PathData::from_bezpath(&outline), self.xf);
+                                p.extend(opacity);
+                                p.extend(blend);
+                                let reach = b.union(craft_geom::kurbo::Shape::bounding_box(&outline));
+                                self.raster_paint(g, b, reach, &[clip], FillRule::NonZero, &p, &side, false);
+                            }
                         }
                         (WrittenShape::Fill(outlines), Some((g, b))) if s.path_gradient().is_none() => {
                             let clip: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), self.xf)).collect();
@@ -322,12 +326,15 @@ impl Writer<'_> {
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
                             if let Some(ws) = bp.as_ref().and_then(|bp| stroke::written_slices(bp, rule, s, outlines)) {
+                                // Note original stops as well as colors derived for the slices.
+                                self.note_paint(&s.paint);
                                 p.extend(opacity);
                                 p.extend(blend);
                                 self.sliced(&ws, &p, &side);
                             }
                         }
                         (WrittenShape::Fill(outlines), _) => {
+                            self.note_sources(&s.paint, &s.source_inks);
                             let paint = self.paint(&s.paint, paint_bounds(s));
                             let ds: Vec<String> = outlines.iter().map(|o| self.path_d(&PathData::from_bezpath(o), self.xf)).collect();
                             let opacity = (s.opacity < 1.0).then(|| fmt_num(s.opacity as f64, 3));
@@ -991,11 +998,11 @@ impl Writer<'_> {
             NodeKind::Image(im) if !n.is_distorted_image() => {
                 let shown = self.doc.shown_image(n, im);
                 let im = &*shown;
-                if let Some(Paint::Solid { color, .. }) = n.extras().colorize.as_deref()
+                if let Some(Paint::Solid { color, swatch, .. }) = n.extras().colorize.as_deref()
                     && let Some(blob) = self.doc.image_blob(im)
                     && blob.gray_source().is_some()
                 {
-                    self.colorized_image(n, im, *color, blob);
+                    self.colorized_image(n, im, *color, swatch.as_deref(), blob);
                     return;
                 }
                 if matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. })) && self.doc.image_blob(im).is_none_or(|b| b.bytes.is_empty()) {
@@ -1031,27 +1038,57 @@ impl Writer<'_> {
                 if self.symbol_nest > MAX_SYMBOL_NEST {
                     return;
                 }
-                let id = self.id_attr(n);
-                let a = self.attrs(&css::transparency(n));
-                // A scaled instance of a symbol with 9-slice guides is written as its placed art,
-                // as the canvas draws it, instead of one `<use>` transform. The scale counts the
-                // transforms of the instances it sits in. The placed art of all such instances in
-                // the export holds at most `MAX_SYMBOL_NODES` objects: an instance that would take
-                // it past that is left out, as the canvas leaves it out.
-                if let Some(map) = doc.symbol_slice_map(symbol, self.xf * *xf).filter(|_| !inline) {
-                    let art = vectorcraft_brush::instance_art(&sym.art, n);
-                    let most = map.most_placed(&art, doc);
-                    let Some(art) = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
-                        let a = map.place(&art, doc);
-                        let c = a.count_with_masks() as u64;
-                        (a, c)
-                    }) else {
-                        return;
-                    };
+                'instance_art: {
+                    let id = self.id_attr(n);
+                    let a = self.attrs(&css::transparency(n));
+                    // A scaled instance of a symbol with 9-slice guides is written as its placed art,
+                    // as the canvas draws it, instead of one `<use>` transform. The scale counts the
+                    // transforms of the instances it sits in. The placed art of all such instances in
+                    // the export holds at most `MAX_SYMBOL_NODES` objects: an instance that would take
+                    // it past that is left out, as the canvas leaves it out.
+                    if let Some(map) = doc.symbol_slice_map(symbol, self.xf * *xf).filter(|_| !inline) {
+                        let stained = vectorcraft_brush::instance_art(&sym.art, n);
+                        let most = map.most_placed(&stained, doc);
+                        let Some(art) = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
+                            let a = map.place(&stained, doc);
+                            let c = a.count_with_masks() as u64;
+                            (a, c)
+                        }) else {
+                            break 'instance_art;
+                        };
+                        let saved = (self.xf, self.instance_xf);
+                        (self.xf, self.instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
+                        self.line(&format!("<g{id}{a}>"));
+                        self.depth += 1;
+                        let knockout = std::mem::take(&mut self.knockout);
+                        self.symbol_nest += 1;
+                        self.node(&art);
+                        self.symbol_nest -= 1;
+                        self.knockout = knockout;
+                        self.depth -= 1;
+                        self.line("</g>");
+                        (self.xf, self.instance_xf) = saved;
+                        break 'instance_art;
+                    }
+                    let m = self.xf * *xf;
+                    if let Some(def) = self.symbol_use(sym, n, m) {
+                        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
+                        self.line(&format!("<use{id} xlink:href=\"#{def}\"{tr}{a}/>"));
+                        break 'instance_art;
+                    }
+                    // An instance of its own: the (stained) art moved by the instance, its pattern
+                    // paints and unlinked masks left in place as on the canvas.
+                    let mut art = vectorcraft_brush::instance_art(&sym.art, n);
+                    let moved = self.instance_xf * *xf;
+                    if moved.determinant().abs() > 1e-12 {
+                        pin_to_page(&mut art, moved.inverse());
+                    }
                     let saved = (self.xf, self.instance_xf);
-                    (self.xf, self.instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
+                    self.xf = saved.0 * *xf;
+                    self.instance_xf = moved;
                     self.line(&format!("<g{id}{a}>"));
                     self.depth += 1;
+                    // The symbol's art is the instance's own picture, outside any knockout around it.
                     let knockout = std::mem::take(&mut self.knockout);
                     self.symbol_nest += 1;
                     self.node(&art);
@@ -1060,35 +1097,7 @@ impl Writer<'_> {
                     self.depth -= 1;
                     self.line("</g>");
                     (self.xf, self.instance_xf) = saved;
-                    return;
                 }
-                let m = self.xf * *xf;
-                if let Some(def) = self.symbol_use(sym, n, m) {
-                    let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
-                    self.line(&format!("<use{id} xlink:href=\"#{def}\"{tr}{a}/>"));
-                    return;
-                }
-                // An instance of its own: the (stained) art moved by the instance, its pattern
-                // paints and unlinked masks left in place as on the canvas.
-                let mut art = vectorcraft_brush::instance_art(&sym.art, n);
-                let moved = self.instance_xf * *xf;
-                if moved.determinant().abs() > 1e-12 {
-                    pin_to_page(&mut art, moved.inverse());
-                }
-                let saved = (self.xf, self.instance_xf);
-                self.xf = saved.0 * *xf;
-                self.instance_xf = moved;
-                self.line(&format!("<g{id}{a}>"));
-                self.depth += 1;
-                // The symbol's art is the instance's own picture, outside any knockout around it.
-                let knockout = std::mem::take(&mut self.knockout);
-                self.symbol_nest += 1;
-                self.node(&art);
-                self.symbol_nest -= 1;
-                self.knockout = knockout;
-                self.depth -= 1;
-                self.line("</g>");
-                (self.xf, self.instance_xf) = saved;
             }
             // Live blends/envelopes/meshes (and distorted images) export their evaluated
             // (expanded) form.
