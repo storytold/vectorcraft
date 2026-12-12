@@ -495,21 +495,21 @@ fn trace_group_colors(c: &str, s: &Session, name: &str) -> Result<Vec<(Color, Pa
     Ok(group.swatches.iter().filter_map(|w| trace_swatch_paint(d, w)).collect())
 }
 
-/// A Document Library color's matching keys and the unlinked paint used for traced paths.
+/// A Document Library color, its decoded matching key and the unlinked paint used for traced paths.
 struct LibraryColor {
-    /// Display sRGB through the CMYK image's shown profile; otherwise the decoded RGB key.
-    shown: [u8; 3],
+    /// The swatch's color, converted to a display key on the worker when CMYK inks are read.
+    color: Color,
     /// The swatch's RGB key from [`Color::to_rgba8`], used when tracing decoded RGB.
     decoded: [u8; 3],
     /// The swatch's own solid paint, with its color model kept and its link removed.
     paint: Paint,
 }
 
-/// Document Library in Color mode: prepare display and decoded RGB keys with each color's
-/// unlinked paint. `params.swatches` uses display keys through a CMYK image's shown profile
-/// ([`CmykSource::shown_cms`]); tracing falls back to decoded keys if its inks cannot be read.
-/// For other images both keys are decoded RGB. Errors name command `c`.
-fn trace_library(c: &str, s: &Session, params: &mut tr::TraceParams, source: Option<&CmykSource>) -> Result<Vec<LibraryColor>> {
+/// Document Library in Color mode: prepare each color, its decoded RGB key and its unlinked
+/// paint. `params.swatches` holds decoded keys; the worker makes display keys with the same
+/// table it converts CMYK pixels with. No image decoding or display table is needed here.
+/// Errors name command `c`.
+fn trace_library(c: &str, s: &Session, params: &mut tr::TraceParams) -> Result<Vec<LibraryColor>> {
     if params.mode != tr::Mode::Color || params.palette != tr::Palette::DocumentLibrary {
         return Ok(vec![]);
     }
@@ -527,22 +527,14 @@ fn trace_library(c: &str, s: &Session, params: &mut tr::TraceParams, source: Opt
     if colors.is_empty() {
         return Err(bad(c, format!("`{key}` has no colours")));
     }
-    // Keep both keys without decoding inks on the caller's thread; the worker chooses the keys
-    // for the raster it can read, and Make uses those same keys to recover the swatch's paint.
-    let shown = source.map(|source| source.shown_cms().0);
     let library: Vec<LibraryColor> = colors
         .into_iter()
-        .map(|(c, paint)| {
-            let [r, g, b, _] = c.to_rgba8(1.0);
-            let decoded = [r, g, b];
-            let shown = match &shown {
-                Some(cms) => cms.display_rgb(&c).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8),
-                None => decoded,
-            };
-            LibraryColor { shown, decoded, paint }
+        .map(|(color, paint)| {
+            let [r, g, b, _] = color.to_rgba8(1.0);
+            LibraryColor { color, decoded: [r, g, b], paint }
         })
         .collect();
-    params.swatches = library.iter().map(|l| l.shown).collect();
+    params.swatches = library.iter().map(|l| l.decoded).collect();
     Ok(library)
 }
 
@@ -839,11 +831,11 @@ struct TraceInputs {
     image: Box<ImageObject>,
     /// The settings traced with, as JSON.
     params: Value,
-    /// Document Library: the library's colours, which the JSON leaves out
+    /// Document Library: decoded RGB keys, which the JSON leaves out
     /// ([`tr::TraceParams::swatches`]).
     swatches: Vec<[u8; 3]>,
-    /// Document Library keys for decoded RGB, used if CMYK inks cannot be read.
-    decoded_swatches: Vec<[u8; 3]>,
+    /// Document Library colors, converted to display keys on the worker when CMYK inks are read.
+    colors: Vec<Color>,
     /// The encoded image the tracer decodes: the blob under the image's key, shared with the
     /// document. Two blobs are equal when they are the same allocation or hold the same bytes.
     bytes: Arc<Vec<u8>>,
@@ -854,7 +846,7 @@ struct TraceInputs {
 
 /// A CMYK image traced as it shows: its inks through the CMYK profile the canvas draws them
 /// through ([`CmykSource::shown_cms`], [`shown_raster`]), not the RGB its file decodes to without
-/// a profile.
+/// a profile. The worker converts library colors with the same display table as the pixels.
 #[derive(Clone)]
 struct CmykSource {
     blob: ImageBlob,
@@ -949,8 +941,8 @@ thread_local! {
     static SAMPLED_INKS: std::cell::RefCell<Option<SampledInks>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The display sRGB that 8-bit ink amounts show as through color settings `cms`: the canvas's
-/// table of the CMYK profile's display colors, sampled at every ink amount and interpolated.
+/// The display sRGB that ink amounts show as through color settings `cms`: the canvas's
+/// interpolated CMYK display table, with only the resulting RGB rounded to 8 bits.
 struct ShownInks(CmykLut);
 
 impl ShownInks {
@@ -963,8 +955,22 @@ impl ShownInks {
         }))
     }
 
+    /// Match CMYK colors through the raster's display table, preserving fractional inks;
+    /// other models use the shown color settings.
+    fn color_rgb8(&self, cms: &Cms, color: &Color) -> [u8; 3] {
+        match *color {
+            Color::Cmyk { c, m, y, k } => self.inks_rgb8([c, m, y, k].map(|v| v.clamp(0.0, 1.0))),
+            _ => cms.display_rgb(color).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8),
+        }
+    }
+
     fn rgb8(&self, inks: [u8; 4]) -> [u8; 3] {
-        let [x, y, z, _] = self.0.apply(inks.map(|v| f32::from(v) / 255.0));
+        self.inks_rgb8(inks.map(|v| f32::from(v) / 255.0))
+    }
+
+    /// Convert ink amounts in 0..=1 through the display table, rounding only the RGB result.
+    fn inks_rgb8(&self, inks: [f32; 4]) -> [u8; 3] {
+        let [x, y, z, _] = self.0.apply(inks);
         lab::xyz_to_srgb([x, y, z]).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
     }
 }
@@ -1237,7 +1243,7 @@ fn prepare(s: &Session, c: &str, p: &Value) -> Result<Prepared> {
     let cmyk = image_node
         .filter(|_| blob.is_cmyk())
         .map(|node| CmykSource::new(d, node, blob, d.color_mode == vectorcraft_doc::ColorMode::Cmyk && params.mode == tr::Mode::Color));
-    let library = trace_library(c, s, &mut params, cmyk.as_ref())?;
+    let library = trace_library(c, s, &mut params)?;
     let traced_with = serde_json::to_value(&params).map_err(|e| EngineError::Other(e.to_string()))?;
     let st = s.doc()?;
     let inputs = TraceInputs {
@@ -1247,7 +1253,7 @@ fn prepare(s: &Session, c: &str, p: &Value) -> Result<Prepared> {
         image,
         params: traced_with,
         swatches: params.swatches.clone(),
-        decoded_swatches: library.iter().map(|l| l.decoded).collect(),
+        colors: library.iter().map(|l| l.color).collect(),
         bytes,
         cmyk,
     };
@@ -1260,6 +1266,8 @@ pub struct Traced {
     inputs: TraceInputs,
     raster: (u32, u32),
     res: tr::TraceResult,
+    /// The matching keys used by the trace, in Document Library order, for paint lookup.
+    swatches: Vec<[u8; 3]>,
     seams: Option<tr::SeamFills>,
     /// A CMYK image traced in Color mode in a CMYK document: each traced color's own inks
     /// ([`nearest_inks`]). Empty otherwise.
@@ -1311,6 +1319,7 @@ fn trace_with_limits(
     // same source and fitted pixel limits as decoded RGB (the paths are scaled back). Inks shown
     // through an embedded profile do not mean the same colors in the document's CMYK, so the
     // traced colors are then converted ([`traced_color`]) rather than kept as the image's inks.
+    let mut params = std::borrow::Cow::Borrowed(params);
     let shown = if let Some(c) = &inputs.cmyk {
         if !steps(0, 0) {
             return Err(EngineError::Cancelled);
@@ -1335,6 +1344,7 @@ fn trace_with_limits(
             }
             let (cms, embedded) = c.shown_cms();
             let shown = ShownInks::new(&cms);
+            params.to_mut().swatches = inputs.colors.iter().map(|color| shown.color_rgb8(&cms, color)).collect();
             // Without gradients, every library-palette paint comes from a swatch, not source inks.
             let count = c.keep_inks && !embedded && (params.palette != tr::Palette::DocumentLibrary || params.gradients);
             let raster = shown_raster(&inks, &shown, count, cap, max_pixels, steps)?;
@@ -1354,10 +1364,8 @@ fn trace_with_limits(
     } else {
         None
     };
-    let mut params = std::borrow::Cow::Borrowed(params);
     let mut warnings = Vec::new();
     if inputs.cmyk.is_some() && shown.is_none() {
-        params.to_mut().swatches.clone_from(&inputs.decoded_swatches);
         warnings.push("The CMYK image's inks could not be read; Image Trace used decoded RGB instead, so colors may differ from the canvas.".into());
     }
     let exceeded_ink_cap = shown.as_ref().is_some_and(|(raster, _)| raster.exceeded);
@@ -1383,7 +1391,8 @@ fn trace_with_limits(
         _ => HashMap::new(),
     };
     let display = shown.is_some();
-    Ok(Traced { inputs: inputs.clone(), raster: size, res, seams, inks, display, exceeded_ink_cap, ink_cap: cap, warnings })
+    let swatches = params.swatches.clone();
+    Ok(Traced { inputs: inputs.clone(), raster: size, res, swatches, seams, inks, display, exceeded_ink_cap, ink_cap: cap, warnings })
 }
 
 /// Pixel space of a `size` raster decoded from `img` → the image object's pixel space → document.
@@ -1578,6 +1587,7 @@ impl TraceRun {
     }
 }
 
+/// Apply a trace, looking up library paints with the very keys the worker matched against.
 pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Value> {
     let c = if expand { "imageTrace.makeAndExpand" } else { "imageTrace.make" };
     let Prepared { inputs, trace, view, params_json, preset_label, library } = prepare(s, c, p)?;
@@ -1592,10 +1602,11 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     // A trace handed in for these very inputs ([`TraceRun`]), else one made now. A script's trace
     // stops when the script is asked to stop.
     let stop = s.script_in_run.then(|| s.script_interrupt());
-    let Traced { raster, res, seams: seam_fills, inks, display, exceeded_ink_cap, ink_cap, mut warnings, .. } = match s.trace_hand_off.take() {
-        Some(traced) if traced.inputs == inputs => traced,
-        _ => trace_now(&inputs, &trace, &|_, _| stop.as_ref().is_none_or(|i| !i.is_set()))?,
-    };
+    let Traced { raster, res, swatches, seams: seam_fills, inks, display, exceeded_ink_cap, ink_cap, mut warnings, .. } =
+        match s.trace_hand_off.take() {
+            Some(traced) if traced.inputs == inputs => traced,
+            _ => trace_now(&inputs, &trace, &|_, _| stop.as_ref().is_none_or(|i| !i.is_set()))?,
+        };
     let TraceInputs { target, image: img, .. } = inputs;
     warnings.extend(keep_warnings(&trace, &res));
     warnings.extend(trace_warnings((img.width, img.height), raster, res.worked_at));
@@ -1607,11 +1618,11 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     let seam_unit = seam_unit(img.xf, xf);
     let (npaths, anchors, colors) = (res.paths.len(), res.anchor_count(), res.palette.len());
     let label = if expand { "Image Trace (Make and Expand)" } else { "Image Trace" };
-    // A library color fills with the swatch's displayed color (its model kept), unlinked.
+    // A library color fills with the swatch's own paint (its model kept), unlinked.
     // Keep the first swatch that traces as a given color. Build the lookup once per trace.
     let mut by_color: HashMap<[u8; 3], &Paint> = HashMap::new();
-    for color in &library {
-        by_color.entry(if display { color.shown } else { color.decoded }).or_insert(&color.paint);
+    for (key, color) in swatches.into_iter().zip(&library) {
+        by_color.entry(key).or_insert(&color.paint);
     }
     let doc = &s.doc()?.doc;
     let store = crate::cmd::paint::StoreIn::document(doc);
@@ -2552,9 +2563,11 @@ mod cmyk_tests {
             assert_ne!(blue_key.decoded, decoy_key.decoded);
             // Ask the tracer which swatch is closest under each key, using only the recovered color.
             let probe = tr::Raster::from_fn(40, 20, |_, _| [r, g, b, 255]);
-            for (swatches, closest) in
-                [(vec![blue_key.shown, decoy_key.shown], decoy_key.shown), (vec![blue_key.decoded, decoy_key.decoded], blue_key.decoded)]
-            {
+            let (cms, _) = prepared.inputs.cmyk.as_ref().unwrap().shown_cms();
+            let shown = ShownInks::new(&cms);
+            let blue_shown = shown.color_rgb8(&cms, &blue_key.color);
+            let decoy_shown = shown.color_rgb8(&cms, &decoy_key.color);
+            for (swatches, closest) in [(vec![blue_shown, decoy_shown], decoy_shown), (vec![blue_key.decoded, decoy_key.decoded], blue_key.decoded)] {
                 let check = tr::TraceParams { swatches, ..prepared.trace.clone() };
                 let traced = tr::trace(&probe, &check);
                 assert!(!traced.paths.is_empty());
@@ -2665,7 +2678,7 @@ mod cmyk_tests {
         assert!(traced.exceeded_ink_cap, "gradient detection retains inks until the cap is exceeded");
         assert!(traced.inks.is_empty());
         assert!(!traced.res.paths.is_empty(), "the trace still produces paths");
-        let swatch_paint = |tp: &tr::TracedPath| tp.gradient.is_none() && prepared.library.iter().any(|color| color.shown == tp.color);
+        let swatch_paint = |tp: &tr::TracedPath| tp.gradient.is_none() && traced.swatches.contains(&tp.color);
         assert!(traced.res.paths.iter().all(&swatch_paint), "every path uses a swatch");
         assert!(traced.seams.iter().flat_map(|f| &f.strokes).all(swatch_paint), "every seam uses a swatch");
         traced.hand_in(&mut s);
@@ -2928,6 +2941,68 @@ mod cmyk_tests {
         assert!(fills.len() >= 2, "{fills:?}");
         assert!(fills.contains(&black) && fills.contains(&cyan), "{fills:?}");
         assert!(fills.iter().all(|c| [black, cyan, paper].contains(c)), "{fills:?}");
+    }
+
+    /// Fractional swatch inks can display differently even when they round to identical ink bytes.
+    #[test]
+    fn fractional_cmyk_swatches_keep_distinct_display_keys() {
+        let s = session(true);
+        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+        let shown = ShownInks::new(&cms);
+        let amounts = [17u8, 49, 81, 113, 145, 177, 209, 241];
+        let candidate = amounts.into_iter().find_map(|c| {
+            amounts.into_iter().find_map(|m| {
+                let low = [(f32::from(c) - 0.49) / 255.0, f32::from(m) / 255.0, 0.0, 0.0];
+                let high = [(f32::from(c) + 0.49) / 255.0, f32::from(m) / 255.0, 0.0, 0.0];
+                (shown.inks_rgb8(low) != shown.inks_rgb8(high)).then_some((low, high))
+            })
+        });
+        assert!(candidate.is_some(), "the deterministic ink set must expose fractional display differences");
+        let (low, high) = candidate.unwrap();
+        assert_eq!(low.map(|v| (v * 255.0).round() as u8), high.map(|v| (v * 255.0).round() as u8));
+        let color = |[c, m, y, k]: [f32; 4]| Color::cmyk(c, m, y, k);
+        assert_ne!(shown.color_rgb8(&cms, &color(low)), shown.color_rgb8(&cms, &color(high)));
+    }
+
+    /// Identical raster and swatch inks must beat a later RGB swatch at the raster's display color,
+    /// even when the interpolated display table rounds differently from direct color conversion.
+    #[test]
+    fn a_cmyk_library_swatch_matches_the_rasters_interpolated_key() {
+        let mut s = session(true);
+        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+        let shown = ShownInks::new(&cms);
+        let amounts = [17, 49, 81, 113, 145, 177, 209, 241];
+        let candidate = amounts.into_iter().find_map(|c| {
+            amounts.into_iter().find_map(|m| {
+                let ink = [c, m, 0, 0];
+                let color = Color::cmyk(f32::from(c) / 255.0, f32::from(m) / 255.0, 0.0, 0.0);
+                let raster = shown.rgb8(ink);
+                let direct = cms.display_rgb(&color).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                (raster != direct).then_some((ink, color, raster))
+            })
+        });
+        assert!(candidate.is_some(), "the deterministic ink set must expose interpolation rounding");
+        let (ink, own, raster) = candidate.unwrap();
+        let decoy = Color::rgb8(raster[0], raster[1], raster[2]);
+        assert_eq!(shown.color_rgb8(&cms, &decoy), raster, "the later swatch has the exact displayed RGB key");
+        let inks = Inks::new(40, 20, ink.repeat(800)).unwrap();
+        place(&mut s, ImageBlob::cmyk_tiff_with_icc(&inks, None).unwrap(), 40, 20);
+        s.edit("trace swatches", |d, _| {
+            d.swatches.clear();
+            d.swatches.extend([own, decoy].into_iter().enumerate().map(|(i, color)| Swatch {
+                name: format!("Trace {i}"),
+                paint: Paint::solid(color),
+                global: false,
+                spot: false,
+            }));
+            d.swatch_groups.clear();
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"mode": "color", "palette": "documentLibrary", "library": "document", "gradients": false});
+        let fills = traced_fills(&mut s, params);
+        assert!(!fills.is_empty());
+        assert!(fills.iter().all(|color| *color == own), "the image's own inks win over the later RGB swatch: {fills:?}");
     }
 
     /// With the image shown through the CMYK profile it embeds, Document Library matches swatches
