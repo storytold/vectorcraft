@@ -37,6 +37,8 @@ pub struct Loaded {
     pub text_as: vectorcraft_pdf::TextAs,
     /// Whether the native source declared a PDF; other formats carry no native save preference.
     pub native_pdf_compatible: Option<bool>,
+    /// A native EPS was explicitly saved with an editing copy for other applications.
+    pub(crate) native_editable_eps: bool,
 }
 
 impl Loaded {
@@ -727,7 +729,20 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     warnings.extend(doc.images.values().filter_map(|b| size_note(&b.bytes)));
     // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
-    Ok(Loaded { doc, format, warnings, restored, converted, preview_only, editing_data, editor_copy, text_as, native_pdf_compatible })
+    let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
+    Ok(Loaded {
+        doc,
+        format,
+        warnings,
+        restored,
+        converted,
+        preview_only,
+        editing_data,
+        editor_copy,
+        text_as,
+        native_pdf_compatible,
+        native_editable_eps,
+    })
 }
 
 /// Import SVG text, reading the files its images link to (relative links from `folder`, the SVG's
@@ -878,6 +893,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         editor_copy: false,
         text_as: opts.text_as,
         native_pdf_compatible: None,
+        native_editable_eps: false,
     })
 }
 
@@ -1083,6 +1099,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         editor_copy: false,
         text_as: opts.text_as,
         native_pdf_compatible: None,
+        native_editable_eps: false,
     })
 }
 
@@ -1126,8 +1143,9 @@ fn open_loaded(
     as_template: bool,
     policy_changed: bool,
 ) -> Result<Value> {
-    let Loaded { mut doc, format, warnings, restored, converted, native_pdf_compatible, editing_data, editor_copy, text_as, .. } =
-        loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    let Loaded {
+        mut doc, format, warnings, restored, converted, native_pdf_compatible, native_editable_eps, editing_data, editor_copy, text_as, ..
+    } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     // EPS now has an ordinary Save path. Its preview, partial-program and damaged-editing
     // fallbacks must ask before overwriting the richer source they could not fully read. Every
     // warning of a `.cdr` drawing or a `.cmx` file names content the import left out or changed.
@@ -1176,6 +1194,9 @@ fn open_loaded(
     }
     if saves_back {
         st.format = format.id;
+        if native_editable_eps {
+            st.save_options.insert("editableEps".into(), json!(true));
+        }
         // An SVG that reopened as the full document saves as one again: Save keeps Preserve
         // Editing, as it would after a save of this session (#3867).
         if restored && matches!(format.id, "svg" | "svgz") {
@@ -1467,8 +1488,13 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
         D::ImageLuma16(_) | D::ImageLumaA16(_) | D::ImageRgb16(_) | D::ImageRgba16(_) => img,
         other => D::ImageRgba8(other.into_rgba8()),
     };
+    samples_png(img, icc, shown_ppi)
+}
+
+/// [`as_png`] of `img`, leaving out an ICC profile `icc` its PNG can't carry ([`png_takes_icc`]).
+pub(crate) fn samples_png(img: image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
     let icc = icc.filter(|icc| png_takes_icc(&img, icc));
-    as_png(img, icc, shown_ppi)
+    as_png(img, icc, ppi)
 }
 
 /// Can a PNG of `img`'s samples carry ICC profile `icc`? Its color space must be the samples':

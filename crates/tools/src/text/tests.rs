@@ -1474,6 +1474,25 @@ fn a_click_on_a_path_while_editing_only_ends_editing() {
     }
 }
 
+/// Escape during a drag that draws an area-type frame cancels it: the release makes no type, and
+/// type being edited stays in editing.
+#[test]
+fn escape_cancels_an_area_type_drag() {
+    let (d, id, mut tool) = editing("Hello");
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    for edited in [Some(id), None] {
+        tool.editing = edited;
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 300.0, 300.0));
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 400.0, 400.0));
+        assert!(tool.busy());
+        assert!(tool.key(&c, ToolKey::Escape, Mods::default()).is_empty(), "{edited:?}");
+        assert!(!tool.busy());
+        assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 400.0, 400.0)).is_empty(), "{edited:?}");
+        assert_eq!(tool.editing, edited);
+    }
+}
+
 /// While type is being edited, a drag that draws an area-type frame still makes it, and a click
 /// on other type edits that type at once.
 #[test]
