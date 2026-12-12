@@ -4227,6 +4227,34 @@ fn a_gradient_placed_on_a_series_mark_takes_the_same_place_on_every_mark() {
     series_0_gradients_at(&s, id, false, &place);
 }
 
+/// A gradient placed on a mark of a rotated graph's series is drawn again where it was placed: the graph keeps it as it
+/// stands on the mark along the graph's own axes.
+#[test]
+fn a_gradient_placed_on_a_rotated_graphs_series_mark_stays_in_place() {
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
+    let (mut s, id, _, _) = column_marks();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let first = |s: &Session| {
+        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+        series(&n, 0).children().unwrap()[0].clone()
+    };
+    let mark = first(&s).id;
+    s.execute("paint.setFill", &json!({"ids": [mark.0], "gradient": {"kind": "linear"}})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"ids": [mark.0], "start": [150, 120], "end": [180, 200]})).unwrap();
+    let ends = |p: &Paint| {
+        let Paint::Gradient(g) = p else { panic!("not a gradient: {p:?}") };
+        let geom = g.geom.as_ref().unwrap();
+        [geom.start, geom.end]
+    };
+    let placed = ends(&first(&s).appearance.fill_paint());
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    let drawn = ends(&first(&s).appearance.fill_paint());
+    for (a, b) in placed.iter().zip(&drawn) {
+        assert!(a.distance(*b) < 1e-6, "the gradient placed at {placed:?} is drawn at {drawn:?}");
+    }
+}
+
 /// A gradient placed on a series mark's stroke is kept relative to the mark's stroke box, and every mark of the series has
 /// it at the same place on its own stroke box after the graph is drawn again.
 #[test]
@@ -8184,6 +8212,87 @@ fn restyling_a_graphs_labels_leaves_the_plot_in_place() {
     let scaled = spec(&s, id).rect;
     assert!((scaled.width() - 2.0 * rect.width()).abs() < 1e-6 && (scaled.height() - rect.height()).abs() < 1e-6, "{scaled:?}");
     assert!((scaled.x0 - moved.x0).abs() < 1e-6 && (scaled.y0 - moved.y0).abs() < 1e-6, "{scaled:?}");
+}
+
+/// A rotated graph stays rotated when Graph Data or Graph Type draws it again: its series' shapes keep their places and
+/// their angle, also after a move, a scale along the graph's own axes and a size change to its labels, and a turn or
+/// reset of its bounding box alone does not change how it is drawn.
+#[test]
+fn a_rotated_graph_keeps_its_rotation_when_drawn_again() {
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
+    // The anchors of each shape of both series (its columns among them), and its box angle, in paint order.
+    let columns = |s: &Session, id: NodeId| {
+        let doc = &s.doc().unwrap().doc;
+        let g = doc.node(id).unwrap();
+        let mut out = vec![];
+        for index in 0..2 {
+            series(g, index).walk(&mut |n| {
+                if n.children().is_none() {
+                    let corners: Vec<craft_geom::Point> = n.path_data().map(|p| p.anchors().map(|(_, _, an)| an.p).collect()).unwrap_or_default();
+                    out.push((corners, n.bbox_angle));
+                }
+            });
+        }
+        out
+    };
+    let same = |was: &[(Vec<craft_geom::Point>, f64)], now: &[(Vec<craft_geom::Point>, f64)], what: &str| {
+        assert_eq!(was.len(), now.len(), "{what}");
+        assert!(!was.is_empty(), "{what}");
+        for ((wp, wa), (np, na)) in was.iter().zip(now) {
+            assert!((wa - na).abs() < 1e-6, "{what}: a column at {wa}° is now at {na}°");
+            assert_eq!(wp.len(), np.len(), "{what}");
+            for (a, b) in wp.iter().zip(np) {
+                assert!(a.distance(*b) < 1e-6, "{what}: a column corner at {a:?} is now at {b:?}");
+            }
+        }
+    };
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let rotated = columns(&s, id);
+    assert!(rotated.len() >= 6, "two series of three columns: {rotated:?}");
+    assert!(rotated.iter().all(|(_, a)| (a - 30.0).abs() < 1e-6), "{rotated:?}");
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    same(&rotated, &columns(&s, id), "after Graph Data");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.setType", &json!({"type": "column"})).unwrap();
+    same(&rotated, &columns(&s, id), "after Graph Type");
+    // Larger labels leave less room for the columns, but the plot stays where it was and the columns stay turned.
+    let rect = spec(&s, id).rect;
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("text.setStyle", &json!({"size": 14})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    let r = spec(&s, id).rect;
+    let off = (r.x0 - rect.x0).abs() + (r.y0 - rect.y0).abs() + (r.x1 - rect.x1).abs() + (r.y1 - rect.y1).abs();
+    assert!(off < 1e-6, "after a size change to every label: the plot {rect:?} became {r:?}");
+    let restyled = columns(&s, id);
+    assert_eq!(restyled.len(), rotated.len(), "after a size change to every label");
+    assert!(restyled.iter().all(|(_, a)| (a - 30.0).abs() < 1e-6), "after a size change to every label: {restyled:?}");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.move", &json!({"dx": 25, "dy": -15})).unwrap();
+    let moved = columns(&s, id);
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    same(&moved, &columns(&s, id), "after a move");
+    // A scale along the graph's own axes scales its plot along them (the scaled labels may take another share of it).
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 150, "sy": 100})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    let scaled = spec(&s, id).rect;
+    assert!((scaled.width() - 1.5 * rect.width()).abs() < 1e-6 && (scaled.height() - rect.height()).abs() < 1e-6, "{rect:?} became {scaled:?}");
+    let stretched = columns(&s, id);
+    assert_eq!(stretched.len(), rotated.len(), "after a scale");
+    assert!(stretched.iter().all(|(_, a)| (a - 30.0).abs() < 1e-6), "after a scale: {stretched:?}");
+    // Turning or resetting the graph's bounding box moves none of its art, so a redraw leaves the columns, and the
+    // angle of their boxes, as they were.
+    for (cmd, params) in [("object.rotateBoundingBox", json!({"angle": 20})), ("object.resetBoundingBox", json!({}))] {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(cmd, &params).unwrap();
+        let boxed = columns(&s, id);
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        same(&boxed, &columns(&s, id), &format!("after {cmd}"));
+    }
 }
 
 /// Moving one label of a graph on its own leaves the plot where it is when the graph is drawn again.
