@@ -838,6 +838,10 @@ struct Host {
     /// A command ran a Copy or Cut ([`Session::copies`]), also inside a batch or an action, and
     /// the run kept it.
     copied: Cell<bool>,
+    /// The SVG of what the run's last kept Copy or Cut put on the clipboard would name a linked
+    /// image's file outside the read roots the run came in ([`Session::clipboard_svg_refused`]),
+    /// decided when the Copy or Cut ran.
+    copy_svg_refused: Cell<bool>,
     /// The run's number in its session, and the script's name, which its console lines carry.
     run: u64,
     name: Arc<str>,
@@ -1587,6 +1591,9 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
     // A Copy or Cut counts for the run only once what it put on the clipboard is kept.
     if s.copies != copies {
         host.copied.set(true);
+        // The run's slices run in the scope `script.run` came in, so its read roots are in force
+        // here; the desktop app offers the clipboard to other apps after the run, outside them.
+        host.copy_svg_refused.set(s.clipboard_svg_refused());
     }
     drop(s);
     dom::after_command(host, before);
@@ -2521,6 +2528,7 @@ impl Session {
             log_bytes: Cell::new(0),
             written: RefCell::new(Written::default()),
             copied: Cell::new(false),
+            copy_svg_refused: Cell::new(false),
             run: self.script_runs,
             name: console::line_name(&name),
             console: RefCell::default(),
@@ -2928,6 +2936,9 @@ impl Session {
             && let Some(o) = report.as_object_mut()
         {
             o.insert("copied".into(), json!(true));
+            if host.copy_svg_refused.get() {
+                o.insert("copySvgRefused".into(), json!(true));
+            }
         }
         // The jobs it prepared for a printer wait for the frontend now that its changes are kept.
         let prints = host.dom.take_prints();

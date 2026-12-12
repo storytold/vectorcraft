@@ -6,6 +6,7 @@ pub(super) mod background;
 mod clipboard;
 mod contextmenu;
 mod cut;
+mod dialog_backdrop;
 mod dialog_layout;
 mod distortkeys;
 mod document_drag;
