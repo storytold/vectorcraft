@@ -2275,3 +2275,52 @@ fn the_task_bar_shape_properties_popover_anchors_to_its_button() {
         );
     });
 }
+
+/// On a canvas too narrow for its row, the bar for selected point type wraps inside the canvas: it stays clear of
+/// both scroll bars and keeps a gap from the canvas's left edge. The bar for a selection larger than the view, at
+/// the bottom of the canvas, stays above the horizontal scroll bar.
+#[test]
+fn the_task_bar_stays_clear_of_the_scroll_bars_and_the_canvas_edge() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let t = id(app.run("text.create", json!({"x": 60, "y": 120, "text": "Hello", "size": 20})).unwrap());
+    let large = id(app.run("shape.rectangle", json!({"x": -3000, "y": -3000, "width": 6000, "height": 6000})).unwrap());
+    for (case, selected) in [("point type", t), ("a rectangle larger than the view", large)] {
+        select(&mut app, &[selected]);
+        let (bar, vertical, horizontal) = driven(
+            &mut app,
+            vec2(520.0, 600.0),
+            |app, ui| {
+                canvas::show(app, ui);
+            },
+            |rig| {
+                let bar = rig.target(BAR).expect("the bar shows").rect;
+                let vertical = rig.target("Vertical scroll bar").expect("the vertical scroll bar shows").rect;
+                let horizontal = rig.target("Horizontal scroll bar").expect("the horizontal scroll bar shows").rect;
+                (bar, vertical, horizontal)
+            },
+        );
+        assert!(bar.right() <= vertical.left(), "{case}: the bar {bar:?} reaches over the vertical scroll bar {vertical:?}");
+        assert!(bar.bottom() <= horizontal.top(), "{case}: the bar {bar:?} reaches over the horizontal scroll bar {horizontal:?}");
+        assert!(bar.left() > horizontal.left(), "{case}: the bar {bar:?} touches the canvas's left edge at {}", horizontal.left());
+    }
+}
+
+/// Floating controls disappear when the scroll bars leave no canvas area and return after the canvas grows.
+#[test]
+fn floating_controls_return_after_the_canvas_has_no_usable_area() {
+    for (tool, control) in
+        [("selection", BAR), ("quickPen", "Quick Pen"), ("contour", "Bake"), ("freeTransform", "Perspective Distort"), ("dimension", "Tool Options…")]
+    {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+        app.select_tool(tool);
+        on_canvas(&mut app, |rig| {
+            assert!(rig.target(control).is_some(), "{tool}: the control initially shows");
+            rig.fx.room(vec2(8.0, 8.0));
+            assert!(rig.target(control).is_none(), "{tool}: no control reaches into the scroll bar strips");
+            rig.fx.room(CANVAS_ROOM);
+            assert!(rig.target(control).is_some(), "{tool}: the control returns when there is room again");
+        });
+    }
+}
