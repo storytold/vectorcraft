@@ -186,7 +186,14 @@ impl Exporter<'_> {
                 let icc = out.cmyk_image_icc(blob);
                 crate::images::recode_cmyk(blob, size, c, interpolate, out.cmyk_pixels(), None, out.cmyk_tag(icc.as_deref()))
             } else {
-                crate::images::recode(&blob.bytes, size, c, interpolate, out.pixels(), profiles, to_srgb)
+                crate::images::recode(
+                    &blob.bytes,
+                    size,
+                    c,
+                    interpolate,
+                    out.pixels(),
+                    crate::images::ImageOutput { profiles, to_srgb, sixteen_bit: self.sixteen_bit },
+                )
             };
             budget_refused = r.budget_refused;
             oversize = r.oversize;
@@ -408,28 +415,6 @@ pub(super) fn png_16_bit(bytes: &[u8]) -> bool {
     bytes.get(12..16) == Some(b"IHDR".as_slice()) && bytes.get(24) == Some(&16)
 }
 
-/// PNG `bytes` at 8 bits a sample: decoded, and encoded again as gray or RGB, with alpha when the
-/// source has it, and with the source's ICC profile. `None` when it can't be decoded.
-pub(super) fn png_8_bit(bytes: &[u8]) -> Option<Vec<u8>> {
-    use image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder};
-    let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-    let icc = decoder.icc_profile().ok().flatten();
-    let img = DynamicImage::from_decoder(decoder).ok()?;
-    let img = match img.color() {
-        ColorType::L8 | ColorType::L16 => DynamicImage::ImageLuma8(img.into_luma8()),
-        ColorType::La8 | ColorType::La16 => DynamicImage::ImageLumaA8(img.into_luma_alpha8()),
-        ColorType::Rgb8 | ColorType::Rgb16 => DynamicImage::ImageRgb8(img.into_rgb8()),
-        _ => DynamicImage::ImageRgba8(img.into_rgba8()),
-    };
-    let mut png = vec![];
-    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
-    if let Some(icc) = icc {
-        encoder.set_icc_profile(icc).ok()?;
-    }
-    img.write_with_encoder(encoder).ok()?;
-    Some(png)
-}
-
 /// Image `blob` as it is: PNG, JPEG, GIF and WebP through the PDF writer (JPEG data unchanged),
 /// other formats (a TIFF) decoded with their 16-bit samples and, when `profiles` keeps it (not in
 /// PDF/X-1a), the ICC profile they carry ([`crate::images::decoded_image`]). When `profiles`
@@ -438,7 +423,7 @@ pub(super) fn png_8_bit(bytes: &[u8]) -> Option<Vec<u8>> {
 /// unchanged, an image of another format decoded. With [`SourceProfiles::Remove`], an image that
 /// carries any profile is written without it, a JPEG without its `ICC_PROFILE` segments (decoded
 /// when those can't be taken out). Without `sixteen_bit` (a file before PDF 1.5), a PNG or another
-/// image of 16 bits a sample is written at 8 bits ([`png_8_bit`]).
+/// image of 16 bits a sample is written at 8 bits through the budgeted decoder.
 /// Retained DeviceGray and DeviceRGB JPEGs use this profile policy with or without an opacity mask;
 /// import preserves their embedded profiles so export can honor Keep, Remove, and Untag alike.
 pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixteen_bit: bool, profiles: SourceProfiles) -> Option<Image> {
@@ -469,7 +454,7 @@ pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixtee
             crate::images::jpeg_data(&bytes, remove).and_then(|data| Image::from_jpeg_with_icc(data.into(), None, interpolate).ok())
         }
         _ if strip => None,
-        "image/png" if !sixteen_bit && png_16_bit(&bytes) => png_8_bit(&bytes).and_then(|png| Image::from_png(png.into(), interpolate).ok()),
+        "image/png" if !sixteen_bit && png_16_bit(&bytes) => crate::images::decoded_image(&bytes, interpolate, sixteen_bit, profiles),
         "image/png" => Image::from_png(bytes.clone().into(), interpolate).ok(),
         "image/jpeg" | "image/jpg" => Image::from_jpeg(bytes.clone().into(), interpolate).ok(),
         "image/gif" => Image::from_gif(bytes.clone().into(), interpolate).ok(),
