@@ -227,7 +227,14 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
     let r = app.retype_runs.running.as_ref().filter(|r| !r.token.is_cancelled())?;
     Some(export_progress::Shown {
         title: format!("{}…", crate::i18n::msg(LABEL)),
-        step: if r.run.traces_images() { tl!("Tracing images and comparing fonts…") } else { tl!("Reading the installed fonts…") }.to_string(),
+        step: if r.run.traces_only() {
+            tl!("Tracing images…")
+        } else if r.run.traces_images() {
+            tl!("Tracing images and comparing fonts…")
+        } else {
+            tl!("Reading the installed fonts…")
+        }
+        .to_string(),
         fraction: r.fraction(),
         counts: None,
         queued: None,

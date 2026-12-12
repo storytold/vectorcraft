@@ -243,7 +243,7 @@ fn image_only_retype_runs_in_background_even_without_installed_fonts() {
     let r = retype_runs::start(&mut app, "type.retype", json!({"installed": false}), false).unwrap();
     assert_eq!(r["background"], json!(true));
     assert_eq!(undos(&app), before);
-    assert_eq!(retype_runs::shown(&app).unwrap().step, "Tracing images and comparing fonts…");
+    assert_eq!(retype_runs::shown(&app).unwrap().step, "Tracing images…");
     retype_runs::wait(&mut app);
     assert!(app.ui.status.is_empty(), "{}", app.ui.status);
     assert_eq!(undos(&app), before + 1, "one replacement step");
@@ -295,4 +295,16 @@ fn image_only_retype_reports_worker_decode_failure_without_changes() {
     assert!(app.ui.status.contains("missing"), "{}", app.ui.status);
     assert_eq!(app.session.doc().unwrap().doc, before);
     assert_eq!(undos(&app), undo);
+}
+
+#[test]
+fn image_progress_distinguishes_tracing_from_font_search() {
+    for installed in [false, true] {
+        let mut app = image_app();
+        retype_runs::start(&mut app, "type.retype", json!({"installed": installed}), false).unwrap();
+        assert_eq!(retype_runs::shown(&app).unwrap().step, if installed { "Tracing images and comparing fonts…" } else { "Tracing images…" });
+        retype_runs::cancel(&mut app);
+        assert!(retype_runs::shown(&app).is_none());
+        retype_runs::wait(&mut app);
+    }
 }

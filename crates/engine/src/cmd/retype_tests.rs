@@ -2869,7 +2869,7 @@ fn not_read_when(set: impl Fn(&mut Session, u64)) {
     s.execute("select.set", &json!({"ids": [img]})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let e = s.execute("type.retype", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("images that are locked, hidden, distorted, or have an opacity mask or effects are not read"), "{e}");
+    assert!(e.contains("images that are locked, hidden, distorted, clipped, or have an opacity mask or effects are not read"), "{e}");
     assert_eq!(s.doc().unwrap().doc, before);
     s.execute("select.set", &json!({"ids": [img, word]})).unwrap();
     let r = s.execute("type.retype", &json!({})).unwrap();
@@ -3420,4 +3420,131 @@ fn traced_image_cache_is_single_use_and_rejects_changed_inputs() {
         assert_eq!(traced.is_some(), change == "none", "{change}");
         assert!(super::installed::traced(&mut s, &roots, threshold).is_none(), "consumed once");
     }
+}
+
+#[test]
+fn image_part_cutoff_keeps_punctuation_pairs_whole() {
+    use kurbo::{Rect, Shape};
+    let rect = |x0, y0, x1, y1| Rect::new(x0, y0, x1, y1).to_path(0.1);
+    let earlier = rect(0.0, -100.0, 10.0, -75.0);
+    let letter = rect(0.0, 0.0, 10.0, 25.0);
+    let upper = rect(15.0, 16.0, 20.0, 21.0);
+    let lower = rect(15.0, 40.0, 20.0, 45.0);
+    let parts = vec![earlier.clone(), letter.clone(), upper.clone(), lower.clone()];
+    assert_eq!(super::image::grouped(vec![letter, upper, lower]).len(), 2, "the dots are one letter");
+    for max in [1, 2, 3] {
+        let (kept, cut) = super::image::kept_parts(parts.clone(), max);
+        assert!(cut);
+        assert_eq!(kept, vec![earlier.clone()], "the boundary row must be omitted whole");
+    }
+    assert_eq!(super::image::kept_parts(parts.clone(), parts.len()), (parts, false));
+}
+
+fn image_ancestor_checks(changes: &[&str]) {
+    for &change in changes {
+        let mut s = session();
+        let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36}), 3.0);
+        s.execute("object.group", &json!({})).unwrap();
+        if change == "group_effect" {
+            s.execute("effect.apply", &json!({"effect": "stylize.dropShadow"})).unwrap();
+        }
+        let word = outlined(&mut s, json!({"x": 40, "y": 300, "text": "Word", "size": 24}));
+        s.edit("test", |d, _| {
+            let ids = d.ancestry(NodeId(img)).unwrap();
+            let parent = *ids.iter().rev().nth(1).unwrap();
+            match change {
+                "hidden" => d.node_mut(parent).unwrap().visible = false,
+                "locked" => d.node_mut(parent).unwrap().locked = true,
+                "artboard_locked" => d.artboards[0].locked = true,
+                "layer_hidden" => d.node_mut(ids[0]).unwrap().visible = false,
+                "layer_locked" => d.node_mut(ids[0]).unwrap().locked = true,
+                "group_mask" => {
+                    let art = vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::PathData::default(), Default::default());
+                    d.node_mut(parent).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                }
+                "group_clip" => {
+                    let NodeKind::Group { clip, .. } = &mut d.node_mut(parent).unwrap().kind else { panic!("group") };
+                    *clip = true;
+                }
+                "layer_clip" => {
+                    let NodeKind::Layer { clip, .. } = &mut d.node_mut(ids[0]).unwrap().kind else { panic!("layer") };
+                    *clip = true;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [img]})).unwrap();
+        if change == "artboard_locked" {
+            // Selection commands already filter locked artboards; exercise a stale selection.
+            s.doc_mut().unwrap().selection.set([NodeId(img)]);
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute("type.retype", &json!({"installed": false}));
+        if change == "plain" {
+            assert_eq!(result.unwrap()["texts"], json!(["Type"]));
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("are not read"), "{change}: {error}");
+            assert_eq!(s.doc().unwrap().doc, before);
+            // The control shares the layer and artboard, so use mixed selection only for group changes.
+            if !change.starts_with("layer_") && change != "artboard_locked" {
+                s.execute("select.set", &json!({"ids": [img, word]})).unwrap();
+                let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+                assert_eq!(r["texts"], json!(["Word"]));
+                assert_eq!(r["imagesNotRead"], json!([img]));
+            }
+        }
+    }
+}
+
+#[test]
+fn image_letters_do_not_change_the_lone_outline_rule() {
+    for outlines in [1, 2] {
+        let mut s = session();
+        let mut ids = vec![];
+        for i in 0..outlines {
+            ids.push(outlined(&mut s, json!({"x": 40, "y": 100 + i * 100, "text": "S", "size": 36})));
+        }
+        let (img, _) = lettering(&mut s, json!({"x": 250, "y": 100, "text": "S", "size": 36}), 3.0);
+        ids.push(img);
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+        assert_eq!(r["texts"].as_array().unwrap().len(), if outlines == 1 { 2 } else { 1 }, "{r}");
+        assert_eq!(r["imageLettersUnmatched"], json!(0));
+        assert_eq!(r["unmatched"].as_array().unwrap().len(), if outlines == 1 { 0 } else { 2 }, "{r}");
+    }
+}
+
+#[test]
+fn zero_room_image_validation_honors_cancellation_before_decode() {
+    let mut s = session();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36}), 3.0);
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let NodeKind::Image(im) = &n.kind else { panic!("image") };
+    assert!(super::image::validate(d, n, im).is_ok());
+    let mut missing = (**d).clone();
+    missing.images.clear();
+    assert!(super::image::validate(&missing, n, im).unwrap_err().to_string().contains("missing"));
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let r = vectorcraft_doc::cancel::scope(&token, None, || super::image::validate(&missing, n, im));
+    assert!(matches!(r, Err(crate::EngineError::Cancelled)), "cancel must precede reading image data");
+}
+
+#[test]
+fn selected_image_children_require_editable_ancestors() {
+    image_ancestor_checks(&["plain", "hidden", "locked", "layer_hidden", "layer_locked", "artboard_locked"]);
+}
+
+#[test]
+fn selected_image_children_in_clipped_ancestors_are_not_read() {
+    image_ancestor_checks(&["group_clip", "layer_clip"]);
+}
+
+#[test]
+fn selected_image_children_in_masked_or_effected_ancestors_are_not_read() {
+    image_ancestor_checks(&["group_mask", "group_effect"]);
 }

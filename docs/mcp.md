@@ -15945,10 +15945,14 @@ is not grayscale, which draws without it), with the image's opacity and blend mo
 when any of its text became type. Letters that touch trace as one shape and stay in the image, as does light lettering
 on a dark background. An unmatched letter ends the current run, so one row can produce several objects.
 `imageLettersUnmatched` counts only letters that entered matching and did not become type; letters omitted by either
-processing limit are excluded. Only images selected themselves are read, not images inside a selected group. A hidden, locked or distorted image, and an image
-with its own opacity mask or effects, is not read: `imagesNotRead` lists them, and when nothing else is selected the command stops
-with an error that says so. At most 4,096 ink parts of one image are grouped; past that, whole rows from the bottom
-are left out and `truncated` is set. Image letters also share the command's 2,048-piece limit with selected outlines;
+processing limit are excluded. Only images selected themselves are read, not images inside a selected group.
+An image that is not editable (including through hidden or locked groups and layers), a distorted image, an image
+with its own opacity mask or effects, and an image in a clipped or masked group or layer or a group or layer with
+effects are not read: `imagesNotRead` lists them, and when nothing else is selected the command stops with an error
+that says so. At most 4,096 ink parts of one image are grouped;
+past that, whole rows from the bottom are left out and `truncated` is set. The row cutoff includes the space a
+punctuation pair can span; it can leave out extra rows to keep both parts together.
+Image letters also share the command's 2,048-piece limit with selected outlines;
 that limit can stop within a row, even below 4,096 ink parts. Readable images past that limit are skipped, but missing
 or unreadable image data still stops the command without changes. In the desktop app, image tracing runs in the
 background with Cancel, including with `installed: false`. Results apply only while the document and selection still

@@ -46,6 +46,7 @@ pub(super) fn threshold_param(c: &str, p: &Value) -> Result<u8> {
 
 /// Validate the displayed pixels even when the command has no room for more letters.
 pub(super) fn validate(d: &Document, n: &Node, img: &ImageObject) -> Result<()> {
+    vectorcraft_doc::cancel::check()?;
     let img = d.shown_image(n, img);
     let blob = d.image_blob(&img).ok_or_else(|| EngineError::Other(format!("image data `{}` is missing", img.key)))?;
     tr::Raster::decode_to_fit(&blob.bytes).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -262,7 +263,14 @@ pub(super) fn kept_parts(parts: Vec<BezPath>, max: usize) -> (Vec<BezPath>, bool
     if parts.len() <= max {
         return (parts, false);
     }
-    let reach = |b: &Rect| (b.y0 - 0.35 * b.height(), b.y1 + 0.35 * b.height());
+    let tallest = parts.iter().map(|p| p.bounding_box().height()).fold(0.0, f64::max);
+    // A paired mark can reach 1.2 times its neighboring letter's height from its top.
+    // Use the tallest possible neighbor as a conservative bound before quadratic grouping:
+    // the cutoff may drop extra parts, but cannot separate an accepted punctuation pair.
+    let reach = |b: &Rect| {
+        let end = if b.height() * 2.0 < tallest { (b.y0 + 1.2 * tallest).max(b.y1 + 0.35 * b.height()) } else { b.y1 + 0.35 * b.height() };
+        (b.y0 - 0.35 * b.height(), end)
+    };
     let mut boxed: Vec<(Rect, BezPath)> = parts.into_iter().map(|p| (p.bounding_box(), p)).collect();
     boxed.sort_by(|a, b| reach(&a.0).0.total_cmp(&reach(&b.0).0));
     // How many parts the whole rows so far hold, and the bottom of the row being read.
