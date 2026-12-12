@@ -53,6 +53,7 @@ vectorcraft-js = { workspace = true }
 vectorcraft-apischema = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }
+craft-psd = { workspace = true }
 tiff = { workspace = true }
 jxl-oxide = { workspace = true }
 jxl-color = { workspace = true }

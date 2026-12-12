@@ -363,10 +363,12 @@ pub struct Prefs {
     /// raster; while it does, `anti_aliased_bitmaps` applies.
     pub smooth_bitmaps: bool,
     pub update_links: String,
-    /// PDF Text: what the text of a PDF, `.ai` or `.ait` file opened or placed from the app
-    /// becomes when the open or place does not say (`text`: editable type in the file's fonts;
-    /// `outlines`: the glyph outlines the file draws). The Import PDF dialog starts from it and
-    /// keeps the choice it confirms.
+    /// PDF Text: what the text of a PDF opened, or placed embedded, from the app becomes when the
+    /// open or place does not say (`text`: editable type in the file's fonts; `outlines`: the glyph
+    /// outlines the file draws). The app sends it as `textAsDefault`, which does not apply to `.ai`
+    /// or `.ait` files, to a PDF saved with an editor's copy of its art or with Preserve Editing, or
+    /// to a linked page. The Import PDF dialog starts from it for a PDF and keeps a choice the user
+    /// picked there.
     pub pdf_text_as: String,
     // Clipboard Handling
     pub copy_as_svg: bool,

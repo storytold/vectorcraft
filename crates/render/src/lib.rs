@@ -44,7 +44,7 @@ use lru::FrameCache;
 pub use brush_fx::instance_art;
 pub use changed::{Changed, changed, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
-pub use fx::{pinned_appearance_for_geometry_edit, plugin_effect_objects, plugin_overlays};
+pub use fx::{casts_alone, pinned_appearance_for_geometry_edit, plugin_effect_objects, plugin_overlays};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words};
@@ -187,10 +187,6 @@ pub struct Renderer {
     /// What the contents of those rasters read from the document, and the color settings, as last
     /// found for a frame (`stamp`) and document (address) (see [`Self::doc_inputs`]).
     doc_inputs: Option<((u64, usize), Arc<fx::DocInputs>)>,
-    /// Whether a document's layers, symbol art and pattern art show transparency, as last found
-    /// (see [`Self::blends_in_cmyk`]), with that art in order, held weakly: a weak reference keeps
-    /// the allocation, so no other art gets one of those addresses while the answer is kept.
-    transparency: Option<(Vec<std::sync::Weak<Node>>, bool)>,
     /// Whether the group being drawn is a knockout group (what its neutral children inherit).
     knockout: bool,
     /// Address of the knockout-group element being drawn as its knockout shape: at full object

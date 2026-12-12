@@ -58,7 +58,7 @@ use craft::layers::ui::options::LayersSettings;
 use craft::layers::ui::panel::{Groups, LayerRowLook, LayersPanel};
 use craft::layers::ui::thumbs::ThumbContents;
 use craft::ui::contract::{Bind, PlainData, Tracked};
-use craft::ui::list::ThumbSize;
+use craft::ui::list::{ThumbPoints, ThumbSize};
 use egui::{Color32, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -78,6 +78,7 @@ pub use controls::{delete, expand, set_filter};
 pub(crate) use controls::{menu_rows, menu_states, new_layer_unlisted, run};
 use model::{DocLayers, LayerRows, RowId, isolated_root};
 pub(crate) use model::{by_xml_id, rows_differ, shown_name};
+pub(crate) use rows::end_removed_sweep;
 pub(crate) use thumbs::{NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
 
 /// Layers panel options (≡ › Panel Options…), kept with the UI state.
@@ -91,9 +92,13 @@ pub struct PanelOptions {
     /// row, as after Locate Object, without highlighting the row. When Show Layers Only, a search or
     /// the filter leaves the object without a row, the panel opens no rows for it.
     pub locate_selected: bool,
-    /// Row Size: the thumbnail size, which sets the rows' height.
+    /// Row Size: the thumbnail size, which sets the rows' requested height.
     #[serde(deserialize_with = "saved_row_size")]
     pub row_size: RowSize,
+    /// The requested row height in points for [`RowSize::Other`], 12 to 100 ([`ThumbPoints`]).
+    /// Rows stay at least as tall as the theme's label line.
+    #[serde(deserialize_with = "saved_other_size")]
+    pub other_size: u16,
     /// Thumbnails on layer, group and object rows.
     pub thumb_layers: bool,
     pub thumb_groups: bool,
@@ -102,9 +107,20 @@ pub struct PanelOptions {
 
 impl Default for PanelOptions {
     fn default() -> Self {
-        Self { layers_only: false, locate_selected: false, row_size: RowSize::Medium, thumb_layers: true, thumb_groups: true, thumb_objects: true }
+        Self {
+            layers_only: false,
+            locate_selected: false,
+            row_size: RowSize::Medium,
+            other_size: OTHER_SIZE,
+            thumb_layers: true,
+            thumb_groups: true,
+            thumb_objects: true,
+        }
     }
 }
+
+/// The default requested Other row height, in points.
+pub const OTHER_SIZE: u16 = 26;
 
 /// Panel Options › Row Size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, PlainData)]
@@ -117,6 +133,8 @@ pub enum RowSize {
     Medium,
     /// Large rows.
     Large,
+    /// Rows [`PanelOptions::other_size`] points high, at least the theme's label height.
+    Other,
 }
 
 /// A saved Row Size: its name, or the row height in points that options saved before Row Size had
@@ -138,13 +156,21 @@ fn saved_row_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RowSize, D::
     })
 }
 
+/// A saved Other row height: a number, brought to the nearest whole height in the range. Anything else
+/// loads as the default, so the rest of the saved options still load.
+fn saved_other_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    let points = Value::deserialize(d)?.as_f64().unwrap_or(f64::from(OTHER_SIZE));
+    Ok(points.round().clamp(f64::from(ThumbPoints::MIN), f64::from(ThumbPoints::MAX)) as u16)
+}
+
 impl PanelOptions {
-    /// The rows' thumbnail size, which sets their height.
+    /// The rows' thumbnail size, which sets their requested height.
     pub fn thumb_size(&self) -> ThumbSize {
         match self.row_size {
             RowSize::Small => ThumbSize::Small,
             RowSize::Medium => ThumbSize::Medium,
             RowSize::Large => ThumbSize::Large,
+            RowSize::Other => ThumbSize::Custom(ThumbPoints::new(self.other_size)),
         }
     }
 
@@ -182,6 +208,7 @@ pub struct LayersUi {
     /// The selection square clicked last in each open document, by the document's `uid`: where a Shift-click on another
     /// square starts.
     pub art_anchors: HashMap<u64, NodeId>,
+    sweep: Option<rows::ToggleSweep>,
     /// The active document's rows with the [`LayerRows::key`] they were listed at and the document's `uid` and
     /// `reverts`.
     rows: Option<(u64, (u64, u64), Tracked<LayerRows>)>,
@@ -192,7 +219,7 @@ impl Default for LayersUi {
     fn default() -> Self {
         let mut filter = LayerFilter::default();
         filter.by = FilterBy::Objects;
-        Self { filter, rename: None, focused: false, target_anchor: None, art_anchors: HashMap::new(), rows: None }
+        Self { filter, rename: None, focused: false, target_anchor: None, art_anchors: HashMap::new(), sweep: None, rows: None }
     }
 }
 

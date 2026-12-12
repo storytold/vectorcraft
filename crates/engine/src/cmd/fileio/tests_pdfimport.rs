@@ -423,3 +423,181 @@ fn pages_can_link_a_pdf_up_to_the_largest_file_placed() {
     big.pop();
     assert!(pages_can_link("pages.pdf", &big), "at the limit");
 }
+
+/// The type objects of the active document.
+fn type_objects(s: &Session) -> usize {
+    let mut n = 0;
+    s.active().unwrap().doc.walk(|node| n += usize::from(matches!(node.kind, vectorcraft_doc::NodeKind::Text(_))));
+    n
+}
+
+/// File › Revert reads a PDF with the `textAs` it was opened with, and the document records
+/// whether it was read from the file's PDF content.
+#[test]
+fn revert_reads_a_pdf_with_the_text_choice_it_opened_with() {
+    let dir = vectorcraft_testkit::TempDir::new("revert-pdf-text-as");
+    let path = dir.join("text.pdf").to_string_lossy().into_owned();
+    std::fs::write(&path, pdf(&[text_page(false, "")], None)).unwrap();
+    let mut s = Session::new();
+    for (text_as, kept, types) in [("outlines", vectorcraft_pdf::TextAs::Outlines, 0), ("text", vectorcraft_pdf::TextAs::Text, 1)] {
+        let opened = s.execute("document.open", &json!({"path": path, "textAs": text_as})).unwrap();
+        assert_eq!(type_objects(&s), types, "{text_as}");
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let reverted = s.execute("file.revert", &json!({})).unwrap();
+        assert_eq!(type_objects(&s), types, "{text_as}: reverted as it opened");
+        // Revert gives the notes of reading the file, as the open did.
+        for note in opened["warnings"].as_array().into_iter().flatten() {
+            assert!(reverted["warnings"].as_array().is_some_and(|w| w.contains(note)), "{text_as}: {note} in {reverted}");
+        }
+        let st = s.active().unwrap();
+        assert_eq!(st.opened_text_as, kept);
+        assert!(st.opened_from_pdf_content);
+        s.execute("file.close", &json!({})).unwrap();
+    }
+    // Saved as another PDF, the document reverts to that file as it opens by default: its type
+    // stays type.
+    let copy = dir.join("copy.pdf").to_string_lossy().into_owned();
+    s.execute("document.open", &json!({"path": path, "textAs": "outlines"})).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Ab"})).unwrap();
+    s.execute("document.save", &json!({"path": copy, "preserveEditing": false})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    s.execute("file.revert", &json!({})).unwrap();
+    assert!(type_objects(&s) > 0, "the saved file's type is read as type");
+    assert_eq!(s.active().unwrap().opened_text_as, vectorcraft_pdf::TextAs::Text);
+    s.execute("file.close", &json!({})).unwrap();
+    // Pages opened as links show the file's own text.
+    s.execute("document.open", &json!({"path": path, "linkPages": true})).unwrap();
+    assert!(!s.active().unwrap().opened_from_pdf_content, "linked pages");
+    s.execute("file.close", &json!({})).unwrap();
+    // A PDF that carries an editor's copy of its art, read from its PDF content because a page is
+    // picked: the PDF Text preference does not apply to it.
+    let copy = dir.join("with-copy.pdf").to_string_lossy().into_owned();
+    let page = PdfPage {
+        resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>".into(),
+        entries: "/PieceInfo << /Illustrator << /Private << /AIPDFPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+        ..PdfPage::new(100.0, 100.0, "BT /F1 12 Tf 10 50 Td (Ab) Tj ET")
+    };
+    std::fs::write(&copy, pdf(&[page], None)).unwrap();
+    s.execute("document.open", &json!({"path": copy, "page": 1})).unwrap();
+    assert!(type_objects(&s) > 0, "read from its PDF content");
+    assert!(!s.active().unwrap().opened_from_pdf_content);
+    s.execute("file.close", &json!({})).unwrap();
+    // Nor does it apply to one page of a PDF that carries its VectorCraft document, which opens
+    // from that document when opened as a whole.
+    let native_pdf = dir.join("native.pdf").to_string_lossy().into_owned();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Ab"})).unwrap();
+    s.execute("document.save", &json!({"path": native_pdf, "preserveEditing": true})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    s.execute("document.open", &json!({"path": native_pdf, "page": 1})).unwrap();
+    assert!(!s.active().unwrap().opened_from_pdf_content, "a page of a PDF with its VectorCraft document");
+    s.execute("file.close", &json!({})).unwrap();
+    // A native document is not read from PDF content.
+    let native = dir.join("doc.vectorcraft").to_string_lossy().into_owned();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("document.save", &json!({"path": native})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    s.execute("document.open", &json!({"path": native})).unwrap();
+    assert!(!s.active().unwrap().opened_from_pdf_content);
+}
+
+/// A one-page PDF whose page shows "Ab" in Helvetica and carries an editor's copy of its art.
+fn page_with_editors_copy() -> Vec<u8> {
+    let page = PdfPage {
+        resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>".into(),
+        entries: "/PieceInfo << /Illustrator << /Private << /AIPDFPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+        ..PdfPage::new(100.0, 100.0, "BT /F1 12 Tf 10 50 Td (Ab) Tj ET")
+    };
+    pdf(&[page], None)
+}
+
+/// `document.open`'s `textAsDefault` sets what a PDF's text becomes when no `textAs` is given,
+/// except for a PDF that carries an editor's copy of its art, a `.ai` file and pages opened as
+/// links; File › Revert reads the file again as it opened.
+#[test]
+fn text_as_default_opens_a_pdf_without_an_editors_copy() {
+    let dir = vectorcraft_testkit::TempDir::new("open-text-as-default");
+    let path = dir.join("text.pdf").to_string_lossy().into_owned();
+    let plain = pdf(&[text_page(false, "")], None);
+    std::fs::write(&path, &plain).unwrap();
+    let mut s = Session::new();
+    let mut opened = |p: Value| {
+        s.execute("document.open", &p).unwrap();
+        let st = s.active().unwrap();
+        let r = (type_objects(&s), st.opened_text_as);
+        s.execute("file.close", &json!({})).unwrap();
+        r
+    };
+    use vectorcraft_pdf::TextAs::{Outlines, Text};
+    assert_eq!(opened(json!({"path": path, "textAsDefault": "outlines"})), (0, Outlines));
+    assert_eq!(opened(json!({"name": "pages", "dataBase64": b64(&plain), "textAsDefault": "outlines"})), (0, Outlines), "by its content");
+    assert_eq!(opened(json!({"path": path})), (1, Text), "without it");
+    assert_eq!(opened(json!({"path": path, "textAs": "text", "textAsDefault": "outlines"})), (1, Text), "textAs given");
+    assert_eq!(opened(json!({"name": "text.ai", "dataBase64": b64(&plain), "textAsDefault": "outlines"})), (1, Text), "a .ai file");
+    let copy = page_with_editors_copy();
+    assert_eq!(opened(json!({"name": "copy.pdf", "dataBase64": b64(&copy), "page": 1, "textAsDefault": "outlines"})).1, Text, "an editor's copy");
+    // One page of a PDF that carries its VectorCraft document is read from its PDF content, and
+    // keeps its text as type.
+    let native = dir.join("native.pdf").to_string_lossy().into_owned();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Ab"})).unwrap();
+    s.execute("document.save", &json!({"path": native, "preserveEditing": true})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    s.execute("document.open", &json!({"path": native, "page": 1, "textAsDefault": "outlines"})).unwrap();
+    assert!(type_objects(&s) > 0, "a VectorCraft document");
+    assert_eq!(s.active().unwrap().opened_text_as, Text);
+    s.execute("file.close", &json!({})).unwrap();
+    s.execute("document.open", &json!({"path": path, "linkPages": true, "textAsDefault": "outlines"})).unwrap();
+    assert!(!s.active().unwrap().opened_from_pdf_content, "linked pages show the file's own text");
+    s.execute("file.close", &json!({})).unwrap();
+    // Revert reads the file with the text choice the default gave.
+    s.execute("document.open", &json!({"path": path, "textAsDefault": "outlines"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    s.execute("file.revert", &json!({})).unwrap();
+    assert_eq!(type_objects(&s), 0, "reverted as outlines");
+    // A value that isn't a choice is refused, also beside a textAs that sets it aside.
+    for p in [json!({"path": path, "textAsDefault": "glyphs"}), json!({"path": path, "textAs": "text", "textAsDefault": "glyphs"})] {
+        let e = s.execute("document.open", &p).unwrap_err().to_string();
+        assert!(e.contains("textAsDefault must be one of text, outlines"), "{p}: {e}");
+    }
+}
+
+/// `file.place`'s `textAsDefault` sets what the text of a PDF placed embedded becomes when no
+/// `textAs` is given, except for a PDF that carries an editor's copy of its art; a linked page
+/// stays linked.
+#[test]
+fn text_as_default_applies_to_embedded_pdfs_without_an_editors_copy() {
+    let dir = vectorcraft_testkit::TempDir::new("place-text-as-default");
+    let path = dir.join("text.pdf").to_string_lossy().into_owned();
+    let plain = pdf(&[text_page(false, "")], None);
+    std::fs::write(&path, &plain).unwrap();
+    let with_copy = page_with_editors_copy();
+    let mut s = Session::new();
+    let native = dir.join("native.pdf").to_string_lossy().into_owned();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Ab"})).unwrap();
+    s.execute("document.save", &json!({"path": native, "preserveEditing": true})).unwrap();
+    let native = std::fs::read(&native).unwrap();
+    let mut placed = |p: Value| {
+        s.execute("file.new", &json!({})).unwrap();
+        let r = s.execute("file.place", &p).unwrap();
+        (type_objects(&s), r["linked"].as_bool() == Some(true))
+    };
+    for name in ["text.pdf", "pages"] {
+        assert_eq!(placed(json!({"name": name, "dataBase64": b64(&plain), "textAsDefault": "outlines"})), (0, false), "{name}");
+    }
+    assert_eq!(placed(json!({"name": "text.pdf", "dataBase64": b64(&plain)})), (1, false), "without it");
+    assert_eq!(
+        placed(json!({"name": "text.pdf", "dataBase64": b64(&plain), "textAs": "text", "textAsDefault": "outlines"})),
+        (1, false),
+        "textAs given"
+    );
+    assert_eq!(placed(json!({"path": path, "link": false, "textAsDefault": "outlines"})), (0, false), "from its path, embedded");
+    assert!(placed(json!({"path": path, "textAsDefault": "outlines"})).1, "linked");
+    assert_eq!(placed(json!({"name": "copy.pdf", "dataBase64": b64(&with_copy), "textAsDefault": "outlines"})), (1, false), "an editor's copy");
+    // A PDF that carries its VectorCraft document keeps its text as type too.
+    assert!(placed(json!({"name": "native.pdf", "dataBase64": b64(&native), "textAsDefault": "outlines"})).0 > 0, "a VectorCraft document");
+    s.execute("file.new", &json!({})).unwrap();
+    let e = s.execute("file.place", &json!({"name": "text.pdf", "dataBase64": b64(&plain), "textAsDefault": "glyphs"})).unwrap_err().to_string();
+    assert!(e.contains("textAsDefault must be one of text, outlines"), "{e}");
+}
