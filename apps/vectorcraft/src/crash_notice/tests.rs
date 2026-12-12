@@ -81,6 +81,36 @@ fn a_new_entry_after_a_file_larger_than_the_tail_is_reported_alone() {
 }
 
 #[test]
+fn an_entry_larger_than_the_read_tail_is_reported_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 100 * DAY;
+    let crash = entry(now - 5, &"x".repeat(MAX_TAIL_BYTES as usize));
+    write(dir.path(), now - 5, &crash);
+
+    let previous = launch(dir.path(), now);
+    let found = previous.text.as_deref().unwrap();
+    let marker = "[start cut: crash log read limit]\n";
+    let end_marker = format!("\n[cut at {MAX_TEXT_BYTES} bytes]\n");
+    assert!(found.starts_with(marker));
+    assert!(found[marker.len()..].starts_with('x'));
+    assert!(found.ends_with(&end_marker));
+    assert!(found.len() <= MAX_TEXT_BYTES + end_marker.len());
+    assert!(troubleshooting(Some(dir.path()), previous.since).ends_with(found));
+    assert_eq!(launch(dir.path(), now + 1).text, None);
+}
+
+#[test]
+fn text_before_a_header_is_skipped_when_the_read_starts_at_the_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 100 * DAY;
+    let old = entry(now - 20, "seen before");
+    let new = entry(now - 5, "new");
+    write(dir.path(), now - 5, &format!("{old}headerless text\n{new}"));
+
+    assert_eq!(entries_since(dir.path(), at(99, old.len() as u64)).as_deref(), Some(new.as_str()));
+}
+
+#[test]
 fn a_replaced_file_shorter_than_the_mark_is_read_from_its_start() {
     let dir = tempfile::tempdir().unwrap();
     let now = 100 * DAY;
@@ -137,7 +167,7 @@ fn a_large_file_is_read_from_its_last_entries_and_the_text_is_bounded() {
     write(dir.path(), now, &text);
     let found = entries_since(dir.path(), at(0, 0)).unwrap();
     assert!(found.len() <= MAX_TEXT_BYTES, "{}", found.len());
-    assert!(found.starts_with("=== VectorCraft"), "a cut entry at the start of the tail is left out");
+    assert!(found.starts_with("=== VectorCraft"), "the newest complete entries fill the report");
     assert!(found.ends_with(&entry(now - 61, &big)), "the newest entry is kept");
 }
 

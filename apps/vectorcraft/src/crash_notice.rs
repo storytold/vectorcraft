@@ -11,9 +11,11 @@
 //! an internal error was recorded, not that the app closed. A crash that ends the process without a
 //! panic (a fault in a graphics driver) is not in the crash log.
 //!
-//! Of each file only the last [`MAX_TAIL_BYTES`] are read, from at most [`MAX_FILES`] files, and the
-//! text kept is cut to the newest [`MAX_TEXT_BYTES`]. Panic messages in the crash log have the text
-//! they quoted left out (`craft_platform::logs::crash`).
+//! The reader takes up to the last [`MAX_TAIL_BYTES`] of each of at most [`MAX_FILES`] files.
+//! If the limit cuts into unread text, the reader keeps any text before the first header as a
+//! partial entry and marks its missing start. The report keeps the newest entries within
+//! [`MAX_TEXT_BYTES`] of entry text. Panic messages in the crash log have the text they quoted
+//! left out (`craft_platform::logs::crash`).
 
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -80,15 +82,17 @@ fn header_secs(line: &str) -> Option<u64> {
     secs.parse().ok()
 }
 
-/// The entries of `text`, in file order. Text before the first header (the cut start of a tail) is
-/// left out.
-fn entries(text: &str) -> Vec<String> {
+/// Returns the entries in file order. When `cut_start` is true, any text before the first header
+/// becomes a marked partial entry. Otherwise, the parser skips that text.
+fn entries(text: &str, cut_start: bool) -> Vec<String> {
     let mut found = Vec::new();
     let mut current: Option<String> = None;
-    for line in text.split_inclusive('\n') {
+    for (index, line) in text.split_inclusive('\n').enumerate() {
         if header_secs(line).is_some() {
             found.extend(current.take());
             current = Some(String::new());
+        } else if cut_start && index == 0 {
+            current = Some(String::from("[start cut: crash log read limit]\n"));
         }
         if let Some(entry) = &mut current {
             entry.push_str(line);
@@ -98,16 +102,18 @@ fn entries(text: &str) -> Vec<String> {
     found
 }
 
-/// The file at `path` from `from` (its start when it is shorter), at most its last
-/// [`MAX_TAIL_BYTES`], with its length; `None` when it can't be read.
-fn read_from(path: &Path, from: u64) -> Option<(String, u64)> {
+/// Reads from `from` in the file at `path`, or from the beginning if the file is shorter.
+/// Returns the text, the file length, and whether the [`MAX_TAIL_BYTES`] limit skipped unread
+/// bytes. Returns `None` if the file cannot be read.
+fn read_from(path: &Path, from: u64) -> Option<(String, u64, bool)> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    let start = if from > len { 0 } else { from }.max(len.saturating_sub(MAX_TAIL_BYTES));
+    let from = if from > len { 0 } else { from };
+    let start = from.max(len.saturating_sub(MAX_TAIL_BYTES));
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::new();
     file.take(len - start).read_to_end(&mut bytes).ok()?;
-    Some((String::from_utf8_lossy(&bytes).into_owned(), len))
+    Some((String::from_utf8_lossy(&bytes).into_owned(), len, start > from))
 }
 
 /// The crash log entries in `dir` after `after`, oldest first, with the cursor after the newest;
@@ -126,8 +132,8 @@ fn collect(dir: &Path, after: Cursor) -> Option<(String, Cursor)> {
     let mut newest = after;
     for (day, path) in files.iter().skip(skip) {
         let from = if *day == after.day { after.offset } else { 0 };
-        let Some((text, len)) = read_from(path, from) else { continue };
-        found.extend(entries(&text));
+        let Some((text, len, cut_start)) = read_from(path, from) else { continue };
+        found.extend(entries(&text, cut_start));
         newest = Cursor { day: *day, offset: len };
     }
     // The newest entries that fit; an entry that alone is too large is cut at its end.
