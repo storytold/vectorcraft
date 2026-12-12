@@ -1026,6 +1026,26 @@ fn mojikumi_spaces_japanese_from_latin_by_a_quarter_em() {
     assert!(on.glyphs.iter().zip(&off.glyphs).all(|(a, b)| (a.advance - b.advance).abs() < 0.01));
 }
 
+#[test]
+fn mojikumi_roman_spacing_uses_each_side_of_latin_text() {
+    let advances = |before, after, vertical| {
+        let style = CharStyle { size: 20.0, ..CharStyle::default() };
+        let mut text = TextObject::point(Point::ZERO, "雅A楽", style);
+        text.vertical = vertical;
+        text.para.mojikumi_before_roman = before;
+        text.para.mojikumi_after_roman = after;
+        layout(FontDb::global(), &text).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>()
+    };
+    for vertical in [false, true] {
+        let unspaced = advances(None, None, vertical);
+        let spaced = advances(Some(100), Some(400), vertical);
+        assert_eq!(spaced.len(), 3);
+        assert_eq!(unspaced.len(), 3);
+        let extra: Vec<f64> = spaced.iter().zip(unspaced).map(|(a, b)| ((a - b) * 100.0).round() / 100.0).collect();
+        assert_eq!(extra, [2.0, 8.0, 0.0], "vertical={vertical}");
+    }
+}
+
 /// Mojikumi applies to type holding Japanese punctuation or a Japanese letter; type without either
 /// lays out the same with Line-end Punctuation Half Width as with Mojikumi None, across lines and
 /// list markers too.

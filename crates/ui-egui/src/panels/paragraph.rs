@@ -11,7 +11,7 @@ use craft::behavior::{IconId, Mixed};
 use craft::i18n::WordSet as _;
 use craft::keymap::CommandRef;
 use craft::text::ui::character::{DirectionRow, ParagraphChange, ParagraphControls, ParagraphDirection, ParagraphValues, ParagraphWords, TextAlign};
-use craft::ui::buttons::{IconButton, PopupMark, ToggleButton};
+use craft::ui::buttons::{Button, IconButton, PopupMark, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Entry, MemoProps, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::form::Field;
@@ -22,8 +22,9 @@ use craft::ui::popover::Popover;
 use craft::ui::primitives::{Glyph, IconSpec};
 use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
-use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
+use craft::ui::runtime::env::{UnitKind, WordRows, WordsOverride, with_env};
 use craft::ui::style::UiTokens;
+use craft::ui::text::NumberField;
 use egui::{Color32, Painter, Rect, Stroke, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::text::{Bullet, Kashida, NumberStyle};
@@ -801,6 +802,41 @@ fn mojikumi_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+fn mojikumi_roman_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let target = paragraph_target(app);
+    let mut has_override = false;
+    visit_paragraphs(app, |p| {
+        has_override |= p.mojikumi_before_roman.is_some() || p.mojikumi_after_roman.is_some();
+    });
+    for (label, key, before) in [(tl!("Before Latin Text"), "mojikumiBeforeRoman", true), (tl!("After Latin Text"), "mojikumiAfterRoman", false)] {
+        let shown = shared_para(app, |p| {
+            let (first, second) = p.mojikumi_roman_spacing();
+            if before { first } else { second }
+        })
+        .map(|value| f64::from(value) / 10.0);
+        let out = Field::new(label).show(ui, |ui, _| {
+            NumberField::new(label, Bind::given(shown))
+                .id_salt(key)
+                .range(0.0..=100.0)
+                .unit_kind(UnitKind::Percent)
+                .commit_decimals(1)
+                .edit_target(&target)
+                .show(ui)
+                .edit
+        });
+        if let Some(response) = out.inner {
+            edits::apply_edits(app, &response, EditPath::Scope, |app, value: &Option<f64>, _| {
+                if let Some(percent) = value {
+                    format(app, json!({(key): percent}));
+                }
+            });
+        }
+    }
+    if Button::new(tl!("Use Mojikumi Preset Spacing")).enabled(has_override).show(ui).clicked() {
+        format(app, json!({"mojikumiBeforeRoman": "preset", "mojikumiAfterRoman": "preset"}));
+    }
+}
+
 /// Which characters may not start or end a line, with the East Asian options: None, Hard, Soft, the
 /// document's custom sets, then the dialog that edits them.
 fn kinsoku_row(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -884,6 +920,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if app.session.prefs.show_east_asian_options {
         mojikumi_row(app, ui);
+        mojikumi_roman_rows(app, ui);
         kinsoku_row(app, ui);
     }
 }
@@ -1142,6 +1179,7 @@ fn reset_panel(app: &mut VectorcraftApp) {
             "wordSpacing": j.word_spacing, "letterSpacing": j.letter_spacing, "glyphScaling": j.glyph_scaling,
             "autoLeading": j.auto_leading, "singleWordJustification": "fullJustify",
             "direction": "auto", "leadingModel": "romanBaseline", "mojikumi": "lineEndHalf", "burasagari": "standard", "kinsoku": "hard",
+            "mojikumiBeforeRoman": "preset", "mojikumiAfterRoman": "preset",
             "kinsokuType": "pushOutOnly", "composer": "everyLine", "romanHangingPunctuation": false, "koreanLineBreakAnywhere": false,
             "bunriKinshi": false, "kurikaeshiMojiShori": false
         }),

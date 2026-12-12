@@ -317,8 +317,11 @@ fn mojikumi_menu_offers_and_sets_every_predefined_set() {
     app.run("text.setFormat", json!({"id": id, "start": 13, "end": 13, "mojikumi": "gyomatsuYakumonoZenkaku"})).unwrap();
     app.session.set_tool_option("selectAll", &json!(true));
     assert_eq!(shared_para(&app, |p| p.mojikumi), None, "mixed sets");
+    format(&mut app, json!({"mojikumiBeforeRoman": 10, "mojikumiAfterRoman": 70.5}));
+    assert_eq!(shared_para(&app, ParaStyle::mojikumi_roman_spacing), Some((100, 705)));
     reset_panel(&mut app);
     assert_eq!(shared_para(&app, |p| p.mojikumi), Some(Mojikumi::LineEndHalf), "Reset Panel");
+    assert_eq!(shared_para(&app, ParaStyle::mojikumi_roman_spacing), Some((250, 250)), "Reset Panel restores preset spacing");
 }
 
 /// Kinsoku Shori Type: the menu's item sets the type of the paragraphs the Type tool's selection

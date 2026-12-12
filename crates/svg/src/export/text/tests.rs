@@ -92,6 +92,22 @@ fn japanese_type_with_mojikumi_is_laid_out_again() {
     assert_eq!(layouts_again(&none, true), 0);
 }
 
+#[test]
+fn live_svg_preserves_custom_mojikumi_gaps_with_the_none_preset() {
+    let mut t = point("雅A楽");
+    t.para.mojikumi = Mojikumi::None;
+    let (plain, _) = export_layouts_again(vec![t.clone()]);
+    assert!(plain.contains(">雅A楽</tspan>"), "{plain}");
+
+    t.para.mojikumi_before_roman = Some(500);
+    t.para.mojikumi_after_roman = Some(750);
+    let (spaced, again) = export_layouts_again(vec![t]);
+    assert_eq!(again, 1, "{spaced}");
+    for letter in ["雅", "A", "楽"] {
+        assert!(spaced.contains(&format!(">{letter}</tspan>")), "{spaced}");
+    }
+}
+
 /// A middle dot is a character the Mojikumi sets space: type holding only middle dots is laid out
 /// again with each set that spaces them.
 #[test]
