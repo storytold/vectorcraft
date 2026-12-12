@@ -112,6 +112,16 @@ impl ScissorsCut {
         }
     }
 
+    /// Where the cut points, whether or not it can be made: the anchor, or the point at `t`.
+    fn location(&self, cx: &ToolContext) -> Option<Point> {
+        let (id, si) = self.subpath();
+        let sp = cx.doc.node(id)?.path_data()?.subpaths.get(si)?;
+        match *self {
+            Self::Anchor { ai, .. } => sp.anchors.get(ai).map(|a| a.p),
+            Self::Segment { seg, t, .. } => (seg < sp.segment_count()).then(|| sp.segment(seg).eval(t)),
+        }
+    }
+
     fn point(&self, cx: &ToolContext) -> Option<Point> {
         let (id, si) = self.subpath();
         let sp = cx.doc.node(id)?.path_data()?.subpaths.get(si)?;
@@ -357,11 +367,11 @@ impl AnchorTool {
     /// `path.split` reports why.
     ///
     /// While snapping, the paths exactly at `p` come first ([`Self::scissors_exact_cut`], the
-    /// selected paths first), and a hit there that cannot be cut ends the search; with nothing
-    /// exactly at `p`, each path's segment within the pick radius is tried. Without snapping, the
-    /// first path with an anchor within the anchor radius offers its nearest one; one that cannot
-    /// be cut passes the click on only to a cut exactly at `p` or at its own point, anchors
-    /// first. With no anchor in reach, each path's segment within the pick radius is tried.
+    /// selected paths first), and a hit there that cannot be cut ends the search. Without
+    /// snapping, the first path with an anchor within the anchor radius offers its nearest one.
+    /// Otherwise the first path with a segment within the pick radius offers its cut. A hit that
+    /// cannot be cut passes the click on only to a cut exactly at `p` or exactly where the hit
+    /// points ([`Self::scissors_pass_on`]).
     fn scissors_cut(cx: &ToolContext, p: Point, excluded: &[(NodeId, usize)]) -> Option<ScissorsCut> {
         let tol = cx.pick_tol();
         let snapping = cx.smart_guides || cx.snap_to_point || cx.snaps_to_pixel(PixelOp::Drawing) || cx.snap_to_grid;
@@ -383,25 +393,26 @@ impl AnchorTool {
                 }
                 best.map(|(cut, _)| cut)
             });
-            if let Some(ScissorsCut::Anchor { id, si, ai }) = anchor {
-                if anchor.is_some_and(|cut| cut.point(cx).is_some()) {
-                    return anchor;
-                }
-                let mut excluded = excluded.to_vec();
-                excluded.push((id, si));
-                let passed_on = |q: Point| Self::scissors_exact_cut(cx, &paths, q, &excluded, false).filter(|cut| cut.point(cx).is_some());
-                return passed_on(p).or_else(|| Self::anchor_pos(cx, id, si, ai).and_then(passed_on)).or(anchor);
+            if let Some(cut) = anchor {
+                return Some(Self::scissors_pass_on(cx, &paths, p, cut, excluded));
             }
         }
-        let mut first = None;
-        for &id in &paths {
-            let Some(cut) = Self::scissors_path_cut(cx, id, p, 0.0, Some(tol), excluded) else { continue };
-            if cut.point(cx).is_some() {
-                return Some(cut);
-            }
-            first = first.or(Some(cut));
+        // The first path within the pick radius decides, as for the anchors above.
+        let hit = paths.iter().find_map(|&id| Self::scissors_path_cut(cx, id, p, 0.0, Some(tol), excluded));
+        hit.map(|cut| Self::scissors_pass_on(cx, &paths, p, cut, excluded))
+    }
+
+    /// `hit` when it can be cut. Otherwise a cut that can be made exactly at `p`, or exactly where
+    /// `hit` points, on a subpath other than `hit`'s (anchors first); otherwise `hit`, so
+    /// `path.split` reports why it cannot be cut.
+    fn scissors_pass_on(cx: &ToolContext, paths: &[NodeId], p: Point, hit: ScissorsCut, excluded: &[(NodeId, usize)]) -> ScissorsCut {
+        if hit.point(cx).is_some() {
+            return hit;
         }
-        first
+        let mut excluded = excluded.to_vec();
+        excluded.push(hit.subpath());
+        let passed_on = |q: Point| Self::scissors_exact_cut(cx, paths, q, &excluded, false).filter(|cut| cut.point(cx).is_some());
+        passed_on(p).or_else(|| hit.location(cx).and_then(passed_on)).unwrap_or(hit)
     }
 
     /// The Anchor Point tool as the Pen lends it with Alt held: an Alt-drag on a handle moves only

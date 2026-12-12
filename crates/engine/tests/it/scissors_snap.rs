@@ -607,6 +607,8 @@ fn scissors_grid_snap_does_not_redirect_an_endpoint_to_its_own_subpath() {
     let mut session = Session::new();
     session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
     let id = NodeId(session.execute("path.create", &json!({"d": "M100 298 L200 298 L200 300 L120.5 300"})).unwrap()["id"].as_u64().unwrap());
+    // A separate line 2 pt below the snapped point, inside the pick radius, is not cut either.
+    session.execute("shape.line", &json!({"x1": 100, "y1": 302, "x2": 200, "y2": 302})).unwrap();
     let mut prefs = session.prefs.clone();
     prefs.gridline_every = 10.0;
     prefs.grid_subdivisions = 1;
