@@ -760,6 +760,10 @@ fn the_key_color_eyedropper_samples_the_original_art_in_the_brush_preview() {
     set(&mut panel.app(), json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true}));
     panel.frame();
     assert_eq!(panel.app().session.tool_id(), "eyedropper");
+    let blank = panel.rect("Sample Key Color from Brush Preview").left_top() + vec2(1.0, 1.0);
+    panel.click_at(blank);
+    assert_eq!(fields_of(&panel.app()).bool("keyColorPick"), Some(true), "transparent space keeps sampling active");
+    assert_eq!(panel.app().session.tool_id(), "eyedropper");
     panel.click("Sample Key Color from Brush Preview");
     panel.frame();
     let app = panel.app();
@@ -813,7 +817,7 @@ fn sampling_the_brush_preview_preserves_the_document_rgb_profile() {
 
     let mut app = app();
     app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
-    let source = json!({"model": "rgb", "r": 0.75, "g": 0.25, "b": 0.4});
+    let source = json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0});
     app.run("paint.setFill", json!({"color": source})).unwrap();
     app.run("paint.setStroke", json!({"none": true})).unwrap();
     let shape = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 70, "height": 20})).unwrap()["id"].clone();
