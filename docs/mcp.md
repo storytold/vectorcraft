@@ -5646,13 +5646,25 @@ rulers back in the General unit from the ruler origin; they stay shown. It retur
 
 ## Clipping masks
 
-`object.clippingMask.make` clips the selected objects by the topmost one, which may be a path, a compound path or a
-text object (it loses its paint). Compound holes, even-odd fills, glyph outlines and the union of a group's members
-clip alike on screen, in raster export and in SVG and PDF. `object.clippingMask.release` turns the clip group into a
-plain group and keeps the clipping path with whatever paint it has.
+`object.clippingMask.make` clips the selected objects by the topmost one, which may be a path, a compound
+path, a text object or a plain group of paths, compound paths and text objects. A path, compound path or text
+object loses its paint; a group's members lose their paint, while the group keeps its own appearance. A group made a clipping mask this way clips to
+where all of its visible members overlap: two members that do not overlap clip everything away. Compound
+holes, even-odd fills, glyph outlines, that overlap and the union of the members of a group in a clip group
+made another way (an imported SVG clip path, for example) clip alike on screen, in raster export and in SVG
+and PDF. Hit testing follows the common region between visible group members. Text is measured by its frame in
+outline view and when no evaluated clipping region is needed.
 
-A clipping path can be painted after Make (`paint.setFill`, `paint.setStroke`, `stroke.set` with its `ids`): its fill
-paints behind the clipped art and its stroke over it, not clipped, on screen and in SVG and PDF.
+`object.clippingMask.release` on a clip group made by `object.clippingMask.make` takes the group apart: its members
+take its place and are selected along with any unrelated selected objects, and the clipping path goes back on top of the art it clipped, with whatever
+paint it has, as one undo step. A clip group made another way (opened from a file saved before this behavior, or
+imported), or one that is hidden or has transparency settings (opacity, blend mode, Isolate Blending, Knockout Group),
+an appearance, an opacity mask or another setting of its own (a text wrap, for example), becomes a plain group
+instead, with the clipping path kept as its bottom member.
+
+A path, compound path or text object used as the clipping path can be painted after Make (`paint.setFill`,
+`paint.setStroke`, `stroke.set` with its `ids`): its fill paints behind the clipped art and its stroke over it,
+not clipped, on screen and in SVG and PDF.
 
 ```json
 {"name":"run_command","arguments":{"command":"select.set","params":{"ids":[12,15]}}}
@@ -8406,7 +8418,8 @@ the library's colors. Colors that no row holds, such as preserved White and Blac
 ```
 
 `recolor.pickTheme {picks, colors?}` is the dialog's Color Theme Picker: it returns the color palette of the art picked
-as `colors` (keys, the most used first) and `objects` (how many objects it read), and changes nothing. Each pick is
+as `colors` (keys, the most used first), `objects` (how many objects it read), and `clipWorkLimited` (whether
+clipping visibility checks left artwork out for lack of work budget), and changes nothing. Each pick is
 `{at: [x, y]}`, a click that reads the object a Selection tool click there takes with everything inside it, or
 `{rect: [x0, y0, x1, y1]}`, a marquee that reads every painted object it touches and the part of each image inside it
 (document points; 1 to 256 picks, which add up). It reads visible fills and strokes, gradient stops, text, mesh points,
@@ -8416,7 +8429,10 @@ image, spread evenly, and 1,048,576 pixels of at most 64 images in all, leaving 
 images it can't decode; each image is decoded once for all its picks. In a clip group, or under an opacity mask that
 clips, it reads only what shows inside the clipping path or the mask art, and a blend, envelope or repeat that a
 marquee touches is read whole. The symbol instances read place at most 16,000,000 objects in all, as on the canvas,
-and an instance whose art would pass that is left out. The pixels read inside clip groups are tested against at most
+and an instance whose art would pass that is left out. Clipping visibility checks share a limit of 4,000,000 path
+elements, including bounding-box rejection and filled geometry. Artwork whose visibility cannot be checked within
+that limit is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
+The pixels read inside clip groups are tested against at most
 4,000,000 clipping-path elements in all; the picks of an image inside clip groups that would pass that are left out. Hidden or fully transparent objects and fill or stroke items are left out, and locked
 objects are read. As VectorCraft's own rule, each object read weighs the same, shared among its colors (an image's
 among its pixels; the vector art a symbol instance places counts as one object, and each image it places counts on

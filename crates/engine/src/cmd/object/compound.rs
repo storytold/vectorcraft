@@ -210,28 +210,61 @@ pub(in super::super) fn as_clipping_path(c: &mut Node) -> Result<()> {
     if !matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) {
         return Err(EngineError::Other("the top object must be a path, compound path or text object to use as a clipping mask".into()));
     }
-    c.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
-    match &mut c.kind {
-        NodeKind::Path { clipping, .. } => *clipping = true,
-        NodeKind::Text(t) => {
-            for r in &mut t.runs {
-                (r.style.fill, r.style.stroke) = (Paint::None, Paint::None);
-            }
-        }
-        _ => {}
+    unpaint(c);
+    if let NodeKind::Path { clipping, .. } = &mut c.kind {
+        *clipping = true;
     }
     Ok(())
 }
 
-/// Stop clip group or clipped layer `id` clipping; its clipping path stays, with its paint.
+/// Take away the paint of path, compound path or text `c`: its fills and strokes, and its
+/// characters' fill and stroke colors.
+fn unpaint(c: &mut Node) {
+    c.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    if let NodeKind::Text(t) = &mut c.kind {
+        for r in &mut t.runs {
+            (r.style.fill, r.style.stroke) = (Paint::None, Paint::None);
+        }
+    }
+}
+
+/// Turn plain group `g` into the clipping path of a new clip group: it clips to where its visible
+/// members overlap ([`vectorcraft_doc::NodeExtras::clip_intersect`]), and its members lose their
+/// paint. Each member must be a path, compound path or text object, and at least one must be
+/// visible. Other groups, such as compound shapes, graphs and clip groups, are refused.
+fn as_clipping_group(g: &mut Node) -> Result<()> {
+    let e = g.extras();
+    let special = e.compound_shape || e.shaper.is_some() || e.graph.is_some() || e.generated.is_some() || e.trace.is_some() || e.clip_pieces;
+    let plain = matches!(g.kind, NodeKind::Group { clip: false, .. }) && !special;
+    let Some(children) = g.children_mut().filter(|_| plain) else {
+        return Err(EngineError::Other("the top object must be a path, compound path, text object or plain group to use as a clipping mask".into()));
+    };
+    if !children.iter().all(|c| matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_))) {
+        return Err(EngineError::Other("a group used as a clipping mask may hold only paths, compound paths and text objects".into()));
+    }
+    if !children.iter().any(|c| c.visible) {
+        return Err(EngineError::Other("a group used as a clipping mask needs a visible path, compound path or text object".into()));
+    }
+    for c in children.iter_mut() {
+        unpaint(Arc::make_mut(c));
+    }
+    g.extras_mut().clip_intersect = true;
+    Ok(())
+}
+
+/// Stop clip group or clipped layer `id` clipping; its clipping path stays, with its paint. The
+/// marks Make Clipping Mask set go: the clip group is no longer one Release takes apart, and a
+/// group that was its clipping path no longer clips by its members' overlap.
 pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
     let Some(n) = d.node_mut(id).filter(|n| n.clips()) else { return };
     n.set_clips(false);
     let clip = n.children().and_then(|c| c.first()).map(|c| c.id);
-    if let Some(c) = clip.and_then(|c| d.node_mut(c))
-        && let NodeKind::Path { clipping, .. } = &mut c.kind
-    {
+    let Some(c) = clip.and_then(|c| d.node_mut(c)) else { return };
+    if let NodeKind::Path { clipping, .. } = &mut c.kind {
         *clipping = false;
+    }
+    if c.extras().clip_intersect {
+        c.extras_mut().clip_intersect = false;
     }
 }
 
@@ -239,12 +272,19 @@ pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     let Some(&top) = ids.last() else { return Err(EngineError::Other("nothing selected".into())) };
     let gid = s.edit("Make Clipping Mask", |d, sel| {
-        make_clipping_path(d, top)?;
+        let n = d.node_mut(top).ok_or(EngineError::NoNode(top))?;
+        if matches!(n.kind, NodeKind::Group { .. }) {
+            as_clipping_group(n)?;
+        } else {
+            as_clipping_path(n)?;
+        }
         let gid = d.alloc_id();
         // The topmost object, the clipping path, goes first, and the others follow in paint order.
         d.wrap(&ids, |mut children| {
             children.rotate_right(1);
-            Node::new(gid, NodeKind::Group { children, clip: true })
+            let mut g = Node::new(gid, NodeKind::Group { children, clip: true });
+            g.extras_mut().clip_wrapper = true;
+            g
         })?;
         sel.set([gid]);
         Ok(gid)
@@ -260,18 +300,52 @@ pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
     if !ids.iter().any(|id| d.node(*id).is_some_and(Node::clips) || stray_clipping_path(d, *id)) {
         return ok();
     }
-    s.edit("Release Clipping Mask", |d, _| {
+    s.edit("Release Clipping Mask", |d, sel| {
+        let mut taken_apart = vec![];
         for id in &ids {
             if stray_clipping_path(d, *id)
                 && let Some(NodeKind::Path { clipping, .. }) = d.node_mut(*id).map(|n| &mut n.kind)
             {
                 *clipping = false;
             }
+            let apart = d.node(*id).is_some_and(|n| n.clips() && n.extras().clip_wrapper && !carries_own_look(n));
             release_clip(d, *id);
+            if apart && let Some(NodeKind::Group { children, .. }) = d.node(*id).map(|n| &n.kind) {
+                // The clipping path goes back over the art it clipped.
+                let mut members: Vec<Node> = children.iter().map(|c| (**c).clone()).collect();
+                members.rotate_left(1);
+                taken_apart.push((*id, members));
+            }
         }
+        if taken_apart.is_empty() {
+            return Ok(());
+        }
+        // The members of the clip groups taken apart are selected in their place.
+        let mut new_sel: Vec<NodeId> = ids.iter().copied().filter(|id| !taken_apart.iter().any(|(g, _)| g == id)).collect();
+        new_sel.extend(taken_apart.iter().flat_map(|(_, members)| members.iter().map(|m| m.id)));
+        d.insert_beside(taken_apart, true)?;
+        sel.set(new_sel);
         Ok(())
     })?;
     ok()
+}
+
+/// Does clip group `n` carry something of its own that its members would lose if Release took it
+/// apart: it is hidden, or has an opacity, blend mode, isolation, knockout, appearance, or any
+/// other setting of its own (an opacity mask, a text wrap, a slice, attributes and the like)?
+/// Release then leaves it as a plain group.
+fn carries_own_look(n: &Node) -> bool {
+    let fresh = Node::new(n.id, NodeKind::Group { children: Vec::new(), clip: true });
+    let mut extras = n.extras().clone();
+    extras.clip_wrapper = false;
+    !n.visible
+        || n.opacity != fresh.opacity
+        || n.blend != fresh.blend
+        || n.isolate != fresh.isolate
+        || n.knockout != fresh.knockout
+        || n.knockout_shape != fresh.knockout_shape
+        || n.appearance != fresh.appearance
+        || extras != *fresh.extras()
 }
 
 /// Whether `id` is a path marked as a clipping path that clips nothing: not the bottom child of a
