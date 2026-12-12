@@ -20159,7 +20159,8 @@ status message. Messages from other commands stay displayed.
 `addon.color.halftone` (Effect › Color Effects › Vector Halftone…, also in Object › Plug-ins › Color Effects) draws its
 object as vector halftone dots sized by the object's tone, the dots `object.vectorHalftone` makes, and keeps them in step
 as the art or the settings change. It goes on through `effect.apply` like any other effect; its dialog has the fields of
-Object › Vector Halftone without Keep Original, and the Appearance panel reopens it.
+Object › Vector Halftone without Keep Original, and the Appearance panel reopens it. In both dialogs each Style and
+Shape choice shows a strip of its dots from light to dark; the strips are not settings and change no parameter.
 
 | Parameter | Values (default) | Does |
 |---|---|---|
