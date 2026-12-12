@@ -2014,6 +2014,7 @@ fn color_below(
         skip_templates: true,
         ..Default::default()
     };
+    exclude_hidden_effect_sources(&st.doc, &mut copy, &opts.hidden);
     let img = renderer.render_region_with(copy.as_ref().unwrap_or(&st.doc), region, BELOW_SCALE, &opts);
     let px = img.pixels.as_chunks::<4>().0;
     if px.is_empty() {
@@ -2275,8 +2276,72 @@ fn covered(s: &Session, renderer: &mut vectorcraft_render::Renderer, rich_black:
     }
     let opts =
         vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
+    exclude_hidden_effect_sources(&st.doc, &mut copy, &opts.hidden);
     let img = renderer.render_region_with(copy.as_ref().unwrap_or(&st.doc), region, BELOW_SCALE, &opts);
     Ok(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0))
+}
+
+/// Generated 3D surfaces carry their container's ID. Suppress hidden sources' paint in both
+/// sample reads, retaining their geometry and strokes to place the shared projection frame.
+fn exclude_hidden_effect_sources(original: &Document, copy: &mut Option<Document>, hidden: &HashSet<NodeId>) {
+    fn filtered(n: &Arc<Node>, hidden: &HashSet<NodeId>, generated: bool) -> Option<Arc<Node>> {
+        if generated && hidden.contains(&n.id) {
+            let mut out = n.as_ref().clone();
+            // Removing a profile moves the shared rotation axis; removing its paints also
+            // changes Extrude/Inflate's bounds of filled regions and stroke outlines. Member
+            // opacity suppresses its generated surfaces and shadows without changing either.
+            out.opacity = 0.0;
+            return Some(Arc::new(out));
+        }
+        let generated = generated || n.appearance.effects.iter().any(|e| e.visible && effects::is_three_d(&e.id));
+        let mut out: Option<Node> = None;
+        if let Some(children) = n.children() {
+            for (index, child) in children.iter().enumerate() {
+                if let Some(child) = filtered(child, hidden, generated) {
+                    let edited = out.get_or_insert_with(|| n.as_ref().clone());
+                    if let Some(children) = edited.children_mut() {
+                        children[index] = child;
+                    }
+                }
+            }
+        }
+        out.map(Arc::new)
+    }
+    // Effects on instances or their enclosing containers also consume symbol geometry.
+    fn effect_symbols(n: &Node, generated: bool, names: &mut Vec<String>) {
+        let generated = generated || n.appearance.effects.iter().any(|e| e.visible && effects::is_three_d(&e.id));
+        if generated && let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            names.push(symbol.clone());
+        }
+        for child in n.children().into_iter().flatten() {
+            effect_symbols(child, generated, names);
+        }
+    }
+    let doc = copy.as_ref().unwrap_or(original);
+    let mut pending = vec![];
+    for n in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
+        effect_symbols(n, false, &mut pending);
+    }
+    let mut generated = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if generated.insert(name.clone())
+            && let Some(symbol) = doc.symbols.iter().find(|s| s.name == name)
+        {
+            effect_symbols(&symbol.art, true, &mut pending);
+        }
+    }
+    let layers: Vec<_> = doc.layers.iter().enumerate().filter_map(|(i, n)| filtered(n, hidden, false).map(|n| (i, n))).collect();
+    let symbols: Vec<_> =
+        doc.symbols.iter().enumerate().filter_map(|(i, s)| filtered(&s.art, hidden, generated.contains(&s.name)).map(|n| (i, n))).collect();
+    if !layers.is_empty() || !symbols.is_empty() {
+        let doc = copy.get_or_insert_with(|| original.clone());
+        for (i, n) in layers {
+            doc.layers[i] = n;
+        }
+        for (i, n) in symbols {
+            doc.symbols[i].art = n;
+        }
+    }
 }
 
 /// Hide rows without changing their indices or the position of Contents.
@@ -2288,7 +2353,7 @@ fn hide_row(n: &mut Node, row: usize) {
     }
 }
 
-/// Exclude copied symbol art from drawing without dropping the geometry its ancestors paint.
+/// Exclude copied symbol art from drawing while retaining geometry for ordinary ancestor paint.
 /// A private id keeps the exclusion from affecting other instances of the original symbol.
 fn hide_art_node(doc: Option<&mut Document>, symbol: Option<usize>, path: &[u32], hidden: &mut HashSet<NodeId>) -> Option<()> {
     let doc = doc?;

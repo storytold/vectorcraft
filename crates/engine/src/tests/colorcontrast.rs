@@ -1775,3 +1775,125 @@ fn contrast_private_symbols_keep_slice_placement() {
         }
     }
 }
+
+/// Hidden sources cannot reappear under an ancestor's ID as generated 3D surfaces.
+#[test]
+fn contrast_excludes_hidden_sources_from_ancestor_3d_surfaces() {
+    // A document group, a symbol group, an instance, and a group around an instance.
+    let effects = ["threeD.rotate", "threeD.extrude", "threeD.inflate", "threeD.revolve"];
+    for (effect_id, scope) in effects.into_iter().flat_map(|effect| (0..4).map(move |scope| (effect, scope))) {
+        let mut s = black_square();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        let selected = s.active().unwrap().selection.objects[0];
+        let distant = s.execute("shape.rectangle", &json!({"x": 170, "y": 170, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [selected.0, distant]})).unwrap();
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let effect = json!({"effect": effect_id, "params": {"rotationX": 0, "rotationY": 0, "rotationZ": 0}});
+        if scope < 2 {
+            s.execute("effect.apply", &effect).unwrap();
+        }
+        let instance = (scope > 0).then(|| {
+            vectorcraft_doc::NodeId(
+                s.execute("symbol.new", &json!({"name": "Rotated", "ids": [group], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap(),
+            )
+        });
+        if scope == 3 {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        if scope >= 2 {
+            s.execute("effect.apply", &effect).unwrap();
+        }
+        let later = s.execute("shape.rectangle", &json!({"x": 170, "y": 170, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [instance.unwrap_or(selected).0]})).unwrap();
+        if let Some(instance) = instance {
+            s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance, path: vec![0] });
+        }
+        let original = s.active().unwrap().doc.clone();
+        let r = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap();
+        assert_eq!(r["against"], "#ffffff", "the selected geometry contributes no generated background");
+        assert!(ratio(&r) > 20.0, "the distant art does not cover the sample: {r}");
+        assert!(Arc::ptr_eq(&original, &s.active().unwrap().doc), "sampling leaves the original document untouched");
+        let selection = s.active().unwrap().selection.clone();
+        s.execute("select.set", &json!({"ids": [later]})).unwrap();
+        s.execute("object.setBounds", &json!({"x": 90, "y": 90, "width": 20, "height": 20, "reference": 0})).unwrap();
+        s.active_mut().unwrap().selection = selection;
+        let e = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap_err().to_string();
+        assert!(e.contains("art above the selection"), "visible later art still blocks the read: {e}");
+        assert!(s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff"})).is_ok());
+        let doc = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+        doc.remove(vectorcraft_doc::NodeId(later)).unwrap();
+        if instance.is_some() {
+            let art = &mut doc.symbols.iter_mut().find(|v| v.name == "Rotated").unwrap().art;
+            let children = Arc::make_mut(art).children_mut().unwrap();
+            let delta = children[0].geometric_bounds().unwrap().center() - children[1].geometric_bounds().unwrap().center();
+            Arc::make_mut(&mut children[1]).transform(craft_geom::Affine::translate(delta), false);
+        } else {
+            let delta = doc.node(selected).unwrap().geometric_bounds().unwrap().center()
+                - doc.node(vectorcraft_doc::NodeId(distant)).unwrap().geometric_bounds().unwrap().center();
+            doc.node_mut(vectorcraft_doc::NodeId(distant)).unwrap().transform(craft_geom::Affine::translate(delta), false);
+        }
+        let e = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap_err().to_string();
+        assert!(e.contains("art above the selection"), "visible later generated surfaces still cover the sample: {e}");
+    }
+}
+
+/// Excluded extrema still place the shared frame: the remaining solid rotates away from the read.
+#[test]
+fn contrast_preserves_ancestor_3d_projection_frame() {
+    for effect_id in ["threeD.rotate", "threeD.extrude", "threeD.inflate", "threeD.revolve"] {
+        for scope in 0..4 {
+            for survivor_above in [false, true] {
+                let mut s = session();
+                let mut ids = vec![];
+                // Reverse the stack to exercise both background and coverage copies. The
+                // extremum and selected square are excluded from the coverage read; the
+                // selected square and extremum are excluded from the background read.
+                let xs = if survivor_above { [0, 50, 95] } else { [95, 50, 170] };
+                for (i, x) in xs.into_iter().enumerate() {
+                    let height = if i == 1 {
+                        100
+                    } else if effect_id == "threeD.revolve" {
+                        20
+                    } else {
+                        10
+                    };
+                    let id = s
+                        .execute("shape.rectangle", &json!({"x": x, "y": 100 - height / 2, "width": if i == 1 { 100 } else { 10 }, "height": height}))
+                        .unwrap()["id"]
+                        .as_u64()
+                        .unwrap();
+                    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+                    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+                    ids.push(id);
+                }
+                s.execute("select.set", &json!({"ids": ids})).unwrap();
+                let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+                // A full Revolve is symmetric about its vertical axis: a quarter turn moves
+                // its narrow vertical band away from the sample; the planes use a half turn.
+                let turn = if effect_id == "threeD.revolve" { 90 } else { 180 };
+                let effect = json!({"effect": effect_id, "params": {"rotationX": 0, "rotationY": 0, "rotationZ": turn}});
+                if scope < 2 {
+                    s.execute("effect.apply", &effect).unwrap();
+                }
+                let instance = (scope > 0)
+                    .then(|| s.execute("symbol.new", &json!({"name": "Frame", "ids": [group], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap());
+                if scope == 3 {
+                    s.execute("object.group", &json!({})).unwrap();
+                }
+                if scope >= 2 {
+                    s.execute("effect.apply", &effect).unwrap();
+                }
+                s.execute("select.set", &json!({"ids": [instance.unwrap_or(ids[1])]})).unwrap();
+                if let Some(instance) = instance {
+                    s.active_mut().unwrap().selection.symbol_part =
+                        Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![1] });
+                }
+                let original = s.active().unwrap().doc.clone();
+                let r = s.execute("color.contrast", &json!({"color": "#000000"}));
+                let r = r.unwrap_or_else(|e| panic!("{effect_id}, scope {scope}, above {survivor_above}: {e}"));
+                assert_eq!(r["against"], "#ffffff", "{effect_id}, scope {scope}, above {survivor_above}: {r}");
+                assert!(Arc::ptr_eq(&original, &s.active().unwrap().doc));
+            }
+        }
+    }
+}
