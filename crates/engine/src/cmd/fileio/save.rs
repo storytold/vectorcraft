@@ -822,6 +822,7 @@ fn named_artboards_exist(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Re
 #[serde(default, rename_all = "camelCase")]
 struct AiEditingData {
     editing_data: Option<bool>,
+    embed_profiles: Option<bool>,
 }
 
 /// Why a `.ai` file of the art's bounds (`useArtboards: false`) carries no editing data.
@@ -928,6 +929,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
         let o = vectorcraft_eps::AiEditingOptions {
             title: doc.info_title().to_owned(),
             created: doc.metadata.created.or_else(vectorcraft_doc::metadata::output_time),
+            embed_profiles: other_apps.embed_profiles,
         };
         let (data, lost) = vectorcraft_eps::ai_private_data(&art, &o).map_err(|e| bad(cmd, e))?;
         // Placed files that weren't found are written as their previews here too.

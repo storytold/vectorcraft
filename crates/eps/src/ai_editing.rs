@@ -279,6 +279,9 @@ pub struct AiEditingOptions {
     pub title: String,
     /// `%%CreationDate`, Unix seconds.
     pub created: Option<i64>,
+    /// Embed the assigned profile of the document's colour mode in the editing data (default on).
+    /// This does not convert colours or use an unassigned working space.
+    pub embed_profiles: Option<bool>,
 }
 
 /// The editing data and what it couldn't hold.
@@ -417,7 +420,8 @@ fn export_held(
     s.push_str(&palette);
     w.art_style_list(&mut s);
     w.symbol_list(&mut s);
-    artboards(&mut s, doc, to_art, origin, &library);
+    let profile = assigned_profile(doc, o, &mut w.warnings);
+    artboards(&mut s, doc, to_art, origin, &library, profile.as_deref());
     if !w.texts.is_empty() {
         s.push_str(&w.texts.section(doc));
     }
@@ -748,6 +752,41 @@ fn ruler_units(u: Unit) -> u8 {
     }
 }
 
+/// The assigned profile's exact bytes, not a conversion or a working-space fallback. The editing
+/// document's profile is independent of the PDF preview's output-profile policy.
+fn assigned_profile(doc: &Document, o: &AiEditingOptions, warnings: &mut Vec<String>) -> Option<Arc<[u8]>> {
+    if !o.embed_profiles.unwrap_or(true) {
+        return None;
+    }
+    let name = match doc.color_mode {
+        vectorcraft_doc::ColorMode::Cmyk => &doc.color_profiles.cmyk,
+        vectorcraft_doc::ColorMode::Rgb => &doc.color_profiles.rgb,
+    };
+    let name = name.as_deref()?;
+    match vectorcraft_color::cms::icc_bytes(name) {
+        Ok(bytes) => {
+            // Check the resolved bytes: a user profile can be replaced under the same name,
+            // including between a registry lookup and reading the ICC. Its data colour space
+            // is the four-byte signature at offset 16 in the ICC header.
+            let expected = match doc.color_mode {
+                vectorcraft_doc::ColorMode::Cmyk => b"CMYK",
+                vectorcraft_doc::ColorMode::Rgb => b"RGB ",
+            };
+            if bytes.get(16..20) != Some(expected.as_slice()) {
+                warnings.push(format!(
+                    "the assigned colour profile {name} can't be embedded in the editing data for other apps: its colour space does not match the document"
+                ));
+                return None;
+            }
+            Some(bytes)
+        }
+        Err(e) => {
+            warnings.push(format!("the assigned colour profile {name} can't be embedded in the editing data for other apps: {e}"));
+            None
+        }
+    }
+}
+
 /// The artboards as the `ArtboardArray` of the `/Document` dictionary: each one's top-left and
 /// bottom-right corners in art space (`PositionPoint1`, `PositionPoint2`), its top-left corner on
 /// the canvas (`RulerOrigin`, `origin` being art space's origin there), its pixel aspect ratio
@@ -756,7 +795,7 @@ fn ruler_units(u: Unit) -> u8 {
 /// [`Document::opened_artboard`] names, else the first) and the canvas's size. Every record holds
 /// all of these entries. The artboards, the active artboard and the canvas size are written in the
 /// `/Recorded` part of the `/Document` dictionary, followed by an empty `/NotRecorded` part.
-fn artboards(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str) {
+fn artboards(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str, profile: Option<&[u8]>) {
     let active = doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
     s.push_str("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Array :\n");
     for (i, ab) in doc.artboards.iter().enumerate() {
@@ -780,7 +819,21 @@ fn artboards(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64),
     let _ = writeln!(s, "%_{CANVAS_SIZE} /Int (AIDocumentCanvasSize) ,");
     // The variable library, after the canvas size.
     s.push_str(library);
-    s.push_str("%_; /Recorded ,\n%_/Dictionary : /NotRecorded ,\n%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
+    if profile.is_some() {
+        let which = if doc.color_mode == vectorcraft_doc::ColorMode::Cmyk { 2 } else { 1 };
+        let _ = writeln!(s, "%_1 /Int (kAIParametersEmbedProfileKey) ,\n%_{which} /Int (kAIParametersWhichProfileKey) ,");
+    }
+    s.push_str("%_; /Recorded ,\n%_/Dictionary : /NotRecorded ,\n");
+    // The document's ICC in the form present in contributor-owned AI corpus: a Binary entry
+    // followed by its decoded size. Keep every byte, including the profile's original header.
+    if let Some(bytes) = profile {
+        s.push_str("%_/Binary : /ASCII85Decode ,\n");
+        for line in ps::ascii85(bytes).lines() {
+            let _ = writeln!(s, "%{line}");
+        }
+        let _ = writeln!(s, "%_; (AI12 Document Profile Data) ,\n%_{} /Int (AI12 Document Profile Size) ,", bytes.len());
+    }
+    s.push_str("%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
 }
 
 #[cfg(test)]

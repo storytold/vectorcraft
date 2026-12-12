@@ -910,7 +910,7 @@ fn legacy_ai_writes_the_masked_pixels() {
 
 #[test]
 fn ai_editing_data_writes_the_masked_pixels() {
-    let o = vectorcraft_eps::AiEditingOptions { title: "art".into(), created: Some(0) };
+    let o = vectorcraft_eps::AiEditingOptions { title: "art".into(), created: Some(0), ..Default::default() };
     written_with_the_mask(|d| vectorcraft_eps::export_ai_editing(d, &o).unwrap().program);
 }
 
