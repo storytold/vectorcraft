@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(any(windows, test))]
+use std::sync::Arc;
 
 use craft::dialogs::ShowHook;
 use craft::dialogs::service::{ExtensionPolicy, FilePanels, FileService};
@@ -19,6 +21,598 @@ use super::{Services, clipboard, fileio, printing};
 
 /// The main window, which the pen reader looks at to tell an X11 window from a Wayland one.
 pub(crate) type Parent = Option<std::sync::Arc<winit::window::Window>>;
+
+/// Routes a paste after the events that can change its keyboard focus have run.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct WindowsClipboardKeys {
+    deferred: egui::ViewportIdMap<DeferredClipboardKeys>,
+    editor_copies: egui::ViewportIdMap<Option<Arc<clipboard::ClipboardStamp>>>,
+    native_pending: egui::ViewportIdMap<KeyReceipts>,
+    native_ready: egui::ViewportIdMap<KeyReceipts>,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) type KeyReceipts = Vec<Option<clipboard::ClipboardStamp>>;
+
+#[cfg(windows)]
+thread_local! {
+    pub(crate) static CLIPBOARD_KEYS: std::cell::RefCell<WindowsClipboardKeys> = Default::default();
+}
+
+#[cfg(any(windows, test))]
+struct DeferredClipboardKeys {
+    resume: u64,
+    events: Vec<egui::Event>,
+    pastes: Vec<Option<PasteKey>>,
+}
+
+#[cfg(any(windows, test))]
+struct PasteKey {
+    offer: Option<Arc<clipboard::ClipboardStamp>>,
+    follows_copy: bool,
+}
+
+#[cfg(any(windows, test))]
+impl PasteKey {
+    fn shares_offer(&self, other: &Self) -> bool {
+        self.follows_copy == other.follows_copy
+            && match (&self.offer, &other.offer) {
+                (Some(first), Some(second)) => Arc::ptr_eq(first, second) || (first.sequence != 0 && first == second),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+#[cfg(any(windows, test))]
+type TextFocus = egui::ViewportIdMap<bool>;
+
+#[cfg(any(windows, test))]
+struct WindowsClipboardFocus;
+
+#[cfg(any(windows, test))]
+impl egui::plugin::Plugin for WindowsClipboardFocus {
+    fn debug_name(&self) -> &'static str {
+        "VectorCraft clipboard focus"
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        record_clipboard_focus(ui.ctx());
+    }
+}
+
+/// Installs the focus recorder after the runtime's end-pass focus updates.
+#[cfg(any(windows, test))]
+pub(crate) fn install_clipboard_focus(ctx: &egui::Context) {
+    ctx.add_plugin(WindowsClipboardFocus);
+}
+
+/// Records text focus while the viewport's egui memory is current.
+#[cfg(any(windows, test))]
+fn record_clipboard_focus(ctx: &egui::Context) {
+    let viewport = ctx.viewport_id();
+    let typing = ctx.text_edit_focused()
+        || craft::ui::runtime::focus::focused_rec(ctx).is_some_and(|rec| rec.stop.keys.owner == craft::behavior::OwnerClass::Text);
+    let target = if ctx.text_edit_focused() {
+        ctx.memory(|memory| memory.focused()).map(|id| (id, id))
+    } else if typing {
+        craft::ui::runtime::focus::focused_rec(ctx).map(|rec| (rec.stop.id, rec.stop.root))
+    } else {
+        None
+    };
+    ctx.data_mut(|data| {
+        let targets = data.get_temp_mut_or_default::<EditorTargets>(egui::Id::unique("vectorcraft.clipboard.editor_targets"));
+        let entry = targets.entry(viewport).or_default();
+        if entry.0 != target {
+            entry.0 = target;
+            entry.1 = entry.1.wrapping_add(1);
+        }
+    });
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<TextFocus>(egui::Id::unique("vectorcraft.clipboard.text_focus")).insert(viewport, typing);
+    });
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn clipboard_input_typing(ctx: &egui::Context, raw: &egui::RawInput) -> bool {
+    ctx.data_mut(|data| {
+        let focus = data.get_temp_mut_or_default::<TextFocus>(egui::Id::unique("vectorcraft.clipboard.text_focus"));
+        focus.retain(|viewport, _| raw.viewports.contains_key(viewport));
+        raw.focused && focus.get(&raw.viewport_id).copied().unwrap_or_default()
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn forget_clipboard_focus(ctx: &egui::Context, viewport: egui::ViewportId) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<TextFocus>(egui::Id::unique("vectorcraft.clipboard.text_focus")).remove(&viewport);
+        let entry =
+            data.get_temp_mut_or_default::<EditorTargets>(egui::Id::unique("vectorcraft.clipboard.editor_targets")).entry(viewport).or_default();
+        entry.0 = None;
+        entry.1 = entry.1.wrapping_add(1);
+    });
+}
+
+#[cfg(any(windows, test))]
+type EditorTargets = egui::ViewportIdMap<(Option<(egui::Id, egui::Id)>, u64)>;
+
+#[cfg(any(windows, test))]
+type EditorRead = Result<Option<String>, craft::platform::clipboard::ClipboardError>;
+
+#[cfg(any(windows, test))]
+struct EditorPaste {
+    target: (Option<(egui::Id, egui::Id)>, u64),
+    result: std::sync::mpsc::Receiver<EditorRead>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct EditorPastes {
+    pending: egui::ViewportIdMap<Vec<EditorPaste>>,
+    read_finished: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>>,
+}
+
+#[cfg(any(windows, test))]
+impl EditorPastes {
+    fn target(ctx: &egui::Context, viewport: egui::ViewportId) -> (Option<(egui::Id, egui::Id)>, u64) {
+        ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<EditorTargets>(egui::Id::unique("vectorcraft.clipboard.editor_targets"))
+                .get(&viewport)
+                .copied()
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn start(&mut self, ctx: &egui::Context, viewport: egui::ViewportId, read: impl FnOnce() -> EditorRead + Send + 'static) {
+        let target = Self::target(ctx, viewport);
+        let (sender, result) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        let previous = self.read_finished.clone();
+        let (finished, wait) = std::sync::mpsc::channel();
+        match std::thread::Builder::new().name("clipboard-text".into()).spawn(move || {
+            // Keep reads ordered across viewports, even after a pending delivery is cancelled.
+            // Channel closure releases the next worker on completion or panic.
+            if let Some(previous) = previous {
+                let _ = previous.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+            }
+            let _finished = finished;
+            let _ = sender.send(read());
+            wake.request_repaint_of(viewport);
+        }) {
+            Ok(_) => {
+                self.read_finished = Some(Arc::new(std::sync::Mutex::new(wait)));
+                self.pending.entry(viewport).or_default().push(EditorPaste { target, result });
+            }
+            Err(error) => clipboard_key_error(ctx, &error.to_string()),
+        }
+    }
+
+    pub(crate) fn deliver(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.pending.retain(|viewport, _| raw.viewports.contains_key(viewport));
+        let Some(pending) = self.pending.get_mut(&raw.viewport_id) else { return };
+        let target = Self::target(ctx, raw.viewport_id);
+        // An intervening edit or focus gesture invalidates the saved insertion point.
+        let changed = !raw.focused || raw.events.iter().any(editor_insertion_changed);
+        if changed || target.0.is_none() {
+            pending.clear();
+            return;
+        }
+        while let Some(first) = pending.first() {
+            if first.target != target {
+                pending.remove(0);
+                continue;
+            }
+            match first.result.try_recv() {
+                Ok(Ok(text)) => raw
+                    .events
+                    .push(text.map_or_else(|| egui::Event::PasteImage(Arc::new(egui::ColorImage::new([0, 0], Vec::new()))), egui::Event::Paste)),
+                Ok(Err(error)) => clipboard_key_error(ctx, &error.to_string()),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => clipboard_key_error(ctx, "Clipboard text read stopped"),
+            }
+            pending.remove(0);
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn clipboard_key_error(ctx: &egui::Context, error: &str) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.clipboard.key_error"), error.to_owned()));
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
+/// A failed publication leaves TextEdit's selection intact.
+#[cfg(any(windows, test))]
+pub(crate) fn editor_cut_publication<T>(ctx: &egui::Context, result: &std::io::Result<T>) -> bool {
+    if let Err(error) = result {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.clipboard.cut_error"), error.to_string()));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    if result.is_ok() {
+        vectorcraft_ui_egui::sysclip::editor_copy_published(ctx);
+    }
+    result.is_ok()
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct WindowsClipboardRouting {
+    editors: std::sync::Mutex<EditorPastes>,
+}
+
+#[cfg(windows)]
+impl egui::plugin::Plugin for WindowsClipboardRouting {
+    fn debug_name(&self) -> &'static str {
+        "Windows clipboard keys"
+    }
+
+    fn input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let mut editors = self.editors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let offer = CLIPBOARD_KEYS.with_borrow_mut(|keys| {
+            keys.route_editor_pastes(
+                ctx,
+                raw,
+                &mut editors,
+                || Some(Arc::new(clipboard::capture_offer())),
+                |offer| {
+                    let _mark = BEACON.activity(Activity::ClipboardRead);
+                    clipboard::shortcut_text(offer.as_ref())
+                },
+            )
+        });
+        if let Some(offer) = offer {
+            let time = raw.time.unwrap_or_else(|| ctx.input_for(raw.viewport_id, |input| input.time + f64::from(raw.predicted_dt)));
+            vectorcraft_ui_egui::sysclip::remember_shortcut_offer(ctx, time, move |_, ours| {
+                clipboard::prepare_shortcut_paste(Arc::clone(&offer), ours, true)
+            });
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl WindowsClipboardKeys {
+    pub(crate) fn capture_native(&mut self, viewport: egui::ViewportId, offer: clipboard::ClipboardStamp) -> u64 {
+        let pending = self.native_pending.entry(viewport).or_default();
+        let token = pending.len() as u64;
+        pending.push(Some(offer));
+        token
+    }
+
+    pub(crate) fn receive_native(&mut self, raw: &egui::RawInput, tokens: &[eframe::NativeKeyToken]) {
+        self.native_ready.remove(&raw.viewport_id);
+        let Some(mut pending) = self.native_pending.remove(&raw.viewport_id) else { return };
+        if tokens.is_empty() {
+            return;
+        }
+        let mut receipts = Vec::new();
+        receipts.resize_with(raw.events.len(), || None);
+        for token in tokens {
+            if matches!(raw.events.get(token.event_index), Some(egui::Event::Key { pressed: true, .. }))
+                && let Some(offer) = usize::try_from(token.token).ok().and_then(|index| pending.get_mut(index)).and_then(Option::take)
+            {
+                receipts[token.event_index] = Some(offer);
+            }
+        }
+        self.set_native(raw.viewport_id, receipts);
+    }
+
+    pub(crate) fn take_native(&mut self, viewport: egui::ViewportId) -> KeyReceipts {
+        self.native_ready.remove(&viewport).unwrap_or_default()
+    }
+
+    pub(crate) fn set_native(&mut self, viewport: egui::ViewportId, receipts: KeyReceipts) {
+        if !receipts.is_empty() {
+            self.native_ready.insert(viewport, receipts);
+        }
+    }
+
+    pub(crate) fn window_destroyed(&mut self, viewport: egui::ViewportId) {
+        self.native_pending.remove(&viewport);
+        self.native_ready.remove(&viewport);
+        self.deferred.remove(&viewport);
+        self.editor_copies.remove(&viewport);
+    }
+
+    pub(crate) fn publication_finished(&mut self, viewport: egui::ViewportId, offer: Option<clipboard::ClipboardStamp>) {
+        if let (Some(checkpoint), Some(offer)) = (self.editor_copies.get_mut(&viewport), offer) {
+            *checkpoint = Some(Arc::new(offer));
+        }
+    }
+
+    fn route_editor_pastes(
+        &mut self,
+        ctx: &egui::Context,
+        raw: &mut egui::RawInput,
+        editors: &mut EditorPastes,
+        capture: impl FnMut() -> Option<Arc<clipboard::ClipboardStamp>>,
+        read: impl Fn(Option<clipboard::ClipboardStamp>) -> EditorRead + Clone + Send + 'static,
+    ) -> Option<Arc<clipboard::ClipboardStamp>> {
+        let mut requests = Vec::new();
+        let offer = self.route_pending(
+            ctx,
+            raw,
+            |raw| clipboard_input_typing(ctx, raw),
+            capture,
+            |offer| {
+                requests.push(offer.cloned());
+                None
+            },
+        );
+        // Replay focus gestures before deciding whether an old editor request can still be delivered.
+        editors.deliver(ctx, raw);
+        for offer in requests {
+            let read = read.clone();
+            editors.start(ctx, raw.viewport_id, move || read(offer));
+        }
+        offer
+    }
+
+    #[cfg(test)]
+    pub(crate) fn route(
+        &mut self,
+        ctx: &egui::Context,
+        raw: &mut egui::RawInput,
+        typing: impl FnOnce(&egui::RawInput) -> bool,
+        capture_offer: impl FnMut() -> Option<Arc<clipboard::ClipboardStamp>>,
+        mut text: impl FnMut(Option<&clipboard::ClipboardStamp>) -> Result<Option<String>, craft::platform::clipboard::ClipboardError>,
+    ) -> Option<Arc<clipboard::ClipboardStamp>> {
+        self.route_pending(ctx, raw, typing, capture_offer, |offer| Some(text(offer)))
+    }
+
+    fn route_pending(
+        &mut self,
+        ctx: &egui::Context,
+        raw: &mut egui::RawInput,
+        typing: impl FnOnce(&egui::RawInput) -> bool,
+        mut capture_offer: impl FnMut() -> Option<Arc<clipboard::ClipboardStamp>>,
+        mut text: impl FnMut(Option<&clipboard::ClipboardStamp>) -> Option<EditorRead>,
+    ) -> Option<Arc<clipboard::ClipboardStamp>> {
+        let viewport = raw.viewport_id;
+        let mut native = self.take_native(viewport).into_iter();
+        let mut captured = None;
+        let frame = ctx.cumulative_frame_nr_for(viewport);
+        let canvas_pastes = raw.events.iter().any(|event| matches!(event, egui::Event::Key { pressed: true, .. })).then(|| {
+            let keymap = craft::ui::runtime::commands::keymap(ctx);
+            let bindings = vectorcraft_ui_egui::keymap::paste_bindings(keymap.as_deref(), craft::keymap::Platform::Windows);
+            (bindings, craft::ui::runtime::env::Env::of_root(ctx))
+        });
+        let mut follows_copy =
+            self.deferred.get(&viewport).is_some_and(|earlier| earlier.events.iter().any(|event| windows_clipboard_write(event).is_some()));
+        let mut pastes: Vec<_> = raw
+            .events
+            .iter()
+            .map(|event| {
+                let offer = native.next().flatten();
+                if windows_clipboard_write(event).is_some() {
+                    follows_copy = true;
+                    return None;
+                }
+                let text_paste = windows_text_paste_key(event);
+                (text_paste || canvas_pastes.as_ref().is_some_and(|(bindings, env)| canvas_paste_key(bindings, env.view().keyboard_layout(), event)))
+                    .then(|| PasteKey {
+                        offer: offer.map_or_else(|| captured.get_or_insert_with(&mut capture_offer).clone(), |offer| Some(Arc::new(offer))),
+                        follows_copy: text_paste && follows_copy,
+                    })
+            })
+            .collect();
+        self.adopt_editor_copy(viewport);
+        if let Some(mut earlier) = self.deferred.remove(&viewport) {
+            earlier.events.append(&mut raw.events);
+            earlier.pastes.append(&mut pastes);
+            if frame < earlier.resume {
+                self.deferred.insert(viewport, earlier);
+                ctx.request_repaint_of(viewport);
+                return None;
+            }
+            raw.events = earlier.events;
+            pastes = earlier.pastes;
+        }
+        // Shortcuts in one pass share an input time. Give different offers separate passes.
+        let mut indexed = pastes.iter().enumerate().filter_map(|(at, paste)| paste.as_ref().map(|paste| (at, paste)));
+        let offer_boundary = indexed.next().and_then(|(_, first)| indexed.find_map(|(at, paste)| (!first.shares_offer(paste)).then_some(at)));
+        if let Some(at) = clipboard_focus_boundary(&raw.events, &pastes).into_iter().chain(offer_boundary).min() {
+            let later = raw.events.split_off(at);
+            let later_pastes = pastes.split_off(at);
+            if later.iter().any(|event| matches!(event, egui::Event::WindowFocused(_))) {
+                let focused = raw
+                    .events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match event {
+                        egui::Event::WindowFocused(focused) => Some(*focused),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| ctx.input_for(viewport, |input| input.focused));
+                raw.focused = focused;
+                if let Some(info) = raw.viewports.get_mut(&viewport) {
+                    info.focused = Some(focused);
+                }
+            }
+            // egui can apply navigation focus after the end-pass plugins run.
+            let settles_late = matches!(
+                raw.events.last(),
+                Some(egui::Event::Key {
+                    key: egui::Key::Tab | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown,
+                    pressed: true,
+                    ..
+                })
+            );
+            let resume = frame + if settles_late { 2 } else { 1 };
+            self.deferred.insert(viewport, DeferredClipboardKeys { resume, events: later, pastes: later_pastes });
+            ctx.request_repaint_of(viewport);
+        }
+        let typing = typing(raw);
+        if typing && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
+            self.editor_copies.insert(viewport, None);
+        }
+        let canvas_offer =
+            raw.events.iter().zip(&pastes).find_map(|(event, paste)| {
+                paste.as_ref().filter(|_| !(typing && windows_text_paste_key(event))).and_then(|paste| paste.offer.clone())
+            });
+        let text_offer = if typing {
+            let paste = raw.events.iter().zip(&pastes).find_map(|(event, paste)| paste.as_ref().filter(|_| windows_text_paste_key(event)));
+            paste.and_then(|paste| paste.offer.clone())
+        } else {
+            None
+        };
+        route_clipboard_keys(&mut raw.events, typing, || {
+            text(text_offer.as_deref()).map(|result| result.inspect_err(|error| clipboard_key_error(ctx, &error.to_string())))
+        });
+        canvas_offer
+    }
+
+    fn adopt_editor_copy(&mut self, viewport: egui::ViewportId) {
+        let Some(publication) = self.editor_copies.remove(&viewport) else { return };
+        let Some(earlier) = self.deferred.get_mut(&viewport) else { return };
+        for (event, paste) in earlier.events.iter().zip(&mut earlier.pastes) {
+            if windows_clipboard_write(event).is_some() {
+                break;
+            }
+            let Some(paste) = paste else { continue };
+            if paste.follows_copy
+                && let Some(offer) = &publication
+            {
+                paste.offer = Some(Arc::clone(offer));
+            }
+            paste.follows_copy = false;
+        }
+    }
+}
+
+/// Keeps a paste separate from an event that can change its target or publish clipboard text.
+#[cfg(any(windows, test))]
+fn clipboard_focus_boundary(events: &[egui::Event], pastes: &[Option<PasteKey>]) -> Option<usize> {
+    use egui::Event;
+
+    // Keep the runtime's one-pointer-press rule here, before it can hold back an already routed paste.
+    let press =
+        events.iter().position(|event| matches!(event, Event::PointerButton { pressed: true, .. })).map(|at| at + 1).filter(|&at| at < events.len());
+    // Use the delivery guard here too: text and IME input can move the insertion
+    // point just as keys and focus gestures do. Replay them before delivery.
+    let needs_own_frame = |(event, paste): (&Event, &Option<PasteKey>)| paste.is_none() && editor_insertion_changed(event);
+    let paste = pastes.iter().position(Option::is_some).and_then(|at| {
+        events[..at]
+            .iter()
+            .zip(&pastes[..at])
+            .position(needs_own_frame)
+            .map(|before| before + 1)
+            .or_else(|| events[at + 1..].iter().zip(&pastes[at + 1..]).position(needs_own_frame).map(|after| at + 1 + after))
+    });
+    press.into_iter().chain(paste).min()
+}
+
+/// Input that makes a saved editor insertion point unsafe to reuse.
+#[cfg(any(windows, test))]
+fn editor_insertion_changed(event: &egui::Event) -> bool {
+    !windows_text_paste_key(event)
+        && !matches!(
+            event,
+            egui::Event::PointerMoved(_)
+                | egui::Event::MouseMoved(_)
+                | egui::Event::PointerGone
+                | egui::Event::MouseWheel { .. }
+                | egui::Event::ModifiersChanged(_)
+                | egui::Event::Key { pressed: false, .. }
+        )
+}
+
+#[cfg(any(windows, test))]
+fn windows_text_paste_key(event: &egui::Event) -> bool {
+    use egui::{Event, Key};
+
+    match event {
+        Event::Key { key: Key::Paste, pressed: true, .. } => true,
+        Event::Key { key: Key::V, pressed: true, modifiers, .. } => modifiers.command_only(),
+        Event::Key { key: Key::Insert, pressed: true, modifiers, .. } => modifiers.shift_only() && !modifiers.ctrl,
+        _ => false,
+    }
+}
+
+/// Finds paste bindings that could run after the preceding events settle focus.
+#[cfg(any(windows, test))]
+fn canvas_paste_key(bindings: &[craft::keymap::Binding], layout: &craft::keymap::Layout, event: &egui::Event) -> bool {
+    use craft::keymap::{KeyInput, Platform};
+
+    let platform = Platform::Windows;
+    matches!(event, egui::Event::Key { pressed: true, .. })
+        && KeyInput::from_egui(event, platform).is_some_and(|input| {
+            bindings.iter().any(|binding| {
+                let chord = &binding.trigger.chord;
+                layout.matches(chord, &input, platform)
+                    || (input.mods.shift && chord.mods.shift && layout.matches(chord, &input.with_shift_needed(false), platform))
+            })
+        })
+}
+
+/// Returns the clipboard event for a native Cut or Copy shortcut.
+#[cfg(any(windows, test))]
+fn windows_clipboard_write(event: &egui::Event) -> Option<egui::Event> {
+    use egui::{Event, Key};
+
+    let Event::Key { key, pressed: true, modifiers, .. } = event else {
+        return matches!(event, Event::Copy | Event::Cut).then(|| event.clone());
+    };
+    match key {
+        Key::Cut => Some(Event::Cut),
+        Key::X if modifiers.command_only() => Some(Event::Cut),
+        Key::Delete if modifiers.shift => Some(Event::Cut),
+        Key::Copy => Some(Event::Copy),
+        Key::C if modifiers.command_only() => Some(Event::Copy),
+        Key::Insert if modifiers.ctrl => Some(Event::Copy),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn windows_clipboard_keys(events: &mut Vec<egui::Event>, typing: bool, mut text: impl FnMut() -> Option<String>) {
+    route_clipboard_keys(events, typing, || Some(Ok(text())));
+}
+
+/// Keeps Ctrl+V on the canvas keymap and requests text for a paste into an editor.
+#[cfg(any(windows, test))]
+fn route_clipboard_keys(events: &mut Vec<egui::Event>, typing: bool, mut text: impl FnMut() -> Option<EditorRead>) {
+    use egui::{Event, Key, Modifiers};
+
+    if !events.iter().any(|event| matches!(event, Event::Key { pressed: true, .. })) {
+        return;
+    }
+    let input = std::mem::take(events);
+    events.reserve(input.len());
+    for event in input {
+        let Event::Key { key, pressed: true, .. } = event else {
+            events.push(event);
+            continue;
+        };
+        if let Some(write) = windows_clipboard_write(&event) {
+            events.push(write);
+            continue;
+        }
+        match key {
+            _ if typing && windows_text_paste_key(&event) => {
+                if let Some(Ok(text)) = text() {
+                    events.push(text.map_or_else(
+                        // The runtime treats a picture event as a paste without text.
+                        || Event::PasteImage(std::sync::Arc::new(egui::ColorImage::new([0, 0], Vec::new()))),
+                        Event::Paste,
+                    ));
+                }
+            }
+            Key::Paste | Key::Insert if windows_text_paste_key(&event) => {
+                for pressed in [true, false] {
+                    events.push(Event::Key {
+                        key: Key::V,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers { ctrl: true, command: true, ..Modifiers::NONE },
+                    });
+                }
+            }
+            _ => events.push(event),
+        }
+    }
+}
 
 /// The native file service and the panels that show its dialogs. `folders` are the folders the last
 /// session's picks chose, so a pick of this one starts where that ended.
@@ -260,6 +854,10 @@ pub(crate) fn services(window: Parent) -> Services {
     Services {
         // Every format Copy offers and Paste reads. Its calls are marked for the hang report (`hang_watch`).
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
+        #[cfg(windows)]
+        clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
+        #[cfg(windows)]
+        clipboard_written_sequence: Some(clipboard::written_sequence),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
         // owner that never answers holds a text read for up to 4 s for each format it tries, and
         // quitting waits up to `craft::platform::clipboard::PROBE_STOP_WAIT` for that thread. Windows
@@ -657,5 +1255,337 @@ mod open_with_tests {
         let _ = std::process::Command::new(&reg).args(["delete", &full, "/f"]).output();
         assert_eq!(read, Some(std::path::PathBuf::from(path)));
         assert_eq!(super::registry_default_path(windows::Win32::System::Registry::HKEY_CURRENT_USER, &key), None, "deleted");
+    }
+}
+
+#[cfg(test)]
+mod editor_paste_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn focused() -> (egui::Context, egui::Id) {
+        let ctx = egui::Context::default();
+        let editor = egui::Id::unique("async editor");
+        install_clipboard_focus(&ctx);
+        let mut value = String::new();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().memory_mut(|memory| memory.request_focus(editor));
+            egui::TextEdit::singleline(&mut value).id(editor).show(ui);
+        })
+        .drop_without_applying_deltas();
+        (ctx, editor)
+    }
+
+    #[test]
+    fn editor_paste_reads_on_a_worker_and_delivers_to_the_requesting_editor() {
+        let (ctx, _) = focused();
+        let mut pastes = EditorPastes::default();
+        let caller = std::thread::current().id();
+        let (release, wait) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        pastes.start(&ctx, egui::ViewportId::ROOT, move || {
+            assert_ne!(std::thread::current().id(), caller);
+            wait.recv().unwrap();
+            finished.send(()).unwrap();
+            Ok(Some("delayed text".into()))
+        });
+        let mut raw = egui::RawInput::default();
+        pastes.deliver(&ctx, &mut raw);
+        assert!(raw.events.is_empty(), "input must return while the owner is rendering");
+        release.send(()).unwrap();
+        done.recv().unwrap();
+        // Joining the worker via its result channel avoids relying on scheduling.
+        let pending = &mut pastes.pending.get_mut(&egui::ViewportId::ROOT).unwrap()[0];
+        let result = pending.result.recv().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        sender.send(result).unwrap();
+        pending.result = receiver;
+        pastes.deliver(&ctx, &mut raw);
+        assert!(matches!(raw.events.as_slice(), [egui::Event::Paste(text)] if text == "delayed text"));
+    }
+
+    #[test]
+    fn editor_paste_serializes_reads_even_after_delivery_is_cancelled() {
+        let (ctx, _) = focused();
+        let mut pastes = EditorPastes::default();
+        let (release, wait) = mpsc::channel();
+        let (entered, started) = mpsc::channel();
+        let (trace, order) = mpsc::channel();
+        let first_trace = trace.clone();
+        pastes.start(&ctx, egui::ViewportId::ROOT, move || {
+            entered.send(()).unwrap();
+            wait.recv().unwrap();
+            first_trace.send("first read finished").unwrap();
+            Ok(Some("first".into()))
+        });
+        started.recv().unwrap();
+        // Cancelling delivery must not let another viewport race the still-running read.
+        let mut raw = egui::RawInput { focused: false, ..Default::default() };
+        pastes.deliver(&ctx, &mut raw);
+        let (entered, second_started) = mpsc::channel();
+        let second_window = egui::ViewportId::from_hash_of("second window");
+        pastes.start(&ctx, second_window, move || {
+            trace.send("second read started").unwrap();
+            entered.send(()).unwrap();
+            Ok(Some("second".into()))
+        });
+        // Give an incorrectly unblocked reader a chance to run, then check the actual
+        // read order after both workers finish. A timeout alone proves nothing.
+        let _ = second_started.recv_timeout(std::time::Duration::from_millis(100));
+        release.send(()).unwrap();
+        let result = pastes.pending[&second_window][0].result.recv().unwrap().unwrap();
+        assert_eq!(result.as_deref(), Some("second"));
+        assert_eq!(order.into_iter().collect::<Vec<_>>(), ["first read finished", "second read started"]);
+    }
+
+    #[test]
+    fn editor_paste_survives_scrolling_and_pointer_departure() {
+        for event in [
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 20.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Unknown,
+            },
+            egui::Event::PointerGone,
+        ] {
+            let (ctx, _) = focused();
+            let mut pastes = EditorPastes::default();
+            let (sender, result) = mpsc::channel();
+            pastes
+                .pending
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .push(EditorPaste { target: EditorPastes::target(&ctx, egui::ViewportId::ROOT), result });
+            let mut raw = egui::RawInput { events: vec![event], ..Default::default() };
+            pastes.deliver(&ctx, &mut raw);
+            assert_eq!(pastes.pending[&egui::ViewportId::ROOT].len(), 1);
+            sender.send(Ok(Some("delayed".into()))).unwrap();
+            raw.events.clear();
+            pastes.deliver(&ctx, &mut raw);
+            assert!(matches!(raw.events.as_slice(), [egui::Event::Paste(text)] if text == "delayed"));
+        }
+    }
+
+    #[test]
+    fn editor_paste_survives_shortcut_modifier_release_while_reading() {
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::CTRL, egui::Modifiers::SHIFT] {
+            let (ctx, _) = focused();
+            let mut keys = WindowsClipboardKeys::default();
+            let mut pastes = EditorPastes::default();
+            let (sender, result) = mpsc::channel();
+            pastes
+                .pending
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .push(EditorPaste { target: EditorPastes::target(&ctx, egui::ViewportId::ROOT), result });
+            let mut raw = egui::RawInput { events: vec![egui::Event::ModifiersChanged(modifiers)], ..Default::default() };
+            keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no new paste requested"));
+            assert_eq!(pastes.pending[&egui::ViewportId::ROOT].len(), 1, "modifier changes preserve the insertion point");
+            sender.send(Ok(Some("delayed".into()))).unwrap();
+            raw.events.clear();
+            keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no new paste requested"));
+            assert!(matches!(raw.events.as_slice(), [egui::Event::Paste(text)] if text == "delayed"));
+        }
+    }
+
+    #[test]
+    fn editor_paste_replays_a_deferred_focus_gesture_before_delivering_text() {
+        let (ctx, _) = focused();
+        let mut keys = WindowsClipboardKeys::default();
+        let mut pastes = EditorPastes::default();
+        let click = egui::Event::PointerButton {
+            pos: egui::pos2(20.0, 20.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        keys.deferred.insert(egui::ViewportId::ROOT, DeferredClipboardKeys { resume: 0, events: vec![click.clone()], pastes: vec![None] });
+        let (sender, result) = mpsc::channel();
+        sender.send(Ok(Some("stale".into()))).unwrap();
+        pastes
+            .pending
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .push(EditorPaste { target: EditorPastes::target(&ctx, egui::ViewportId::ROOT), result });
+        let mut raw = egui::RawInput::default();
+        keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no new paste was requested"));
+        assert_eq!(raw.events, [click]);
+        assert!(pastes.pending[&egui::ViewportId::ROOT].is_empty());
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        let mut raw = egui::RawInput::default();
+        keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no new paste was requested"));
+        assert!(raw.events.is_empty(), "a stale result must not be replayed in a later frame");
+    }
+
+    #[test]
+    fn editor_paste_routes_same_batch_edits_before_delivering_new_requests() {
+        for edit in [
+            egui::Event::Text("typed".into()),
+            egui::Event::Ime(egui::ImeEvent::Commit("committed".into())),
+            egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 1, after_bytes: 0 }),
+            egui::Event::Paste("native paste".into()),
+        ] {
+            for paste_first in [true, false] {
+                let (ctx, editor) = focused();
+                let mut keys = WindowsClipboardKeys::default();
+                let mut pastes = EditorPastes::default();
+                let shortcut = egui::Event::Key {
+                    key: egui::Key::V,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE },
+                };
+                let events = if paste_first { vec![shortcut.clone(), edit.clone()] } else { vec![edit.clone(), shortcut] };
+                let mut raw = egui::RawInput { events, ..Default::default() };
+                keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| Ok(Some("clipboard".into())));
+                assert_eq!(raw.events.as_slice(), if paste_first { &[][..] } else { std::slice::from_ref(&edit) });
+                if paste_first {
+                    // Complete the worker before replaying the edit, so readiness cannot
+                    // hide a stale insertion. Keep the result queued for normal delivery.
+                    let pending = &mut pastes.pending.get_mut(&egui::ViewportId::ROOT).unwrap()[0];
+                    let result = pending.result.recv().unwrap();
+                    let (sender, receiver) = mpsc::channel();
+                    sender.send(result).unwrap();
+                    pending.result = receiver;
+                } else {
+                    assert!(pastes.pending.is_empty(), "the earlier edit must run before requesting paste");
+                }
+                let mut value = String::new();
+                ctx.run_ui(raw, |ui| {
+                    egui::TextEdit::singleline(&mut value).id(editor).show(ui);
+                })
+                .drop_without_applying_deltas();
+                let mut raw = egui::RawInput::default();
+                keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| Ok(Some("clipboard".into())));
+                if paste_first {
+                    assert_eq!(raw.events.as_slice(), std::slice::from_ref(&edit));
+                    assert!(pastes.pending[&egui::ViewportId::ROOT].is_empty(), "a later edit must cancel the new paste");
+                    raw.events.clear();
+                    keys.route_editor_pastes(&ctx, &mut raw, &mut pastes, || None, |_| panic!("no further paste requested"));
+                    assert!(raw.events.is_empty(), "cancelled text must not appear in a later frame");
+                } else {
+                    assert!(raw.events.is_empty());
+                    assert_eq!(pastes.pending[&egui::ViewportId::ROOT].len(), 1, "paste after an earlier edit remains valid");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn editor_paste_keeps_request_order_and_preserves_a_textless_result() {
+        let (ctx, _) = focused();
+        let mut pastes = EditorPastes::default();
+        let (first, result) = mpsc::channel();
+        let (second, second_result) = mpsc::channel();
+        let target = EditorPastes::target(&ctx, egui::ViewportId::ROOT);
+        pastes.pending.insert(egui::ViewportId::ROOT, vec![EditorPaste { target, result }, EditorPaste { target, result: second_result }]);
+        second.send(Ok(None)).unwrap();
+        let mut raw = egui::RawInput::default();
+        pastes.deliver(&ctx, &mut raw);
+        assert!(raw.events.is_empty(), "a later read must wait for the earlier request");
+        first.send(Ok(Some("first".into()))).unwrap();
+        pastes.deliver(&ctx, &mut raw);
+        assert!(matches!(raw.events.as_slice(), [egui::Event::Paste(text), egui::Event::PasteImage(_)] if text == "first"));
+    }
+
+    #[test]
+    fn editor_paste_drops_results_after_focus_changes_edits_or_window_closure() {
+        for scenario in 0..5 {
+            let (ctx, editor) = focused();
+            let mut pastes = EditorPastes::default();
+            let target = EditorPastes::target(&ctx, egui::ViewportId::ROOT);
+            let (sender, result) = mpsc::channel();
+            sender.send(Ok(Some("stale".into()))).unwrap();
+            pastes.pending.entry(egui::ViewportId::ROOT).or_default().push(EditorPaste { target, result });
+            let mut raw = egui::RawInput::default();
+            match scenario {
+                0 | 1 => {
+                    let mut text = String::new();
+                    ctx.run_ui(egui::RawInput::default(), |ui| {
+                        egui::TextEdit::singleline(&mut text).id(editor).show(ui);
+                        ui.ctx().memory_mut(|memory| memory.surrender_focus(editor));
+                    })
+                    .drop_without_applying_deltas();
+                    if scenario == 1 {
+                        ctx.run_ui(egui::RawInput::default(), |ui| {
+                            ui.ctx().memory_mut(|memory| memory.request_focus(editor));
+                            egui::TextEdit::singleline(&mut text).id(editor).show(ui);
+                        })
+                        .drop_without_applying_deltas();
+                    }
+                }
+                2 => raw.events.push(egui::Event::Text("new edit".into())),
+                3 => raw.focused = false,
+                _ => {
+                    raw.viewports.clear();
+                }
+            }
+            let before = raw.events.clone();
+            pastes.deliver(&ctx, &mut raw);
+            assert_eq!(raw.events, before, "stale result inserted in scenario {scenario}");
+        }
+    }
+
+    #[test]
+    fn editor_paste_reports_read_errors_and_worker_failure_without_inserting() {
+        for error in [
+            Some(craft::platform::clipboard::ClipboardError::Busy),
+            Some(vectorcraft_ui_egui::sysclip::ClipboardReadError::OfferChanged.into_platform()),
+            None,
+        ] {
+            let (ctx, _) = focused();
+            let mut pastes = EditorPastes::default();
+            let (sender, result) = mpsc::channel();
+            let expected = error.as_ref().map_or_else(|| "Clipboard text read stopped".to_owned(), ToString::to_string);
+            if let Some(error) = error {
+                sender.send(Err(error)).unwrap();
+            }
+            drop(sender);
+            pastes
+                .pending
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .push(EditorPaste { target: EditorPastes::target(&ctx, egui::ViewportId::ROOT), result });
+            let mut raw = egui::RawInput::default();
+            pastes.deliver(&ctx, &mut raw);
+            assert!(raw.events.is_empty());
+            assert_eq!(ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))), Some(expected));
+        }
+    }
+
+    #[test]
+    fn editor_cut_keeps_selection_on_failure_and_deletes_after_publication() {
+        use egui::text::{CCursor, CCursorRange};
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("cut editor");
+        let mut text = String::from("before selected after");
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().memory_mut(|memory| memory.request_focus(id));
+            let mut output = egui::TextEdit::singleline(&mut text).id(id).show(ui);
+            output.state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(7), CCursor::new(15))));
+            output.state.store(ui.ctx(), id);
+        })
+        .drop_without_applying_deltas();
+        for success in [false, true] {
+            let context = ctx.clone();
+            ctx.set_text_cut_publisher(Some(Arc::new(move |_, selected| {
+                assert_eq!(selected, "selected");
+                let result = if success { Ok(()) } else { Err(std::io::Error::other("clipboard is busy")) };
+                editor_cut_publication(&context, &result)
+            })));
+            ctx.run_ui(egui::RawInput { events: vec![egui::Event::Cut], ..Default::default() }, |ui| {
+                egui::TextEdit::singleline(&mut text).id(id).show(ui);
+            })
+            .drop_without_applying_deltas();
+            assert_eq!(text, if success { "before  after" } else { "before selected after" });
+            let published = ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique("clipboard.editor-copy-published"))).unwrap_or(false);
+            assert_eq!(published, success, "only a successful Cut replaces earlier clipboard bookkeeping");
+            let error = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.cut_error")));
+            assert_eq!(error.as_deref(), if success { None } else { Some("clipboard is busy") });
+        }
+        ctx.set_text_cut_publisher(None);
     }
 }
