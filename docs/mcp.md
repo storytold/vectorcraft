@@ -740,13 +740,14 @@ or a new object (`css.export`, `object.isolate`, `layer.locate`, `layer.releaseT
 counterparts, `image.info`, `links.info`, `links.goTo`, `links.unembed`, `shaper.release`, `shaper.expand`,
 `transparency.editOpacityMask`, `transparency.viewOpacityMask`, `symbol.edit`, the `object.blend.spine.*` commands
 and `path.curvature`) refuse an `id` that is not a non-negative integer (`"abc"`, `"5"`, `true`) with an error and
-change nothing; an omitted or null `id` keeps the default. Commands that need an object id (`document.node`, the
+change nothing. They refuse a null `id` too, and an omitted `id` keeps the default. Commands that need an object id (`document.node`, the
 `path.*` anchor and handle commands, `text.reshapePath`, `text.editRange`, the `object.mesh.*` point commands,
 `layer.target`, `node.move`, `select.magicWand` and the others like them, and the `source`, `target`, `group` and
 `path` keys of `appearance.transfer`, `appearance.copyFrom`, `layer.move`, the `livePaint.*` commands and
 `text.createInPath`) refuse a value that is not a non-negative integer with "`id` must be a whole number", naming the
 key, and report a key left out or null as missing. The optional `group` of `livePaint.fill` and `parent` of
-`node.move` and `text.create` are refused the same way when given; left out, they keep their defaults. `livePaint.info` reads `id` when
+`text.create` are refused the same way when given; left out, they keep their defaults. In `node.move`,
+an omitted or null `parent` moves the node to the top level. `livePaint.info` reads `id` when
 `group` is left out or null, and reports a missing group only when both are left out. A command that needs a number
 (`x` of `shape.rectangle`, `pos` of `guide.add`, `index`, `x` and `y` of the `object.mesh.*` and
 `object.envelope.setMeshPoint` point commands, and the others like them) refuses a value that is not a number with
@@ -756,7 +757,7 @@ of `appearance.setItem`, `anchor` of `path.removeAnchor` and `addon.pen.removePo
 `edit.dropSelection`, `index` of `document.activate`, `to` of `document.move`, and the others like them) refuses a
 value such as `"3"`, `2.5`, `-1` or `true` with `` `index` must be a whole number ``, naming the key, and reports a key
 left out or null as missing (such as `` missing integer `index` ``). An optional one, such as `subpath`, keeps its default when
-left out or null; `appearance.setActiveItem` reads a null `index` as clearing the active item.
+left out and refuses a null the same way; `appearance.setActiveItem` reads a null `index` as clearing the active item.
 `file.new` refuses a number given for `artboards`, `artboardLayout.columns` or `artboardLayout.rows` that is not a
 whole number from 1 to 1000, such as `2.4`, `0` or `1001`, and opens no document. A null `artboards` keeps the
 default or the preset's count; a null `columns` or `rows` is an error. A `file.new` step replayed from a journal or
@@ -967,7 +968,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `transform` | `{ids?, dx?, dy?, rotate?, scale?, scaleX?, scaleY?, reflect?, shear?, origin?, copy?}` | Runs move, rotate, scale, reflect, shear in that order. `rotate` is in degrees counter-clockwise; a positive `shear` moves the top to the right. With `copy`, the first step duplicates. A `scale`, `reflect` or `shear` that its command would refuse returns that error before any step runs; nothing changes and no undo step is recorded. The same holds for a step that is neither a number nor null, a `reflect` that is not a string, a `copy` that is not true or false, and an `origin` that is not two numbers. A null `rotate`, `scale`, `scaleX`, `scaleY`, `shear`, `reflect`, `copy` or `origin` is left out; a null `dx` or `dy` counts as 0, so it still runs the move. |
 | `create_graph` | `{type?, x, y, width, height, csv? \| series?, categories?, rows?}` | The nine Illustrator graph types: column, stacked column, bar, stacked bar, line, area, scatter, pie and radar. An empty CSV cell or a `null` in `rows` is a blank value; a number in straight quotes is a label. Edit later with `graph.setData` / `graph.setType` via `run_command`. `graph.column {design, columnType: vertical\|uniform\|repeating\|sliding, each, fractions: chop\|scale}` draws the columns or bars of the series picked with Group Selection (or `seriesIndexes`, or all of them) with a graph design saved by `graph.design`; with no `design` it returns the series' current design and options. Type in the design that holds a `%` followed by two digits shows each column's value, with at least the first digit's places before the decimal point and the second digit's places after it. |
 | `text_wrap` | `{ids?, offset?, invert?, release?}` | Area type below the objects (same layer) flows around them. A type object in `ids` with another of them above it in its layer is the text to wrap, not a wrap object, so the objects and the type can be selected together. The reply has a `warning` when no area type lies below any of the wrap objects. `offset` is in points, from -1000 to 1000 (default 6). An offset outside that range or not a number, or an `invert` or `release` that is not true or false, is an error and changes nothing; `object.textWrap.make` and `object.textWrap.options` refuse the same values. |
-| `undo` / `redo` | `{}` | Many calls that change nothing record no undo step, for example `object.align` with nothing to move, `object.move` by 0 without `copy`, `path.moveAnchors` by 0, `layer.setProps` with every row already as given and `object.showAll` with nothing hidden. A save records no undo step in the saved document, also as a `command.batch` step, in a played action or in a script. Other open documents that place the saved file may refresh and record an Update Links step; a script includes that refresh in its Run Script step. `undo` (`edit.undo`) after such a call undoes the step before it. Settings that change without an undo step stay as they are when `undo` or `redo` brings back a step that did not change them: the perspective grid's view options and active plane, the grid preferences (`gridlineEvery`, `gridSubdivisions`), the export settings (`assets.settings.set`), and the current brush and symbol. A step that changed one of them, such as a perspective grid preset that shows the grid, takes that change back. The point Automatic Plane Positioning holds comes back with the step, and is let go when the active plane kept is another one. `inspect_document` lists the undo steps as `history`. `run_command` with `edit.clearHistory` removes every undo and redo step of the active document and returns `{cleared}`, the number of steps removed; the document stays as it is, and the command records no undo step. `run_command` with `edit.newDocumentFromState` and `{index?, created?}` makes a new document holding the art as it was at that state and makes it the active document, and returns `{index, title}`. `index` is a row of the History panel, with 0 the oldest state kept, and an omitted or null `index` uses the current state. An `index` that names no state fails with `no history state N`, one that is not a whole number with `` `index` must be a whole number ``, and either changes nothing. `created` is File Info's created date in Unix seconds or null, and defaults to now. The new document takes the next `Untitled-N` name, is marked unsaved, has nothing selected and has no steps to undo or redo. It is out of symbol, opacity-mask and pattern editing, and the art drawn in a pattern's tile is stored in the pattern, as `object.pattern.done` stores it. The source document and its steps stay as they are, except that typing or a drag in progress is first kept as a step. When a command keeps a drag whose preview Real-time Drawing off had not applied yet (`edit.undo`, `edit.redo`, `edit.clearHistory`, `edit.newDocumentFromState` and the other commands that end a drag first), and applying that preview gives a warning, the command's result carries it as `previewWarning`, and as `warning` too when the command gives no warning of its own; the app's status bar shows `warning`. Any other command that changes the document during a tool's drag, from `run_command`, a panel or a menu, records its own undo step before the drag's. The command acts on the document without the drag's preview, and the drag then continues from the command's result: with Real-time Drawing on, the drag's preview is applied again at once, and with it off, the release applies it as before. The release records the drag's step after the command's, `undo` takes back the drag first and the command next, and Escape cancels only the drag. The drag acts on the objects it started with, so a selection the command makes (`select.all`, `edit.duplicate`) does not change what the drag moves, and the drag's release and Escape set the selection as they do without the command (with Real-time Drawing on, so does each move of the drag); a command that records no undo step, such as `select.none`, adds no step. When the command deletes or changes the art being dragged, the drag continues with the art the command left, and a drag left with nothing to change records no step. A warning or an error from the drag's preview applied again after the command is in the command's result as `previewWarning`. Typing in progress is kept as a step of its own before the command. Two cases run the command inside the drag, which then keeps the command's edit as part of its own step: a press of the Quick Pen (an edit to its path ends the path), and `object.transform` with `copy` during an Alt-drag, which copies the art as the drag's move left it. A command run while a dialog's or a panel's preview is open runs inside that preview, except during an add-on dialog's preview (Object › Plug-ins, other than Edit Points Only): there a command that changes the document records its own undo step, acts on the document without the preview using the shown selection restricted to objects present in that document, and stays after the dialog's Cancel or OK. A shown selection containing only preview objects becomes empty for the command. A path whose selected anchors or segments the preview renumbered (Set Corners recut it) is left out of that selection, so Clear does not delete its points. A command that is refused leaves the dialog's selection as it was. The dialog previews again from the command's result and selection, including after a failed preview when only the selection changed. An outside selection command's selection and paint defaults stay together after Cancel or OK. `edit.copy` and the `file.*` commands other than `file.documentColorMode` and `file.place` still run on the document as the preview shows it. During an add-on dialog's preview, `file.place` adds its art to the document without the preview, as a step of its own that stays after Cancel. While the Type tool edits type, `undo` and `redo` put its caret, with no characters selected, at the end of the text the step changed: after the text it puts back or retypes, or where the text it takes out was. A step that changes no characters, such as a formatting change, leaves the caret and the selection where they are. A `pointer_gesture` held between its `down` and its `up` whose tool edits only on the release (the Blob Brush, the Eraser, the Knife, the Shape Builder) is dropped by a successful `undo` or `redo`, also one inside `command.batch`: its release edits nothing, so the steps to redo stay. This also applies to a Type frame dragged on blank canvas while typing in another text object. Selection-only drags, including Selection, Direct Selection, and Group Selection marquees, and drags that only update a readout or crop box can finish after the history step. A drag that previews its edit is kept as its own step and undone first, as before. |
+| `undo` / `redo` | `{}` | Many calls that change nothing record no undo step, for example `object.align` with nothing to move, `object.move` by 0 without `copy`, `path.moveAnchors` by 0, `layer.setProps` with every row already as given and `object.showAll` with nothing hidden. A save records no undo step in the saved document, also as a `command.batch` step, in a played action or in a script. Other open documents that place the saved file may refresh and record an Update Links step; a script includes that refresh in its Run Script step. `undo` (`edit.undo`) after such a call undoes the step before it. Settings that change without an undo step stay as they are when `undo` or `redo` brings back a step that did not change them: the perspective grid's view options and active plane, the grid preferences (`gridlineEvery`, `gridSubdivisions`), the export settings (`assets.settings.set`), and the current brush and symbol. A step that changed one of them, such as a perspective grid preset that shows the grid, takes that change back. The point Automatic Plane Positioning holds comes back with the step, and is let go when the active plane kept is another one. `inspect_document` lists the undo steps as `history`. `run_command` with `edit.clearHistory` removes every undo and redo step of the active document and returns `{cleared}`, the number of steps removed; the document stays as it is, and the command records no undo step. `run_command` with `edit.newDocumentFromState` and `{index?, created?}` makes a new document holding the art as it was at that state and makes it the active document, and returns `{index, title}`. `index` is a row of the History panel, with 0 the oldest state kept, and an omitted `index` uses the current state. An `index` that names no state fails with `no history state N`, one that is not a whole number (null included) with `` `index` must be a whole number ``, and either changes nothing. `created` is File Info's created date in Unix seconds or null, and defaults to now. The new document takes the next `Untitled-N` name, is marked unsaved, has nothing selected and has no steps to undo or redo. It is out of symbol, opacity-mask and pattern editing, and the art drawn in a pattern's tile is stored in the pattern, as `object.pattern.done` stores it. The source document and its steps stay as they are, except that typing or a drag in progress is first kept as a step. When a command keeps a drag whose preview Real-time Drawing off had not applied yet (`edit.undo`, `edit.redo`, `edit.clearHistory`, `edit.newDocumentFromState` and the other commands that end a drag first), and applying that preview gives a warning, the command's result carries it as `previewWarning`, and as `warning` too when the command gives no warning of its own; the app's status bar shows `warning`. Any other command that changes the document during a tool's drag, from `run_command`, a panel or a menu, records its own undo step before the drag's. The command acts on the document without the drag's preview, and the drag then continues from the command's result: with Real-time Drawing on, the drag's preview is applied again at once, and with it off, the release applies it as before. The release records the drag's step after the command's, `undo` takes back the drag first and the command next, and Escape cancels only the drag. The drag acts on the objects it started with, so a selection the command makes (`select.all`, `edit.duplicate`) does not change what the drag moves, and the drag's release and Escape set the selection as they do without the command (with Real-time Drawing on, so does each move of the drag); a command that records no undo step, such as `select.none`, adds no step. When the command deletes or changes the art being dragged, the drag continues with the art the command left, and a drag left with nothing to change records no step. A warning or an error from the drag's preview applied again after the command is in the command's result as `previewWarning`. Typing in progress is kept as a step of its own before the command. Two cases run the command inside the drag, which then keeps the command's edit as part of its own step: a press of the Quick Pen (an edit to its path ends the path), and `object.transform` with `copy` during an Alt-drag, which copies the art as the drag's move left it. A command run while a dialog's or a panel's preview is open runs inside that preview, except during an add-on dialog's preview (Object › Plug-ins, other than Edit Points Only): there a command that changes the document records its own undo step, acts on the document without the preview using the shown selection restricted to objects present in that document, and stays after the dialog's Cancel or OK. A shown selection containing only preview objects becomes empty for the command. A path whose selected anchors or segments the preview renumbered (Set Corners recut it) is left out of that selection, so Clear does not delete its points. A command that is refused leaves the dialog's selection as it was. The dialog previews again from the command's result and selection, including after a failed preview when only the selection changed. An outside selection command's selection and paint defaults stay together after Cancel or OK. `edit.copy` and the `file.*` commands other than `file.documentColorMode` and `file.place` still run on the document as the preview shows it. During an add-on dialog's preview, `file.place` adds its art to the document without the preview, as a step of its own that stays after Cancel. While the Type tool edits type, `undo` and `redo` put its caret, with no characters selected, at the end of the text the step changed: after the text it puts back or retypes, or where the text it takes out was. A step that changes no characters, such as a formatting change, leaves the caret and the selection where they are. A `pointer_gesture` held between its `down` and its `up` whose tool edits only on the release (the Blob Brush, the Eraser, the Knife, the Shape Builder) is dropped by a successful `undo` or `redo`, also one inside `command.batch`: its release edits nothing, so the steps to redo stay. This also applies to a Type frame dragged on blank canvas while typing in another text object. Selection-only drags, including Selection, Direct Selection, and Group Selection marquees, and drags that only update a readout or crop box can finish after the history step. A drag that previews its edit is kept as its own step and undone first, as before. |
 | `agent_folders` | `{}` | Where VectorCraft opens and saves files for this session: `{read_folder, write_folder}`, each a path or `null`. In the open window, the agent folders the window enforces: those of Preferences › AI Integrations (`Documents/ArtCraft/Agents/VectorCraft` for an empty one), or `null` for both when a saved folder can't be used (a deleted folder, a file) and the window refuses every file (a window from before `agent.folders` was added answers with the saved folders, even one it can't use); in a headless session started for agents, the folders it was confined to (`read_folders` / `write_folders` list them all when a kind has several); a session started without automation roots answers `unrestricted: true`. An app reached with the deprecated `--connect` answers an error: its own `--automation-*-root` flags, if any, confine it. |
 
 For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted, it is unreachable: `"top"` names the dialog under it; with no other dialog open, `"top"` goes to Preferences when it is open, otherwise to an open Simplify or Smooth strip. Confirming or canceling a dialog it was opened from, directly or through other dialogs, is refused without setting any fields. A dialog under it that it was not opened from can still be confirmed or canceled.
@@ -1956,7 +1957,17 @@ Imported colours keep their model:
 DeviceCMYK and CMYK ICC colours stay CMYK (a file painted mostly in CMYK opens as a CMYK document), DeviceGray is Gray,
 and Separation and DeviceN inks become spot swatches the art links to at its tint (gradient stops too). CMYK images
 (DeviceCMYK, or ICC-based with four components) keep their ink amounts: a CMYK JPEG as it is, any other as a CMYK TIFF
-(masked CMYK images keep their inks, the mask coming in as an opacity mask; ones with 1, 2 or 4 bits per sample open in RGB with a warning). In a file with a CMYK
+(masked CMYK images keep their inks, the mask coming in as an opacity mask; ones with 1, 2 or 4 bits per sample open in RGB with a warning). An Indexed image of 1, 2, 4 or 8 bits per sample whose
+palette is CMYK or a DeviceN of two or more process plates opens as a CMYK TIFF of each pixel's palette entry, and one
+whose palette is a single ink (a Separation, or a DeviceN of one colorant) opens colorized by that ink at each entry's
+tint. An Indexed image that an image codec decodes (JPEG, JPEG 2000, JBIG2, CCITT) opens in RGB, and one whose
+palette or samples can't be read is left to the RGB reader with a warning. An incomplete Indexed color-space
+definition also gives a warning when the image cannot be drawn. Resource-named palettes are resolved in
+scope. If the same image's name resolves differently between resource scopes on one page, its draws open in RGB
+with a warning. Different pages retain their own resolved palettes.
+Indexed images on a page with image transfer functions, and those interpreted in pattern cells, soft masks, or Type 3 glyph artwork,
+open in RGB so each draw keeps its transfer function. Images whose soft mask declares `/Matte` also use
+the decoded path, leaving color unpreblending to the decoder. Ordinary masks still preserve supported inks. In a file with a CMYK
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
 `/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
@@ -2452,6 +2463,14 @@ refused before the command runs:
 → invalid parameters for `file.new`: unknown parameter `widht`; did you mean `width`?
 ```
 
+Only a key left out takes its default. An explicit `null` for an optional switch, number, string, index, color, object
+id or `ids` list is a value of the wrong type: the command refuses it with an error that names the key, such as
+`` `selectAnchor` must be true or false `` or `` `t` must be a number, not null ``, and changes nothing. A command whose params
+text gives `null` a meaning of its own (a solid `dash`, `appearance.setActiveItem`'s `index`, a date of `null`) keeps
+that meaning, and so does a parameter whose schema allows null (see [Parameter schemas](#parameter-schemas)). Saved
+steps played from a journal, the Actions panel or a batch read an explicit `null` as the key left out, so actions
+recorded by earlier versions still play.
+
 Only the top level is checked, except for the export and save commands below: the keys of an object inside a value
 (`artboardLayout: {…}`) are the command's to read. Another exception is an effect's `params`: `effect.apply` (and `appearance.addEffect`) and `effect.setParams`
 check them against the effect's own entry in `effect.list`, its `defaults` and the keys its `params` text names. A key
@@ -2647,7 +2666,7 @@ These Object menu commands refuse a string or another value that is not a number
 `` `scaleH` must be a number, not "50" ``, naming the key, and change nothing: `scaleH`, `scaleV`, `moveH`, `moveV`
 and `rotate` in `object.transformEach`; `ppi` in `object.rasterize`; `width`, `height`, `spacingX` and `spacingY` in
 `object.createObjectMosaic`; `offset`, `length`, `bleed` and `weight` in `object.createTrimMarks`; and `spacing` in
-`artboard.rearrange`. A null is read as a key left out. `object.cropImage` refuses a `rect` that is not an array of
+`artboard.rearrange`. An explicit null is refused; omit the key to keep its default. `object.cropImage` refuses a `rect` that is not an array of
 four numbers, such as a string, with `rect must be [x, y, width, height]`; a null `rect` crops to the artboard, as a
 missing one does.
 
@@ -2693,7 +2712,7 @@ These Object menu commands refuse a string, a number or another value that is no
 `relative`, `strokes`, `corners`, `objects` and `patterns` in `object.transformEach`; `gray`, `deleteRaster` and
 `percentages` in `object.createObjectMosaic`; `trim` in `object.cropImage`; `allArtboards` in
 `object.createTrimMarks`; and `byColumn`,
-`moveArtwork`, `patterns` and `lockedAndHidden` in `artboard.rearrange`. A null is read as a key left out. `object.createTrimMarks`
+`moveArtwork`, `patterns` and `lockedAndHidden` in `artboard.rearrange`. An explicit null is refused; omit the key to keep its default. `object.createTrimMarks`
 refuses a `style` that is not a string, such as `5`, with `` `style` must be roman or japanese ``, the message it gives
 for a string that names no style.
 
@@ -2744,21 +2763,21 @@ the item last. A text `start` or `end` is past the end of the text. `object.slic
 `columns`, `recolor.reduce` keeps each color in its own row for such a `colors`, and `layer.setProps` refuses such a
 `color`. `object.setBounds` reads a whole-number `reference` past 8 as 8, as `object.transformEach` does.
 For `object.setBounds`, `reference` accepts whole numbers of 0 or more, including floating-point representations
-such as `0.0`. Negative and fractional values are errors. An omitted or null `reference` uses the center point, 4.
+such as `0.0`. Negative, fractional and null values are errors. An omitted `reference` uses the center point, 4.
 These rules apply to both whole objects and directly selected anchors.
 An index or place given as a value that is not a whole number of 0 or more, such as `"3"`, `2.5`, `-1` or `true`, is
 refused with `` `anchor` must be a whole number ``, naming the key: `anchor` of `path.setHandle`, `path.moveAnchor` and
 `text.setPathHandle`, `segment` of `path.insertAnchor`, `to` of `artboard.reorder`, `library.moveGroup` and
 `graphicStyle.move`, `subpath` of `path.appendAnchor`, `path.close` and `path.reverse`, and `artboard` of
 `document.rulerOrigin`, `document.setRulerOrigin` and `document.resetRulerOrigin`. A required one left out or null is
-reported as missing (`missing anchor`). Left out or null, `subpath` takes the command's default and `artboard` is 0.
+reported as missing (`missing anchor`). Left out, `subpath` takes the command's default and `artboard` is 0.
 Nothing changes and no undo step is recorded.
 The blend, envelope and gradient mesh commands refuse a string or another value that is not a number with the same
 message, as in `` `steps` must be a number, not "8" ``, and change nothing: `steps`, `distance` and `value` in
 `object.blend.make` and `object.blend.options`; `bend`, `h`, `v`, `horizontalDistortion` and `verticalDistortion` in
 `object.envelope.makeWithWarp`, `resetWithWarp` and `options`; `rows`, `cols` and `columns` in
 `object.envelope.makeWithMesh`, `resetWithMesh` and `object.mesh.create`; `fidelity` in `object.envelope.options`;
-`highlight` in `object.mesh.create`; and `opacity` in `object.mesh.setPointColor`. A null is read as a key left out.
+`highlight` in `object.mesh.create`; and `opacity` in `object.mesh.setPointColor`. An explicit null is refused; omit the key to keep its default.
 `object.mesh.create` refuses an `at` that is not two numbers with `` `at` must be [x, y] ``.
 
 The graph commands refuse a value of the wrong type, naming the key, and leave the graph and the undo history as they
@@ -2794,12 +2813,12 @@ key left out.
 They also refuse a string or another value that is not a number with `` `opacity` must be a number, not "50" ``,
 naming the key, and leave the document and its undo history as they were: `opacity` in `object.setProps`; `radius` and
 `sides` in `object.setLiveShape`; `reference` in `object.setBounds`; and `artboard` in `object.align`,
-`object.distribute` and `object.distributeSpacing`. A null is read as a key left out.
+`object.distribute` and `object.distributeSpacing`. An explicit null is refused; omit the key to keep its default.
 
 The blend and envelope commands refuse a string, a number or another value that is not true or false with
 `` `smooth` must be true or false ``, naming the key, and leave the document, its undo history and the options new
 blends and envelopes start with as they were: `smooth` in `object.blend.make` and `object.blend.options`;
-`independent`, `symmetric` and `link` in `object.blend.spine.moveAnchor`; `perpendicular` in `object.blend.spine.reshapeSegment`; `horizontal`
+`independent`, `symmetric` and `link` in `object.blend.spine.moveAnchor`; `perpendicular` and `keepAngles` in `object.blend.spine.reshapeSegment`; `horizontal`
 in `object.envelope.makeWithWarp`, `resetWithWarp` and `options`, also when an `orientation` is given; `maintainShape`
 in `object.envelope.resetWithMesh`; `antiAlias`, `distortAppearance`, `distortLinearGradients` and
 `distortPatternFills` in `object.envelope.options`; and `editing` in `object.envelope.editContents`. A null is read as
@@ -2811,7 +2830,7 @@ a key left out.
 `` `orientation` must be one of horizontal, vertical ``. `object.envelope.options` refuses a `preserveShape` that is
 not a string with `` `preserveShape` must be a string ``, and checks the warp keys when no envelope or only mesh
 envelopes are selected, too. Each leaves the document, its undo history and the options new envelopes start with as
-they were. A null is read as a key left out.
+they were. An explicit null is refused; omit the key to keep its default.
 
 These commands refuse a string, a number or another value that is not true or false with
 `` `closed` must be true or false ``, naming the key, and leave the document and its undo history as they were:
@@ -2826,7 +2845,7 @@ and `type.fractionalWidths`; `flip` in `type.dynamicTextPreset`; `remove` and `o
 `appearance.copyFrom`; `reverse` and `stroke` in `paint.editGradient`; `stroke` in `paint.setGradientGeom` and in
 `paint.freeform.addPoint`, `setPoint`, `deletePoint`, `addLine`, `splitLine` and `get`; `erase`,
 `openFilledAsClosed` and `splitStroke` in `shapeBuilder.merge`; `openFilledAsClosed` in `shapeBuilder.regions` and `shapeBuilder.copyRegion`; `closeGaps` in `livePaint.gapOptions`; and
-`enhanced` in `imageTrace.make` and `imageTrace.makeAndExpand`. A null is read as a key left out.
+`enhanced` in `imageTrace.make` and `imageTrace.makeAndExpand`. An explicit null is refused; omit the key to keep its default.
 
 Clicking with the Polygon or Star tool opens its size dialog. Enable **Size by Edge Length** and enter the length
 between adjacent anchors. A star keeps the ratio set by its two radii. Automation can pass positive `edgeLength`
@@ -2853,7 +2872,7 @@ and `fitMinPercent` in `text.areaOptions`; `x` and `y` in `symbol.place`; `radiu
 `appearance.setItem`; `r`, `g`, `b`, `c`, `m`, `y`, `k`, `gray` and `tint` in `edit.colors.adjustBalance`; `steps`
 and `amount` in `color.harmony`; `angle` in `paint.editGradient` and in the `gradient` of a command that takes a paint; `t` in
 `paint.freeform.splitLine`; `tolerance` and `gap` in `shapeBuilder.merge`; `gap` in `shapeBuilder.regions` and `shapeBuilder.copyRegion`; and
-`width` and `tolerance` in `livePaint.strokeEdge`. A null is read as a key left out. A gradient stop that names a
+`width` and `tolerance` in `livePaint.strokeEdge`. An explicit null is refused; omit the key to keep its default. A gradient stop that names a
 swatch refuses a `tint` that is not a number with `` stop 0: `tint` must be a number ``.
 `shape.flare` takes the rings' end point as both `x2` and `y2` or neither: given only one of them, with the other left
 out or null, it answers `` missing number `y2` `` (or `` missing number `x2` ``), draws nothing and adds no undo step.
@@ -2865,7 +2884,7 @@ wrong. A value that is not a number gets `` `dx` must be a number, not "10" ``: 
 `` `toggle` must be true or false ``: `summary` in `document.node`, `cancel` in `edit.undoGroup.end`, `vertical` in
 `guide.add`, `toggle` in `guide.select` and `object.slice.select`, `copy` in `guide.move` and `delete` in
 `select.editSaved`. `name` in `select.save` and `newName` in `select.editSaved` must be strings, and `index` in
-`file.close` must be a non-negative integer. A null is read as a key left out.
+`file.close` must be a non-negative integer. An explicit null is refused; omit the key to keep its default.
 
 `text.setStyle` refuses a `size` that is neither a number nor a length with a unit (`"12 pt"`, `"5 mm"`) with
 `` `size` must be a number, not true ``, and a `tracking` that is neither a number nor a number written as a string
@@ -2879,7 +2898,7 @@ with `` `font` must be a string ``, and a `features` list with an entry that is 
 that is not a string, and `text.createInPath` a `mode` or `text` that is not a string, each with
 `` `insert` must be a string ``, naming the key; `text.createInPath` refuses an `at` that is not two numbers with
 `` `at` must be a point: [x, y] ``, in area mode too. Each leaves the document, the selection and the undo history as
-they were, also when the call gives another param it could apply. A null is read as a key left out.
+they were, also when the call gives another param it could apply. An explicit null is refused; omit the key to keep its default.
 
 A byte offset must be a whole number of at least 0. `at` in `text.startList`, and `start` and `end` in
 `text.editRange`, `text.getRange` and `text.setRangeStyle`, `start` in `text.touchType`, `text.glyphAlternates` and
@@ -2983,8 +3002,8 @@ end a table cell or make a link, an image or HTML. A reference larger than 1 MiB
 
 `script.check {path? | data? | dataBase64?, name?, includes?}` reads a script written for the reference app
 (`.jsx`, `.jsxinc`, `.js`, or a compiled `.jsxbin`) and reports what it uses. For `path`, `data`, `dataBase64`,
-`name` and `includes`, `null` is treated as omitted. Any other value of `path`, `data`, `dataBase64` or `name`
-must be a string, and any other value of `includes` must be true or false. A value of the wrong type (such as
+`name` and `includes`, omit unused keys. A supplied `path`, `data`, `dataBase64` or `name`
+must be a string, and a supplied `includes` must be true or false. Explicit null values are rejected. A value of the wrong type (such as
 `"includes": "true"` or `"includes": 1`) is an error that names the key, given before any file is read.
 The check does not run any of the
 script, and it does not change the document or the preferences. The reply's `kind` is `script`, `compiled` (a
@@ -6845,7 +6864,12 @@ already walks Image Trace. Short agent entry points:
   graph variable `Sales`, and a cell without a prefix defines a text variable. The cells of a `%` column are paths of
   graph data files, as the set-up page's example shows. Each file is read as the Graph Data window's Import Data reads
   one ([add graph data](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/visualize-data/add-graph-data.html)):
-  at most 1 MB; tab-separated when any line holds a tab, else comma-separated; the first row holds the series labels
+  at most 1 MB; tab-separated when any line holds a tab outside quoted cells, whether its cells are read as tab- or
+  comma-separated, else comma-separated. In the comma reading, a quote hides a tab only when another straight quote
+  follows the tab. A cell whose first character other than spaces is a straight quote runs to its closing quote,
+  commas, tabs and line breaks included, with `""` for a quote in it. A number in quotes stays a label, including
+  after the 256-character cell limit is applied; quote wrappers fit within that limit. Interior carriage returns
+  become spaces; CRLF outside quotes ends a record. The first row holds the series labels
   and the first column the category labels; UTF-16 by the rule below, else UTF-8. The data becomes the data set's
   graph value, which `dataset.select` applies as `graph.setData` applies it, so the graph gets the data that Import
   Data and Apply give it. The files are read at import. A relative path is taken from `dataset.import`'s `base`
@@ -7460,7 +7484,8 @@ already walks Image Trace. Short agent entry points:
   an error for a `color` with an alpha part (`#rrggbbaa` or `#rgba`) and changes nothing. With Preview on, a
   `#rrggbbaa` color is not previewed: the groups keep their own color, and the previewed gaps draw in black. When a
   preview fails, the status bar shows the error, the groups go back to how they were, and the dialog stops drawing its preview of the gaps. View › Show Live Paint Gaps still draws the restored
-  groups' own gaps.
+  groups' own gaps. While the dialog is open, the canvas of the window it opened in is not dimmed, and the wheel scrolls
+  and zooms the view.
   `view.livePaintGaps` (View › Show Live Paint Gaps, or Hide Live Paint Gaps while it is on) turns the drawing of
   those gaps on or off. While it is on and edges show, the canvas draws the gaps of each selected Live Paint group in
   that group's Gap Preview Color. The reply is the new state (`true` when on).
@@ -9053,12 +9078,12 @@ The pattern commands (`object.pattern.make`, `object.pattern.edit`, `object.patt
 `"tileType": 2`, and change nothing. `pattern.options` also rejects an `overlap` that is not an object, and an
 `overlap.h` other than `left` or `right` or an `overlap.v` other than `top` or `bottom`. `object.repeat.options` rejects
 a `center` that is not `[x, y]`, and `object.repeat.radial` rejects a negative `radius`. In `object.pattern.make`,
-`object.pattern.saveCopy`, `object.repeat.radial`, `object.repeat.grid` and `object.repeat.mirror`, omitting a param or
-giving null keeps its default. In `pattern.options` and `object.repeat.options`, omitting a param or giving null keeps
+`object.pattern.saveCopy`, `object.repeat.radial`, `object.repeat.grid` and `object.repeat.mirror`, omitting a param
+keeps its default. In `pattern.options` and `object.repeat.options`, omitting a param keeps
 the pattern's or the repeat's current value, with two exceptions. A brick `tileType` in `pattern.options` or a brick
-`gridType` in `object.repeat.options` with `brickOffset` omitted or null sets the offset to 0.5. While `sizeTileToArt`
+`gridType` in `object.repeat.options` with `brickOffset` omitted sets the offset to 0.5. While `sizeTileToArt`
 is on, each `pattern.options` call sizes the tile to the art plus `hSpacing` and `vSpacing` again and ignores `width`
-and `height`, so a new `hSpacing` changes the tile's width. `pattern.options` still rejects a non-null `width` or
+and `height`, so a new `hSpacing` changes the tile's width. `pattern.options` rejects a supplied `width` or
 `height` that is not a positive number, such as `"width": 0`, and changes nothing. With `proportional: true` (the
 Pattern Options panel passes its Constrain Width and Height Proportions link), a `width` changes the height in
 proportion and a `height` given alone changes the width; with both given, the width wins, as in `object.setBounds`.
@@ -9201,8 +9226,27 @@ Alt+Shift-click samples only the color at the pointer into the active paint defa
 `eyedropper.setOptions {sampleSize?, pickUp?, apply?}` (or `prefs.get`/`prefs.set` with key `eyedropper`) reads and
 sets them; a tree names flags under `appearance` (`transparency`, `fill` `{color, transparency, overprint}`, `stroke`
 `{color, transparency, overprint, weight, cap, join, miter, dash}`), `character` and `paragraph`, and a bool for a
-branch sets all of it. `paint.sampleColor {color}` puts a sampled color into the active proxy (in a CMYK document an
-RGB color is stored as CMYK, as `paint.setFill` stores it). `paint.sampleColor {color, stop}` recolors that stop of
+branch sets all of it. With every fill and stroke attribute picked up and applied, a copy without `append` replaces
+the whole appearance stack of each path, compound path and type object it reaches, whichever Appearance panel row is
+active. A copy onto the selection makes an exception for type with an active object paint row: even a whole copy
+writes its focal rows and keeps its characters' paint of the kinds its stack holds. Type with rows of its own
+otherwise gets the picked rows below its Characters row, and its characters keep no fill or stroke.
+An explicit `ids` whole copy follows that replacement rule and clears the active row on a replaced stack;
+Undo and Redo restore the row with its stack and bring that row's fill or stroke proxy forward. A copy of some
+fill or stroke attributes without `append` onto the selection writes the focal fill and stroke of each selected path, compound path
+and type object: the Appearance panel's active row where it is a row of that kind (in the other selected objects, the row equal to it, else the row at the same place, as a swatch click
+picks it), otherwise the topmost row of that kind, and leaves the other rows as they are. A selected group's members
+take the copy on their topmost rows. On a path directly in a graph series, an axis line, a tick mark or a radar ring,
+a partial copy without `append` writes the topmost rows, which the graph keeps; a whole copy replaces the stack,
+and `append` adds rows. For a copy to focal rows, type whose own stack has a fill row takes the picked fill attributes
+on its focal fill row and keeps its characters' fill, and the same holds for a stroke row. Without `append`, a graph
+label takes the paints on its characters, which the graph keeps for its kind of label, and leaves its own rows as
+they are; `append` adds rows and leaves its characters as they were. Type with rows of its own, as `source`, gives those rows, with its
+characters' painted fill or stroke for a kind it has no row of. Which row a copy writes is VectorCraft's own rule.
+`paint.sampleColor {color}` puts a sampled color into the active proxy, the fill or the stroke
+([copying a sampled color](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-graphic-styles/copy-appearance-attributes-between-objects.html)
+goes to whichever of the two is active), and into the active Appearance row of that kind when there is one, so type
+keeps its characters' paint (in a CMYK document an RGB color is stored as CMYK, as `paint.setFill` stores it). `paint.sampleColor {color, stop}` recolors that stop of
 the gradient behind the proxy; with objects in `ids` it recolors that stop in the topmost fill (or stroke) gradient of
 the first object `paint.editGradient` edits for them, whatever tool is active. Clicking an image samples its pixels: a CMYK image (a
 four-component JPEG, or an 8- or 16-bit chunky CMYK TIFF) gives its ink amounts as they are, and an RGB image's sRGB
@@ -9356,7 +9400,7 @@ These Layers panel commands refuse a string, a number or another value that is n
 `` `copy` must be true or false ``, naming the key, and leave the document, the selection, the highlighted rows and
 the undo history as they were: `top` in `layer.new` and `layer.newSublayer`, `add` in `layer.selectAll` and
 `layer.target`, `copy` in `layer.move`, `on` in `layer.template` and `layer.pasteRemembersLayers`, and `build` in
-`layer.releaseToLayers`. A null is read as a key left out.
+`layer.releaseToLayers`. An explicit null is refused; omit the key to keep its default.
 
 ```json
 {"name":"run_command","arguments":{"command":"layer.newSublayer","params":{"name":"Shadows"}}}
@@ -9965,11 +10009,13 @@ path centers the compound path's strokes; strokes already centered are left as t
 held over a selected path's handle, anchor or segment works as the Anchor Point tool, except that an Alt-drag on a
 handle still moves that handle alone. `press_key` Escape between two
 `pointer_gesture` calls of an Anchor Point drag cancels it: the path goes back and no undo step is added. `path.reshapeSegment {id,
-subpath?, segment, t, dx, dy, perpendicular?}` (a segment dragged with Direct Selection or the Anchor Point tool) moves the segment's
-point at `t` by `dx`, `dy`: a smooth anchor at either end stays smooth, its other handle turning with the moved one.
+subpath?, segment, t, dx, dy, perpendicular?, keepAngles?}` (a segment dragged with Direct Selection or the Anchor Point tool) moves the segment's
+point at `t` by `dx`, `dy`: without `keepAngles`, a smooth anchor at either end stays smooth, its other handle turning with the moved one.
 With `perpendicular: true` (Shift held during the drag) both of the segment's handles stand at right angles to the
 line between its anchors, on the same side and at the same length, and the point at `t` lies as far from that line
 as the point moved by `dx`, `dy` does; a segment whose anchors coincide bends as it does without `perpendicular`.
+With `keepAngles: true` (default: the `reshapeKeepsHandleAngles` preference; `perpendicular` wins over it) both
+handles keep their directions and only change length, as that preference describes.
 `path.reshapeSegment` refuses a delta of 1e9 pt or longer ("invalid delta"), as `object.blend.spine.reshapeSegment`
 does. `path.convertAnchor` (its `x`, `y`) and `path.freehand` (each of its `points`) refuse a point whose x or y is
 1e9 pt or more in size ("x and y must be finite"). The canvas check after an edit measures a segment of a selected
@@ -10102,7 +10148,7 @@ switching to another tool clears them.
 `` `size` must be from 0.1 to 1000 `` and a `sizeVariation` over 1000 pt with
 `` `sizeVariation` must be from 0 to 1000 ``, in every `sizeMode` and when it is left out. `path.blob` refuses a
 negative `sizeVariation` with the same message, and `path.eraseRegion` with "sizeVariation must be 0 or more". The
-document and the selection do not change and no undo step is recorded. A null is read as a key left out, and a point given as `[x, y]`
+document and the selection do not change and no undo step is recorded. An explicit null option is rejected; omit it to keep its default. A point given as `[x, y]`
 has no pen values. The pressure and tilt ranges are those of
 [Pointer Events](https://www.w3.org/TR/pointerevents3/); the rotation, wheel, size and size variation ranges are
 VectorCraft's own values.
@@ -10160,7 +10206,7 @@ in `path.convertAnchor`; `t` in `path.insertAnchor`; `fidelity` and the `within`
 `roundnessVariation` in `path.eraseRegion`;
 `size`, `sizeVariation`, `angle`, `roundness` and `fidelity` in `path.blob`; `width` in `path.eraseSegments`;
 `radius`, `fidelity` and `smoothness` in `path.smoothRegion`; `tolerance` in `path.joinScrub`; `dx` and `dy` in `path.moveAnchors`;
-and `dx`, `dy`, `tol` and `radius` in `path.reshape`. A null is read as a key left out. `path.convertAnchor` refuses
+and `dx`, `dy`, `tol` and `radius` in `path.reshape`. An explicit null is refused; omit the key to keep its default. `path.convertAnchor` refuses
 an `x` without a `y`, or a `y` without an `x`, with "x and y must be given together". `path.freehand`,
 `path.curvature`, `path.knife`, `path.eraseRegion`, `path.eraseSegments`, `path.smoothRegion`, `path.joinScrub` and
 `path.blob` refuse a point in `points` whose x or y is not a number, such as `["10", 10]` or a point written as a
@@ -10172,12 +10218,12 @@ with `` `in` must be [x, y] ``, naming the key.
 `path.eraseRegion` refuses an `angle` outside -180° to 180° with `` `angle` must be from -180 to 180 degrees `` and a
 `roundness` outside 1% to 100% with `` `roundness` must be from 1 to 100% ``. `path.split` refuses a `t` outside 0 to 1
 with `` `t` must be from 0 to 1 ``, with `segment` or with `anchor`. The document does not change and no undo step is
-recorded. Left out or null, `angle` is 0° and `roundness` is 100%; left out, `t` is 0.5. The Eraser's ranges are
+recorded. Left out, `angle` is 0°, `roundness` is 100% and `t` is 0.5; explicit null is rejected. The Eraser's ranges are
 VectorCraft's own values.
 
 `path.eraseSegments` (the Path Eraser) refuses a `width` outside 0.001 to 1000 pt with
 `` `width` must be from 0.001 to 1000 ``. The document and the selection do not change and no undo step is recorded.
-Left out or null, `width` is 8 pt. The range is VectorCraft's own value.
+Left out, `width` is 8 pt; explicit null is rejected. The range is VectorCraft's own value.
 
 `path.smoothRegion` (the Smooth tool) refuses a `radius` outside 0.001 to 1000 pt with
 `` `radius` must be from 0.001 to 1000 `` and a `fidelity` outside 0.000078125 to about 3195 pt (the Smooth tool's
@@ -10191,8 +10237,8 @@ These commands refuse a string, a number or another value that is not true or fa
 `` `closed` must be true or false ``, naming the key; the document does not change and no undo step is recorded:
 `independent` in `path.close` and `path.setHandle`; `symmetric` and `link` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected` and
 `fill` in `path.freehand` (and in `brush.freehand`); `closed` and the `corner` of a point in `path.curvature`; `corner`
-in `path.curvatureEdit`; `perpendicular` in `path.reshapeSegment`; and `keepSelected`, `mergeOnlySelection` and
-`merge` in `path.blob`. A null is read as a key left out.
+in `path.curvatureEdit`; `perpendicular` and `keepAngles` in `path.reshapeSegment`; and `keepSelected`, `mergeOnlySelection` and
+`merge` in `path.blob`. An explicit null is refused; omit the key to keep its default.
 
 `path.freehand` (and `brush.freehand`, which runs it) refuses a `style` other than "pencil" or "brush" with
 `style must be "pencil" or "brush"`, and an `end` of `extend` other than "start" or "end" with
@@ -10215,6 +10261,15 @@ selects the next object under the pointer (members of groups one by one, back to
 or triple-click made with Cmd still held after Cmd-clicks goes to the tool the clicks went to, and one that follows a
 Cmd-click selecting behind keeps what that click selected, without isolating or editing. Its reply's `tool` is the tool
 given back.
+
+Choosing another tool between a gesture's `down` and its `up` ends the gesture. The switch cancels unfinished basic
+shapes such as rectangles, ellipses, polygons, and stars, as well as object moves and transforms, just as Escape does.
+The switch keeps a Pencil stroke, a Pen point, or a Flare whose rings are being dragged. Freeform point selections
+and deselections made by commands during the gesture stay; a point removed only by the drag preview is restored.
+A failed command batch also rolls back changes to the gesture's saved point selection. Point deletion updates only
+selections on the edited gradient, including explicit object, stroke, and appearance-item targets.
+Undo, Redo, and canceling an undo group also update the gesture's saved point selection. Canceling the gesture keeps
+the restored selection.
 
 `tool.selectLastSelection` (Select Last Selection Tool, `{}`) chooses the selection tool chosen last, as Ctrl+` does on
 Windows and Linux ([the help page](https://helpx.adobe.com/illustrator/using/default-keyboard-shortcuts.html) lists the
@@ -11372,7 +11427,9 @@ are named this way:
   New… (file.new), and Type › Fit Headline is `text.fitHeadline` and `type.fitHeadline` is Type › Fit Headline
   (type.fitHeadline). `file.exportInBackground`, `file.openInBackground` and `file.saveInBackground` are File ›
   Continue in Background (file.exportInBackground), File › Continue in Background (file.openInBackground) and File ›
-  Continue in Background (file.saveInBackground).
+  Continue in Background (file.saveInBackground). On the desktop, `file.openInBackground` also applies to files
+  waiting in the same picker batch. PDF import options and color profile questions still ask for confirmation.
+  The file read then continues in the background.
 
 `shortcuts.list` gives such a row's group in `group` and the command's own label in `label`, so the rows that show
 their id have the same `group` and `label` there, and `id` tells them apart. `shortcuts.exportText` writes these
@@ -11504,7 +11561,7 @@ files or data sets, 8 folder levels, 256 steps. `action.batch` refuses `includeS
 `` `stopOnError` must be true or false ``, and `source`, `folder`, `destination`, `destinationFolder`,
 `datasetFileNaming` or `label` given as anything but a string with `` `label` must be a string ``, naming the key.
 It checks them, and that `source` is `folder` or `datasets`, before it makes the destination folder or opens a file.
-A null is read as a key left out. A `document.save`, `file.saveAs`, `file.saveCopy` or `file.saveAsTemplate` step that
+An explicit null is refused; omit the key to keep its default. A `document.save`, `file.saveAs`, `file.saveCopy` or `file.saveAsTemplate` step that
 writes no file, such as a save without `path` of a document with no file of its own, fails for that file or data set.
 When a step fails on a file or data set, that row's `error` names the step by its
 place in the `commands` sent, from 1, counting the Open steps the batch skips: with `commands` of an Open, an Unlock
@@ -11663,7 +11720,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   that, then the topmost again. Cmd held to borrow the selection tool from another tool clicks as usual.
 - `doubleClickToIsolate` (on by default): a `doubleclick` with the Selection tool isolates a group, a compound path or a
   single path, image, mesh or placed file (not type, blends, envelopes, repeats or symbol instances); off, it no longer does.
-- `usePreciseCursors`: the Pen, Eyedropper, Slice and Blend tools' pointers are a crosshair.
+- `usePreciseCursors`: the drawing tools' pointers (the Pen, Pencil, Paintbrush, Lasso, Eyedropper, Slice, Blend, Objects on Path and other tools with a pointer of their own) are a crosshair.
 - `snapToPointTolerance` (1–8 px, 2 by default): with View › Snap to Point on and Smart Guides off (desktop app), the
   point a selection is dragged by, a drawn point and a transform tool's reference point land on an anchor or a ruler
   guide that near, showing none of the Smart Guides labels or lines.
@@ -11693,6 +11750,19 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   as it did when it was recorded. Align and
   Distribute, and the anchors of type paths and area type frames (`text.reshapePath`, `text.reshapeArea`), move as
   before. Off, the handles of a moved anchor move with it and the other handles stay where they are.
+- `reshapeKeepsHandleAngles` (Selection & Anchor Display › Keep Handle Angles When Reshaping Segments, off by default): the default of
+  the `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved segment dragged
+  with Direct Selection, the Anchor Point tool or the Pen with Alt). Direct Selection and the Anchor Point tool
+  also reshape a selected blend's spine; the Pen with Alt adds an anchor there instead. Smart Pen uses
+  `addon.pen.reshape` and its Alt-controlled `mode` independently of this preference. On, both of the segment's handles keep their
+  directions and only change length, so that the point at `t` follows the pointer; a retracted handle points from its
+  anchor to the other handle's end. A handle that keeps pointing its way leaves a smooth anchor smooth; one pushed
+  through its anchor makes the anchor a corner, so the segment beside it stays as it is. The lengths are a damped
+  least-squares fit: the point misses the pointer by a fraction of a percent of the drag on handles at a clear angle,
+  and on handles that are (nearly) parallel, which can only move it along them, it lags across them instead of the
+  handles growing without bound. A straight segment
+  bends as with the preference off, and Shift (`perpendicular`) wins over the preference. The value used joins the
+  command's journal entry; a saved step without `keepAngles` bends as with the preference off.
 - `deleteKeepsPathsJoined` (General › Delete Removes Anchor Points and Keeps Paths Joined, off by default): the
   default of the `keepJoined` param of `edit.clear` (Delete, Backspace, Edit › Clear, and the Layers panel's Delete
   button while no row is highlighted). On, Delete removes the direct-selected anchors of a path as `path.removeAnchors` does, refitting the curve
@@ -11829,14 +11899,15 @@ point deltas from an unnamed source in the desktop app, or line deltas that are 
 trackpad gesture holds Alt, it zooms until it ends, also after Alt is let go. The control channel's
 `ui.wheel` with `cmd: true` turns the wheel with Cmd/Ctrl held.
 
-`altSelectsMenuBar` (Preferences › General › Options › Alt Key Selects the Menu Bar, on by default; Windows and Linux)
+`altSelectsMenuBar` (Preferences › General › Options › Alt Key Selects the Menu Bar, off by default; Windows and Linux)
 decides whether Alt reaches the in-window menu bar. On, Alt pressed and released alone gives the menu bar the keyboard
 (except while the canvas has the keys, where the tools take it) and Alt with a menu's underlined letter opens that menu,
 the standard Windows menu keys ([About Menus](https://learn.microsoft.com/en-us/windows/win32/menurc/about-menus)). Off,
 neither does: F10 still gives the menu bar the keyboard, a letter then opens its menu, a click still opens a menu, and a
 shortcut bound to Alt with a letter still runs its command; the menus then underline their letters only while the menu
 bar has the keyboard. The macOS desktop app uses the system menu bar, which Alt (Option) does not reach, and its
-Preferences dialog does not list the setting; the web build lists it on every system. A value that is not a boolean is an error.
+Preferences dialog does not list the setting; the web build lists it on every system. A preferences file
+that holds the key keeps its value, and one without it opens with the setting off. A value that is not a boolean is an error.
 
 With Preferences › Devices › Enable Touch Gestures on, a two-finger tap on the canvas undoes and a three-finger tap
 redoes. In the Touch workspace a two-finger tap runs `tool.toggleTouchMode` (Switch Selection and Drawing Modes, `{}`,
@@ -12836,11 +12907,11 @@ were: `moveArt`, `scaleArt`, `strokes`, `corners`, `patterns`, `lockedAndHidden`
 and `showVideoSafeAreas` in `artboard.new`; `moveArt`, `copy`, `patterns` and `lockedAndHidden` in `artboard.move`; `art`, `patterns` and `lockedAndHidden` in `artboard.duplicate`;
 and `art` and `lockedAndHidden` in `artboard.copy` and `artboard.cut`. `artboard.setProps` refuses an artboard's `x`, `y`, `width` or
 `height` that is not a number, and `artboard.move` refuses such a `dx` or `dy`, with
-`` `dx` must be a number, not "10" ``. A null is read as a key left out.
+`` `dx` must be a number, not "10" ``. An explicit null is refused; omit the key to keep its default.
 `artboard.new` refuses an `x`, `y`, `width` or `height` that is not a number with the same message, and
 `artboard.new` and `artboard.setProps` refuse a `name` that is not a string, such as 5, with
-`` `name` must be a string ``. Both leave the artboards and the undo history as they were, and read a null as the
-key left out.
+`` `name` must be a string ``. Both leave the artboards and the undo history as they were. A null `name` is also refused; omit it
+to keep the name unchanged or use the new artboard's default name.
 
 Scale Artwork with Artboard (#602): `artboard.setProps {index, x?, y?, width?, height?, scaleArt: true}` resizes an
 artboard and scales the art on it (as `artboard.move` takes it), and its artboard guides, from the old rectangle onto the new one, each side
@@ -13180,10 +13251,24 @@ export or Expand Appearance renders them: `resolution` (1 to 2,400 ppi, also New
 file's value outside that range opens as the nearer end), `colorModel`
 (the document's `rgb`/`cmyk`, `grayscale` or `bitmap`), `background` (`white` makes the images opaque), `antiAlias`
 (off: hard edges), `clippingMask` (the white stays under the art only), `addAround` (0 to 1,000 points of room
-around the art; a file's value outside that range opens as the nearer end) and `preserveSpotColors` (stored). They are
+around the art; a file's value outside that range opens as the nearer end) and `preserveSpotColors` (below). They are
 also the defaults of `object.rasterize`, whose params override them (its
-`clippingMask` puts the image in a clip group with the art's outline). No params reports them; any of them changes them
-in one undo step. PDF export renders the raster effects of every kind of object this way (paths, groups, layers, type,
+`clippingMask` puts the image in a clip group with the art's outline; it makes process colors only). No params reports
+them; any of them changes them
+in one undo step.
+
+With `preserveSpotColors` (default true) and the document's `colorModel`, PDF export and Expand Appearance keep the spot
+inks of objects that shadows, glows, Feather, nonlinear Gaussian Blur, Radial Blur or Effect › Rasterize turn into images
+([Spot colors and transparency](https://helpx.adobe.com/illustrator/using/effects.html)). Each ink becomes an image
+colorized with its swatch, multiplied over an image of the process colors, in one group, with an opacity mask where the
+object is see-through. An object in one solid spot ink
+is that ink's image alone in the group. VectorCraft makes one process-color image instead when the object has another
+raster effect (including linear Gaussian Blur), a 3D effect, a color adjustment, a brush stroke, a color mask or a placed
+document, or a blending mode other than Normal, Multiply, Darken or Color Burn inside it. Opacity masks inside the
+rasterized art that use symbols, patterns, brush strokes or placed documents also use this fallback. Shadows and outer
+glows under vector art, and the images in SVG, are in process colors. With it off, every image is in process colors.
+
+PDF export renders the raster effects of every kind of object this way (paths, groups, layers, type,
 images, symbol instances, live objects, and those in opacity masks, symbols and pattern tiles): shadows and outer glows
 go in an image under the untouched vector art, whose translucent parts show them, other effects replace the object with its image, and a path whose
 fills or strokes carry effects is written as one piece per fill and stroke, so only the affected ones become images.
@@ -13219,8 +13304,9 @@ are part of the image, and the shadows and glows below it are cast by the image.
 8.4 million pixels, at most 32,768 a side, on its own grid and then at the view's zoom: an image pixel wider than a
 screen pixel shows as one flat square, and smaller ones are averaged. A larger image is made from the art drawn at the canvas's resolution
 (lower for very large art), and its pixels no wider than a pixel of that drawing show the art as drawn.
-When Rasterize is an object's only raster effect, Expand Appearance and PDF and SVG export replace the object with the
-image `object.rasterize` makes with the same options.
+When Rasterize is an object's only raster effect, Expand Appearance and PDF export replace the object with spot-ink
+images when the preservation rules above apply, or the process-color image `object.rasterize` makes with the same
+options otherwise. SVG export and `object.rasterize` always make process-color images.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"rasterize","params":{"useDocumentResolution":false,"resolution":150,"background":"white"}}}}
@@ -17512,8 +17598,8 @@ paragraphs they move have indents of their own, inside a `command.batch` that na
 
 The single-value form of `text.setFormat` fails, naming the key, when a number such as `leftIndent` or `baselineShift` is
 given as a string, a switch or a list, or a switch such as `underline` as anything but true or false; it changes nothing
-then. A null value of any attribute leaves that attribute as it is, as an omitted one does, so a call whose attributes
-are all null fails with "nothing to change" and records no edit and no undo step. A call whose values are the ones the
+then. An explicit null is rejected with an error naming the attribute and records no edit or undo step.
+Omit an attribute to keep its current value. A call whose values are the ones the
 text already has succeeds and returns its `ids`, but records no edit and no undo step.
 
 `text.tabs.get {start?}` and `paraStyle.new` / `paraStyle.redefine {id, start?}` read the
@@ -18586,7 +18672,7 @@ The Liquify, Puppet Warp and perspective commands refuse a string or another val
 were: `diameter`, `width`, `height`, `angle`, `intensity`, `detail`, `simplify`, `rate`, `complexity`, `horizontal`
 and `vertical` in `object.liquify`, with any `tool`; `expand` in `object.puppetWarp` and `object.puppetWarp.pins`;
 `depth` in `perspective.transform`; `dx` and `dy` in `perspective.nudge`; and `offset` and `by` in
-`perspective.plane.move`. A null is read as a key left out. `object.puppetWarp` refuses an `angles` entry that is not
+`perspective.plane.move`. An explicit null is refused; omit the key to keep its default. `object.puppetWarp` refuses an `angles` entry that is not
 a number or null with "angles must be a list as long as pins (degrees or null)", `perspective.draw` refuses an `at`
 that is not two numbers, such as `["450", 380]`, with "`at` must be [x, y]", and `stroke.widthProfile.set` refuses a
 point that is not three numbers, such as `[0.5, "1", 2, 2]`, with "points must be [t, left, right] with non-negative
@@ -18683,8 +18769,8 @@ bounding-box edges divided by their mean width (left and right edges) or height 
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
 keys without bounds make 1 step. `starts` gives, per object, the anchor the blend starts from (as the Blend
 tool's clicks on anchor points do), counted through the object's subpaths, a compound path's members and the paths
-in a group, in order; an index past the last anchor is an error. The subpath holding the anchor starts there, and
-an open path's last anchor runs it the other way. Steps
+in a group, in order; an index past the last anchor or an interior anchor on an open path is an error.
+A closed subpath starts at the chosen anchor; an open path's last anchor runs it the other way. Steps
 between two live rectangles with the same corner kinds and the same rotation and reflection, and with no scale
 or shear left in their transforms, are live rectangles whose width, height and drawn corner radii lie between
 the keys', so their rounded corners stay circular arcs. The drawn radius is a key's radius fitted to its sides (a
@@ -18732,8 +18818,8 @@ A blend's spine is the straight lines between its key centres until it is edited
 (`spine.anchors`, `keyAnchors`: the point each key sits on). `object.blend.spine.addAnchor {x, y}` adds a point where
 the spine passes nearest, `object.blend.spine.moveAnchor {anchor, x, y}` moves a point (a key on it moves along; with
 `handle: "in" | "out"` it places that handle, and with `symmetric: true` also the other handle opposite it at the
-same length, as `path.setHandle` does; `symmetric` needs `handle` and cannot go with `independent`), `object.blend.spine.convertAnchor {anchor, to: "smooth" | "corner", x?, y?}` converts a point's handles (a Smooth drag with `x, y` creates opposite handles; Corner retracts both), `object.blend.spine.reshapeSegment {segment, t, dx, dy, perpendicular?}` bends a segment
-so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`perpendicular` works as in `path.reshapeSegment`), and `object.blend.spine.removeAnchor
+same length, as `path.setHandle` does; `symmetric` needs `handle` and cannot go with `independent`), `object.blend.spine.convertAnchor {anchor, to: "smooth" | "corner", x?, y?}` converts a point's handles (a Smooth drag with `x, y` creates opposite handles; Corner retracts both), `object.blend.spine.reshapeSegment {segment, t, dx, dy, perpendicular?, keepAngles?}` bends a segment
+so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`perpendicular` and `keepAngles` work as in `path.reshapeSegment`), and `object.blend.spine.removeAnchor
 {anchor}` deletes a point no key sits on; the first edit turns the spine into a path. Moving a key moves its end of the spine. Release
 (`object.blend.release`) leaves the spine of a blend that has one as a path that paints nothing (`spines` in the result):
 
@@ -18742,11 +18828,17 @@ so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`p
 {"name":"run_command","arguments":{"command":"object.blend.spine.moveAnchor","params":{"id":40,"anchor":1,"x":150,"y":20}}}
 ```
 
-`object.blend.options {id?, spacing?, value?, steps?, distance?, orientation?, smooth?, easingType?, ramp?, colorShift?, defaults?}`
+`object.blend.options {id?, spacing?, value?, steps?, distance?, orientation?, smooth?, easingType?, ramp?, colorShift?, starts?, defaults?}`
 sets the options of every selected blend, or of the blend `id` alone. Each blend takes only the options given and
 keeps its own value for the others, so a call with `colorShift` alone leaves each blend's spacing, orientation, type
-and ramp as they were. `spacing` without `value`, `steps` or `distance` keeps the count of a blend already in that
-mode, and a blend in another mode takes 5 steps or 10 pt. A hidden or locked `id`, an `id` that is not a blend, a
+and ramp as they were. `starts` needs `id`: per key object of that blend, in order, it gives the anchor the blend
+starts from on that key, counted as `object.blend.make`'s `starts` counts them, and `null` keeps the key's own start.
+The `starts` value must be an array; a top-level `null` is an error. An open path start must be an endpoint;
+interior anchors are rejected. The Blend tool offers only endpoints on open paths and any anchor on closed paths.
+More entries than the blend has keys, and an index past a key's last anchor, are errors. With the Blend tool, a click
+on an anchor of one of a blend's key objects and then on an anchor of another of its keys runs it with those two
+anchors; a click on a key's anchor and then on another object adds that object to the blend. `spacing` without
+`value`, `steps` or `distance` keeps the count of a blend already in that mode, and a blend in another mode takes 5 steps or 10 pt. A hidden or locked `id`, an `id` that is not a blend, a
 value out of range, a `spacing` that is not a string, an `orientation` other than `page` or `path`, and `value`
 without `spacing` are errors that change
 nothing, and a call that changes no blend records no undo step. With no blend selected and no `id`, the call sets the
@@ -19845,8 +19937,8 @@ it ends up in front), baked with `effect.expandAppearance`, then `object.pathfin
 
 The `addon.shapes.*` commands draw rotatable 3D boxes (`addon.shapes.box3d`) and rectangles, ellipses, polygons, stars and
 spirals that keep their settings (`addon.shapes.rectangle`, `ellipse`, `polygon`, `star`, `spiral`), and
-`addon.shapes.configure` changes those settings on the selected shapes (or `ids`). In a drawing command, an omitted or
-null value takes the default in the table. In `configure`, an omitted or null value keeps each shape's setting. A value
+`addon.shapes.configure` changes those settings on the selected shapes (or `ids`). In a drawing command, an omitted
+value takes the default in the table. In `configure`, an omitted value keeps each shape's setting. An explicit null is rejected. A value
 outside its range is an error that names the parameter and the range, and the command then draws or changes nothing.
 The ranges are VectorCraft's own:
 

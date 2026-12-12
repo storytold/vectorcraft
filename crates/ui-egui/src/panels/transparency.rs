@@ -609,6 +609,44 @@ mod tests {
         assert!(panel.app().session.active().unwrap().doc.mask_edit.is_none());
     }
 
+    /// The row of the art and mask thumbnails keeps room for the corner brackets round the thumbnail being edited: all
+    /// four brackets are drawn whole inside their clip, not cut to two specks between the thumbnails, for an object
+    /// without a mask, for a masked object and while its mask is being edited.
+    #[test]
+    fn the_mask_row_draws_the_brackets_round_the_edited_thumbnail_whole() {
+        let rectangle =
+            |app: &mut VectorcraftApp, x| run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))["id"].clone();
+        let brackets = |panel: &mut Panel| {
+            let row = panel.rect("Opacity mask thumbnails").expand(8.0);
+            panel
+                .clipped_shapes()
+                .into_iter()
+                .filter(|(_, shape)| matches!(shape, egui::Shape::Path(path) if !path.closed && path.points.len() == 3))
+                .map(|(clip, shape)| (clip, shape.visual_bounding_rect()))
+                .filter(|(_, bounds)| row.contains_rect(*bounds))
+                .collect::<Vec<_>>()
+        };
+        let mut plain = new_app();
+        rectangle(&mut plain, 10);
+        let mut masked = new_app();
+        let object = rectangle(&mut masked, 10);
+        let art = rectangle(&mut masked, 12);
+        run_cmd(&mut masked, "transparency.makeOpacityMask", json!({"ids": [object, art]}));
+        run_cmd(&mut masked, "select.set", json!({"ids": [object]}));
+        let mut editing = new_app();
+        rectangle(&mut editing, 10);
+        run_cmd(&mut editing, "transparency.makeOpacityMask", json!({}));
+        for (case, app) in [("no mask", plain), ("a mask", masked), ("editing the mask", editing)] {
+            let mut panel = Panel::new(app, show);
+            panel.frame();
+            let marks = brackets(&mut panel);
+            assert_eq!(marks.len(), 4, "{case}: four corner brackets mark the edited thumbnail: {marks:?}");
+            for (clip, bounds) in &marks {
+                assert!(clip.contains_rect(*bounds), "{case}: the bracket {bounds:?} is drawn whole inside its clip {clip:?}");
+            }
+        }
+    }
+
     /// Picking other gradient mesh points (which gives the document no new revision) shows their
     /// opacity, the one `transparency.set` changes then.
     #[test]

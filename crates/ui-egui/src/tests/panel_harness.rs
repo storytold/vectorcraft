@@ -385,6 +385,12 @@ impl Panel {
         self.after();
     }
 
+    /// Two clicks at `pos`, where no control needs to be, close enough in time to be a double click.
+    pub(crate) fn double_click_at(&mut self, pos: Pos2) {
+        self.fixture.click_at(pos).click_at(pos);
+        self.after();
+    }
+
     /// A right click on the control named `name`.
     pub(crate) fn secondary_click(&mut self, name: &str) {
         let at = self.find_aimed(name).center();
@@ -487,6 +493,12 @@ impl Panel {
         // Last painted first.
         let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes).into_iter().rev().collect();
         (shapes, images)
+    }
+
+    /// One frame with no input; the shapes it painted, nested shapes flattened, each with the clip it paints under.
+    pub(crate) fn clipped_shapes(&mut self) -> Vec<(Rect, egui::Shape)> {
+        self.take_input();
+        self.fixture.frame_clipped_shapes()
     }
 
     /// The runs of text the latest frame painted, with their rects.

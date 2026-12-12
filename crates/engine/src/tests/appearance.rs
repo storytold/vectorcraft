@@ -1051,7 +1051,8 @@ fn appearance_commands_that_change_nothing_record_no_undo_step() {
 
 /// The Appearance panel's commands refuse a weight or opacity that is not a number and an on/off
 /// option that is not true or false, given as text or as another value of the wrong kind; the
-/// objects and the undo history stay as they were. Numbers, true, false and null still work.
+/// objects and the undo history stay as they were. A null is refused the same way. Numbers, true
+/// and false still work.
 #[test]
 fn appearance_commands_refuse_a_number_or_boolean_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -1064,13 +1065,14 @@ fn appearance_commands_refuse_a_number_or_boolean_given_as_text() {
         not_a_number("appearance.setItem", json!({"index": 1, "weight": "3"}), "weight"),
         not_a_number("appearance.setItem", json!({"index": 0, "opacity": "50"}), "opacity"),
         not_a_switch("appearance.setItem", json!({"index": 0, "visible": "false"}), "visible"),
+        not_a_switch("appearance.setItem", json!({"index": 1, "weight": 3, "visible": null}), "visible"),
         not_a_switch("appearance.transfer", json!({"source": b.0, "target": a.0, "copy": "true"}), "copy"),
         not_a_switch("appearance.copyFrom", json!({"source": b.0, "ids": [a.0], "reverse": "true"}), "reverse"),
         not_a_switch("appearance.copyFrom", json!({"source": b.0, "ids": [a.0], "append": 1}), "append"),
     ];
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    run(&mut s, "appearance.setItem", json!({"index": 1, "weight": 3, "visible": null}));
+    run(&mut s, "appearance.setItem", json!({"index": 1, "weight": 3}));
     run(&mut s, "appearance.transfer", json!({"source": b.0, "target": a.0, "copy": true}));
     assert_eq!((stroke(&node(&s, a), 1).width, fill_paint(&node(&s, a), 0)), (stroke(&node(&s, b), 1).width, fill_paint(&node(&s, b), 0)));
 }
@@ -1284,8 +1286,10 @@ fn invalid_aligned_flags_leave_the_appearance_alone() {
         assert_eq!(node(&s, id), before, "{command} changed the object");
         assert_eq!(s.doc().unwrap().history.undo.len(), before_undo, "{command} recorded an undo step");
     }
-    // Null, as for every command, is the same as leaving `aligned` out.
-    run(&mut s, "appearance.removeItem", json!({"index": 0, "aligned": null}));
+    // Null is refused too; leaving `aligned` out removes the item.
+    assert!(s.execute("appearance.removeItem", &json!({"index": 0, "aligned": null})).is_err());
+    assert_eq!(node(&s, id), before);
+    run(&mut s, "appearance.removeItem", json!({"index": 0}));
     assert_eq!(node(&s, id).appearance.items.len(), before.appearance.items.len() - 1);
     // A Pathfinder effect on loose objects groups them first: the flag is checked before that.
     let other = rect(&mut s, 250.0);

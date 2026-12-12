@@ -514,8 +514,9 @@ impl CanvasTool for SessionTool<'_> {
             claims = claims.nudges();
         }
         // A lone Alt while the canvas has the keys is the tools' modifier let go without a click: the canvas takes it,
-        // so it does not give the menu bar the keys and the next tool letter still chooses its tool. F10 and Alt with
-        // a letter still reach the bar, and a lone Alt in a field or the bar keeps the framework's rule.
+        // so it does not give the menu bar the keys and the next tool letter still chooses its tool. F10 still reaches
+        // the bar, and with General › Alt Key Selects the Menu Bar on, so does Alt with a letter, while a lone Alt in a
+        // field or the bar keeps the framework's rule.
         if canvas_has_keys(&app, self.canvas) || claim(&mut app, EngineKey::AltTap) {
             claims = claims.alt_tap();
         }

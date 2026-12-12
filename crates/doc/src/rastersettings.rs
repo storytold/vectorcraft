@@ -47,7 +47,8 @@ pub struct RasterEffectsSettings {
     pub clipping_mask: bool,
     /// Extra room around the art, in points (0–[`MAX_ADD_AROUND`]).
     pub add_around: f64,
-    /// Keep spot colours in raster effects (stored; effect images are made in process colour).
+    /// Keep spot colors in raster effects: the images of art painted with spot inks hold each ink on
+    /// its own plate. Off, they are made in process color.
     pub preserve_spot_colors: bool,
 }
 
