@@ -475,6 +475,74 @@ fn canceling_a_completed_paste_keeps_clipboard_invalidation() {
     }
 }
 
+/// Canceling during a clipboard read keeps its later observation without placing its result.
+/// Unchanged text, unreadable text and a newer Copy preserve the failed-write record.
+#[test]
+fn canceling_an_in_flight_paste_keeps_clipboard_invalidation() {
+    for disconnected in [false, true] {
+        for newer_copy in [false, true] {
+            // Changed text with art, changed text followed by a failed read, unchanged text, and
+            // a read that fails before it can observe text.
+            for outcome in 0..4 {
+                let mut app = app(true);
+                app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
+                app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+                app.run("edit.copy", json!({})).unwrap();
+                let saved = app.field_paste_text();
+                assert_ne!(saved.as_deref(), Some("old text"));
+                let (entered, started) = channel();
+                let (resume, release) = channel();
+                let release = Arc::new(Mutex::new(release));
+                app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+                    let mut reads = 0;
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    Some(Box::new(move |_| {
+                        reads += 1;
+                        if reads == 1 {
+                            entered.send(()).unwrap();
+                            release.lock().unwrap().recv().unwrap();
+                        }
+                        match (outcome, reads) {
+                            (3, _) | (1, 2..) => Err("clipboard read failed".into()),
+                            (2, _) => Ok(Some(Flavor::text("old text"))),
+                            _ => Ok(Some(Flavor::text("different text"))),
+                        }
+                    }))
+                }));
+                crate::menus::invoke(&mut app, "edit.paste", json!({}));
+                assert_eq!(app.placing.pending.len(), 1);
+                started.recv().unwrap();
+                if newer_copy {
+                    app.run("edit.copy", json!({})).unwrap();
+                    assert_eq!(app.field_paste_text(), saved);
+                }
+                let before = state(&app);
+                assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+                assert!(app.placing.pending.is_empty());
+                poll(&mut app);
+                assert_eq!(app.placing.canceled_pastes.len(), 1, "an in-flight observation survives polling");
+                resume.send(()).unwrap();
+                let done = app.placing.canceled_pastes.pop().unwrap();
+                let result = done.recv().unwrap();
+                let (tx, done) = channel();
+                if !disconnected {
+                    tx.send(result).unwrap();
+                }
+                drop(tx);
+                app.placing.canceled_pastes.push(done);
+                app.status("Another message");
+                poll(&mut app);
+                assert!(app.placing.canceled_pastes.is_empty());
+                assert_eq!(app.ui.status, "Another message");
+                assert!(state(&app) == before, "canceling pastes nothing and records no undo step");
+                let expected = if outcome < 2 && !newer_copy && !disconnected { Some("old text".to_owned()) } else { saved };
+                assert_eq!(app.field_paste_text(), expected, "disconnected={disconnected}, newer_copy={newer_copy}, outcome={outcome}");
+            }
+        }
+    }
+}
+
 /// A Paste the user gives decodes another app's bitmap off the UI thread: a BMP as
 /// `clipboard.importImage` reads it, and a bitmap the host converts to PNG (Windows'
 /// device-independent bitmap, Linux's image) converted there too. Until then the document is
@@ -2764,9 +2832,10 @@ fn canceling_a_paste_without_a_result_leaves_the_document_unchanged() {
         assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
         assert!(app.placing.pending.is_empty() && app.placing.chains.is_empty());
         if let Some(tx) = tx {
-            assert!(tx.send(Err("read failed after cancellation".into())).is_err());
+            tx.send(Err("read failed after cancellation".into())).unwrap();
         }
         poll(&mut app);
+        assert!(app.placing.canceled_pastes.is_empty(), "the completed or disconnected observation is released");
         assert!(state(&app) == before, "disconnected={disconnected}: no paste or undo step");
     }
 }

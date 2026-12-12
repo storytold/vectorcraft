@@ -241,6 +241,8 @@ impl Pending {
 #[derive(Default)]
 pub struct Placing {
     pub pending: Vec<Pending>,
+    /// Canceled paste reads retained only to process their clipboard observations on completion.
+    canceled_pastes: Vec<Receiver<Result<Read, String>>>,
     /// What the next read started ([`spawn_labeled`]) keeps alive until it is placed, canceled or
     /// dropped: the conversion of a DWG drawing placed through its import options, which the read
     /// then finds without converting the drawing again.
@@ -536,6 +538,18 @@ fn spawn_labeled(
 /// Its stored "Pasting…" status also becomes [`WAITING`]; a newer message is preserved. A failed
 /// read keeps "Pasting…" until it reports the failure.
 pub fn poll(app: &mut VectorcraftApp) {
+    for done in std::mem::take(&mut app.placing.canceled_pastes) {
+        match done.try_recv() {
+            Ok(r) => forget_unwritten(app, &r),
+            Err(TryRecvError::Empty) => app.placing.canceled_pastes.push(done),
+            Err(TryRecvError::Disconnected) => {}
+        }
+    }
+    if !app.placing.canceled_pastes.is_empty()
+        && let Some(ctx) = &app.ui_ctx
+    {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
     settle_swatch_paste(app);
     while let Some(p) = app.placing.pending.first_mut() {
         if p.ready.is_none() {
@@ -1049,7 +1063,8 @@ pub(crate) fn confirm_swatch_paste(
 
 /// The progress window's Cancel: the files being read for Place aren't placed, and the queued pastes
 /// (waiting for their bitmap, or for a dialog or a drag to end) aren't pasted. Nothing changes in
-/// the documents, so no undo step is recorded. A paste that waits on its own Swatch Conflict or
+/// the documents, so no undo step is recorded. Clipboard observations from canceled reads still
+/// invalidate a failed Copy. A paste that waits on its own Swatch Conflict or
 /// Paste Profile Mismatch question is not queued: that question's answer or Cancel decides it.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     let pending = std::mem::take(&mut app.placing.pending);
@@ -1057,9 +1072,14 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     for mut p in pending {
         p.token.cancel();
         // Later entries may have finished without poll caching their result yet.
-        if let Some(r) = p.ready.take().or_else(|| p.done.try_recv().ok()) {
-            forget_unwritten(app, &r);
-        }
+        let reading = match p.ready.take().map(Ok).unwrap_or_else(|| p.done.try_recv()) {
+            Ok(r) => {
+                forget_unwritten(app, &r);
+                false
+            }
+            Err(TryRecvError::Empty) => p.paste,
+            Err(TryRecvError::Disconnected) => false,
+        };
         if let Some(back) = &p.select_on_failure
             && app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts)
         {
@@ -1070,6 +1090,9 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
         // place there until the question is answered.
         if let Some(chain) = p.chain {
             finish_chain(app, chain);
+        }
+        if reading {
+            app.placing.canceled_pastes.push(p.done);
         }
     }
     json!({ "cancelled": cancelled })
