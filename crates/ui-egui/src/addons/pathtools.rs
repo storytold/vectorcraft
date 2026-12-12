@@ -322,7 +322,10 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
         return vec![Param::new("mode", tl!("Mode"), ParamKind::choice(modes, Some("straight".into())))];
     }
     if tool == trim::ID {
-        return vec![Param::new("join", tl!("Join"), ParamKind::bool(true))];
+        return vec![
+            Param::new("join", tl!("Join"), ParamKind::bool(true)),
+            Param::new("joinEnds", tl!("Join Cut Ends to Ends They Meet"), ParamKind::bool(false)),
+        ];
     }
     if tool == tangent_circle_tool::ID {
         let (lo, hi) = tangent_circle_tool::RADIUS_RANGE;

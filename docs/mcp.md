@@ -19327,8 +19327,9 @@ Tools:
   line has at most 4,096 points; past those limits it draws none. Once finding the crossings takes more than a
   twentieth of the work a release may do, or checking the line against the paths' segments takes more than 1,000,000
   box tests, the drag draws none until the next press. A click or a release still removes what it reaches. The tool
-  has one option, `join` (on by default), which it sends with each run as `join`; the Control bar shows it as Join, and
-  a double-click on the tool opens it in Trim at Crossings Tool Options. It is kept with the preferences. Its cursor is
+  has two options, which it sends with each run: `join` (on by default), shown in the Control bar as Join, and
+  `joinEnds` (off by default), shown as Join Cut Ends to Ends They Meet; a double-click on the tool opens both in Trim
+  at Crossings Tool Options. They are kept with the preferences. Its cursor is
   the Knife's (`Knife`): a knife whose blade's point is the hotspot.
 
 Commands:
@@ -19479,7 +19480,7 @@ Commands:
   one that `addon.pathtools.slideAnchor`, `extend` or `setAnchor` moves go with it, in the same undo step; an Extend Path
   that adds an anchor leaves the old end, and what shares it, where they are. Nothing else in the app changes. It is the
   `together` option of tool `sharedEdge`, off by default. → `{enabled}`.
-- `addon.pathtools.trim {at, tolerance?, join?}`, `{rect, join?}` or `{points, join?}` removes stretches of paths. A stretch runs between two
+- `addon.pathtools.trim {at, tolerance?, join?, joinEnds?}`, `{rect, join?, joinEnds?}` or `{points, join?, joinEnds?}` removes stretches of paths. A stretch runs between two
   neighboring places where the path is crossed, by another path or by itself, or from such a place to an open end.
   `at` ([x, y]) removes the stretch at that point of the nearest path within `tolerance` (0 to 100 pt, default 3; of
   paths equally near, the one on top), and a point where two stretches meet is on the one that starts there. `rect`
@@ -19507,6 +19508,24 @@ Commands:
   reaches times the number of paths that take part is more than 50,000,000, when the paths it trims make more than about
   60,000,000 pairs of segments to compare in all, when the curves are too tangled to find where they cross, or when
   checking `points` against the paths would take more than 60,000,000 comparisons. These rules are VectorCraft's own.
+
+  `joinEnds` (false by default; true, or `{sameLayer?, sameStyle?}`) welds each new end the trim leaves to another open
+  end lying on it (within 0.001 pt), as Join does, the anchor where they meet keeping both handles: to an end that was
+  there before when there is one, that path keeping its look, layer and place, otherwise to another new end, the lower
+  path in paint order keeping its look. The two ends of one subpath close it. `sameLayer` (default true) joins only
+  paths on the same top-level layer, `sameStyle` (default false) only paths with the same appearance, opacity and
+  blending mode. Only editable paths in scope take part, as for the trim. A path that takes in a selected path, or a
+  piece of one (also one selected through the compound path or group it is in), is selected in its place. The joining is part of the trim's undo step. Its work is bounded: the open
+  ends are gathered once per trim by position, and a trim joins at no more than 4,000 places, makes no more than 1,000
+  joins, compares no more than 100,000 pairs of ends (every pair looked at, also two too far apart to join) and looks at no more than 1,000,000 ends (a lookup stops before going
+  past it). Two ends join only when they lie within 0.001 pt of each other, not only of the cut. Only ends a cut made
+  are new, told by their place along the subpath the cut was made in (not by where other subpaths end, nor by
+  where the subpath itself passes again): a subpath the trim leaves whole
+  keeps its ends as they were, and the clipping path of a clip group or a
+  clipped layer (the members of a compound clipping path included) takes no part. Direct-selected anchors and
+  segments on a path a join changes are deselected. Past a limit the trim still applies, every join made is whole
+  and the other new ends stay open where the trim left them; the result then has `joinLimit: true`. With `joinEnds`
+  the result also has `joined`, the number of joins, and `ids` lists the paths left after joining.
   → `{ids, removed}`: the paths left of those trimmed, and the stretches removed.
 - `addon.pathtools.shape.create {center, kind?, width?, height?, rotation?, count?, a?, b?, radius?, sliceStart?,
   sliceEnd?}` draws a parametric shape with the current paint, selected. `kind`: `rectangle`, `ellipse`, `polygon`
