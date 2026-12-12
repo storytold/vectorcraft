@@ -45,7 +45,8 @@ use std::collections::HashMap;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, selected_hidden_at};
-use vectorcraft_doc::{NodeId, OrientedBox};
+use vectorcraft_doc::objects_on_path::is_objects_on_path;
+use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -59,6 +60,25 @@ use crate::rulerguide::GuideEdit;
 use crate::sidewidget::{self, SideDrag};
 use crate::typewidget;
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, Tool, ToolContext, ToolKey, json_ids};
+
+/// Whether a selected container can give way to its members when a member is deselected.
+pub fn opens_for_deselection(n: &Node) -> bool {
+    match n.kind {
+        NodeKind::Group { .. } => {
+            let extras = n.extras();
+            !is_objects_on_path(n)
+                && !crate::builder::is_live_paint(n)
+                && !n.is_compound_shape()
+                && extras.graph.is_none()
+                && extras.dimension.is_none()
+                && extras.flare.is_none()
+                && extras.trace.is_none()
+                && extras.generated.is_none()
+        }
+        NodeKind::Compound { .. } => true,
+        _ => false,
+    }
+}
 
 /// The release of the widget drag `d`: released away from the last press or drag (`away`), it is
 /// dragged there first (`drag`); then it ends (`finish`).
@@ -879,7 +899,8 @@ const ANCHOR_BUDGET: usize = 20_000;
 /// off `budget`.
 fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usize, skip: Option<NodeId>) -> Option<Point> {
     use vectorcraft_doc::NodeKind;
-    let mut best: Option<Point> = None;
+    let mut best: Option<(Point, f64)> = None;
+    let mut nearest_squared = None;
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         if *budget == 0 {
@@ -899,16 +920,23 @@ fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usi
                 for sp in &path.subpaths {
                     for a in sp.anchors.iter().take(*budget) {
                         *budget -= 1;
-                        let d = a.p.distance(p);
-                        if d <= reach && best.is_none_or(|b| d < b.distance(p)) {
-                            best = Some(a.p);
+                        let squared = (a.p - p).hypot2();
+                        if squared.is_nan() || nearest_squared.is_some_and(|nearest| squared >= nearest) {
+                            continue;
+                        }
+                        nearest_squared = Some(squared);
+                        // Only closer squared distances need a square root. Compare the rounded
+                        // distance to preserve the inclusive reach and keep the first anchor on a tie.
+                        let distance = squared.sqrt();
+                        if distance <= reach && best.is_none_or(|(_, previous)| distance < previous) {
+                            best = Some((a.p, distance));
                         }
                     }
                 }
             }
         }
     }
-    best
+    best.map(|(point, _)| point)
 }
 
 /// Where a press at `p` holds the object it hit (`h`) for a move: the nearest point of the path
