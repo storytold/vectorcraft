@@ -18,6 +18,8 @@ pub(crate) struct Composite<'a> {
     /// Clipping path (document space).
     pub clip: Option<(&'a BezPath, FillRule)>,
     pub blend: Blend,
+    /// Whether this group can contain editor marks whose visibility is being probed.
+    pub editor_marks: bool,
     pub opacity: f32,
     /// Opacity mask: the coverage of each pixel (row-major) of the region `bounds` covers
     /// ([`area`]). A masked group is drawn offscreen over that region only.
@@ -32,7 +34,7 @@ pub(crate) struct Composite<'a> {
 
 impl Default for Composite<'_> {
     fn default() -> Self {
-        Self { clip: None, blend: Blend::Normal, opacity: 1.0, mask: None, isolated: false, blends: false, bounds: None }
+        Self { clip: None, editor_marks: false, blend: Blend::Normal, opacity: 1.0, mask: None, isolated: false, blends: false, bounds: None }
     }
 }
 
@@ -59,8 +61,14 @@ impl Renderer {
     /// no layer open around it, else it is drawn isolated), from transparency when it is (so
     /// non-isolated groups inside can copy their backdrop).
     pub(crate) fn group(&mut self, ctx: &mut RenderContext, f: &Frame, mut c: Composite, draw: &mut Content) {
-        let frame = Frame { blending_editor_marks: f.blending_editor_marks || c.blend != Blend::Normal, ..*f };
-        if f.editor_probe.is_some() {
+        let editor_reference = match c.blend {
+            Blend::Normal => f.editor_reference,
+            Blend::Screen | Blend::Lighten | Blend::ColorDodge | Blend::Difference | Blend::Exclusion => 0,
+            Blend::Overlay | Blend::SoftLight | Blend::HardLight => 128,
+            _ => 255,
+        };
+        let frame = Frame { editor_reference, blending_editor_marks: f.blending_editor_marks || c.blend != Blend::Normal, ..*f };
+        if f.editor_probe.is_some() && c.editor_marks {
             c.blend = Blend::Normal;
         }
         let f = &frame;

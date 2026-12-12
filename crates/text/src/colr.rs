@@ -64,9 +64,9 @@ pub(crate) struct Foreground<'a> {
 }
 
 impl<'a> Foreground<'a> {
-    pub(crate) fn from_paint(paint: &'a Paint) -> Self {
+    pub(crate) fn from_paint(paint: &'a Paint, ink_links: bool) -> Self {
         match paint {
-            Paint::Solid { color, swatch, tint } => Self { color: *color, link: swatch.as_deref().map(|name| (name, *tint)) },
+            Paint::Solid { color, swatch, tint } => Self { color: *color, link: swatch.as_deref().filter(|_| ink_links).map(|name| (name, *tint)) },
             _ => Self::from(Color::BLACK),
         }
     }
@@ -483,7 +483,20 @@ fn non_negative_radii(
             // The color at `w`, as a stop at `offset` of the new line.
             let at = |w: f64, offset: f32| {
                 let (color, opacity) = line.sample(w as f32);
-                GradientStop { opacity, ..GradientStop::new(offset, color) }
+                let mut stop = GradientStop { opacity, ..GradientStop::new(offset, color) };
+                if let Some(name) = line.stops.first().and_then(|s| s.swatch.as_ref())
+                    && line.stops.iter().all(|s| s.swatch.as_ref() == Some(name))
+                {
+                    let tints = Gradient {
+                        stops: line.stops.iter().map(|s| GradientStop { color: Color::gray(s.tint), ..s.clone() }).collect(),
+                        ..line.clone()
+                    };
+                    let (tint, _) = tints.sample_with(w as f32, Color::lerp_keep_model);
+                    if let Color::Gray { k } = tint {
+                        stop.set_color(color, Some((name.clone(), k)));
+                    }
+                }
+                stop
             };
             // Stops at the tip stay on the drawn side of its stop, so a sharp change of color there
             // keeps the color on that side.
@@ -789,5 +802,36 @@ impl ColorPainter for Pixels<'_, '_> {
 
     fn pop_layer(&mut self) {
         self.ctx.pop_layer();
+    }
+}
+
+#[cfg(test)]
+mod ink_stop_tests {
+    use super::*;
+
+    #[test]
+    fn clipped_radial_stops_retain_common_ink_and_interpolated_tint() {
+        let stop = |offset, tint, name: &str| {
+            let mut s = GradientStop::new(offset, Color::gray(tint));
+            s.set_color(s.color, Some((name.into(), tint)));
+            s
+        };
+        for (r0, r1) in [(-250.0, 500.0), (500.0, -250.0)] {
+            let stops = vec![stop(0.0, 0.25, "Gold"), stop(1.0, 1.0, "Gold")];
+            let (_, _, _, _, trimmed) = non_negative_radii(Point::ZERO, r0, Point::ZERO, r1, stops, Extend::Pad).unwrap();
+            assert!(trimmed.len() >= 2, "the trimmed gradient retains its endpoints");
+            assert!(trimmed.iter().all(|s| s.swatch.as_deref() == Some("Gold")));
+            let tip = if r1 > r0 { trimmed.first().unwrap() } else { trimmed.last().unwrap() };
+            assert!(tip.tint > 0.25 && tip.tint < 1.0, "the new stop samples the tint between its neighbors");
+        }
+        let stops = vec![stop(0.0, 0.5, "Gold"), stop(1.0, 0.5, "Gold")];
+        let (_, _, _, _, trimmed) = non_negative_radii(Point::ZERO, -250.0, Point::ZERO, 500.0, stops.clone(), Extend::Pad).unwrap();
+        assert!(trimmed.len() >= 2, "the constant gradient retains its endpoints");
+        assert!(trimmed.iter().all(|s| s.swatch.as_deref() == Some("Gold") && (s.tint - 0.5).abs() < 1e-6), "constant ink stays constant");
+        let mut mixed = stops.clone();
+        mixed[1].swatch = Some("Other".into());
+        let (_, _, _, _, trimmed) = non_negative_radii(Point::ZERO, -250.0, Point::ZERO, 500.0, mixed, Extend::Pad).unwrap();
+        assert!(trimmed[0].swatch.is_none(), "different inks cannot synthesize a common link");
+        assert!(non_negative_radii(Point::ZERO, -1.0, Point::ZERO, -1.0, stops, Extend::Pad).is_none(), "no drawable circle");
     }
 }

@@ -278,7 +278,7 @@ impl Renderer {
                 if on && !path.elements().is_empty() {
                     ctx.set_transform(xf);
                     ctx.set_fill_rule(peniko::Fill::NonZero);
-                    ctx.set_paint(SUBSTITUTED);
+                    ctx.set_paint(f.editor_paint(SUBSTITUTED));
                     ctx.fill_path(path);
                 }
             }
@@ -762,7 +762,7 @@ fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom
     if g.colours.is_empty() {
         return None;
     }
-    let original = unseparated_text(f.unseparated?, node.id)?;
+    let NodeKind::Text(original) = &f.unseparated_node(node.id)?.kind else { return None };
     if original.runs.len() != t.runs.len() {
         return None;
     }
@@ -771,29 +771,9 @@ fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom
         run.style.fill.clone_from(&raw.style.fill);
         run.style.stroke.clone_from(&raw.style.stroke);
     }
-    Some(text_geom_snapped(&source, f.text_snap(t)).colours)
-}
-
-/// Resolve the source text's paints before a symbol instance or pattern tile is prepared.
-fn unseparated_text(doc: &crate::Document, id: crate::NodeId) -> Option<&TextObject> {
-    use std::ops::ControlFlow;
-
-    if let Some(NodeKind::Text(text)) = doc.node(id).map(|node| &node.kind) {
-        return Some(text);
+    let mut layout = vectorcraft_text::layout_for_proof(vectorcraft_text::FontDb::global(), &source);
+    if let Some(xf) = f.text_snap(t) {
+        layout.snap_to_pixels(xf);
     }
-    let art = doc.symbols.iter().map(|symbol| &symbol.art).chain(doc.patterns.iter().flat_map(|pattern| &pattern.art));
-    for root in art {
-        let found = root.try_walk(&mut |node| {
-            if node.id == id
-                && let NodeKind::Text(text) = &node.kind
-            {
-                return ControlFlow::Break(&**text);
-            }
-            ControlFlow::Continue(())
-        });
-        if let ControlFlow::Break(text) = found {
-            return Some(text);
-        }
-    }
-    None
+    Some(layout.glyphs.iter().filter(|g| !g.off_path).filter_map(|g| Some((g.run, Arc::new(g.placed_colour(Affine::IDENTITY)?)))).collect())
 }

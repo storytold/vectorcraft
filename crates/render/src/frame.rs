@@ -31,11 +31,11 @@ impl std::hash::Hasher for PtrHasher {
 
 pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
-/// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
-/// stroke's place in it, width bits, tolerance level).
 /// Source node, effect slot, ink plane and whether its editor marks paint neutrally.
 pub(crate) type RasterKey = (usize, usize, Ink, bool);
 
+/// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
+/// stroke's place in it, width bits, tolerance level).
 pub(crate) type StrokeKey = (usize, usize, u64, i32);
 
 /// What the [`StrokeKey`] of the latest outline of an object's stroke is found under once the
@@ -251,11 +251,14 @@ pub(crate) struct Frame<'a> {
     pub(crate) output: Affine,
     /// With Separations Preview, the tables placed images show the visible plates through.
     pub(crate) plates: Option<&'a crate::proof::PlateLut>,
-    /// Editor marks paint white in the ink coverage reference, retaining their opacity.
+    /// Editor marks use blend-neutral coverage samples in the reference.
     pub(crate) neutral_editor_marks: bool,
+    pub(crate) editor_reference: u8,
+    /// Original symbol paints after the current instance overrides and stain.
+    pub(crate) unseparated_art: Option<&'a Node>,
     /// Set when an editor mark draws while tinting a solo plate.
     pub(crate) editor_marks: Option<&'a std::cell::Cell<bool>>,
-    /// Track marks that need a visibility probe because white is not neutral in their group.
+    /// Track marks whose contribution depends on group blending.
     pub(crate) blended_editor_marks: Option<&'a std::cell::Cell<bool>>,
     pub(crate) blending_editor_marks: bool,
     /// Paint complex editor marks white or black in a visibility probe.
@@ -266,14 +269,17 @@ impl Frame<'_> {
     /// A cached raster can carry editor marks without calling their paint routines again.
     pub(crate) fn raster_neutral_marks(&self, node: &Node) -> bool {
         let missing_editor_marks = self.editor_marks.is_some_and(|marks| !marks.get());
-        let missing_blended_marks = self.blending_editor_marks && self.blended_editor_marks.is_some_and(|marks| !marks.get());
+        let missing_blended_marks = self.blended_editor_marks.is_some_and(|marks| !marks.get());
         if !(self.neutral_editor_marks || missing_editor_marks || missing_blended_marks) {
             return false;
         }
         let holds_marks = crate::proof::raster_can_hold_editor_marks(self, node);
         if let Some(marks) = self.editor_marks {
             marks.set(marks.get() || holds_marks);
-            self.track_blended_editor_mark(holds_marks);
+        }
+        if let Some(marks) = self.blended_editor_marks {
+            // A cached subtree can contain its own blend groups.
+            marks.set(marks.get() || holds_marks);
         }
         self.neutral_editor_marks && holds_marks
     }
@@ -286,8 +292,12 @@ impl Frame<'_> {
             self.track_blended_editor_mark(true);
         }
         let probe = self.editor_probe.filter(|_| self.blending_editor_marks && rgba[..3] != [255; 3]);
-        let neutral = if self.neutral_editor_marks { Some(255) } else { probe };
-        self.ink.fixed(neutral.map_or(rgba, |value| [value, value, value, rgba[3]]))
+        let probe = probe.filter(|_| self.editor_reference != 0 || rgba[..3] != [0; 3]);
+        let neutral = if self.neutral_editor_marks { Some(self.editor_reference) } else { probe };
+        // Black is neutral for these blends only where a backdrop exists. Omitting the mark
+        // also avoids inventing ink coverage where the backdrop is transparent.
+        let alpha = if self.neutral_editor_marks && neutral == Some(0) { 0 } else { rgba[3] };
+        self.ink.fixed(neutral.map_or(rgba, |value| [value, value, value, alpha]))
     }
 
     pub(crate) fn track_blended_editor_mark(&self, drawn: bool) {
@@ -297,6 +307,27 @@ impl Frame<'_> {
         {
             marks.set(true);
         }
+    }
+
+    /// Find source paints in the active instance before falling back to shared definitions.
+    pub(crate) fn unseparated_node(&self, id: crate::NodeId) -> Option<&Node> {
+        use std::ops::ControlFlow;
+        fn find(root: &Node, id: crate::NodeId) -> Option<&Node> {
+            match root.try_walk(&mut |node| {
+                if node.id == id { ControlFlow::Break(node) } else { ControlFlow::Continue(()) }
+            }) {
+                ControlFlow::Break(node) => Some(node),
+                ControlFlow::Continue(()) => None,
+            }
+        }
+        if let Some(node) = self.unseparated_art.and_then(|root| find(root, id)) {
+            return Some(node);
+        }
+        let doc = self.unseparated?;
+        if let Some(node) = doc.node(id) {
+            return Some(node);
+        }
+        doc.symbols.iter().map(|s| &*s.art).chain(doc.patterns.iter().flat_map(|p| p.art.iter().map(|a| &**a))).find_map(|root| find(root, id))
     }
 
     /// Hash the hidden objects once for the options a frame draws with.

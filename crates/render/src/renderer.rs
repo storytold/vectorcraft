@@ -271,6 +271,8 @@ impl Renderer {
         let frame = Frame {
             mt: threads > 0,
             neutral_editor_marks: false,
+            editor_reference: 255,
+            unseparated_art: None,
             editor_marks: (!inks && proof::colored_plate(opts).is_some()).then_some(&editor_marks),
             blended_editor_marks: (!inks && proof::colored_plate(opts).is_some()).then_some(&blended_editor_marks),
             editor_probe: None,
@@ -359,8 +361,8 @@ impl Renderer {
         let bytes = pixels.bytes_mut();
         if !inks && !bytes.is_empty() {
             let reference = editor_marks.get().then(|| {
-                // White editor marks occlude ink without adding coverage. The display
-                // pixels retain the original paint, alpha, and stacking order.
+                // Blend-neutral editor marks measure ink coverage. The display pixels
+                // retain the original paint, alpha, and stacking order.
                 let stats = self.stats;
                 let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = initial_budgets;
@@ -720,6 +722,8 @@ impl Renderer {
             exact_pans: true,
             patch: None,
             neutral_editor_marks: false,
+            editor_reference: 255,
+            unseparated_art: None,
             editor_marks: None,
             unseparated: None,
             blended_editor_marks: None,

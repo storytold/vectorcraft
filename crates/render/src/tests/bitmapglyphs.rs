@@ -94,6 +94,8 @@ fn rasters_of_type_follow_image_smoothing() {
             exact_pans: true,
             patch: None,
             neutral_editor_marks: false,
+            editor_reference: 255,
+            unseparated_art: None,
             editor_marks: None,
             unseparated: None,
             blended_editor_marks: None,

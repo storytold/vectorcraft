@@ -1648,38 +1648,6 @@ fn remote_call_reports_nothing_sent_when_reconnect_is_refused() {
 }
 
 #[test]
-fn render_preview_can_show_a_solo_plate_without_changing_the_default_image() {
-    use vectorcraft_render::proof;
-    struct RestoreProof(proof::ProofView);
-    impl Drop for RestoreProof {
-        fn drop(&mut self) {
-            proof::set_view(self.0.clone());
-        }
-    }
-    let _restore = RestoreProof(proof::view());
-    let mut h = Headless::new();
-    let mut run = |command, params| h.call("engine.execute", json!({"command": command, "params": params})).unwrap();
-    run("file.new", json!({"width": 40, "height": 40, "colorMode": "CMYK"}));
-    let shape = run("shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40}));
-    run("paint.setFill", json!({"ids": [shape["id"]], "color": "cmyk 100 0 0 0"}));
-    run("view.separationsPreview", json!({"on": true, "only": "Cyan", "colorSinglePlate": false}));
-    let image = |h: &mut Headless, opts| {
-        let raw = h.call("ui.render", opts).unwrap();
-        let decoded = craft_image_codecs::decode(&vectorcraft_format::base64_decode(raw["pngBase64"].as_str().unwrap()).unwrap()).unwrap();
-        image::RgbaImage::from_raw(decoded.width(), decoded.height(), decoded.to_rgba8()).unwrap()
-    };
-    let default = image(&mut h, json!({}));
-    let gray = image(&mut h, json!({"proofView": true}));
-    let [r, g, b, _] = gray.get_pixel(20, 20).0;
-    assert!(r < 20 && r == g && g == b);
-    h.call("engine.execute", json!({"command": "view.separationsPreview", "params": {"colorSinglePlate": true}})).unwrap();
-    let colored = image(&mut h, json!({"proofView": true}));
-    let [r, g, b, _] = colored.get_pixel(20, 20).0;
-    assert!(r < g && r < b, "Cyan shows in its own color");
-    assert_eq!(image(&mut h, json!({})), default);
-}
-
-#[test]
 fn headless_backend_methods() {
     let mut h = Headless::new();
     assert!(h.call("document.inspect", json!({})).is_err(), "no document yet");

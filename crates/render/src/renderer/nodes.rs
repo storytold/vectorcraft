@@ -406,6 +406,7 @@ impl Renderer {
             symbols: symbols.as_ref().unwrap_or(f.symbols),
             opts: opts.as_ref().unwrap_or(f.opts),
             unseparated: None,
+            unseparated_art: None,
             neutral_editor_marks: false,
             editor_marks: None,
             blended_editor_marks: None,
@@ -604,7 +605,15 @@ impl Renderer {
         if !outline && (opacity < 1.0 || n.blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
             let blends = self.blends_through(n);
             let bounds = if blends { self.node_bounds(f.symbols, n) } else { None };
-            let comp = Composite { blend: n.blend, opacity, isolated: n.isolate, blends, bounds, ..Default::default() };
+            let comp = Composite {
+                blend: n.blend,
+                editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, n),
+                opacity,
+                isolated: n.isolate,
+                blends,
+                bounds,
+                ..Default::default()
+            };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_content(c, fr, n, knockout));
         } else {
             self.draw_content(ctx, f, n, knockout);
@@ -695,10 +704,6 @@ impl Renderer {
                     let ([r, g, b], dots) = f.opts.guide;
                     let mut screen = BezPath::clone(&bp);
                     screen.apply_affine(f.view);
-                    let margin = self.hairline;
-                    if !rects_overlap(screen.bounding_box().inflate(margin, margin), Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64)) {
-                        return;
-                    }
                     // The rasterizer makes every dash of the whole path before clipping: a guide
                     // running far off screen (from a file) asked for millions of them. Past
                     // [`MAX_GUIDE_DASHES`] (by its control polygon, which is at least as long) it
@@ -746,7 +751,12 @@ impl Renderer {
                     };
                     self.symbol_nodes = used;
                     if let Some((art, kept)) = placed {
-                        self.draw_placed_art(ctx, f, &art, kept);
+                        let original = f
+                            .unseparated
+                            .and_then(|doc| doc.symbols.iter().find(|s| s.name == *symbol))
+                            .map(|sym| vectorcraft_doc::symbol_overrides::instance_art(&sym.art, f.unseparated_node(n.id).unwrap_or(n)));
+                        let frame = Frame { unseparated_art: original.as_ref(), ..*f };
+                        self.draw_placed_art(ctx, &frame, &art, kept);
                     }
                 }
             }

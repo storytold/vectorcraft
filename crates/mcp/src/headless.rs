@@ -343,7 +343,6 @@ impl Headless {
         let idx = opt(p, "artboard", |v| v.as_u64().and_then(|i| usize::try_from(i).ok()), "a whole number of 0 or more")?.unwrap_or(0);
         let scale = opt(p, "scale", Value::as_f64, "a number")?.unwrap_or(1.0).clamp(0.01, 16.0);
         let trace_views = opt_bool(p, "traceViews")? == Some(true);
-        let proof_view = opt_bool(p, "proofView")? == Some(true);
         let data = opt_bool(p, "data")? == Some(true);
         let st = self.session.active().ok_or("no document")?;
         let doc = st.doc.clone();
@@ -353,9 +352,6 @@ impl Headless {
         // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
         let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
         opts.trace_views = trace_views;
-        if proof_view {
-            vectorcraft_render::proof::apply_active_view(&mut opts);
-        }
         let img = self.renderer.render_region_with(&doc, r, scale, &opts);
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;

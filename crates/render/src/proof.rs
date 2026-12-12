@@ -9,7 +9,7 @@
 //! * **Separations Preview** recolours the *document* before rendering: each paint colour is split
 //!   into process inks (colour-managed), or a spot ink at the colour's tint when it's linked to a
 //!   spot swatch (solid colours and gradient stops alike), with the process plates a gradient stop
-//!   prints beside its spot ink ([`vectorcraft_color::GradientStop::plates`]). With one plate visible the plate
+//!   prints beside its spot ink ([`vectorcraft_color::GradientStop::plates`]). With one plate visible, it
 //!   composites as grayscale ink coverage (black = 100%), then can tint the finished image in
 //!   the ink's color. With several plates, the visible inks are
 //!   composited through the proof profile, spots multiplied on top. Colours linked to the
@@ -79,22 +79,45 @@ pub(crate) fn colored_plate(opts: &RenderOptions) -> Option<&str> {
 
 /// Whether an effect raster can reuse editing marks without painting them in the current frame.
 pub(crate) fn raster_can_hold_editor_marks(f: &crate::frame::Frame, node: &Node) -> bool {
-    fn holds(f: &crate::frame::Frame, node: &Node, symbols: &mut std::collections::HashSet<String>) -> bool {
+    // None is a definition being visited. A cycle can draw a placeholder; completed results
+    // are reused so shared symbol and pattern graphs are scanned only once.
+    type Definitions = HashMap<String, Option<bool>>;
+    fn definition(key: String, seen: &mut Definitions, scan: impl FnOnce(&mut Definitions) -> bool) -> bool {
+        if let Some(marks) = seen.get(&key) {
+            return marks.unwrap_or(true);
+        }
+        seen.insert(key.clone(), None);
+        let marks = scan(seen);
+        seen.insert(key, Some(marks));
+        marks
+    }
+    fn symbol(f: &crate::frame::Frame, name: &str, seen: &mut Definitions) -> bool {
+        definition(format!("symbol:{name}"), seen, |seen| f.symbols.symbol(name).is_some_and(|s| holds(f, &s.art, seen)))
+    }
+    fn paint(f: &crate::frame::Frame, paint: &Paint, seen: &mut Definitions) -> bool {
+        let Paint::Pattern { pattern, .. } = paint else { return false };
+        definition(format!("pattern:{pattern}"), seen, |seen| f.doc.pattern(pattern).is_none_or(|p| p.art.iter().any(|art| holds(f, art, seen))))
+    }
+    fn holds(f: &crate::frame::Frame, node: &Node, seen: &mut Definitions) -> bool {
         if crate::node_checks::left_out(f.opts, f.doc, node) {
             return false;
         }
-        match &node.kind {
+        let own = match &node.kind {
             NodeKind::Path { guide: true, .. } => f.opts.guide.0 != [255; 3],
             NodeKind::Layer { preview: false, template: false, .. } if f.opts.dim_templates && !f.opts.skip_templates => true,
             NodeKind::Image(_) if f.opts.mark_undecoded_images || f.opts.kept_images_only => true,
             NodeKind::PlacedDocument(_) => true,
-            NodeKind::SymbolInstance { symbol, .. } if symbols.insert(symbol.clone()) => {
-                f.symbols.symbol(symbol).is_some_and(|s| holds(f, &s.art, symbols))
-            }
-            _ => f.opts.trace_views && node.extras().trace.is_some() || node.drawn_children().any(|child| holds(f, child, symbols)),
-        }
+            NodeKind::Text(_) if f.opts.highlight_substitutions => true,
+            NodeKind::SymbolInstance { symbol: name, .. } => symbol(f, name, seen),
+            _ => f.opts.trace_views && node.extras().trace.is_some() || node.drawn_children().any(|child| holds(f, child, seen)),
+        };
+        own || node.appearance.items.iter().filter(|i| i.visible()).any(|i| paint(f, i.paint(), seen))
+            || matches!(&node.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
+                paint(f, &r.style.fill, seen) || paint(f, &r.style.stroke, seen)
+                    || r.inline.as_ref().is_some_and(|inline| symbol(f, &inline.symbol, seen))
+            }))
     }
-    f.opts.outline || holds(f, node, &mut std::collections::HashSet::new())
+    f.opts.outline || holds(f, node, &mut HashMap::new())
 }
 
 /// Whether Proof Colors sends the colors' own numbers to the device it simulates (Preserve CMYK
@@ -708,8 +731,13 @@ fn tint_plate(pixels: &mut [u8], rgb: [f32; 3], reference: Option<&[u8]>, visibi
     let reference = reference.filter(|reference| reference.len() == pixels.len()).map(|reference| reference.as_chunks::<4>().0);
     let visibility = visibility.filter(|[dark, light]| dark.len() == pixels.len() && light.len() == pixels.len());
     for (at, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        // A saturated editing highlight carries its chroma on top of neutral ink. Its brightest
-        // channel still gives the neutral ink coverage, attenuated by the highlight's opacity.
+        // Separated artwork is neutral. Chroma belongs to an editor mark already composited
+        // with the artwork, including at type edges, and keeps that displayed color.
+        if px[0] != px[1] || px[1] != px[2] {
+            continue;
+        }
+        // The reference carries ink coverage without editor paint. Visibility attenuates
+        // tint where a blended mark survives later artwork.
         let [r, g, b, alpha] = reference.map_or(*px, |sample| sample[at]);
         let preserved = visibility.map_or(0, |[dark, light]| {
             let offset = at * 4;

@@ -683,12 +683,20 @@ impl Renderer {
         // color and style, template layers, and sublayers drawn as their Layer Options show them.
         let o = f.opts;
         (o.hide_guides, o.guide, o.hide_templates, o.skip_templates, o.dim_templates).hash(&mut h);
-        o.proof.as_ref().and_then(|proof| Some((proof.separations.as_ref()?, &proof.target, proof.intent, proof.simulate_paper))).hash(&mut h);
+        o.proof
+            .as_ref()
+            .and_then(|proof| Some((proof.separations.as_ref()?, &proof.target, proof.intent, proof.simulate_paper, proof.simulate_black)))
+            .hash(&mut h);
         if hashed.images || hashed.placed_documents || hashed.shows_definitions() {
             f.plates.map(|plates| plates.generation).hash(&mut h);
         }
-        if let Some(probe) = f.editor_probe {
-            (probe, f.blending_editor_marks).hash(&mut h);
+        // Reference passes share ordinary artwork rasters with the display pass. Only a
+        // subtree carrying editor marks can change with the reference or visibility sample.
+        if (f.neutral_editor_marks || f.editor_probe.is_some()) && crate::proof::raster_can_hold_editor_marks(f, n) {
+            f.editor_reference.hash(&mut h);
+            if let Some(probe) = f.editor_probe {
+                (probe, f.blending_editor_marks).hash(&mut h);
+            }
         }
         // Cached effects can include dashed strokes drawn as solid lines.
         f.opts.solid_dashes.hash(&mut h);

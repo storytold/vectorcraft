@@ -4989,7 +4989,7 @@ fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
     let view = Affine::translate((320.0, 200.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
     let mut r = Renderer::new();
     r.render(&d, 640, 400, view, &opts);
-    let e = r.pixel_fx.iter_mut().find(|((_, _, ink), _)| *ink == Ink::K).unwrap().1;
+    let e = r.pixel_fx.iter_mut().find(|((_, _, ink, _), _)| *ink == Ink::K).unwrap().1;
     let (crop, copy, rel) = e.shown.take().unwrap();
     e.image = copy;
     e.k = 1.0;
@@ -5007,4 +5007,26 @@ fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
     let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0).to_rgba8(1.0);
     assert!(got.pixel(300, 190).iter().zip(cyan).all(|(a, b)| a.abs_diff(b) <= 1), "the fitting symbol draws on every pass");
     assert!(got.pixel(500, 190)[0] > 0, "native image black stays profile-colored");
+}
+
+#[test]
+fn separation_shadow_cache_follows_black_simulation() {
+    let doc =
+        doc_with(Rect::new(15.0, 15.0, 50.0, 50.0), Color::WHITE, vec![("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0, "opacity": 100}))]);
+    let proof = crate::proof::ProofSetup {
+        separations: Some(vec!["Cyan".into(), "Black".into()]),
+        target: crate::proof::ProofTarget::Cmyk(vectorcraft_color::cms::GENERIC_CMYK.into()),
+        ..Default::default()
+    };
+    let plain = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+    let mut simulated = plain.clone();
+    simulated.interacting = true;
+    simulated.proof.as_mut().unwrap().simulate_black = true;
+    let mut renderer = Renderer::new();
+    let before = renderer.render(&doc, 80, 70, Affine::IDENTITY, &plain);
+    let fresh = Renderer::new().render(&doc, 80, 70, Affine::IDENTITY, &simulated);
+    assert!(lum(fresh.pixel(55, 30)) > lum(before.pixel(55, 30)), "press black simulation lightens the shadow");
+    let cached = renderer.render(&doc, 80, 70, Affine::IDENTITY, &simulated);
+    assert_eq!(cached.pixels, fresh.pixels, "interaction invalidates a shadow made for another black simulation");
+    assert_eq!(renderer.render(&doc, 80, 70, Affine::IDENTITY, &plain).pixels, before.pixels, "turning simulation off restores the original shadow");
 }

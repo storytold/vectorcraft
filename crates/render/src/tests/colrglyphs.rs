@@ -150,3 +150,37 @@ fn outlined_colour_glyphs_stay_under_their_runs_fill() {
     let kinds: Vec<bool> = outlined.children().unwrap().iter().map(|c| matches!(c.kind, NodeKind::Group { .. })).collect();
     assert_eq!(kinds, [true, false], "the colour glyph's group, then the run's path");
 }
+
+#[test]
+fn solo_plate_color_glyphs_keep_dynamic_instance_paints() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    for overridden in [false, true] {
+        let mut doc = Document::new(160.0, 160.0);
+        let color = Color::cmyk(0.0, 0.6, 1.0, 0.0);
+        doc.swatches.push(vectorcraft_color::Swatch { name: "Gold".into(), paint: Paint::solid(color), global: true, spot: true });
+        let foreground = Paint::Solid { color, swatch: Some("Gold".into()), tint: 1.0 };
+        let style = CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: foreground, ..Default::default() };
+        let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Glyph".into(), art: Arc::new(text), dynamic: true });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Glyph".into(), xf: Affine::IDENTITY });
+        if overridden {
+            instance
+                .extras_mut()
+                .symbol_overrides
+                .push(SymbolOverride { fill: Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), ..Default::default() });
+        }
+        doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+        let mut renderer = Renderer::new();
+        for plate in ["Gold", "Cyan", "Gold"] {
+            let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+            let opts = RenderOptions { proof: Some(proof), color_single_plate: true, background: Some([255; 4]), ..Default::default() };
+            let image = renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts);
+            // This font's palette layer is red. Only the foreground layer carries Cyan or Gold.
+            let marked = ink(&image, |p| p[..3].iter().any(|c| *c < 220)).is_some();
+            assert_eq!(marked, if overridden { plate == "Cyan" } else { plate == "Gold" }, "override {overridden}, plate {plate}");
+        }
+    }
+}

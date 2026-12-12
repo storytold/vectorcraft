@@ -816,6 +816,7 @@ impl Renderer {
             output: f.output * m,
             plates: child_plates.as_deref().or(f.plates),
             unseparated: source.as_deref(),
+            unseparated_art: None,
             ..*f
         };
         let _inside = Inside::enter();

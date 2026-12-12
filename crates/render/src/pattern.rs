@@ -36,8 +36,8 @@ const MAX_TILE_PX: f64 = 2048.0;
 
 /// What a tile is kept under: the pattern's name, the bits of its raster scale
 /// ([`raster_scale`]), ink plane, and the undecoded-image mark, image smoothing and Low-quality 3D
-/// ([`RenderOptions::three_d_draft`]) settings.
-type TileKey = (String, u64, Ink, (bool, bool, bool), Option<u64>, bool, Option<(u8, bool)>);
+/// ([`RenderOptions::three_d_draft`]) settings, plate tables, neutral mark reference and visibility probe.
+type TileKey = (String, u64, Ink, (bool, bool, bool), Option<u64>, (bool, u8), Option<(u8, bool)>);
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
@@ -258,6 +258,7 @@ fn rasterize(r: &mut Renderer, f: &Frame, def: &PatternDef, region: Rect, size: 
         plates: f.plates,
         unseparated: f.unseparated,
         neutral_marks: f.neutral_editor_marks,
+        editor_reference: f.editor_reference,
         editor_probe: f.editor_probe,
         blending_editor_marks: f.blending_editor_marks,
         editor_marks: f.plates.and_then(crate::proof::PlateLut::separation_proof).map(|_| &marks),
@@ -272,6 +273,7 @@ struct TileDraw<'a> {
     plates: Option<&'a crate::proof::PlateLut>,
     unseparated: Option<&'a Document>,
     neutral_marks: bool,
+    editor_reference: u8,
     editor_probe: Option<u8>,
     blending_editor_marks: bool,
     editor_marks: Option<&'a std::cell::Cell<bool>>,
@@ -323,6 +325,8 @@ fn rasterize_as<T>(
             exact_pans,
             patch: None,
             neutral_editor_marks: tile.neutral_marks,
+            editor_reference: tile.editor_reference,
+            unseparated_art: None,
             editor_marks: tile.editor_marks,
             unseparated: tile.unseparated,
             blended_editor_marks: None,
@@ -385,7 +389,7 @@ fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
 /// frame `f` paints it.
 pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine, f: &Frame) -> bool {
     let (doc, ink) = (f.doc, f.ink);
-    let missing = || ink.fixed([128, 128, 128, 255]);
+    let missing = || f.editor_paint([128, 128, 128, 255]);
     let Some(def) = doc.pattern(name) else {
         ctx.set_paint(missing());
         return true;
@@ -406,7 +410,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             ink,
             (f.opts.mark_undecoded_images, f.opts.smooth_images, draft),
             plate_generation,
-            f.neutral_editor_marks,
+            (f.neutral_editor_marks, f.editor_reference),
             f.editor_probe.map(|value| (value, f.blending_editor_marks)),
         )
     };
@@ -433,7 +437,10 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let still = lookup(&key_for(false));
     let hit = if f.opts.three_d_draft && still.as_ref().is_none_or(|h| h.5) { lookup(&key_for(true)) } else { still.clone() };
     let keep_marks = |editor_marks| {
-        f.track_blended_editor_mark(editor_marks);
+        // The tile can contain blend groups of its own, even in a Normal outer frame.
+        if editor_marks && let Some(marks) = f.blended_editor_marks {
+            marks.set(true);
+        }
         if editor_marks && let Some(marks) = f.editor_marks {
             marks.set(true);
         }
