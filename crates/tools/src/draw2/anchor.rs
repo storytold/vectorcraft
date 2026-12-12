@@ -260,30 +260,50 @@ impl AnchorTool {
         }
     }
 
-    /// The cut a click at `p` makes. The paths are tried selected first, then the rest top-most
-    /// first, in passes, and the first cut that can be made wins, so an anchor that cannot be cut
-    /// (an open path's end) passes the click on to the next path (#11788). When no path can be
-    /// cut, the first path hit is kept, and `path.split` reports why it cannot be cut there.
+    /// The cut a click at `p` makes. Selected paths are ordered by selection, the rest top-most
+    /// first. The first cuttable cut wins; an open path's end anchor is passed over (#11788).
+    /// If nothing is cuttable, keep the first hit, preferring an anchor over a segment of the
+    /// same path, so `path.split` reports why it cannot be cut there.
     ///
-    /// While snapping, the first pass takes each path's anchor or segment exactly at `p`, so a
-    /// selected path's segment there comes before another path's anchor at the same point; a
-    /// hit in that pass, even one that cannot be cut, stops the search before the full pick
-    /// radius is tried. Without snapping, an anchor of any path within the anchor radius comes
-    /// before the segments.
+    /// While snapping, the exact pass tries each selected path's cuttable anchor, else its
+    /// cuttable segment, then all unselected paths' cuttable anchors, then their cuttable
+    /// segments. Any exact hit stops the search before the wider pick radius pass, which tries
+    /// each path's anchor then segment. Without snapping, all paths' anchors within `point_tol`
+    /// come first, then each path's anchor within `point_tol` and segment within `pick_tol`.
     fn scissors_cut(cx: &ToolContext, p: Point) -> Option<ScissorsCut> {
         let point = cx.point_tol();
         let tol = cx.pick_tol();
         // A path snap must not be pulled to a nearby anchor by the larger pick radius.
         // Shared anchor targets and the path's anchors use the same stored coordinates.
         let snapping = cx.smart_guides || cx.snap_to_point || cx.snaps_to_pixel(PixelOp::Drawing) || cx.snap_to_grid;
-        // Each pass: (anchor radius, segment radius, whether a hit that cannot be cut ends the
-        // search). While snapping, a path actually at the snapped point comes before a nearby
-        // selected path; the small tolerance covers curve-meeting roundoff. Pixel, grid and
-        // alignment points can lie off all paths; only when no path is there does the full pick
-        // radius apply.
-        let passes: &[(f64, Option<f64>, bool)] =
-            if snapping { &[(0.0, Some(tol.min(1e-6)), true), (0.0, Some(tol), true)] } else { &[(point, None, false), (point, Some(tol), true)] };
         let paths = super::candidate_paths(cx);
+        if snapping {
+            let selection: std::collections::HashSet<NodeId> = cx.selection.objects.iter().copied().collect();
+            let selected = paths.iter().take_while(|id| selection.contains(id)).count();
+            let mut first = None;
+            let mut segment = None;
+            for (index, &id) in paths.iter().enumerate() {
+                // After saving a cuttable unselected segment, only an exact anchor can win.
+                let segment_tol = segment.is_none().then_some(tol.min(1e-6));
+                let Some(cut) = Self::scissors_path_cut(cx, id, p, 0.0, segment_tol) else { continue };
+                if cut.point(cx).is_some() {
+                    if index < selected || matches!(cut, ScissorsCut::Anchor { .. }) {
+                        return Some(cut);
+                    }
+                    // An unselected segment waits for every unselected cuttable anchor.
+                    segment = segment.or(Some(cut));
+                }
+                first = first.or(Some(cut));
+            }
+            if let Some(cut) = segment.or(first) {
+                return Some(cut);
+            }
+        }
+        // Each pass: (anchor radius, segment radius, whether a hit that cannot be cut ends the
+        // search). Pixel, grid and alignment points can lie off all paths; only when the exact
+        // pass hits nothing does snapping use the full pick radius.
+        let passes: &[(f64, Option<f64>, bool)] =
+            if snapping { &[(0.0, Some(tol), true)] } else { &[(point, None, false), (point, Some(tol), true)] };
         let mut first = None;
         for &(anchor_tol, segment_tol, final_hit) in passes {
             for &id in &paths {

@@ -270,6 +270,40 @@ fn scissors_cuts_the_path_under_another_paths_anchor() {
     }
 }
 
+/// With nothing selected, a cuttable anchor wins over a segment of a higher path at the same point.
+#[test]
+fn scissors_cuts_an_unselected_anchor_under_another_paths_segment() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width":800,"height":600})).unwrap();
+    let v = NodeId(session.execute("path.create", &json!({"d": "M130 250 L150 300 L170 250"})).unwrap()["id"].as_u64().unwrap());
+    let line = NodeId(session.execute("shape.line", &json!({"x1":100,"y1":300,"x2":200,"y2":300})).unwrap()["id"].as_u64().unwrap());
+    session.execute("select.set", &json!({"ids": []})).unwrap();
+    let view = ViewInfo::default();
+    session.select_tool("scissors", view).unwrap();
+    let line_before = path(&session, line);
+    let undo_before = session.doc().unwrap().history.undo.len();
+    let junction = Point::new(150.0, 300.0);
+
+    session.pointer(&PointerEvent::new(PointerKind::Move, junction.x, junction.y), view).unwrap();
+    let markers = review_8655_session_markers(&session.overlays(view));
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        session.pointer(&PointerEvent::new(kind, junction.x, junction.y), view).unwrap();
+    }
+
+    assert_eq!(path(&session, line), line_before, "the higher line is unchanged");
+    let left = path(&session, v);
+    assert_eq!(left.subpaths[0].anchors.len(), 2);
+    assert!(left.subpaths[0].anchors.last().unwrap().p.distance(junction) < 1e-6, "the V ends at its middle anchor");
+    let right_id = session.doc().unwrap().selection.objects[0];
+    assert!(right_id != v && right_id != line, "the cut makes a new piece");
+    let right = path(&session, right_id);
+    assert_eq!(right.subpaths[0].anchors.len(), 2);
+    assert!(right.subpaths[0].anchors[0].p.distance(junction) < 1e-6, "the new piece starts at the middle anchor");
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo_before + 1);
+    assert_eq!(markers.len(), 1, "the hover marks the cut");
+    assert!(markers[0].distance(junction) < 1e-6);
+}
+
 /// Without snapping, a click on the open end of a vertical line lying on a selected horizontal
 /// line cuts the horizontal line, while a click on the middle anchor of a V there still cuts the
 /// V: an anchor that can be cut comes before the segments.
