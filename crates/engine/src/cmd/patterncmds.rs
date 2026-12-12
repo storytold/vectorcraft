@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_geom::{Point, Rect};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
@@ -286,6 +287,84 @@ fn next_pattern_name(d: &Document) -> String {
 pub(crate) fn add_pattern(d: &mut Document, def: PatternDef) {
     d.swatches.push(vectorcraft_color::Swatch { name: def.name.clone(), paint: pattern_paint(&def.name), global: false, spot: false });
     d.patterns.push(def);
+}
+
+/// The options of a pattern that a caller gives with its art (`document.patch`), as the document
+/// has them: each one not given stays as it is.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PatternOptions {
+    tile_type: Option<TileType>,
+    overlap: Option<OverlapOptions>,
+    h_spacing: Option<f64>,
+    v_spacing: Option<f64>,
+    size_tile_to_art: Option<bool>,
+}
+
+/// The sides of an overlap a caller gives: each one not given stays as it is.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OverlapOptions {
+    right_in_front: Option<bool>,
+    bottom_in_front: Option<bool>,
+}
+
+/// Pattern `name` with `art`, `tile` and `options`, for callers that keep their own copy of the
+/// patterns (`document.patch`): a new one with its swatch, the tile the art's bounds unless given;
+/// an existing one with what's given replaced, its other options kept. A tile given is the
+/// caller's, so Size Tile to Art turns off; without one, a tile sized to the art refits.
+pub(crate) fn set_pattern(
+    d: &mut Document,
+    name: &str,
+    tile: Option<Rect>,
+    art: Option<&[Node]>,
+    options: &PatternOptions,
+) -> std::result::Result<(), String> {
+    if d.pattern_edit.as_ref().is_some_and(|e| e.pattern == name) {
+        return Err(format!("pattern `{name}` is being edited"));
+    }
+    if [options.h_spacing, options.v_spacing].into_iter().flatten().any(|v| !v.is_finite()) {
+        return Err("spacings must be finite".into());
+    }
+    let art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().map(|n| Arc::new(d.reid(n))).collect());
+    let set = |def: &mut PatternDef| {
+        def.tile_type = options.tile_type.unwrap_or(def.tile_type);
+        if let Some(overlap) = &options.overlap {
+            def.overlap.right_in_front = overlap.right_in_front.unwrap_or(def.overlap.right_in_front);
+            def.overlap.bottom_in_front = overlap.bottom_in_front.unwrap_or(def.overlap.bottom_in_front);
+        }
+        def.h_spacing = options.h_spacing.unwrap_or(def.h_spacing);
+        def.v_spacing = options.v_spacing.unwrap_or(def.v_spacing);
+        def.size_tile_to_art = options.size_tile_to_art.unwrap_or(def.size_tile_to_art);
+        match tile {
+            Some(tile) => {
+                def.tile = tile;
+                def.size_tile_to_art = false;
+            }
+            None if def.size_tile_to_art => def.fit_tile_to_art(),
+            None => {}
+        }
+    };
+    match d.pattern_mut(name) {
+        Some(def) => {
+            if let Some(art) = art {
+                def.art = art;
+            }
+            set(def);
+        }
+        None => {
+            if name.trim().is_empty() {
+                return Err("a pattern needs a name".into());
+            }
+            if d.swatch_name_taken(name) {
+                return Err(format!("a swatch is named `{name}` already"));
+            }
+            let mut def = PatternDef::new(name, art.ok_or_else(|| format!("new pattern `{name}` needs its art"))?);
+            set(&mut def);
+            add_pattern(d, def);
+        }
+    }
+    Ok(())
 }
 
 /// Fresh-id deep copies of `nodes`.

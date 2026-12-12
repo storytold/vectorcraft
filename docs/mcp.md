@@ -579,6 +579,16 @@ the document stores and `opacityPct` the 0–100 % that `object.setProps`, `tran
 `draw_shape` take (so an agent passes `opacityPct` back, never `opacity`); and `blend` when it isn't Normal, as
 the label `object.setProps {blend}` takes (`"Multiply"`, `"Color Burn"`).
 
+A client that keeps its own copy of the document writes its changes back with `run_command document.patch`, as one
+undo step: `remove`, `replace`, `insert` and `order` take objects as `document.node {id}` returns them, `threads`
+links type frames, and `patterns`, `symbols` and `images` add or replace what the objects use. `keep` names what
+changed in the document since the client read it, which the patch leaves out and reports as `skipped`. The reply's
+`step` names the undo step the patch recorded; `extend` with it adds the next patch to that step while it is still the
+newest one, and after another edit or an Undo the patch records its own. Locked art (a locked layer, group or object
+with all it holds) stays as it was but for its Lock and Show flags: a patch that changes it, moves it out of its
+layer or group, removes it, puts anything in it or relinks a thread through it is refused, unless it says `editLocked: true`, as a script engine does that acts for the user. A patch that fails changes nothing, and one sent during an
+interaction (a drag) applies beneath it.
+
 On a large document, drill instead of dumping: `inspect_document {depth: 0}` (or `run_command document.inspect
 {depth?, childLimit?}`, same rules) is the skeleton (artboards with top layers and counts), `run_command
 document.find {name?, kind?, text?, within?, intersects?, minArea?, …, select?, limit?}` locates nodes across the

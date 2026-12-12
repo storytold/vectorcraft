@@ -12,6 +12,7 @@ use super::{
 
 mod documents;
 mod edit;
+pub(crate) use edit::settle;
 mod execute;
 mod undo;
 

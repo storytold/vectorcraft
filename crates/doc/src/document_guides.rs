@@ -2,7 +2,7 @@ use super::document_ext::free_id;
 use super::guides::Guide;
 use super::limits::MAX_NEXT_ID;
 use super::node::{held_guides, map_held, strip_held};
-use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, SymbolBoxes, Vec2, artboard_holds};
+use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, Symbol, SymbolBoxes, Vec2, artboard_holds};
 use std::collections::{BTreeMap, HashSet};
 
 /// What a transform makes of a ruler guide ([`Document::transformed_guide`]).
@@ -668,6 +668,18 @@ impl Document {
 
     pub fn pattern_mut(&mut self, name: &str) -> Option<&mut PatternDef> {
         self.patterns.iter_mut().find(|p| p.name == name)
+    }
+    pub fn symbol(&self, name: &str) -> Option<&Symbol> {
+        self.symbols.iter().find(|s| s.name == name)
+    }
+    /// The names of the patterns this document and `before` don't have alike: added, removed or
+    /// changed.
+    pub fn changed_patterns(&self, before: &Document) -> std::collections::BTreeSet<String> {
+        before.patterns.iter().chain(&self.patterns).map(|p| &p.name).filter(|name| before.pattern(name) != self.pattern(name)).cloned().collect()
+    }
+    /// The names of the symbols this document and `before` don't have alike.
+    pub fn changed_symbols(&self, before: &Document) -> std::collections::BTreeSet<String> {
+        before.symbols.iter().chain(&self.symbols).map(|s| &s.name).filter(|name| before.symbol(name) != self.symbol(name)).cloned().collect()
     }
 
     /// The [`Self::unknown`] key that holds each symbol set's Symbol Set Density, `{set id: density}`.
