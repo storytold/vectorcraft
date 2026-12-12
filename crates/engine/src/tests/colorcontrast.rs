@@ -226,7 +226,13 @@ fn a_translucent_group_draws_the_art_behind_the_object_once() {
 /// The pixel the canvas draws at (100, 100), and its contrast against the answer's `against`.
 fn canvas_ratio(s: &Session, r: &Value) -> ([u8; 4], f64) {
     let doc = &s.doc().unwrap().doc;
-    let img = vectorcraft_render::Renderer::new().render_region(doc, craft_geom::Rect::new(99.0, 99.0, 101.0, 101.0), 1.0, true);
+    let opts = vectorcraft_render::RenderOptions {
+        background: Some([255; 4]),
+        rich_black: s.prefs.black_on_screen == "rich",
+        skip_templates: true,
+        ..Default::default()
+    };
+    let img = vectorcraft_render::Renderer::new().render_region_with(doc, craft_geom::Rect::new(99.0, 99.0, 101.0, 101.0), 1.0, &opts);
     let p = img.pixel(1, 1);
     let behind = vectorcraft_color::Color::from_hex(r["against"].as_str().unwrap()).unwrap().to_rgb_uncalibrated();
     (p, vectorcraft_color::wcag::contrast_ratio([p[0], p[1], p[2]].map(|v| f32::from(v) / 255.0), behind))
@@ -975,10 +981,10 @@ fn the_backdrop_shows_black_as_the_appearance_of_black_setting_does() {
     let mut s = Session::new();
     let p = json!({"color": serde_json::to_value(k).unwrap(), "against": "#ffffff"});
     let (accurate, backdrop) = crate::cmd::contrast_measure(&s, &p).unwrap();
-    assert_ne!(backdrop.shown(&cms, &k), [0.0; 3]);
+    assert_ne!(backdrop.shown(&cms, &k), [[0.0; 3]; 3]);
     s.prefs.black_on_screen = "rich".into();
     let (rich, backdrop) = crate::cmd::contrast_measure(&s, &p).unwrap();
-    assert_eq!(backdrop.shown(&cms, &k), [0.0; 3]);
+    assert_eq!(backdrop.shown(&cms, &k), [[0.0; 3]; 3]);
     assert!(ratio(&rich) > ratio(&accurate), "{rich} {accurate}");
 }
 
@@ -1452,6 +1458,97 @@ fn new_art_contrast_uses_draw_inside_and_falls_back_for_a_missing_target() {
     s.draw_inside = Some(target);
     let normal = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
     assert!((ratio(&normal) - ratio(&missing)).abs() < 0.01, "Normal ignores the remembered target");
+}
+
+/// A selected magenta square at (50, 50) over locked cyan art in a CMYK document, its fill row in
+/// Multiply mode.
+fn magenta_multiplied_over_cyan() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap();
+    s.execute("paint.setFill", &json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    s.execute("object.lock", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 100, "y": 0, "k": 0}})).unwrap();
+    s.execute("transparency.set", &json!({"item": fill_index(&s), "blend": "multiply"})).unwrap();
+    s
+}
+
+/// A CMYK document blends inks, as the canvas draws it: magenta multiplied over cyan prints both
+/// inks, which is not the product of their screen colors.
+#[test]
+fn a_cmyk_document_blends_inks_as_the_canvas_draws_them() {
+    let mut s = magenta_multiplied_over_cyan();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    let (p, drawn) = canvas_ratio(&s, &r);
+    assert!((ratio(&r) - drawn).abs() < 0.02, "the canvas draws {p:?}: {r} against {drawn}");
+    // Grouped, the group's mode blends with the art behind the group, read as inks.
+    s.execute("transparency.set", &json!({"item": fill_index(&s), "blend": "normal"})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("transparency.set", &json!({"blend": "multiply", "opacity": 70})).unwrap();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    let (p, drawn) = canvas_ratio(&s, &r);
+    assert!((ratio(&r) - drawn).abs() < 0.02, "the canvas draws {p:?}: {r} against {drawn}");
+}
+
+/// In a CMYK document opacity mixes inks: black at 50 % over no ink shows as 50 % K.
+#[test]
+fn a_cmyk_document_mixes_inks_for_opacity() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let ink = |k: f64| json!({"c": 0, "m": 0, "y": 0, "k": k});
+    let r = s.execute("color.contrast", &json!({"color": ink(100.0), "against": ink(0.0), "opacity": 50})).unwrap();
+    let cms = vectorcraft_color::cms::active();
+    let shown = |k: f32| cms.display_rgb(&vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, k));
+    let want = vectorcraft_color::wcag::contrast_ratio(shown(0.5), shown(0.0));
+    assert!((ratio(&r) - want).abs() < 1e-3, "{r} against {want}");
+    // An RGB background shows separated into inks, as the color does.
+    let same = s.execute("color.contrast", &json!({"color": "#00ff00", "against": "#00ff00", "opacity": 50})).unwrap();
+    assert!((ratio(&same) - 1.0).abs() < 1e-3, "{same}");
+}
+
+/// With a rich black Appearance of Black, 100 % K alone in an image shows as the ink does, not as
+/// black: a color at no opacity over it measures the background itself.
+#[test]
+fn a_cmyk_image_of_black_ink_alone_shows_its_own_color_under_rich_black() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    s.prefs.black_on_screen = "rich".into();
+    let inks = vectorcraft_doc::cmyk::Inks::new(200, 200, [0, 0, 0, 255].repeat(200 * 200)).unwrap();
+    let tiff = vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap();
+    let data = vectorcraft_format::base64_encode(&tiff.bytes);
+    s.execute("file.place", &json!({"name": "k.tif", "dataBase64": data, "at": [100, 100], "link": false})).unwrap();
+    s.execute("object.lock", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 0})).unwrap();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_ne!(r["against"], "#000000", "the image shows its ink's own color: {r}");
+    assert!((ratio(&r) - 1.0).abs() < 0.02, "{r}");
+}
+
+/// With rich black enabled, pure K in Screen mode removes cyan from the backdrop and shows black.
+#[test]
+fn screen_reveals_rich_black_coverage_in_a_cmyk_backdrop() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    s.prefs.black_on_screen = "rich".into();
+    let rect = json!({"x": 50, "y": 50, "width": 100, "height": 100});
+    let black = json!({"color": {"c": 0, "m": 0, "y": 0, "k": 100}});
+    s.execute("shape.rectangle", &rect).unwrap();
+    s.execute("paint.setFill", &black).unwrap();
+    s.execute("object.lock", &json!({})).unwrap();
+    s.execute("shape.rectangle", &rect).unwrap();
+    s.execute("paint.setFill", &json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    s.execute("transparency.set", &json!({"blend": "multiply"})).unwrap();
+    s.execute("object.lock", &json!({})).unwrap();
+    s.execute("shape.rectangle", &rect).unwrap();
+    s.execute("paint.setFill", &black).unwrap();
+    s.execute("transparency.set", &json!({"blend": "screen"})).unwrap();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    let (p, drawn) = canvas_ratio(&s, &r);
+    assert_eq!(p, [0, 0, 0, 255]);
+    assert!((ratio(&r) - drawn).abs() < 0.02, "the canvas draws {p:?}: {r} against {drawn}");
 }
 
 #[test]
