@@ -505,6 +505,8 @@ impl VectorcraftApp {
         }
         if self.session.has_pen_selection_loan() && (!raw.focused || raw.events.iter().any(shortcuts::ends_pen_selection_loan)) {
             self.session.clear_pen_selection_loan();
+            // A same-frame re-press can leave the hover cache's tool and modifiers unchanged.
+            self.canvas.hover_cursor = None;
         }
         crate::type_editing::keep_layout_text(self, ctx, raw);
     }

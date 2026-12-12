@@ -612,6 +612,22 @@ fn the_switch_selection_shortcut_changes_the_pen_loan_until_cmd_is_released() {
     pointer(&mut app, PointerKind::Down, 70.0, tool_cmd);
     assert_eq!(app.session.tool_id(), "selection", "the next Ctrl-click uses the same arrow as hover");
     pointer(&mut app, PointerKind::Up, 70.0, tool_cmd);
+    assert!(app.session.has_pen_selection_loan(), "the hold survives the click");
+    assert_eq!(cursor(&app), Some(vectorcraft_tools::Cursor::Arrow));
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        focused: true,
+        time: Some(ctx.input(|i| i.time) + 0.01),
+        events: vec![egui::Event::ModifiersChanged(Modifiers::NONE), egui::Event::ModifiersChanged(held)],
+        ..Default::default()
+    };
+    crate::testing::app_frame(&mut app, &ctx, raw);
+    assert_eq!(app.canvas.view_moved, Some(motion));
+    assert!((0.0..crate::canvas::HOVER_STILL_SECS).contains(&(craft::ui::runtime::frame::clock(&ctx) - motion.1)));
+    assert_eq!(crate::canvas::held_mods(&ctx), tool_cmd, "Ctrl is held again by the end of the frame");
+    assert_eq!(app.session.hover_tool_id(&tool_cmd), "directSelection", "the new hold uses the remembered arrow");
+    assert_eq!(cursor(&app), Some(vectorcraft_tools::Cursor::ArrowHollow), "the cache reflects the new hold during view motion");
+
     key_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
     assert_eq!(app.session.tool_id(), "pen");
     assert_eq!(app.session.lent_tool_id(&tool_cmd), Some("directSelection"), "a new hold would use the remembered arrow");
