@@ -40,7 +40,7 @@ pub(crate) use breaking::is_hanging_punctuation;
 use breaking::tab_advance;
 #[cfg(test)]
 use breaking::{break_line, candidates};
-pub use driver::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_with, scaled};
+pub use driver::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_for_proof, layout_with, scaled};
 #[cfg(test)]
 pub(crate) use driver::{fit_passes, layout_faces_per_call};
 #[cfg(test)]
@@ -445,28 +445,35 @@ impl Ctx<'_> {
         if self.places_own_width(g) { shift } else { 0.0 }
     }
 
+    /// Select color art with the run's proof foreground, then fall back to bitmap glyphs.
+    fn glyph_colour(&self, g: &SGlyph) -> Option<crate::colr::ColourContent> {
+        let colour_of = |p: &vectorcraft_doc::color::Paint| match p {
+            vectorcraft_doc::color::Paint::Solid { color, .. } => Some(*color),
+            _ => None,
+        };
+        let st = self.style_at(g.byte);
+        let foreground = crate::colr::Foreground::from_paint(&st.fill, self.opts.color_glyph_ink_links);
+        let stroke = colour_of(&st.stroke).filter(|_| st.has_stroke());
+        self.db
+            .glyph_colour(&g.face, g.gid, foreground, stroke)
+            .or_else(|| self.db.glyph_image(&g.face, g.gid).map(crate::colr::ColourContent::Image))
+    }
+
     fn emit(&mut self, g: &SGlyph, pre: Affine, origin: Point, angle: f64, advance: f64, line: usize) {
         // Only the glyph right after an upright glyph can continue its cluster.
         let cluster = self.upright_cluster.take();
         // Control characters (tabs) and soft hyphens draw nothing (fonts map them to .notdef).
         // Joiners and direction marks are format controls: no ink either, whatever glyph the font maps.
         let blank = g.is_soft_hyphen() || g.ch.is_control() || g.ch == '\u{2028}' || crate::justify::is_format_control(g.ch);
-        // A colour glyph draws its art (COLR layers, an SVG document) or its image (a bitmap, or
-        // COLR paints documents have no form for), not its outline; COLR, then SVG, then bitmaps.
-        // Art in the text's colours takes the run's fill (black when it isn't a colour) and
-        // stroke.
+        // A color glyph draws its art (COLR layers, an SVG document) or its image (a bitmap,
+        // or COLR paints documents have no form for), not its outline. Try COLR, then SVG, then bitmaps.
+        // Art in the text's colors takes the run's fill (black when it isn't a color) and stroke.
+        // Inline art and blank controls draw their outline path instead.
         let plain = g.inline.is_some() || blank;
-        let colour_of = |p: &vectorcraft_doc::color::Paint| match p {
-            vectorcraft_doc::color::Paint::Solid { color, .. } => Some(*color),
-            _ => None,
-        };
-        let st = self.style_at(g.byte);
-        let foreground = colour_of(&st.fill).unwrap_or(vectorcraft_doc::color::Color::BLACK);
-        let stroke = colour_of(&st.stroke).filter(|_| st.has_stroke());
-        let (colour, image) = match (!plain).then(|| self.db.glyph_colour(&g.face, g.gid, foreground, stroke)).flatten() {
+        let (colour, image) = match (!plain).then(|| self.glyph_colour(g)).flatten() {
             Some(crate::colr::ColourContent::Art(art)) => (Some(art), None),
             Some(crate::colr::ColourContent::Image(image)) => (None, Some(image)),
-            None => (None, (!plain).then(|| self.db.glyph_image(&g.face, g.gid)).flatten()),
+            None => (None, None),
         };
         let src = if g.inline.is_some() || image.is_some() || colour.is_some() {
             std::sync::Arc::new(BezPath::new())

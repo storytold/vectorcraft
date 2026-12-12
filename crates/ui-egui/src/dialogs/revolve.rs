@@ -11,6 +11,7 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::Entry;
 use craft::ui::contract::{Bind, CollectionEvent, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamKind, ParamRows};
 use craft::ui::pickers::Select;
@@ -129,6 +130,13 @@ fn set_value(fields: &mut DialogFields, key: &str, value: &Value) {
     }
 }
 
+/// Store scalar settings in the form their rows and dependent controls read, even from another page.
+/// Structured custom values keep their JSON form for engine validation; null restores the default.
+fn set_dialog_field(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    set_value(fields, key, &value);
+    Ok(())
+}
+
 /// A select over `titles`: the index chosen this pass, not one only highlighted. `at` is the shown entry (none shows a
 /// placeholder).
 fn pick(ui: &mut egui::Ui, label: &str, titles: &[String], at: Option<usize>, default: Option<usize>) -> Option<usize> {
@@ -153,6 +161,28 @@ fn select_row(key: &str, label: &'static str, options: Vec<(Value, String)>, def
         }
         ui.response()
     })
+}
+
+/// The Cap row of a solid: Solid or Hollow, kept as the JSON Boolean the effect stores.
+pub(super) fn cap_row() -> Param {
+    select_row("cap", c3("Cap"), vec![(json!(true), c3("Solid").into()), (json!(false), c3("Hollow").into())], json!(true)).on_set(
+        |fields, key, value| {
+            let solid = value.as_bool().ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
+            fields.set(key, solid);
+            Ok(())
+        },
+    )
+}
+
+/// Automation's write of `key` on a page that has no row for it: an on/off setting takes a Boolean, as its own
+/// row does. `null` clears a setting, except Cap, whose row refuses it.
+fn set_from_tabs(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let default = fields.text("__effect").and_then(vectorcraft_effects::default_params).and_then(|p| p.get(key).cloned());
+    let clears = value.is_null() && key != "cap";
+    if default.is_some_and(|d| d.is_boolean()) && !value.is_boolean() && !clears {
+        return Err(FieldRefusal::Rejects(&value).message(key));
+    }
+    set_dialog_field(fields, key, value)
 }
 
 /// The built-in choices of `effect`'s `key`, as a choice row's options.
@@ -246,7 +276,7 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
                 .filter(|(k, v)| !out.iter().any(|row| row.key == *k || field_value(v).is_some_and(|v| row.accepts(k, &v))))
                 .map(|(k, _)| k)
                 .collect();
-            page_row(pages).companions(free)
+            page_row(pages).companions(free).on_set(set_from_tabs)
         }
         Place::Panel => page_row(pages),
     };
@@ -261,14 +291,12 @@ fn object_rows(data: &Data, rows: &Rows, effect: &str, place: Place) -> Vec<Para
         CLASSIC_REVOLVE => return super::three_d_classic::revolve_params(data, &DialogFields::new(), effect),
         _ => {}
     }
-    let solid = [Value::Bool(true), Value::Bool(false)];
-    let cap = select_row("cap", c3("Cap"), vec![(solid[0].clone(), c3("Solid").into()), (solid[1].clone(), c3("Hollow").into())], json!(true));
     let mut out = vec![
         Param::section(tl!("Object")),
         rows.length("depth", tl!("Depth"), (0.0, 2000.0)),
         rows.degrees("twist", tl!("Twist"), (0.0, 360.0), 1),
         rows.percent("taper", tl!("Taper"), (1.0, 100.0)),
-        cap,
+        cap_row(),
     ];
     if effect == INFLATE {
         out.push(rows.percent("volume", tl!("Volume"), (0.0, 100.0)));
@@ -319,6 +347,7 @@ fn bevel_heading() -> Param {
         shown.output.response
     })
     .companions(keys)
+    .on_set(set_dialog_field)
     .full_width()
 }
 
@@ -402,6 +431,7 @@ pub(crate) fn bevel_row(data: &Data, effect: &str, place: Place) -> Param {
         row.output
     })
     .companions([BEVEL_NAME, BEVEL_PROFILE, "__editBevels"])
+    .on_set(set_dialog_field)
 }
 
 /// Extrude & Bevel's bevel settings (every parameter named `bevel…`) with their defaults.

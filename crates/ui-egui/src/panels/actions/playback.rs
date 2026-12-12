@@ -482,9 +482,10 @@ fn hold_at_stop(app: &mut VectorcraftApp, mut playing: Playing, params: Value) {
     show_stop_message(app);
 }
 
-/// Opens the message box of the stop the playback waits at, once, when no other dialog is open.
+/// Opens the message box of the stop the playback waits at, once, when no other dialog or popup is
+/// open. A panel in an icon column's flyout does not count ([`VectorcraftApp::dialog_has_keys`]).
 fn show_stop_message(app: &mut VectorcraftApp) {
-    if app.any_dialog_open() {
+    if app.dialog_has_keys() {
         return;
     }
     let Some(playing) = app.ui.action_playing.as_mut() else { return };

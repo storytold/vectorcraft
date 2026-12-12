@@ -38,10 +38,8 @@ struct Paste {
     /// The paste command and its params.
     id: String,
     params: Value,
-    /// What it pastes (`None`: the paste waited behind another one without a bitmap of its own, or
-    /// the clipboard turned out to hold the copy made here, and it takes the internal clipboard as
-    /// it was when the paste started, as at once).
-    pasted: Option<Pasted>,
+    /// The clipboard read result. A successful read with no data uses the saved internal clipboard.
+    pasted: Result<Option<Pasted>, String>,
     /// The view's center when the paste started, which the pasted objects are centered on.
     center: Option<[f64; 2]>,
     /// The objects selected when the paste started, which Paste in Front and Paste in Back paste
@@ -54,8 +52,8 @@ struct Paste {
     insertion: Insertion,
     /// The latest Copy or Cut when the paste started ([`crate::sysclip::Publishing::latest`]).
     copied: u64,
-    /// The internal clipboard when the paste started, which it pastes when [`Self::pasted`] is
-    /// `None`.
+    forget_unwritten: bool,
+    /// The internal clipboard when the paste started.
     clipboard: Clipboard,
 }
 
@@ -154,9 +152,6 @@ enum Pasted {
     Image(&'static str, Result<ImageRead, String>),
     /// Another flavour: the text that names the picture, when the picture couldn't be made.
     Flavour(Flavour),
-    /// Another app's copy that couldn't be read, and why: nothing is pasted, the internal
-    /// clipboard included.
-    Unreadable(String),
 }
 
 /// Files being read for Place.
@@ -422,16 +417,18 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
     let clipboard = app.session.clipboard.clone();
     let (id, params) = (id.to_string(), p.clone());
     let started = spawn_labeled(app, "clipboard".into(), "Pasting".into(), false, Some(chain), move || {
-        let pasted = match make.map(|m| m()) {
-            None | Some(Ok(None)) => None,
-            Some(Err(e)) => Some(Pasted::Unreadable(e)),
-            Some(Ok(Some(f))) if crate::sysclip::imports_as_image(f.mime) => {
-                let (mime, read) = crate::sysclip::read_bitmap(f);
-                Some(Pasted::Image(mime, read))
-            }
-            Some(Ok(Some(f))) => Some(Pasted::Flavour(f)),
-        };
-        Ok(Read::Paste(Box::new(Paste { id, params, pasted, center, selection, chain, insertion, copied, clipboard })))
+        let (flavour, forget_unwritten) = make.map_or((Ok(None), false), |make| make());
+        let pasted = flavour.map(|flavour| {
+            flavour.map(|f| {
+                if crate::sysclip::imports_as_image(f.mime) {
+                    let (mime, read) = crate::sysclip::read_bitmap(f);
+                    Pasted::Image(mime, read)
+                } else {
+                    Pasted::Flavour(f)
+                }
+            })
+        });
+        Ok(Read::Paste(Box::new(Paste { id, params, pasted, center, selection, chain, insertion, copied, forget_unwritten, clipboard })))
     })?;
     if joins.is_none() {
         app.placing.next_chain += 1;
@@ -550,6 +547,11 @@ pub fn poll(app: &mut VectorcraftApp) {
 /// [`crate::place::run`] and [`crate::place::queue`] place files read at once; an error shows in
 /// the status bar as it does then.
 fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
+    if let Ok(Read::Paste(paste)) = &r
+        && paste.forget_unwritten
+    {
+        app.clipboard_publishing.forget_unwritten(paste.copied);
+    }
     let Some(i) = app.session.documents().iter().position(|st| st.uid == p.doc) else {
         let name = &p.name;
         if p.paste {
@@ -577,7 +579,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
     if p.paste {
         let error = match &r {
             Ok(Read::Paste(paste)) => match &paste.pasted {
-                Some(Pasted::Image(_, Err(e)) | Pasted::Unreadable(e)) => Some(e.as_str()),
+                Err(e) | Ok(Some(Pasted::Image(_, Err(e)))) => Some(e.as_str()),
                 _ => None,
             },
             Err(e) => Some(e.as_str()),
@@ -588,7 +590,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
                 && ch.left.is_none()
             {
                 let selection = match &r {
-                    Ok(Read::Paste(paste)) => paste.selection.clone(),
+                    Ok(Read::Paste(paste)) if paste.pasted.is_ok() => paste.selection.clone(),
                     _ => None,
                 };
                 ch.left = Some(selection.unwrap_or_else(|| ch.context.0.clone()));
@@ -606,7 +608,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             let current = Insertion::of(app);
             let insertion = insertion.or_now(current.as_ref(), app, false);
             insertion.clone().set(app);
-            let r = app.session.place_read(*read).map(|r| warnings(&r)).map_err(|e| e.to_string());
+            let r = app.session.place_read(*read).map(|r| Some(Placed::of(app, &r))).map_err(|e| e.to_string());
             if let Some(current) = current {
                 current.restore_changed(&insertion, app);
             }
@@ -617,7 +619,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             .place_queue_read(read)
             .map(|r| {
                 crate::place::show_thumbnails(app, &r, asks);
-                vec![]
+                None
             })
             .map_err(|e| e.to_string()),
         Ok(Read::Paste(paste)) => return finish_paste(app, *paste),
@@ -634,17 +636,70 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
         Err(e) if p.dropped => app.status(format!("Couldn't place {name}: {e}")),
         Err(e) => app.status(e),
         // What didn't come in (a referenced drawing that went missing after its preview).
-        Ok(warnings) => report_warnings(app, warnings),
+        Ok(Some(placed)) => placed.report(app),
+        Ok(None) => {}
     }
 }
 
-/// Show the `warnings` of a place in the status bar: the first, with how many there are, and all
-/// of them in the status bar's hover ([`crate::io::show_with_notes`]). A place without warnings
-/// shows nothing.
-pub(crate) fn report_warnings(app: &mut VectorcraftApp, warnings: Vec<String>) {
-    let Some(first) = warnings.first() else { return };
-    let status = crate::i18n::msg_n(warnings.len() as u64, "Placed with {n} note: {first}", "Placed with {n} notes: {first}", &[("first", first)]);
-    crate::io::show_with_notes(app, status, warnings);
+/// What the status bar says about a place: its warnings, and whether the art went into an editable
+/// clip group.
+pub(crate) struct Placed {
+    /// The `warnings` of the `file.place` reply.
+    warnings: Vec<String>,
+    /// The art is an editable clip group ([`in_clip_group`]).
+    clip_group: bool,
+}
+
+impl Placed {
+    /// The status of `file.place` reply `r`, read right after the place.
+    pub(crate) fn of(app: &VectorcraftApp, r: &Value) -> Self {
+        Placed { warnings: warnings(r), clip_group: in_clip_group(app, r) }
+    }
+
+    /// Show it in the status bar: the first warning, with how many there are, and all of them in the
+    /// status bar's hover ([`crate::io::show_with_notes`]). Art placed in a clip group also says how
+    /// to edit its contents or release it. A place without warnings outside a clip group shows nothing.
+    pub(crate) fn report(self, app: &mut VectorcraftApp) {
+        let Placed { warnings, clip_group } = self;
+        let Some(first) = warnings.first() else {
+            if clip_group {
+                app.status(PLACED_CLIP_GROUP);
+            }
+            return;
+        };
+        let (one, other) = if clip_group {
+            (
+                "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} note: {first}",
+                "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} notes: {first}",
+            )
+        } else {
+            ("Placed with {n} note: {first}", "Placed with {n} notes: {first}")
+        };
+        let status = crate::i18n::msg_n(warnings.len() as u64, one, other, &[("first", first)]);
+        crate::io::show_with_notes(app, status, warnings);
+    }
+}
+
+/// The status after a place puts vector art in a clip group: a single click selects the whole
+/// group, so it says how to reach the art inside.
+pub(crate) const PLACED_CLIP_GROUP: &str = "Placed in a clip group: double-click it to edit its contents, or use Object › Clipping Mask › Release";
+
+/// Does `file.place` reply `r` name an editable clip group in the active document: vector art from
+/// a PDF, `.ai`, EPS or VectorCraft file placed without a link? An image clipped by its file's
+/// clipping path (the reply names its `image`), a group without a clipping path (SVG), a linked file
+/// and template art (on a locked layer) are not.
+pub(crate) fn in_clip_group(app: &VectorcraftApp, r: &Value) -> bool {
+    if r.get("image").is_some() {
+        return false;
+    }
+    let Some(id) = r["ids"].as_array().and_then(|ids| ids.first()).and_then(Value::as_u64).map(vectorcraft_doc::NodeId) else { return false };
+    app.session.active().is_some_and(|st| editable_clip_group(&st.doc, id))
+}
+
+/// Is object `id` of `doc` a clip group the user can edit ([`vectorcraft_doc::Document::is_editable`]):
+/// visible and unlocked, its layer and groups too, and not on a locked artboard?
+pub(crate) fn editable_clip_group(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> bool {
+    doc.node(id).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Group { clip: true, .. })) && doc.is_editable(id)
 }
 
 /// The `warnings` of a `file.place` result.
@@ -686,14 +741,13 @@ pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
 fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     let kept = (app.clipboard_publishing.latest() != paste.copied).then(|| app.session.clipboard.clone());
     let adopted = match paste.pasted {
-        Some(Pasted::Image(mime, read)) => app.adopt_image_read(mime, paste.center, read),
-        Some(Pasted::Flavour(f)) => app.adopt_flavour(&f, paste.center),
-        // [`finish`] reports it before this runs.
-        Some(Pasted::Unreadable(e)) => Err(format!("Couldn't paste from the clipboard: {e}")),
-        None => {
+        Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read),
+        Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center),
+        Ok(None) => {
             app.session.clipboard = paste.clipboard;
             Ok(())
         }
+        Err(e) => Err(e),
     };
     let chain = paste.chain;
     let selection = paste.selection.or_else(|| app.placing.chains.get_mut(&chain).and_then(|ch| ch.left.take()));

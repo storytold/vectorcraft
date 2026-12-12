@@ -1,10 +1,10 @@
 use craft::behavior::IconId;
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
+use craft::ui::contract::{Bind, Gap, LeastWidth, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::Row;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::popover::Popover;
 use craft::ui::shell::{BarGrip, OptionsBarPlace};
@@ -289,7 +289,8 @@ const PANEL_POPOVER_W: f32 = 260.0;
 const PANEL_POPOVER_MIN_TALL: f32 = 200.0;
 
 /// The Control bar's Opacity group: its link, which opens the Transparency panel in a popover anchored to it
-/// and scrubs the field, and the field, showing `opacity`. Only a selection takes the edit.
+/// and scrubs the field, and the field, showing `opacity`. Only a selection takes the edit. The popover's body is a
+/// dock column wide, as the docked panel is.
 fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: bool) {
     let label = tl!("Opacity:");
     let (mut link, mut typed) = (false, None);
@@ -311,10 +312,7 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
             open = !open;
         }
         Popover::new(tl!("Transparency"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
-            ui.scope(|ui| {
-                ui.set_max_width(PANEL_POPOVER_W);
-                crate::panels::transparency::show(app, ui);
-            });
+            Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| crate::panels::transparency::show(app, ui));
         });
         ui.data_mut(|d| d.insert_temp(open_id, open));
     });

@@ -377,6 +377,40 @@ fn blob_brush_fidelity_stays_in_points_at_any_zoom() {
     }
 }
 
+#[test]
+fn eraser_release_fits_only_effectively_fixed_tips() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    let stroke = [(50.0, 50.0), (100.0, 110.0), (150.0, 160.0)];
+    for zoom in [0.01, 1.0, 16.0, 1000.0] {
+        cx.zoom = zoom;
+        for (mode_key, variation_key) in [("angleMode", "angleVariation"), ("roundnessMode", "roundnessVariation"), ("sizeMode", "sizeVariation")] {
+            for mode in Variation::ALL {
+                for variation in [0.0, 1.0] {
+                    let mut t = GestureTool::new("eraser");
+                    t.set_option(mode_key, &json!(mode.id()));
+                    t.set_option(variation_key, &json!(variation));
+                    let acts = drag(&mut t, &cx, &stroke, Mods::default());
+                    let Some(Action::Exec(command, params)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
+                    assert_eq!(command, "path.eraseRegion");
+                    let tolerance = params["fidelity"].as_f64();
+                    if mode == Variation::Fixed || variation == 0.0 {
+                        let tolerance = tolerance.expect("an effectively fixed tip requests fitting");
+                        assert!((super::super::MIN_FIT_TOLERANCE..=ERASER_MAX_FIT_TOLERANCE).contains(&tolerance));
+                        if zoom > 4.0 {
+                            assert!(tolerance < ERASER_MAX_FIT_TOLERANCE, "higher zoom requests a closer fit");
+                        }
+                    } else {
+                        assert!(tolerance.is_none(), "{mode_key}: active {mode:?} variation stays sampled");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Keep selected is on by default, and every Pencil and Paintbrush preview sends it.
 #[test]
 fn pencil_and_paintbrush_send_keep_selected() {

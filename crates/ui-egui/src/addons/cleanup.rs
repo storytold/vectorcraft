@@ -311,7 +311,7 @@ fn text_tools(ui: &mut Ui, selected: bool, editing: bool, action: &mut Option<Ac
         if let Some(h) = heading {
             Text::new(tl!(h).to_string()).show(ui);
         }
-        Row::new().show(ui, |ui, _| {
+        Row::new().wrap(true).show(ui, |ui, _| {
             for (label, tip, id, p) in buttons.clone() {
                 button(ui, label, tip, id, p);
             }
@@ -364,7 +364,7 @@ fn results(ui: &mut Ui, r: &mut Results, action: &mut Option<Action>) {
     if !r.status.is_empty() {
         Text::new(r.status.clone()).show(ui);
     }
-    Row::new().show(ui, |ui, _| {
+    Row::new().wrap(true).show(ui, |ui, _| {
         let picked = r.picked_kinds();
         let show = push(ui, tl!("Show"), picked.len() == 1, None).is_some();
         if show && let [kind] = picked.as_slice() {

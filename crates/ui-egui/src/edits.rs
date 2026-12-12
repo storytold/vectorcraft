@@ -221,6 +221,7 @@ fn cancel_scope(app: &mut VectorcraftApp, open: OpenScope, reason: CancelReason)
 /// removed gesture.
 pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
     crate::panels::gradient::end_removed_location_scrub(app, removed);
+    crate::panels::layers::end_removed_sweep(app, removed);
     for id in removed {
         if let Some(open) = app.edit_scopes.remove(id) {
             app.session.end_undo_scope(open.scope, false);
@@ -230,7 +231,7 @@ pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
 
 /// Ends a preview that did not commit: rolled back, except where the document moved or the
 /// component went away, which keep what was previewed.
-fn end_preview(app: &mut VectorcraftApp, reason: CancelReason) {
+pub(crate) fn end_preview(app: &mut VectorcraftApp, reason: CancelReason) {
     if !app.session.in_interaction() {
         return;
     }

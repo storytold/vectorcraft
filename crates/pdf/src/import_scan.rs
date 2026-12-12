@@ -1,8 +1,6 @@
-//! What the interpreter doesn't tell the import, read from the file itself: the optional content
-//! groups (layers) with their states and nesting, which group each marked-content sequence belongs
-//! to, the overprint parameters each path and each stretch of text is painted with, the Separation
-//! and DeviceN inks they are painted in (by their colorant names, which the interpreter drops), and
-//! the names of the fonts.
+//! The import scan reads optional content groups, their states and nesting, and marked content group membership.
+//! It also reads path and text overprint parameters, Separation and DeviceN ink names, image transfer
+//! functions, and font names from the PDF.
 //!
 //! hayro-interpret reports a marked-content sequence by its tag alone and skips the content of
 //! groups that are off. So each page's content is walked here in the interpreter's order (page
@@ -284,6 +282,8 @@ pub(crate) struct Scan {
     /// whether it is drawn where a `/DefaultCMYK` is in scope, which replaces DeviceCMYK there
     /// (ISO 32000-2 §8.6.5.6). An image drawn both ways is `true`.
     pub cmyk_defaults: HashMap<Option<ObjectIdentifier>, bool>,
+    /// Images require transfer-aware decoding on this page.
+    pub has_transfer_images: bool,
     /// The colorant names of the Separation and DeviceN spaces the page sets (`cs`, `CS`), and of
     /// those of the shading patterns it sets (`scn`, `SCN`) and of the shadings it draws (`sh`),
     /// each once (none when the page uses more than [`MAX_INKS`] inks or changes ink more than
@@ -403,8 +403,8 @@ pub(crate) enum TextOverprint {
     Mixed,
 }
 
-/// What the walk follows of the graphics state: the overprint parameters (ISO 32000-1 §8.6.7;
-/// `OP`, `op` and `OPM` in Table 58) and the inks fills and strokes paint in.
+/// This tracks overprint parameters (ISO 32000-1 §8.6.7; `OP`, `op` and `OPM` in Table 58),
+/// fill and stroke inks, and transfer functions for images.
 #[derive(Clone, Copy, Default)]
 struct State {
     stroke: bool,
@@ -413,6 +413,8 @@ struct State {
     nonzero: bool,
     /// The inks of fills and of strokes.
     inks: [Inks; 2],
+    transfer: bool,
+    variable_storage: bool,
 }
 
 /// A marked-content tag as [`Scan::tags`] keeps it: its FNV-1a hash (the tags are only compared,
@@ -493,6 +495,8 @@ pub(crate) struct Walker<'w, 'p> {
     states: Vec<State>,
     /// The `q`s past [`MAX_STATES`] whose `Q` has not come.
     unkept: usize,
+    transfer_seen: bool,
+    transfer_restore_uncertain: bool,
     /// The text shown since the last painted path.
     text: TextOverprint,
     /// The inks of the text shown since the last painted path: of its fills, of its strokes.
@@ -542,6 +546,7 @@ impl Walker<'_, '_> {
     }
 
     fn save(&mut self) {
+        self.transfer_restore_uncertain |= self.states.len() >= 4096 || self.state().variable_storage;
         // Past this many nested states the new ones are not kept (a stream of `q` is cheap to write
         // and holds a state each); their `Q`s are counted off first.
         if self.states.len() >= MAX_STATES {
@@ -680,6 +685,8 @@ impl Walker<'_, '_> {
 
     /// An image drawn with `res` in scope, as the interpreter looks up its `/DefaultCMYK`.
     fn drawn_image(&mut self, id: Option<ObjectIdentifier>, res: &Resources<'_>) {
+        let transfer = self.state().transfer;
+        self.out.has_transfer_images |= transfer;
         let default = res.get_color_space(&Name::new_unescaped(b"DefaultCMYK")).is_some();
         *self.out.cmyk_defaults.entry(id).or_default() |= default;
     }
@@ -780,6 +787,16 @@ impl Walker<'_, '_> {
                 TypedInstruction::EndMarkedContent(_) => {
                     self.visible.pop();
                 }
+                TypedInstruction::DashPattern(_) | TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => {
+                    if let Some(state) = self.states.last_mut() {
+                        state.variable_storage = true;
+                    }
+                }
+                TypedInstruction::TextRenderingMode(mode) if mode.0.as_f32() >= 4.0 => {
+                    if let Some(state) = self.states.last_mut() {
+                        state.variable_storage = true;
+                    }
+                }
                 TypedInstruction::SaveState(_) => self.save(),
                 TypedInstruction::RestoreState(_) => self.restore(),
                 TypedInstruction::SetGraphicsState(gs) => {
@@ -791,6 +808,11 @@ impl Walker<'_, '_> {
                         // Without `/op`, `/OP` sets both.
                         s.fill = d.get::<bool>(b"op").or(stroke).unwrap_or(s.fill);
                         s.nonzero = d.get::<u8>(b"OPM").map_or(s.nonzero, |m| m != 0);
+                        s.variable_storage |= d.get::<Object<'_>>(b"D").is_some();
+                        if let Some(transfer) = d.get::<Object<'_>>(b"TR2").or_else(|| d.get::<Object<'_>>(b"TR")) {
+                            s.transfer = !matches!(transfer, Object::Name(_));
+                            self.transfer_seen |= s.transfer;
+                        }
                     }
                 }
                 TypedInstruction::FillPathEvenOdd(_) | TypedInstruction::FillPathNonZero(_) | TypedInstruction::FillPathNonZeroCompatibility(_) => {
@@ -1205,12 +1227,15 @@ pub(crate) fn walk_page<'w, 'p>(
         hidden_form: false,
         states: vec![State::default()],
         unkept: 0,
+        transfer_seen: false,
+        transfer_restore_uncertain: false,
         text: TextOverprint::None,
         text_inks: [RunInk::None; 2],
         ink_index: HashMap::new(),
         inks_cut: false,
     };
     w.page(page);
+    w.out.has_transfer_images |= w.transfer_seen && w.transfer_restore_uncertain;
     w.inks_cut |= !w.out.text_inks.set(w.out.paints.len(), w.text_inks.map(RunInk::ink));
     if w.inks_cut {
         w.out.inks.clear();

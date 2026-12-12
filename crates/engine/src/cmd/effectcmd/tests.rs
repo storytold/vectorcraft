@@ -1138,17 +1138,70 @@ fn an_image_past_the_pixels_left_stays_unmade() {
     assert!(pixels > 10_000, "a 100 pt square at 72 ppi: {pixels}");
 
     let mut budget = super::RasterBudget { images: 10, pixels: pixels - 1, left: 0 };
-    assert!(super::raster_image(&mut d, &n, &mut budget).is_err());
+    let rows = n.appearance.items.len();
+    assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err());
     assert_eq!((budget.images, budget.pixels, budget.left), (10, pixels - 1, 1), "nothing is taken");
 
     let mut budget = super::RasterBudget { images: 10, pixels, left: 0 };
-    let (image, _) = super::raster_image(&mut d, &n, &mut budget).unwrap().expect("the image is made");
+    let (image, _) = super::raster_image(&mut d, &n, rows, &mut budget).unwrap().expect("the image is made");
     let NodeKind::Image(img) = &image.kind else { panic!("not an image") };
     assert_eq!(u64::from(img.width) * u64::from(img.height), pixels, "the charge is the image's size");
     assert_eq!((budget.images, budget.pixels, budget.left), (9, 0, 0));
 
     let mut budget = super::RasterBudget { images: 0, pixels, left: 0 };
-    assert!(super::raster_image(&mut d, &n, &mut budget).is_err(), "no image is left");
+    assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err(), "no image is left");
+}
+
+/// An object whose upper fill casts a shadow on the fill under it stays as it is when the raster
+/// budget has no image left for that shadow: the document holds no image its expansion made, the
+/// budget gets its charge back, and one object is counted.
+#[test]
+fn an_upper_fills_shadow_past_the_budget_leaves_the_object() {
+    let (mut s, id) = session_with_rect();
+    let shadow = json!({"x": 5, "y": 5, "blur": 2});
+    s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
+    let top = s.doc().unwrap().doc.node(id).unwrap().appearance.items.len() - 1;
+    for item in [json!(top), json!(null)] {
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow", "params": shadow, "item": item})).unwrap();
+    }
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let n = d.node(id).cloned().unwrap();
+    let images = d.images.len();
+    let mut budget = super::RasterBudget { images: 1, pixels: super::MAX_RASTER_PIXELS, left: 0 };
+    let mut out = vec![];
+    assert!(super::expanded_node(&mut d, n.clone(), &[], &[], &mut out, &mut budget).is_none());
+    assert_eq!((budget.images, budget.pixels, budget.left), (1, super::MAX_RASTER_PIXELS, 1));
+    assert_eq!(d.images.len(), images);
+    assert!(out.is_empty());
+
+    let mut budget = super::RasterBudget { images: 2, pixels: super::MAX_RASTER_PIXELS, left: 0 };
+    let m = super::expanded_node(&mut d, n, &[], &[], &mut out, &mut budget).expect("the object expands");
+    assert_eq!((budget.images, budget.left, d.images.len()), (0, 0, images + 2));
+    assert!(super::rasterfx::raster_fx(&m).is_empty());
+    assert_eq!(out, [(id, 0)]);
+}
+
+/// A group whose fill casts a shadow on its members stays as it is when the raster budget has no
+/// image left for that shadow, and the members' own expansions keep their budget.
+#[test]
+fn a_group_fills_shadow_past_the_budget_leaves_the_group() {
+    let (mut s, id) = session_with_rect();
+    let g = NodeId(s.execute("object.group", &json!({"ids": [id.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addFill", &json!({"ids": [g.0]})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [g.0], "effect": "stylize.dropShadow", "params": {"x": 5, "y": 5}, "item": 0})).unwrap();
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let n = d.node(g).cloned().unwrap();
+    assert!(!super::rasterfx::raster_fx(&n).is_empty(), "the group's fill has the shadow");
+    let images = d.images.len();
+    let mut out = vec![];
+    let mut budget = super::RasterBudget { images: 0, pixels: super::MAX_RASTER_PIXELS, left: 0 };
+    assert!(super::expanded_node(&mut d, n.clone(), &[], &[], &mut out, &mut budget).is_none());
+    assert_eq!((budget.images, budget.left, d.images.len(), out.len()), (0, 1, images, 0));
+
+    let mut budget = super::RasterBudget { images: 1, pixels: super::MAX_RASTER_PIXELS, left: 0 };
+    assert!(super::expanded_node(&mut d, n, &[], &[], &mut out, &mut budget).is_some());
+    assert_eq!((budget.images, budget.left, d.images.len()), (0, 0, images + 1));
+    assert_eq!(out, [(g, 0)]);
 }
 
 /// A group whose Transform effect's copies each carry the drop shadow listed before it, with a

@@ -589,6 +589,57 @@ fn align_new_objects_to_pixel_grid_follows_the_preset() {
     assert!(!align(&old));
 }
 
+/// A document of the shipped Film & Video profile starts with the transparency grid shown; the
+/// other shipped profiles and the defaults start with it hidden. An edited profile's own setting
+/// wins, either way, and a profile file that can't be read leaves the shipped setting.
+#[test]
+fn film_and_video_documents_start_with_the_transparency_grid_shown() {
+    let grid = |s: &Session| s.doc().unwrap().transparency_grid;
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"preset": "HDTV 1080p"})).unwrap();
+    assert!(grid(&s));
+    // Recent and saved presets keep the profile, and so the grid.
+    let recent = presets(&mut s, "Recent")[0].clone();
+    s.execute("file.new", &recent).unwrap();
+    assert!(grid(&s));
+    s.execute("file.newPresets.save", &json!({"name": "Reel", "preset": "4K UHD"})).unwrap();
+    s.execute("file.new", &json!({"preset": "Reel"})).unwrap();
+    assert!(grid(&s));
+    s.execute("file.new", &json!({"width": 300, "height": 200, "profile": "film & video"})).unwrap();
+    assert!(grid(&s));
+    s.execute("file.new", &json!({"preset": "HDTV 1080p", "profile": null})).unwrap();
+    assert!(!grid(&s));
+    s.execute("file.new", &json!({"preset": "Letter"})).unwrap();
+    assert!(!grid(&s));
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    assert!(!grid(&s));
+
+    // The shipped profile file has it on; hiding it there and saving starts its documents without it,
+    // and Reset brings it back.
+    let (mut s, dir, _root) = with_profiles("video-grid");
+    s.execute("file.newProfiles.edit", &json!({"name": "Film & Video"})).unwrap();
+    assert!(grid(&s));
+    s.execute("view.transparencyGrid", &json!({"on": false})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    s.execute("file.new", &json!({"preset": "4K UHD"})).unwrap();
+    assert!(!grid(&s));
+    s.execute("file.newProfiles.reset", &json!({"name": "Film & Video"})).unwrap();
+    s.execute("file.new", &json!({"preset": "4K UHD"})).unwrap();
+    assert!(grid(&s));
+    // Another profile edited to show it starts its documents with it shown.
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    assert!(!grid(&s));
+    s.execute("view.transparencyGrid", &json!({"on": true})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    s.execute("file.new", &json!({"preset": "Letter"})).unwrap();
+    assert!(grid(&s));
+    // A damaged Film & Video profile is reported and leaves the shipped setting.
+    std::fs::write(dir.join("Film & Video.vectorcraft"), b"not a document").unwrap();
+    let r = s.execute("file.new", &json!({"preset": "4K UHD"})).unwrap();
+    assert_eq!(r["profileError"]["profile"], "Film & Video", "{r}");
+    assert!(grid(&s));
+}
+
 /// A pixel preset made into an inch or millimeter document does not align new objects to the pixel
 /// grid (#11134): a rectangle with a 1 pt stroke drawn between guides stays on them, and a position
 /// typed for it stays as typed. In pixels, or with the setting given along with the units, new

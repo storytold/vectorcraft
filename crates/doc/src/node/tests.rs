@@ -95,6 +95,33 @@ fn extras_are_written_flat_in_order() {
     assert_eq!(n.extras(), &NodeExtras::default());
 }
 
+/// An image that shows its inks through the profile its file embeds is saved and read back that
+/// way; an image saved without the field, or with it false, shows them through the working
+/// profile, and the field is not read for other objects.
+#[test]
+fn an_images_embedded_profile_choice_is_saved_and_read_back() {
+    let im =
+        crate::ImageObject { key: "pic".into(), width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(NodeId(1), NodeKind::Image(Box::new(im)));
+    let plain = serde_json::to_value(&n).unwrap();
+    assert!(plain.get("embedded_profile").is_none(), "not written unset");
+    n.extras_mut().embedded_profile = true;
+    let v = serde_json::to_value(&n).unwrap();
+    assert_eq!(v["embedded_profile"], true);
+    let back: Node = serde_json::from_value(v.clone()).unwrap();
+    assert!(back.extras().embedded_profile);
+    assert_eq!(back, n);
+    let old: Node = serde_json::from_value(plain).unwrap();
+    assert!(!old.extras().embedded_profile, "files without the field keep the working profile");
+    let mut off = v;
+    off["embedded_profile"] = false.into();
+    assert!(!serde_json::from_value::<Node>(off).unwrap().extras().embedded_profile);
+    let mut path = serde_json::to_value(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art())).unwrap();
+    path["embedded_profile"] = true.into();
+    let path: Node = serde_json::from_value(path).unwrap();
+    assert!(!path.extras().embedded_profile && path.extras_box().is_none(), "kept for images only");
+}
+
 #[test]
 fn rect_live_shape_roundtrip() {
     let l = LiveShape::Rectangle {

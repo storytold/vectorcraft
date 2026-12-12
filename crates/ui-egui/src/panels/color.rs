@@ -671,6 +671,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A chip names its model, so the CMYK sliders don't turn an RGB recent color into inks (#11407) and a Lab color
     // outside sRGB isn't clipped; a gray chip sets its sRGB, so it keeps the RGB sliders.
     let recent_models: Vec<_> = stored.iter().map(|color| (!matches!(color, Color::Gray { .. })).then(|| model_values(color))).collect();
+    // A chip shows its color's values in the color's own model, as the Swatches panel's chips do (#11408).
+    let recent_labels: Vec<_> = stored.iter().map(|color| Some(super::libraries::own_value(color).into())).collect();
     let before = app.ui.color_panel;
     let out = ColorPanel::new(Bind::bound(&mut app.ui.color_panel), [fill_color, stroke_color])
         .layout(LAYOUT)
@@ -679,6 +681,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .shown(rows)
         .recent(&chips)
         .recent_models(&recent_models)
+        .recent_labels(&recent_labels)
         // The drag keeps a recent colour's own model for the Swatches panel.
         .recent_payload(move |i| stored.get(i).copied())
         .gamut(printable)

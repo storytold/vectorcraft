@@ -191,7 +191,7 @@ impl Renderer {
             let NodeKind::Image(im) = &n.kind else { return None };
             let shown = doc.shown_image(n, im);
             kept &= shown.pixels.is_some() || doc.images.contains_key(&shown.key);
-            own.push(self.stack_member_key(doc, &shown)?);
+            own.push(self.stack_member_key(doc, n, &shown)?);
         }
         let cmyk = own.iter().any(|(k, _)| k.luts.0 != 0);
         let keys = Arc::new(StackKeys::new(own));

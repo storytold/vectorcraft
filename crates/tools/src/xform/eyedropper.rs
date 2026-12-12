@@ -5,7 +5,8 @@
 //! onto the clicked object (`reverse`); Shift+Alt-click: add the clicked object's appearance to the
 //! selection's (`append`). Shift-click: sample only the colour under the cursor into the active
 //! fill/stroke (`paint.sampleColor`; in a CMYK document an RGB color is stored as CMYK): a
-//! gradient's color at that point, a pattern's tile art there (after the pattern's transform), a
+//! gradient's color at that point (in a CMYK document, its expanded stops' inks mixed as the canvas draws
+//! them), a pattern's tile art there (after the pattern's transform), a
 //! gradient mesh's interpolated patch color, or the art a blend or an envelope draws there (a
 //! blend's steps, an envelope's distorted contents). Clicking an image samples its pixels
 //! (averaged over the options' raster sample size; a CMYK image gives its ink amounts).
@@ -40,13 +41,15 @@
 //! ([`Tool::hover_object`]), which Smart Guides › Object Highlighting outlines.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use craft_geom::hit::fill_contains;
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
+use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind};
 
 use super::paint_owner;
 use crate::params::color_json;
@@ -89,17 +92,32 @@ fn picked_meshes(cx: &ToolContext, points: &[(NodeId, usize)]) -> Vec<NodeId> {
 }
 
 /// The colour of `paint` at `p` (gradients are sampled along their vector, radial ones honouring
-/// their aspect ratio).
-pub fn paint_color_at(paint: &Paint, bounds: Option<craft_geom::Rect>, p: Point) -> Option<Color> {
+/// their aspect ratio). With `inks`, the color settings of a CMYK document, a gradient gives the
+/// colour its ink planes draw there: its expanded stops separated into CMYK inks through `inks` and mixed
+/// linearly as inks ([`vectorcraft_color::Gradient::in_inks`]): a CMYK color, or a gray one between
+/// gray stops. Expansion and separation both use `inks`. Without, its stops are mixed as display colors.
+pub fn paint_color_at(paint: &Paint, bounds: Option<craft_geom::Rect>, p: Point, inks: Option<&Cms>) -> Option<Color> {
     match paint {
         Paint::Solid { color, .. } => Some(*color),
         Paint::Gradient(g) => {
             let geom = g.geom.or_else(|| bounds.map(|b| g.resolve(b)))?;
-            let t = g.gradient.spread_param(geom.param_at(g.gradient.kind, p));
-            Some(g.gradient.sample(t.clamp(0.0, 1.0) as f32).0)
+            let t = g.gradient.spread_param(geom.param_at(g.gradient.kind, p)).clamp(0.0, 1.0) as f32;
+            let Some(cms) = inks else { return Some(g.gradient.sample(t).0) };
+            let intent = cms.settings().intent;
+            // Expansion creates display colors, so it must use the same document profiles as
+            // separation, even when another document owns the active context.
+            let inked = cms::with_active(Arc::new(cms.clone()), || g.gradient.in_inks(|c| cms.to_cmyk(c, intent)));
+            Some(inked.as_ref().unwrap_or(&g.gradient).sample_keep_model(t).0)
         }
         _ => None,
     }
+}
+
+/// The color settings `doc` draws its ink planes through when it is a CMYK document: its assigned
+/// profiles in place of the working spaces. `None` for an RGB document, which draws display colors.
+fn doc_inks(doc: &Document) -> Option<Arc<Cms>> {
+    let profiles = &doc.color_profiles;
+    (doc.color_mode == ColorMode::Cmyk).then(|| cms::for_document(profiles.rgb.as_deref(), profiles.cmyk.as_deref()))
 }
 
 /// How many patterns and symbols deep a sample follows art inside art (tile art painted with a
@@ -391,7 +409,7 @@ fn paint_color(s: &mut Sampler, levels: &mut [Option<Document>], paint: &Paint, 
         return pattern_color_at(s, levels, pattern, to_doc * *xf, p);
     }
     let p = if to_doc.determinant().abs() > 1e-12 { to_doc.inverse() * p } else { p };
-    paint_color_at(paint, Some(bounds), p)
+    paint_color_at(paint, Some(bounds), p, doc_inks(s.doc).as_deref())
 }
 
 /// The color pattern `name`, placed in the document by `xf`, shows at `p`: the color of the
@@ -1977,8 +1995,8 @@ mod tests {
         let g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
         let paint = Paint::Gradient(Box::new(g));
         let r = craft_geom::Rect::new(0.0, 0.0, 100.0, 10.0);
-        assert_eq!(paint_color_at(&paint, Some(r), Point::new(0.0, 5.0)).unwrap().to_hex(), "#ffffff");
-        assert_eq!(paint_color_at(&paint, Some(r), Point::new(100.0, 5.0)).unwrap().to_hex(), "#000000");
+        assert_eq!(paint_color_at(&paint, Some(r), Point::new(0.0, 5.0), None).unwrap().to_hex(), "#ffffff");
+        assert_eq!(paint_color_at(&paint, Some(r), Point::new(100.0, 5.0), None).unwrap().to_hex(), "#000000");
     }
 
     #[test]
@@ -2011,8 +2029,169 @@ mod tests {
         // Radius 100 along x, 50 across: 50 pt above the centre is already the outer (black) edge.
         g.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 0.5, focal: None });
         let paint = Paint::Gradient(Box::new(g));
-        assert_eq!(paint_color_at(&paint, None, Point::new(0.0, -50.0)).unwrap().to_hex(), "#000000");
-        assert_eq!(paint_color_at(&paint, None, Point::new(50.0, 0.0)).unwrap().to_hex(), "#808080");
+        assert_eq!(paint_color_at(&paint, None, Point::new(0.0, -50.0), None).unwrap().to_hex(), "#000000");
+        assert_eq!(paint_color_at(&paint, None, Point::new(50.0, 0.0), None).unwrap().to_hex(), "#808080");
+    }
+
+    /// `doc_with_rect`'s rectangle (100, 100)–(200, 200) filled with a linear gradient from `a`
+    /// at x 100 to `b` at x 200, in a document of color mode `mode`.
+    fn doc_with_gradient_rect(mode: vectorcraft_doc::ColorMode, a: Color, b: Color) -> vectorcraft_doc::Document {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let (mut d, id) = doc_with_rect();
+        d.color_mode = mode;
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]));
+        g.geom = Some(GradientGeom { start: Point::new(100.0, 150.0), end: Point::new(200.0, 150.0), aspect: 1.0, focal: None });
+        d.node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(Box::new(g)));
+        d
+    }
+
+    /// Whether inks `a` and `b` are the same, to within rounding.
+    fn same_inks(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
+    }
+
+    /// In a CMYK document the canvas draws a gradient's stops separated into inks and mixes them
+    /// linearly as inks: a Shift-click samples that CMYK color, halfway between the stops' own
+    /// inks. An RGB document keeps the display mix.
+    #[test]
+    fn cmyk_documents_sample_gradients_as_their_inks_mix() {
+        use vectorcraft_doc::ColorMode;
+        let (cyan, red) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+        let (s, p) = (Selection::default(), paint());
+        let mid = Point::new(150.0, 150.0);
+        let d = doc_with_gradient_rect(ColorMode::Cmyk, cyan, red);
+        let inks = doc_inks(&d).unwrap_or_else(|| panic!("a CMYK document draws ink planes"));
+        let red_inks = inks.to_cmyk(&red, inks.settings().intent);
+        let sampled = sample_color_at(&cx(&d, &s, &p), mid).unwrap_or_else(|| panic!("a color"));
+        assert_eq!(sampled.model(), cms::Model::Cmyk, "{sampled:?}");
+        let half: [f32; 4] = std::array::from_fn(|i| (cyan.to_cmyk()[i] + red_inks[i]) / 2.0);
+        assert!(same_inks(sampled.to_cmyk(), half), "{sampled:?} vs {half:?}");
+        // The display mix of the same stops is another color.
+        let rgb = doc_with_gradient_rect(ColorMode::Rgb, cyan, red);
+        assert!(doc_inks(&rgb).is_none());
+        let shown = sample_color_at(&cx(&rgb, &s, &p), mid).unwrap_or_else(|| panic!("a color"));
+        assert_eq!(shown.model(), cms::Model::Rgb, "{shown:?}");
+        let off = inks.to_cmyk(&shown, inks.settings().intent).iter().zip(half).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+        assert!(off > 0.02, "the display mix separates to other inks: {shown:?}");
+        // Stops that are all CMYK keep their model: a quarter of the way, three quarters of one
+        // stop's inks and a quarter of the other's.
+        let magenta = Color::cmyk(0.0, 1.0, 0.0, 0.2);
+        let d = doc_with_gradient_rect(ColorMode::Cmyk, cyan, magenta);
+        let quarter = sample_color_at(&cx(&d, &s, &p), Point::new(125.0, 150.0)).unwrap_or_else(|| panic!("a color"));
+        assert!(same_inks(quarter.to_cmyk(), [0.75, 0.25, 0.0, 0.05]), "{quarter:?}");
+        // A Shift-click on the canvas sends that CMYK color.
+        let shift = Mods { shift: true, ..Default::default() };
+        let a = EyedropperTool::default().pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, 125.0, 150.0).with_mods(shift));
+        assert_eq!(a, vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color_json(&quarter) }))]);
+    }
+
+    /// A gradient in a pattern's tile art mixes as inks in a CMYK document, and as display colors
+    /// in an RGB one.
+    #[test]
+    fn pattern_tile_gradients_follow_the_document_color_mode() {
+        use craft_geom::{Affine, Rect};
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        use vectorcraft_doc::ColorMode;
+        let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.2))];
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+        g.geom = Some(GradientGeom { start: Point::new(0.0, 50.0), end: Point::new(100.0, 50.0), aspect: 1.0, focal: None });
+        let (s, p) = (Selection::default(), paint());
+        let at = |mode| {
+            let (mut d, id) = doc_with_rect();
+            d.color_mode = mode;
+            let mut def =
+                vectorcraft_doc::PatternDef::new("Fade", vec![filled_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Paint::Gradient(Box::new(g.clone())))]);
+            def.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+            d.patterns.push(def);
+            d.node_mut(id).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Fade".into(), xf: Affine::translate((100.0, 100.0)) });
+            // A quarter of the way along the tile's gradient.
+            sample_color_at(&cx(&d, &s, &p), Point::new(125.0, 150.0)).unwrap_or_else(|| panic!("a color"))
+        };
+        let inked = at(ColorMode::Cmyk);
+        assert!(inked.model() == cms::Model::Cmyk && same_inks(inked.to_cmyk(), [0.75, 0.25, 0.0, 0.05]), "{inked:?}");
+        assert_eq!(at(ColorMode::Rgb).model(), cms::Model::Rgb);
+    }
+
+    /// A radial gradient in a CMYK document mixes as inks along its radius too.
+    #[test]
+    fn cmyk_radial_gradients_sample_as_inks() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Radial, stops));
+        g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
+        let paint = Paint::Gradient(Box::new(g));
+        let inks = cms::for_document(None, None);
+        let blue = inks.to_cmyk(&Color::rgb(0.0, 0.0, 1.0), inks.settings().intent);
+        // 50 pt from the centre, straight down: halfway along the radius.
+        let c = paint_color_at(&paint, None, Point::new(0.0, 50.0), Some(&inks)).unwrap_or_else(|| panic!("a color"));
+        let half: [f32; 4] = std::array::from_fn(|i| ([1.0, 0.0, 0.0, 0.0][i] + blue[i]) / 2.0);
+        assert!(c.model() == cms::Model::Cmyk && same_inks(c.to_cmyk(), half), "{c:?} vs {half:?}");
+    }
+
+    /// Generated midpoint colors separate before the sampler mixes adjacent ink stops, just as
+    /// the canvas expands the gradient before painting its ink planes.
+    #[test]
+    fn moved_midpoint_samples_match_expanded_ink_stops() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let inks = cms::Cms::new(&cms::ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..Default::default() }).unwrap();
+        for (a, b) in [
+            (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.2)),
+            (Color::gray(0.1), Color::gray(0.9)),
+            (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0)),
+        ] {
+            let mut gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+            gradient.stops[0].midpoint = 0.25;
+            let stops = cms::with_active(Arc::new(inks.clone()), || gradient.expanded_stops());
+            let mut g = GradientPaint::new(gradient);
+            g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
+            let paint = Paint::Gradient(Box::new(g));
+            for t in [0.125, 0.25, 0.625] {
+                let pair = stops.windows(2).find(|w| t >= w[0].0 && t <= w[1].0).unwrap();
+                let fraction = (t - pair[0].0) / (pair[1].0 - pair[0].0);
+                let left = inks.to_cmyk(&pair[0].1, inks.settings().intent);
+                let right = inks.to_cmyk(&pair[1].1, inks.settings().intent);
+                let want = std::array::from_fn(|i| left[i] + (right[i] - left[i]) * fraction);
+                let got = paint_color_at(&paint, None, Point::new(f64::from(t) * 100.0, 0.0), Some(&inks)).unwrap();
+                assert!(same_inks(got.to_cmyk(), want), "{a:?} to {b:?} at {t}: {got:?} vs {want:?}");
+                let Paint::Gradient(g) = &paint else { panic!("a gradient paint") };
+                let rgb = paint_color_at(&paint, None, Point::new(f64::from(t) * 100.0, 0.0), None).unwrap();
+                assert_eq!(rgb, g.gradient.sample(t).0, "RGB documents retain their display mix");
+            }
+            let Paint::Gradient(mut g) = paint else { panic!("a gradient paint") };
+            g.geom = None;
+            assert!(paint_color_at(&Paint::Gradient(g), None, Point::ZERO, Some(&inks)).is_none(), "no geometry or bounds gives no sample");
+        }
+    }
+
+    /// A supplied document profile controls generated colors even when another document is active.
+    #[test]
+    fn supplied_ink_context_controls_midpoints_and_restores_active_settings() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let supplied = Arc::new(Cms::new(&cms::ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..Default::default() }).unwrap());
+        let other = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        for midpoint in [0.25, 0.5] {
+            let mut gradient = Gradient::new(
+                GradientKind::Linear,
+                vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.2))],
+            );
+            gradient.stops[0].midpoint = midpoint;
+            let mut g = GradientPaint::new(gradient);
+            g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
+            let paint = Paint::Gradient(Box::new(g));
+            let at = Point::new(25.0, 0.0);
+            let want = cms::with_active(supplied.clone(), || paint_color_at(&paint, None, at, Some(&supplied)).unwrap());
+            cms::with_active(other.clone(), || {
+                let got = paint_color_at(&paint, None, at, Some(&supplied)).unwrap();
+                assert!(same_inks(got.to_cmyk(), want.to_cmyk()), "midpoint {midpoint}: {got:?} vs {want:?}");
+                assert!(Arc::ptr_eq(&cms::active(), &other), "sampling restores the active context");
+                let Paint::Gradient(g) = &paint else { panic!("gradient") };
+                assert_eq!(paint_color_at(&paint, None, at, None).unwrap(), g.gradient.sample(0.25).0);
+                let mut missing = g.clone();
+                missing.geom = None;
+                assert!(paint_color_at(&Paint::Gradient(missing), None, at, Some(&supplied)).is_none());
+                assert!(Arc::ptr_eq(&cms::active(), &other), "failed sampling preserves the active context");
+            });
+        }
     }
 
     /// An unstroked rectangle of `d` filled with `color`.

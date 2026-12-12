@@ -51,7 +51,7 @@ use craft::ui::sections::{DropAction, FooterAction, FooterBar};
 use craft::ui::tile_grid::{BadgeKind, BadgeSlot, Tile, TileBadge, TileGrid};
 use egui::{Color32, Rect, Ui};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Document, ExportAsset, Node, NodeId};
+use vectorcraft_doc::{ColorMode, Document, ExportAsset, Node, NodeId};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::{FORMATS_3D, SCREEN_SETTINGS_KEYS, format_3d_label, screen_export_preset_list};
 
@@ -119,13 +119,14 @@ type Revision = (u64, u64);
 
 /// Asset `a` of `doc` (document uid and revision `revision`) fitted into `r` on white. Rendered once
 /// per look of its objects (an edited object is a new allocation, so its address is a free change
-/// detector, as in the Layers panel).
+/// detector, as in the Layers panel) and of the document's color mode (a CMYK document's objects
+/// are drawn through ink planes).
 pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Document, a: &ExportAsset, r: Rect) {
     thread_local! {
         static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
         /// The addresses of each asset's objects in one document revision (no tree walks per frame).
         static KEYS: RefCell<(Revision, HashMap<u64, Look>)> = RefCell::new(Default::default());
-        static CACHE: crate::graphics::TexCache<HashMap<(Look, u32), egui::TextureHandle>> = crate::graphics::TexCache::default();
+        static CACHE: crate::graphics::TexCache<HashMap<(Look, u32, bool), egui::TextureHandle>> = crate::graphics::TexCache::default();
     }
     painter.rect_filled(r, 0.0, Color32::WHITE);
     if !painter.clip_rect().intersects(r) {
@@ -140,7 +141,7 @@ pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Doc
         k.1.entry(a.id).or_insert_with(|| ids().iter().filter_map(|id| doc.node(*id)).map(|n| std::ptr::from_ref(n) as usize).collect()).clone()
     });
     let px = (r.width() * painter.ctx().pixels_per_point()).round().max(8.0) as u32;
-    let key = (nodes, px);
+    let key = (nodes, px, doc.color_mode == ColorMode::Cmyk);
     let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).or_else(|| {
         let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
         let color = RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px))?;
@@ -159,17 +160,19 @@ pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Doc
     }
 }
 
-/// The objects `art` of `doc` (back to front) fitted into `px` pixels square, transparent: the
-/// image of an asset's tile. `None` when they have no bounds.
+/// The objects `art` of `doc` (back to front) fitted into `px` pixels square, on the white paper
+/// the tile shows them on (in a CMYK document the paper goes under the art on each ink plane, as on
+/// the page): the image of an asset's tile. `None` when they have no bounds.
 pub(super) fn thumb_image(r: &mut vectorcraft_render::Renderer, doc: &Document, art: &[&Node], px: u32) -> Option<egui::ColorImage> {
     // Same Art Optimized supersample as assets.export (#983): abutting fills leave no seam in
     // the tile (Layers row thumbs stay cheap without it).
     let opts = vectorcraft_render::RenderOptions { image_mips: true, precise: true, supersample: true, ..Default::default() };
+    const PAPER: Option<[u8; 4]> = Some([255, 255, 255, 255]);
     let img = match art {
-        [one] => r.render_node_thumbnail_words_with(doc, one, px, None, &opts),
+        [one] => r.render_node_thumbnail_words_with(doc, one, px, PAPER, &opts),
         many => {
             let group = Node::group(NodeId(0), many.iter().map(|n| Arc::new((*n).clone())).collect());
-            r.render_node_thumbnail_words_with(doc, &group, px, None, &opts)
+            r.render_node_thumbnail_words_with(doc, &group, px, PAPER, &opts)
         }
     }?;
     Some(crate::canvas::color_image_owned(img))

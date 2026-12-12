@@ -1908,6 +1908,57 @@ fn finish_size(p: &mut crate::tests::panel_harness::Panel) {
     p.key(egui::Key::Enter, egui::Modifiers::NONE);
 }
 
+/// The bars' Font Size field shows a size with the type unit's decimals, three in points and four in millimeters, and
+/// takes a typed change that small.
+#[test]
+fn the_bars_font_size_shows_the_type_units_decimals() {
+    use crate::tests::panel_harness::Panel;
+    for (bar, draw) in BARS {
+        let (mut app, a, _) = two_texts();
+        app.run("text.setStyle", json!({"ids": [a], "size": 10.125})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        let size = |p: &Panel| p.value(tl!("Font Size"));
+        let type_size = |p: &mut Panel, text: &str| {
+            p.focus(tl!("Font Size"));
+            p.key(egui::Key::A, egui::Modifiers::COMMAND);
+            p.type_text(text);
+            p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        };
+        assert_eq!(size(&p), Some("10.125 pt".to_owned()), "{bar}: points show three decimals");
+        type_size(&mut p, "10.126");
+        assert_eq!(run_sizes(&p.app(), a), [("Ab".to_string(), 10.126)], "{bar}: a typed size of three decimals");
+
+        p.app().run("text.setStyle", json!({"ids": [a], "size": 100})).unwrap();
+        p.app().run("prefs.set", json!({"key": "unitsType", "value": "millimeters"})).unwrap();
+        p.frame();
+        assert_eq!(size(&p), Some("35.2778 mm".to_owned()), "{bar}: millimeters show four decimals");
+        type_size(&mut p, "35.2788");
+        let typed = run_sizes(&p.app(), a)[0].1;
+        assert!((typed - 35.2788 * 72.0 / 25.4).abs() < 1e-6, "{bar}: a 0.001 mm change sets the size: {typed}");
+    }
+}
+
+/// A preset picked from the bars' Font Size list sets that size, in points and in another type unit.
+#[test]
+fn a_bars_font_size_preset_sets_its_size_in_any_type_unit() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    for (unit, label) in [("points", "72"), ("millimeters", "25.4")] {
+        for (bar, draw) in BARS {
+            let (mut app, a, _) = two_texts();
+            app.run("prefs.set", json!({"key": "unitsType", "value": unit})).unwrap();
+            app.run("select.set", json!({"ids": [a]})).unwrap();
+            let mut p = Panel::new(app, draw);
+            p.focus(tl!("Font Size"));
+            p.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+            p.frame();
+            p.click_role(label, Role::LIST_BOX_OPTION);
+            assert_eq!(run_sizes(&p.app(), a), [("Ab".to_string(), 72.0)], "{bar}: {unit}");
+        }
+    }
+}
+
 /// Each run of the text `id` with its size.
 fn run_sizes(app: &VectorcraftApp, id: u64) -> Vec<(String, f64)> {
     block_text(app, NodeId(id)).runs.iter().map(|r| (r.text.clone(), r.style.size)).collect()

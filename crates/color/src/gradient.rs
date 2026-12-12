@@ -377,7 +377,8 @@ impl GradientStop {
 /// The colour and opacity at `t` between stops `a` and `b`, through `a`'s midpoint (`u` = midpoint
 /// maps to `v` = ½), mixed by `mix`.
 fn between(a: &GradientStop, b: &GradientStop, t: f32, mix: &impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
-    let span = (b.offset - a.offset).max(1e-6);
+    let span = b.offset - a.offset;
+    let span = if span > 0.0 { span } else { 1e-6 };
     let u = (t - a.offset) / span;
     let m = a.midpoint.clamp(0.01, 0.99);
     let v = if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) };
@@ -627,6 +628,29 @@ impl Gradient {
     pub fn expanded_stops(&self) -> Vec<(f32, Color, f32)> {
         self.expanded().map(|(t, c, o, _)| (t, c, o)).collect()
     }
+    /// Whether [`Self::sample_keep_model`] already mixes the stops as ink planes draw them,
+    /// linearly in their inks: a Classic gradient whose expanded stops (including generated
+    /// midpoint colors) are all CMYK or all gray, and a gradient without stops.
+    pub fn mixes_as_inks(&self) -> bool {
+        use crate::cms::Model;
+        let Some(first) = self.stops.first() else { return true };
+        let model = first.color.model();
+        self.method.is_classic() && matches!(model, Model::Cmyk | Model::Gray) && self.expanded().all(|(_, color, _, _)| color.model() == model)
+    }
+    /// The gradient as ink planes draw it: [`Self::as_classic_curve`] with each stop separated
+    /// into CMYK inks by `inks`, so [`Self::sample_keep_model`] mixes the inks linearly between
+    /// them. `None` when its stops already mix that way ([`Self::mixes_as_inks`]).
+    pub fn in_inks(&self, inks: impl Fn(&Color) -> [f32; 4]) -> Option<Gradient> {
+        if self.mixes_as_inks() {
+            return None;
+        }
+        let mut g = self.as_classic_curve();
+        for s in &mut g.stops {
+            let [c, m, y, k] = inks(&s.color);
+            s.color = Color::cmyk(c, m, y, k);
+        }
+        Some(g)
+    }
     /// [`Self::expanded_stops`], each stop that stands for a midpoint with that midpoint (`None`
     /// on the gradient's own stops and a Perceptual gradient's other in-between stops).
     pub fn expanded(&self) -> impl Iterator<Item = (f32, Color, f32, Option<f32>)> + '_ {
@@ -841,11 +865,11 @@ impl Gradient {
         // gradient meet), the piece starts with the color after the step; sampling gives the one
         // before it.
         let first = match expanded.iter().rev().find(|(t, ..)| *t == from) {
-            Some(&(_, color, opacity)) if d > 1e-6 => GradientStop { opacity, ..GradientStop::new(0.0, color) },
+            Some(&(_, color, opacity)) if d > 0.0 => GradientStop { opacity, ..GradientStop::new(0.0, color) },
             _ => stop(0.0, from),
         };
         let mut stops = vec![first];
-        if d > 1e-6 {
+        if d > 0.0 {
             stops.extend(
                 expanded
                     .into_iter()
@@ -928,7 +952,8 @@ pub fn midpoint_pos(stops: &[GradientStop], i: usize) -> Option<f32> {
 /// Inverse of [`midpoint_pos`]: the relative midpoint for an absolute position.
 pub fn midpoint_from_pos(stops: &[GradientStop], i: usize, pos: f32) -> Option<f32> {
     let (a, b) = (stops.get(i)?, stops.get(i + 1)?);
-    let span = (b.offset - a.offset).max(1e-6);
+    let span = b.offset - a.offset;
+    let span = if span > 0.0 { span } else { 1e-6 };
     Some(((pos - a.offset) / span).clamp(0.13, 0.87))
 }
 
@@ -1515,7 +1540,7 @@ impl<const N: usize> Ramp<N> {
         for w in self.stops.windows(2) {
             let ((a, ca), (b, cb)) = (w[0], w[1]);
             if t <= b {
-                let u = if b - a > 1e-9 { (t - a) / (b - a) } else { 1.0 };
+                let u = if b > a { (t - a) / (b - a) } else { 1.0 };
                 return std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u);
             }
         }

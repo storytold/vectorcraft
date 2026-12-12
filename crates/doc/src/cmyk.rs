@@ -11,8 +11,10 @@ use std::sync::Arc;
 
 use crate::ImageBlob;
 
-/// Most pixels a CMYK image is decoded with (256 MB of samples): larger ones decode as RGB.
-pub const MAX_CMYK_PIXELS: u64 = 1 << 26;
+/// Most pixels a CMYK image is decoded with: as many as [`crate::MAX_RASTER_ALLOC`] holds at four
+/// bytes a pixel (536,870,912 on the desktop, 134,217,728 in the web app), the most an image's
+/// pixels are decoded to as RGBA. Larger ones aren't read as inks.
+pub const MAX_CMYK_PIXELS: u64 = crate::MAX_RASTER_ALLOC / 4;
 
 /// The ink amounts of a CMYK image: C, M, Y and K bytes per pixel, 0 is no ink.
 #[derive(Clone, Debug, PartialEq)]
@@ -922,7 +924,8 @@ fn sample_inks(inks: &Inks, x: f64, y: f64, size: u32) -> Option<[u8; 4]> {
 /// The ink amounts of a four-component JPEG (its samples inverted back; YCCK converted to CMYK
 /// first, as JPEG readers do).
 fn jpeg_inks(bytes: &[u8]) -> Option<Inks> {
-    let limits = craft_image_codecs::Limits { max_pixels: MAX_CMYK_PIXELS, ..craft_image_codecs::Limits::default() };
+    let limits =
+        craft_image_codecs::Limits { max_pixels: MAX_CMYK_PIXELS, max_alloc: crate::MAX_RASTER_ALLOC, ..craft_image_codecs::Limits::default() };
     let image = craft_image_codecs::jpeg_inks::decode_jpeg_inks(bytes, &limits).ok()?;
     let (w, h) = image.dimensions();
     Inks::new(w, h, image.into_data())
@@ -1662,7 +1665,7 @@ mod tests {
     fn a_tiff_whose_decode_with_its_rgba_takes_more_than_the_allowance_is_refused() {
         let side = 8192u32;
         let n = usize::try_from(u64::from(side) * u64::from(side)).unwrap();
-        assert_eq!(u64::try_from(n).unwrap(), MAX_CMYK_PIXELS);
+        assert!(u64::try_from(n).unwrap() <= MAX_CMYK_PIXELS);
         let max = usize::try_from(crate::MAX_RASTER_ALLOC).unwrap();
         // One sample fewer than fills the allowance: the samples alone fit.
         let per = max / n - 1;
@@ -2109,6 +2112,23 @@ mod tests {
         assert_eq!(samples, [255, 0, 0, 0]);
     }
 
+    /// An opaque 8-bit CMYK TIFF of more than 2²⁶ pixels (8,193 × 8,192) is stored as it is and
+    /// read back with its inks.
+    #[test]
+    fn a_cmyk_tiff_of_more_than_64_megapixels_keeps_its_inks() {
+        let (width, rows) = (8193u32, 8192u32);
+        assert!(u64::from(width) * u64::from(rows) > 1 << 26);
+        let mut data = vec![0u8; usize::try_from(u64::from(width) * u64::from(rows) * 4).unwrap()];
+        data[..4].copy_from_slice(&[10, 20, 30, 40]);
+        let last = data.len() - 4;
+        data[last..].copy_from_slice(&[50, 60, 70, 80]);
+        let inks = Inks::new(width, rows, data).expect("within the limit");
+        let blob = ImageBlob::cmyk_tiff(&inks).unwrap();
+        assert!(blob.is_cmyk());
+        assert_eq!(stored_cmyk_tiff(&blob.bytes, None).as_deref(), Some(blob.bytes.as_slice()), "stored as it is");
+        assert!(blob.cmyk() == Some(inks), "read with its inks");
+    }
+
     #[test]
     fn a_cmyk_tiff_keeps_its_ink_amounts_and_shows_as_rgb() {
         let b = ImageBlob::cmyk_tiff(&inks()).unwrap();
@@ -2270,7 +2290,9 @@ mod tests {
         }
         assert_eq!(Inks::new(2, 2, vec![0; 15]), None, "too few samples");
         assert_eq!(Inks::new(0, 2, vec![]), None, "empty");
-        assert_eq!(Inks::new(1 << 14, 1 << 13, vec![]), None, "too large");
+        let wide = u32::try_from(MAX_CMYK_PIXELS >> 13).unwrap();
+        assert_eq!(pixels(wide, 1 << 13), Some(MAX_CMYK_PIXELS), "at the limit");
+        assert_eq!(pixels(wide + 1, 1 << 13), None, "too large");
     }
 
     /// The CMYK JPEG reader before craft-image-codecs read the inks (zune-jpeg, every sample

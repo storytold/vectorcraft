@@ -4829,6 +4829,32 @@ fn reads_for_the_same_file(doc: &Document) -> (usize, usize) {
     (kept_reads, last_reads)
 }
 
+/// The data of a document that shows one image three times is hardly larger than one that shows it
+/// once: the samples are in it once, and all three images read back.
+#[test]
+fn an_image_placed_again_hardly_grows_the_data() {
+    let mut x = 1u32;
+    let pixels = image::RgbImage::from_fn(300, 300, |_, _| {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgb([(x >> 24) as u8, (x >> 16) as u8, (x >> 8) as u8])
+    });
+    let blob = ImageBlob::png(png_of(pixels.into()));
+    let data = |times| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        for i in 0..times {
+            let xf = Affine::translate((60.0 * f64::from(i), 10.0)) * Affine::scale(0.1 + 0.02 * f64::from(i));
+            let image = image_node(&mut doc, blob.clone(), (300, 300), xf, None);
+            doc.insert(Some(layer), usize::MAX, image).unwrap();
+        }
+        let images = read_back(&doc).layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).count();
+        assert_eq!(images, usize::try_from(times).unwrap());
+        private_data(&doc, &opts()).unwrap().0.data.len()
+    };
+    let (once, thrice) = (data(1), data(3));
+    assert!(thrice < once + once / 20, "{thrice} bytes, {once} for one image");
+}
+
 /// Two images placed one after the other 25 times each are each read once in a save, and the file
 /// is the same as when only the image read last is kept.
 #[test]

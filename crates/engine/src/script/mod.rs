@@ -2851,7 +2851,7 @@ impl Session {
             st.history = std::mem::take(&mut b.history);
             st.recovery.clone_from(&b.recovery);
             if changed {
-                st.push_undo(STEP_LABEL.to_string(), b.doc.clone(), Arc::new(b.selection.clone()), Some(gradient_marks));
+                st.push_undo(STEP_LABEL.to_string(), st.saved_from(&b.doc), Arc::new(b.selection.clone()), Some(gradient_marks));
                 changed_names.push(st.title());
             }
             if changed || st.revision != b.revision {

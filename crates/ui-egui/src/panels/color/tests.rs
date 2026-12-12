@@ -135,7 +135,7 @@ fn a_color_panel_recent_chip_reapplies_its_cmyk_inks() {
     assert_ne!(target_now(&app).color(), Some(ink));
 
     let mut panel = Panel::new(app, show);
-    panel.click(&srgba(&ink).to_hex());
+    panel.click("C 25% M 75% Y 50% K 13%");
     assert_eq!(target_now(&panel.app()).color(), Some(ink));
     assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::CmykSliders));
     panel.click(&srgba(&rgb).to_hex());
@@ -167,9 +167,41 @@ fn a_color_panel_recent_chip_reapplies_its_lab_values() {
 
         let mut panel = Panel::new(app, show);
         for lab in [inside, outside] {
-            panel.click(&srgba(&lab).to_hex());
+            panel.click(&crate::panels::libraries::own_value(&lab));
             assert_eq!(target_now(&panel.app()).color(), Some(lab), "{case}");
             assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::LabSliders), "{case}");
+        }
+    }
+}
+
+/// Each Recent Colors chip of the Color and Swatches panels is named by its color's values in the color's own model, and
+/// hovering it shows them: hex only for an RGB color (#11408).
+#[test]
+fn a_recent_chip_shows_its_color_in_its_own_model() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for (name, show) in [("Color", show as fn(&mut VectorcraftApp, &mut Ui)), ("Swatches", crate::panels::swatches::show)] {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        app.session.recent_colors.clear();
+        let colors = [Color::rgb8(35, 91, 176), Color::Gray { k: 0.4 }, Color::lab(52.0, 70.0, -30.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)];
+        for color in colors {
+            app.run("paint.setFill", json!({"color": color_json(&color), "keepModel": true})).unwrap();
+        }
+        assert_eq!(app.session.recent_colors.iter().copied().rev().collect::<Vec<_>>(), colors, "{name}: the stored colors");
+
+        let mut panel = Panel::new(app, show);
+        for value in ["C 0% M 100% Y 0% K 0%", "K 40%", "L 52 a 70 b -30", "#235bb0"] {
+            panel.frame();
+            assert!(panel.shows_role(value, Role::LIST_BOX_OPTION), "{name}: a chip named {value}");
+            assert!(panel.painted(value).is_empty(), "{name}: {value} is not painted before the chip is hovered");
+            panel.hover(value);
+            panel.advance(2.0);
+            panel.frame();
+            panel.frame();
+            assert!(!panel.painted(value).is_empty(), "{name}: the tooltip shows {value}");
         }
     }
 }
@@ -191,7 +223,7 @@ fn a_gray_recent_chip_keeps_the_rgb_sliders() {
     assert_eq!(shown_mode(&app), Some(ColorPanelMode::RgbSliders));
 
     let mut panel = Panel::new(app, show);
-    panel.click(&srgba(&gray).to_hex());
+    panel.click("K 40%");
     assert!(matches!(target_now(&panel.app()).color(), Some(Color::Rgb { .. })), "{:?}", target_now(&panel.app()).color());
     assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::RgbSliders));
 }

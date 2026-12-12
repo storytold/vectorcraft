@@ -1,9 +1,10 @@
 use super::save::{
-    ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files, report_saved,
-    report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded, write_named,
+    WriteContext, ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files, report_saved,
+    report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded, write_named_for,
     write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
+use crate::file_asks::Owner;
 use crate::panels::actions::{WriteSnapshot, WrittenStep};
 
 /// The status once an export was cancelled.
@@ -71,12 +72,18 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
     // before the format is looked up and the document drawn.
     app.session.finish_plugin_loads();
     let f = fileio::writable_format(format, path.as_deref())?;
+    if selection && f.id == "eps" {
+        fileio::eps::check_scoped_export(&params, "document.exportSelection").map_err(|e| e.to_string())?;
+    }
     // A Shape Builder merge still being computed for a click is exported with the document.
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);
     // A `.ai` file names the view's active artboard.
     remember_active_artboard(app);
     let st = app.session.active().ok_or("no document")?;
+    if f.id == "eps" {
+        fileio::eps::check_editable_scope(&st.doc, &params).map_err(|e| e.to_string())?;
+    }
     let checked = fileio::expand_export_presets(&app.session, "file.exportAs", f, &params).map_err(|e| e.to_string())?;
     fileio::check_linked_scripts("file.exportAs", f.id, st, &checked).map_err(|e| e.to_string())?;
     let doc = if selection {
@@ -327,9 +334,21 @@ pub(crate) fn save_command_output_named(
     params: Value,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    save_command_output_named_for(app, WriteContext { owner: Owner::Document, over: None }, id, name, params, then)
+}
+
+/// [`save_command_output_named`] with an explicit picker lifetime and error parent.
+pub(crate) fn save_command_output_named_for(
+    app: &mut VectorcraftApp,
+    context: WriteContext,
+    id: &str,
+    name: &str,
+    params: Value,
+    then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
     let mut v = app.session.execute(id, &params).map_err(|e| e.to_string())?;
     let bytes = take_output(&mut v)?;
-    write_named(app, None, name, bytes, move |app, path| {
+    write_named_for(app, context, None, name, bytes, move |app, path| {
         app.status(format!("Saved {path}"));
         then(app, path)
     })

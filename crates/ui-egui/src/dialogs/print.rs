@@ -131,8 +131,9 @@ struct Open {
 /// The document (uid, revision) and the settings a cached preview belongs to.
 type Stamp = (String, (u64, u64));
 
-/// The document (uid, revision), layers, area and size a picture of the art was made for.
-type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32);
+/// The document (uid, revision), layers, area and size a picture of the art was made for, and for a plate its ink with
+/// the output and color settings, as JSON.
+type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>);
 
 /// What the pump took from the dialog this pass.
 struct Drained {
@@ -953,7 +954,12 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     let at = |x: f64, y: f64| egui::pos2((a * x + c * y + e) as f32, (b * x + d * y + f) as f32);
     let image = egui::Rect::from_points(&[at(area.x0, area.y0), at(area.x1, area.y0), at(area.x1, area.y1), at(area.x0, area.y1)]);
     let layers = serde_json::from_value::<PrintLayers>(settings["printLayers"].clone()).unwrap_or(PrintLayers::VisiblePrintable);
-    let texture = art_texture(app, open, layers, area)?;
+    // A separation's sheet shows its ink's plate, separated with the settings the preview was made for.
+    let plate = match sheet["ink"].as_str() {
+        Some(ink) => Some((serde_json::from_value::<PrintSettings>(pv["settings"].clone()).ok()?, ink)),
+        None => None,
+    };
+    let texture = art_texture(app, open, layers, area, plate)?;
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
         sheet["copies"].as_array().map(|a| a.iter().filter_map(rect_of).map(|r| egui_rect(&r)).collect()).unwrap_or_default();
@@ -1022,23 +1028,58 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// The art of `area` as it prints (only the layers that print); kept until the document, the layers or the area change.
-fn art_texture(app: &mut VectorcraftApp, open: &mut Open, layers: PrintLayers, area: DRect) -> Option<egui::TextureHandle> {
+/// The art of `area` as it prints ([`art_image`]); kept until the document, the layers, the area or the plate change.
+fn art_texture(
+    app: &mut VectorcraftApp,
+    open: &mut Open,
+    layers: PrintLayers,
+    area: DRect,
+    plate: Option<(PrintSettings, &str)>,
+) -> Option<egui::TextureHandle> {
     let st = app.session.active()?;
-    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32);
+    // A plate also changes with the output and color settings it is separated with.
+    let separated = match &plate {
+        Some((set, ink)) => Some(serde_json::to_string(&(ink, &set.output, &set.color)).ok()?),
+        None => None,
+    };
+    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated);
     if let Some((k, tex)) = &open.art
         && *k == key
     {
         return Some(tex.clone());
     }
-    // The artboards' background colors print behind the art.
-    let mut doc = st.doc.with_artboard_fills(0..st.doc.artboards.len()).unwrap_or_else(|| (*st.doc).clone());
-    vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
-    let image = graphics::region_image(&doc, area, ART_PX as u32);
+    let image = art_image(&st.doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)));
     let ctx = app.ui_ctx.clone()?;
     let tex = ctx.load_texture("print-preview-art", image, egui::TextureOptions::LINEAR);
     open.art = Some((key, tex.clone()));
     Some(tex)
+}
+
+/// The picture of `area` of `doc` as a sheet prints it: the layers that print, with the artboards' background colors
+/// behind them. With `plate` (the job's settings and an ink), the picture is that ink's plate, in the gray of its
+/// coverage.
+pub(super) fn art_image(
+    doc: &vectorcraft_doc::Document,
+    layers: PrintLayers,
+    area: DRect,
+    plate: Option<(&PrintSettings, &str)>,
+) -> egui::ColorImage {
+    let mut doc = doc.with_artboard_fills(0..doc.artboards.len()).unwrap_or_else(|| doc.clone());
+    vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
+    if let Some((set, ink)) = plate {
+        // Printing renders raster effects before applying print settings and separating inks.
+        doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
+        doc = vectorcraft_pdf::plate_document(&doc, set, ink);
+    }
+    graphics::region_image_overprints(&doc, area, ART_PX as u32, plate.is_some())
+}
+
+/// The ink of the plate the open dialog's preview picture shows; none for composite art.
+#[cfg(test)]
+pub(super) fn shown_plate(app: &VectorcraftApp) -> Option<String> {
+    let (key, _) = app.print_dialog.open.as_ref()?.art.as_ref()?;
+    let separated: Value = serde_json::from_str(key.5.as_ref()?).ok()?;
+    separated[0].as_str().map(str::to_string)
 }
 
 // ---------- sections ----------
@@ -1501,4 +1542,42 @@ fn summary_texts(pv: &Result<Value, String>, settings: &Value, has_doc: bool) ->
         Err(_) => String::new(),
     };
     [pages, options, warnings]
+}
+
+#[cfg(test)]
+mod plate_cache_tests {
+    use super::*;
+    use crate::Services;
+    use vectorcraft_engine::Session;
+
+    #[test]
+    fn plate_texture_cache_tracks_ink_settings_and_composite_and_handles_missing_state() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let area = DRect::new(0.0, 0.0, 100.0, 100.0);
+        let mut set = PrintSettings::default();
+        set.output.mode = OutputMode::Separations;
+        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).unwrap().id();
+        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).unwrap().id();
+        assert_eq!(cyan, same, "an unchanged plate reuses its texture");
+        let magenta = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        assert_ne!(cyan, magenta, "changing ink redraws the plate");
+        set.color.preserve_numbers = !set.color.preserve_numbers;
+        let color = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        assert_ne!(magenta, color, "changing color settings redraws the plate");
+        set.output.overprint_black = true;
+        let output = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        assert_ne!(color, output, "changing output settings redraws the plate");
+        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None).unwrap().id();
+        assert_ne!(output, composite, "composite art cannot reuse a plate");
+        app.ui_ctx = None;
+        assert!(
+            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).is_none(),
+            "no context cannot upload a new plate"
+        );
+        app.session = Session::new();
+        assert!(art_texture(&mut app, &mut open, set.print_layers, area, None).is_none(), "no document cannot reuse stale art");
+    }
 }

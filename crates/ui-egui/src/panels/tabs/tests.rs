@@ -1393,3 +1393,17 @@ fn a_field_value_typed_before_select_all_takes_the_story_does_not_reach_it() {
     let after_b = paragraph_stops(&panel.app(), b);
     assert_eq!((after_a, after_b), before, "Leader typed for frame {a}'s text, entered after Select All took the story");
 }
+
+/// Each alignment button's symbol is painted with characters the interface fonts have a glyph for, so
+/// no button shows a missing-glyph box in place of its symbol.
+#[test]
+fn the_alignment_buttons_paint_characters_the_interface_fonts_draw() {
+    use craft::ui::fonts::{FontRef, Sample, missing_glyphs};
+    let panel = crate::tests::panel_harness::Panel::new(guide_app(&[40.0]), show);
+    let stack = crate::ui_fonts::stack_without_craft_fonts();
+    for (align, glyph) in ALIGNS {
+        assert_eq!(panel.painted(glyph).len(), 1, "the {align:?} button paints {glyph:?}");
+        let missing = missing_glyphs(&stack, &FontRef::proportional(), [Sample::new("en", "Tabs", glyph)], false);
+        assert!(missing.is_empty(), "the {align:?} button: {missing:?}");
+    }
+}

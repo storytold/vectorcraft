@@ -144,6 +144,38 @@ fn type_sizes_follow_units_type() {
     assert!(reads(p.value("Font size"), Unit::Inches, 24.0), "{:?}", p.value("Font size"));
 }
 
+/// A workspace with its own Type unit shows type sizes in it, a workspace without one shows them in
+/// Preferences ▸ Units ▸ Type, and switching back brings the workspace's unit back.
+#[test]
+fn the_character_panel_shows_type_in_the_current_workspaces_unit() {
+    let mut app = app_with_rect();
+    let id = run(&mut app, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24}))["id"].clone();
+    run(&mut app, "select.set", json!({ "ids": [id] }));
+    app.run("window.workspace.new", json!({"name": "Type in mm"})).unwrap();
+    app.run("window.workspace.setUnits", json!({"type": "Millimeters"})).unwrap();
+    let mut p = Panel::new(app, character::show);
+    assert!(reads(p.value("Font size"), Unit::Millimeters, 24.0), "{:?}", p.value("Font size"));
+    p.app().run("window.workspace", json!({"name": "Essentials"})).unwrap();
+    p.frame();
+    assert!(reads(p.value("Font size"), Unit::Points, 24.0), "Essentials follows Preferences: {:?}", p.value("Font size"));
+    p.app().run("window.workspace", json!({"name": "Type in mm"})).unwrap();
+    p.frame();
+    assert!(reads(p.value("Font size"), Unit::Millimeters, 24.0), "{:?}", p.value("Font size"));
+    assert_eq!(p.app().session.prefs.units_type, "points", "the preference stays");
+}
+
+/// The Stroke panel's Weight shows the stroke unit's decimals, three in points and four in millimeters.
+#[test]
+fn the_stroke_weight_shows_the_stroke_units_decimals() {
+    let mut app = app_with_rect();
+    run(&mut app, "stroke.set", json!({"weight": 1.125}));
+    let mut p = Panel::new(app, stroke::show);
+    assert_eq!(p.value("Weight"), Some("1.125 pt".to_owned()));
+    p.app().run("prefs.set", json!({"key": "unitsStroke", "value": "millimeters"})).unwrap();
+    p.frame();
+    assert_eq!(p.value("Weight"), Some("0.3969 mm".to_owned()));
+}
+
 #[test]
 fn the_preferences_dialog_shows_the_documents_units() {
     let mut app = app_with_rect();

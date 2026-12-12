@@ -2408,7 +2408,7 @@ mod tests {
 
     /// Drags the popover's Black slider most of the way down, lightening the color it edits.
     fn drag_black(panel: &mut crate::tests::panel_harness::Panel) {
-        let black = panel.rect_role("Black", craft::ui::contract::Role::SLIDER);
+        let black = panel.part_rect_role("Black", craft::ui::contract::Role::SLIDER, craft::behavior::PartKey::new("groove")).unwrap();
         let along = |f: f32| egui::pos2(black.left() + f * black.width(), black.center().y);
         panel.drag_between(along(0.95), along(0.05), Modifiers::NONE);
         panel.frame();

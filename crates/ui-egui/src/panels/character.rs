@@ -26,7 +26,7 @@ use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
 use craft::ui::popover::Popover;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
-use craft::ui::runtime::env::Env;
+use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::text::{NumberField, NumberPick};
 use egui::Ui;
@@ -1740,25 +1740,21 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
 fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
     let target = character_target(app, false);
     let unit = type_unit(app);
+    let lengths = LengthUnits::new(UnitKind::Points, unit.kind, unit.pixels_per_inch);
     let scale = unit_scale(unit);
     let units = Env::of(ui).units();
     let presets: Vec<Entry<NumberPick>> = SIZE_PRESETS
         .iter()
         .map(|&p| {
-            let n = f64::from(p) * scale;
-            Entry::new(NumberPick::Number(n), units.number(n, 0..=2))
+            let points = f64::from(p);
+            Entry::new(NumberPick::Number(points), units.number(points * scale, 0..=2))
         })
         .collect();
-    let mut size = shared_effective(app, |s| s.size).map(|v| v * scale);
-    let out = NumberField::new(name, Bind::bound(&mut size))
-        .unit_kind(unit.kind)
-        .range(0.1 * scale..=1296.0 * scale)
-        .presets(&presets)
-        .edit_target(&target)
-        .show(ui);
+    let mut size = shared_effective(app, |s| s.size);
+    let out = NumberField::length(name, Bind::bound(&mut size), lengths).range(0.1..=1296.0).presets(&presets).edit_target(&target).show(ui);
     apply_edits(app, &out.edit, EditPath::Scope, |app, value, _| {
         if let Some(v) = value {
-            style(app, json!({"size": v / scale}));
+            style(app, json!({ "size": v }));
         }
     });
 }

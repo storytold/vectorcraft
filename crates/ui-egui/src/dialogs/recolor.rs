@@ -1747,6 +1747,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         if let Some(d) = host.get_mut_by_id::<RecolorDialog>(id)
             && let Some((row, c)) = d.picked.take()
         {
+            let exact = d.picked_model.take().filter(|(r, _)| *r == row).map(|(_, c)| c);
             // A row that changed between the picker's OK and this pass takes neither the colour nor the swatch.
             if let Some(was) = d.picked_row.take()
                 && rows(&d.fields).get(row) != Some(&was)
@@ -1756,10 +1757,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 return;
             }
             // The picker answers display sRGB: the same colour in the working RGB space. A colour picked as RGB
-            // keeps the model of the row's new colour (CMYK in a CMYK document).
+            // keeps the model of the row's new colour (CMYK in a CMYK document); inks or Lab values the picker's
+            // fields answered stay as they are, in their own model.
             let picked = crate::screen_color::sampled(&vectorcraft_color::cms::active(), [c.r, c.g, c.b]);
             let was = rows(&d.fields).get(row).and_then(to_color);
-            let in_model = was.map_or(picked, |was| keep_model(was, picked));
+            let in_model = exact.unwrap_or_else(|| was.map_or(picked, |was| keep_model(was, picked)));
             // A colour picked from a global or spot swatch is that swatch, in its own colour model; one
             // picked from another swatch takes the row's swatch away.
             match d.picked_swatch.take().filter(|(r, _)| *r == row) {
@@ -1773,8 +1775,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     // Pick from Swatches opens the picker on its swatches view.
     let request = work.run(app).and_then(|(row, swatches)| {
         let r = rows(&work.fields).into_iter().nth(row)?;
-        let color = to_color(&r).or_else(|| from_colors(&r).first().copied()).unwrap_or_default();
-        let request = ColorRequest::new(row.to_string(), srgba(&color));
+        let request = ColorRequest::new(row.to_string(), srgba(&picker_color(&r)));
         Some(if swatches { request.on_swatches() } else { request })
     });
     // The preview runs first, so the feed lists what it shows (the group it renames among them).
@@ -1876,6 +1877,29 @@ pub(super) fn answer_swatch(dialogs: &craft::ui::shell::WindowDialogs, parent: D
             d.picked_swatch = Some((row, swatch));
         }
     });
+}
+
+/// The color the Color Picker's OK answered for row `key` of Recolor Artwork `parent` in the model its fields held
+/// (CMYK inks, Lab values), which the pump gives the row in place of the answered sRGB color.
+pub(super) fn answer_model(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, key: &str, color: Color) {
+    let Ok(row) = key.parse() else { return };
+    dialogs.with(|host| {
+        if let Some(d) = host.get_mut_by_id::<RecolorDialog>(parent) {
+            d.picked_model = Some((row, color));
+        }
+    });
+}
+
+/// The color a Color Picker opens on for row `key` of Recolor Artwork `parent` ([`picker_color`]), or `None` when
+/// `parent` is not Recolor Artwork or has no such row.
+pub(super) fn row_color(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, key: &str) -> Option<Color> {
+    let row: usize = key.parse().ok()?;
+    dialogs.with(|host| rows(&host.get_by_id::<RecolorDialog>(parent)?.fields).into_iter().nth(row).map(|r| picker_color(&r)))
+}
+
+/// The color a Color Picker opens on for row `r`: its new color, else its first current color.
+fn picker_color(r: &Value) -> Color {
+    to_color(r).or_else(|| from_colors(r).first().copied()).unwrap_or_default()
 }
 
 /// The row as it was when the Color Picker's OK answered it, which the pump compares with the row
@@ -1993,6 +2017,9 @@ pub(crate) struct RecolorDialog {
     color_request: Option<ColorRequest>,
     /// The row and colour the picker answered, until the pump gives the row that colour.
     picked: Option<(usize, Srgba)>,
+    /// The row and the colour the picker answered in its fields' CMYK or Lab values ([`answer_model`]), which the
+    /// pump gives the row in place of `picked`'s sRGB colour.
+    picked_model: Option<(usize, Color)>,
     /// The row and the swatch the picker's colour was picked from ([`answer_swatch`]), until the pump
     /// gives the row that colour.
     picked_swatch: Option<(usize, Option<(Value, Color)>)>,
@@ -2021,6 +2048,7 @@ impl RecolorDialog {
             row_menu: None,
             color_request: None,
             picked: None,
+            picked_model: None,
             picked_swatch: None,
             picked_row: None,
             theme_tool: edit_tab::ThemePickTool::default(),
@@ -4812,6 +4840,7 @@ mod tests {
         let answer = |rc: &Recolor, was: Value| {
             rc.with_dialog(|_, d| {
                 d.picked = Some((0, green));
+                d.picked_model = Some((0, Color::lab(50.0, 20.0, -30.0)));
                 d.picked_swatch = Some((0, Some((json!({"name": "Ink", "library": "document"}), Color::cmyk(0.0, 1.0, 0.0, 0.0)))));
                 d.picked_row = Some(was);
             })
@@ -4829,6 +4858,9 @@ mod tests {
         assert_eq!(r["to"], changed[0]["to"], "the changed row keeps its color: {r}");
         assert!(r.get(SWATCH).is_none(), "and takes no swatch: {r}");
         assert!(rc.app().ui.status.contains("rows changed"), "{}", rc.app().ui.status);
+        rc.with_dialog(|_, d| d.answer_color("0", green)).unwrap();
+        rc.frame();
+        assert_eq!(to_color(&rc.rows()[0]), Some(Color::rgb(0.0, 1.0, 0.0)), "a later RGB answer takes no stale native values");
         let was = rc.rows()[0].clone();
         answer(&rc, was);
         rc.frame();
@@ -5263,8 +5295,9 @@ mod tests {
 
         rc.double_click(&new).frame();
         let id = picker(&rc).expect("a double-click opens the Color Picker");
-        let color = rc.host(|host, _| host.get::<ColorPickerDialog>().and_then(StackDialog::json_fields)).flatten().unwrap_or_default();
-        assert_eq!(color["color"].as_str(), previewed.map(|c| c.to_hex()).as_deref(), "on the row's new color");
+        // The CMYK row opens on its inks, which the picker shows through the document's CMYK profile.
+        let shown = rc.host(|host, _| host.get::<ColorPickerDialog>().and_then(ColorPickerDialog::current)).flatten().and_then(|p| p.model);
+        assert_eq!(shown, previewed.as_ref().map(crate::panels::color::model_values), "on the row's new color");
         assert_eq!(fill(&rc, &all[0]), to_color(&all[0]), "the picker previews nothing itself");
         rc.host(|host, ctx| host.cancel_by_id(ctx, id));
         rc.frame().frame();
@@ -5284,6 +5317,182 @@ mod tests {
         assert!(rc.app().session.in_interaction(), "the dialog still previews");
         assert_eq!(undo_len(&rc.app()), before, "nothing is committed before Recolor Artwork's OK");
         assert_eq!(fill(&rc, &rows[i]), to_color(&rows[i]), "the art previews the picked color");
+    }
+
+    /// In a CMYK document, the Color Picker opened over a row whose new color is C0 M100 Y0 K0 shows those inks in its
+    /// CMYK fields; OK with nothing changed keeps them exactly, and inks or Lab values set in the fields reach the row as
+    /// set, in their own model.
+    #[test]
+    fn a_new_colors_picker_keeps_its_cmyk_inks() {
+        use craft::color_ui::ui::{ColorPickerDialog, PickedColor};
+        use craft::theme::ModelValues;
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"ids": [id], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+        app.run("paint.setStroke", json!({"ids": [id], "none": true})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let picker = |rc: &Recolor| rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten();
+        let fields = |rc: &Recolor| rc.host(|host, _| host.get::<ColorPickerDialog>().and_then(ColorPickerDialog::current)).flatten();
+        let opening = |rc: &Recolor| rc.host(|host, _| host.get::<ColorPickerDialog>().and_then(ColorPickerDialog::opening)).flatten();
+        // The picker opened on its own on the same inks, which the row's picker shows the same way.
+        let mut rc = Recolor::new(app);
+        rc.app().run("ui.colorPicker", json!({"color": {"c": 0, "m": 100, "y": 0, "k": 0}})).unwrap();
+        rc.frame();
+        let alone = opening(&rc).map(|picked| picked.color).expect("the picker opened on its own");
+        let id = picker(&rc).expect("the picker opened on its own");
+        rc.host(|host, ctx| host.cancel_by_id(ctx, id));
+        rc.frame().frame();
+        rc.app().run("ui.recolorDialog", json!({"colors": [{"c": 0, "m": 100, "y": 0, "k": 0}]})).unwrap();
+        rc.set("method", json!(Method::Exact.id())).unwrap();
+        rc.settled();
+        let magenta = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        assert_eq!(to_color(&rc.rows()[0]), Some(magenta));
+        let new = format!("{} 1", tl!("New"));
+
+        rc.double_click(&new).frame();
+        let id = picker(&rc).expect("a double-click opens the Color Picker");
+        let shown = opening(&rc).map(|picked| picked.color);
+        assert_eq!(shown, Some(alone), "the row's picker shows the inks as the picker opened on its own does");
+        let shown = fields(&rc).and_then(|picked| picked.model);
+        assert_eq!(shown, Some(ModelValues::new("cmyk", &[0.0, 100.0, 0.0, 0.0])), "the CMYK fields show the row's inks");
+        rc.host(|host, ctx| host.confirm_by_id(ctx, id));
+        rc.frame().frame();
+        assert_eq!(to_color(&rc.rows()[0]), Some(magenta), "OK with nothing changed keeps the inks");
+
+        rc.settled().double_click(&new).frame();
+        let id = picker(&rc).expect("the Color Picker opens again");
+        let shown = fields(&rc).map(|picked| picked.color).expect("a color");
+        let mut set = PickedColor::rgb(shown);
+        set.model = Some(ModelValues::new("cmyk", &[20.0, 0.0, 0.0, 10.0]));
+        rc.host(|host, _| host.get_mut_by_id::<ColorPickerDialog>(id).map(|d| d.set_color(set)));
+        assert_eq!(fields(&rc).and_then(|picked| picked.model), set.model, "the fields take the inks");
+        rc.host(|host, ctx| host.confirm_by_id(ctx, id));
+        rc.frame().frame();
+        assert_eq!(to_color(&rc.rows()[0]), Some(Color::cmyk(0.2, 0.0, 0.0, 0.1)), "OK gives the row the inks as set");
+
+        // Lab values set in the fields of a CMYK row's picker stay Lab, as the picker opened on its own keeps them.
+        rc.settled().double_click(&new).frame();
+        let id = picker(&rc).expect("the Color Picker opens a third time");
+        let shown = fields(&rc).map(|picked| picked.color).expect("a color");
+        let mut set = PickedColor::rgb(shown);
+        set.model = Some(ModelValues::new("lab", &[50.0, 20.0, -30.0]));
+        rc.host(|host, _| host.get_mut_by_id::<ColorPickerDialog>(id).map(|d| d.set_color(set)));
+        rc.host(|host, ctx| host.confirm_by_id(ctx, id));
+        rc.frame().frame();
+        assert_eq!(to_color(&rc.rows()[0]), Some(Color::lab(50.0, 20.0, -30.0)), "OK gives the row the Lab values as set");
+    }
+
+    /// In an RGB document, the Color Picker opened over a row whose new color is CMYK shows its inks, and over a row
+    /// whose new color is Lab shows its Lab values; OK with nothing changed keeps each row's color exactly.
+    #[test]
+    fn new_colors_pickers_keep_cmyk_and_lab_rows_in_an_rgb_document() {
+        use craft::color_ui::ui::ColorPickerDialog;
+        use craft::theme::ModelValues;
+        let mut app = app(100);
+        square(&mut app, 10.0, "#ff0000");
+        square(&mut app, 40.0, "#0000ff");
+        app.run("select.all", json!({})).unwrap();
+        let assign = json!([{"c": 0, "m": 100, "y": 0, "k": 0}, {"l": 50, "a": 20, "b": -30}]);
+        let mut rc = opened(app, json!({"colors": assign}));
+        rc.set("method", json!(Method::Exact.id())).unwrap();
+        rc.settled();
+        let picker = |rc: &Recolor| rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten();
+        let fields = |rc: &Recolor| rc.host(|host, _| host.get::<ColorPickerDialog>().and_then(ColorPickerDialog::current)).flatten();
+        let all = rc.rows();
+        let cmyk = all.iter().position(|r| to_color(r) == Some(Color::cmyk(0.0, 1.0, 0.0, 0.0))).expect("the CMYK row");
+        let lab = all.iter().position(|r| to_color(r) == Some(Color::lab(50.0, 20.0, -30.0))).expect("the Lab row");
+        for (row, values) in [(cmyk, ModelValues::new("cmyk", &[0.0, 100.0, 0.0, 0.0])), (lab, ModelValues::new("lab", &[50.0, 20.0, -30.0]))] {
+            rc.settled().double_click(&format!("{} {}", tl!("New"), row + 1)).frame();
+            let id = picker(&rc).expect("a double-click opens the Color Picker");
+            assert_eq!(fields(&rc).and_then(|picked| picked.model), Some(values), "row {row}'s picker shows its values");
+            rc.host(|host, ctx| host.confirm_by_id(ctx, id));
+            rc.frame().frame();
+            assert_eq!(rc.rows()[row], all[row], "OK with nothing changed keeps row {row}");
+        }
+    }
+
+    /// Restoring a linked swatch marks it without replacing the row's native fields. An edit
+    /// clears that link, while Cancel keeps the row and its swatch.
+    #[test]
+    fn linked_row_pickers_keep_native_fields_and_swatch_selection() {
+        use craft::color_ui::ui::{ColorPickerDialog, PickedColor, PickedSwatch};
+        for (color, spot) in [("cmyk 0 100 0 0", true), ("lab 50 60 -20", false)] {
+            let mut app = app(100);
+            app.run("swatch.new", json!({"name": "Native Ink", "color": color, "spot": spot, "global": !spot})).unwrap();
+            let doc = &app.session.doc().unwrap().doc;
+            let swatch = doc.swatches.iter().filter(|s| s.paint.color().is_some()).position(|s| s.name == "Native Ink").unwrap();
+            square(&mut app, 10.0, "#808080");
+            app.run("select.all", json!({})).unwrap();
+            let mut rc = opened(app, json!({"colors": 1}));
+            rc.settled();
+            rc.set("rows", json!([{"from": ["rgb 128 128 128"], "to": color, "swatch": {"name": "Native Ink", "library": "document"}}])).unwrap();
+            rc.settled();
+            let was = rc.rows()[0].clone();
+            let native = to_color(&was).unwrap();
+            for (edit, cancel) in [(false, false), (true, true), (true, false)] {
+                rc.with_dialog(|_, d| d.color_request = Some(ColorRequest::new("0", srgba(&native)))).unwrap();
+                rc.frame().frame();
+                let id = rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten().unwrap();
+                rc.host(|host, _| {
+                    let picker = host.get_by_id::<ColorPickerDialog>(id).unwrap();
+                    assert_eq!(picker.current().and_then(|p| p.model), Some(crate::panels::color::model_values(&native)));
+                    assert_eq!(picker.picked_swatch(), Some(PickedSwatch::new(0, swatch)), "the linked swatch stays marked");
+                });
+                if edit {
+                    rc.host(|host, _| host.get_mut_by_id::<ColorPickerDialog>(id).unwrap().set_color(PickedColor::rgb(Srgba::rgb(0.0, 1.0, 0.0))));
+                }
+                if cancel {
+                    rc.host(|host, ctx| host.cancel_by_id(ctx, id));
+                } else {
+                    rc.host(|host, ctx| host.confirm_by_id(ctx, id));
+                }
+                rc.frame().frame();
+                if !edit || cancel {
+                    assert_eq!(rc.rows()[0], was, "untouched OK and Cancel preserve the linked row");
+                } else {
+                    assert_ne!(rc.rows()[0], was, "an edit reaches the row");
+                    assert!(rc.rows()[0].get(SWATCH).is_none(), "an edit clears the swatch link");
+                }
+            }
+        }
+    }
+
+    /// Accepted Lab values survive untouched OK. Native edits that clip to the same display
+    /// color still reach the row, with range validation for actual edits; Cancel discards them.
+    #[test]
+    fn native_row_pickers_keep_untouched_lab_and_apply_clipped_edits() {
+        use craft::color_ui::ui::{ColorPickerDialog, PickedColor};
+        use craft::theme::ModelValues;
+        for (opening, b, edit, cancel) in
+            [(150.0, 0.0, None, false), (127.0, 127.0, Some(126.0), false), (150.0, 127.0, Some(140.0), false), (127.0, 127.0, Some(126.0), true)]
+        {
+            let mut rc = gray_with_ink(json!([{"from": ["rgb 128 128 128"], "to": format!("lab 50 {opening} {b}")} ]));
+            let was = rc.rows()[0].clone();
+            let native = to_color(&was).unwrap();
+            rc.with_dialog(|_, d| d.color_request = Some(ColorRequest::new("0", srgba(&native)))).unwrap();
+            rc.frame().frame();
+            let id = rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten().unwrap();
+            if let Some(a) = edit {
+                let display = rc.host(|host, _| host.get_by_id::<ColorPickerDialog>(id).unwrap().current().unwrap().color).unwrap();
+                assert_eq!(srgba(&Color::lab(50.0, a, b)), display, "the native edit clips to the same display color");
+                let mut picked = PickedColor::rgb(display);
+                picked.model = Some(ModelValues::new("lab", &[50.0, a, b]));
+                rc.host(|host, _| host.get_mut_by_id::<ColorPickerDialog>(id).unwrap().set_color(picked));
+            }
+            if cancel {
+                rc.host(|host, ctx| host.cancel_by_id(ctx, id));
+            } else {
+                rc.host(|host, ctx| host.confirm_by_id(ctx, id));
+            }
+            rc.frame().frame();
+            match (edit, cancel) {
+                (Some(a), false) => {
+                    assert_eq!(to_color(&rc.rows()[0]), Some(Color::lab(50.0, a.clamp(-128.0, 127.0), b)), "actual edits are validated and applied")
+                }
+                _ => assert_eq!(rc.rows()[0], was, "untouched OK and Cancel preserve accepted values"),
+            }
+        }
     }
 
     /// A 15 pt square at (`x`, 10) filled with `fill`, without a stroke.
