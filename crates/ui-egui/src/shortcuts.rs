@@ -2,6 +2,7 @@
 //! nudges and the window's panel and artboard shortcuts.
 
 use craft::keymap::{CommandRef, Mods};
+use craft::ui::canvas::ViewCommands;
 use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _, FirePhase, FireSource, Fired};
 use craft::ui::runtime::keys::{self, Intent};
 use craft::ui::runtime::windows::WindowHost;
@@ -53,6 +54,17 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         }
         None => &fired.command,
     };
+    // Zoom In and Zoom Out bring the selection to the middle, so they run only where the document canvas can take
+    // them: a dialog that covers the canvas drops the key here, while one that keeps the canvas open for a live
+    // preview still takes it. The key stage has already consumed the chord.
+    if fired.source == FireSource::Key
+        && matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
+        && app.any_dialog_open()
+        && let Some(ctx) = app.ui_ctx.as_ref()
+        && !canvas_zoom_reachable(ctx)
+    {
+        return;
+    }
     // A palette pick of a dimmed result runs nothing and says why; one that ran, opened its dialog
     // or chose its tool is counted.
     let picked = fired.source == FireSource::Palette;
@@ -68,14 +80,21 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         return;
     }
     // While a tool's gesture runs, keys run no command; the active tool's own shortcut, between clicks, chooses it
-    // again, which ends the gesture.
-    if fired.source == FireSource::Key && fired.phase != FirePhase::Release && crate::canvas::busy_tool(app) {
+    // again, which ends the gesture. The view's own zoom keys navigate without ending the gesture, as the canvas's
+    // commands did.
+    if fired.source == FireSource::Key
+        && fired.phase != FirePhase::Release
+        && crate::canvas::busy_tool(app)
+        && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
+    {
         let active = app.session.tool_id().to_owned();
         if command.id.strip_prefix("tool:") == Some(active.as_str()) && !app.session.pointer_held() {
             app.select_tool(&active);
         }
         return;
     }
+    // Cmd+Shift+= is Superscript with type selected and Zoom In otherwise: both defaults are in the catalog, so the
+    // keymap fires the command that is enabled.
     if let Some(tool) = command.id.strip_prefix("tool:") {
         match fired.phase {
             FirePhase::Release => held_tool::release(app, ctx, fired),
@@ -111,6 +130,13 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         crate::panels::artboards::select_all(app);
         return;
     }
+    // The keyboard's zoom is the view's own: it does not wait for a tool edit to finish, as a menu pick does.
+    if fired.source == FireSource::Key && matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut") {
+        if let Err(e) = crate::menus::run::zoom_view(app, command.id == "view.zoomIn", true) {
+            app.status(e);
+        }
+        return;
+    }
     match menu_target(command).or_else(|| clicked_row(app, fired.source, command)) {
         Some((id, params)) => crate::menus::invoke(app, &id, params),
         None => crate::menus::invoke(app, &command.id, shortcut_params(command)),
@@ -118,6 +144,13 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     if picked {
         crate::palette::record_pick(app, command);
     }
+}
+
+/// Whether the document canvas can take a view command under the modal layers: false while a modal covers the canvas,
+/// true while a dialog keeps it open. Fit on Screen is available whenever a document shows, so its reach is the
+/// canvas's alone: unlike Zoom In at the top of the zoom ladder, a covered canvas alone disables it.
+pub(crate) fn canvas_zoom_reachable(ctx: &egui::Context) -> bool {
+    craft::ui::runtime::commands::resolve(ctx, CommandRef::from(ViewCommands::FitOnScreen)).enabled
 }
 
 /// A key bound only to commands that can't run now (`FrameOutput::dimmed`) does what production's key did, its menu
@@ -317,11 +350,12 @@ fn clicked_row(app: &VectorcraftApp, source: FireSource, c: &CommandRef) -> Opti
     Some(crate::menus::click_target(&row.label, &c.id, &c.params))
 }
 
-/// Params used when a shortcut invokes its command. The named panel function keys retain their
-/// toggle action when their bindings are reassigned.
+/// The named panel function keys toggle the tab group even when their bindings are reassigned.
+/// This function adds `toggle` and `toggleGroup` only when the command omits `toggle`.
 fn shortcut_params(c: &CommandRef) -> serde_json::Value {
     let mut params = if c.params.is_null() { json!({}) } else { c.params.clone() };
     if c.id == "window.panel"
+        && params.get("toggle").is_none()
         && matches!(
             params.get("panel").and_then(serde_json::Value::as_str),
             Some(

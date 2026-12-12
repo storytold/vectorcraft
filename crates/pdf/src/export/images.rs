@@ -735,6 +735,8 @@ pub(super) fn png_8_bit(bytes: &[u8]) -> Option<Vec<u8>> {
 /// carries any profile is written without it, a JPEG without its `ICC_PROFILE` segments (decoded
 /// when those can't be taken out). Without `sixteen_bit` (a file before PDF 1.5), a PNG or another
 /// image of 16 bits a sample is written at 8 bits ([`png_8_bit`]).
+/// Retained DeviceGray and DeviceRGB JPEGs use this profile policy with or without an opacity mask;
+/// import preserves their embedded profiles so export can honor Keep, Remove, and Untag alike.
 pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixteen_bit: bool, profiles: SourceProfiles) -> Option<Image> {
     // The header's size first: the writer's decoders allocate what it declares, and the encoded
     // bytes of an image that is far larger than any the app reads may be a few kilobytes.
@@ -791,6 +793,51 @@ mod tests {
             !png[12..29].iter().fold(!0u32, |c, b| (0..8).fold(c ^ u32::from(*b), |c, _| if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }));
         png[29..33].copy_from_slice(&crc.to_be_bytes());
         assert!(super::embed(&ImageBlob::png(png), false, true, super::SourceProfiles::Keep).is_none());
+    }
+
+    #[test]
+    fn untagging_a_retained_device_jpeg_preserves_its_profile_segments_with_or_without_a_mask() {
+        use craft::pdf::syntax::Pdf;
+        use craft::pdf::syntax::object::{Name, Object};
+        use craft::pdf::write::backend as krilla;
+        use vectorcraft_color::cms;
+
+        use crate::tests::jpegimages::{jpeg, pdf_with_placements, stream};
+
+        for (space, channels, profile_name) in [("DeviceRGB", 3, cms::WIDE_GAMUT_RGB), ("DeviceGray", 1, cms::GRAY)] {
+            let profile = cms::icc_bytes(profile_name).unwrap();
+            let bytes = vectorcraft_doc::cmyk::jpeg_with_icc(&jpeg(2, 2, channels), &profile).unwrap();
+            for mask in ["", "/SMask 6 0 R"] {
+                let source = pdf_with_placements(
+                    &[(format!("/Width 2 /Height 2 /ColorSpace /{space} {mask}"), bytes.clone())],
+                    &[stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", &[255, 128, 255, 128])],
+                    1,
+                );
+                let doc = crate::import(&source).unwrap();
+                let blob = doc.images.values().find(|b| b.mime == "image/jpeg").unwrap();
+                let image = super::embed(blob, false, true, super::SourceProfiles::Untag).unwrap();
+                let mut pdf = krilla::Document::new();
+                let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(50.0, 50.0).unwrap());
+                let mut surface = page.surface();
+                surface.draw_image(image, krilla::geom::Size::from_wh(50.0, 50.0).unwrap());
+                surface.finish();
+                page.finish();
+                let pdf = Pdf::new(std::sync::Arc::new(pdf.finish().unwrap())).unwrap();
+                let written: Vec<_> = pdf
+                    .objects()
+                    .into_iter()
+                    .filter_map(|o| match o {
+                        Object::Stream(s) if s.dict().get::<Name<'_>>(b"Subtype").is_some_and(|n| n.as_ref() == b"Image") => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!written.is_empty());
+                for s in written {
+                    assert_eq!(s.raw_data().as_ref(), bytes.as_slice());
+                    assert_eq!(s.dict().get::<Name<'_>>(b"ColorSpace").unwrap().as_ref(), space.as_bytes());
+                }
+            }
+        }
     }
 
     #[test]

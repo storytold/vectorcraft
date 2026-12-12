@@ -260,16 +260,24 @@ impl Document {
 /// The default name of a solid swatch: its values in its own colour model ("C=10 M=20 Y=30 K=0",
 /// "R=255 G=128 B=0", "Gray K=40", "L=52 a=70 b=-30").
 pub fn color_name(c: Color) -> String {
+    let values = color_channels(c).into_iter().map(|(channel, value)| format!("{channel}={value}")).collect::<Vec<_>>().join(" ");
+    if matches!(c, Color::Gray { .. }) { format!("Gray {values}") } else { values }
+}
+
+/// The channels of `c` in its own colour model, as [`color_name`] writes them: CMYK and gray in
+/// whole percent, RGB in whole steps of 0..255 and Lab in whole units, each rounded half away from
+/// zero.
+pub fn color_channels(c: Color) -> Vec<(&'static str, f32)> {
     // Clamped first, so a conversion's tiny negative never reads "-0". `clamp` keeps a -0.0, so
     // `+ 0.0` turns it into 0.
     let pct = |v: f32| (v.clamp(0.0, 1.0) * 100.0).round() + 0.0;
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() + 0.0;
     match c {
-        Color::Cmyk { c, m, y, k } => format!("C={} M={} Y={} K={}", pct(c), pct(m), pct(y), pct(k)),
-        Color::Rgb { r, g, b } => format!("R={} G={} B={}", byte(r), byte(g), byte(b)),
-        Color::Gray { k } => format!("Gray K={}", pct(k)),
+        Color::Cmyk { c, m, y, k } => vec![("C", pct(c)), ("M", pct(m)), ("Y", pct(y)), ("K", pct(k))],
+        Color::Rgb { r, g, b } => vec![("R", byte(r)), ("G", byte(g)), ("B", byte(b))],
+        Color::Gray { k } => vec![("K", pct(k))],
         // `+ 0.0` turns a rounded -0 into 0.
-        Color::Lab { l, a, b } => format!("L={} a={} b={}", l.round() + 0.0, a.round() + 0.0, b.round() + 0.0),
+        Color::Lab { l, a, b } => vec![("L", l.round() + 0.0), ("a", a.round() + 0.0), ("b", b.round() + 0.0)],
     }
 }
 
@@ -662,6 +670,15 @@ mod tests {
         assert_eq!(color_name(Color::Rgb { r: -0.0, g: 0.5, b: -0.0 }), "R=0 G=128 B=0");
         assert_eq!(color_name(Color::Cmyk { c: -0.0, m: 0.2, y: 0.3, k: -0.0 }), "C=0 M=20 Y=30 K=0");
         assert_eq!(color_name(Color::Gray { k: -0.0 }), "Gray K=0");
+        assert_eq!(color_name(Color::Lab { l: 50.0, a: -0.4, b: -0.0 }), "L=50 a=0 b=0");
+    }
+
+    #[test]
+    fn default_names_round_halves_away_from_zero() {
+        assert_eq!(color_name(Color::Lab { l: 52.5, a: -30.5, b: 0.5 }), "L=53 a=-31 b=1");
+        assert_eq!(color_name(Color::cmyk(0.125, 0.0, 0.0, 0.0)), "C=13 M=0 Y=0 K=0");
+        assert_eq!(color_name(Color::Gray { k: 0.125 }), "Gray K=13");
+        assert_eq!(color_channels(Color::Lab { l: 52.4, a: -30.4, b: 0.0 }), [("L", 52.0), ("a", -30.0), ("b", 0.0)]);
     }
 
     #[test]

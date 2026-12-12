@@ -479,3 +479,20 @@ fn a_native_undo_and_redo_key_equivalent_each_change_the_canvas_once() {
         assert_eq!(m.app.session.active().unwrap().doc.node(id).is_some(), present, "{chord} was applied once");
     }
 }
+
+/// Moving or resizing a floating panel's window leaves the menus' state as it was, so the menu bar
+/// isn't built again at every step of the drag; hiding a panel changes it, as the Window menu's
+/// checks follow which panels show.
+#[test]
+fn moving_a_floating_panel_leaves_the_menus_as_they_are() {
+    // The menus' key also hashes the fonts and plug-ins, which tests running alongside change.
+    let fonts = vectorcraft_text::FontDb::global();
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
+    let mut app = app(true);
+    crate::panel_docking::place_floating(&mut app, "layers", Pos2::new(100.0, 100.0), 240.0).unwrap();
+    let floated = menus::model::state_key(&app, None);
+    crate::panel_docking::place_floating(&mut app, "layers", Pos2::new(160.0, 130.0), 260.0).unwrap();
+    assert_eq!(menus::model::state_key(&app, None), floated, "moved and resized");
+    crate::toolbar::set_shown(&mut app, false);
+    assert_ne!(menus::model::state_key(&app, None), floated, "the toolbar hidden");
+}
