@@ -718,6 +718,21 @@ impl VectorcraftApp {
     /// shows the first of the PNG's and PDF's notes and how many there are; hovering the message
     /// lists them ([`crate::io::show_with_notes`]).
     pub(crate) fn publish_clipboard(&mut self, cut: bool) {
+        // An SVG that would name a linked image's file outside the read roots of the automation
+        // that asked for the Copy is left out (decided now: the formats are made later).
+        let svg_refused = self.session.clipboard_svg_refused();
+        self.publish_clipboard_with(cut, svg_refused);
+    }
+
+    /// [`Self::publish_clipboard`] after a script's Copy or Cut: `svg_refused` is what the run
+    /// decided when the Copy or Cut ran, in the read roots the run came in (`copySvgRefused` in its
+    /// report), since the run has ended and they are no longer in force.
+    pub(crate) fn publish_script_copy(&mut self, svg_refused: bool) {
+        self.publish_clipboard_with(false, svg_refused);
+    }
+
+    /// [`Self::publish_clipboard`], with the SVG left out when `svg_refused`.
+    fn publish_clipboard_with(&mut self, cut: bool, svg_refused: bool) {
         // Ruler guides copied alone stay in VectorCraft, but the Copy still replaces what the
         // system clipboard held: it is emptied, so the next Paste takes the guides rather than
         // what another app copied before, and what another app copies after still wins (#3226).
@@ -729,16 +744,15 @@ impl VectorcraftApp {
         }
         if !self.clipboard.readable_any_time() {
             if self.session.prefs.copy_as_svg
-                && let Some(svg) = self.session.clipboard_svg()
+                && !svg_refused
+                && let Some(svg) = self.session.clipboard.svg()
             {
                 // A failed or fenced write leaves the clipboard as it was, and there is no worker to tell.
                 let _ = self.clipboard.write_text(&svg);
             }
             return;
         }
-        // An SVG that would name a linked image's file outside the read roots of the automation
-        // that asked for the Copy is left out (decided now: the formats are made later).
-        let svg = self.session.prefs.copy_as_svg && !self.session.clipboard_svg_refused();
+        let svg = self.session.prefs.copy_as_svg && !svg_refused;
         let (clip, pdf, emf) = (self.session.clipboard.clone(), self.session.prefs.copy_as_pdf, self.session.clipboard_metafile);
         let latest = self.clipboard_publishing.latest.clone();
         let n = latest.fetch_add(1, Ordering::SeqCst).wrapping_add(1);

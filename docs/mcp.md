@@ -3766,7 +3766,9 @@ through `$`:
   after a Copy or Cut (these functions, or `edit.copy`, `edit.cut`, `artboard.copy` or `artboard.cut` through
   `vc.run`, also inside `command.batch` or an action), with the clipboard still holding what the Copy or Cut put
   there and not what a `clipboard.import…` command put there since, has `copied: true` in its report, and the desktop
-  app then offers the clipboard to other apps as Edit › Copy does.
+  app then offers the clipboard to other apps as Edit › Copy does. When the run came in automation read roots and the
+  clipboard's SVG would name a linked image's file outside them at the last Copy or Cut, the report also has
+  `copySvgRefused: true`, and the desktop app leaves the SVG and its text out of what it offers.
 - `Document.saveAs(file, options?)` runs `file.saveAs`, and the document then has the new file.
   When the format is selected by a `.vctemplate` path, `saveAs` writes a template copy and leaves the document's
   file and saved state unchanged.
@@ -5675,13 +5677,25 @@ rulers back in the General unit from the ruler origin; they stay shown. It retur
 
 ## Clipping masks
 
-`object.clippingMask.make` clips the selected objects by the topmost one, which may be a path, a compound path or a
-text object (it loses its paint). Compound holes, even-odd fills, glyph outlines and the union of a group's members
-clip alike on screen, in raster export and in SVG and PDF. `object.clippingMask.release` turns the clip group into a
-plain group and keeps the clipping path with whatever paint it has.
+`object.clippingMask.make` clips the selected objects by the topmost one, which may be a path, a compound
+path, a text object or a plain group of paths, compound paths and text objects. A path, compound path or text
+object loses its paint; a group's members lose their paint, while the group keeps its own appearance. A group made a clipping mask this way clips to
+where all of its visible members overlap: two members that do not overlap clip everything away. Compound
+holes, even-odd fills, glyph outlines, that overlap and the union of the members of a group in a clip group
+made another way (an imported SVG clip path, for example) clip alike on screen, in raster export and in SVG
+and PDF. Hit testing follows the common region between visible group members. Text is measured by its frame in
+outline view and when no evaluated clipping region is needed.
 
-A clipping path can be painted after Make (`paint.setFill`, `paint.setStroke`, `stroke.set` with its `ids`): its fill
-paints behind the clipped art and its stroke over it, not clipped, on screen and in SVG and PDF.
+`object.clippingMask.release` on a clip group made by `object.clippingMask.make` takes the group apart: its members
+take its place and are selected along with any unrelated selected objects, and the clipping path goes back on top of the art it clipped, with whatever
+paint it has, as one undo step. A clip group made another way (opened from a file saved before this behavior, or
+imported), or one that is hidden or has transparency settings (opacity, blend mode, Isolate Blending, Knockout Group),
+an appearance, an opacity mask or another setting of its own (a text wrap, for example), becomes a plain group
+instead, with the clipping path kept as its bottom member.
+
+A path, compound path or text object used as the clipping path can be painted after Make (`paint.setFill`,
+`paint.setStroke`, `stroke.set` with its `ids`): its fill paints behind the clipped art and its stroke over it,
+not clipped, on screen and in SVG and PDF.
 
 ```json
 {"name":"run_command","arguments":{"command":"select.set","params":{"ids":[12,15]}}}
@@ -8441,7 +8455,8 @@ the library's colors. Colors that no row holds, such as preserved White and Blac
 ```
 
 `recolor.pickTheme {picks, colors?}` is the dialog's Color Theme Picker: it returns the color palette of the art picked
-as `colors` (keys, the most used first) and `objects` (how many objects it read), and changes nothing. Each pick is
+as `colors` (keys, the most used first), `objects` (how many objects it read), and `clipWorkLimited` (whether
+clipping visibility checks left artwork out for lack of work budget), and changes nothing. Each pick is
 `{at: [x, y]}`, a click that reads the object a Selection tool click there takes with everything inside it, or
 `{rect: [x0, y0, x1, y1]}`, a marquee that reads every painted object it touches and the part of each image inside it
 (document points; 1 to 256 picks, which add up). It reads visible fills and strokes, gradient stops, text, mesh points,
@@ -8451,7 +8466,10 @@ image, spread evenly, and 1,048,576 pixels of at most 64 images in all, leaving 
 images it can't decode; each image is decoded once for all its picks. In a clip group, or under an opacity mask that
 clips, it reads only what shows inside the clipping path or the mask art, and a blend, envelope or repeat that a
 marquee touches is read whole. The symbol instances read place at most 16,000,000 objects in all, as on the canvas,
-and an instance whose art would pass that is left out. The pixels read inside clip groups are tested against at most
+and an instance whose art would pass that is left out. Clipping visibility checks share a limit of 4,000,000 path
+elements, including bounding-box rejection and filled geometry. Artwork whose visibility cannot be checked within
+that limit is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
+The pixels read inside clip groups are tested against at most
 4,000,000 clipping-path elements in all; the picks of an image inside clip groups that would pass that are left out. Hidden or fully transparent objects and fill or stroke items are left out, and locked
 objects are read. As VectorCraft's own rule, each object read weighs the same, shared among its colors (an image's
 among its pixels; the vector art a symbol instance places counts as one object, and each image it places counts on
@@ -12713,7 +12731,8 @@ Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
 report CMYK for these images. VectorCraft's native CMYK limit is 536,870,912 pixels (134,217,728 on the web). Composites with transparency,
 images beyond that limit, and native samples beyond the allocation allowance use the RGB import path, subject to
-its allocation limit. Importing individual layers with `layers: true` retains its existing behavior.
+its allocation limit. With `layers: true`, the layers of an 8-bit or 16-bit CMYK file keep their inks as described
+for `document.open` below.
 Editable art that `file.place` places (with `link: false` or from `dataBase64`) and that `links.embed` embeds brings
 the composite fonts its type and graph labels name, including those of the symbols, patterns and brushes it uses.
 Placement first reuses an equal composite font with the same name (in any case) in the document, keeping its name.
@@ -13340,7 +13359,11 @@ is mixed with middle gray by its alpha.
 
 Texturizer (`texture.texturizer`) and Rough Pastels (`artistic.roughPastels`) take `params.textureImage` the same
 way, as the surface that Scaling, Relief, Light Direction and Invert act on. With `texture: "loaded"` and no stored
-texture they draw Canvas.
+texture they draw Canvas. When a visible Transform effect later in the same appearance stack rotates or reflects
+the art once, the Texturizer surface and both directions of Angled Strokes (`brushStrokes.angledStrokes`) follow it.
+Putting Transform before either filter applies the filter to the already transformed art using its own axes.
+Both filters preserve a baked texture frame in `_textureBasis: [a, b, c, d]`. The coefficients must be finite
+and form a basis with a finite inverse. Keep this key when reapplying parameters returned by `effect.list`.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"artistic.roughPastels","params":{"relief":12,"textureImage":{"path":"/tmp/texture.png"}}}}}
@@ -15280,6 +15303,15 @@ The rest are VectorCraft's own rules:
   stores. A solid color fill layer that stores no pixels and has no vector mask comes in as an image of its color
   (RGB, CMYK, Grayscale, Lab or HSB) over the canvas. One whose shape is a vector mask isn't drawn, and the layers
   clipped to it are left out.
+- In an 8-bit or 16-bit CMYK file, a layer that comes in on its own, stores its four ink channels and whose pixels
+  are opaque everywhere (its opacity and layer mask are applied to the layer as usual) becomes a CMYK image of its ink
+  samples at the file's depth, carrying the file's CMYK ICC profile and resolution. A solid color fill drawn over the
+  canvas in a CMYK color becomes an 8-bit CMYK image of its inks. The stored TIFF uses Deflate when the memory allowance
+  covers the compressed writer's worst case, including its growing output buffer; otherwise it stays uncompressed.
+  Layers with a missing ink channel, layers whose pixels have transparency, layers past the native CMYK pixel limit,
+  layers whose inks need more memory than allowed, and merged layers are read as RGB, converted with the color settings'
+  CMYK, within the RGB path's own memory allowance.
+  A warning counts the CMYK layers read as RGB because their inks exceed the pixel or memory limit.
 - An Invert, Threshold or Posterize adjustment layer (`nvrt`, `thrs` and `post` in the PSD file format
   specification) is merged with the visible layers below it in its group, which it changes. Clipped to a layer, it
   changes only that layer and the layers clipped to it. Each color channel is taken as an 8-bit sRGB value: Invert
@@ -17485,6 +17517,20 @@ Spacing and leaves the brackets where they are. As in the reference app, the Sel
 show selected type on a path's brackets: dragging the start or end bracket (`pointer_gesture`) sets where the type
 begins or ends, dragging the centre bracket slides the type along its path and, dragged across the path, flips it
 (with Cmd/Ctrl held it only slides). Each is one undo step.
+
+A click that sets type along a path (`pointer_gesture` with `type` on an open path, or with `typeOnPath` on any) puts it
+on the side of the path the click is on, starting at the click, whichever way the path was drawn. A click on the line
+itself gives the left of the path's direction. Vertical type stands centered on the path, so the side sets which way it
+reads. While the pointer is where a click with a Type tool would set type in or along a path, the canvas outlines that
+path in its layer's color, also with Smart Guides off, and an arrow points to the side type along it would take. The
+outline does not show with View › Hide Edges on, and neither it nor the arrow shows for a path with more than 100,000
+anchor points. This is VectorCraft's own behavior. `text.createInPath {path, mode: "onPath", at, flip: true}` makes the
+type on the right of the path's direction: the path runs the other way and the type starts at the point nearest `at`,
+all in one undo step. `flip` left out or false gives the left; true with `mode: "area"` is an error.
+
+```json
+{"name":"run_command","arguments":{"command":"text.createInPath","params":{"path":4,"mode":"onPath","text":"Below the line","at":[120,200],"flip":true}}}
+```
 
 Type on an open path that starts before the path's start keeps every character, and the characters whose middle falls
 before the path's start are not drawn. A `flip` starts it at the start bracket, and dragging the center bracket slides
