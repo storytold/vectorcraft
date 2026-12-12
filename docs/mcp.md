@@ -14119,6 +14119,11 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   Reopening a native file keeps its saved PDF preference, falling back to whether it declared a PDF in older files.
   Existing files saved without a PDF remain compact.
 - `.ai` only: `compress` (default true) is the PDF option `compression.compressText`.
+- Modern `.ai` and `.ait`: `nativeCopy` (default true, Include Native VectorCraft Document) carries the native
+  document for exact reopening. Set false to omit only `vectorcraft-editing.vectorcraft`, keeping the printable
+  PDF and the independent `editingData` copy for other apps. Reopening uses those representations and their
+  format limits. `convert --no-native-copy` makes the same choice. A legacy version 7 file does not read it.
+  With `pdfCompatible: false`, at least one of `nativeCopy` and `editingData` must stay on.
 - The editing copy of a `.ai` or `.ait` file (`editingData`) names its active artboard (`CropAreaActive`): the active
   artboard of the app's view when the app saves or exports the file, otherwise the artboard the document opened on (the
   active artboard of the `.ai` file it was opened from), else the first. A `.ai` file read from its editing copy

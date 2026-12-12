@@ -2849,6 +2849,9 @@ fn confined_native_output_refuses_a_linked_image_file_outside_the_read_roots() {
     }
     refused(&mut s, "document.export", json!({"format": "pdf", "path": file("export.pdf")}));
     refused(&mut s, "document.export", json!({"format": "ai", "path": file("export.ai")}));
+    // Omitting the native copy still leaves image paths in the other editing stream.
+    refused(&mut s, "document.export", json!({"format": "ai", "nativeCopy": false}));
+    refused(&mut s, "file.saveAsTemplate", json!({"format": "ait", "nativeCopy": false}));
     refused(&mut s, "document.export", json!({"format": "eps", "path": file("export.eps")}));
     refused(&mut s, "document.export", json!({"format": "vectorcraft", "path": file("export.vectorcraft")}));
     refused(&mut s, "document.exportPdf", json!({}));

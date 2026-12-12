@@ -764,3 +764,19 @@ fn native_save_options_do_not_write_a_copy_after_file_revert() {
         assert_eq!(written.borrow()[0].0, "revision-copy.vectorcraft");
     }
 }
+
+#[test]
+fn ai_save_options_can_omit_the_native_document_without_dropping_other_editing_data() {
+    let (mut app, written, _) = desktop("compact.ai");
+    assert_eq!(save_as(&mut app, "file.saveAs").as_deref(), Some(KIND));
+    assert_eq!(dialog(&mut app).bool("nativeCopy"), Some(true));
+    assert_eq!(dialog(&mut app).bool("editingData"), Some(true));
+    set(&mut app, "nativeCopy", json!(false));
+    assert!(ok(&mut app));
+    let bytes = written.borrow()[0].1.clone();
+    let file = vectorcraft_pdf::open_pdf(&bytes, None).unwrap();
+    assert!(!file.has_editing_file() && file.has_illustrator_data());
+    assert_eq!(app.session.active().unwrap().save_options["nativeCopy"], false);
+    assert_eq!(save_as(&mut app, "file.saveAs").as_deref(), Some(KIND));
+    assert_eq!(dialog(&mut app).bool("nativeCopy"), Some(false));
+}

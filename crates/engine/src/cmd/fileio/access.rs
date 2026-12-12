@@ -145,7 +145,7 @@ pub(crate) fn check_scripts_of(cmd: &str, doc: &vectorcraft_doc::Document, doc_p
 /// `p`, name the JavaScript files the document links? SVG, SVGZ, native files, native templates,
 /// EPS files and the files of an exporter plug-in's format (`plugin.<id>`, whose plug-in is given
 /// the native document's JSON) always do. A `.ai` or `.ait` file does unless it is a legacy version 7 `.ai` file or `p`
-/// picks only some of the artboards; a PDF does with Preserve Editing on (as its preset, standard and
+/// picks only some of the artboards or turns `nativeCopy` off; a PDF does with Preserve Editing on (as its preset, standard and
 /// options leave it) unless `p` picks only some of the artboards. Neither a `.ai` file nor a PDF
 /// does when `useArtboards` is false in `p` (one page, the bounds of the art). Options the encoder
 /// refuses count as naming them.
@@ -161,7 +161,7 @@ pub(crate) fn names_linked_scripts(cmd: &str, format: &str, p: &Value, artboards
         _ if vectorcraft_plugins::export::plugin_id(format).is_some() => true,
         "ai" | "ait" => {
             let legacy = super::format(format).is_some_and(|f| super::legacy_ai::wanted(cmd, f, p).unwrap_or(false));
-            !legacy && !(format == "ai" && art_page()) && every_artboard()
+            p.get("nativeCopy").and_then(Value::as_bool) != Some(false) && !legacy && !(format == "ai" && art_page()) && every_artboard()
         }
         "pdf" => {
             let editing = super::pdf::settings(cmd, p).ok().is_none_or(|s| s.preserve_editing);
@@ -230,7 +230,8 @@ pub(crate) fn check_images_in(cmd: &str, format: &str, d: &vectorcraft_doc::Docu
 /// always, unless read roots are in force, the file carries the native document (a native file or
 /// template, an EPS file, a `.ai` or `.ait` file, a PDF with Preserve Editing or an exporter
 /// plug-in's file, as
-/// [`names_linked_scripts`] counts them with `d`'s artboards) and that document names a file
+/// [`names_linked_scripts`] counts them with `d`'s artboards), or its AI editing copy can name
+/// linked images, and that document names a file
 /// outside them ([`crate::cmd::links::names_hidden_file`]: a linked image or placed file, the
 /// relative path kept of one taken from `base`, a data set's image, or stored brushes that can't be
 /// read). The error names no file or folder.
@@ -241,6 +242,18 @@ pub(crate) fn check_native_images(
     base: crate::cmd::links::LinkBase,
     p: &Value,
 ) -> Result<()> {
+    // The foreign AI editing stream can name linked image files even without the native
+    // document (which alone carries linked scripts). Keep that read-root guard independent.
+    let mut image_options;
+    let p = if matches!(format, "ai" | "ait") && p.get("editingData").and_then(Value::as_bool) != Some(false) {
+        image_options = p.clone();
+        if let Some(options) = image_options.as_object_mut() {
+            options.insert("nativeCopy".into(), serde_json::json!(true));
+        }
+        &image_options
+    } else {
+        p
+    };
     let carried =
         crate::file_access::current().is_some() && !matches!(format, "svg" | "svgz") && names_linked_scripts(cmd, format, p, d.artboards.len());
     if carried && crate::cmd::links::names_hidden_file(d, base) { Err(bad(cmd, IMAGE_OUTSIDE)) } else { Ok(()) }
