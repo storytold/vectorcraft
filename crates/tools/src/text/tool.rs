@@ -155,7 +155,7 @@ impl Tool for TypeTool {
             let (start, end) = self.sel();
             let own = edit::insertion_style(&t.runs, start, end);
             let style = edit::with_insert_font(own, family, style);
-            return self.replace(cx, "", Some(vec![TextRun::new(s, style)]));
+            return self.replace(cx, "", Some(TypeFragment { runs: vec![TextRun::new(s, style)], ..Default::default() }));
         }
         // Pasting what we copied keeps its formatting (unless pasted text is kept plain).
         if !committing && !s.is_empty() && s == self.clipboard.text() && !cx.paste_plain_text {

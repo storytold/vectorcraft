@@ -42,10 +42,10 @@ impl TypeFragment {
         if scale == (TextStyleScale { points: 1.0, horizontal: 1.0 }) {
             return Some(self);
         }
-        // Remove ordinary rounding noise without erasing very small dimensions.
+        // Remove ordinary rounding noise only when it is negligible relative to the dimension.
         let near = |v: f64| {
             let rounded = if v.abs() < 1e9 { (v * 1e6).round() / 1e6 } else { v };
-            if rounded == 0.0 { v } else { rounded }
+            if (rounded - v).abs() <= v.abs() * 1e-9 { rounded } else { v }
         };
         for run in &mut self.runs {
             let mut st = TextObject::scaled_char_style(&run.style, scale)?;

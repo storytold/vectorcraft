@@ -872,22 +872,35 @@ fn file_fonts_draw_type_only_while_its_text_is_the_files() {
     assert_eq!(t.file_fonts_in_use().len(), MAX_FILE_FONTS);
 }
 
-/// Clipboard conversion preserves small dimensions instead of rounding them to defaults.
+/// Clipboard conversion preserves small dimensions and removes only negligible rounding noise.
 #[test]
 fn fragment_scaling_keeps_small_positive_dimensions() {
+    for scale in [1e-10, 1e-8, 3e-8, 4e-8, 7e-8] {
+        let mut t = TextObject::point(Point::ZERO, "a", CharStyle { size: 20.0, ..Default::default() });
+        t.xf = Affine::scale(scale);
+        t.runs[0].style.baseline_shift = -20.0;
+        t.runs[0].style.leading = Some(20.0);
+        t.para.left_indent = 20.0;
+        let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ruby: vec![] };
+        let shown = t.fragment_to_document(f.clone());
+        assert!((shown.runs[0].style.size / (20.0 * scale) - 1.0).abs() < 1e-9);
+        assert_eq!(shown.runs[0].style.baseline_shift, -shown.runs[0].style.size);
+        assert_eq!(shown.runs[0].style.leading, Some(shown.runs[0].style.size));
+        assert_eq!(shown.paras[0].left_indent, shown.runs[0].style.size);
+        assert_eq!(shown.runs[0].style.tcy_up_down, 0.0);
+        let restored = t.fragment_from_document(shown);
+        assert!((restored.runs[0].style.size / f.runs[0].style.size - 1.0).abs() < 1e-9);
+        assert!((restored.paras[0].left_indent / f.paras[0].left_indent - 1.0).abs() < 1e-9);
+        t.xf = Affine::scale_non_uniform(scale, 1.0);
+        let shown = t.fragment_to_document(f.clone());
+        assert!((shown.runs[0].style.h_scale / (f.runs[0].style.h_scale * scale) - 1.0).abs() < 1e-9);
+        assert!((t.fragment_from_document(shown).runs[0].style.h_scale - f.runs[0].style.h_scale).abs() < 1e-9);
+    }
+    // Ordinary floating-point noise still disappears at normal dimensions.
     let mut t = TextObject::point(Point::ZERO, "a", CharStyle { size: 20.0, ..Default::default() });
-    t.xf = Affine::scale(1e-8);
-    t.runs[0].style.baseline_shift = -2.0;
-    let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ruby: vec![] };
-    let shown = t.fragment_to_document(f.clone());
-    assert!(shown.runs[0].style.size > 0.0 && shown.runs[0].style.size < 1e-6);
-    assert!(shown.runs[0].style.baseline_shift < 0.0);
-    assert_eq!(shown.runs[0].style.tcy_up_down, 0.0);
-    assert!((t.fragment_from_document(shown).runs[0].style.size - f.runs[0].style.size).abs() < 1e-6);
-    t.xf = Affine::scale_non_uniform(1e-10, 1.0);
-    let shown = t.fragment_to_document(f.clone());
-    assert!(shown.runs[0].style.h_scale > 0.0 && shown.runs[0].style.h_scale < 1e-6);
-    assert!((t.fragment_from_document(shown).runs[0].style.h_scale - f.runs[0].style.h_scale).abs() < 1e-6);
+    t.xf = Affine::scale(2.0 + 1e-12);
+    let shown = t.fragment_to_document(TypeFragment { runs: t.runs.clone(), ..Default::default() });
+    assert_eq!(shown.runs[0].style.size, 40.0);
 }
 
 /// Inline art's extra raise is independent of character size in either writing direction.
