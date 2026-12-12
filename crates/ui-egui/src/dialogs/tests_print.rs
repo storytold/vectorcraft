@@ -1549,6 +1549,70 @@ fn a_separations_preview_shows_each_inks_plate() {
     assert_eq!(super::print::shown_plate(&app).as_deref(), Some("Cyan"));
 }
 
+/// A colored shadow is separated as rendered pixels, while composite thumbnails keep its color.
+#[test]
+fn a_separations_preview_separates_raster_effects() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+    s.execute(
+        "effect.apply",
+        &json!({"ids": [id], "effect": "stylize.dropShadow", "params": {
+            "x": 40, "y": 40, "blur": 0, "opacity": 100, "mode": "normal", "color": "#ff00ff"
+        }}),
+    )
+    .unwrap();
+    let doc = &s.active().unwrap().doc;
+    let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+    let render = |ink: Option<&str>| super::print::art_image(doc, set.print_layers, area, ink.map(|ink| (&set, ink)));
+    let shadow = |image: &egui::ColorImage| image.pixels[(image.size[1] * 60 / 100) * image.size[0] + image.size[0] * 60 / 100];
+    let composite = render(None);
+    let p = shadow(&composite);
+    assert!(i16::from(p.r()) > i16::from(p.g()) + 50 && i16::from(p.b()) > i16::from(p.g()) + 50, "composite shadow stays colored: {p:?}");
+    let cyan = render(Some("Cyan"));
+    let magenta = render(Some("Magenta"));
+    for image in [&cyan, &magenta] {
+        assert!(!image.pixels.is_empty(), "the plate draws pixels");
+        assert!(image.pixels.iter().all(|p| p.r() == p.g() && p.g() == p.b()), "every plate pixel is gray");
+    }
+    assert!(i16::from(shadow(&cyan).r()) > i16::from(shadow(&magenta).r()) + 50, "magenta shadow belongs on the Magenta plate");
+    assert_eq!(render(None).pixels, composite.pixels, "plate rendering does not change composite state");
+}
+
+#[test]
+fn a_separations_preview_preserves_character_overprints() {
+    for stroke in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+        let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        s.execute("paint.setFill", &json!({"ids": [rect], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [rect], "none": true})).unwrap();
+        let text = s.execute("text.create", &json!({"x": 10, "y": 85, "text": "H", "size": 80})).unwrap()["id"].clone();
+        let paint = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        s.execute(paint, &json!({"ids": [text], "color": {"c": 50, "m": 0, "y": 0, "k": 0}})).unwrap();
+        if stroke {
+            s.execute("paint.setFill", &json!({"ids": [text], "none": true})).unwrap();
+        }
+        let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+        let render =
+            |s: &Session, plate: bool| super::print::art_image(&s.active().unwrap().doc, set.print_layers, area, plate.then_some((&set, "Cyan")));
+        let knockout = render(&s, true);
+        let composite = render(&s, false);
+        let glyph = knockout.pixels.iter().position(|p| p.r() > 100 && p.r() < 200).expect("the lighter glyph draws over cyan");
+        s.execute("object.setOverprint", &json!({"ids": [text], "fill": !stroke, "stroke": stroke})).unwrap();
+        let overprint = render(&s, true);
+        assert!(overprint.pixels[glyph].r() < 20, "overprinting characters keep solid cyan underneath");
+        assert_eq!(render(&s, false).pixels, composite.pixels, "composite rendering keeps its overprint behavior");
+        s.execute("object.setOverprint", &json!({"ids": [text], "fill": false, "stroke": false})).unwrap();
+        assert_eq!(render(&s, true).pixels, knockout.pixels, "a later knockout does not inherit cached overprint options");
+    }
+}
+
 /// What the Advanced section shows, read from the window's access tree after the pump has run: whether
 /// the Resolution field takes input (`None` without the field), and whether the note on the raster
 /// effects resolution shows.

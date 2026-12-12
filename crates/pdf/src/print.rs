@@ -202,6 +202,8 @@ pub fn printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> Cow<'a, D
 
 /// The plate of ink `ink` in a separation of `doc` with `set`, as the printed page draws it: the
 /// document as it prints ([`printed_document`]), every color the gray of that ink's coverage.
+/// The caller must render raster effects first, as for [`printed_document`], and render the
+/// returned document with character overprints enabled.
 pub fn plate_document(doc: &Document, set: &PrintSettings, ink: &str) -> Document {
     let printed = printed_document(doc, set);
     Separator::new(&printed, set, false).plate(ink)

@@ -1067,9 +1067,11 @@ pub(super) fn art_image(
     let mut doc = doc.with_artboard_fills(0..doc.artboards.len()).unwrap_or_else(|| doc.clone());
     vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
     if let Some((set, ink)) = plate {
+        // Printing renders raster effects before applying print settings and separating inks.
+        doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
         doc = vectorcraft_pdf::plate_document(&doc, set, ink);
     }
-    graphics::region_image(&doc, area, ART_PX as u32)
+    graphics::region_image_overprints(&doc, area, ART_PX as u32, plate.is_some())
 }
 
 /// The ink of the plate the open dialog's preview picture shows; none for composite art.
@@ -1540,4 +1542,42 @@ fn summary_texts(pv: &Result<Value, String>, settings: &Value, has_doc: bool) ->
         Err(_) => String::new(),
     };
     [pages, options, warnings]
+}
+
+#[cfg(test)]
+mod plate_cache_tests {
+    use super::*;
+    use crate::Services;
+    use vectorcraft_engine::Session;
+
+    #[test]
+    fn plate_texture_cache_tracks_ink_settings_and_composite_and_handles_missing_state() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let area = DRect::new(0.0, 0.0, 100.0, 100.0);
+        let mut set = PrintSettings::default();
+        set.output.mode = OutputMode::Separations;
+        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).unwrap().id();
+        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).unwrap().id();
+        assert_eq!(cyan, same, "an unchanged plate reuses its texture");
+        let magenta = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        assert_ne!(cyan, magenta, "changing ink redraws the plate");
+        set.color.preserve_numbers = !set.color.preserve_numbers;
+        let color = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        assert_ne!(magenta, color, "changing color settings redraws the plate");
+        set.output.overprint_black = true;
+        let output = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        assert_ne!(color, output, "changing output settings redraws the plate");
+        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None).unwrap().id();
+        assert_ne!(output, composite, "composite art cannot reuse a plate");
+        app.ui_ctx = None;
+        assert!(
+            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).is_none(),
+            "no context cannot upload a new plate"
+        );
+        app.session = Session::new();
+        assert!(art_texture(&mut app, &mut open, set.print_layers, area, None).is_none(), "no document cannot reuse stale art");
+    }
 }
