@@ -858,6 +858,11 @@ fn fonts(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 impl Session {
+    /// Report unavailable fonts and styles used to draw these runs, including composite font parts.
+    pub fn text_font_warning(runs: &[TextRun]) -> Option<String> {
+        set_font_warning(runs.iter().flat_map(run_fonts).collect())
+    }
+
     /// List the fonts in the document, or in the given objects and their symbols.
     pub fn font_inventory(&self, selected: Option<&[NodeId]>) -> Result<Value> {
         font_inventory(self, selected)

@@ -2096,7 +2096,7 @@ pub(crate) fn painted_box(db: &FontDb, g: &SGlyph) -> Option<kurbo::Rect> {
         return None;
     }
     let image_box = |image: &crate::GlyphImage| image.xf.transform_rect_bbox(image.rect());
-    let b = match db.glyph_colour(&g.face, g.gid, vectorcraft_doc::color::Color::BLACK, None) {
+    let b = match db.glyph_colour(&g.face, g.gid, vectorcraft_doc::color::Color::BLACK.into(), None) {
         Some(crate::colr::ColourContent::Art(art)) => art.geometric_bounds(),
         Some(crate::colr::ColourContent::Image(image)) => Some(image_box(&image)),
         None => match db.glyph_image(&g.face, g.gid) {

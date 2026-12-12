@@ -1107,10 +1107,12 @@ dialog retain their existing command results.
 
 Agents still get `{printers: [{name, default}], service, setup}` from `print.printers`;
 discovery failure yields an empty list. Print replies preserve `pages`, `bytes`, `format` and
-`warnings` alongside the pending fields above. Validation/start failures use the existing control
+`warnings`, and `copies` and `collate` when the print queue makes the copies (not with `directPdf`),
+alongside the pending fields above. Validation/start failures use the existing control
 reply `{ok: false, error: "…"}`; later spooler failures appear in `ui.inspect` → `ui.status`, with
 no second reply or structured backend error object. Headless MCP keeps its engine-only `file.print`
-result (`path` or `dataBase64`, plus the same print metadata); no spooler fields are added there.
+result (`path` or `dataBase64`, plus the same print metadata); by default, no spooler fields are added there.
+A headless `file.print` with `spoolerCopies` answers a one-copy PDF with `copies` and `collate`.
 
 Print presets: in the Print dialog, `preset` names the print preset whose settings were loaded last; setting it
 (`ui.dialog.set {field: "preset", value: "Posters"}`) loads that preset's settings, and the list reads `[Custom]` once
@@ -1154,7 +1156,8 @@ Colour adjustment effects (Effect → Color Adjustments) open the `effect` dialo
 `ui.dialog.set` and `ui.dialog.confirm` to apply (Curves also has a graph: drag its points). Object → Vector
 Halftone… (`engine.execute {command: "ui.menuDialog", params: {command: "object.vectorHalftone"}}`) opens the
 `object.vectorHalftone` dialog (fields `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`,
-`keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the halftone as one undo step.
+`screening`, `minDot`, `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the halftone as one
+undo step. The `screening` field accepts `am` and `hybrid`; `minDot` (1 to 20 percent) shows only with `hybrid`.
 The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`,
 `mergingDotsAngle`, `gridEllipses`, `gridEllipsesAngle`, `gridSquares`, `gridSquaresAngle`, `gridDiamonds`,
 `gridDiamondsAngle`, `gridLines`, `gridLinesAngle`, `gridChains`, and `gridChainsAngle`. A named style hides

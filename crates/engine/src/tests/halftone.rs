@@ -154,6 +154,74 @@ fn halftone_effect_refuses_an_unknown_style() {
     s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "mergingDotsAngle"}})).unwrap();
 }
 
+/// Hybrid screening changes the dots of light art; an unknown screening or a smallest dot out of
+/// range is refused by the command and by the live effect, and leaves the document as it was.
+#[test]
+fn halftone_takes_hybrid_screening_and_refuses_bad_values() {
+    let light = |params: serde_json::Value| {
+        let mut s = session();
+        red_rect(&mut s);
+        s.execute("paint.setFill", &json!({"color": "#f2f2f2"})).unwrap();
+        let r = s.execute("object.vectorHalftone", &params).unwrap();
+        node(&s, NodeId(r["id"].as_u64().unwrap())).children().unwrap()[0].path_data().unwrap().clone()
+    };
+    let am = light(json!({"frequency": 18}));
+    assert_eq!(light(json!({"frequency": 18, "screening": "AM"})), am);
+    let hybrid = light(json!({"frequency": 18, "screening": "hybrid", "minDot": 12}));
+    assert!(hybrid.subpaths.len() < am.subpaths.len(), "{} dots for {}", hybrid.subpaths.len(), am.subpaths.len());
+    for bad in [
+        json!({"screening": "fm"}),
+        json!({"screening": "fm", "minDot": null}),
+        json!({"screening": 1}),
+        json!({"screening": true}),
+        json!({"screening": "hybrid", "minDot": 0.5}),
+        json!({"screening": "hybrid", "minDot": 21}),
+        json!({"minDot": "10"}),
+        json!({"minDot": true}),
+        json!({"minDot": []}),
+        json!({"minDot": {}}),
+        json!({"screening": []}),
+        json!({"screening": {}}),
+        json!({"minDot": 21}),
+        json!({"screening": "am", "minDot": 0.5}),
+    ] {
+        let mut s = session();
+        let id = red_rect(&mut s);
+        let before = s.doc().unwrap().doc.clone();
+        assert!(matches!(s.execute("object.vectorHalftone", &bad), Err(EngineError::BadParams { .. })), "{bad}");
+        assert!(s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": bad})).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().doc, before, "{bad} changed the document");
+        s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"screening": "hybrid"}})).unwrap();
+        let applied = s.doc().unwrap().doc.clone();
+        assert!(s.execute("effect.setParams", &json!({"index": 0, "params": bad})).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().doc, applied, "{bad} changed the effect");
+        assert_eq!(node(&s, id).appearance.effects[0].params["screening"], json!("hybrid"));
+    }
+}
+
+/// Null screening values use their defaults when applying and editing a live effect.
+#[test]
+fn halftone_effect_null_screening_uses_defaults() {
+    use vectorcraft_render::effects::addons::halftone::{Halftone, Screening};
+    for params in
+        [json!({"screening": "hybrid", "minDot": null}), json!({"screening": null, "minDot": null}), json!({"screening": null, "minDot": 12})]
+    {
+        let mut s = session();
+        let id = red_rect(&mut s);
+        s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": params})).unwrap();
+        let screening = |s: &Session| Halftone::of(&node(s, id)).unwrap().screening;
+        let expected = if params["screening"] == "hybrid" { Screening::Hybrid { min_dot: 0.1 } } else { Screening::Am };
+        assert_eq!(screening(&s), expected, "apply {params}");
+        s.execute("effect.setParams", &json!({"index": 0, "params": {"screening": "hybrid", "minDot": 20}})).unwrap();
+        s.execute("effect.setParams", &json!({"index": 0, "params": params})).unwrap();
+        assert_eq!(screening(&s), expected, "setParams {params}");
+        // Other numeric fields still reject null before any edit.
+        let before = s.doc().unwrap().doc.clone();
+        assert!(s.execute("effect.setParams", &json!({"index": 0, "params": {"frequency": null}})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
 #[test]
 fn halftone_refuses_a_param_of_the_wrong_type() {
     for bad in [
@@ -176,7 +244,7 @@ fn halftone_refuses_a_param_of_the_wrong_type() {
     // Null stands for an omitted value.
     let mut s = session();
     red_rect(&mut s);
-    let p = json!({"frequency": null, "angle": null, "shape": null, "mode": null, "color": null, "invert": null, "clip": null, "keepOriginal": null});
+    let p = json!({"frequency": null, "angle": null, "shape": null, "mode": null, "color": null, "invert": null, "clip": null, "keepOriginal": null, "screening": null, "minDot": null});
     assert!(s.execute("object.vectorHalftone", &p).is_ok());
 }
 

@@ -123,6 +123,7 @@ impl Tool for TypeTool {
         }
     }
     fn text_input(&mut self, cx: &ToolContext, s: &str) -> Vec<Action> {
+        let insert_font = self.insert_font.take();
         if self.editing.is_none() {
             return vec![];
         }
@@ -139,6 +140,14 @@ impl Tool for TypeTool {
         }
         let Some(s) = self.input_text(cx, s) else { return vec![] };
         self.clicks = (None, 0);
+        if let Some((family, style)) = insert_font
+            && let Some(t) = self.current(cx)
+        {
+            let (start, end) = self.sel();
+            let own = edit::insertion_style(&t.runs, start, end);
+            let style = edit::with_insert_font(own, family, style);
+            return self.replace(cx, "", Some(vec![TextRun::new(s, style)]));
+        }
         // Pasting what we copied keeps its formatting (unless pasted text is kept plain).
         let clip: String = self.clipboard.iter().map(|r| r.text.as_str()).collect();
         if !committing && !s.is_empty() && s == clip && !cx.paste_plain_text {
@@ -332,6 +341,7 @@ impl Tool for TypeTool {
         // text that is no longer there. The commit that follows resets the session; do not delete
         // from the wrong text in the meantime.
         if let Some(t) = Self::text(cx, id)
+            && !cx.deferred_text_preview
             && self.typing.as_ref().is_some_and(|ty| ty.cur != t.runs)
         {
             return vec![];
@@ -487,6 +497,13 @@ impl Tool for TypeTool {
     /// (the answer to the question about type in missing fonts; never a saved setting).
     fn set_option(&mut self, key: &str, v: &Value) {
         match key {
+            "insertFont" => {
+                self.insert_font = v
+                    .get("family")
+                    .and_then(Value::as_str)
+                    .zip(v.get("style").and_then(Value::as_str))
+                    .map(|(family, style)| (family.to_owned(), style.to_owned()));
+            }
             "missingFontEdit" => {
                 if let (Some(token), Some(ok)) = (v.get("token").and_then(Value::as_u64), v.get("ok").and_then(Value::as_bool)) {
                     self.answer_edit(token, ok);
