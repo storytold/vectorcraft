@@ -15190,11 +15190,11 @@ prints at most that many pages, copies counted; with more, `file.print` composes
 `{pages, format}`. A composite job without `skipBlank` that prints its artboards is counted on the artboards before
 its raster effects are rendered. With `spoolerCopies`, for a PDF that goes to a print queue, the PDF holds one copy and
 the reply adds the `copies` and `collate` the queue is to make, while `pages` still counts every copy; it is an error
-with a `path` or PostScript. The desktop app prints to an installed printer this way: the print queue receives one copy
-with the number of copies, so the printer counts them. A saved file, a `directPdf` job and the browser's print dialog
-get every copy in the PDF. In the app, `file.print` with no params opens the Print
-dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
-default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
+with a `path` or PostScript. On macOS and Linux, the desktop app prints to an installed printer this way: the print
+queue receives one copy with the number of copies, so the printer counts them. A saved file, a `directPdf` job and
+the browser's print dialog get every copy in the PDF. On Windows, the desktop app puts every copy in the PDF and the print queue receives one copy.
+In the app, `file.print` with no params opens the Print dialog, and with params it prints through the system
+(`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
 `media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
 not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or

@@ -310,6 +310,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         let typed = type_warnings(&full, which, &areas(&laid_out));
         let copies = spooler_copies.then_some((set.copies.max(1), set.collate));
         if spooler_copies {
+            // Copies per Sheet fills a geometric grid independently of the number of sheet repetitions.
             set.copies = 1;
         }
         let mut r =

@@ -1,6 +1,5 @@
-//! Desktop printer transport. VectorCraft composes every page of one copy before submission;
-//! craft-print owns discovery, spooling and the copies. A job for a printer's own PDF
-//! interpreter holds every copy.
+//! Desktop printer transport. VectorCraft composes the sheets; craft-print owns discovery and spooling.
+//! CUPS jobs leave repeated copies to the queue. Windows and direct-PDF jobs embed every copy.
 use std::process::Command;
 use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer};
 
@@ -35,7 +34,7 @@ impl PrintService for SystemPrint {
         !cfg!(target_os = "macos")
     }
     fn makes_copies(&self) -> bool {
-        true
+        queue_makes_copies(cfg!(windows))
     }
     fn has_setup(&self) -> bool {
         true
@@ -49,6 +48,11 @@ impl PrintService for SystemPrint {
     fn papers(&mut self, printer: &str, fresh: bool) -> Papers {
         self.papers.poll(printer, fresh, std::time::Instant::now(), |printer| installed_papers(&printer))
     }
+}
+
+/// Windows jobs embed every copy; CUPS queues make the copies.
+fn queue_makes_copies(windows: bool) -> bool {
+    !windows
 }
 
 /// A paper-size read that waits for the worker before it.
@@ -426,7 +430,7 @@ mod system {
         }
         craft::print::submit(job.pdf, &settings(job)).map_err(|e| e.to_string())
     }
-    /// The spooler's settings for `job`. Layout, marks and colour management are already in the PDF. Preserve
+    /// The spooler's settings for `job`. Layout, marks and color management are already in the PDF. Preserve
     /// its physical sheet size and the queue's duplex default. The queue makes the copies `job` leaves out of the
     /// PDF. The driver's paper keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
     pub(crate) fn settings(job: &PrintJob) -> craft::print::Job {
@@ -882,6 +886,26 @@ mod job_settings_tests {
 
     fn job(paper: Option<&str>) -> PrintJob<'_> {
         PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", copies: 1, collate: true, paper, direct_pdf: false }
+    }
+
+    #[test]
+    fn system_copy_policy_preserves_the_requested_output() {
+        use vectorcraft_ui_egui::print::PrintService as _;
+        let mut session = vectorcraft_engine::Session::new();
+        session.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+        assert_eq!(super::SystemPrint::default().makes_copies(), super::queue_makes_copies(cfg!(windows)));
+        for windows in [false, true] {
+            let params = serde_json::json!({"settings": {"copies": 3}, "spoolerCopies": super::queue_makes_copies(windows)});
+            let reply = session.execute("file.print", &params).unwrap();
+            let copies = if windows { 3 } else { 1 };
+            let expected = session.execute("file.print", &serde_json::json!({"settings": {"copies": copies}})).unwrap();
+            assert_eq!(reply["dataBase64"], expected["dataBase64"], "platform policy preserves all requested copies");
+            assert_eq!(reply["pages"], 3);
+            assert_eq!(reply.get("copies").is_none(), windows);
+            let params = serde_json::json!({"settings": {"copies": 3}, "spoolerCopies": super::queue_makes_copies(windows), "maxPages": 2});
+            let refused = session.execute("file.print", &params).unwrap();
+            assert_eq!(refused, serde_json::json!({"pages": 3, "format": "pdf"}));
+        }
     }
 
     #[test]
