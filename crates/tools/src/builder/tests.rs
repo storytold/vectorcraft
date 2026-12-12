@@ -3823,6 +3823,34 @@ fn fill_area_clip_keeps_outline_pieces_on_the_mask_edge() {
     assert_eq!(kept.path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>(), 4, "{:?}", kept.path);
 }
 
+/// Clipped outlines on either side of a narrow ring remain boundaries with samples inside the
+/// filled band.
+#[test]
+fn fill_area_clip_preserves_narrow_mask_bands() {
+    for round in [false, true] {
+        let outline: fn(Rect) -> PathData = if round { shapes::ellipse } else { shapes::rectangle };
+        let outer = outline(Rect::new(0.0, 0.0, 100.0, 100.0));
+        for band in [0.00005, 0.00000005] {
+            let inner = outline(Rect::new(band, band, 100.0 - band, 100.0 - band));
+            let mut ring = outer.clone();
+            ring.subpaths.extend(inner.subpaths.clone());
+            for edge in [&outer, &inner] {
+                let mut unresolved = vec![];
+                let kept =
+                    super::fill_area::clip_to(po::Shape::new(edge.clone(), FillRule::NonZero, 1), false, &ring, FillRule::EvenOdd, &mut unresolved)
+                        .expect("both contours beside the narrow band stay");
+                assert!(
+                    (kept.path.length() - edge.length()).abs() < 1e-6,
+                    "the whole outline remains: round {round}, band {band}, kept {}, original {}",
+                    kept.path.length(),
+                    edge.length()
+                );
+                assert!(unresolved.is_empty());
+            }
+        }
+    }
+}
+
 #[test]
 fn create_builds_the_three_tools() {
     for id in ["shapeBuilder", "livePaintBucket", "livePaintSelection"] {

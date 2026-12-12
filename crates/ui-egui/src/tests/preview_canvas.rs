@@ -1,5 +1,5 @@
-//! Dialogs that preview on the canvas keep the canvas open under their modal layer (#10706): the scrim leaves it
-//! undimmed, so the preview shows its true colors, and the wheel over it still scrolls the view.
+//! Dialogs that preview on the canvas keep the canvas open under their modal layer (#10706): the wheel over it still
+//! scrolls the view.
 
 use serde_json::{Map, json};
 use vectorcraft_engine::Session;
