@@ -146,6 +146,49 @@ fn override_character_color_clears_the_run_fill() {
 }
 
 #[test]
+fn a_new_graphic_style_replaces_translucent_character_paints_and_undo_restores_them() {
+    let mut s = session();
+    let src = id_of(&run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})));
+    run(&mut s, "graphicStyle.new", json!({"name": "Opaque", "id": src.0}));
+    let id = id_of(&run(&mut s, "text.create", json!({"x": 10, "y": 100, "text": "Hi"})));
+    s.edit("Seed character paints", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+        for r in &mut t.runs {
+            r.style.fill_opacity = 0.3;
+            r.style.stroke = Paint::solid(Color::BLACK);
+            r.style.stroke_width = 2.0;
+            r.style.stroke_opacity = 0.4;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let chars = |s: &Session| {
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected text") };
+        t.first_style()
+    };
+    let before = chars(&s);
+    assert_eq!((before.fill_opacity, before.stroke_opacity), (0.3, 0.4));
+
+    run(
+        &mut s,
+        "appearance.copyFrom",
+        json!({"source": src.0, "ids": [id.0], "apply": {"appearance": {"fill": {"transparency": true}, "stroke": {"transparency": true}}}}),
+    );
+    let copied = chars(&s);
+    assert_eq!((copied.fill_opacity, copied.stroke_opacity), (1.0, 1.0));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(chars(&s), before);
+
+    run(&mut s, "graphicStyle.apply", json!({"name": "Opaque", "ids": [id.0]}));
+    let styled = chars(&s);
+    assert!(styled.fill.is_none() && styled.stroke.is_none());
+    assert_eq!((styled.fill_opacity, styled.stroke_opacity), (1.0, 1.0));
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance.fill().unwrap().opacity, 1.0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(chars(&s), before);
+}
+
+#[test]
 fn override_character_color_round_trips_and_defaults_on() {
     let p = Prefs { override_char_color: false, ..Prefs::default() };
     let back: Prefs = serde_json::from_value(p.to_json()).unwrap();

@@ -266,9 +266,11 @@ pub(crate) fn override_text_chars(t: &mut vectorcraft_doc::TextObject, ap: &Appe
     for r in &mut t.runs {
         if fills {
             r.style.fill = Paint::None;
+            r.style.fill_opacity = 1.0;
         }
         if strokes {
             r.style.stroke = Paint::None;
+            r.style.stroke_opacity = 1.0;
         }
     }
 }

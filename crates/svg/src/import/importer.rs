@@ -247,6 +247,8 @@ impl Importer {
             return Some(vec![]);
         }
         let text::PendingText { name, obj, servers, rest, paints, non_scaling, under, .. } = self.slots.texts.get(i)?.clone();
+        // These paths resolve paint servers in text space. Author path rules can match them,
+        // so use their paint (including gradient stops) and take opacity only from the text.
         let slot_paint = |im: &mut Self, k: usize, m: Affine| match kids.get(main + 1 + k) {
             Some(usvg::Node::Path(p)) => p.fill().map_or(Paint::None, |f| im.paint(f.paint(), m)),
             _ => Paint::None,

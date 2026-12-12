@@ -59,6 +59,102 @@ fn character_stroke_options_round_trip_through_live_text() {
     assert_eq!(st.stroke_dash.map(|d| d.pattern), Some(vec![3.0, 1.0]));
 }
 
+fn live_runs(doc: &Document) -> Vec<(String, CharStyle, f32)> {
+    let mut runs = Vec::new();
+    doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            runs.extend(t.runs.iter().map(|r| (r.text.clone(), r.style.clone(), n.opacity)));
+        }
+    });
+    runs
+}
+
+#[test]
+fn text_fill_and_halo_stroke_opacities_round_trip() {
+    for (attrs, fill, stroke, expected_attr) in [
+        (r##"fill="#ffffff" fill-opacity="0.3" stroke="none""##, Some(0.3), None, r#"fill-opacity="0.3""#),
+        (r##"fill="none" stroke="#ffffff" stroke-width="4" stroke-opacity="30%""##, None, Some(0.3), r#"stroke-opacity="0.3""#),
+    ] {
+        let painted =
+            |st: &CharStyle| ((!st.fill.is_none()).then_some(st.fill_layer().opacity), (!st.stroke.is_none()).then_some(st.stroke_layer().opacity));
+        let input =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 100"><text x="160" y="45" font-size="24" {attrs}>Aa</text></svg>"#);
+        let doc = import(&input).unwrap();
+        let runs = live_runs(&doc);
+        assert_eq!(runs.len(), 1);
+        let (text, st, opacity) = &runs[0];
+        assert_eq!(text, "Aa");
+        assert_eq!(painted(st), (fill, stroke));
+        assert_eq!(*opacity, 1.0);
+
+        let svg = export(&doc, &ExportOptions::default());
+        assert!(svg.contains("<text") && svg.contains(expected_attr), "{svg}");
+        let back = live_runs(&import(&svg).unwrap());
+        assert_eq!(back.len(), 1);
+        assert_eq!((back[0].0.as_str(), painted(&back[0].1), back[0].2), ("Aa", (fill, stroke), 1.0));
+    }
+}
+
+#[test]
+fn text_paint_opacities_inherit_and_reset_independently() {
+    let input = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 100">
+        <g fill-opacity="0.5" stroke-opacity="30%">
+            <text x="20" y="45" font-size="24" fill="#ffffff80" stroke="#ffffff" opacity="0.6">A<tspan
+                fill="#fff" style="fill-opacity:200%;stroke-opacity:-0.1">B</tspan>C</text>
+        </g>
+    </svg>"##;
+    let doc = import(input).unwrap();
+    let runs = live_runs(&doc);
+    let [a, b, c] = runs.as_slice() else { panic!("expected three editable runs, got {runs:?}") };
+    assert_eq!((a.0.as_str(), b.0.as_str(), c.0.as_str()), ("A", "B", "C"));
+    for (_, st, opacity) in [a, c] {
+        assert!((st.fill_layer().opacity - 64.0 / 255.0).abs() < 1e-6);
+        assert_eq!(st.stroke_layer().opacity, 0.3);
+        assert_eq!(*opacity, 0.6);
+    }
+    assert_eq!((b.1.fill_layer().opacity, b.1.stroke_layer().opacity, b.2), (1.0, 0.0, 0.6));
+
+    let svg = export(&doc, &ExportOptions::default());
+    for attr in [r#"fill-opacity="0.251""#, r#"fill-opacity="1""#, r#"stroke-opacity="0.3""#, r#"stroke-opacity="0""#, r#"opacity="0.6""#] {
+        assert!(svg.contains(attr), "{attr}: {svg}");
+    }
+    let back = live_runs(&import(&svg).unwrap());
+    assert_eq!(back.iter().map(|r| r.0.as_str()).collect::<String>(), "ABC");
+    let reset = back.iter().find(|r| r.0 == "B").unwrap();
+    assert_eq!((reset.1.fill_opacity, reset.1.stroke_opacity, reset.2), (1.0, 0.0, 0.6));
+}
+
+#[test]
+fn author_path_opacity_does_not_leak_into_text_paint_servers() {
+    let input = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 100">
+        <style>path { fill-opacity: 0.5 !important } text { stroke-opacity: 40% !important }</style>
+        <defs><linearGradient id="g"><stop stop-color="white" stop-opacity="0.5"/>
+            <stop offset="1" stop-color="black"/></linearGradient></defs>
+        <path id="authored" d="M0 0h10v10H0z" style="fill-opacity:1"/>
+        <text x="20" y="45" font-size="24" fill="url(#g)" fill-opacity="30%" stroke="url(#g)" style="stroke-opacity:0.8">Aa</text>
+    </svg>"##;
+    let doc = import(input).unwrap();
+    let mut authored_opacity = None;
+    doc.walk(|n| {
+        if n.name.as_deref() == Some("authored") {
+            authored_opacity = n.appearance.fill().map(|f| f.opacity);
+        }
+    });
+    assert_eq!(authored_opacity, Some(0.5));
+    let runs = live_runs(&doc);
+    assert_eq!(runs.len(), 1);
+    let st = &runs[0].1;
+    for paint in [&st.fill, &st.stroke] {
+        let Paint::Gradient(g) = paint else { panic!("expected a gradient, got {paint:?}") };
+        assert_eq!(g.gradient.stops[0].opacity, 0.5);
+    }
+    assert_eq!((st.fill_opacity, st.stroke_opacity), (0.3, 0.4));
+    let svg = export(&doc, &ExportOptions::default());
+    for attr in [r#"fill-opacity="0.3""#, r#"stroke-opacity="0.4""#, r#"stop-opacity="0.5""#] {
+        assert!(svg.contains(attr), "{attr}: {svg}");
+    }
+}
+
 #[test]
 fn a_run_without_the_first_runs_stroke_resets_it() {
     let mut t = TextObject::point(Point::new(20.0, 100.0), "Ab", stroked());
