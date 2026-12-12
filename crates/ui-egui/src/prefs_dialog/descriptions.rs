@@ -57,6 +57,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("holdToolKeys", "Holding a tool's shortcut key chooses the tool until you let go, and then the previous tool is chosen again."),
     ("holdShortcuts", "Holding a key runs the tool or command in its Hold column in Keyboard Shortcuts; a quick press runs its usual shortcut."),
     ("keyHoldDelay", "How long, in seconds, a key must be held before its hold shortcut runs instead of its usual shortcut."),
+    (
+        "selectNewlyDrawnShapes",
+        "Select new rectangles, rounded rectangles, ellipses, polygons, stars and line segments after drawing or confirming their size dialog. Turn this off to keep the previous selection instead.",
+    ),
     ("escapeDeselects", "Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it."),
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
     ("japaneseCropMarks", "Create Trim Marks draws Japanese-style marks instead of Roman ones."),

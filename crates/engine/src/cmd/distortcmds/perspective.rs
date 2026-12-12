@@ -646,6 +646,38 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
+    // A drawing that fails leaves the document, its selection and its undo and redo steps as they
+    // were: the shape command's own step goes with it.
+    let Ok(st) = s.doc_mut() else { return draw_on_plane(s, p) };
+    let history = std::mem::take(&mut st.history);
+    let before = st.clone();
+    st.history = history;
+    let mark = st.history.mark();
+    let r = draw_on_plane(s, p);
+    let st = s.doc_mut()?;
+    if r.is_ok() {
+        st.history.release(&mark);
+        return r;
+    }
+    let mut history = std::mem::take(&mut st.history);
+    history.put_back(mark);
+    // A drawing refused before it changed anything (a bad param) leaves the revision as it was.
+    if st.revision == before.revision {
+        st.history = history;
+        return r;
+    }
+    // Past the newest revision the drawing reached, so the restored document redraws; the node ID
+    // the shape took may name another object later.
+    let (revision, rollbacks, replaced) = (st.revision, st.rollbacks, !Arc::ptr_eq(&st.doc, &before.doc));
+    *st = before;
+    st.history = history;
+    st.revision = st.revision.max(revision).saturating_add(1);
+    st.rollbacks = st.rollbacks.max(rollbacks).saturating_add(u64::from(replaced));
+    r
+}
+
+/// [`persp_draw`] before a failure is put back.
+fn draw_on_plane(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.draw";
     let command = str_param(p, "command").filter(|c| c.starts_with("shape.")).ok_or_else(|| bad(C, "command must be a shape.* command"))?.to_string();
     let params = p.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -663,17 +695,24 @@ pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
     let undo_before = s.doc()?.history.undo.len();
     let r = s.execute(&command, &params)?;
     let id = r.get("id").and_then(Value::as_u64).map(NodeId).ok_or_else(|| EngineError::Other(format!("{command} didn't create an object")))?;
-    let res = s.edit("Draw in Perspective", |d, _| {
-        // A dragged shape keeps the two corners it was dragged between; with `snap`, a corner
-        // within a quarter cell of a gridline moves onto it.
-        let map = match map {
-            Some(m) => m,
-            None => g.attach_homography(plane, bounds_of(d, id)?, snap).ok_or_else(object_beyond_horizon)?,
-        };
-        attach_in(d, &mut g, id, plane, Some(map))?;
-        store_grid(d, &g);
-        Ok(())
-    });
+    // A shape drawn with `select: false` is not in the selection the edit checks, so the edit
+    // checks its projected geometry itself.
+    let unselected = !s.doc()?.selection.objects.contains(&id);
+    let res = s.edit_with_unselected_geometry(
+        "Draw in Perspective",
+        |d, _| {
+            // A dragged shape keeps the two corners it was dragged between; with `snap`, a corner
+            // within a quarter cell of a gridline moves onto it.
+            let map = match map {
+                Some(m) => m,
+                None => g.attach_homography(plane, bounds_of(d, id)?, snap).ok_or_else(object_beyond_horizon)?,
+            };
+            attach_in(d, &mut g, id, plane, Some(map))?;
+            store_grid(d, &g);
+            Ok(())
+        },
+        |_| unselected.then_some(id),
+    );
     // One undo step for the whole gesture.
     let st = s.doc_mut()?;
     if st.interaction.is_none() && st.history.undo.len() > undo_before + 1 {

@@ -788,6 +788,7 @@ pub(super) const DENIED: &[&str] = &[
     "object.blend.options",
     "object.liquify",
     "object.pathfinder.options",
+    "shape.drawTrail",
     "stroke.arrowheads.edit",
     "stroke.arrowheads.list",
     "text.similarFonts",

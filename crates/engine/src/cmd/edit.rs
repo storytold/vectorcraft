@@ -726,7 +726,7 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     s.put_back_interaction();
     let typing = typing_in_progress(s);
-    match s.unapplied_interaction_preview().filter(|_| !s.previewing) {
+    match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
             Ok(v) => {
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {

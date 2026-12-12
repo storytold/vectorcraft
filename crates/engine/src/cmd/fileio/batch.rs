@@ -9,6 +9,33 @@ use super::super::{Result, Session, bad, str_param};
 use crate::{DocState, EngineError};
 
 pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
+    batch_impl(s, p, false)
+}
+
+/// A trail is only the basic shape steps the Backtick gesture sends (copies plus the last shape).
+pub(crate) fn is_shape_trail(p: &Value) -> bool {
+    p["commands"].as_array().is_some_and(|commands| {
+        (1..=vectorcraft_tools::shape::MAX_COPIES + 1).contains(&commands.len())
+            && commands.iter().all(|step| step["command"].as_str().is_some_and(|id| crate::DRAWS_SHAPE.contains(&id)))
+    })
+}
+
+/// Keep a trail as one recorded action, rather than flattening it into individually selected shapes.
+pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
+    if !is_shape_trail(p) {
+        return Err(bad("shape.drawTrail", "commands must be a nonempty trail of basic shape commands within the copy limit"));
+    }
+    if s.batch_stash.is_none() {
+        return batch_impl(s, p, true);
+    }
+    // Playback can already be in a batch. Its rollback and undo step cover the trail as well.
+    let mut commands = p["commands"].as_array().cloned().unwrap_or_default();
+    let label = str_param(p, "label").unwrap_or("Draw Shape Trail");
+    let results = run_steps(s, label, None, false, &mut commands, &mut vec![], true)?;
+    Ok(json!({ "results": results }))
+}
+
+fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool) -> Result<Value> {
     let mut cmds = p.get("commands").and_then(Value::as_array).ok_or_else(|| bad("command.batch", "missing commands"))?.clone();
     let label = str_param(p, "label").unwrap_or("Batch").to_string();
     // The active artboard the app passes, for the steps that act on it.
@@ -53,12 +80,16 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let mut grouped = Vec::with_capacity(cmds.len());
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
-    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, artboard, require_save_path, &mut cmds, &mut grouped));
+    let r = crate::file_access::confine(no_files.as_ref(), || {
+        run_steps(s, &label, artboard, require_save_path, &mut cmds, &mut grouped, keep_shape_selection)
+    });
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) => {
             s.notify_text_tool("batch.end");
-            s.batch_steps = Some(grouped);
+            if !keep_shape_selection {
+                s.batch_steps = Some(grouped);
+            }
             s.prune_concept_jobs();
             results
         }
@@ -103,7 +134,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(o) = entry.as_object_mut() {
         o.insert("commands".into(), Value::Array(cmds));
     }
-    if !s.previewing {
+    // The shape-trail command journals itself as one action rather than a generic batch.
+    if !s.previewing && !keep_shape_selection {
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry));
     }
@@ -132,7 +164,14 @@ fn run_steps(
     require_save_path: bool,
     cmds: &mut [Value],
     grouped: &mut Vec<(Vec<u64>, Option<usize>)>,
+    keep_shape_selection: bool,
 ) -> Result<Vec<Value>> {
+    let opening_selection = if keep_shape_selection {
+        let doc = s.doc()?;
+        Some((doc.uid, doc.selection.clone(), s.active_appearance_item.clone()))
+    } else {
+        None
+    };
     let mut results = Vec::with_capacity(cmds.len());
     for c in cmds {
         let id = c.get("command").and_then(Value::as_str).unwrap_or("").to_string();
@@ -206,6 +245,12 @@ fn run_steps(
             c.insert("params".into(), noted);
         }
         results.push(v);
+    }
+    if let Some((uid, selection, appearance_item)) = opening_selection {
+        // Draw Behind needs each step's normal selection as the next step's insertion point.
+        // Restore only after the last shape, while the batch's undo step is still open.
+        s.restore_selection(uid, selection)?;
+        s.active_appearance_item = appearance_item;
     }
     Ok(results)
 }
