@@ -105,15 +105,28 @@ fn path_tools_leave_art_outside_the_isolated_group() {
     wrong.check_tool("extendPath", line, &[(100.0, 100.0), (120.0, 100.0), (150.0, 100.0)]);
     let pair = |s: &mut Session, x: f64| vec![rect(s, x, 100.0, 50.0, 100.0), rect(s, x + 55.0, 100.0, 50.0, 100.0)];
     wrong.check_tool("sharedEdge", pair, &[(52.0, 101.0), (52.0, 101.0)]);
-    // Keep Shared Points Together takes along no anchor outside the group.
-    let mut s = session();
-    let ids = [1, 2].map(|_| rect(&mut s, 100.0, 100.0, 100.0, 100.0));
-    run(&mut s, "addon.pathtools.movePointsTogether", json!({"enabled": true}));
-    run(&mut s, "object.isolate", json!({"id": ids[1].0}));
-    let before = node(&s, ids[0]);
-    run(&mut s, "addon.pathtools.slideAnchor", json!({"id": ids[1].0, "anchor": 1, "t": 0.5}));
-    if before != node(&s, ids[0]) {
-        wrong.0.push("Keep Shared Points Together moved an anchor outside the isolated path".into());
+    // Keep Shared Points Together takes the coincident anchor of the other path along, and leaves it
+    // in place when the moved path is isolated.
+    for isolated in [false, true] {
+        let mut s = session();
+        let ids = [1, 2].map(|_| rect(&mut s, 100.0, 100.0, 100.0, 100.0));
+        run(&mut s, "addon.pathtools.movePointsTogether", json!({"enabled": true}));
+        if isolated {
+            run(&mut s, "object.isolate", json!({"id": ids[1].0}));
+        }
+        let anchor = |s: &Session, id| node(s, id).unwrap().path_data().unwrap().subpaths[0].anchors[1].p;
+        let (other, start) = (node(&s, ids[0]), anchor(&s, ids[1]));
+        run(&mut s, "addon.pathtools.slideAnchor", json!({"id": ids[1].0, "anchor": 1, "t": 0.5}));
+        let moved = anchor(&s, ids[1]);
+        if moved.distance(start) < 1.0 {
+            wrong.0.push(format!("Slide Anchor did not move the anchor (isolated: {isolated})"));
+        }
+        if isolated && other != node(&s, ids[0]) {
+            wrong.0.push("Keep Shared Points Together moved an anchor outside the isolated path".into());
+        }
+        if !isolated && anchor(&s, ids[0]).distance(moved) > 1e-6 {
+            wrong.0.push("Keep Shared Points Together left the coincident anchor behind without isolation".into());
+        }
     }
     // An Alt-marquee with the Corner tool cuts every corner inside it, and a drag on a cut corner's
     // marker sizes it.
@@ -255,8 +268,14 @@ fn eraser_isolated_open_compound_member_keeps_effective_fill() {
         let sibling = node(&s, b);
         assert!(s.execute("path.eraseRegion", &json!({"rect":[170,120,0,5]})).is_err());
         assert_eq!(node(&s, a), before);
+        let filled = |s: &Session, x, y| {
+            let path = node(s, a).expect("the member survives").path_data().unwrap().to_bezpath();
+            craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(x, y))
+        };
+        assert!(filled(&s, 172.0, 122.0) && filled(&s, 185.0, 130.0), "both points start filled");
         run(&mut s, "path.eraseRegion", params);
-        assert_ne!(node(&s, a), before);
+        assert!(!filled(&s, 172.0, 122.0), "the erased point is empty");
+        assert!(filled(&s, 185.0, 130.0), "the untouched fill remains");
         assert_eq!(node(&s, b), sibling);
     }
 }
@@ -374,11 +393,17 @@ fn bucket_isolated_generated_part_paints_only_that_part() {
         for sibling in before.children().unwrap().iter().filter(|n| n.id != part) {
             assert_eq!(node(&s, sibling.id).as_ref(), Some(sibling.as_ref()));
         }
-        for kind in [PointerKind::DoubleClick, PointerKind::TripleClick] {
+        // Each repeated click paints the part with its own color.
+        for (kind, color) in [(PointerKind::DoubleClick, "#0000ff"), (PointerKind::TripleClick, "#ffff00")] {
+            run(&mut s, "paint.setFill", json!({"color":color,"ids":[]}));
+            run(&mut s, "paint.setStroke", json!({"color":color,"ids":[]}));
             s.pointer(&PointerEvent::new(kind, 150.0, y).with_mods(Mods { shift: edge, ..Default::default() }), ViewInfo::default()).unwrap();
-        }
-        for sibling in before.children().unwrap().iter().filter(|n| n.id != part) {
-            assert_eq!(node(&s, sibling.id).as_ref(), Some(sibling.as_ref()));
+            let painted = node(&s, part).unwrap().appearance;
+            let paint = if edge { painted.stroke_paint() } else { painted.fill_paint() };
+            assert_eq!(paint, Paint::solid(Color::from_hex(color).unwrap()), "{kind:?}, edge: {edge}");
+            for sibling in before.children().unwrap().iter().filter(|n| n.id != part) {
+                assert_eq!(node(&s, sibling.id).as_ref(), Some(sibling.as_ref()));
+            }
         }
     }
 }
