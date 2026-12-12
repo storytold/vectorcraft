@@ -491,13 +491,14 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
     let has_shape = offer.shape.is_some();
     let mut run: Option<(&'static str, serde_json::Value)> = None;
     let mut show_swatches = false;
+    let area = super::bar_area(app, ui, space.view.rect);
     let shown = TaskBar::new(tl!("Contextual Task Bar"), &offer.anchor, Bind::bound(&mut local))
         .grip(TaskBarGrip::Bar)
         .member_gap(Gap::Item)
         .hang_gap(TaskBarHang::ClearOfHandles)
         .edge(BarEdge::Accent)
         .more_rows(more_rows(&offer))
-        .show(ui, space.view.rect, |ui, _| {
+        .show(ui, area, |ui, _| {
             for (label, icon, cmd, params) in &offer.actions {
                 if *cmd == TASK_BAR_FIDELITY {
                     // The Smooth tool's Fidelity, labeled, sets the tool's option once a typed or stepped value is
