@@ -1692,6 +1692,7 @@ fn mask_with(src: &str, comments: bool) -> Vec<u8> {
 }
 
 /// Blanks the selected comments and literal contents, preserving line breaks and literal quotes.
+/// Unicode whitespace between tokens becomes ASCII spaces at the same byte offsets.
 fn mask_parts(src: &str, comments: bool, literals: bool) -> Vec<u8> {
     let b = src.as_bytes();
     let mut out = b.to_vec();
@@ -1727,6 +1728,13 @@ fn mask_parts(src: &str, comments: bool, literals: bool) -> Vec<u8> {
                 end
             }
             c if c.is_ascii_alphabetic() || c == b'_' => after_ident(b, &mut out, i, literals),
+            c if (c >= 0x80 || c == 0x0b)
+                && let Some(c) = utf8_from(b, i).chars().next().filter(|&c| source_whitespace(c)) =>
+            {
+                let end = i + c.len_utf8();
+                blank(&mut out, i, end);
+                end
+            }
             _ => i + 1,
         };
         i = next.max(i + 1);
@@ -1818,10 +1826,38 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && b[i].is_ascii_whitespace() {
-        i += 1;
+    while let Some(&c) = b.get(i) {
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if (c >= 0x80 || c == 0x0b)
+            && let Some(c) = utf8_from(b, i).chars().next().filter(|&c| source_whitespace(c))
+        {
+            i += c.len_utf8();
+        } else {
+            break;
+        }
     }
     i
+}
+
+/// Rust's Pattern_White_Space token separators, including directional marks.
+/// <https://doc.rust-lang.org/reference/whitespace.html>
+fn source_whitespace(c: char) -> bool {
+    matches!(c, '\u{0009}'..='\u{000d}' | ' ' | '\u{0085}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Whether a source character belongs to a name, including non-ASCII combining marks.
+fn ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !source_whitespace(c))
+}
+
+/// The source character immediately before a byte offset, without decoding the whole prefix.
+fn char_before(b: &[u8], at: usize) -> Option<char> {
+    let mut start = at.checked_sub(1)?;
+    while start > 0 && b[start] & 0xc0 == 0x80 {
+        start -= 1;
+    }
+    std::str::from_utf8(&b[start..at]).ok()?.chars().next()
 }
 
 /// The text of `b` from `at`, at most 1 KiB of it, up to the first byte that does not decode as
@@ -1840,7 +1876,7 @@ fn name_at(b: &[u8], at: usize) -> (usize, usize) {
     let mut start = at;
     loop {
         let s = utf8_from(b, start);
-        let blank = s.len() - s.trim_start().len();
+        let blank = s.len() - s.trim_start_matches(source_whitespace).len();
         if blank == 0 {
             break;
         }
@@ -1849,7 +1885,7 @@ fn name_at(b: &[u8], at: usize) -> (usize, usize) {
     let mut end = start;
     loop {
         let s = utf8_from(b, end);
-        let len = s.find(|c: char| !(c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace()))).unwrap_or(s.len());
+        let len = s.find(|c: char| !ident_char(c)).unwrap_or(s.len());
         end += len;
         if len == 0 || len < s.len() {
             break;
@@ -1863,8 +1899,8 @@ fn words(b: &[u8], word: &[u8], from: usize, to: usize) -> Vec<usize> {
     let mut out = vec![];
     let mut i = from;
     while let Some(at) = find(&b[..to.min(b.len())], word, i) {
-        let before = at.checked_sub(1).and_then(|j| b.get(j)).is_some_and(|&c| is_ident(c) || c >= 0x80);
-        let after = b.get(at + word.len()).is_some_and(|&c| is_ident(c) || c >= 0x80);
+        let before = char_before(b, at).is_some_and(ident_char);
+        let after = utf8_from(b, at + word.len()).chars().next().is_some_and(ident_char);
         if !before && !after {
             out.push(at);
         }
@@ -1945,23 +1981,23 @@ fn norm(b: &[u8]) -> String {
     String::from_utf8_lossy(&b.iter().copied().filter(|c| !c.is_ascii_whitespace()).collect::<Vec<u8>>()).into_owned()
 }
 
-/// [`norm`], except that whitespace between two identifier characters becomes one space, so
-/// `k as usize` stays three words and `kasusize` stays one. Removing the spaces gives [`norm`].
+/// Normalize whitespace, including Unicode whitespace, keeping a space between identifier
+/// characters so `k as usize` stays three words and `kasusize` stays one.
 fn norm_words(b: &[u8]) -> String {
-    let mut out = vec![];
+    let mut out = String::new();
     let mut gap = false;
-    for &c in b {
-        if c.is_ascii_whitespace() {
+    for c in String::from_utf8_lossy(b).chars() {
+        if source_whitespace(c) {
             gap = true;
             continue;
         }
-        if gap && is_ident(c) && out.last().copied().is_some_and(is_ident) {
-            out.push(b' ');
+        if gap && ident_char(c) && out.chars().next_back().is_some_and(ident_char) {
+            out.push(' ');
         }
         gap = false;
         out.push(c);
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// [`norm`], with each cast to a primitive type (`Kind::A as u8`) written as an element of an array
@@ -2087,9 +2123,7 @@ fn fn_after(m: &[u8], attr: usize, from: usize) -> Option<TestFn> {
     if m[from..fn_at].iter().any(|&c| c == b'{' || c == b';') {
         return None;
     }
-    let name_start = skip_ws(m, fn_at + 2);
-    // Identifiers may hold non-ASCII letters (`échec`); their UTF-8 bytes are all 0x80 or above.
-    let name_end = name_start + m[name_start..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
+    let (name_start, name_end) = name_at(m, fn_at + 2);
     if name_end == name_start {
         return None;
     }
@@ -3329,24 +3363,24 @@ const LOOKUPS: &[&str] = &[
     "find_map",
 ];
 
-/// The lowercase names a `for` or `let` pattern binds. A field label (`Row { c: other }`) binds
-/// the name after it.
+/// Likely binding names in a `for` or `let` pattern, skipping ASCII constants and constructors.
+/// A field label (`Row { c: other }`) binds the name after it.
 fn pattern_names(pattern: &str) -> impl Iterator<Item = String> + '_ {
     let b = pattern.as_bytes();
     pattern
-        .match_indices(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        .filter(move |&(at, _)| at == 0 || !is_ident(b[at - 1]))
-        .map(move |(at, _)| (at, at + b[at..].iter().take_while(|&&c| is_ident(c)).count()))
+        .match_indices(ident_char)
+        .filter(move |&(at, _)| at == 0 || !pattern[..at].chars().next_back().is_some_and(ident_char))
+        .map(move |(at, _)| name_at(b, at))
         .filter(move |&(at, end)| {
             // Inside braces, `name:` labels a field; outside them it starts a type (`let x: u32`).
             let in_braces = b[..at].iter().filter(|&&c| c == b'{').count() > b[..at].iter().filter(|&&c| c == b'}').count();
-            let next = end + b[end..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+            let next = skip_ws(b, end);
             // A path segment (`entry::Row { .. }`, `Kind::empty`) names a module or an item.
             let path = b[next..].starts_with(b"::") || pattern[..at].trim_end().ends_with("::");
             !path && (!in_braces || b.get(next) != Some(&b':') || b.get(next + 1) == Some(&b':'))
         })
         .map(move |(at, end)| &pattern[at..end])
-        .filter(|w| !matches!(*w, "" | "_" | "mut" | "ref") && w.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))
+        .filter(|w| !matches!(*w, "" | "_" | "mut" | "ref") && w.starts_with(|c: char| c.is_lowercase() || c == '_' || !c.is_ascii()))
         .map(str::to_owned)
 }
 
@@ -10155,11 +10189,26 @@ fn conditional_body(m: &[u8], mut at: usize) -> Option<usize> {
                 at += 1;
             }
             c if is_ident(c) || c >= 0x80 => {
+                // Raw identifiers can spell keywords, but always supply an ordinary operand.
+                let raw = m[at..].starts_with(b"r#");
+                if raw {
+                    at += 2;
+                }
                 let start = at;
                 while m.get(at).is_some_and(|&c| is_ident(c) || c >= 0x80) {
                     at += 1;
                 }
                 let word = &m[start..at];
+                if raw {
+                    operand = false;
+                    continue;
+                }
+                if word == b"match" {
+                    let arms = conditional_body(m, at)?;
+                    at = matching(m, arms)? + 1;
+                    operand = false;
+                    continue;
+                }
                 pattern |= word == b"let";
                 operand = matches!(word, b"let" | b"unsafe" | b"async" | b"move" | b"const");
             }
