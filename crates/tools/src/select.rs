@@ -717,25 +717,24 @@ pub(crate) fn shown_box(cx: &ToolContext) -> Option<OrientedBox> {
 /// by that point — it moves the selection even where no art is painted (an unfilled shape) — as
 /// Direct Selection's does (#4891).
 pub fn hit_center(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Point)> {
-    shown_centers(cx).into_iter().find(|(_, c)| c.distance(p) <= tol)
+    iter_shown_centers(cx).find(|(_, c)| c.distance(p) <= tol)
 }
 
 /// The selected objects whose centre point is drawn and takes a press ([`hit_center`]), with where it is.
 pub fn shown_centers(cx: &ToolContext) -> Vec<(NodeId, Point)> {
+    iter_shown_centers(cx).collect()
+}
+
+fn iter_shown_centers<'a>(cx: &'a ToolContext<'_>) -> impl Iterator<Item = (NodeId, Point)> + 'a {
     let (symbols, editable) = (cx.doc.symbol_boxes(), cx.doc.editable());
-    cx.selection
-        .objects
-        .iter()
-        .copied()
-        .filter_map(|id| {
-            let n = cx.doc.node(id).filter(|n| n.shows_center())?;
-            // After the center: on a locked artboard it measures the art of the layer object holding `id`.
-            if !crate::direct::in_scope(cx.doc, cx.isolation, id) || !editable(id) {
-                return None;
-            }
-            Some((id, n.center_point_with(&symbols)?))
-        })
-        .collect()
+    cx.selection.objects.iter().copied().filter_map(move |id| {
+        let n = cx.doc.node(id).filter(|n| n.shows_center())?;
+        // After the center: on a locked artboard it measures the art of the layer object holding `id`.
+        if !crate::direct::in_scope(cx.doc, cx.isolation, id) || !editable(id) {
+            return None;
+        }
+        Some((id, n.center_point_with(&symbols)?))
+    })
 }
 
 /// The bounds of object `id`, measured as [`selection_bounds`] measures the selection.
@@ -880,7 +879,8 @@ const ANCHOR_BUDGET: usize = 20_000;
 /// off `budget`.
 fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usize, skip: Option<NodeId>) -> Option<Point> {
     use vectorcraft_doc::NodeKind;
-    let mut best: Option<Point> = None;
+    let mut best: Option<(Point, f64)> = None;
+    let mut nearest_squared = None;
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         if *budget == 0 {
@@ -900,16 +900,23 @@ fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usi
                 for sp in &path.subpaths {
                     for a in sp.anchors.iter().take(*budget) {
                         *budget -= 1;
-                        let d = a.p.distance(p);
-                        if d <= reach && best.is_none_or(|b| d < b.distance(p)) {
-                            best = Some(a.p);
+                        let squared = (a.p - p).hypot2();
+                        if squared.is_nan() || nearest_squared.is_some_and(|nearest| squared >= nearest) {
+                            continue;
+                        }
+                        nearest_squared = Some(squared);
+                        // Only closer squared distances need a square root. Compare the rounded
+                        // distance to preserve the inclusive reach and keep the first anchor on a tie.
+                        let distance = squared.sqrt();
+                        if distance <= reach && best.is_none_or(|(_, previous)| distance < previous) {
+                            best = Some((a.p, distance));
                         }
                     }
                 }
             }
         }
     }
-    best
+    best.map(|(point, _)| point)
 }
 
 /// Where a press at `p` holds the object it hit (`h`) for a move: the nearest point of the path
