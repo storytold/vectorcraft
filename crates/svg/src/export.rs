@@ -40,6 +40,10 @@ use text::FontUse;
 const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";
 
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
+    vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native))
+}
+
+fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
@@ -152,6 +156,9 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         non_latin1_names: false,
         foreign_ns: BTreeMap::new(),
         bound: HashMap::new(),
+        spot_swatches: doc.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect(),
+        converted_colors: HashSet::new(),
+        noted_sources: paint::SourceInkLists::default(),
     };
     w.assign_name_ids();
     w.assign_bound_ids();
@@ -281,6 +288,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
     out.push_str(&w.body);
     out.push_str("</svg>");
     out.push_str(nl);
+    w.warn_converted_colors();
     Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, encoding }
 }
 
@@ -368,4 +376,10 @@ struct Writer<'a> {
     /// Include Variable Data: the objects text variables are bound to, with the element id each
     /// was written with, once written ([`Writer::note_bound`]).
     bound: HashMap<NodeId, variables::Bound>,
+    /// The names of the document's spot swatches, collected once for [`Writer::note_color`].
+    spot_swatches: HashSet<&'a str>,
+    /// The CMYK, Lab and spot colors written as sRGB, each once ([`Writer::note_color`]).
+    converted_colors: HashSet<String>,
+    /// Shared source lists already reported by this export, retained while temporary art is dropped.
+    noted_sources: paint::SourceInkLists,
 }

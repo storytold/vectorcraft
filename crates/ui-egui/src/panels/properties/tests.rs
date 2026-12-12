@@ -426,6 +426,25 @@ fn a_lone_percentage_in_w_is_that_share_of_the_width() {
     }
 }
 
+/// A fraction with a unit typed into W in Properties or the Transform panel is that part of the unit, whatever unit the
+/// document is in.
+#[test]
+fn a_fraction_of_an_inch_in_w_is_half_an_inch() {
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), super::super::transform::show] {
+        for units in ["Points", "Millimeters"] {
+            let mut app = new_app();
+            app.run("document.setUnits", json!({"units": units})).unwrap();
+            let id = rect(&mut app, 10.0, 20.0, 100.0, 40.0);
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            let mut panel = Panel::new(app, draw);
+            panel.type_into("Width", "1/2 in");
+            let id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+            let width = panel.app().session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().width();
+            assert!((width - 36.0).abs() < 1e-6, "{units}: the width is {width}");
+        }
+    }
+}
+
 /// Three landscape artboards, with Artboards 1 and 3 selected with the Artboard tool (Artboard
 /// 1 active): 200 × 100, 200 × 100 and 300 × 150.
 fn two_selected_artboards() -> VectorcraftApp {

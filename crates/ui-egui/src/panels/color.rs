@@ -10,8 +10,9 @@
 //! Cmd/Ctrl-clicking the spectrum recolours (Complement, with Shift Invert).
 //!
 //! `ui.colorPanel` picks a mode, shows or hides the options and checks or unchecks Show Recent
-//! Colors as the panel menu does, and switches RGB to percent and back. `ui.colorRgbPercent`
-//! switches RGB between percent and 0 to 255 from the command palette or a keyboard shortcut.
+//! Colors as the panel menu does, and switches RGB to percent and back. A double click right of an
+//! R, G or B field, or `ui.colorRgbPercent` from the command palette or a keyboard shortcut,
+//! switches RGB between percent and 0 to 255.
 
 use craft::color_ui::ui::{
     ColorPanel, ColorPanelAction, ColorPanelCommand, ColorPanelLayout, ColorPanelMenu, ColorPanelMode, ColorPanelOutput, ColorPanelShown,
@@ -686,6 +687,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .recent_payload(move |i| stored.get(i).copied())
         .gamut(printable)
         .working_rgb(&WorkingRgb)
+        // A double click right of an R, G or B field switches percent and 0 to 255. The units buttons also
+        // take Enter, Space and accessibility activation; `ui.colorRgbPercent` remains a shortcut path.
+        .rgb_units_cell(true)
         .show(ui);
     apply_with(app, &tgt, active_target, &out, shown_mode);
     let now = app.ui.color_panel.mode;

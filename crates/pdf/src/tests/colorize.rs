@@ -895,6 +895,36 @@ fn a_devicen_image_of_one_ink_opens_colorized_by_it() {
     assert!(matches!(&images[0].0, Some(Paint::Solid { swatch: Some(s), .. }) if s == "SpotRed"), "{:?}", images[0].0);
 }
 
+/// An Indexed image whose base is one ink (a Separation, or a DeviceN of one colorant) opens as an
+/// image of that ink does: each pixel its palette entry's tint, colorized by the ink. Packed
+/// samples and a Decode array are read as the index.
+#[test]
+fn an_indexed_image_of_one_ink_opens_colorized_by_it() {
+    let devicen = "[/DeviceN [/SpotRed] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >>]";
+    for (base, bpc, more, hex) in [(SPOT_RED, 8, "", "00010201"), (devicen, 2, "", "19"), (SPOT_RED, 4, "/Decode [15 0]", "FEDE")] {
+        let d = separation_page(&format!("[/Indexed {base} 2 <0080FF>]"), 4, bpc, more, hex, &[]);
+        let images = imported_images(&d);
+        assert_eq!(images.len(), 1, "{base} {bpc}");
+        assert_eq!(images[0].1, [255, 127, 0, 127], "{base} {bpc}: the tints 0, 0.5, 1 and 0.5");
+        assert!(matches!(&images[0].0, Some(Paint::Solid { swatch: Some(s), .. }) if s == "SpotRed"), "{base} {bpc}: {:?}", images[0].0);
+    }
+}
+
+/// An Indexed image of one ink (a Separation, or a DeviceN of one colorant) whose palette is
+/// shorter than its entries opens in RGB with the spot ink warning, and adds no swatch for its ink.
+#[test]
+fn an_indexed_image_of_one_ink_with_a_short_palette_stays_rgb() {
+    let devicen = "[/DeviceN [/SpotRed] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >>]";
+    for base in [SPOT_RED, devicen] {
+        let r = separation_report(&format!("[/Indexed {base} 2 <0080>]"), 4, 8, "", "00010201", &[], "q 80 0 0 10 10 50 cm /Im1 Do Q");
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{base}");
+        assert!(!blobs[0].1, "{base}: not colorized");
+        assert!(!r.document.swatches.iter().any(|s| s.spot), "{base}: no swatch for an ink nothing uses");
+        assert_eq!(r.warnings.iter().filter(|w| *w == crate::import_image::UNREAD_TINTS).count(), 1, "{base}: {:?}", r.warnings);
+    }
+}
+
 /// A DeviceN image of process plates only opens in CMYK, each colorant's tint in its plate.
 #[test]
 fn a_devicen_image_of_process_plates_opens_in_cmyk() {
