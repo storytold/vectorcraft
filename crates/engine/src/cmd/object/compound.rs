@@ -69,6 +69,7 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
             c.extras_mut().pixel_aligned = true;
             super::pixelgrid::snap_if_aligned(&mut c);
         }
+        super::mark_replacement(d, &ids, &mut c);
         d.wrap(&ids, |_| c)?;
         sel.set([cid]);
         Ok(cid)

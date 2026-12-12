@@ -60,8 +60,9 @@ pub(crate) fn outlined_text(n: &Node) -> Option<Node> {
     effects::outline_text(n).map(|g| Node { knockout: Knockout::Off, ..carry(n, g) })
 }
 
-/// `to` (art made from `from`) with `from`'s name, transparency, opacity mask and effects.
+/// `to` (art made from `from`) with `from`'s clipping role, name, transparency, opacity mask and effects.
 pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
+    to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();
     to.opacity = from.opacity;
     to.blend = from.blend;

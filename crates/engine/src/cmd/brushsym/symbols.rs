@@ -275,13 +275,19 @@ pub(crate) fn instance_in_place(d: &mut Document, ids: &[NodeId], name: &str, xf
 /// Replace the root nodes `ids` with one instance of `name` (art already stored). Returns the id.
 fn replace_with_instance(d: &mut Document, ids: &[NodeId], name: &str, xf: Affine) -> Result<NodeId> {
     let top = *ids.last().ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+    let id = d.alloc_id();
+    let mut node = Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf });
+    crate::cmd::object::mark_replacement(d, ids, &mut node);
+    // Symbol instances have no clipping outline (Node::clip_shapes). Keep the source intact
+    // rather than replacing its mask by an instance that would hide all the clipped art.
+    if node.is_clipping_path() {
+        return Err(EngineError::Other("A clipping path cannot be replaced with a symbol instance; keep the original art instead".into()));
+    }
     if separate(d, ids) {
-        let id = d.alloc_id();
-        return Ok(d.wrap(ids, |_| Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }))?);
+        return Ok(d.wrap(ids, |_| node)?);
     }
     let (par, idx, _) = d.position(top).ok_or(EngineError::NoNode(top))?;
-    let id = d.alloc_id();
-    d.insert(par, idx + 1, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }))?;
+    d.insert(par, idx + 1, node)?;
     for r in ids {
         d.remove(*r)?;
     }
@@ -511,6 +517,7 @@ fn expanded_instance(d: &mut Document, inst: &Node, own: bool) -> Option<Node> {
         }
         art.extras_mut().mask = Some(mask.clone());
     }
+    crate::cmd::object::mark_replacement(d, &[inst.id], &mut art);
     Some(art)
 }
 

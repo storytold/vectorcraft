@@ -657,6 +657,7 @@ pub fn hit_test_visible_skipping(doc: &Document, p: Point, opt: HitOptions, skip
 /// (`opt.scope`) or on a locked artboard. On a layer whose Preview is off it counts by its
 /// outline, as a click there hits it.
 pub fn selected_hidden_at(doc: &Document, p: Point, opt: HitOptions, selected: &[NodeId]) -> Option<NodeId> {
+    let mut clips = crate::ClippingPathCache::default();
     let _walk = ArtWalk::open();
     // The locks first: they copy the kept art boxes that `symbols` takes, and `symbols` keeps theirs.
     let locks = doc.locked_artboards_kept();
@@ -678,7 +679,7 @@ pub fn selected_hidden_at(doc: &Document, p: Point, opt: HitOptions, selected: &
         let below = start.scope.and_then(|s| chain.iter().position(|a| *a == s)).map_or(0, |i| i + 1);
         let masked = nodes.iter().enumerate().rev().skip(1).any(|(k, n)| {
             let outline = start.outline || nodes.get(below..=k).is_some_and(|ns| ns.iter().any(|n| previews_off(n)));
-            n.clipping_path().is_some_and(|clip| clip.id != id && !clip_contains(clip, p, outline))
+            clips.get(doc, n.id).and_then(|id| doc.node(id)).is_some_and(|clip| clip.id != id && !clip_contains(clip, p, outline))
         });
         // Art no mask hides doesn't count, so how a click reaches it is not looked up.
         if !masked {

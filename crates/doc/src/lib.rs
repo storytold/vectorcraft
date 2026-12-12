@@ -172,7 +172,7 @@ mod units;
 pub use artboard::locked_artboard_measures;
 pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, RetiredArtboardId, VIDEO_PIXEL_ASPECT_RANGE, VIDEO_SAFE_INSETS};
 pub use canvas_range::BeyondCanvas;
-pub use clipping_paths::{ClippingPathAt, child_index_after_move};
+pub use clipping_paths::{ClippingPathAt, ClippingPathCache, child_index_after_move};
 #[cfg(test)]
 use document_ext::free_id;
 pub use document_guides::GuideTransform;

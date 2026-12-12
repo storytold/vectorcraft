@@ -1,7 +1,7 @@
 use super::common::{
-    PenRecord, SIZE_VARIATIONS, SIZES, Sample, center_strokes, dist_to_polyline, fill_targets, has_fill, has_painted_ancestor_stroke,
-    has_painted_stroke, ids_json, path_mut, path_of, points_param, poly_bounds, pressure_region, ranged, replace_cut_pieces, replace_with_pieces,
-    samples_param, set_geometry, sibling_with, size_profile, target_paths, usize_opt,
+    PenRecord, SIZE_VARIATIONS, SIZES, Sample, center_strokes, clipping_targets, dist_to_polyline, fill_targets, has_fill,
+    has_painted_ancestor_stroke, has_painted_stroke, ids_json, path_mut, path_of, points_param, poly_bounds, pressure_region, ranged,
+    replace_cut_pieces, replace_with_pieces, samples_param, set_geometry, sibling_with, size_profile, target_paths, usize_opt,
 };
 use super::{
     Anchor, AnchorKind, Beside, BezPath, BoolOp, Cap, Document, EngineError, FillRule, Join, NodeId, NodeKind, Paint, ParamCurve, PathData, Point,
@@ -283,10 +283,11 @@ pub(super) fn knife(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "ids": [] }));
     }
     let ids = s.edit("Knife", |d, sel| {
+        let clipping = clipping_targets(d, plan.iter().map(|(id, _)| *id));
         let mut all = vec![];
         let mut cut = Beside::replacing(d, &plan.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         for (id, pieces) in plan {
-            all.extend(replace_cut_pieces(d, &mut cut, id, pieces)?);
+            all.extend(replace_cut_pieces(d, &mut cut, id, pieces, clipping.contains(&id))?);
         }
         cut.finish(d)?;
         sel.set(all.iter().copied());
@@ -620,12 +621,11 @@ fn apply_plan(s: &mut Session, label: &str, plan: Vec<(NodeId, Vec<PathData>)>) 
                 node.appearance = appearance.into();
             }
         }
+        let clipping = clipping_targets(d, plan.iter().map(|(id, _)| *id));
         let mut all = vec![];
         let mut cut = Beside::replacing(d, &plan.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         for (id, pieces) in plan {
-            let clipping_path =
-                d.position(id).is_some_and(|(parent, i, _)| parent.and_then(|p| d.node(p)).is_some_and(|p| p.clipping_path_index() == Some(i)));
-            if clipping_path {
+            if clipping.contains(&id) {
                 // Keep every clipping contour in the clipping path, in its slot. An empty mask must
                 // also stay there so the clipped artwork cannot become the new mask.
                 set_geometry(d, id, PathData::new(pieces.into_iter().flat_map(|p| p.subpaths).collect()))?;

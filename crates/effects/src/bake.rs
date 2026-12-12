@@ -310,7 +310,10 @@ fn placed_symbol_art(d: &Document, n: &Node) -> Option<(Node, u64)> {
 /// baked only while the object baked from `n` still carries `n`'s mask art; art already baked
 /// with `n`'s recolored or placed form is not baked again. A ruler guide's mask stays as it is.
 fn bake_node(d: &mut Document, n: &Node) -> Option<Node> {
-    let out = bake_object(d, n);
+    let out = bake_object(d, n).map(|mut out| {
+        out.set_clipping_path(n.is_clipping_path());
+        out
+    });
     let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && !n.is_ruler_guide() && !unwritten(n) && holds_placed_symbol(&m.art)) else {
         return out;
     };
@@ -471,13 +474,19 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         let baked: Vec<Arc<Node>> = ch
             .iter()
             .enumerate()
-            .map(|(i, c)| match (Some(i) == clip).then(|| crate::clip::with_clip_effects_applied(c)).flatten() {
-                Some(a) => {
-                    let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
-                    fresh_ids(d, &mut a, &mut std::collections::HashSet::new());
-                    Arc::new(a)
+            .map(|(i, c)| {
+                let mut baked = match (Some(i) == clip).then(|| crate::clip::with_clip_effects_applied(c)).flatten() {
+                    Some(a) => {
+                        let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
+                        fresh_ids(d, &mut a, &mut std::collections::HashSet::new());
+                        Arc::new(a)
+                    }
+                    None => one_deeper(|| bake_node(d, c)).map(Arc::new).unwrap_or_else(|| c.clone()),
+                };
+                if Some(i) == clip {
+                    Arc::make_mut(&mut baked).set_clipping_path(true);
                 }
-                None => one_deeper(|| bake_node(d, c)).map(Arc::new).unwrap_or_else(|| c.clone()),
+                baked
             })
             .collect();
         if let Some(ch) = m.children_mut() {
@@ -556,6 +565,9 @@ fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
             let c = (Some(i) == clip).then(|| crate::clip::with_clip_effects_applied(&c)).flatten().unwrap_or_else(|| Arc::unwrap_or_clone(c));
             let mut c = one_deeper(|| bake_node(d, &c)).unwrap_or(c);
             fresh_ids(d, &mut c, &mut seen);
+            if Some(i) == clip {
+                c.set_clipping_path(true);
+            }
             Arc::new(c)
         })
         .collect();

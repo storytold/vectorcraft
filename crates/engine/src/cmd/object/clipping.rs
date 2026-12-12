@@ -8,6 +8,13 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::compound::release_clip;
 
+/// Carry the clipping role of replaced roots onto their conversion result. Only a mask in
+/// the destination parent qualifies; selecting a clip group itself does not make its result a mask.
+pub(crate) fn mark_replacement(doc: &Document, roots: &[NodeId], replacement: &mut Node) {
+    let mask = roots.last().and_then(|id| doc.parent_of(*id)).and_then(|id| doc.node(id)).and_then(Node::clipping_path);
+    replacement.set_clipping_path(mask.is_some_and(|mask| roots.contains(&mask.id)));
+}
+
 /// What becomes of a clip the edit changed.
 enum Outcome {
     /// Its member at this index is its clipping path.
@@ -39,8 +46,8 @@ struct Changes {
 ///   a group made of it and art inside the clip), is released as Release Clipping Mask releases it
 ///   ([`release_clip`]), so no other member becomes its clipping path. The clipping path the edit
 ///   moved loses the mark, unless it is the clipping path of the clip it went into.
-/// - When the edit put new art in the clipping path's place (an object it made of the clipping
-///   path, such as type's outlines), that art is the clipping path. When it made members of the
+/// - When a conversion explicitly marks the art it made of the clipping path (such as type's
+///   outlines), that art is the clipping path. When it made members of the
 ///   clipping path's parts (a compound path released), the bottom one is, wherever it is. When it
 ///   wrapped the clipping path alone in a new member (Group, Make Compound Path), that member is,
 ///   and the clip clips by its shape as before; the path inside it loses the mark.
@@ -133,10 +140,15 @@ fn outcome(was: Option<&Node>, now: &Node, doc: &Document) -> Option<Outcome> {
     if let Some(i) = children.iter().position(|c| !had(c.id) && wraps_it(c)) {
         return Some(Outcome::Keep(i));
     }
+    // A conversion may retain its source elsewhere (Stencil Bridges' hidden originals).
+    // Its explicit replacement in this parent takes precedence over that moved source.
+    if let Some(i) = children.iter().position(|c| !had(c.id) && c.is_clipping_path()) {
+        return Some(Outcome::Keep(i));
+    }
     if doc.node(path).is_some() {
         return Some(Outcome::Release(Some(path)));
     }
-    // Deleted, unless new art took its place.
+    // Deleted, unless surviving parts or an explicitly marked replacement identify its art.
     // Its parts, members of their own now (a compound path released): the bottom one, wherever
     // the edit put it among the others, which other objects released with it may have moved.
     let mut parts = std::collections::HashSet::new();
@@ -149,10 +161,8 @@ fn outcome(was: Option<&Node>, now: &Node, doc: &Document) -> Option<Outcome> {
     if let Some(i) = children.iter().position(|c| !had(c.id) && parts.contains(&c.id)) {
         return Some(Outcome::Keep(i));
     }
-    Some(match children.get(k) {
-        Some(c) if !had(c.id) => Outcome::Keep(k),
-        _ => Outcome::Release(None),
-    })
+    // A new child at the old index alone does not identify a replacement for a deleted mask.
+    Some(Outcome::Release(None))
 }
 
 /// Mark the objects `ids` as clipping paths, or take the mark off them.

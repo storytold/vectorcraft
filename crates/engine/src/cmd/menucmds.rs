@@ -1064,7 +1064,8 @@ fn rasterize(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (id, image_id) = s.edit("Rasterize", |d, sel| {
         let threaded = super::threads::frames(d);
-        let node = image.into_node(d);
+        let mut node = image.into_node(d);
+        super::object::mark_replacement(d, &roots, &mut node);
         let image_id = image_in(&node);
         let id = d.wrap(&roots, |_| node)?;
         // Rasterized frames of threaded text leave their threads with the text they show.

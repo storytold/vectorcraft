@@ -68,6 +68,7 @@ fn making_a_layer_clipping_mask_is_one_undo_step() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert!(layer(&s).clips());
     assert_eq!(layer(&s).children().unwrap().last().unwrap().id, clip);
+    assert_eq!(layer(&s).clipping_path().map(|n| n.id), Some(clip));
 }
 
 #[test]

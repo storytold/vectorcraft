@@ -682,7 +682,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     doc.tidy_graph_designs();
     doc.raster_effects.add_around = doc.raster_effects.add_around.clamp(0.0, vectorcraft_doc::rastersettings::MAX_ADD_AROUND);
     let mut depth_notes = vec![];
-    doc.limit_depth_noting(&mut depth_notes);
+    doc.limit_file_depth_noting(&mut depth_notes);
     // Untrusted: ruler guide nodes only directly in layers, above their art (after the depth limit:
     // the walk recurses; before the canvas check, which takes a layer's first member as its
     // clipping path).
@@ -691,7 +691,15 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // path (versions before marks left marks on paths moved within or out of their clips; after
     // the depth limit: the walk recurses; before the canvas check, which finds a clip's clipping
     // path by its mark and drops the clip with it when it lies beyond the canvas).
+    let art = StoredArt::read_all(&doc);
+    let mounted = std::mem::take(&mut doc.mounted_art);
+    art.mount_as_stored(&mut doc);
+    let native_roots = doc.mounted_art.len();
+    doc.mounted_art.extend(mounted);
     doc.tidy_clipping_marks();
+    let mounted = doc.mounted_art.split_off(native_roots);
+    art.write_back(&mut doc);
+    doc.mounted_art = mounted;
     // Untrusted: nothing beyond the canvas, where no edit may leave anything (after the depth
     // limit: the walk recurses). A file whose artboards all lie there has no page to show (#3575).
     let had_artboards = !doc.artboards.is_empty();
@@ -1036,6 +1044,33 @@ pub fn pdf_content(bytes: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loading_clears_stale_marks_in_all_stored_brush_art() {
+        use std::sync::Arc;
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+        use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+        let leaf = |id| {
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()))
+        };
+        let mut stale = leaf(4);
+        Arc::make_mut(&mut stale).set_clipping_path(true);
+        let mask = Node::new(NodeId(2), NodeKind::Compound { children: vec![leaf(3)], rule: Default::default() });
+        let art = Node::new(NodeId(1), NodeKind::Group { children: vec![Arc::new(mask), stale], clip: true });
+        let brush = Brush { name: "test".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) };
+        let mut d = Document::new(100.0, 100.0);
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::json!([brush, {"invalid": true}]));
+        // Write raw legacy state. Save-time normalization would already have picked the stale mark.
+        let wire = serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": d});
+        let loaded = load(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert_eq!(loaded.unknown[vectorcraft_brush::DOC_KEY][1], serde_json::json!({"invalid": true}), "unrecognized entries survive cleanup");
+        let brushes = vectorcraft_brush::library(&loaded);
+        let art = brushes[0].art()[0];
+        assert_eq!(art.clipping_path().unwrap().id, NodeId(2));
+        assert!(!art.children().unwrap()[1].is_clipping_path());
+        let again = load(&save(&loaded, false)).unwrap();
+        assert_eq!(vectorcraft_brush::library(&again)[0], brushes[0]);
+    }
+
     use super::*;
 
     #[test]

@@ -106,7 +106,7 @@ fn nested_deeper(now: &[Arc<Node>], depth: usize) -> bool {
 /// it: a container at the cap is replaced by what it holds (a clipping group's clipping path and
 /// an opacity mask too deep are left out); what it held stays hidden or locked as it was. Returns
 /// whether anything changed. Recurses no deeper than the cap.
-fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
+fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, file: bool) -> bool {
     if !nested_deeper(nodes, depth) {
         return false;
     }
@@ -127,12 +127,12 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
         }
         if depth < MAX_DEPTH {
             if let Some(ch) = n.children_mut() {
-                limit(ch, depth + 1);
+                limit(ch, depth + 1, file);
             }
             out.push(a);
             continue;
         }
-        let clip = n.clipping_path_index();
+        let clip = if file { n.clips().then_some(0) } else { n.clipping_path_index() };
         let (visible, locked) = (n.visible, n.locked);
         let mut held = n.children_mut().map(std::mem::take).unwrap_or_default();
         if let Some(k) = clip.filter(|&k| k < held.len()) {
@@ -371,12 +371,12 @@ impl Document {
 
     /// [`Self::limit_depth`] → whether objects were merged, and whether uses of symbols and
     /// patterns were left out.
-    fn limit_depths(&mut self) -> (bool, bool) {
-        let mut merged = limit(&mut self.layers, 1);
+    fn limit_depths(&mut self, file: bool) -> (bool, bool) {
+        let mut merged = limit(&mut self.layers, 1, file);
         for s in &mut self.symbols {
             // The art itself is 1 deep, so it stays the one object it is.
             let mut art = vec![s.art.clone()];
-            if limit(&mut art, 1)
+            if limit(&mut art, 1, file)
                 && let Some(one) = art.pop()
             {
                 s.art = one;
@@ -384,7 +384,7 @@ impl Document {
             }
         }
         for p in &mut self.patterns {
-            merged |= limit(&mut p.art, 1);
+            merged |= limit(&mut p.art, 1, file);
         }
         if self.symbols.is_empty() && self.patterns.is_empty() {
             return (merged, false);
@@ -428,14 +428,23 @@ impl Document {
     /// drawn (inside their own symbol or pattern, or deeper than [`MAX_DRAWN_DEPTH`]). What an
     /// importer does to what it read. Returns whether anything changed.
     pub fn limit_depth(&mut self) -> bool {
-        let (merged, left_out) = self.limit_depths();
+        let (merged, left_out) = self.limit_depths(false);
         merged || left_out
     }
 
     /// [`Self::limit_depth`], adding [`merged_note`] and [`symbols_note`] to an importer's
     /// `warnings` for what it did.
     pub fn limit_depth_noting(&mut self, warnings: &mut Vec<String>) {
-        let (merged, left_out) = self.limit_depths();
+        self.limit_depth_noting_order(warnings, false);
+    }
+
+    /// Recover file trees using the first member as the mask, before stale marks are cleared.
+    pub fn limit_file_depth_noting(&mut self, warnings: &mut Vec<String>) {
+        self.limit_depth_noting_order(warnings, true);
+    }
+
+    fn limit_depth_noting_order(&mut self, warnings: &mut Vec<String>, file: bool) {
+        let (merged, left_out) = self.limit_depths(file);
         warnings.extend(merged.then(merged_note));
         warnings.extend(left_out.then(symbols_note));
     }
@@ -444,6 +453,20 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_recovery_uses_file_order_only_for_files() {
+        for file in [false, true] {
+            let leaf = |id| Arc::new(Node::path(crate::NodeId(id), craft_geom::PathData::default(), crate::Appearance::default()));
+            let mut marked = leaf(2);
+            Arc::make_mut(&mut marked).set_clipping_path(true);
+            let mut nodes = vec![Arc::new(Node::new(crate::NodeId(3), NodeKind::Group { children: vec![leaf(1), marked], clip: true }))];
+            assert!(limit(&mut nodes, MAX_DEPTH, file));
+            assert_eq!(nodes.iter().map(|n| n.id.0).collect::<Vec<_>>(), [if file { 2 } else { 1 }]);
+            assert!(!limit(&mut nodes, MAX_DEPTH, file), "recovery is stable");
+        }
+    }
+
     use crate::{NodeId, OpacityMask};
 
     /// One path in `levels` groups, each holding a second path beside the next group.

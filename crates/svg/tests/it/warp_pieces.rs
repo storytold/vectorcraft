@@ -276,3 +276,29 @@ fn only_pieces_that_show_through_take_knockout_masks() {
     });
     assert!(knockouts(&colorized) > 0);
 }
+
+#[test]
+fn shared_warp_images_keep_each_linked_source() {
+    use std::sync::Arc;
+    use vectorcraft_doc::LinkInfo;
+    use vectorcraft_svg::ImageMode;
+    for same in [false, true] {
+        let mut d = warped(&|p| p, false);
+        let group = d.node_mut(d.layers[0].children().unwrap()[0].id).unwrap();
+        let mut i = 0;
+        fn links(n: &mut Node, i: &mut usize, same: bool) {
+            if let NodeKind::Image(im) = &mut n.kind {
+                im.link = Some(LinkInfo::new(if same || (*i).is_multiple_of(2) { "first.png" } else { "second.png" }));
+                *i += 1;
+            }
+            for c in n.children_mut().into_iter().flatten() {
+                links(Arc::make_mut(c), i, same);
+            }
+        }
+        links(group, &mut i, same);
+        assert!(i > 1);
+        let svg = export_full(&d, &ExportOptions { images: ImageMode::Link, ..Default::default() }, None).svg;
+        assert_eq!(svg.matches("xlink:href=\"first.png\"").count(), 1);
+        assert_eq!(svg.matches("xlink:href=\"second.png\"").count(), usize::from(!same));
+    }
+}

@@ -729,8 +729,13 @@ fn flattening_cropped_art_for_pdfx_keeps_the_art_under_its_hidden_part_with_each
     }
     // A cropped rectangle with a solid fill, rasterized whole.
     let (mut s, group) = cropped("cmyk", 400.0, Art::Gradient);
-    let art = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[1].id.0;
+    let clip = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap();
+    let mask = clip.clipping_path().unwrap().id;
+    let art = clip.children().unwrap().iter().find(|c| c.id != mask).unwrap().id.0;
     run(&mut s, "paint.setFill", json!({"ids": [art], "color": "#c04020"}));
+    let group_node = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap();
+    let clipped_art = group_node.children().unwrap().iter().find(|c| c.id != mask).unwrap();
+    assert!(matches!(clipped_art.appearance.fill_paint(), vectorcraft_color::Paint::Solid { .. }), "the clipped art has a solid fill");
     run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 80}));
     check_flat_files(&mut s, &json!({"flattener": {"balance": 0}}), "solid fill, balance 0", &mut wrong);
     assert!(wrong.is_empty(), "{wrong:#?}");

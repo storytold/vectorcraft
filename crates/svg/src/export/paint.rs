@@ -198,7 +198,7 @@ impl Writer<'_> {
     pub(super) fn share_images(&mut self, art: &Node) {
         self.count_colorized_images(art);
         // Each image's count and its first piece, which shows what they all show.
-        let mut seen: HashMap<(String, u32, u32), (usize, vectorcraft_doc::ImageObject)> = HashMap::new();
+        let mut seen: HashMap<super::SharedImageKey, (usize, vectorcraft_doc::ImageObject)> = HashMap::new();
         walk_drawn(art, self.opts.hidden_layers, &mut |c| {
             if let NodeKind::Image(im) = &c.kind {
                 let shown = self.doc.shown_image(c, im);
@@ -208,12 +208,12 @@ impl Writer<'_> {
                 {
                     return;
                 }
-                seen.entry((im.key.clone(), im.width, im.height)).or_insert_with(|| (0, im.clone())).0 += 1;
+                seen.entry((im.key.clone(), im.width, im.height, im.link.as_ref().map(|l| l.path.clone()))).or_insert_with(|| (0, im.clone())).0 += 1;
             }
         });
         let mut repeated: Vec<_> = seen.into_iter().filter(|(k, (n, _))| *n > 1 && !self.shared_images.contains_key(k)).collect();
         repeated.sort_by(|a, b| a.0.cmp(&b.0));
-        for ((key, width, height), (_, im)) in repeated {
+        for ((key, width, height, link), (_, im)) in repeated {
             let Some(href) = self.image_href(&im) else { continue };
             let id = self.fresh_id("image");
             self.def(
@@ -223,7 +223,7 @@ impl Writer<'_> {
                     xml_escape(&href)
                 ),
             );
-            self.shared_images.insert((key, width, height), id);
+            self.shared_images.insert((key, width, height, link), id);
         }
     }
 

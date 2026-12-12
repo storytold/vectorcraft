@@ -250,7 +250,8 @@ fn line_cut_keeps_a_compound_clipping_path_whole() {
     let doc = &s.doc().unwrap().doc;
     let children: Vec<NodeId> = doc.node(group).unwrap().children().unwrap().iter().map(|n| n.id).collect();
     assert_eq!(children.len(), 3, "the mask and the two pieces of the art: {children:?}");
-    assert_eq!(children[0], mask, "the compound path stays the clipping path");
+    assert_eq!(children.last(), Some(&mask), "the mask stays on top");
+    assert_eq!(doc.node(group).unwrap().clipping_path().map(|n| n.id), Some(mask), "the compound path stays the clipping path");
     assert!(matches!(&doc.node(mask).unwrap().kind, NodeKind::Compound { children, .. } if children.len() == 4), "every piece stays in the mask");
     let image = vectorcraft_render::Renderer::new().render(doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default());
     for (x, y) in [(100, 100), (100, 200), (200, 100), (200, 200)] {

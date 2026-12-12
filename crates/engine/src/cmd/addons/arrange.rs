@@ -583,7 +583,8 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     if restack {
         let d = &s.doc()?.doc;
         // A clip group's or clipping layer's actual clipping path stays in place.
-        let is_clip = |id: &NodeId| d.parent_of(*id).and_then(|p| d.node(p)).and_then(Node::clipping_path).is_some_and(|c| c.id == *id);
+        let mut clips = vectorcraft_doc::ClippingPathCache::default();
+        let is_clip = |id: &NodeId| d.parent_of(*id).and_then(|p| clips.get(d, p)) == Some(*id);
         if targets.iter().any(is_clip) {
             return Err(bad(C, "a clipping path can't change its place in the stacking order"));
         }
@@ -885,12 +886,12 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
     // Each object's row key (its parent and its artboard) and its extent across the rows.
     type Keyed = ((NodeId, usize), (f64, f64));
     let symbols = d.symbol_boxes();
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
     let items: Vec<(NodeId, Keyed)> = editable_roots
         .iter()
         .filter_map(|id| {
             let parent = d.parent_of(*id)?;
-            let container = d.node(parent)?;
-            if container.clipping_path().is_some_and(|c| c.id == *id) {
+            if clips.get(d, parent) == Some(*id) {
                 return None;
             }
             let b = effects::preview::visual_bounds(&symbols.unmeasured(), d.node(*id)?)?;

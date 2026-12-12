@@ -24,6 +24,18 @@ pub enum ClippingPathAt {
 /// clipping path moved from and the one it moved to.
 type Moves = HashMap<Vec<u32>, (usize, usize)>;
 
+/// Clipping identities resolved once per parent during an immutable document pass.
+#[derive(Default)]
+pub struct ClippingPathCache(HashMap<crate::NodeId, Option<crate::NodeId>>);
+
+impl ClippingPathCache {
+    /// The mask of `parent`, or none for a missing parent or a container without a mask.
+    /// Discard this cache before editing the document or using another document.
+    pub fn get(&mut self, doc: &Document, parent: crate::NodeId) -> Option<crate::NodeId> {
+        *self.0.entry(parent).or_insert_with(|| doc.node(parent).and_then(Node::clipping_path).map(|n| n.id))
+    }
+}
+
 impl Document {
     /// Put the clipping path of every clip group and clipping layer in the stored art at `at`: in
     /// the layers with the opacity-mask art of their objects, and in the art of symbols, graph
@@ -44,10 +56,9 @@ impl Document {
         for s in &mut self.symbols {
             let mut moves = Moves::new();
             put_tree(&mut s.art, at, &mut moves);
-            if !moves.is_empty() {
-                moved.insert(s.name.clone(), moves);
-            }
+            moved.entry(s.name.clone()).or_insert(moves);
         }
+        moved.retain(|_, moves| !moves.is_empty());
         let mounted_roots = self.mounted_art.len();
         let native_start = self.other_roots_mut().count().saturating_sub(mounted_roots);
         // The temporary roots precede any art already mounted by a caller.
@@ -376,6 +387,55 @@ mod tests {
         let first = again.clone();
         again.tidy_clipping_marks();
         assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&first).unwrap());
+    }
+
+    #[test]
+    fn duplicate_symbol_names_follow_only_the_first_definition() {
+        for first_moves in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let first = Node::new(
+                NodeId(100),
+                NodeKind::Group {
+                    children: if first_moves { vec![rect(101), rect(102), rect(103)] } else { vec![rect(102), rect(103), marked(101)] },
+                    clip: true,
+                },
+            );
+            let second = Node::new(NodeId(200), NodeKind::Group { children: vec![rect(201), rect(202)], clip: true });
+            d.symbols = vec![
+                Symbol { name: "s".into(), art: Arc::new(first), dynamic: true },
+                Symbol { name: "s".into(), art: Arc::new(second), dynamic: true },
+            ];
+            let mut instance = Node::new(NodeId(300), NodeKind::SymbolInstance { symbol: "s".into(), xf: Default::default() });
+            instance.extras_mut().symbol_overrides.push(SymbolOverride {
+                path: vec![if first_moves { 2 } else { 1 }],
+                fill: Some(Paint::solid(Color::BLACK)),
+                ..Default::default()
+            });
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, instance).unwrap();
+            d.put_clipping_paths(ClippingPathAt::Top);
+            assert_eq!(d.node(NodeId(300)).unwrap().extras().symbol_overrides[0].path, [1]);
+            assert_eq!(ids(&d.symbols[1].art), [202, 201], "every definition is normalized");
+        }
+    }
+
+    #[test]
+    fn clipping_identity_cache_keeps_masks_absence_and_missing_parents() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node::new(NodeId(100), NodeKind::Group { children: vec![rect(101), marked(102)], clip: true })).unwrap();
+        let mut cache = ClippingPathCache::default();
+        let mut looked_up = None;
+        for _ in 0..3 {
+            assert_eq!(cache.get(&d, NodeId(100)), Some(NodeId(102)));
+            assert_eq!(cache.get(&d, layer), None);
+            assert_eq!(cache.get(&d, NodeId(999)), None);
+            let now = crate::path_lookups();
+            if let Some(before) = looked_up {
+                assert_eq!(now, before, "repeated sibling queries do not look up parents again, including misses");
+            }
+            looked_up = Some(now);
+        }
     }
 
     #[test]

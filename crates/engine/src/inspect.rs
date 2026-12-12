@@ -278,6 +278,7 @@ pub fn document_scoped(s: &Session, opts: SummaryOpts, scope: &Scope) -> Value {
     let skip = usize::try_from(scope.offset).unwrap_or(usize::MAX);
     let take = scope.limit.map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX));
     let by_kind = scope.kind.as_deref().is_some_and(|k| !k.is_empty());
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
     let nodes: Vec<Value> = hits
         .into_iter()
         .skip(skip)
@@ -285,7 +286,7 @@ pub fn document_scoped(s: &Session, opts: SummaryOpts, scope: &Scope) -> Value {
         .map(|(n, path)| {
             let parent = d.parent_of(n.id).and_then(|p| d.node(p));
             let member = parent.is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-            let clipping_path = parent.and_then(Node::clipping_path).is_some_and(|c| c.id == n.id);
+            let clipping_path = parent.and_then(|p| clips.get(d, p.id)) == Some(n.id);
             let mut v = node_summary_opts(n, SummaryOpts { compound_member: member, clipping_path, ..opts }, &symbols);
             if by_kind {
                 v["path"] = json!(path);

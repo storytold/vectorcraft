@@ -676,6 +676,7 @@ impl NineSliceMap {
             }
         }
         let mut out = Node::group(n.id, cells);
+        out.set_clipping_path(n.is_clipping_path());
         out.bbox_angle = crate::orient::transformed_angle(n.bbox_angle, center);
         out.visible = n.visible;
         out.locked = n.locked;
@@ -886,6 +887,21 @@ mod tests {
         assert_eq!(got.len(), want.len(), "{got:?}");
         for (g, w) in got.iter().zip(want) {
             assert!(near(*g, *w), "{g:?} vs {w:?} in {got:?}");
+        }
+    }
+
+    #[test]
+    fn nine_slice_gradient_replacement_keeps_only_a_sources_mask_role() {
+        let mut d = markers(Some(SymbolNineSlice::default()));
+        let m = d.symbol_slice_map("S", Affine::scale_non_uniform(2.0, 1.5)).unwrap();
+        for marked in [false, true] {
+            let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+            let mut bar =
+                Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), Appearance::basic(gradient, Paint::None, 0.0));
+            bar.set_clipping_path(marked);
+            let placed = m.place(&bar, &d);
+            assert!(matches!(placed.kind, NodeKind::Group { .. }), "the gradient is split into cells");
+            assert_eq!(placed.is_clipping_path(), marked);
         }
     }
 

@@ -3630,7 +3630,7 @@ through `$`:
   `showPresets`, and `Document.exportPerspectiveGridPreset` and `importPerspectiveGridPreset`, throw an error that
   says they are not available yet.
 - `object.newGroup {parent?, index?, compound?}` adds an empty group to a shown, unlocked layer or group (`parent`;
-  default: the current layer), on top of its contents or at `index` (0 is the bottom.
+  default: the current layer), on top of its contents or at `index` (0 is the bottom).
   In an Image Trace object, index 0 is refused and changes nothing,
   since the source image stays at the bottom, and index 1 puts it directly above the source image), as one undo step
   named Group, and

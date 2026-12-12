@@ -42,7 +42,7 @@ fn bounds(n: &Node) -> Rect {
 fn baked_clip(doc: &Document) -> Arc<Node> {
     fn first(n: &Arc<Node>) -> Option<Arc<Node>> {
         match &n.kind {
-            NodeKind::Group { children, clip: true } => children.first().cloned(),
+            NodeKind::Group { clip: true, .. } => n.clipping_path().cloned(),
             _ => n.children()?.iter().find_map(first),
         }
     }
@@ -368,7 +368,7 @@ fn a_fills_geometry_effect_shapes_the_clip_before_the_effects_around_it() {
     };
     fn first_clip(n: &Node) -> Option<Arc<Node>> {
         match &n.kind {
-            NodeKind::Group { children, clip: true } => children.first().cloned(),
+            NodeKind::Group { clip: true, .. } => n.clipping_path().cloned(),
             _ => n.children()?.iter().find_map(|c| first_clip(c)),
         }
     }
@@ -410,7 +410,7 @@ fn a_painted_clipping_paths_fill_and_stroke_effects_apply_before_the_effects_aro
     outer.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
     fn first_clip(n: &Node) -> Option<Arc<Node>> {
         match &n.kind {
-            NodeKind::Group { children, clip: true } => children.first().cloned(),
+            NodeKind::Group { clip: true, .. } => n.clipping_path().cloned(),
             _ => n.children()?.iter().find_map(|c| first_clip(c)),
         }
     }
@@ -1025,5 +1025,34 @@ fn a_clipping_path_on_top_copied_object_by_object_by_a_transform_effect_stays_th
         assert!(matches!(path.kind, NodeKind::Group { .. }), "{what}: the copies are objects of their own: {:?}", path.kind);
         let b = path.geometric_bounds().unwrap();
         assert!(near_rect(b, both), "{what}: the square and its copy clip, not the art: {b:?}");
+    }
+}
+
+#[test]
+fn crop_mark_wrappers_keep_the_selected_clipping_path_when_baked() {
+    for parent_effect in [false, true] {
+        for marked in [false, true] {
+            let mut mask = clipping_path(3, vec![fx("cropMarks", json!({}))]);
+            mask.set_clipping_path(marked);
+            let mut group = clip_group_on_top(2, mask);
+            if !marked {
+                group.set_clips(false);
+                Arc::make_mut(&mut group.children_mut().unwrap()[1]).set_clipping_path(false);
+            }
+            if parent_effect {
+                group.appearance.effects.push(fx("distort.transform", json!({"moveH": 10})));
+            }
+            let mut d = Document::new(400.0, 400.0);
+            d.insert(d.default_layer(), 0, group).unwrap();
+            let baked = bake_document(&d).unwrap();
+            let group = &baked.layers[0].children().unwrap()[0];
+            if marked {
+                let mask = group.clipping_path().expect("mask survives");
+                assert!(mask.is_clipping_path());
+                assert!(matches!(mask.kind, NodeKind::Group { .. }), "crop marks wrap the path");
+            } else {
+                assert!(!group.is_clipping_path() && !group.children().unwrap().last().unwrap().is_clipping_path(), "ordinary art stays ordinary");
+            }
+        }
     }
 }

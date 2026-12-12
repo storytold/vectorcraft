@@ -112,7 +112,8 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
     let mut sc = Scratch { brushes: vectorcraft_brush::library(&baked), doc: baked.clone() };
     let plain: Vec<Node> = art.iter().map(|n| sc.plain(n)).collect();
     // Each object as its clip groups and clipping layers show it.
-    let clipped: Vec<Node> = plain.iter().zip(roots).map(|(n, id)| clipped_by_ancestors(src, *id, n, None)).collect();
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
+    let clipped: Vec<Node> = plain.iter().zip(roots).map(|(n, id)| clipped_by_ancestors(src, *id, n, None, &mut clips)).collect();
     let reaches: Vec<Option<Rect>> = plain.iter().zip(&clipped).map(|(n, c)| reach(n).zip(reach(c)).map(|(a, b)| a.intersect(b))).collect();
     let see_through: Vec<bool> = plain.iter().map(|n| o.shows_transparency(&baked, n) || o.draws_see_through_image(n)).collect();
     let cmyk = src.color_mode == ColorMode::Cmyk;
@@ -155,11 +156,11 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
         let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
         let extent = composited.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b)).unwrap_or_default();
-        let shown = |nodes: &[Node]| -> Vec<Node> {
+        let mut shown = |nodes: &[Node]| -> Vec<Node> {
             let mut seen = vec![];
             let (mut under, mut out) = (vec![], vec![]);
             for (k, &i) in composited.iter().enumerate() {
-                let n = clipped_by_ancestors(src, roots[i], &nodes[i], backdrop.then_some((&mut seen, extent)));
+                let n = clipped_by_ancestors(src, roots[i], &nodes[i], backdrop.then_some((&mut seen, extent)), &mut clips);
                 if k < below {
                     let groups = own_layers(src, roots[i], top).into_iter().filter(|a| !draws_as_is(a)).collect();
                     under.push((groups, n));
@@ -342,7 +343,13 @@ fn groups(
 /// path. `plain` itself when nothing around it clips. With `fills` (clipping paths, and an area),
 /// the fill of each clipping path not in them yet goes behind the art, inside the area, and the
 /// path is added to them.
-fn clipped_by_ancestors(src: &Document, id: NodeId, plain: &Node, mut fills: Option<(&mut Vec<NodeId>, Rect)>) -> Node {
+fn clipped_by_ancestors(
+    src: &Document,
+    id: NodeId,
+    plain: &Node,
+    mut fills: Option<(&mut Vec<NodeId>, Rect)>,
+    clips: &mut vectorcraft_doc::ClippingPathCache,
+) -> Node {
     let mut out = plain.clone();
     if !clips_count() {
         return out;
@@ -350,7 +357,7 @@ fn clipped_by_ancestors(src: &Document, id: NodeId, plain: &Node, mut fills: Opt
     let ancestry = src.ancestry(id).unwrap_or_default();
     for pair in ancestry.windows(2).rev() {
         let Some(above) = src.node(pair[0]).filter(|n| n.clips()) else { continue };
-        let Some(clip) = above.clipping_path() else { continue };
+        let Some(clip) = clips.get(src, above.id).and_then(|id| src.node(id)) else { continue };
         // The clipping path itself is not clipped art.
         if clip.id == pair[1] {
             continue;
@@ -1004,11 +1011,12 @@ fn place_of(d: &Document, roots: &[NodeId]) -> Option<NodeId> {
     if !clips_count() || roots.len() < 2 {
         return Some(top);
     }
-    let fills = |clip: &NodeId| d.node(*clip).and_then(|n| n.clipping_path().map(|c| c.clip_paint().fill.is_some())).unwrap_or(false);
     let all: Vec<Vec<NodeId>> = roots.iter().map(|r| clip_ancestors(d, *r)).collect();
     let above = all.last().map_or(&[][..], Vec::as_slice);
+    let filled: HashSet<NodeId> =
+        above.iter().copied().filter(|clip| d.node(*clip).and_then(Node::clipping_path).is_some_and(|c| c.clip_paint().fill.is_some())).collect();
     let shared = |mine: &Vec<NodeId>| mine.iter().all(|c| all.iter().all(|theirs| theirs.contains(c)));
-    let leaves_fill = |mine: &Vec<NodeId>| above.iter().any(|c| !mine.contains(c) && fills(c));
+    let leaves_fill = |mine: &Vec<NodeId>| above.iter().any(|c| !mine.contains(c) && filled.contains(c));
     // Out of a layer or group with opacity, a blend mode or isolation, the group would lose it.
     let leaves_compositing = |r: NodeId| own_layers(d, top, Some(r)).iter().any(|a| !draws_as_is(a));
     let state = layer_state(d, top);
@@ -1107,7 +1115,9 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
             drop_overprints(&mut new);
         }
         let nid = new.id;
-        *d.node_mut(old).ok_or(EngineError::NoNode(old))? = new;
+        let slot = d.node_mut(old).ok_or(EngineError::NoNode(old))?;
+        new.set_clipping_path(slot.is_clipping_path());
+        *slot = new;
         replaced.insert(old);
         if old == *root {
             *root = nid;

@@ -3007,11 +3007,11 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
 /// The clip groups and clipping layers whose clipping path is one of `ids`. Deleting a clipping
 /// path releases its mask, so the object above it does not become the clipping path.
 pub(super) fn masks_cleared_by(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
     ids.iter()
         .filter_map(|i| {
             let p = d.parent_of(*i)?;
-            let n = d.node(p)?;
-            n.clipping_path().is_some_and(|c| c.id == *i).then_some(p)
+            (clips.get(d, p) == Some(*i)).then_some(p)
         })
         .collect()
 }

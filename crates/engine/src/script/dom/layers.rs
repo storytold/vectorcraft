@@ -865,6 +865,7 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
 pub(super) fn kept_clipping_paths(d: &Document, ids: &[NodeId]) -> Vec<u64> {
     let mut going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
     let mut seen = std::collections::HashSet::new();
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
     let mut emptied: Vec<NodeId> = Vec::new();
     for p in ids.iter().filter_map(|i| d.parent_of(*i)) {
         if going.contains(&p) || !seen.insert(p) {
@@ -881,8 +882,7 @@ pub(super) fn kept_clipping_paths(d: &Document, ids: &[NodeId]) -> Vec<u64> {
         .filter(|i| {
             d.parent_of(**i).and_then(|p| d.node(p)).is_some_and(|p| {
                 let kids = p.children().map_or(&[][..], Vec::as_slice);
-                p.clipping_path().is_some_and(|f| f.id == **i)
-                    && kids.iter().any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
+                clips.get(d, p.id) == Some(**i) && kids.iter().any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
             })
         })
         .map(|i| i.0)

@@ -2,7 +2,9 @@
 //! top and Release gives it back; compound holes, even-odd fills, text outlines and imported
 //! multi-shape clip paths clip on screen, and the SVG and PDF output clip the same way.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
+use vectorcraft_doc::{Appearance, Node};
 use vectorcraft_render::Rendered;
 
 use crate::*;
@@ -36,7 +38,7 @@ pub(crate) fn opaque(r: &Rendered, x: u32, y: u32) -> bool {
 
 /// The document exported as `format` and opened again, rendered.
 fn reopened(s: &mut Session, format: &str) -> Rendered {
-    let data = s.execute("document.export", &json!({"format": format})).unwrap()["dataBase64"].clone();
+    let data = s.execute("document.export", &json!({"format": format, "preserveEditing": false})).unwrap()["dataBase64"].clone();
     let mut o = Session::new();
     o.execute("document.open", &json!({"name": format!("clip.{format}"), "dataBase64": data})).unwrap();
     render(&o)
@@ -124,6 +126,7 @@ fn text_on_top_clips_by_its_glyphs() {
     let r = render(&s);
     let row: Vec<bool> = (0..100).map(|x| opaque(&r, x, cy)).collect();
     assert_eq!(row.windows(2).filter(|w| w[0] != w[1]).count(), 4, "{row:?}");
+    assert!((b.x0 as u32 + 1..b.x1 as u32 + 1).any(|x| opaque(&r, x, cy)), "the translated ring shows art");
     let probes: Vec<(u32, u32)> = (0..100).step_by(3).map(|x| (x, cy)).collect();
     assert_outputs_agree(&mut s, &probes);
     // Text clips clicks by its frame.
@@ -370,7 +373,7 @@ fn a_marked_clipping_path_clips_wherever_it_sits_in_its_group() {
     assert_eq!(hit(&s, 50.0, 50.0), None, "the hole");
     // The SVG and PDF drawings (the PDF without the native document, which reopens in its place).
     for (format, options) in [("svg", json!({})), ("pdf", json!({"preserveEditing": false}))] {
-        let mut params = json!({"format": format});
+        let mut params = json!({"format": format, "preserveEditing": false});
         params.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
         let data = s.execute("document.export", &params).unwrap()["dataBase64"].clone();
         let mut o = Session::new();
@@ -769,6 +772,7 @@ fn type_on_top_still_clips_when_its_clip_groups_effect_outlines_it() {
     assert!(b.x1 < 94.0, "{b:?}");
     assert!(!opaque(&r, (b.x1 + 4.0) as u32, cy), "beside the type, the art is clipped away");
     assert!(!opaque(&r, ((b.x0 + b.x1) / 2.0 + 1.0) as u32, cy), "in the counter too");
+    assert!((b.x0 as u32 + 1..b.x1 as u32 + 1).any(|x| opaque(&r, x, cy)), "the translated ring shows art");
     let probes: Vec<(u32, u32)> = (0..100).step_by(3).map(|x| (x, cy)).collect();
     assert_outputs_agree(&mut s, &probes);
 }
@@ -831,7 +835,9 @@ fn type_on_top_still_clips_when_its_clip_group_is_flattened() {
     let ring = |r: &Rendered| (b.x0 as u32..b.x1 as u32).any(|x| opaque(r, x, cy));
     let before = render(&s);
     assert!(ring(&before) && !opaque(&before, (b.x1 + 4.0) as u32, cy));
-    s.execute("object.flattenTransparency", &json!({"ids": [g.0]})).unwrap();
+    let flattened = s.execute("object.flattenTransparency", &json!({"ids": [g.0]})).unwrap();
+    assert!(flattened["rasterized"].as_u64().unwrap() + flattened["vector"].as_u64().unwrap() > 0, "{flattened}");
+    assert!(s.doc().unwrap().doc.node(t).is_none(), "live mask was flattened");
     let after = render(&s);
     assert!(ring(&after), "the ring shows the art");
     assert!(!opaque(&after, (b.x1 + 4.0) as u32, cy), "beside the type, the art is clipped away");
@@ -1157,4 +1163,439 @@ fn a_blend_of_two_clip_groups_clips_each_step_by_its_clipping_path() {
         let path = step.clipping_path().unwrap();
         assert!(path.is_clipping_path() && path.geometric_bounds().unwrap().width() < 25.0, "moved {moved}: the circle, marked");
     }
+}
+
+#[test]
+fn replacing_a_deleted_mask_with_unrelated_art_releases_the_clip() {
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":100})).unwrap());
+    let mask = ellipse(&mut s, 10.0, 80.0);
+    select(&mut s, &[art, mask]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    let before = s.doc().unwrap().doc.clone();
+    let failed: Result<()> = s.edit("Failed replacement", |d, _| {
+        d.remove(mask)?;
+        Err(EngineError::NoNode(mask))
+    });
+    assert!(failed.is_err());
+    assert_eq!(serde_json::to_value(&s.doc().unwrap().doc).unwrap(), serde_json::to_value(&before).unwrap());
+    s.edit("Replace unrelated art", |d, _| {
+        d.remove(mask)?;
+        let replacement = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), Appearance::default_art());
+        d.insert(Some(group), 1, replacement)?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!s.doc().unwrap().doc.node(group).unwrap().clips());
+    assert!(opaque(&render(&s), 3, 3), "unrelated art cannot become a mask");
+}
+
+#[test]
+fn releasing_empty_compound_mask_with_other_compounds_releases_the_clip() {
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":100})).unwrap());
+    let (a, b) = (ellipse(&mut s, 10.0, 20.0), ellipse(&mut s, 40.0, 20.0));
+    select(&mut s, &[a, b]);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let mask = s
+        .edit("Empty mask", |d, _| {
+            let mask = d.alloc_id();
+            d.insert(d.default_layer(), usize::MAX, Node::new(mask, NodeKind::Compound { children: vec![], rule: Default::default() }))?;
+            Ok(mask)
+        })
+        .unwrap();
+    select(&mut s, &[art, compound, mask]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    select(&mut s, &[compound, mask]);
+    s.execute("object.compoundPath.release", &json!({})).unwrap();
+    assert!(!s.doc().unwrap().doc.node(group).unwrap().clips());
+    assert!(opaque(&render(&s), 3, 3));
+}
+
+#[test]
+fn outlining_a_compound_mask_keeps_its_replacement_as_the_mask() {
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":100})).unwrap());
+    let (a, b) = (ellipse(&mut s, 10.0, 20.0), ellipse(&mut s, 50.0, 20.0));
+    select(&mut s, &[a, b]);
+    let mask = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    select(&mut s, &[art, mask]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.execute("paint.setFill", &json!({"ids":[mask.0],"color":"#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[mask.0],"color":"#000000"})).unwrap();
+    select(&mut s, &[mask]);
+    s.execute("stroke.set", &json!({"weight":2})).unwrap();
+    // Check the replacement before session cleanup, which could otherwise hide a lost mark.
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let mut source = d.node(mask).unwrap().clone();
+    for marked in [false, true] {
+        source.set_clipping_path(marked);
+        let outlined = crate::cmd::pathops::outline_strokes(&mut d, &[], &source).unwrap();
+        assert_eq!(outlined.is_clipping_path(), marked);
+    }
+    source.appearance = Appearance::default().into();
+    assert!(crate::cmd::pathops::outline_strokes(&mut d, &[], &source).is_none(), "no stroke produces no replacement");
+    s.execute("object.path.outlineStroke", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let replacement = d.node(group).unwrap().clipping_path().unwrap();
+    assert_ne!(replacement.id, art);
+    assert!(replacement.is_clipping_path());
+    assert!(matches!(replacement.kind, NodeKind::Group { .. }));
+    assert!(!opaque(&render(&s), 3, 3));
+}
+
+#[test]
+fn kept_type_mask_outlines_still_clip_pdf_page_content() {
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":100})).unwrap());
+    let mask = id_of(&s.execute("text.create", &json!({"x":5,"y":80,"text":"O","size":90})).unwrap());
+    select(&mut s, &[art, mask]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let screen = render(&s);
+    let data = s
+        .execute("document.export", &json!({"format":"pdf","compatibility":"1.3","preserveEditing":false,"flattener":{"textToOutlines":true}}))
+        .unwrap()["dataBase64"]
+        .clone();
+    let mut reopened = Session::new();
+    reopened.execute("document.open", &json!({"name":"mask.pdf","dataBase64":data})).unwrap();
+    let out = render(&reopened);
+    let mut visible = 0;
+    for y in (5..95).step_by(5) {
+        for x in (5..95).step_by(5) {
+            assert_eq!(opaque(&screen, x, y), opaque(&out, x, y), "at {x},{y}");
+            visible += usize::from(opaque(&out, x, y));
+        }
+    }
+    assert!(visible > 0);
+    assert!(!opaque(&out, 3, 3));
+}
+
+/// Conversions identify their replacement even when its fresh id and shape differ from the mask.
+fn check_mask_conversion(command: &str, params: Value) {
+    for convert_mask in [true, false] {
+        let mut s = session();
+        let (art, mask) = art_and_donut(&mut s);
+        select(&mut s, &[art, mask]);
+        let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+        let source = if convert_mask { mask } else { art };
+        select(&mut s, &[source]);
+        // Mask paint is normally absent. Sampling conversions still need a visible source.
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute(command, &params).unwrap();
+        let replacement = s.doc().unwrap().selection.objects[0];
+        assert_ne!(replacement, source, "{command} must replace the source");
+        let expected = if convert_mask { replacement } else { mask };
+        assert_eq!(clips_by(&s, group), Some(expected), "{command}");
+        assert_eq!(s.doc().unwrap().doc.node(replacement).unwrap().is_clipping_path(), convert_mask, "{command}");
+        let rendered = render(&s);
+        assert!(!opaque(&rendered, 2, 2), "{command} must not expose art outside its new mask");
+        assert!((20..80).any(|x| (20..80).any(|y| opaque(&rendered, x, y))), "{command} must retain visible art");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, group), Some(mask), "undo {command}");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, group), Some(expected), "redo {command}");
+    }
+}
+
+#[test]
+fn pathfinder_unite_preserves_the_replaced_mask() {
+    check_mask_conversion("object.pathfinder.unite", json!({}));
+}
+
+#[test]
+fn pathfinder_divide_preserves_the_replaced_mask() {
+    check_mask_conversion("object.pathfinder.divide", json!({}));
+}
+
+#[test]
+fn live_paint_conversion_preserves_the_replaced_mask() {
+    check_mask_conversion("livePaint.make", json!({}));
+}
+
+#[test]
+fn compound_conversion_preserves_the_replaced_mask() {
+    check_mask_conversion("object.compoundPath.make", json!({}));
+}
+
+fn check_path_to_type_mask_conversion(mode: &str) {
+    for convert_mask in [true, false] {
+        let mut s = session();
+        let art = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":100})).unwrap());
+        let mask = id_of(&s.execute("shape.rectangle", &json!({"x":20,"y":30,"width":60,"height":60})).unwrap());
+        select(&mut s, &[art, mask]);
+        let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+        let source = if convert_mask { mask } else { art };
+        let text = id_of(&s.execute("text.createInPath", &json!({"path":source.0,"mode":mode,"text":"O","size":18})).unwrap());
+        let expected = if convert_mask { text } else { mask };
+        let d = &s.doc().unwrap().doc;
+        assert!(d.node(source).is_none(), "the path must be replaced");
+        assert!(matches!(d.node(text).unwrap().kind, NodeKind::Text(_)));
+        assert_eq!(clips_by(&s, group), Some(expected), "{mode}, convert_mask={convert_mask}");
+        assert_eq!(d.node(text).unwrap().is_clipping_path(), convert_mask);
+        let rendered = render(&s);
+        assert!(!opaque(&rendered, 2, 2), "{mode} must not expose artwork outside the mask");
+        if convert_mask {
+            assert!((5..95).any(|x| (5..95).any(|y| opaque(&rendered, x, y))), "{mode} must retain visible art");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, group), Some(mask));
+        assert!(s.doc().unwrap().doc.node(source).is_some());
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, group), Some(expected));
+    }
+}
+
+#[test]
+fn area_type_conversion_preserves_the_replaced_mask() {
+    check_path_to_type_mask_conversion("area");
+}
+
+#[test]
+fn path_type_conversion_preserves_the_replaced_mask() {
+    check_path_to_type_mask_conversion("onPath");
+}
+
+#[test]
+fn symbol_conversion_preserves_the_replaced_mask() {
+    let mut s = session();
+    let (art, mask) = art_and_donut(&mut s);
+    select(&mut s, &[art, mask]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    select(&mut s, &[mask]);
+    let before = s.execute("document.json", &json!({})).unwrap();
+    let error = s.execute("symbol.new", &json!({"name": "Mask"})).unwrap_err();
+    assert!(error.to_string().contains("clipping path"));
+    assert_eq!(s.execute("document.json", &json!({})).unwrap(), before, "a refused conversion must keep the document and symbol library");
+    assert_eq!(clips_by(&s, group), Some(mask));
+    assert!(shows_the_ring(&s));
+    select(&mut s, &[art]);
+    s.execute("symbol.new", &json!({"name": "Art"})).unwrap();
+    assert_eq!(clips_by(&s, group), Some(mask));
+    assert!(shows_the_ring(&s));
+}
+
+#[test]
+fn rasterize_preserves_the_replaced_mask() {
+    check_mask_conversion("object.rasterize", json!({"ppi": 72, "background": "white", "padding": 0}));
+}
+
+#[test]
+fn halftone_preserves_the_replaced_mask() {
+    check_mask_conversion("object.vectorHalftone", json!({"frequency": 18}));
+}
+
+#[test]
+fn grid_conversion_preserves_the_replaced_mask() {
+    check_mask_conversion("object.path.splitIntoGrid", json!({"rows": 2, "columns": 2, "gutter": 4}));
+}
+
+#[test]
+fn breaking_a_symbol_link_preserves_the_replaced_mask() {
+    let mut s = session();
+    let (art, mask) = art_and_donut(&mut s);
+    select(&mut s, &[mask]);
+    let instance = id_of(&s.execute("symbol.new", &json!({"name": "Mask"})).unwrap());
+    select(&mut s, &[art, instance]);
+    // A stored document can contain a symbol as its mask even though Make Clipping Mask
+    // refuses it (symbols have no clipping outline until expanded).
+    let group = s
+        .edit("Stored symbol mask", |d, sel| {
+            d.node_mut(instance).unwrap().set_clipping_path(true);
+            let id = d.alloc_id();
+            d.wrap(&[art, instance], |children| Node::new(id, vectorcraft_doc::NodeKind::Group { children, clip: true }))?;
+            sel.set([id]);
+            Ok(id)
+        })
+        .unwrap();
+    select(&mut s, &[instance]);
+    s.execute("symbol.breakLink", &json!({})).unwrap();
+    let replacement = s.doc().unwrap().selection.objects[0];
+    assert_ne!(replacement, instance);
+    assert_eq!(clips_by(&s, group), Some(replacement));
+    assert!(shows_the_ring(&s));
+}
+
+#[test]
+fn stencil_conversion_preserves_the_replaced_mask() {
+    for keep in [false, true] {
+        let mut s = session();
+        let (art, mask) = art_and_donut(&mut s);
+        select(&mut s, &[art, mask]);
+        let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+        select(&mut s, &[mask]);
+        let replacement = id_of(&s.execute("addon.cutting.bridges", &json!({"width": 2, "keepOriginal": keep})).unwrap());
+        assert_ne!(replacement, mask);
+        assert_eq!(clips_by(&s, group), Some(replacement), "keepOriginal={keep}");
+        assert!(shows_the_ring(&s));
+        if keep {
+            assert!(!s.doc().unwrap().doc.node(mask).unwrap().is_clipping_path(), "the stored original is plain art");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, group), Some(mask));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, group), Some(replacement));
+    }
+}
+
+fn check_release_path_type_mask(mode: &str, keep: bool, release_mask: bool) {
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":100})).unwrap());
+    let frame = id_of(&s.execute("shape.rectangle", &json!({"x":20,"y":30,"width":60,"height":60})).unwrap());
+    let source = id_of(&s.execute("text.createInPath", &json!({"path":frame.0,"mode":"onPath","text":"O","size":18})).unwrap());
+    let mask = if release_mask { source } else { art };
+    if !release_mask {
+        s.execute("layer.move", &json!({"ids":[art.0],"target":source.0,"place":"above"})).unwrap();
+    }
+    let members = if release_mask { [art, source] } else { [source, art] };
+    select(&mut s, &members);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    assert_eq!(clips_by(&s, group), Some(mask), "the fixture must select the intended mask");
+    select(&mut s, &[source]);
+    let released = s.execute("addon.type.releasePath", &json!({"mode":mode,"keepOriginal":keep})).unwrap();
+    let paths = released["paths"].as_array().unwrap();
+    let texts = released["texts"].as_array().unwrap();
+    assert_eq!(paths.len(), usize::from(mode != "text"));
+    assert_eq!(texts.len(), usize::from(mode != "path"));
+    let replaced = !keep && mode == "path";
+    let expected = if release_mask && replaced { NodeId(paths.first().unwrap().as_u64().unwrap()) } else { mask };
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(clips_by(&s, group), Some(expected), "{mode}, keep={keep}, release_mask={release_mask}");
+    assert!(d.node(expected).unwrap().is_clipping_path());
+    assert_eq!(d.node(source).is_none(), replaced);
+    for path in paths {
+        let path = NodeId(path.as_u64().unwrap());
+        assert!(matches!(d.node(path).unwrap().kind, NodeKind::Path { .. }));
+        assert_eq!(d.node(path).unwrap().is_clipping_path(), path == expected);
+    }
+    for text in texts {
+        let text = NodeId(text.as_u64().unwrap());
+        assert!(matches!(&d.node(text).unwrap().kind, NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::Point)));
+        assert_eq!(d.node(text).unwrap().is_clipping_path(), text == expected);
+    }
+    if release_mask {
+        let rendered = render(&s);
+        assert!(!opaque(&rendered, 2, 2), "release must not expose exterior art");
+        assert!((20..80).any(|x| (20..90).any(|y| opaque(&rendered, x, y))), "release must keep visible clipped art");
+        if replaced {
+            assert!(opaque(&rendered, 50, 60), "the released closed path must clip its interior");
+        }
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(clips_by(&s, group), Some(mask));
+    assert!(matches!(s.doc().unwrap().doc.node(source).unwrap().kind, NodeKind::Text(_)));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(clips_by(&s, group), Some(expected));
+}
+
+#[test]
+fn releasing_path_type_preserves_the_clipping_mask() {
+    for mode in ["path", "text", "both"] {
+        for keep in [false, true] {
+            for release_mask in [true, false] {
+                check_release_path_type_mask(mode, keep, release_mask);
+            }
+        }
+    }
+}
+
+fn check_divide_below_mask(divide_mask: bool) {
+    let mut s = session();
+    let (art, donut) = art_and_donut(&mut s);
+    let (mask, members) = if divide_mask {
+        (donut, vec![art, donut])
+    } else {
+        let mask = id_of(&s.execute("shape.rectangle", &json!({"x":5,"y":5,"width":90,"height":90})).unwrap());
+        (mask, vec![donut, mask])
+    };
+    select(&mut s, &members);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    if !divide_mask {
+        select(&mut s, &[art]);
+        s.execute("edit.clear", &json!({})).unwrap();
+    }
+    let cutter = id_of(&s.execute("shape.rectangle", &json!({"x":50,"y":0,"width":50,"height":100})).unwrap());
+    select(&mut s, &[cutter]);
+    let mut original_parts = vec![];
+    s.doc().unwrap().doc.node(donut).unwrap().walk(&mut |n| original_parts.push(n.id));
+    let before = render(&s);
+    let result = s.execute("object.path.divideObjectsBelow", &json!({})).unwrap();
+    let made: Vec<_> = result["ids"].as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(donut).is_none(), "the compound must actually be divided");
+    assert!(original_parts.iter().all(|id| d.node(*id).is_none()), "no original compound part may preserve the mask by identity");
+    assert!(d.node(cutter).is_none(), "the cutter must be consumed");
+    let expected = if divide_mask { *made.last().unwrap() } else { mask };
+    assert_eq!(clips_by(&s, group), Some(expected));
+    assert!(d.node(expected).unwrap().is_clipping_path());
+    if divide_mask {
+        assert_eq!(made.len(), 3, "two art pieces and one complete replacement mask");
+        let replacement = d.node(expected).unwrap();
+        assert!(replacement.children().is_some_and(|c| c.len() == 2));
+    } else {
+        assert_eq!(made.len(), 2);
+        assert!(made.iter().all(|id| !d.node(*id).unwrap().is_clipping_path()));
+    }
+    let after = render(&s);
+    assert!(opaque(&after, 20, 50) && opaque(&after, 80, 50), "both halves must remain visible");
+    assert!(!opaque(&after, 50, 50), "the compound hole must remain transparent");
+    assert!(!opaque(&after, 2, 2), "outside art must stay clipped");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(clips_by(&s, group), Some(mask));
+    assert_eq!(render(&s).pixel(80, 50), before.pixel(80, 50));
+    assert!(s.doc().unwrap().doc.node(donut).is_some());
+    assert!(s.doc().unwrap().doc.node(cutter).is_some());
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(clips_by(&s, group), Some(expected));
+    assert_eq!(render(&s).pixel(20, 50), after.pixel(20, 50));
+}
+
+#[test]
+fn divide_objects_below_preserves_the_complete_mask() {
+    check_divide_below_mask(true);
+}
+
+#[test]
+fn divide_objects_below_keeps_ordinary_art_unmarked() {
+    check_divide_below_mask(false);
+}
+
+fn check_mask_piece_paint(command: &str) {
+    let mut s = session();
+    let (art, mask) = art_and_donut(&mut s);
+    select(&mut s, &[art, mask]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.edit("Paint the mask", |d, _| {
+        d.node_mut(art).unwrap().visible = false;
+        d.node_mut(mask).unwrap().appearance = vectorcraft_doc::Appearance::default_art().into();
+        Ok(())
+    })
+    .unwrap();
+    if command == "object.path.divideObjectsBelow" {
+        let cutter = id_of(&s.execute("shape.rectangle", &json!({"x":50,"y":0,"width":50,"height":100})).unwrap());
+        select(&mut s, &[cutter]);
+    } else {
+        select(&mut s, &[mask]);
+    }
+    let params = if command == "object.path.divideObjectsBelow" { json!({}) } else { json!({"rows":2,"columns":2}) };
+    s.execute(command, &params).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(mask).is_none(), "{command} must replace the mask");
+    let replacement = d.node(group).unwrap().clipping_path().unwrap();
+    assert!(replacement.clip_paint().fill.is_some(), "{command} must retain painted mask pieces");
+    let rendered = render(&s);
+    assert!(opaque(&rendered, 20, 30) && opaque(&rendered, 80, 30), "{command}: both halves of the mask paint without visible clipped art");
+    if command == "object.path.splitIntoGrid" {
+        assert!(!opaque(&rendered, 20, 50), "the default row gutter must remain transparent");
+    }
+    assert!(!opaque(&rendered, 2, 2), "{command}: paint remains within the replacement mask");
+}
+
+#[test]
+fn divided_masks_keep_their_paint() {
+    check_mask_piece_paint("object.path.divideObjectsBelow");
+}
+
+#[test]
+fn gridded_masks_keep_their_paint() {
+    check_mask_piece_paint("object.path.splitIntoGrid");
 }

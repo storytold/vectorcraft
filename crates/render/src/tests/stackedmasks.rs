@@ -381,3 +381,22 @@ fn a_frame_checks_the_stacks_kept_once() {
     let checks = r.stack_validations.get();
     assert!(checks <= 1, "{checks} checks for {N} images");
 }
+
+#[test]
+fn clipped_image_fast_path_respects_hidden_objects() {
+    use std::sync::Arc;
+    let mut d = stacked_by(16, &[Color::BLACK], |_, _, _| true);
+    let image = d.layers[0].children().unwrap().last().unwrap().clone();
+    let mut mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 16.0, 16.0)), Appearance::default());
+    mask.set_clipping_path(true);
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![image.clone(), Arc::new(mask)], clip: true });
+    *d.node_mut(d.layers[0].id).unwrap().children_mut().unwrap() = vec![Arc::new(group)];
+    for hidden in [false, true] {
+        let mut opts = RenderOptions::default();
+        if hidden {
+            opts.hidden.insert(image.id);
+        }
+        let r = Renderer::new().render(&d, 16, 16, Affine::IDENTITY, &opts);
+        assert_eq!(r.pixel(8, 8)[3] > 128, !hidden);
+    }
+}
