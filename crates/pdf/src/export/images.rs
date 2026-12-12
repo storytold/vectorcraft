@@ -494,6 +494,12 @@ pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixtee
     if size.is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > crate::images::max_embed_pixels()) {
         return None;
     }
+    // Routes that must decode use the shared budget before probing or copying a profile.
+    if !matches!(blob.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp")
+        || (blob.mime == "image/png" && !sixteen_bit && png_16_bit(&blob.bytes))
+    {
+        return crate::images::decoded_image(&blob.bytes, interpolate, sixteen_bit, profiles);
+    }
     let bytes = blob.bytes.as_ref().clone();
     // The PDF writer keeps a gray or RGB image's ICC profile: unless `profiles` keeps it, or when
     // the profile is malformed, such a JPEG is written without its profile, and an image of another
@@ -515,7 +521,6 @@ pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixtee
             crate::images::jpeg_data(&bytes, remove).and_then(|data| Image::from_jpeg_with_icc(data.into(), None, interpolate).ok())
         }
         _ if strip => None,
-        "image/png" if !sixteen_bit && png_16_bit(&bytes) => crate::images::decoded_image(&bytes, interpolate, sixteen_bit, profiles),
         "image/png" => Image::from_png(bytes.clone().into(), interpolate).ok(),
         "image/jpeg" | "image/jpg" => Image::from_jpeg(bytes.clone().into(), interpolate).ok(),
         "image/gif" => Image::from_gif(bytes.clone().into(), interpolate).ok(),
@@ -542,6 +547,32 @@ mod tests {
             !png[12..29].iter().fold(!0u32, |c, b| (0..8).fold(c ^ u32::from(*b), |c, _| if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }));
         png[29..33].copy_from_slice(&crc.to_be_bytes());
         assert!(super::embed(&ImageBlob::png(png), false, true, super::SourceProfiles::Keep).is_none());
+    }
+
+    #[test]
+    fn fallback_decoding_reserves_tiff_profiles_before_probing_them() {
+        use super::SourceProfiles;
+        use crate::images::{TEST_RECODE_BYTES, TEST_RECODE_PROFILE_READS};
+        use image::ImageEncoder;
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::tiff::TiffEncoder::new(std::io::Cursor::new(&mut bytes));
+        encoder.set_icc_profile(vec![0; 1 << 20]).unwrap();
+        encoder.write_image(&[60, 120, 200].repeat(16 * 16), 16, 16, image::ExtendedColorType::Rgb8).unwrap();
+        let blob = ImageBlob::new("image/tiff", bytes);
+        for (profiles, budget, writes) in
+            [(SourceProfiles::Keep, 512 << 10, false), (SourceProfiles::Remove, 512 << 10, true), (SourceProfiles::Keep, 8 << 20, true)]
+        {
+            let before = TEST_RECODE_PROFILE_READS.get();
+            let old = TEST_RECODE_BYTES.replace(budget);
+            let image = super::embed(&blob, false, true, profiles);
+            assert_eq!(TEST_RECODE_BYTES.replace(old), budget);
+            assert_eq!(image.is_some(), writes);
+            if !writes || profiles == SourceProfiles::Remove {
+                assert_eq!(TEST_RECODE_PROFILE_READS.get(), before);
+            }
+        }
+        let broken = ImageBlob::new("image/tiff", b"II*\0\0\0\0\0".to_vec());
+        assert!(super::embed(&broken, false, true, SourceProfiles::Keep).is_none());
     }
 
     #[test]

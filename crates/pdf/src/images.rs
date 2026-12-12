@@ -98,6 +98,8 @@ fn icc_for(icc: Option<Vec<u8>>, space: ImageColorspace) -> Option<Arc<Vec<u8>>>
 pub(crate) fn source_icc(bytes: &[u8]) -> Option<Vec<u8>> {
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     if reader.format() == Some(ImageFormat::Tiff) {
+        #[cfg(test)]
+        TEST_RECODE_PROFILE_READS.with(|count| count.set(count.get() + 1));
         return vectorcraft_doc::cmyk::tiff_icc_profile(bytes);
     }
     #[cfg(test)]
@@ -238,6 +240,8 @@ thread_local! {
     /// [`ImageBudget`] starts from it and writes its balance back, so a reservation that is not
     /// released shows in the next image's budget.
     pub(crate) static TEST_RECODE_BYTES: Cell<u64> = const { Cell::new(MAX_RECODE_BYTES) };
+    /// TIFF profile payload extractions on this thread.
+    pub(crate) static TEST_RECODE_PROFILE_READS: Cell<u64> = const { Cell::new(0) };
     /// Decoder constructions after the budget admits an image.
     pub(crate) static TEST_RECODE_CONSTRUCTS: Cell<u64> = const { Cell::new(0) };
     /// How many images [`recode`] has started decoding on this thread.
@@ -934,12 +938,14 @@ fn recode_icc(bytes: &[u8], codec_bytes: u64, budget: &ImageBudget) -> image::Im
         }
         return Ok(Some(profile));
     }
-    // JPEG profile probes copy the input too, covered by `codec_bytes`. Its APP2 payloads
-    // bound both the assembled profile and the decoder's metadata while the probe is live.
-    let profile_bytes = jpeg_segments(bytes)
-        .filter(|(marker, data)| *marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0"))
-        .map(|(_, data)| data.len() as u64)
-        .sum::<u64>();
+    // JPEG probes assemble an ICC profile while its chunks remain live; account for Vec
+    // growth as well as decoder storage. TIFF extraction holds the tag buffer and its copy.
+    let profile_bytes = vectorcraft_doc::cmyk::tiff_icc_profile_len(bytes).unwrap_or_else(|| {
+        jpeg_segments(bytes)
+            .filter(|(marker, data)| *marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0"))
+            .map(|(_, data)| data.len() as u64 + 1024)
+            .sum()
+    });
     let _metadata = budget
         .reserve(profile_bytes * 2)
         .ok_or_else(|| image::ImageError::Limits(image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory)))?;
@@ -1063,7 +1069,7 @@ pub(crate) fn recode(
     // Converted to the destination as sRGB, as before, when the profile can't be read; an image
     // scaled down to fit reports the failed conversion as a note.
     let mut note = None;
-    let source_icc = if header.profile {
+    let source_icc = if header.profile && (profiles == SourceProfiles::Keep || to_srgb.is_some()) {
         match recode_icc(bytes, codec_bytes, &budget) {
             Ok(profile) => profile,
             Err(image::ImageError::Limits(_)) => return refused_early(),
@@ -1123,7 +1129,7 @@ pub(crate) fn recode(
                 peak = peak.max(recode_peak(fitted, rule, size, jpeg, convert, source.as_ref().map(|(_, t)| *t), oversize)?);
             }
             // Compatibility packing can retain native sample depth, so reserve its peak too.
-            if compatibility && !oversize && (kept(writing) || alternate.is_some_and(&kept)) {
+            if compatibility && !oversize && convert.is_none() && source.is_none() && (kept(writing) || alternate.is_some_and(&kept)) {
                 let deep = sixteen_bit && original.bits_per_pixel() > 8 * u16::from(original.channel_count());
                 peak = peak.max(native_peak(input, deep)?);
             }
@@ -1473,11 +1479,16 @@ fn decoded_within(bytes: &[u8]) -> Result<DynamicImage, bool> {
 }
 
 /// The bytes the JPEG decoder holds besides its output while it decodes JPEG `bytes` of `w` × `h`
-/// pixels and `channels` components: its input copy, and for progressive or separate-component
-/// scans two bytes a coefficient for each component of every pixel, with sides rounded up to
-/// 32 (the largest MCU). `None` when that overflows.
+/// pixels and `channels` components: its input copy and decoder metadata, plus two bytes a
+/// coefficient of each component of every pixel for progressive or separate-component scans,
+/// with sides rounded up to 32 (the largest MCU). `None` when that overflows.
 fn jpeg_decoder_bytes(bytes: &[u8], (w, h): (u32, u32), channels: u8) -> Option<u64> {
-    let copy = u64::try_from(bytes.len()).ok()?;
+    // APP1 holds EXIF or XMP, APP2 holds ICC chunks, and APP13 holds IPTC. Allow
+    // two payload copies and per-segment capacity growth for metadata and assembly.
+    let metadata = jpeg_segments_inner(bytes, true)
+        .filter(|(marker, _)| matches!(marker, 0xe1 | 0xe2 | 0xed))
+        .try_fold(0u64, |total, (_, data)| total.checked_add((data.len() as u64).checked_mul(2)?.checked_add(256)?))?;
+    let copy = u64::try_from(bytes.len()).ok()?.checked_add(metadata)?;
     let Some(components) = coefficient_components(bytes) else { return Some(copy) };
     let pad = |n: u32| u64::from(n).div_ceil(32) * 32;
     let coefficients = (pad(w) * pad(h)).checked_mul(2 * u64::from(components.max(channels)))?;
@@ -1500,8 +1511,29 @@ fn coefficient_components(bytes: &[u8]) -> Option<u8> {
 /// Borrow JPEG marker payloads through the first scan header. Truncated and invalid segments
 /// stop the iterator without reading pixel data or making a copy of the input.
 fn jpeg_segments(bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    jpeg_segments_inner(bytes, false)
+}
+
+/// With `through_scans`, also borrow metadata between scans. Stuffed bytes and restart
+/// markers inside entropy data are skipped without treating them as metadata headers.
+fn jpeg_segments_inner(bytes: &[u8], through_scans: bool) -> impl Iterator<Item = (u8, &[u8])> {
     let mut rest = bytes.get(2..).unwrap_or_default();
+    let mut scan = false;
     std::iter::from_fn(move || {
+        while scan {
+            let at = rest.iter().position(|&b| b == 0xff)?;
+            rest = rest.get(at + 1..)?;
+            while rest.first() == Some(&0xff) {
+                rest = rest.get(1..)?;
+            }
+            if matches!(*rest.first()?, 0 | 0xd0..=0xd7) {
+                rest = rest.get(1..)?;
+            } else {
+                // Leave the final marker prefix for the ordinary segment reader.
+                rest = bytes.get(bytes.len() - rest.len() - 1..)?;
+                scan = false;
+            }
+        }
         if rest.first() != Some(&0xff) {
             return None;
         }
@@ -1517,7 +1549,8 @@ fn jpeg_segments(bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
             return None;
         }
         let data = rest.get(3..1usize.checked_add(len)?)?;
-        rest = if marker == 0xda { &[] } else { rest.get(1usize.checked_add(len)?..)? };
+        scan = marker == 0xda && through_scans;
+        rest = if marker == 0xda && !through_scans { &[] } else { rest.get(1usize.checked_add(len)?..)? };
         Some((marker, data))
     })
 }
@@ -1696,6 +1729,19 @@ fn budgeted_jpeg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jpeg_metadata_scanning_skips_entropy_escapes_and_truncated_segments() {
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xda, 0, 2];
+        // A stuffed prefix followed by an APP1-like byte and a restart are pixel data.
+        jpeg.extend_from_slice(&[1, 0xff, 0, 0xe1, 0xff, 0xd0, 2, 0xff, 0xff, 0xe1, 0, 5, 10, 20, 30, 0xff, 0xd9]);
+        let metadata =
+            |bytes: &[u8]| jpeg_segments_inner(bytes, true).filter(|(marker, _)| *marker == 0xe1).map(|(_, data)| data.to_vec()).collect::<Vec<_>>();
+        assert_eq!(metadata(&jpeg), [vec![10, 20, 30]]);
+        assert!(!jpeg_segments(&jpeg).any(|(marker, _)| marker == 0xe1));
+        jpeg.truncate(jpeg.len() - 3);
+        assert!(metadata(&jpeg).is_empty());
+    }
 
     #[test]
     fn recode_headers_read_large_jpeg_dimensions_and_stop_at_truncated_segments() {

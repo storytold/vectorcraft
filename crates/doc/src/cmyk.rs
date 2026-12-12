@@ -610,11 +610,8 @@ const MAX_TIFF_ICC: u64 = 16 << 20;
 /// reads, as its bytes; `None` without one and for one over [`MAX_TIFF_ICC`] bytes.
 fn tiff_icc(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<Vec<u8>> {
     use tiff::tags::{Tag, Type, ValueBuffer};
+    tiff_icc_len(d)?;
     let mut ifd = d.image_ifd();
-    let entry = ifd.find_entry(Tag::IccProfile)?;
-    if !matches!(entry.field_type(), Type::UNDEFINED | Type::BYTE) || entry.count() == 0 || entry.count() > MAX_TIFF_ICC {
-        return None;
-    }
     let mut buf = ValueBuffer::empty(Type::UNDEFINED);
     ifd.find_tag_buf(Tag::IccProfile, &mut buf).ok()??;
     Some(buf.as_bytes().to_vec())
@@ -625,6 +622,21 @@ fn tiff_icc(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<Vec<u8>> {
 pub fn tiff_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
     let (_, mut d) = tiff(bytes)?;
     tiff_icc(&mut d)
+}
+
+/// The byte length of a supported ICC tag, without reading its payload.
+fn tiff_icc_len(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<u64> {
+    use tiff::tags::{Tag, Type};
+    let ifd = d.image_ifd();
+    let entry = ifd.find_entry(Tag::IccProfile)?;
+    (matches!(entry.field_type(), Type::UNDEFINED | Type::BYTE) && (1..=MAX_TIFF_ICC).contains(&entry.count())).then_some(entry.count())
+}
+
+/// The bytes in TIFF `bytes`' supported ICC profile, without materializing the tag. `None`
+/// for other images, absent or invalid tags, and profiles over the supported size limit.
+pub fn tiff_icc_profile_len(bytes: &[u8]) -> Option<u64> {
+    let (_, mut d) = tiff(bytes)?;
+    tiff_icc_len(&mut d)
 }
 
 /// The ICC profile of a JPEG, put together from all its numbered `ICC_PROFILE` APP2 segments;
@@ -1825,6 +1837,44 @@ mod tests {
         put(&mut f, 0, word);
         f.extend(tail);
         f
+    }
+
+    #[test]
+    fn tiff_profile_lengths_reject_unsupported_tags_without_reading_payloads() {
+        let big = false;
+        let base = vec![
+            (256, 4, vec![1]),
+            (257, 4, vec![1]),
+            (258, 3, vec![8]),
+            (262, 3, vec![1]),
+            (273, 4, vec![if big { 16 } else { 8 }]),
+            (277, 3, vec![1]),
+            (278, 4, vec![1]),
+            (279, 4, vec![1]),
+        ];
+        assert!(tiff_icc_profile_len(&tiff_file(big, &base, &[90])).is_none());
+        for (ty, payload) in [(1, vec![10, 20, 30]), (7, vec![10, 20, 30]), (3, vec![10, 20, 30]), (7, vec![])] {
+            let mut entries = base.clone();
+            entries.push((34675, ty, payload.clone()));
+            let bytes = tiff_file(big, &entries, &[90]);
+            let supported = matches!(ty, 1 | 7) && !payload.is_empty();
+            let len = tiff_icc_profile_len(&bytes);
+            assert_eq!(len.is_some(), supported);
+            if supported {
+                assert_eq!(len, Some(payload.len() as u64));
+                assert_eq!(tiff_icc_profile(&bytes), Some(payload.iter().map(|&v| v as u8).collect()));
+            }
+        }
+        // Point a supported out-of-line tag beyond EOF: its size can still be read safely.
+        let mut entries = base;
+        entries.push((34675, 7, vec![10; 16]));
+        let mut bytes = tiff_file(big, &entries, &[90]);
+        bytes.truncate(bytes.len() - 16);
+        assert_eq!(tiff_icc_profile_len(&bytes), Some(16));
+        assert!(tiff_icc_profile(&bytes).is_none());
+        // The profile reader continues to reject BigTIFF headers.
+        assert!(tiff_icc_profile_len(&tiff_file(true, &entries, &[90])).is_none());
+        assert!(tiff_icc_profile_len(b"not an image").is_none());
     }
 
     /// A JPEG of four components whose progressive frame header declares `w` × `h` pixels, with a
