@@ -2307,7 +2307,9 @@ fn perspective_type_does_not_export_its_stored_frame_paint() {
                 count
             };
             assert_eq!(paths(&after), paths(&before), "stored frame paint must not add an unprojected path");
-            assert!(texts(&after).iter().all(|(_, t)| t.type_path_appearance().is_none()), "no inline frame paint");
+            let read = texts(&after);
+            assert_eq!(read.len(), if outline_text { 0 } else { ids.len() + 1 }, "the type is written as text unless outlined");
+            assert!(read.iter().all(|(_, t)| t.type_path_appearance().is_none()), "no inline frame paint");
         }
     }
 }
