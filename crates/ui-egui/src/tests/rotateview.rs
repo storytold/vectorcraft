@@ -518,6 +518,30 @@ fn rotate_view_tool_drag_on_the_canvas_turns_the_view() {
     assert_eq!(art(&w), before_art, "turning the view leaves the art where it is");
 }
 
+/// As the Rotate View tool's hint says: Shift held during a drag turns the view in 15° steps, and a double-click on the
+/// canvas resets the rotation.
+#[test]
+fn rotate_view_tool_steps_with_shift_and_resets_on_a_double_click() {
+    let mut w = Window::new();
+    w.app.run("view.rotateReset", json!({})).unwrap();
+    w.app.select_tool("rotateView");
+    w.after(0.0, vec![]);
+    let center = w.app.canvas_view().unwrap().rect.center();
+    let at = |deg: f32| center + egui::Vec2::angled(deg.to_radians()) * 100.0;
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::SHIFT };
+    w.after(0.0, vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT), egui::Event::PointerMoved(at(0.0)), press(at(0.0), true)]);
+    w.after(0.05, vec![egui::Event::PointerMoved(at(10.0))]);
+    w.after(0.05, vec![egui::Event::PointerMoved(at(17.0))]);
+    assert_eq!(w.rotation(), 15.0, "17° goes to the nearest step, not to 0° or 45°");
+    w.after(0.05, vec![press(at(17.0), false)]);
+    w.after(0.0, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    assert_eq!(w.rotation(), 15.0, "the release keeps the step");
+    w.click(2.0, egui::PointerButton::Primary, at(60.0));
+    assert_eq!(w.rotation(), 15.0, "one click leaves the rotation");
+    w.click(0.1, egui::PointerButton::Primary, at(60.0));
+    assert_eq!(w.rotation(), 0.0, "the second click resets it");
+}
+
 /// An arrow key with the Rotate View tool selected moves the selected art, as with the other tools,
 /// and leaves the view's angle as it is.
 #[test]
