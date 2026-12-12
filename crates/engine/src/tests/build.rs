@@ -4705,11 +4705,10 @@ fn live_paint_group_rules_stop_where_paint_commands_stop() {
     assert_eq!(part_looks(&s, g), looks, "a compound shape's member keeps its paint");
     s.execute("paint.default", &json!({"ids": [c.0, g.0]})).unwrap();
     assert_eq!(part_looks(&s, g), looks, "a compound shape's member given as well keeps its paint");
-    // Given alone, the member is a Live Paint group: a fill paints its faces and leaves its edges.
+    // Given alone, the Live Paint group still paints the compound shape and keeps its parts' looks.
     s.execute("paint.setFill", &json!({"ids": [g.0], "color": "#ff00ff"})).unwrap();
-    let (faces, edges) = part_looks(&s, g);
-    assert!(faces.iter().all(|f| f.fill_paint() == Paint::solid(Color::from_hex("#ff00ff").unwrap())));
-    assert_eq!(edges, looks.1, "the edges of a member given alone take no fill");
+    assert_eq!(node(&s, c).appearance.fill_paint(), Paint::solid(Color::from_hex("#ff00ff").unwrap()));
+    assert_eq!(part_looks(&s, g), looks, "the parts of a member given alone keep their looks");
 
     // A Live Paint group selected with one of its edges: the edge counts with the group.
     let mut s = session();

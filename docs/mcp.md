@@ -821,7 +821,7 @@ Artboard Options also refuses to save a draft after its opening color context ch
 the previous mode selected, and
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does.
-While the picker is open, it adds no dimming of its own over the canvas of the current window, so the live preview shows the picked color. Another open dialog, such as New Swatch, can still dim the canvas with its own scrim.
+An open dialog does not dim the window behind it, so the picker's live preview shows the picked color on the canvas.
 The wheel scrolls and zooms the view, and a middle-button drag or a drag with Space held pans it; other presses on the
 canvas do not reach the tools or sample a color.
 `ui.colorPanel {"recentColors": false}` unchecks the panel menu's Show Recent Colors, which hides the Color panel's
@@ -847,12 +847,13 @@ a symbol instance, and when the fill or stroke row it would set is on type chara
 Keys left out keep their values, and so do keys given as `null`, except `contrastBackground`. Params that are not an object, another key or a value off
 the list return an error and change nothing. `{"contrast": true}` shows Show Contrast's row under the wheel or the
 box, `contrastFor` (`normalText`, `largeText` or `graphics`, which has AA only) picks the category its results are for, and
-`contrastBackground` (a color, or `null` for the color behind the selection) pins the background it measures against,
+`contrastBackground` (a color, read as the paint commands read it, or `null` for the color behind the selection) pins
+the background it measures against,
 as `color.contrast` below answers it. With the row shown, the wheel's square and the box's field draw lines where the
 color picked there meets AA (solid) and AAA (dashed) for the category, also when the active fill or stroke is None
 or a pattern and the row shows a dash. The lines are hidden while Alt is held, since a pick then goes to the other
 proxy. The row's first chip shows the background the ratio is measured against, so a pinned 100 % K shows as black
-with a rich black Appearance of Black. When the color fails a level and
+with a rich black Appearance of Black, also when the row shows a dash. When the color fails a level and
 `color.contrast`'s `fix` has a color for the first level it fails, a chip at the end of the row shows that color; a
 click, or Enter while the chip has the focus, applies it. When that fix is `null`, the row shows no chip.
 `{"documentColors": true}` shows the row the panel menu's Show Document Colors adds under the wheel
@@ -1145,8 +1146,13 @@ or without a new paint, as one undo step. An opacity that no target takes is an 
 undone. A `swatch` that is not a name does not make the request an opacity alone: it is an error without a paint of
 its own. A color for a grayscale or 1-bit image's drawing color creates no fill row, so an opacity given with it goes
 to a fill row the image has. With New Art Has Basic Appearance off, the next shape copies the first selected object's
-appearance after any command, its opacity included. Without a new paint, `objects` counts only the targets that took the opacity. `paint.proxies` answers it as `fillOpacity` and `strokeOpacity`, from the first selected object that has
-that row (a selected path of a compound path answers with its compound path's row, which the commands edit, and a
+appearance after any command, its opacity included (the compound's, when that object is in a compound path or
+compound shape). Objects in a compound take and show paint the same way: the paint commands and `stroke.set` change the fill and stroke
+of the outermost compound path or compound shape around them, and `paint.proxies`, `color.contrast` and the Stroke panel read them, not the paint such an object
+keeps and never draws. A selected group with a stroke row of its own takes `stroke.set`, `stroke.weightUp`,
+`stroke.weightDown` and `stroke.setAdvanced` (without `brush`) on that row, which the Stroke panel shows; with
+`target: "contents"`, `stroke.set` and `stroke.setAdvanced` edit the objects in the group. Without a new paint, `objects` counts only the targets that took the opacity. `paint.proxies` answers it as `fillOpacity` and `strokeOpacity`, from the first selected object that has
+that row (a selected object in a compound answers with the compound's row, which the commands edit, and a
 selected Live Paint group answers with its faces' fills and its edges' strokes). With a layer targeted, it reads the layer's visible, unlocked art, as the commands do. It answers null with nothing selected, for an object selected in a symbol instance, while the Live Paint Bucket paints (it is the active tool, or a Cmd+click or an Eyedropper pick works for it),
 while the Type tool has characters selected, and when only type characters (which have no opacity of their own) or objects without that
 row are selected. Live effects take the same `item` to apply to one fill or
@@ -1450,10 +1456,13 @@ is the unrounded one. `color` defaults to the active Fill or Stroke proxy's colo
 the first picked point of a gradient mesh; for a picked object of a dynamic symbol instance, its solid color mixed towards the fill that stains the instance), at
 the opacity it is drawn with (the object's opacity times that of its groups and layer, and for a picked object of a
 dynamic symbol instance also of the instance and the groups of the symbol's art around it, of its fill or stroke row,
-which type's character paint does not use, and of a stop or point; a translucent group or layer draws the art inside
+which type's character paint does not use, and of a stop or point; a colorized image draws its color only as strongly
+as its pixels are dark, averaged over the 1 pt square the background is read in, and one picked in a dynamic symbol
+instance is an error without `color`; a translucent group or layer draws the art inside
 it, the art behind the object included, over what is outside it) and with the blend modes it is drawn with (its
 fill or stroke row's, the object's and those of its groups and layer, innermost first, each blending the result with
-the art below it inside the object, groups and layer around it, the object's rows below its row included, or with
+the art below it inside the object, groups and layer around it, the object's rows below its row included, but not with
+the paper, which the canvas puts under the art afterwards, so a mode over bare paper leaves the color as it is; or with
 the background when `against` or `opacity` is given;
 inside an object, group or layer that isolates its blending, the modes blend only with the art it holds);
 `opacity` (0 to 100) replaces that opacity. The live color adjustments (Effect › Color Adjustments and the Color
@@ -1482,8 +1491,9 @@ square at the center, as each level reads it) is not one color, since the mode m
 that art in its own way. `against` in the
 answer is the background as a working RGB `#rrggbb`, the form `against` takes; the sampled background is rounded to 8
 bits, so giving it back answers the same ratio, except when `opacity` is omitted and a group or layer around the
-object is translucent, has a blend mode or isolates its blending, or the measured row is translucent or blends over
-rows below it: there `"below"` reads the art below each such level, and a given background stands for that art.
+object is translucent, has a blend mode or isolates its blending, a blend mode mixes with transparent art, or the
+measured row is translucent or blends over rows below it: there `"below"` reads the art below each such level without
+the paper, and a given background includes the paper and stands for that art.
 Headless MCP answers it too. The answer also has `for` (the category `for` names: `normalText`, the default,
 `largeText` or `graphics`) and `fix: {aa, aaa}` (no `aaa` for graphics): for each level of that category, the closest
 color that meets it when drawn the same way, in the model of the measured color, as the Color Wheel stores a pick. The
@@ -8475,10 +8485,10 @@ become the `weights` field, which moves the rows' current colors and previews th
 beside the link button runs `swatch.newGroup` right away, as its own undo step: Save All Colors saves the new colors
 of the rows that are not excluded, hold current colors or were added on the Edit tab, and still have one, in row order, and Save Prominent Colors saves the bar's colors in the bar's order.
 
-While the Recolor Artwork dialog is open, the canvas of the window it opened in is not dimmed, so the preview shows the
-art's true colors; the wheel scrolls and zooms the view. While the Color Theme Picker is on, its clicks and
-Shift-drags on the art reach the canvas; other presses on the canvas stay blocked. A Color Picker opened from a row
-leaves the canvas undimmed too.
+While the Recolor Artwork dialog is open, the window behind it is not dimmed, so the preview shows the art's true
+colors; the wheel scrolls and zooms the view. While the Color Theme Picker is on, its clicks and Shift-drags on the art
+reach the canvas; other presses on the canvas stay blocked. A Color Picker opened from a row does not dim the window
+either.
 
 The Recolor Artwork dialog lists the document's color groups on its right, or under the tabs in a window too narrow
 for both ([Advanced recolor options overview](https://helpx.adobe.com/illustrator/desktop/manage-colors/learn-color-basics/edit-colors-dialog-overview.html)).
@@ -11928,7 +11938,9 @@ turns the art clockwise on screen. View › Rotate View and the status bar's ang
 angle it set, normalized to (-180, 180], and `view.rotateReset` turns the view back to 0, returning `null` on success.
 
 Select the Rotate View Tool with `select_tool` and the tool id `rotateView`. Its `pointer_gesture`
-drags turn the canvas about its center; Shift snaps to 15°. Document coordinates for a rotation
+drags turn the canvas about its center; Shift snaps to 15°. In the desktop app, a double-click on the
+canvas with the tool or on its toolbar button (`tool.options {tool: "rotateView"}`) resets the rotation.
+Document coordinates for a rotation
 gesture use the view at the initial down event, including when the gesture spans several calls.
 The control channel rejects malformed rotation packets without changing the angle and cancels
 the current press. Start a new down event after an error. Menu commands that only the desktop view
@@ -18423,7 +18435,9 @@ The Fill Area tool (`fillArea`, in the Live Paint Bucket's group) adds a new clo
 and leaves the paths around it as they are. Nothing needs to be selected: the visible, unlocked paths on every layer
 bound areas, filled or not, open paths included, and the overlap of two filled shapes is an area of its own. A path
 that a clipping mask clips bounds areas only where every mask around it shows it, so a click where a mask hides the art
-finds no area there. When a clipped path has too many segments or crossings for its crossings with a mask to be
+finds no area there. A compound path or group used as a mask does not bound areas with the parts of its outline that lie
+on the mask's edge with no area the mask shows beside them, so a mask of two copies of one outline under even-odd
+bounds none, unless a stroke on the mask draws its outline. When a clipped path has too many segments or crossings for its crossings with a mask to be
 found, no part of it bounds an area, and an area it crosses or comes within the gap plus 0.05 pt of is not filled
 when every mask around it reaches that area. While the
 pointer hovers an area, the tool outlines it in red and the pointer shows the bucket with paint; elsewhere the pointer
