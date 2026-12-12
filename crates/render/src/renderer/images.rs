@@ -1,6 +1,6 @@
 use super::{
     Affine, Arc, BezPath, Document, FillRule, Frame, HashMap, Ink, Node, NodeKind, Pixmap, Rect, RenderContext, Renderer, Shape, blob_key,
-    blob_pixmap, fill_rule, image_mip, ink, lookup, mip_level, peniko, proof, vello_cpu,
+    blob_key_with, blob_pixmap_with, fill_rule, image_mip, ink, lookup, mip_level, peniko, proof, vello_cpu,
 };
 use craft_geom::Point;
 use vello_cpu::peniko::{BlendMode, Compose, Mix};
@@ -64,7 +64,7 @@ impl Renderer {
 
     /// Draw an image, colorized with `tint` when given ([`image_tint`]).
     pub(crate) fn draw_image(&mut self, ctx: &mut RenderContext, f: &Frame, im: &vectorcraft_doc::ImageObject, tint: Option<[u8; 3]>) {
-        self.draw_image_in(ctx, f, im, None, tint, false);
+        self.draw_image_in(ctx, f, im, None, tint, &vectorcraft_doc::NodeExtras::default());
     }
 
     /// Distorted image `n` in outline mode: with Document Setup's Show Images in Outline Mode its
@@ -100,7 +100,7 @@ impl Renderer {
                 ctx.pop_layer();
                 layer(ctx, Compose::Plus);
                 let shown = f.doc.shown_image(image.as_ref(), im.as_ref());
-                self.draw_image_in(ctx, f, &shown, Some(&region), None, image.extras().pixelated);
+                self.draw_image_in(ctx, f, &shown, Some(&region), None, image.extras());
                 ctx.pop_layer();
             }
             ctx.pop_layer();
@@ -112,8 +112,11 @@ impl Renderer {
     }
 
     /// Draw an image, or with `area` (a region in the document inside the image's frame, see
-    /// [`plain_image`]) the image painted into that region; colorized with `tint` when given; with
-    /// `pixelated` ([`vectorcraft_doc::NodeExtras::pixelated`]) without smoothing.
+    /// [`plain_image`]) the image painted into that region; colorized with `tint` when given. The
+    /// image object's `extras` say how its pixels show: with
+    /// [`vectorcraft_doc::NodeExtras::pixelated`] without smoothing, with
+    /// [`vectorcraft_doc::NodeExtras::embedded_profile`] a CMYK image's inks through the profile it
+    /// embeds.
     pub(super) fn draw_image_in(
         &mut self,
         ctx: &mut RenderContext,
@@ -121,8 +124,9 @@ impl Renderer {
         im: &vectorcraft_doc::ImageObject,
         area: Option<&(BezPath, FillRule)>,
         tint: Option<[u8; 3]>,
-        pixelated: bool,
+        extras: &vectorcraft_doc::NodeExtras,
     ) {
+        let (pixelated, embedded) = (extras.pixelated, extras.embedded_profile);
         let rect = Rect::new(0.0, 0.0, im.width as f64, im.height as f64);
         // Outline mode draws the image's frame, and with Document Setup → Show Images in Outline
         // Mode ([`Self::shows_outline_images`]) its pixels in grayscale under the frame.
@@ -152,7 +156,7 @@ impl Renderer {
         } else if outline && !self.shows_outline_images(f) {
             None
         } else if f.opts.kept_images_only {
-            let kept = self.nearest_kept(f, &im.key, im.pixels.as_deref(), outline, tint, unit);
+            let kept = self.nearest_kept(f, im, embedded, outline, tint, unit);
             pending = kept.is_none() && !self.noted_undecodable(f.doc, &im.key, im.pixels.as_deref());
             if pending {
                 // Not decoded: a light box where the image will be, as a placed document's
@@ -171,10 +175,10 @@ impl Renderer {
                 }
             }
             kept.map(Shown::whole)
-        } else if let Some(pm) = mips.then(|| self.kept_mip(f, &im.key, im.pixels.as_deref(), outline, tint, unit)).flatten() {
+        } else if let Some(pm) = mips.then(|| self.kept_mip(f, im, embedded, outline, tint, unit)).flatten() {
             Some(Shown::whole(pm))
         } else {
-            self.image_pixmap(f.doc, &im.key, im.pixels.as_deref(), outline, !mips).map(|(key, pm)| {
+            self.image_pixmap(f.doc, &im.key, im.pixels.as_deref(), embedded, outline, !mips).map(|(key, pm)| {
                 // Shrunk first, so what is made of the pixels below is made of the ones drawn: a
                 // 141-megapixel photo is separated at the size it shows, not at its own (#4155).
                 let (key, pm) = if mips { image_mip(key, pm, unit) } else { (key, pm) };
@@ -312,7 +316,7 @@ impl Renderer {
         for n in stack.members.iter() {
             let NodeKind::Image(im) = &n.kind else { return None };
             let shown = doc.shown_image(n, im);
-            let (k, pm) = self.image_pixmap(doc, &shown.key, shown.pixels.as_deref(), false, true)?;
+            let (k, pm) = self.image_pixmap(doc, &shown.key, shown.pixels.as_deref(), n.extras().embedded_profile, false, true)?;
             own.push((k, (pm.width(), pm.height())));
             pixels.push(pm);
             rgbs.push(image_tint(doc, n, f.ink)?);
@@ -363,9 +367,10 @@ impl Renderer {
         for (i, n) in stack.members.iter().enumerate() {
             let NodeKind::Image(im) = &n.kind else { return false };
             let shown = f.doc.shown_image(n, im);
+            let embedded = n.extras().embedded_profile;
             let key = match keys.as_ref().and_then(|k| k.own.get(i)) {
                 Some((k, _)) => Some(k.clone()),
-                None => self.image_key(f.doc, &shown.key, shown.pixels.as_deref(), false).map(|(k, _)| k),
+                None => self.image_key(f.doc, &shown.key, shown.pixels.as_deref(), embedded, false).map(|(k, _)| k),
             };
             #[cfg(test)]
             {
@@ -377,7 +382,7 @@ impl Renderer {
                     Some(entry.0)
                 }
                 None if f.opts.kept_images_only => None,
-                None => match self.image_pixmap(f.doc, &shown.key, shown.pixels.as_deref(), false, false) {
+                None => match self.image_pixmap(f.doc, &shown.key, shown.pixels.as_deref(), embedded, false, false) {
                     Some((k, pm)) if self.charge_stack_work(u64::from(pm.width()) * u64::from(pm.height())) => {
                         let b = images::bilevel(&pm);
                         self.bilevel.insert(k, (b, stamp));
@@ -415,14 +420,19 @@ impl Renderer {
         all
     }
 
-    /// The key of the decoded pixels of `shown`, an image of a stack, and their size
+    /// The key of the decoded pixels of `shown`, the image of stack member `n`, and their size
     /// ([`Self::image_key`]); counted in tests.
-    pub(crate) fn stack_member_key(&mut self, doc: &Document, shown: &vectorcraft_doc::ImageObject) -> Option<(images::ImageKey, (u16, u16))> {
+    pub(crate) fn stack_member_key(
+        &mut self,
+        doc: &Document,
+        n: &Node,
+        shown: &vectorcraft_doc::ImageObject,
+    ) -> Option<(images::ImageKey, (u16, u16))> {
         #[cfg(test)]
         {
             self.stack_member_keys += 1;
         }
-        self.image_key(doc, &shown.key, shown.pixels.as_deref(), false)
+        self.image_key(doc, &shown.key, shown.pixels.as_deref(), n.extras().embedded_profile, false)
     }
 
     /// Spend `work` (pixels read) of the frame's budget for making stacks' pixels
@@ -453,20 +463,23 @@ impl Renderer {
 
     /// The pixels of image `key` (`own`, the pixels an image holds itself, a blob of `doc`, or a
     /// recoloured one named by [`Self::adjusted_image`]), or a greyscale copy of them, with their
-    /// key in the shared store. `touch` marks them used there.
+    /// key in the shared store. With `embedded` ([`vectorcraft_doc::NodeExtras::embedded_profile`])
+    /// a CMYK blob's inks, or those of a recoloured image's source, show through the profile it
+    /// embeds ([`blob_key_with`]). `touch` marks them used there.
     pub(crate) fn image_pixmap(
         &mut self,
         doc: &Document,
         key: &str,
         own: Option<&vectorcraft_doc::ImageBlob>,
+        embedded: bool,
         grey: bool,
         touch: bool,
     ) -> Option<(images::ImageKey, Arc<Pixmap>)> {
         let (key, colour) = match own.or_else(|| doc.images.get(key)) {
-            Some(blob) => blob_pixmap(blob, touch)?,
+            Some(blob) => blob_pixmap_with(blob, embedded, touch)?,
             None => {
                 let (src, hash, map) = self.adjusts.get(key)?.clone();
-                let (src_key, src) = self.image_pixmap(doc, &src, None, false, touch)?;
+                let (src_key, src) = self.image_pixmap(doc, &src, None, embedded, false, touch)?;
                 let key = images::ImageKey { adjust: Some(hash), ..src_key };
                 match lookup(&key, touch) {
                     Some(pm) => (key, pm),
@@ -505,36 +518,44 @@ impl Renderer {
         Some((key, pm))
     }
 
-    /// The key [`Self::image_pixmap`] gives the pixels of image `key` (or `own`) and their size, without
-    /// making or looking at them: `None` until the image has been decoded.
-    fn image_key(&self, doc: &Document, key: &str, own: Option<&vectorcraft_doc::ImageBlob>, grey: bool) -> Option<(images::ImageKey, (u16, u16))> {
+    /// The key [`Self::image_pixmap`] gives the pixels of image `key` (or `own`, `embedded`) and
+    /// their size, without making or looking at them: `None` until the image has been decoded.
+    fn image_key(
+        &self,
+        doc: &Document,
+        key: &str,
+        own: Option<&vectorcraft_doc::ImageBlob>,
+        embedded: bool,
+        grey: bool,
+    ) -> Option<(images::ImageKey, (u16, u16))> {
         let (key, size) = match own.or_else(|| doc.images.get(key)) {
             Some(blob) => {
-                let (key, _, size) = blob_key(blob);
+                let (key, _, size) = blob_key_with(blob, embedded);
                 (key, size?)
             }
             None => {
                 let (src, hash, _) = self.adjusts.get(key)?;
-                let (src_key, size) = self.image_key(doc, src, None, false)?;
+                let (src_key, size) = self.image_key(doc, src, None, embedded, false)?;
                 (images::ImageKey { adjust: Some(*hash), ..src_key }, size)
             }
         };
         Some((if grey { images::ImageKey { grey: true, ..key } } else { key }, size))
     }
 
-    /// The mip [`image_mip`] draws image `key` (or `own`) with through `m`, in greyscale with
-    /// `grey` (the outline view's) or colorized with `tint`, when the store holds it, marked used
-    /// there; `None` when it draws the full pixels or the mip is yet to be made.
+    /// The mip [`image_mip`] draws image `im` with through `m` (its inks shown as `embedded` says,
+    /// [`Self::image_pixmap`]), in greyscale with `grey` (the outline view's) or colorized with
+    /// `tint`, when the store holds it, marked used there; `None` when it draws the full pixels or
+    /// the mip is yet to be made.
     fn kept_mip(
         &self,
         f: &Frame,
-        key: &str,
-        own: Option<&vectorcraft_doc::ImageBlob>,
+        im: &vectorcraft_doc::ImageObject,
+        embedded: bool,
         grey: bool,
         tint: Option<[u8; 3]>,
         m: Affine,
     ) -> Option<Arc<Pixmap>> {
-        let (key, (w, h)) = self.image_key(f.doc, key, own, grey)?;
+        let (key, (w, h)) = self.image_key(f.doc, &im.key, im.pixels.as_deref(), embedded, grey)?;
         let key = shown_key(f, key, grey, tint);
         let level = mip_level(m, w, h);
         if level == 0 {
@@ -543,20 +564,21 @@ impl Renderer {
         images::store().get(&images::ImageKey { mip: level, ..key })
     }
 
-    /// The pixels of image `key` (or `own`) that [`RenderOptions::kept_images_only`] draws through
-    /// `m`, in greyscale with `grey` (the outline view's) or colorized with `tint`: of the mips the
-    /// store holds, the one [`image_mip`] would draw, else the nearest finer one (the full pixels
-    /// last), else the nearest coarser one. `None` when the store holds none. Nothing is marked used.
+    /// The pixels of image `im` (its inks shown as `embedded` says, [`Self::image_pixmap`]) that
+    /// [`RenderOptions::kept_images_only`] draws through `m`, in greyscale with `grey` (the outline
+    /// view's) or colorized with `tint`: of the mips the store holds, the one [`image_mip`] would
+    /// draw, else the nearest finer one (the full pixels last), else the nearest coarser one. `None`
+    /// when the store holds none. Nothing is marked used.
     fn nearest_kept(
         &self,
         f: &Frame,
-        key: &str,
-        own: Option<&vectorcraft_doc::ImageBlob>,
+        im: &vectorcraft_doc::ImageObject,
+        embedded: bool,
         grey: bool,
         tint: Option<[u8; 3]>,
         m: Affine,
     ) -> Option<Arc<Pixmap>> {
-        let (key, (w, h)) = self.image_key(f.doc, key, own, grey)?;
+        let (key, (w, h)) = self.image_key(f.doc, &im.key, im.pixels.as_deref(), embedded, grey)?;
         let key = shown_key(f, key, grey, tint);
         let level = mip_level(m, w, h);
         let s = images::store();
