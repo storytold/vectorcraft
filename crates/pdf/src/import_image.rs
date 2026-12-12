@@ -327,7 +327,7 @@ pub(crate) fn mixed_ink_samples(r: &RasterImage<'_>, names: &[String], pixels: u
 }
 
 /// Whether `st` is an image of `size` with 8-bit samples, written as whole numbers, whose
-/// dictionary has no optional entries and whose data decodes to exactly `expected` bytes.
+/// dictionary contains only supported entries and whose data decodes to exactly `expected` bytes.
 fn plain_samples(st: &Stream<'_>, (w, h): (u32, u32), expected: usize, allow_soft_mask: bool) -> bool {
     let d = st.dict();
     if d.obj_id().is_none()

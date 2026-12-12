@@ -586,10 +586,24 @@ fn raster_ink_sources(pdf: &Pdf) -> Option<RasterInkSources<'_>> {
     if !matches!(objects.get(&pdf.xref().root_id()), Some(Object::Dict(_))) {
         return None;
     }
-    let mut scan =
-        RasterSourceScan { objects: &objects, sources: HashMap::new(), bytes_left: MAX_RASTER_SCAN_BYTES, items_left: MAX_RASTER_SCAN_ITEMS };
+    let mut scan = RasterSourceScan {
+        objects: &objects,
+        sources: HashMap::new(),
+        bytes_left: MAX_RASTER_SCAN_BYTES,
+        items_left: MAX_RASTER_SCAN_ITEMS,
+        colorant_lists: HashSet::new(),
+        collecting: true,
+    };
     for object in objects.values() {
         scan.object(object, 0)?;
+    }
+    // The first pass identifies indirect lists independently of object iteration order.
+    scan.collecting = false;
+    scan.sources.clear();
+    for (id, object) in &objects {
+        if !scan.colorant_lists.contains(id) {
+            scan.object(object, 0)?;
+        }
     }
     Some(scan.sources)
 }
@@ -602,6 +616,8 @@ struct RasterSourceScan<'a, 'p> {
     sources: RasterInkSources<'p>,
     bytes_left: usize,
     items_left: usize,
+    colorant_lists: HashSet<ObjectIdentifier>,
+    collecting: bool,
 }
 
 impl<'p> RasterSourceScan<'_, 'p> {
@@ -627,14 +643,17 @@ impl<'p> RasterSourceScan<'_, 'p> {
                     _ => None,
                 };
                 if let Some(device_n) = kind {
-                    // An indirect colorant list is also visited as a standalone object. A flat
-                    // list of names cannot be a complete DeviceN or Separation declaration.
-                    if self.only_names(array)? {
+                    // Discovery tolerates standalone name lists. The validation pass exempts
+                    // only objects actually reached in a DeviceN colorant-list position.
+                    if self.collecting && self.only_names(array)? {
                         return Some(());
                     }
                     let second = self.read_value(&mut reader, depth, false)?;
                     match (device_n, self.resolve(&second)?.clone()) {
                         (true, Object::Array(names)) => {
+                            if let MaybeRef::Ref(id) = second {
+                                self.colorant_lists.insert(id.into());
+                            }
                             self.bytes_left = self.bytes_left.checked_sub(names.data().len())?;
                             let mut names = Reader::new(names.data());
                             let mut count = 0;
@@ -741,6 +760,11 @@ impl<'p> RasterSourceScan<'_, 'p> {
             MaybeRef::NotRef(object) if scan => self.object(object, depth + 1)?,
             MaybeRef::NotRef(_) => {}
             MaybeRef::Ref(id) if !self.objects.contains_key(&(*id).into()) => return None,
+            MaybeRef::Ref(id) if scan && !self.collecting && self.colorant_lists.contains(&(*id).into()) => {
+                // A list reused as a color space must still be checked in that position.
+                let object = self.objects.get(&(*id).into())?.clone();
+                self.object(&object, depth + 1)?;
+            }
             MaybeRef::Ref(_) => {}
         }
         Some(value)

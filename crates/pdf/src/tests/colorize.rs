@@ -1301,3 +1301,85 @@ fn indirect_duotone_colorant_names_are_not_parsed_as_color_spaces() {
         assert!(r.document.swatch(name).is_some_and(|s| s.spot), "{name}");
     }
 }
+
+/// An all-name array is exempt only in the colorant-list position, never as a color space.
+#[test]
+fn malformed_named_color_spaces_do_not_hide_conflicting_duotone_inks() {
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    for entry in ["[/Separation /SpotRed /DeviceCMYK /NotAFunction]", "[/DeviceN /SpotRed /DeviceCMYK /NotAFunction]", "[/Separation /SpotRed]"] {
+        for indirect in [false, true] {
+            let resource = if indirect {
+                format!("<< /ColorSpace << /Unused {} 0 R >> >>", first_extra(1) + 3)
+            } else {
+                format!("<< /ColorSpace << /Unused {entry} >> >>")
+            };
+            let r = separation_report(&space, 2, 8, "", "4080C020", &[&tint, &resource, entry], "q 80 0 0 10 10 20 cm /Im1 Do Q");
+            assert!(!image_blobs(&r.document)[0].0.is_separated(), "{entry} indirect={indirect}");
+            assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), "{:?}", r.warnings);
+        }
+    }
+}
+
+/// Reusing an indirect colorant list as a color space does not exempt that second use.
+#[test]
+fn a_duotone_colorant_list_reused_as_a_color_space_is_rejected() {
+    let tint = type4("{ exch dup 3 -1 roll 0 4 1 roll }", 2);
+    let space = format!("[/DeviceN {} 0 R /DeviceCMYK {} 0 R]", first_extra(1) + 2, first_extra(1) + 1);
+    let resource = format!("<< /ColorSpace << /Unused {} 0 R >> >>", first_extra(1) + 2);
+    for extra in [vec![tint.as_str(), "[/Separation /Black]"], vec![tint.as_str(), "[/Separation /Black]", resource.as_str()]] {
+        let r = separation_report(&space, 2, 8, "", "4080C020", &extra, "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        assert_eq!(image_blobs(&r.document)[0].0.is_separated(), extra.len() == 2, "{:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), extra.len() != 2);
+    }
+}
+
+/// Private colorized-image keys cannot overwrite a different artwork resource.
+#[test]
+fn separation_private_image_keys_do_not_replace_artwork() {
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
+    for missing in [false, true] {
+        let mut d = doc(ColorMode::Cmyk, Some(spot.clone()));
+        let original = d.images["pic"].clone();
+        let collision = "pic\u{0}colorized";
+        d.images.insert(collision.into(), original.clone());
+        let mut copy = None;
+        d.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                copy = Some(n.clone());
+            }
+        });
+        let mut copy = copy.unwrap();
+        copy.id = d.alloc_id();
+        d.insert(d.default_layer(), 1, copy.clone()).unwrap();
+        copy.id = d.alloc_id();
+        copy.extras_mut().colorize = None;
+        let NodeKind::Image(im) = &mut copy.kind else { panic!("image") };
+        im.key = collision.into();
+        d.insert(d.default_layer(), 2, copy).unwrap();
+        if missing {
+            d.images.remove("pic");
+        }
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations"}})).unwrap();
+        let job = plan(&d, &PrintOptions { settings, ..Default::default() }).unwrap();
+        let plate = job.plates.last().unwrap();
+        let mut keys = vec![];
+        plate.walk(|n| {
+            if n.extras().colorize.is_some()
+                && let NodeKind::Image(im) = &n.kind
+            {
+                keys.push(im.key.clone());
+            }
+        });
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1], "repeated uses share preserved pixels");
+        if missing {
+            assert_eq!(keys[0], "pic");
+            assert!(!plate.images.contains_key(&keys[0]));
+        } else {
+            assert_ne!(keys[0], collision);
+            assert_eq!(plate.images[&keys[0]], original);
+        }
+        assert_eq!(plate.images[collision].coverage().unwrap().2, [0, 0], "ordinary artwork remains separated");
+    }
+}
