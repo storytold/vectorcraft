@@ -25,6 +25,7 @@ use wasm_bindgen::JsCast as _;
 use crate::file_drops::{DragPosition, DropBatch, FileDrops};
 use crate::locks::WebLocks;
 use crate::pencil::SharedPointers;
+use crate::read_budget::{ReadBudget, unread_text};
 
 pub(crate) type Inbox = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
@@ -47,6 +48,8 @@ type DragPos = Rc<Cell<Option<DragPosition>>>;
 #[derive(Default)]
 struct Pasted {
     flavour: Option<(Flavour, egui::Modifiers)>,
+    /// The status line for the last pasted file that was not read ([`crate::read_budget`]).
+    unread: Option<String>,
     ctx: Option<egui::Context>,
 }
 
@@ -65,6 +68,8 @@ struct Host {
     place_inbox: PlaceInbox,
     drag: DragPos,
     pasted: Rc<RefCell<Pasted>>,
+    /// The bytes that reads of dropped and pasted files hold while they run.
+    reads: ReadBudget,
     /// Pen and finger input read from the page's Pointer Events (`crate::pencil`).
     pointers: SharedPointers,
     /// The running app's context, for the page's key listener (`crate::keys`), which is installed
@@ -101,13 +106,14 @@ pub fn start() {
             place_inbox: Arc::default(),
             drag: DragPos::default(),
             pasted: Rc::default(),
+            reads: ReadBudget::default(),
             pointers: SharedPointers::default(),
             ctx: crate::keys::ContextSlot::default(),
             locks,
             restarts: 0,
             bridge,
         };
-        track_paste(&host.pasted);
+        track_paste(&host.pasted, &host.reads);
         crate::keys::keep_app_keys(host.ctx.clone());
         run(host, canvas, None).await;
     });
@@ -285,10 +291,11 @@ fn track_drag(canvas: &web_sys::HtmlCanvasElement, pos: &DragPos) {
 
 /// Take pictures and files pasted into the page (egui reads a paste's text only): a paste without
 /// text hands the first of its files that is art (a bitmap, SVG, PDF, a metafile) to the next
-/// frame. Text, SVG markup among it, is left to egui.
-fn track_paste(pasted: &Rc<RefCell<Pasted>>) {
+/// frame. Text, SVG markup among it, is left to egui. A file is read only when its size fits under
+/// `reads`; one that does not is named on the status line.
+fn track_paste(pasted: &Rc<RefCell<Pasted>>, reads: &ReadBudget) {
     let Some(window) = web_sys::window() else { return };
-    let pasted = pasted.clone();
+    let (pasted, reads) = (pasted.clone(), reads.clone());
     let on_paste = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(move |e: web_sys::ClipboardEvent| {
         let Some(data) = e.clipboard_data() else { return };
         let Some(files) = data.files().filter(|f| f.length() > 0) else { return };
@@ -300,9 +307,20 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>) {
         e.prevent_default();
         let held = pasted.borrow().ctx.as_ref().map(|c| c.input(|i| i.modifiers)).unwrap_or_default();
         let files: Vec<web_sys::File> = (0..files.length()).filter_map(|i| files.get(i)).collect();
-        let pasted = pasted.clone();
+        let (pasted, reads) = (pasted.clone(), reads.clone());
         wasm_bindgen_futures::spawn_local(async move {
             for file in files {
+                let reserved = match reads.reserve(file.size()) {
+                    Ok(reserved) => reserved,
+                    Err(why) => {
+                        let mut p = pasted.borrow_mut();
+                        p.unread = Some(unread_text(&file.name(), why));
+                        if let Some(ctx) = &p.ctx {
+                            ctx.request_repaint();
+                        }
+                        continue;
+                    }
+                };
                 let bytes = match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
                     Ok(buf) => js_sys::Uint8Array::new(&buf).to_vec(),
                     Err(e) => {
@@ -310,6 +328,7 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>) {
                         continue;
                     }
                 };
+                drop(reserved);
                 if let Some(mime) = file_flavour(&file.name(), bytes.get(..FILE_HEAD).unwrap_or(&bytes), &PASTE_ORDER) {
                     let mut p = pasted.borrow_mut();
                     p.flavour = Some((Flavour { mime, data: bytes }, held));
@@ -476,17 +495,35 @@ impl eframe::App for WebShell {
         let ctx = ui.ctx().clone();
         if let Some(app) = &mut self.app {
             // Deliver host input in a visible UI pass. Hidden tabs only run `logic`.
-            let pasted = self.host.pasted.borrow_mut().flavour.take();
+            let (pasted, unread) = {
+                let mut p = self.host.pasted.borrow_mut();
+                (p.flavour.take(), p.unread.take())
+            };
+            if let Some(text) = unread {
+                app.status(text);
+            }
             if let Some((f, held)) = pasted {
                 app.paste_from_host(&ctx, f, held);
             }
             if let Some(DropBatch { files, pos, shift }) = self.dropped.take(&ctx, &self.host.drag) {
                 for f in files {
                     let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
+                    // The size the browser reports is checked before any byte is read; the files of a drop and the
+                    // reads still running share one cap.
+                    let size = f.web_file().map_or(f64::NAN, |file| file.size());
+                    let reserved = match self.host.reads.reserve(size) {
+                        Ok(reserved) => reserved,
+                        Err(why) => {
+                            app.status(unread_text(&name, why));
+                            continue;
+                        }
+                    };
                     let target = app.drop_target(&name, app.drop_spot(pos), shift);
                     let (inbox, place_inbox, repaint) = (self.host.inbox.dropped.clone(), self.host.place_inbox.clone(), ctx.clone());
                     wasm_bindgen_futures::spawn_local(async move {
-                        match f.bytes_async().await {
+                        let read = f.bytes_async().await;
+                        drop(reserved);
+                        match read {
                             Ok(bytes) => {
                                 match target {
                                     DropTarget::Place(d) => {
