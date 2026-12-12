@@ -464,7 +464,7 @@ fn start_ignore_sampler(app: &mut VectorcraftApp) {
     }
 }
 
-/// Match Image Trace's input bytes, not the current canvas result or the working-space colour.
+/// Sample the source in the color space Image Trace uses for its raster.
 fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler, p: &Value) -> Option<String> {
     let point = craft_geom::Point::new(p["point"][0].as_f64()?, p["point"][1].as_f64()?);
     if !point.x.is_finite() || !point.y.is_finite() {
@@ -485,8 +485,8 @@ fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampl
     {
         return None;
     }
-    let [r, g, b, alpha] = doc.images.get(&image.key)?.sample_object(pixel.x, pixel.y, (image.width, image.height), 1)?;
-    (alpha != 0).then(|| format!("#{r:02x}{g:02x}{b:02x}"))
+    let [r, g, b] = app.session.trace_ignore_sample(s.target, pixel)?;
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
 }
 
 /// A miss keeps the pick armed; only a valid source color, Escape or invalid binding ends it.
