@@ -2144,31 +2144,42 @@ mod portable {
         why == arboard::Error::ContentNotAvailable.to_string() && !offers(mime)
     }
 
-    /// Check whether the Linux clipboard offers `mime` as text, PNG, or `text/uri-list`.
+    /// Check whether the Linux or BSD clipboard offers `mime` as text, PNG, or `text/uri-list`.
     /// Use the same type query as [`Offered::read`] and account for unanswered X11 queries
-    /// ([`listed_or_unanswered`]). Return false on other systems.
+    /// ([`listed_or_unanswered`]). On the BSDs only the X11 clipboard is asked; a data-control
+    /// clipboard there offers nothing. Return false on other systems.
     fn offers(mime: &'static str) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
         {
             if on_data_control() {
+                #[cfg(target_os = "linux")]
                 return super::data_control::offered().is_some_and(|types| arboard_offers_type(mime, &types));
+                #[cfg(not(target_os = "linux"))]
+                return false;
             }
             let Some(x11) = super::x11::Reader::connect() else { return false };
             listed_or_unanswered(mime, x11.targets_answered(super::loads::LOAD_WAIT), || x11.owned())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd")))]
         {
             let _ = mime;
             false
         }
     }
 
-    /// Check for arboard's file-list type or the matching text or bitmap type.
-    #[cfg(target_os = "linux")]
+    /// Check for arboard's file-list type or the matching text or bitmap type. On the BSDs, where
+    /// the Wayland reader is not built, a bitmap is `image/png` in any letter case, as
+    /// [`wire_type`](super::wayland::wire_type) matches it on Linux.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
     fn arboard_offers_type(mime: &str, types: &[String]) -> bool {
         match mime {
             super::FILE_LIST => types.iter().any(|ty| ty == super::FILE_LIST),
+            #[cfg(target_os = "linux")]
             _ => super::wayland::wire_type(mime, types).is_some(),
+            #[cfg(not(target_os = "linux"))]
+            BITMAP | PNG => types.iter().any(|ty| ty.eq_ignore_ascii_case(PNG)),
+            #[cfg(not(target_os = "linux"))]
+            _ => false,
         }
     }
 
@@ -2177,7 +2188,7 @@ mod portable {
     /// it, the owner refuses to say or its list is too long. An owner that doesn't answer may
     /// offer it, so then this is `owned`, whether the clipboard has an owner at all.
     /// Text targets match the ones arboard requests on X11.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
     fn listed_or_unanswered(mime: &'static str, types: Result<Option<Vec<String>>, super::x11::Unanswered>, owned: impl FnOnce() -> bool) -> bool {
         match types {
             Ok(types) if mime == TEXT => types.is_some_and(|types| {
@@ -3386,8 +3397,8 @@ mod portable {
         }
 
         /// An X11 owner that doesn't answer when asked what it offers may hold a bitmap; one that
-        /// refuses to say, or no owner, offers none.
-        #[cfg(target_os = "linux")]
+        /// refuses to say, or no owner, offers none. On the BSDs as on Linux.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
         #[test]
         fn an_x11_owner_that_doesnt_answer_may_offer_a_bitmap() {
             use super::super::x11::Unanswered;
@@ -3396,7 +3407,9 @@ mod portable {
             assert!(!listed_or_unanswered(BITMAP, Err(Unanswered), || false), "no owner offers nothing");
             assert!(!listed_or_unanswered(BITMAP, Ok(None), || panic!("the owner answered")), "a refusal offers nothing");
             assert!(listed_or_unanswered(BITMAP, Ok(Some(vec![PNG.to_string()])), || panic!("the list answers")));
+            assert!(listed_or_unanswered(BITMAP, Ok(Some(vec!["IMAGE/PNG".to_string()])), || panic!("the list answers")));
             assert!(!listed_or_unanswered(BITMAP, Ok(Some(vec!["UTF8_STRING".to_string()])), || panic!("the list answers")));
+            assert!(listed_or_unanswered(super::super::FILE_LIST, Ok(Some(vec!["text/uri-list".to_string()])), || panic!("the list answers")));
         }
 
         /// The X11 probe accepts legacy text targets that the Wayland reader does not request.
@@ -3744,7 +3757,9 @@ mod portable {
 
 #[cfg(target_os = "linux")]
 mod data_control;
-#[cfg(target_os = "linux")]
+// On the BSDs only Paste's type query ([`x11::Reader`]) is used.
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod x11;
 
 /// The compositor's clipboard through the core data-device protocol (`wl_data_device`), on the
