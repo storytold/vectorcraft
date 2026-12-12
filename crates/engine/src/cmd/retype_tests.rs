@@ -2793,6 +2793,15 @@ fn an_image_selected_alone_is_prepared_for_the_app_as_the_command_takes_it() {
     let prepared = super::RetypeRun::prepare(&s, "type.retype", &json!({})).err().map(|e| e.to_string()).unwrap_or_default();
     let ran = s.execute("type.retype", &json!({})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(prepared.contains("not read") && prepared == ran, "{prepared} / {ran}");
+    // With a valid outline beside the unread image, preparation still succeeds and the worker
+    // leaves that image alone while retaining the outline for matching.
+    let g = outlined(&mut s, json!({"x": 40, "y": 300, "text": "Words", "size": 24}));
+    s.execute("select.set", &json!({"ids": [img, g]})).unwrap();
+    let run = super::RetypeRun::prepare(&s, "type.retype", &json!({})).unwrap().unwrap();
+    run.search().run().unwrap().hand_in(&mut s);
+    let result = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(result["texts"], json!(["Words"]));
+    assert_eq!(result["imagesNotRead"], json!([img]));
 }
 
 #[test]
@@ -3142,7 +3151,7 @@ fn an_image_whose_pixels_are_missing_or_unreadable_stops_the_command_and_changes
         let before = s.doc().unwrap().doc.clone();
         let e = s.execute("type.retype", &json!({})).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(!e.is_empty(), "broken data {broken}: an error");
-        assert!(broken || e.contains("missing"), "{e}");
+        assert!(e.contains(if broken { "could not decode image" } else { "missing" }), "{e}");
         assert_eq!(s.doc().unwrap().doc, before, "broken data {broken}");
         assert_eq!(s.doc().unwrap().selection.objects.to_vec(), vec![NodeId(img)]);
     }
@@ -3271,7 +3280,7 @@ fn an_image_past_the_part_limit_keeps_whole_rows() {
     let boxes = |ps: &[kurbo::BezPath]| ps.iter().map(kurbo::Shape::bounding_box).collect::<Vec<_>>();
     let all = boxes(&parts);
     // Room for four: row one whole, the i's dot included, and nothing of row two.
-    let (kept, cut) = super::image::kept_parts(parts.clone(), 4);
+    let (kept, cut) = super::image::kept_parts(parts.clone(), 4).unwrap();
     assert!(cut);
     let mut want = vec![all[4], all[0], all[1]];
     let mut got = boxes(&kept);
@@ -3280,9 +3289,9 @@ fn an_image_past_the_part_limit_keeps_whole_rows() {
     }
     assert_eq!(got, want);
     // Room for two: not even row one fits.
-    assert_eq!(super::image::kept_parts(parts.clone(), 2), (vec![], true));
+    assert_eq!(super::image::kept_parts(parts.clone(), 2).unwrap(), (vec![], true));
     // Room for all.
-    assert!(!super::image::kept_parts(parts.clone(), 5).1);
+    assert!(!super::image::kept_parts(parts.clone(), 5).unwrap().1);
 }
 
 #[test]
@@ -3349,7 +3358,8 @@ fn images_past_the_piece_limit_are_validated_before_any_replacement() {
         if data.as_ref().is_some_and(Vec::is_empty) {
             assert_eq!(result.unwrap()["truncated"], json!(true));
         } else {
-            assert!(result.is_err());
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(if data.is_some() { "could not decode image" } else { "missing" }), "{error}");
             assert_eq!(s.doc().unwrap().doc, before);
         }
     }
@@ -3433,11 +3443,11 @@ fn image_part_cutoff_keeps_punctuation_pairs_whole() {
     let parts = vec![earlier.clone(), letter.clone(), upper.clone(), lower.clone()];
     assert_eq!(super::image::grouped(vec![letter, upper, lower]).len(), 2, "the dots are one letter");
     for max in [1, 2, 3] {
-        let (kept, cut) = super::image::kept_parts(parts.clone(), max);
+        let (kept, cut) = super::image::kept_parts(parts.clone(), max).unwrap();
         assert!(cut);
         assert_eq!(kept, vec![earlier.clone()], "the boundary row must be omitted whole");
     }
-    assert_eq!(super::image::kept_parts(parts.clone(), parts.len()), (parts, false));
+    assert_eq!(super::image::kept_parts(parts.clone(), parts.len()).unwrap(), (parts, false));
 }
 
 fn image_ancestor_checks(changes: &[&str]) {
@@ -3547,4 +3557,141 @@ fn selected_image_children_in_clipped_ancestors_are_not_read() {
 #[test]
 fn selected_image_children_in_masked_or_effected_ancestors_are_not_read() {
     image_ancestor_checks(&["group_mask", "group_effect"]);
+}
+
+#[test]
+fn image_cutoff_ignores_a_distant_tall_part_and_preserves_complete_rows() {
+    use kurbo::{Rect, Shape};
+    let rows: Vec<kurbo::BezPath> = (0..65)
+        .flat_map(|row| {
+            (0..64).map(move |col| Rect::new(col as f64 * 30.0, row as f64 * 40.0, col as f64 * 30.0 + 10.0, row as f64 * 40.0 + 20.0).to_path(0.1))
+        })
+        .collect();
+    for extra in [None, Some(Rect::new(10000.0, 0.0, 10010.0, 100.0)), Some(Rect::new(0.0, -500.0, 10.0, -400.0))] {
+        let mut parts = rows.clone();
+        if let Some(b) = extra {
+            parts.push(b.to_path(0.1));
+        }
+        let (kept, cut) = super::image::kept_parts(parts, 4096).unwrap();
+        assert!(cut);
+        assert!(kept.len() <= 4096 && kept.len() >= 63 * 64, "retained {} parts", kept.len());
+        for row in 0..65 {
+            let count = kept
+                .iter()
+                .filter(|p| {
+                    let b = p.bounding_box();
+                    b.height() == 20.0 && b.y0 == row as f64 * 40.0
+                })
+                .count();
+            assert!(count == 0 || count == 64, "row {row} retained {count} parts");
+        }
+    }
+}
+
+#[test]
+fn an_image_with_no_retained_letters_reports_a_limit_only_when_truncated() {
+    for busy in [false, true] {
+        let mut s = session();
+        // More than 4,096 separate ink parts in one row: none of that row fits.
+        let png = vectorcraft_trace::Raster::from_fn(4097 * 6, 8, |x, y| {
+            if busy && x % 6 < 3 && (2..6).contains(&y) { [0, 0, 0, 255] } else { [255, 255, 255, 255] }
+        })
+        .encode_png();
+        placed_image(&mut s, &png);
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("type.retype", &json!({"installed": false})).unwrap_err().to_string();
+        assert!(e.contains("(0 checked)"), "{e}");
+        assert_eq!(e.contains("processing limit reached"), busy, "{e}");
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn image_cutoff_truncates_dense_pages_with_short_marks() {
+    use kurbo::{Rect, Shape};
+    let parts = (0..100)
+        .flat_map(|row| {
+            (0..64).flat_map(move |col| {
+                let (x, y) = (col as f64 * 30.0, row as f64 * 50.0);
+                [Rect::new(x, y, x + 10.0, y + 20.0).to_path(0.1), Rect::new(x + 15.0, y + 15.0, x + 18.0, y + 18.0).to_path(0.1)]
+            })
+        })
+        .collect();
+    let (kept, cut) = super::image::kept_parts(parts, 4096).unwrap();
+    assert!(cut && !kept.is_empty());
+    assert!(kept.len() <= 4096);
+    for row in 0..100 {
+        let count = kept.iter().filter(|p| (p.bounding_box().y0 / 50.0).floor() == row as f64).count();
+        assert!(count == 0 || count == 128, "row {row} retained {count} parts");
+    }
+}
+
+#[test]
+fn image_cutoff_can_be_cancelled_after_neighbor_work_starts() {
+    use kurbo::{Rect, Shape};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    let parts =
+        (0..100).map(|col| Rect::new(col as f64 * 20.0, 0.0, col as f64 * 20.0 + 5.0, if col % 2 == 0 { 5.0 } else { 20.0 }).to_path(0.1)).collect();
+    let token = CancelToken::new();
+    let seen = Rc::new(Cell::new(false));
+    let sink: cancel::ProgressSink = {
+        let token = token.clone();
+        let seen = seen.clone();
+        Rc::new(move |done, _, _| {
+            if done > 0 {
+                seen.set(true);
+                token.cancel();
+            }
+        })
+    };
+    let result = cancel::scope(&token, Some(sink), || super::image::kept_parts(parts, 50));
+    assert!(seen.get(), "cancellation was requested after the first part");
+    assert!(matches!(result, Err(crate::EngineError::Cancelled)), "{result:?}");
+}
+
+#[test]
+fn image_cutoff_spatial_neighbors_match_exhaustive_search() {
+    use super::image::{Neighbor, PartNeighbors, letter_beside};
+    use kurbo::Rect;
+    let mut boxes: Vec<_> = (0..120)
+        .map(|i| {
+            let x = (i % 12) as f64 * 31.0 - 150.0;
+            let y = (i / 12) as f64 * 39.0 - 200.0;
+            Rect::new(x, y, x + 4.0 + (i % 7) as f64, y + 3.0 + (i % 5) as f64 * 9.0)
+        })
+        .collect();
+    // Equal heights exercise the exhaustive rule's input-order tie break. Wide boxes
+    // cross tree regions without enumerating a coordinate range.
+    boxes.extend([Rect::new(-90.0, -10.0, -80.0, 40.0), Rect::new(80.0, -10.0, 90.0, 40.0), Rect::new(-1e12, 70.0, 1e12, 80.0)]);
+    let index = PartNeighbors::new(&boxes).unwrap();
+    for small in boxes.iter().copied().chain([Rect::new(-1.0, 0.0, 1.0, 5.0), Rect::new(-1e15, 15.0, 1e15, 16.0)]) {
+        assert_eq!(index.neighbor(small), Neighbor::Exact(letter_beside(small, &boxes)), "{small:?}");
+    }
+    let invalid = [Rect::ZERO, Rect::new(0.0, 0.0, f64::INFINITY, 10.0), Rect::new(f64::NAN, 0.0, 1.0, 20.0)];
+    let index = PartNeighbors::new(&invalid).unwrap();
+    for small in invalid {
+        assert_eq!(index.neighbor(small), Neighbor::Exact(None));
+    }
+}
+
+#[test]
+fn image_cutoff_spatial_fallback_keeps_punctuation_pairs_whole() {
+    use super::image::{Neighbor, PartNeighbors};
+    use kurbo::{Rect, Shape};
+    let letter = Rect::new(0.0, 0.0, 10.0, 25.0);
+    let upper = Rect::new(15.0, 16.0, 20.0, 21.0);
+    let lower = Rect::new(15.0, 40.0, 20.0, 45.0);
+    assert_eq!(super::image::grouped(vec![letter.to_path(0.1), upper.to_path(0.1), lower.to_path(0.1)]).len(), 2);
+    // Many overlapping candidates defeat pruning. Their boxes can be arbitrarily wide.
+    let mut boxes: Vec<_> = (0..5000).map(|i| Rect::new(-1e12 - i as f64, 0.0, 1e12, 25.0)).collect();
+    boxes.extend([letter, upper, lower]);
+    assert!(matches!(PartNeighbors::new(&boxes).unwrap().neighbor(upper), Neighbor::Conservative(h) if h >= letter.height()));
+    let earlier = Rect::new(0.0, -100.0, 10.0, -75.0).to_path(0.1);
+    let mut parts = vec![earlier.clone()];
+    parts.extend(boxes.iter().map(|b| b.to_path(0.1)));
+    let (kept, cut) = super::image::kept_parts(parts, 5003).unwrap();
+    assert!(cut);
+    assert_eq!(kept, vec![earlier], "the punctuation row must be omitted whole");
 }

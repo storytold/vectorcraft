@@ -2260,8 +2260,9 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
         (blocks(lines, follows, system_layout, &mut budget), unmatched, letters_unmatched.len(), not_read, truncated, installed)
     };
     if lines.is_empty() {
+        let limit = if truncated { "; processing limit reached, some shapes or image parts were omitted" } else { "" };
         return Err(EngineError::Other(format!(
-            "Retype: no selected shape matches a glyph of an available font ({} checked)",
+            "Retype: no selected shape matches a glyph of an available font ({} checked){limit}",
             unmatched.len() + letters_unmatched
         )));
     }

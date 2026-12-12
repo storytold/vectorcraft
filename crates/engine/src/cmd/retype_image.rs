@@ -32,6 +32,9 @@ const MAX_ANCHORS: usize = 500_000;
 /// each); the rows past them are left out ([`kept_parts`]).
 const MAX_PARTS: usize = 4096;
 
+/// A lookup visits at most this many tree nodes, each holding at most eight boxes.
+const MAX_NEIGHBOR_NODES: usize = 256;
+
 /// Command `c`'s `threshold` param: a whole number from 0 to 255 (`128.0` is one too).
 pub(super) fn threshold_param(c: &str, p: &Value) -> Result<u8> {
     match p.get("threshold") {
@@ -90,7 +93,7 @@ pub(super) fn letters(
         other => EngineError::Other(other.to_string()),
     })?;
     vectorcraft_doc::cancel::check()?;
-    let (parts, cut) = kept_parts(res.paths.iter().filter(|tp| tp.stroke.is_none()).map(|tp| tp.path.to_bezpath()).collect(), MAX_PARTS);
+    let (parts, cut) = kept_parts(res.paths.iter().filter(|tp| tp.stroke.is_none()).map(|tp| tp.path.to_bezpath()).collect(), MAX_PARTS)?;
     *truncated |= cut;
     // Pixel space of the decoded raster → the image's pixel space → the document.
     let sx = f64::from(img.width.max(1)) / f64::from(raster.width.max(1));
@@ -185,7 +188,7 @@ fn on_baseline(small: Rect, boxes: &[Rect]) -> bool {
 /// The tallest part beside part `small` (clear of it across, at most two of its own heights away,
 /// level with it in part) when it is more than twice as tall: `small` is then a mark among
 /// letters, not a letter.
-fn letter_beside(small: Rect, boxes: &[Rect]) -> Option<Rect> {
+pub(super) fn letter_beside(small: Rect, boxes: &[Rect]) -> Option<Rect> {
     boxes
         .iter()
         .filter(|o| {
@@ -255,28 +258,152 @@ fn join_of(i: usize, boxes: &[Rect], letters: &[Option<Rect>]) -> Option<usize> 
     stack.or_else(|| nearest(&|o| if low { None } else { paired(b, o, letter?) })).or_else(|| nearest(&|o| side_by_side(b, o, quote_letter?)))
 }
 
+/// A balanced spatial tree avoids enumerating empty cells or inserting very wide boxes into
+/// many cells. Each subtree records its bounds and tallest box for conservative pruning.
+pub(super) struct PartNeighbors {
+    bounds: Rect,
+    tallest: f64,
+    children: Option<Box<[PartNeighbors; 2]>>,
+    boxes: Vec<(usize, Rect)>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Neighbor {
+    Exact(Option<Rect>),
+    Conservative(f64),
+}
+
+fn usable_box(b: Rect) -> bool {
+    [b.x0, b.y0, b.x1, b.y1, b.width(), b.height()].iter().all(|v| v.is_finite()) && b.width() > 0.0 && b.height() > 0.0
+}
+
+impl PartNeighbors {
+    pub(super) fn new(boxes: &[Rect]) -> Result<Self> {
+        let mut valid = Vec::new();
+        for (i, &b) in boxes.iter().enumerate() {
+            if i % 256 == 0 {
+                vectorcraft_doc::cancel::check()?;
+            }
+            if usable_box(b) {
+                valid.push((i, b));
+            }
+        }
+        Self::build(&mut valid)
+    }
+
+    fn build(boxes: &mut [(usize, Rect)]) -> Result<Self> {
+        if boxes.len() >= 256 {
+            vectorcraft_doc::cancel::check()?;
+        }
+        let mut bounds = boxes.first().map_or(Rect::ZERO, |(_, b)| *b);
+        let mut tallest: f64 = 0.0;
+        for (i, (_, b)) in boxes.iter().enumerate() {
+            if i % 256 == 0 {
+                vectorcraft_doc::cancel::check()?;
+            }
+            bounds = bounds.union(*b);
+            tallest = tallest.max(b.height());
+        }
+        if boxes.len() <= 8 {
+            return Ok(Self { bounds, tallest, children: None, boxes: boxes.to_vec() });
+        }
+        let across = bounds.width() > bounds.height();
+        let center = |b: Rect| if across { b.x0 * 0.5 + b.x1 * 0.5 } else { b.y0 * 0.5 + b.y1 * 0.5 };
+        let mid = boxes.len() / 2;
+        boxes.select_nth_unstable_by(mid, |a, b| center(a.1).total_cmp(&center(b.1)));
+        let (left, right) = boxes.split_at_mut(mid);
+        Ok(Self { bounds, tallest, children: Some(Box::new([Self::build(left)?, Self::build(right)?])), boxes: vec![] })
+    }
+
+    fn could_neighbor(&self, small: Rect) -> bool {
+        self.tallest > 2.0 * small.height()
+            && self.bounds.y0 < small.y1
+            && small.y0 < self.bounds.y1
+            && (self.bounds.x0 - small.x1).max(small.x0 - self.bounds.x1) <= 2.0 * self.tallest
+    }
+
+    pub(super) fn neighbor(&self, small: Rect) -> Neighbor {
+        if !usable_box(small) || !self.could_neighbor(small) {
+            return Neighbor::Exact(None);
+        }
+        let mut pending = vec![self];
+        let mut best: Option<(usize, Rect)> = None;
+        let mut visited = 0;
+        while let Some(node) = pending.pop() {
+            if visited == MAX_NEIGHBOR_NODES {
+                // Every possible unexamined neighbor is in this frontier. Its tallest box
+                // bounds the reach even if that box itself is not an accepted neighbor.
+                let height = pending.iter().map(|n| n.tallest).chain([node.tallest, best.map_or(0.0, |(_, b)| b.height())]).fold(0.0, f64::max);
+                return Neighbor::Conservative(height);
+            }
+            visited += 1;
+            if best.is_some_and(|(_, b)| b.height() > node.tallest) {
+                continue;
+            }
+            if let Some(children) = &node.children {
+                let [a, b] = children.as_ref();
+                // Visit taller subtrees first, but keep ties for the exhaustive rule's
+                // last-in-input tie break.
+                let (first, second) = if a.tallest > b.tallest { (a, b) } else { (b, a) };
+                for child in [second, first] {
+                    if child.could_neighbor(small) {
+                        pending.push(child);
+                    }
+                }
+            } else {
+                for &(i, b) in &node.boxes {
+                    if letter_beside(small, &[b]).is_some() && best.is_none_or(|(j, o)| b.height().total_cmp(&o.height()).then(i.cmp(&j)).is_gt()) {
+                        best = Some((i, b));
+                    }
+                }
+            }
+        }
+        Neighbor::Exact(best.map(|(_, b)| b))
+    }
+}
+
 /// `parts`, or when there are more than `max`, the parts of the rows from the top that fit in
 /// `max`: rows of parts that reach each other (with the room a part's dot or accent takes above
 /// or below it) are kept or left out whole, so no letter is read in part. `true` when parts were
 /// left out.
-pub(super) fn kept_parts(parts: Vec<BezPath>, max: usize) -> (Vec<BezPath>, bool) {
+pub(super) fn kept_parts(parts: Vec<BezPath>, max: usize) -> Result<(Vec<BezPath>, bool)> {
+    vectorcraft_doc::cancel::check()?;
     if parts.len() <= max {
-        return (parts, false);
+        return Ok((parts, false));
     }
-    let tallest = parts.iter().map(|p| p.bounding_box().height()).fold(0.0, f64::max);
-    // A paired mark can reach 1.2 times its neighboring letter's height from its top.
-    // Use the tallest possible neighbor as a conservative bound before quadratic grouping:
-    // the cutoff may drop extra parts, but cannot separate an accepted punctuation pair.
-    let reach = |b: &Rect| {
-        let end = if b.height() * 2.0 < tallest { (b.y0 + 1.2 * tallest).max(b.y1 + 0.35 * b.height()) } else { b.y1 + 0.35 * b.height() };
-        (b.y0 - 0.35 * b.height(), end)
-    };
-    let mut boxed: Vec<(Rect, BezPath)> = parts.into_iter().map(|p| (p.bounding_box(), p)).collect();
-    boxed.sort_by(|a, b| reach(&a.0).0.total_cmp(&reach(&b.0).0));
+    let mut boxes = Vec::with_capacity(parts.len());
+    for (i, p) in parts.iter().enumerate() {
+        if i % 256 == 0 {
+            vectorcraft_doc::cancel::check()?;
+        }
+        boxes.push(p.bounding_box());
+    }
+    let neighbors = PartNeighbors::new(&boxes)?;
+    let mut boxed = Vec::with_capacity(parts.len());
+    for (i, (p, b)) in parts.into_iter().zip(boxes).enumerate() {
+        if i % 64 == 0 {
+            vectorcraft_doc::cancel::progress(i as u64, boxed.capacity() as u64, "Limiting image parts");
+            vectorcraft_doc::cancel::check()?;
+        }
+        let reach = if usable_box(b) {
+            let height = match neighbors.neighbor(b) {
+                Neighbor::Exact(o) => o.map_or(0.0, |o| o.height()),
+                Neighbor::Conservative(height) => height,
+            };
+            (b.y0 - 0.35 * b.height(), (b.y0 + 1.2 * height).max(b.y1 + 0.35 * b.height()))
+        } else {
+            // Invalid geometry cannot supply context or safely define a row boundary.
+            (f64::NEG_INFINITY, f64::INFINITY)
+        };
+        boxed.push((reach, p));
+    }
+    boxed.sort_by(|a, b| a.0.0.total_cmp(&b.0.0));
     // How many parts the whole rows so far hold, and the bottom of the row being read.
     let (mut keep, mut bottom) = (0, f64::NEG_INFINITY);
-    for (i, (b, _)) in boxed.iter().enumerate() {
-        let (top, end) = reach(b);
+    for (i, &((top, end), _)) in boxed.iter().enumerate() {
+        if i % 256 == 0 {
+            vectorcraft_doc::cancel::check()?;
+        }
         if top > bottom {
             // A new row starts: the rows before it are whole.
             if i > max {
@@ -287,7 +414,7 @@ pub(super) fn kept_parts(parts: Vec<BezPath>, max: usize) -> (Vec<BezPath>, bool
         bottom = bottom.max(end);
     }
     boxed.truncate(keep);
-    (boxed.into_iter().map(|(_, p)| p).collect(), true)
+    Ok((boxed.into_iter().map(|(_, p)| p).collect(), true))
 }
 
 /// `letters` without the specks: letters whose box is less than 0.3 of the median height both

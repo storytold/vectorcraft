@@ -691,10 +691,20 @@ impl RetypeRun {
         }
         // Images are traced on the search thread, including when installed-font search is off.
         // Only outlines participate in the broad installed-font search.
-        let pieces = if fonts.is_some() { super::retype_pieces(&st.doc, &roots, None)?.0 } else { super::selected_pieces(s)?.0 };
-        // Retype compares the shapes that may become type, split as it splits them; the list
-        // compares every shape whole.
-        let shapes = if fonts.is_some() { outline_shapes(&pieces) } else { pieces.into_iter().map(|pc| Shape::whole(pc.path)).collect() };
+        let shapes = if images.is_some() {
+            // A readable image establishes a valid selection without copying any outlines.
+            // Otherwise preserve the command's selection error before starting the worker.
+            if !roots.iter().any(|id| {
+                st.doc.node(*id).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)) && super::image_readable(&st.doc, n))
+            }) {
+                super::retype_pieces(&st.doc, &roots, None)?;
+            }
+            vec![]
+        } else if fonts.is_some() {
+            outline_shapes(&super::retype_pieces(&st.doc, &roots, None)?.0)
+        } else {
+            super::selected_pieces(s)?.0.into_iter().map(|pc| Shape::whole(pc.path)).collect()
+        };
         if images.is_none() && !shapes.iter().any(|s| starts(&s.sought(), tolerance)) {
             return Ok(None);
         }

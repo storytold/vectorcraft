@@ -875,6 +875,7 @@ fn image_tracing_limits_the_outlines_searched_in_installed_fonts() {
         .unwrap();
         s.execute("select.all", &json!({})).unwrap();
         let mut run = super::RetypeRun::prepare(&s, "type.retype", &json!({})).unwrap().unwrap();
+        assert!(run.search.shapes.is_empty(), "outline splitting belongs to the tracing worker");
         // Only the disposable installed family is available for outline comparisons.
         Arc::get_mut(&mut run.search).unwrap().faces = super::Faces::Given(vec![]);
         let found = run.run_in(&db).unwrap();

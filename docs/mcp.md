@@ -16033,7 +16033,11 @@ with its own opacity mask or effects, and an image in a clipped or masked group 
 effects are not read: `imagesNotRead` lists them, and when nothing else is selected the command stops with an error
 that says so. At most 4,096 ink parts of one image are grouped;
 past that, whole rows from the bottom are left out and `truncated` is set. The row cutoff includes the space a
-punctuation pair can span; it can leave out extra rows to keep both parts together.
+punctuation pair can span, using a nearby taller letter as context; it can leave out extra rows to keep both parts together.
+A spatial index bounds each context lookup. When a lookup reaches its fixed work limit, a conservative reach
+from the remaining candidate regions may leave out extra rows while keeping punctuation pairs whole.
+Passing the ink-part limit truncates the image rather than failing. The cutoff search honors Cancel.
+If no text becomes type, the error reports when a processing limit omitted shapes or image parts.
 Image letters also share the command's 2,048-piece limit with selected outlines;
 that limit can stop within a row, even below 4,096 ink parts. Readable images past that limit are skipped, but missing
 or unreadable image data still stops the command without changes. In the desktop app, image tracing runs in the
