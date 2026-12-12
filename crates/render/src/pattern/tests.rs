@@ -724,6 +724,48 @@ fn swatch_thumbnail_renders() {
     assert!(render_pattern_swatch(&d, "Nope", 20).is_none());
 }
 
+/// Each swatch and tile ink pass starts with its own symbol allowance, while instances past
+/// that allowance stay absent on both planes. Reuse the persistent renderer across layouts.
+#[test]
+fn pattern_swatches_give_each_pass_a_fresh_symbol_budget() {
+    // Reset the injected starting count even if an assertion fails.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::renderer::SYMBOL_START.set(0);
+        }
+    }
+    let _reset = Reset;
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        let mut d = Document::new_with_mode(40.0, 40.0, mode);
+        let art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(0.2, 0.3, 0.1, 0.8)), Paint::None, 0.0),
+        );
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Ink".into(), art: Arc::new(art) });
+        // Keep the instances' fallback bounds inside the tile, so neighboring tiles spend no allowance.
+        let instances = [12.0, 24.0]
+            .map(|x| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Ink".into(), xf: Affine::translate((x, 12.0)) })));
+        let mut def = PatternDef::new("Symbols", instances.into());
+        def.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+        d.patterns.push(def);
+        crate::renderer::SYMBOL_START.set(0);
+        let full = render_pattern_swatch(&d, "Symbols", 40).unwrap();
+        assert!(full.pixel(16, 16)[3] > 0 && full.pixel(28, 16)[3] > 0, "both instances fit normally");
+        crate::renderer::SYMBOL_START.set(vectorcraft_doc::MAX_SYMBOL_NODES - 1);
+        for _ in 0..2 {
+            with_tile_renderer(|r| r.symbol_nodes = vectorcraft_doc::MAX_SYMBOL_NODES).unwrap();
+            let limited = render_pattern_swatch(&d, "Symbols", 40).unwrap();
+            assert_eq!(limited.pixel(16, 16), full.pixel(16, 16), "the fitting instance has every ink plane in {mode:?}");
+            assert_eq!(limited.pixel(28, 16), [0; 4], "the next instance exceeds the allowance on both planes");
+            let words = render_pattern_swatch_words(&d, "Symbols", 40).unwrap();
+            assert_eq!(bytemuck::cast_slice::<u32, u8>(&words.pixels), limited.pixels, "word swatches get a fresh allowance too");
+        }
+        assert!(render_pattern_swatch(&d, "Missing", 20).is_none());
+    }
+}
+
 /// A pattern swatch in a CMYK document shows a Gray and an RGB color as the page draws them
 /// through ink planes, in bytes and in words, and leaves the tile's empty part clear; in an RGB
 /// document the Gray swatch keeps its screen color.

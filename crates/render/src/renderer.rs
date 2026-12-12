@@ -375,7 +375,7 @@ impl Renderer {
     }
 
     /// Start a frame: cache entries used from now on are marked with its stamp.
-    fn begin_frame(&mut self) {
+    pub(crate) fn begin_frame(&mut self) {
         self.stamp += 1;
         self.measuring = false;
         self.inline_depth = 0;

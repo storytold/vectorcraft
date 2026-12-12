@@ -286,7 +286,8 @@ fn rasterize_as<T>(
     r.check_plugins(doc);
     r.check_symbols(doc);
     let symbols = doc.symbol_boxes().quick();
-    r.stamp += 1;
+    // Each tile pass gets a fresh work allowance, including both planes of a swatch.
+    r.begin_frame();
     let px_rect = Rect::new(0.0, 0.0, w as f64, h as f64);
     // A tile drawn for a proof that preserves the colors' numbers shows its images through that
     // proof too.
