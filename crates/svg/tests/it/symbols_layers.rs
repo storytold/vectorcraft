@@ -349,6 +349,40 @@ fn scaled_area_type_with_a_type_path_stroke_gets_its_own_art() {
     assert_eq!((svg.matches("<symbol ").count(), svg.matches("<use ").count()), (1, 1), "{svg}");
 }
 
+/// Visible stack and fill-row effects on a filled type path allow translated symbol reuse, but
+/// scaled and rotated instances get their own art. Hidden effects allow all three to reuse it.
+#[test]
+fn transformed_area_type_with_type_path_effects_gets_its_own_art() {
+    use vectorcraft_doc::{CharStyle, Effect, TextKind, TextObject};
+    for id in ["stylize.dropShadow", "blur.gaussian"] {
+        for row in [false, true] {
+            for visible in [false, true] {
+                let mut d = Document::new(200.0, 120.0);
+                let mut t = TextObject::point(craft_geom::Point::ZERO, "Hi", CharStyle::default());
+                t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 30.0)) };
+                let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+                let fx = Effect { id: id.into(), params: serde_json::json!({"x": 5, "y": 10, "blur": 3, "radius": 3}), visible };
+                if row {
+                    ap.items[0].effects_mut().push(fx);
+                } else {
+                    ap.effects.push(fx);
+                }
+                t.type_path_paint = Some(Box::new(ap));
+                let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+                assert!(art.appearance.items.is_empty() && art.appearance.effects.is_empty());
+                d.symbols.push(Symbol { dynamic: false, name: "Filtered Type".into(), art: Arc::new(art) });
+                instance(&mut d, "Filtered Type", Affine::translate((20.0, 20.0)));
+                instance(&mut d, "Filtered Type", Affine::translate((100.0, 20.0)) * Affine::scale(1.5));
+                instance(&mut d, "Filtered Type", Affine::translate((100.0, 70.0)) * Affine::rotate(0.5));
+                let svg = export(&d, &ExportOptions::default());
+                let want = if visible { 1 } else { 3 };
+                assert_eq!(svg.matches("<use ").count(), want, "{id}, row {row}, visible {visible}:\n{svg}");
+                assert_eq!(svg.contains("<filter "), visible, "{id}, row {row}, visible {visible}:\n{svg}");
+            }
+        }
+    }
+}
+
 /// An instance half stained red whose Transform effect moves it 60 pt right is written in its
 /// stained colors where the canvas draws it, on its own and inside a group.
 #[test]

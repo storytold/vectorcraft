@@ -308,6 +308,30 @@ fn bad_type_path_requests_are_refused() {
     assert!(text(&s, id).type_path_paint.is_none());
 }
 
+/// Null target keys do not bypass the refusal to edit a selected type object's appearance stack.
+#[test]
+fn type_path_stack_commands_refuse_null_object_targets() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let n = undo_len(&s);
+    for command in ["appearance.addFill", "appearance.addStroke", "appearance.clear"] {
+        for params in [json!({"ids": null}), json!({"id": null})] {
+            let err = s.execute(command, &params).unwrap_err().to_string();
+            assert!(err.contains("selected type paths"), "{command} {params}: {err}");
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(s.doc().unwrap().selection, selection);
+            assert_eq!(undo_len(&s), n);
+        }
+    }
+    s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
+    assert!(!s.doc().unwrap().doc.node(id).unwrap().appearance.items.is_empty(), "explicit ids still edit the type object");
+    assert_eq!(type_path(&s, id).fill_paint(), solid("#ff0000"));
+}
+
 /// Type path appearance, recoloring, stroke options, and weight steps reject invalid targeting parameters before
 /// changing the document, selection, or undo history.
 #[test]
@@ -442,6 +466,29 @@ fn group_selection_shift_click_keeps_type_path_paint_targets() {
     assert!(s.doc().unwrap().selection.is_type_paths());
 }
 
+/// Removing a selected type path through `select.toggle` keeps paint edits on the remaining
+/// type path and leaves both objects' character styles unchanged.
+#[test]
+fn toggling_off_a_type_path_preserves_the_remaining_type_path_selection() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    let runs = [text(&s, a).runs, text(&s, b).runs];
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("select.toggle", &json!({"ids": [a.0]})).unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!(selection.objects, vec![b]);
+    assert!(selection.is_type_paths());
+    assert!(!selection.type_paths.contains(&a));
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!(type_path(&s, b).fill_paint(), solid("#ff0000"));
+    assert!(text(&s, a).type_path_paint.is_none());
+    assert_eq!([text(&s, a).runs, text(&s, b).runs], runs);
+    s.execute("select.toggle", &json!({"id": b.0})).unwrap();
+    assert!(s.doc().unwrap().selection.is_empty());
+    assert!(!s.doc().unwrap().selection.is_type_paths());
+}
+
 #[test]
 fn shift_adds_a_type_path_and_toggle_takes_it_away() {
     let mut s = session();
@@ -499,8 +546,8 @@ fn the_type_path_draws_behind_the_characters_on_the_canvas_and_in_svg_pdf_and_ep
     let board = doc.artboards[0].rect;
     let opts = vectorcraft_eps::EpsOptions { region: board, origin: Point::new(board.x0, board.y1), ..Default::default() };
     let eps = vectorcraft_eps::export(&doc, &opts, None, None).unwrap();
-    let (r, _) = red_and_dark(&vectorcraft_eps::import(&eps.bytes).unwrap().document);
-    assert!(r.abs_diff(red) * 20 < red, "EPS: {r} red against the canvas's {red}");
+    let (r, d) = red_and_dark(&vectorcraft_eps::import(&eps.bytes).unwrap().document);
+    assert!(r.abs_diff(red) * 20 < red && d > 0, "EPS: {r} red, {d} dark against the canvas's {red}, {dark}");
 }
 
 #[test]
@@ -671,6 +718,40 @@ fn create_outlines_keeps_a_painted_type_path_behind_the_characters() {
     }
 }
 
+/// Mixed stroke values follow the active lower row, and fall back to the top row when another
+/// selected type path lacks a stroke at that index.
+#[test]
+fn type_path_mixed_strokes_follow_the_active_row() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 2})).unwrap();
+    s.edit("Prepare lower stroke rows", |d, _| {
+        for id in [a, b] {
+            let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not text") };
+            let ap = t.type_path_paint.as_deref_mut().unwrap();
+            ap.items.push(ap.items[1].clone());
+        }
+        let NodeKind::Text(t) = &mut d.node_mut(b).unwrap().kind else { panic!("not text") };
+        t.type_path_paint.as_deref_mut().unwrap().stroke_at_mut(Some(1)).unwrap().width = 6.0;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!s.stroke_mixed().weight, "the top strokes match");
+    s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+    assert!(s.stroke_mixed().weight, "the active lower strokes differ");
+    assert_eq!(s.shown_stroke().unwrap(), type_path(&s, a).stroke_at(Some(1)).unwrap().clone());
+    s.edit("Move the second lower stroke", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(b).unwrap().kind else { panic!("not text") };
+        t.type_path_paint.as_deref_mut().unwrap().items.swap(0, 1);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!s.stroke_mixed().weight, "an incompatible active row falls back to the matching top strokes");
+}
+
 #[test]
 fn stroke_inspection_reads_selected_type_paths() {
     let mut s = session();
@@ -776,8 +857,8 @@ fn transparency_edits_the_type_path_row_and_preserves_the_type() {
     assert_eq!(type_path(&s, id), before);
 }
 
-/// Invalid blend values and item-only transparency requests leave the entire document,
-/// selection, and undo history unchanged, even when an invalid blend accompanies valid opacity.
+/// Invalid blend values and transparency requests without non-null opacity or blend leave the
+/// document, selection, and undo history unchanged, even with valid opacity beside an invalid blend.
 #[test]
 fn type_path_transparency_refuses_invalid_blends_and_missing_values() {
     let mut s = session();
@@ -791,6 +872,9 @@ fn type_path_transparency_refuses_invalid_blends_and_missing_values() {
         (json!({"item": 0, "opacity": 40, "blend": "bogus"}), "unknown blend mode"),
         (json!({"item": 0, "opacity": 40, "blend": 42}), "unknown blend mode"),
         (json!({"item": 0}), "give opacity or blend"),
+        (json!({"item": 0, "opacity": null}), "give opacity or blend"),
+        (json!({"item": 0, "blend": null}), "give opacity or blend"),
+        (json!({"item": 0, "opacity": null, "blend": null}), "give opacity or blend"),
     ] {
         let err = s.execute("transparency.set", &params).unwrap_err().to_string();
         assert!(err.contains(message), "{params}: {err}");
@@ -800,8 +884,8 @@ fn type_path_transparency_refuses_invalid_blends_and_missing_values() {
     }
 }
 
-/// Omitted transparency properties stay omitted when forwarding a selected type path row edit;
-/// opacity-only and blend-only requests preserve the other property.
+/// Omitted and null transparency properties stay omitted when forwarding a selected type path
+/// row edit; opacity-only and blend-only requests preserve the other property.
 #[test]
 fn type_path_transparency_preserves_omitted_properties() {
     let mut s = session();
@@ -817,6 +901,11 @@ fn type_path_transparency_preserves_omitted_properties() {
     let after = type_path(&s, id);
     assert_eq!(after.fill().unwrap().opacity, before.fill().unwrap().opacity);
     assert_eq!(after.fill().unwrap().blend, vectorcraft_color::BlendMode::Screen);
+    s.execute("transparency.set", &json!({"item": 0, "opacity": null, "blend": "Multiply"})).unwrap();
+    assert_eq!(type_path(&s, id), before);
+    s.execute("transparency.set", &json!({"item": 0, "opacity": 60, "blend": null})).unwrap();
+    assert!(type_path(&s, id).fill().unwrap().opacity > before.fill().unwrap().opacity);
+    assert_eq!(type_path(&s, id).fill().unwrap().blend, before.fill().unwrap().blend);
 }
 
 /// Type path row edits refuse object transparency and object-only keys without changing paint or

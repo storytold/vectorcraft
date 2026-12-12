@@ -417,8 +417,15 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Stroke the path just painted (a gradient-filled one, `1 BB` or `2 BB`) with the stroke's state.
-    pub(super) fn stroke_last(&mut self) {
+    /// Stroke the path just painted (`1 BB` or `2 BB`) with the current stroke state, routing it
+    /// to the text path's own appearance while inside `Tp` and `TP`. Close its last subpath first
+    /// when `close_path` is true (`2 BB`), merging coincident endpoints through the path conversion;
+    /// preserve its closure for `1 BB`.
+    pub(super) fn stroke_last(&mut self, close_path: bool) {
+        if self.in_text_path() {
+            self.stroke_text_path(close_path);
+            return;
+        }
         let gs = self.gs.clone();
         if !self.after_object {
             return;
@@ -429,6 +436,20 @@ impl<'a> Reader<'a> {
         }
         let st = self.stroke_layer(gs.stroke.clone(), &gs);
         let Some(n) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
+        if close_path
+            && let NodeKind::Path { path, .. } = &mut n.kind
+            && let Some(subpath) = path.subpaths.last_mut()
+            && !subpath.closed
+        {
+            let mut bp = BezPath::new();
+            subpath.to_bezpath_into(&mut bp);
+            let kinds: Vec<_> = subpath.anchors.iter().skip(1).map(|a| a.kind).collect();
+            close(&mut bp);
+            if let Some(closed) = path_data(&bp, &kinds).subpaths.pop() {
+                *subpath = closed;
+            }
+            subpath.closed = true;
+        }
         let mut a = (*n.appearance).clone();
         a.items.push(AppearanceItem::Stroke(st));
         n.appearance = a.into();

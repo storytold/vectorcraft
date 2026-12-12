@@ -1000,11 +1000,16 @@ object selection. While only type paths are selected, `paint.setFill`, `paint.se
 `paint.swap`, `paint.default`, `paint.invert`, `paint.complement`, `paint.editGradient`, `paint.setGradientGeom`,
 `stroke.set`, `stroke.setAdvanced`, `stroke.widthProfile.set`, `stroke.weightUp` and `stroke.weightDown` without
 non-null `ids` or `id` paint the type path's own fill and stroke and leave the characters as they are; `item` names a
-fill or stroke of the type path, and `paint.proxies` and the Stroke panel show its paint and stroke. Without `item`,
-a paint or stroke edit uses the active row only when every target has the edited kind at that index; otherwise it
-uses the topmost row of that kind. Paint opacity proxies use the
-same resolution. For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient
-once across the targeted type paths' bounds: geometric bounds for fills, stroke paint bounds for strokes. The
+fill or stroke of the type path for commands that resolve a row, and `paint.proxies` and the Stroke panel show its
+paint and stroke. Row resolution applies to `paint.setFill`, `paint.setStroke`, `paint.none`, `paint.invert`,
+`paint.complement`, `paint.editGradient`, `paint.setGradientGeom`, `stroke.set`, `stroke.setAdvanced`,
+`stroke.widthProfile.set`, `stroke.weightUp` and `stroke.weightDown`: without `item`, they use the active row only
+when every target has the edited kind at that index; otherwise they use the topmost row of that kind. `paint.none`
+always omits `item`. `paint.swap` swaps the top fill and stroke, and `paint.default` replaces the type path's
+appearance; neither resolves `item` or the active row. Paint opacity proxies and mixed values in the Stroke panel
+use the same row resolution.
+For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient once across the targeted type paths'
+bounds: geometric bounds for fills, stroke paint bounds for strokes. The
 default `span: "object"` fits each path separately; invalid span values are refused. A click or a marquee on a type
 path's visible fill or stroke reaches the type. The Appearance panel lists it as Path with its fill and stroke rows,
 which `appearance.setItem` edits. Its `index` names
@@ -1012,16 +1017,17 @@ the first listed type path's row; each other type path edits the row of the same
 type path without that row is skipped. A missing first row is an error. For every target, `appearance.setItem`
 refuses invalid blend mode names and non-string blends before editing, and a null `blend` counts as omitted.
 `transparency.set` without non-null `ids` or `id` edits only that row's `opacity` and `blend`, using `item` or the
-Appearance panel's active row and the same row matching, and the proxies and the Transparency panel read the type
-path's row. Invalid blend mode names, non-string blends, and requests with neither `opacity` nor `blend` are refused
-before editing. Object transparency (no row or `item: null`), object-only keys such as `isolate`, `knockout` and
-`knockoutShape`, and `target: "contents"` are refused; give the type object's id to edit its own transparency. `appearance.setActiveItem` also supports selected type paths and
-sets their active fill or stroke row. Other `appearance.*` commands without `ids` are refused while type paths are
-selected. Create Outlines keeps a painted type path as a path behind the outlined characters. The type path
-draws behind the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai`
-files write and read a solid fill and a plain stroke on the text object's frame or path, and write other fills and
-strokes as a path behind the type; the editing data of other `.ai` files leaves them out, with a warning. Selecting
-ordinary objects ends the type path selection. Removing selected type paths keeps the remaining type paths in this mode.
+Appearance panel's active row and the same row matching, and the proxies and the Transparency panel read the type path's
+row. Invalid blend mode names, non-string blends, and requests with neither non-null `opacity` nor non-null `blend` are
+refused before editing. Null `opacity` and `blend` count as omitted. Object transparency (no row or `item: null`),
+object-only keys such as `isolate`, `knockout` and `knockoutShape`, and `target: "contents"` are refused; give the type
+object's id to edit its own transparency. `appearance.setActiveItem` also supports selected type paths and sets their
+active fill or stroke row. Other `appearance.*` commands without non-null `ids` or `id` are refused while type paths are
+selected. Create Outlines keeps a painted type path as a path behind the outlined characters. The type path draws behind
+the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai` files write and read a solid fill and a plain
+stroke on the text object's frame or path, and write other fills and strokes as a path behind the type; the editing data
+of other `.ai` files leaves them out, with a warning. Selecting ordinary objects ends the type path selection. Removing
+selected type paths, including removal through `select.toggle`, keeps the remaining type paths in this mode.
 ([Select a type path](https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312))
 
 `press_key {key: "e"}` while a Selection or Group Selection marquee is being dragged makes the marquee select only the

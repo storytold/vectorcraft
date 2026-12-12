@@ -67,7 +67,8 @@ impl Writer<'_> {
 
     /// Type: its characters (live text, or glyph outlines when text is exported as outlines) and,
     /// as the canvas paints them, the object's own fills and strokes on the glyph outlines: those
-    /// below the Characters row under the characters, the others over them.
+    /// below the Characters row under the characters, the others over them. The type path paints
+    /// behind the characters through the path writer, including its stack filters.
     ///
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are written after the characters as
     /// instances of their symbols (a `<use>` of the symbol's def where it can be shared), all in
@@ -122,12 +123,9 @@ impl Writer<'_> {
         let a = self.attrs(&css::transparency(n));
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
-        if let Some(shape) = &framed
-            && let NodeKind::Path { path, rule, .. } = &shape.kind
-        {
-            let fd = self.path_d(path, self.xf);
-            let frame = Node::path(NodeId(u64::MAX), path.clone(), (*shape.appearance).clone());
-            self.shape(&frame, &fd, None, &[path], *rule, path.bounds());
+        if let Some(mut frame) = framed {
+            frame.id = NodeId(u64::MAX);
+            self.node_body(&frame);
         }
         let mut all = lay.to_bezpath();
         for (_, bar) in vectorcraft_text::decorations(&lay, db, t) {

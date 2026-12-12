@@ -35,23 +35,31 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
 
 /// The type path's own fill and stroke ([`TextObject::type_path_appearance`]) as a text object's
 /// frame or path holds them: at most one solid fill below at most one plain solid stroke, each
-/// shown at full opacity in Normal mode, without effects. `Some((None, None))` without any; `None`
+/// shown at full opacity in Normal mode, without effects. Strokes need a finite, positive width.
+/// `Some((None, None))` without drawable rows; `None`
 /// when the type path has fills or strokes the frame or path can't hold.
 fn type_path_inline(t: &TextObject) -> Option<(Option<&FillLayer>, Option<&StrokeLayer>)> {
     let Some(ap) = t.type_path_appearance() else { return Some((None, None)) };
-    // A fill or stroke without paint draws nothing.
-    let items: Vec<&AppearanceItem> = ap.items.iter().filter(|i| !i.paint().is_none()).collect();
+    // A fill or stroke without paint, or a stroke without a drawable width, draws nothing.
+    let items: Vec<&AppearanceItem> =
+        ap.items.iter().filter(|i| !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if !valid_stroke_width(s))).collect();
     let plain = |i: &&AppearanceItem| i.visible() && i.opacity() >= 1.0 && i.blend() == BlendMode::Normal && i.effects().is_empty();
     if !ap.effects.is_empty() || !items.iter().all(plain) {
         return None;
     }
     let solid = |f: &FillLayer| matches!(f.paint, Paint::Solid { .. });
     match items.as_slice() {
+        [] => Some((None, None)),
         [AppearanceItem::Fill(f)] if solid(f) => Some((Some(f), None)),
         [AppearanceItem::Stroke(s)] if direct_stroke(s) => Some((None, Some(s))),
         [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if solid(f) && direct_stroke(s) => Some((Some(f), Some(s))),
         _ => None,
     }
+}
+
+/// Whether a stroke has a finite, positive width that can draw ink.
+fn valid_stroke_width(s: &StrokeLayer) -> bool {
+    s.width > 0.0 && s.width.is_finite()
 }
 
 /// An image's coverage ([`ImageBlob::coverage`]): its width, its height and one byte a pixel.
@@ -373,7 +381,7 @@ impl<'a> Writer<'a> {
             }
             NodeKind::Text(t) => {
                 self.lock(locked);
-                self.text(t);
+                self.text(n, t);
             }
             // A distorted image too deep for its pieces is written at the placement nearest its
             // corners.
@@ -513,7 +521,7 @@ impl<'a> Writer<'a> {
 
     /// A path's fills and strokes: one object with one fill and a plain stroke over it where it
     /// can be, else a group of an object for each (in paint order). Fills and strokes at opacity 0
-    /// draw nothing and are left out.
+    /// draw nothing and are left out, as are strokes without a finite, positive width.
     fn shape(&mut self, n: &Node, path: &PathData, rule: FillRule) {
         if path.is_empty() {
             return;
@@ -524,7 +532,7 @@ impl<'a> Writer<'a> {
             .iter()
             .filter(|i| match i {
                 AppearanceItem::Fill(f) => f.visible && !f.paint.is_none() && f.opacity > 0.0,
-                AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.opacity > 0.0 && s.width > 0.0 && s.width.is_finite(),
+                AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.opacity > 0.0 && valid_stroke_width(s),
             })
             .collect();
         for i in &items {
@@ -915,8 +923,9 @@ impl<'a> Writer<'a> {
     // ---------- type ----------
 
     /// Type: a text object when the format can hold it as text, else its outlines (type with
-    /// rotated characters among them, which keeps their rotation).
-    fn text(&mut self, t: &TextObject) {
+    /// rotated characters among them, which keeps their rotation). The node supplies the type
+    /// path and excludes its paint when the text is attached to perspective.
+    fn text(&mut self, n: &Node, t: &TextObject) {
         if !invertible(t.xf) {
             return;
         }
@@ -927,16 +936,16 @@ impl<'a> Writer<'a> {
         let as_text = !self.outline_text && writable(self.doc, t);
         // The type path's own fills and strokes, behind the characters: painted on the text
         // object's frame or path when it holds them there, else as a path object of their own.
-        if let Some(ap) = t.type_path_appearance()
+        let frame = n.type_path_shape();
+        if let Some(shape) = &frame
             && !(as_text && type_path_inline(t).is_some())
-            && let Some(outline) = t.type_path_outline()
+            && let NodeKind::Path { path, rule, .. } = &shape.kind
         {
-            let shape = Node::path(vectorcraft_doc::NodeId(0), outline.clone(), ap.clone());
-            self.shape(&shape, &outline, FillRule::NonZero);
+            self.shape(shape, path, *rule);
         }
         if !self.outline_text {
             if as_text {
-                return self.text_object(t);
+                return self.text_object(t, frame.is_some());
             }
             if !holds_as_text(t) {
                 self.warn(TYPE);
@@ -956,7 +965,8 @@ impl<'a> Writer<'a> {
     /// the sizes the Character panel shows; then a run whose font size measures a height other
     /// than the em box is written at the em size it is drawn at
     /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
-    fn text_object(&mut self, t: &TextObject) {
+    /// `paint_path` permits inline frame paint only when the node has a drawable type path.
+    fn text_object(&mut self, t: &TextObject, paint_path: bool) {
         if lost_attributes(t) {
             self.warn(TYPE_ATTRIBUTES);
         }
@@ -982,7 +992,7 @@ impl<'a> Writer<'a> {
         self.line("Tp");
         if let Some(sp) = path {
             // The type path's own fill and stroke paint the frame or path (`F`, `S` or `B`).
-            let (fill, stroke) = type_path_inline(t).unwrap_or((None, None));
+            let (fill, stroke) = if paint_path { type_path_inline(t).unwrap_or((None, None)) } else { (None, None) };
             if let Some(f) = fill {
                 self.color(&f.paint, false);
                 self.line(if f.overprint { "1 O" } else { "0 O" });

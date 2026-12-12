@@ -2211,6 +2211,57 @@ fn a_type_path_keeps_its_fill_and_stroke() {
     assert!(near(rgb_of(&path.stroke_paint()), blue) && (path.stroke_width() - 3.0).abs() < 1e-6, "{path:?}");
 }
 
+/// A zero-width frame stroke stays absent after export and import, with or without a fill.
+#[test]
+fn zero_width_type_path_strokes_do_not_become_hairlines() {
+    let mut doc = typed();
+    let ids: Vec<_> = texts(&doc).iter().map(|(n, _)| n.id).collect();
+    paint_type_path(&mut doc, ids[1], Appearance::basic(red(), Paint::solid(Color::BLACK), 0.0));
+    paint_type_path(&mut doc, ids[2], Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0));
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    let back = crate::import(&out.bytes).unwrap().document;
+    let read = texts(&back);
+    let area = read[1].1.type_path_appearance().expect("the frame keeps its fill");
+    assert!(!area.fill_paint().is_none());
+    assert!(area.stroke_paint().is_none(), "a zero-width stroke must not become a hairline");
+    assert!(read[2].1.type_path_appearance().is_none(), "the unfilled path has no visible paint");
+}
+
+/// Attaching painted type to perspective suppresses both inline and separate frame paint,
+/// including when the characters are exported as outlines.
+#[test]
+fn perspective_type_does_not_export_its_stored_frame_paint() {
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Linear,
+        vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+    ))));
+    for fill in [red(), gradient] {
+        for outline_text in [false, true] {
+            let mut doc = typed();
+            let ids: Vec<_> = texts(&doc).iter().skip(1).map(|(n, _)| n.id).collect();
+            for &id in &ids {
+                doc.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)));
+            }
+            let opts = LegacyAiOptions { outline_text, ..LegacyAiOptions::default() };
+            let before = export_legacy_ai(&doc, &opts).unwrap();
+            for &id in &ids {
+                paint_type_path(&mut doc, id, Appearance::basic(fill.clone(), Paint::solid(Color::BLACK), 2.0));
+                assert!(doc.node(id).unwrap().type_path_shape().is_none());
+            }
+            let after = export_legacy_ai(&doc, &opts).unwrap();
+            let before = crate::import(&before.bytes).unwrap().document;
+            let after = crate::import(&after.bytes).unwrap().document;
+            let paths = |doc: &Document| {
+                let mut count = 0;
+                doc.walk(|n| count += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+                count
+            };
+            assert_eq!(paths(&after), paths(&before), "stored frame paint must not add an unprojected path");
+            assert!(texts(&after).iter().all(|(_, t)| t.type_path_appearance().is_none()), "no inline frame paint");
+        }
+    }
+}
+
 /// A type path's fill that a text object's frame can't hold (a gradient) is written as a path
 /// object of its own behind the text object, which prints it ([`write`]).
 #[test]

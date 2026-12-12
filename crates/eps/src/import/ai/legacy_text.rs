@@ -522,7 +522,7 @@ impl Reader<'_> {
 
     /// The path painted with `op` (or `TP`, ending the text path, with none): the text path's
     /// frame or path. Lowercase operators close its last subpath. A fill or stroke it is painted
-    /// with is the type path's own.
+    /// with is the type path's own. Pending gradient paint belongs to this path and is consumed here.
     pub(super) fn text_path(&mut self, op: Option<&str>) {
         let mut path = std::mem::take(&mut self.path);
         let kinds = std::mem::take(&mut self.path_kinds);
@@ -536,13 +536,17 @@ impl Reader<'_> {
             Some("b") => (true, true),
             _ => (false, false),
         };
+        if let Some(i) = self.instance.take() {
+            self.set_instance(&i);
+        }
+        let (fill_paint, stroke_paint) = (self.pending_fill.take(), self.pending_stroke.take());
         let gs = self.gs.clone();
         let mut items = vec![];
         if fill {
-            items.push(AppearanceItem::Fill(FillLayer { overprint: gs.overprint_fill, ..FillLayer::new(gs.fill.clone()) }));
+            items.push(AppearanceItem::Fill(FillLayer { overprint: gs.overprint_fill, ..FillLayer::new(fill_paint.unwrap_or(gs.fill.clone())) }));
         }
         if stroke {
-            items.push(AppearanceItem::Stroke(self.stroke_layer(gs.stroke.clone(), &gs)));
+            items.push(AppearanceItem::Stroke(self.stroke_layer(stroke_paint.unwrap_or(gs.stroke.clone()), &gs)));
         }
         if let Some(p) = self.text.as_mut().filter(|t| !t.past_limit).and_then(|t| t.paths.last_mut())
             && p.path.is_none()
@@ -550,6 +554,23 @@ impl Reader<'_> {
         {
             p.path = Some((path, kinds));
             p.paint = (!items.is_empty()).then(|| vectorcraft_doc::Appearance { items, ..Default::default() });
+        }
+    }
+
+    /// Add the current stroke to the text path's saved appearance after a gradient fill
+    /// (`1 BB` or `2 BB`), keeping its fill and any stroke already present. Close the saved path's
+    /// last subpath first when `close_path` is true (`2 BB`); preserve its closure for `1 BB`.
+    pub(super) fn stroke_text_path(&mut self, close_path: bool) {
+        let gs = self.gs.clone();
+        let stroke = self.stroke_layer(gs.stroke.clone(), &gs);
+        if let Some(p) = self.text.as_mut().filter(|t| !t.past_limit).and_then(|t| t.paths.last_mut())
+            && let Some(paint) = p.paint.as_mut()
+            && !paint.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(_)))
+        {
+            if close_path && let Some((path, _)) = p.path.as_mut() {
+                close(path);
+            }
+            paint.items.push(AppearanceItem::Stroke(stroke));
         }
     }
 

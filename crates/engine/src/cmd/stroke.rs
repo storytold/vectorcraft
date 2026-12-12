@@ -489,6 +489,18 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
 }
 
 impl Session {
+    /// Which Stroke panel values differ, resolving selected type paths' active stroke row as
+    /// `stroke.set` does. Without a document, returns no mixed values.
+    pub fn stroke_mixed(&self) -> StrokeMixed {
+        let Some(st) = self.active() else { return StrokeMixed::default() };
+        let item = if st.selection.is_type_paths() {
+            super::typepath::item(self, &json!({}), &st.selection.objects, false, "stroke.set").ok().flatten()
+        } else {
+            None
+        };
+        st.stroke_mixed_at(item)
+    }
+
     /// Units > Stroke (Preferences): the unit stroke weights and dash lengths show in.
     pub fn stroke_unit(&self) -> Unit {
         self.unit(crate::units::Measure::Stroke)
@@ -631,16 +643,22 @@ impl DocState {
     /// and whether Align Stroke applies to them (no open path among them). With an object of a
     /// dynamic symbol instance selected ([`DocState::selected_symbol_part`]), that object alone is
     /// read. Selected type paths read their own top strokes and path closure. One walk of the
-    /// selection, so callers that ask every frame cache it by revision.
+    /// selection, so callers that ask every frame cache it by revision. Use [`Session::stroke_mixed`]
+    /// to include the session's active type path stroke row.
     pub fn stroke_mixed(&self) -> StrokeMixed {
+        self.stroke_mixed_at(None)
+    }
+
+    /// Compare selected strokes, using `item` for type path strokes and their top strokes when
+    /// it is absent. Other selection kinds retain their ordinary stroke inspection.
+    fn stroke_mixed_at(&self, item: Option<usize>) -> StrokeMixed {
         let part = self.selected_symbol_part();
         let mut nodes = vec![];
-        let shapes: Vec<Node> = if self.selection.is_type_paths() {
-            self.selection.objects.iter().filter_map(|id| super::typepath::shape_of(self.doc.node(*id)?)).collect()
-        } else {
-            vec![]
-        };
-        if self.selection.is_type_paths() {
+        let type_paths = self.selection.is_type_paths();
+        let item = if type_paths { item } else { None };
+        let shapes: Vec<Node> =
+            if type_paths { self.selection.objects.iter().filter_map(|id| super::typepath::shape_of(self.doc.node(*id)?)).collect() } else { vec![] };
+        if type_paths {
             nodes.extend(shapes.iter());
         } else if let Some(part) = &part {
             painted(part, true, true, &mut nodes);
@@ -662,7 +680,7 @@ impl DocState {
                 }
                 _ => {
                     can_align &= encloses(n);
-                    strokes.extend(n.appearance.stroke().cloned());
+                    strokes.extend(n.appearance.stroke_at(item).cloned());
                 }
             }
         }

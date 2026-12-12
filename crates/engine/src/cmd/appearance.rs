@@ -139,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Appearance Item",
             [],
             None,
-            "{index: paint-order item index in the first selected object's stack | null} make that fill/stroke row the target of the paint.setFill/setStroke, stroke.set/setAdvanced, paint.editGradient/setGradientGeom, transparency.set and effect.* calls that omit `item` (a fill row brings the Fill proxy forward, a stroke row the Stroke proxy); null or any selection change clears it. A row set or cleared outside a drag's preview stays set or cleared when the preview is replaced or canceled → {index}",
+            "{index: paint-order item index in the first selected object's stack (with type paths selected, its type path's stack) | null} make that fill/stroke row the target of the paint.setFill/setStroke, stroke.set/setAdvanced, paint.editGradient/setGradientGeom and transparency.set calls that omit `item`, and effect.* calls only for ordinary object selections (effect edits on selected type paths are unsupported); a fill row brings the Fill proxy forward, a stroke row the Stroke proxy. null or any selection change clears it. A row set or cleared outside a drag's preview stays set or cleared when the preview is replaced or canceled → {index}",
             has_selection,
             set_active_item
         ),
@@ -217,9 +217,14 @@ impl Session {
             return None;
         }
         let n = st.doc.node(*a.objects.first()?)?;
-        let shape = a.type_paths.then(|| super::typepath::shape_of(n)).flatten();
-        let n = if a.type_paths { shape.as_ref()? } else { n };
-        (a.index < n.appearance.items.len()).then_some(a.index)
+        // A selected type path's rows are its stored fills and strokes; the selection keeps only
+        // type that has a type path, so its geometry is not rebuilt here.
+        let len = match &n.kind {
+            NodeKind::Text(t) if a.type_paths => t.type_path_paint.as_deref().map_or(0, |ap| ap.items.len()),
+            _ if a.type_paths => return None,
+            _ => n.appearance.items.len(),
+        };
+        (a.index < len).then_some(a.index)
     }
 
     /// The active Appearance row's opacity and blend mode, read from the first selected object's
@@ -568,9 +573,10 @@ pub(crate) fn appearance_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> 
     Ok(ids)
 }
 
-/// The objects [`appearance_targets`] starts from: `ids`/`id`, else the [`subject_roots`].
+/// The objects [`appearance_targets`] starts from: non-null `ids`/`id`, else the [`subject_roots`].
+/// Implicit targets are refused while only type paths are selected.
 fn appearance_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
-    if p.get("ids").is_none() && p.get("id").is_none() {
+    if !["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
         // A selected type path takes a fill and a stroke (the paint and stroke commands), and its
         // type's own appearance stack is not what is selected.
         if s.doc()?.selection.is_type_paths() {

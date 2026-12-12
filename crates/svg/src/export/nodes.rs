@@ -48,6 +48,15 @@ fn export_shape_bounds(n: &Node) -> Option<Rect> {
         .flatten()
 }
 
+/// The node's appearance and, for type outside perspective, its drawable type path's appearance.
+fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
+    let type_path = match &n.kind {
+        NodeKind::Text(t) if n.extras().perspective.is_none() => t.type_path_appearance(),
+        _ => None,
+    };
+    std::iter::once(&*n.appearance).chain(type_path)
+}
+
 impl Reuse {
     const NONE: Self = Self { moves: false, turns: false, scales: false };
 
@@ -60,7 +69,7 @@ impl Reuse {
     }
 
     /// Narrow down to what `n` (inside symbols nested `depth` deep) allows, including its type
-    /// path's stroke weights and brush orientation.
+    /// path's stroke weights, brush orientation and visible stack and row effects.
     fn scan<'d>(&mut self, doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, n: &Node, depth: u32) {
         let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
         let text_patterns = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke)));
@@ -70,22 +79,20 @@ impl Reuse {
             return;
         }
         let effects = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
-        if effects(&n.appearance.effects) || n.appearance.items.iter().any(|i| effects(i.effects())) {
-            (self.turns, self.scales) = (false, false);
-        }
-        let type_path = match &n.kind {
-            NodeKind::Text(t) => t.type_path_appearance().map_or(&[][..], |ap| ap.items.as_slice()),
-            _ => &[],
-        };
-        for i in n.appearance.items.iter().chain(type_path) {
-            if let AppearanceItem::Stroke(s) = i
-                && s.visible
-                && !s.paint.is_none()
-                && s.width > 0.0
-            {
-                // Stroke weights don't scale; brushes can orient their art to the page.
-                self.scales = false;
-                self.turns &= s.brush.is_none();
+        for ap in node_appearances(n) {
+            if effects(&ap.effects) || ap.items.iter().any(|i| effects(i.effects())) {
+                (self.turns, self.scales) = (false, false);
+            }
+            for i in &ap.items {
+                if let AppearanceItem::Stroke(s) = i
+                    && s.visible
+                    && !s.paint.is_none()
+                    && s.width > 0.0
+                {
+                    // Stroke weights don't scale; brushes can orient their art to the page.
+                    self.scales = false;
+                    self.turns &= s.brush.is_none();
+                }
             }
         }
         match &n.kind {
@@ -453,8 +460,9 @@ impl Writer<'_> {
         }
     }
 
-    /// Do `n`, its fills and strokes, its members at any depth, its symbols' art or the art its
-    /// live objects are written as have a visible raster effect (shadow, glow, blur, feather)?
+    /// Do `n`, its drawable type path, their fills and strokes, its members at any depth, its
+    /// symbols' art or the art its live objects are written as have a visible raster effect
+    /// (shadow, glow, blur, feather)?
     /// Objects that aren't written (hidden ones, unless the options keep them) are skipped, and so
     /// are fills and strokes that [`Self::shape`] doesn't write (hidden, unpainted or zero-width).
     /// An instance with overrides is looked at in the art it is written as
@@ -472,7 +480,7 @@ impl Writer<'_> {
             if !(n.visible || self.opts.hidden_layers) {
                 return false;
             }
-            if has_raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| paints(i) && has_raster(i.effects())) {
+            if node_appearances(n).any(|ap| has_raster(&ap.effects) || ap.items.iter().any(|i| paints(i) && has_raster(i.effects()))) {
                 return true;
             }
             // A live object is written as its expanded art ([`Self::node_body`]), which holds no

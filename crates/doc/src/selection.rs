@@ -256,13 +256,15 @@ impl Selection {
         self.each(ids, false);
     }
     /// [`Self::toggle`] for each of `ids` in order, going through the selected objects once. An id
-    /// listed twice is removed and then added again at the end.
+    /// listed twice is removed and then added again at the end. Removing objects keeps the remaining
+    /// type paths selected as type paths; adding an object ends that mode.
     pub fn toggle_all(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         self.each(ids, true);
     }
     /// [`Self::add_all`], or [`Self::toggle_all`] when `toggle` is set. Each selected object slot
     /// carries the number of the activation that made it; an id's slots are kept only when they
-    /// carry its current activation, so a removal drops every slot of the id at once.
+    /// carry its current activation, so a removal drops every slot of the id at once. A toggle
+    /// that only removes objects preserves the remaining type path selection.
     fn each(&mut self, ids: impl IntoIterator<Item = NodeId>, toggle: bool) {
         use std::collections::hash_map::{Entry, HashMap};
         let ids: Vec<NodeId> = ids.into_iter().collect();
@@ -273,7 +275,9 @@ impl Selection {
         self.slices.clear();
         self.symbol_part = None;
         self.on_path_member = None;
-        self.type_paths.clear();
+        if !toggle {
+            self.type_paths.clear();
+        }
         // Up to [`FEW_TO_ADD`] objects to add are each looked for in the selected objects; more go
         // through a table of the selected objects.
         if !toggle && ids.len() <= FEW_TO_ADD {
@@ -290,12 +294,14 @@ impl Selection {
         for id in ids {
             match live.entry(id) {
                 Entry::Vacant(e) => {
+                    self.type_paths.clear();
                     let activation = added.len() + 1;
                     e.insert(activation);
                     added.push((id, activation));
                 }
                 Entry::Occupied(e) if toggle => {
                     e.remove();
+                    self.type_paths.remove(&id);
                     removed = true;
                     self.anchors.remove(&id);
                     self.segments.remove(&id);

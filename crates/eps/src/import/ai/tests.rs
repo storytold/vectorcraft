@@ -573,6 +573,42 @@ fn a_line_width_of_zero_is_a_hairline() {
     assert_eq!((style.stroke_width, style.stroke.color(), style.fill.clone()), (0.25, red, Paint::None));
 }
 
+/// After an open gradient fill, `2 BB` closes only the last subpath before stroking; `1 BB` leaves it open.
+/// Coincident endpoints merge with their incoming handle and anchor kind, just as for a closed fill.
+#[test]
+fn gradient_stroke_closes_only_when_requested() {
+    for (end, closed) in [("1 BB", false), ("2 BB", true)] {
+        let body = format!(
+            "0 0 1 XA\n3 w\n10 10 m\n30 10 L\n30 30 L\n50 10 m\n90 10 L\n90 90 L\n\
+             Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n50 0 0 -50 60 60 Bm\nF\n{end}\n"
+        );
+        let nodes = art(&read_ok(&format!("{G_DEFS}{}", layer(&body))).doc);
+        assert_eq!(nodes.len(), 1);
+        let NodeKind::Path { path, .. } = &nodes[0].kind else { panic!("the filled path: {:?}", nodes[0].kind) };
+        assert_eq!(path.subpaths.len(), 2);
+        assert!(!path.subpaths[0].closed, "{end}: the first subpath stays open");
+        assert_eq!(path.subpaths[1].closed, closed, "{end}: closure of the stroked subpath");
+        assert!(matches!(fill(&nodes[0]), Paint::Gradient(_)), "{end}: the gradient fill stays");
+        assert!(nodes[0].appearance.stroke().is_some(), "{end}: the path keeps its stroke");
+    }
+    let closed = [("F", "2 BB"), ("f", "1 BB")].map(|(paint, end)| {
+        let body = format!(
+            "0 0 1 XA\n3 w\n10 10 m\n90 10 L\n90 90 L\n30 90 10 30 10 10 c\n\
+             Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n50 0 0 -50 60 60 Bm\n{paint}\n{end}\n"
+        );
+        let nodes = art(&read_ok(&format!("{G_DEFS}{}", layer(&body))).doc);
+        assert_eq!(nodes.len(), 1);
+        let NodeKind::Path { path, .. } = &nodes[0].kind else { panic!("the filled path: {:?}", nodes[0].kind) };
+        assert_eq!(path.subpaths.len(), 1);
+        assert!(path.subpaths[0].closed, "{paint} then {end}: the path is closed");
+        path.subpaths[0].clone()
+    });
+    assert_eq!(closed[0].anchors.len(), closed[1].anchors.len(), "both encodings merge the coincident endpoints");
+    for (actual, expected) in closed[0].anchors.iter().zip(closed[1].anchors.iter()) {
+        assert_eq!(actual, expected, "both encodings keep the same anchors and handles");
+    }
+}
+
 /// An art style's stroke of width 0 comes in as a hairline too.
 #[test]
 fn an_art_style_s_line_width_of_zero_is_a_hairline() {
@@ -4560,6 +4596,43 @@ fn legacy_area_type_closes_its_stroked_frame() {
     let [red, green, blue] = color.to_rgb();
     assert!(blue > red && blue > green, "{paint:?}");
     assert!(paint.stroke_width() > 0.0, "{paint:?}");
+}
+
+/// An area frame keeps its gradient fill and the stroke requested by `1 BB` or `2 BB`.
+/// After uppercase `F`, only `2 BB` closes the frame before stroking it.
+/// Neither paint changes the next path's solid fill or adds a stroke to it.
+#[test]
+fn legacy_type_path_consumes_its_gradient_paint() {
+    for (end, stroked, closed) in [
+        ("0 BB\nf", false, true),
+        ("f\n0 BB", false, true),
+        ("f\n1 BB", true, true),
+        ("f\n2 BB", true, true),
+        ("F\n2 BB", true, true),
+        ("F\n1 BB", true, false),
+    ] {
+        let frame = "1 To\n1 0 0 1 10 110 0 Tp\n0 1 0 Xa\n0 0 1 XA\n3 w\n10 10 m\n110 10 L\n110 110 L\n10 110 L\n\
+                     Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n50 0 0 -50 60 60 Bm\nPAINT_FRAME\nTP\n\
+                     0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n";
+        let next = format!("1 0 0 Xa\n{}f\n", rect_path(120.0, 10.0, 180.0, 90.0));
+        let frame = frame.replace("PAINT_FRAME", end);
+        let source = type_stream7(&format!("{frame}{next}")).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{G_DEFS}%%EndSetup"));
+        let doc = read(source.as_bytes()).unwrap().doc;
+        let texts = art_texts(&doc);
+        let vectorcraft_doc::TextKind::Area { frame } = &texts[0].kind else { panic!("area type: {:?}", texts[0].kind) };
+        assert_eq!(frame.is_closed(), closed, "{end}: closure of the stroked frame");
+        let paint = texts[0].type_path_appearance().expect("the frame keeps its paint");
+        assert!(matches!(paint.fill_paint(), Paint::Gradient(_)), "{paint:?}");
+        assert_eq!(paint.stroke().is_some(), stroked, "{end}: {paint:?}");
+        if stroked {
+            assert_eq!(paint.stroke_paint().color(), Some(Color::rgb(0.0, 0.0, 1.0)), "the frame keeps its blue stroke");
+            assert!(paint.stroke_width() > 0.0, "{paint:?}");
+        }
+        let paths: Vec<_> = art(&doc).into_iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(fill(&paths[0]).color(), Some(Color::rgb(1.0, 0.0, 0.0)), "the next path keeps its solid fill");
+        assert!(paths[0].appearance.stroke().is_none(), "the next path remains unstroked");
+    }
 }
 
 /// Legacy type is set in the installed face of exactly the PostScript name its `Tf` gives, as type

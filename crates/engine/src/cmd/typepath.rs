@@ -23,6 +23,15 @@ pub(crate) fn targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     Ok(st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(|n| outline_of(n).is_some())).collect())
 }
 
+/// The stored fills and strokes of `n`'s type path, in paint order (none for anything but type),
+/// read without building the type path's geometry.
+fn stored_items(n: &Node) -> &[vectorcraft_doc::AppearanceItem] {
+    match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref().map_or(&[], |ap| ap.items.as_slice()),
+        _ => &[],
+    }
+}
+
 /// The fill (`fill`) or stroke of the type paths that `p`'s `item` names, as the Appearance panel
 /// lists them for a selected type path (paint order, from 0). Without `item`, the active row applies
 /// when it has the edited kind in every target; otherwise, and with null, the topmost one applies.
@@ -33,10 +42,7 @@ pub(crate) fn item(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str
         None => {
             let active = s.appearance_item().filter(|index| {
                 ids.iter().all(|id| {
-                    s.active()
-                        .and_then(|st| st.doc.node(*id))
-                        .and_then(shape_of)
-                        .is_some_and(|n| n.appearance.item_of_kind(Some(*index), fill).is_some())
+                    s.active().and_then(|st| st.doc.node(*id)).is_some_and(|n| stored_items(n).get(*index).is_some_and(|it| it.is_fill() == fill))
                 })
             });
             return Ok(active);
@@ -50,7 +56,7 @@ pub(crate) fn item(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str
     let d = &s.doc()?.doc;
     let kind = if fill { "fill" } else { "stroke" };
     for id in ids {
-        let held = d.node(*id).and_then(shape_of).is_some_and(|n| n.appearance.items.get(index).is_some_and(|it| it.is_fill() == fill));
+        let held = d.node(*id).is_some_and(|n| outline_of(n).is_some() && stored_items(n).get(index).is_some_and(|it| it.is_fill() == fill));
         if !held {
             return Err(super::bad(cmd, format!("the type path of object {} has no {kind} at item {index}", id.0)));
         }

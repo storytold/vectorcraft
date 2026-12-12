@@ -8,7 +8,7 @@ use super::{
 };
 
 impl Exporter<'_> {
-    ///
+    /// Paint the type path behind the characters, reporting unsupported stack effects.
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are drawn as their symbols' art
     /// (vector paths, like symbol instances) where the layout placed them; their characters
     /// write no glyph.
@@ -17,6 +17,7 @@ impl Exporter<'_> {
         if let Some(shape) = n.type_path_shape()
             && let vectorcraft_doc::NodeKind::Path { path, rule, .. } = &shape.kind
         {
+            self.warn_raster(&shape.appearance.effects, || "path objects".into());
             self.shape(s, &shape, &path.to_bezpath(), *rule, page);
         }
         let doc = self.doc;
