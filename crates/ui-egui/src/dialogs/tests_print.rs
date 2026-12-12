@@ -1505,6 +1505,50 @@ fn a_spot_inks_icon_converts_it_to_process_and_back() {
     assert_eq!(inks(&app), json!([{"name": "Gold", "print": true, "convertToProcess": false}]));
 }
 
+#[test]
+fn a_separations_preview_shows_each_inks_plate() {
+    let services = Services { print: Some(Box::new(MockPrint(Jobs::default()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    // A 100% cyan square on the left and a 100% magenta one on the right.
+    for (x, color) in [(10, json!({"c": 100, "m": 0, "y": 0, "k": 0})), (110, json!({"c": 0, "m": 100, "y": 0, "k": 0}))] {
+        let id = app.session.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 80, "height": 80})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"color": color, "ids": [id]})).unwrap();
+        app.run("paint.setStroke", json!({"none": true, "ids": [id]})).unwrap();
+    }
+    let pv = app.session.execute("print.preview", &json!({"settings": {"output": {"mode": "separations"}}})).unwrap();
+    let job: vectorcraft_pdf::PrintSettings = serde_json::from_value(pv["settings"].clone()).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    // The gray of each square's middle on sheet `index`'s picture, 0 black to 255 white.
+    let grays = |index: usize| {
+        let sheet = &pv["sheets"][index];
+        let a: Vec<f64> = sheet["area"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+        let area = craft_geom::Rect::new(a[0], a[1], a[2], a[3]);
+        let image = super::print::art_image(&doc, job.print_layers, area, Some((&job, sheet["ink"].as_str().unwrap())));
+        let scale = image.size[0] as f64 / area.width();
+        [50.0, 150.0].map(|x| {
+            let (px, py) = (((x - area.x0) * scale) as usize, ((50.0 - area.y0) * scale) as usize);
+            let p = image.pixels[py * image.size[0] + px];
+            assert!(p.r() == p.g() && p.g() == p.b(), "sheet {index}: a plate is gray, got {p:?}");
+            p.r()
+        })
+    };
+    assert_eq!((pv["sheets"][0]["ink"].clone(), pv["sheets"][1]["ink"].clone()), (json!("Cyan"), json!("Magenta")));
+    let ([cyan_on_cyan, magenta_on_cyan], [cyan_on_magenta, magenta_on_magenta]) = (grays(0), grays(1));
+    assert!(cyan_on_cyan < 20 && magenta_on_cyan > 235, "Cyan plate: {cyan_on_cyan} under the cyan square, {magenta_on_cyan} under the magenta");
+    assert!(
+        cyan_on_magenta > 235 && magenta_on_magenta < 20,
+        "Magenta plate: {cyan_on_magenta} under the cyan square, {magenta_on_magenta} under the magenta"
+    );
+    // The dialog's preview pictures the first sheet's plate.
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "section", json!("Output"));
+    set(&mut app, "output.mode", json!("separations"));
+    pump(&mut app);
+    assert_eq!(super::print::shown_plate(&app).as_deref(), Some("Cyan"));
+}
+
 /// What the Advanced section shows, read from the window's access tree after the pump has run: whether
 /// the Resolution field takes input (`None` without the field), and whether the note on the raster
 /// effects resolution shows.
