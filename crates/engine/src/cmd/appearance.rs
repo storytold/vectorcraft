@@ -228,10 +228,22 @@ impl Session {
         }
     }
 
+    /// Restore a history row and bring its valid paint kind forward.
+    pub(crate) fn restore_appearance_item(&mut self, item: Option<ActiveItem>) {
+        self.active_appearance_item = item;
+        if let Some(index) = self.appearance_item()
+            && let Some(row) = self
+                .active()
+                .and_then(|st| st.selection.subjects().first().and_then(|id| st.doc.node(*id)))
+                .and_then(|n| n.appearance.items.get(index))
+        {
+            self.fill_active = row.is_fill();
+        }
+    }
+
     /// Re-point the active item after an edit of `ids` changed its stack (`None` drops it). Edits
     /// of other objects leave it alone.
-    fn remap_appearance_item(&mut self, ids: &[NodeId], f: impl FnOnce(usize) -> Option<usize>) {
-        let before = self.active_appearance_item.clone();
+    fn remap_appearance_item(&mut self, baseline: &std::sync::Arc<Document>, ids: &[NodeId], f: impl FnOnce(usize) -> Option<usize>) {
         if let Some(a) = &mut self.active_appearance_item
             && a.objects.first().is_some_and(|o| ids.contains(o))
         {
@@ -240,18 +252,15 @@ impl Session {
                 None => self.active_appearance_item = None,
             }
         }
-        let moved = before != self.active_appearance_item;
         if let Some(st) = self.active_mut()
-            && st.interaction.is_none()
-            && let Some(first) = st.selection.subjects().first().copied()
-            && ids.contains(&first)
+            && !std::sync::Arc::ptr_eq(baseline, &st.doc)
+            && st.selection.subjects().first().is_some_and(|id| ids.contains(id))
         {
-            let rows = st.doc.node(first).map(|n| n.appearance.items.len());
-            let changed = st.history.undo.last().is_some_and(|e| e.doc.node_uncached(first).map(|n| n.appearance.items.len()) != rows);
-            if (moved || changed)
-                && let Some(e) = st.history.undo.last_mut()
-            {
+            if let Some(it) = st.interaction.as_mut() {
+                it.appearance_rows_changed = true;
+            } else if let Some(e) = st.history.undo.last_mut() {
                 e.appearance_item_changed = true;
+                e.appearance_item_remaps = e.appearance_item_remaps.saturating_add(1);
             }
         }
     }
@@ -1124,7 +1133,7 @@ fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
     })?;
     // A fill added above the active row becomes the active row; otherwise the rows above the new
     // item move up by one.
-    s.remap_appearance_item(&ids, |a| above.or(Some(a + usize::from(inserted.is_some_and(|k| k <= a)))));
+    s.remap_appearance_item(&before, &ids, |a| above.or(Some(a + usize::from(inserted.is_some_and(|k| k <= a)))));
     ok()
 }
 
@@ -1150,7 +1159,7 @@ fn clear_appearance(s: &mut Session, p: &Value) -> Result<Value> {
         let labels = super::graph::capture_label_rows(d, &ids);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || object || labels))
     })?;
-    s.remap_appearance_item(&ids, |_| None);
+    s.remap_appearance_item(&before, &ids, |_| None);
     ok()
 }
 
@@ -1383,7 +1392,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(count_changed(d, &before, &all) + usize::from(kept || painted || object || labels || forgot))
     })?;
     let ids: Vec<NodeId> = from.iter().chain(&targets).chain(&group).copied().collect();
-    s.remap_appearance_item(&ids, |_| None);
+    s.remap_appearance_item(&before, &ids, |_| None);
     Ok(json!({ "source": source.0, "target": target.0 }))
 }
 
@@ -1445,7 +1454,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
         let labels = capture_row_edits(&before, d, &ids);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
     })?;
-    s.remap_appearance_item(&ids, |_| None);
+    s.remap_appearance_item(&before, &ids, |_| None);
     ok()
 }
 
@@ -1596,7 +1605,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
     // The rows removed from the active row's object, which need not come first in `ids`.
     let active = s.active_appearance_item.as_ref().and_then(|a| a.objects.first().copied());
     let gone = active.and_then(|a| ids.iter().position(|id| *id == a)).and_then(|k| per.get(k)).unwrap_or(&idx);
-    s.remap_appearance_item(&ids, |a| (!gone.contains(&a)).then(|| a - gone.iter().filter(|i| **i < a).count()));
+    s.remap_appearance_item(&before, &ids, |a| (!gone.contains(&a)).then(|| a - gone.iter().filter(|i| **i < a).count()));
     ok()
 }
 
@@ -1695,7 +1704,7 @@ fn duplicate_item(s: &mut Session, p: &Value) -> Result<Value> {
     let landed = active_at.or(first_at);
     // The rows copied in the active row's object, which need not come first in `ids`.
     let copied = active.and_then(|a| ids.iter().position(|id| *id == a)).and_then(|k| per.get(k)).unwrap_or(&idx);
-    s.remap_appearance_item(&ids, |a| {
+    s.remap_appearance_item(&before, &ids, |a| {
         Some(match to {
             Some(_) => a + if landed.is_some_and(|at| at <= a) { m } else { 0 },
             None => a + copied.iter().filter(|i| **i < a).count(),
@@ -1788,7 +1797,7 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     // Track the row in its own object's stack, since other stacks may clamp to a different index.
     let at = active_landed.unwrap_or(landed);
-    s.remap_appearance_item(&ids, |a| {
+    s.remap_appearance_item(&before, &ids, |a| {
         Some(if a == from {
             at
         } else if from < a && a <= at {
@@ -1836,7 +1845,7 @@ fn move_items(s: &mut Session, p: &Value, ids: &[NodeId], to: usize) -> Result<V
     let m = idx.len();
     let landed = first_landed.unwrap_or(to);
     let at = active_landed.unwrap_or(landed);
-    s.remap_appearance_item(ids, |a| {
+    s.remap_appearance_item(&before, ids, |a| {
         Some(match idx.iter().position(|i| *i == a) {
             Some(k) => at + k,
             None => {
@@ -2246,6 +2255,35 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         };
         Ok(count_changed(d, &before, &targets) + usize::from(kept || painted || object || rows || text || lines))
     })?;
+    let after = &s.doc()?.doc;
+    let changed_stacks: Vec<NodeId> = if whole || append {
+        targets
+            .iter()
+            .copied()
+            .filter(|id| before.node_uncached(*id).is_some_and(|n| after.node(*id).is_some_and(|after| n.appearance != after.appearance)))
+            .collect()
+    } else {
+        vec![]
+    };
+    // Appending keeps the index but still records its baseline for undoing the added rows.
+    if append {
+        s.remap_appearance_item(&before, &changed_stacks, Some);
+    }
+    // Replacing a stack invalidates its row even when explicit targets bypass focal-row selection.
+    if whole && !append {
+        let replaced: Vec<NodeId> = changed_stacks
+            .into_iter()
+            .filter(|id| {
+                before.node_uncached(*id).is_some_and(|n| match &n.kind {
+                    NodeKind::Text(_) => {
+                        !labels.contains(id) && !n.appearance.items.is_empty() && focal.get(id).copied().unwrap_or_default() == Focal::default()
+                    }
+                    _ => true,
+                })
+            })
+            .collect();
+        s.remap_appearance_item(&before, &replaced, |_| None);
+    }
     // A fill a pick of some attributes created at the bottom of the stack the active row belongs to moves that row up one.
     if !whole
         && !append
@@ -2257,7 +2295,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let ((was, had_fill), (now, _)) = (rows(&before), rows(&s.doc()?.doc));
         if !had_fill && now > was {
-            s.remap_appearance_item(&[first], |i| Some(i + 1));
+            s.remap_appearance_item(&before, &[first], |i| Some(i + 1));
         }
     }
     Ok(finish(s, &targets))

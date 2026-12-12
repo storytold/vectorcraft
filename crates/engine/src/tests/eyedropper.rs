@@ -1752,3 +1752,329 @@ fn appearance_history_scope_cancellation_preserves_the_active_document_row() {
         s.end_undo_group(false);
     }
 }
+
+fn row_history_fixture() -> (Session, NodeId, NodeId, Value) {
+    let mut s = session();
+    let (src, dst) = source_and_target(&mut s);
+    s.execute("appearance.addStroke", &json!({})).unwrap();
+    s.execute("appearance.setItem", &json!({"index": 2, "color": "#00ff00"})).unwrap();
+    s.execute("appearance.removeItem", &json!({"index": 0})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let pick = json!({"source": src.0, "pickUp": {"appearance": {"stroke": {"weight": false}}}});
+    (s, src, dst, pick)
+}
+
+/// Commands that only clear the panel must not attach row restoration to an earlier paint edit.
+#[test]
+fn row_history_noop_commands_leave_the_previous_step_alone() {
+    for command in ["appearance.reduceToBasic", "appearance.clear", "appearance.transfer"] {
+        let mut s = session();
+        let dst = rect(&mut s, 10.0);
+        if command == "appearance.clear" {
+            s.execute(command, &json!({})).unwrap();
+        }
+        let source = rect(&mut s, 200.0);
+        s.execute("appearance.transfer", &json!({"source": dst.0, "target": source.0, "copy": true})).unwrap();
+        s.execute("select.set", &json!({"ids": [dst.0]})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        s.execute("object.move", &json!({"dx": 2, "dy": 0})).unwrap();
+        let before = node(&s, dst);
+        let undo = undo_len(&s);
+        if command == "appearance.transfer" {
+            s.execute(command, &json!({"source": source.0, "target": dst.0, "copy": true})).unwrap();
+        } else {
+            s.execute(command, &json!({})).unwrap();
+        }
+        assert_eq!(node(&s, dst), before);
+        assert_eq!(undo_len(&s), undo);
+        assert_eq!(s.appearance_item(), None);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), None);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), None);
+    }
+}
+
+/// Explicit whole copies invalidate replaced rows; partial copies and refusals keep them.
+#[test]
+fn row_history_explicit_type_stack_replacement_clears_and_restores_the_row() {
+    let mut s = session();
+    let (src, dst) = source_and_type_with_a_fill(&mut s);
+    s.execute("select.set", &json!({"ids": [src.0]})).unwrap();
+    s.execute("appearance.addStroke", &json!({})).unwrap();
+    s.execute("appearance.addStroke", &json!({})).unwrap();
+    s.execute("appearance.moveItem", &json!({"from": 1, "to": 0})).unwrap();
+    s.execute("select.set", &json!({"ids": [dst.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let before = node(&s, dst);
+    assert!(s.execute("appearance.copyFrom", &json!({"source": u64::MAX, "ids": [dst.0]})).is_err());
+    assert_eq!(s.appearance_item(), Some(0));
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0], "pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+    assert_eq!(s.appearance_item(), None);
+    let after = node(&s, dst);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0));
+    assert_eq!(node(&s, dst), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), None);
+    assert_eq!(node(&s, dst), after);
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let undo = undo_len(&s);
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0));
+    assert_eq!(undo_len(&s), undo);
+}
+
+/// Undo and redo bring a restored row's paint well forward, while ordinary edits leave it alone.
+#[test]
+fn row_history_restoration_brings_the_matching_paint_well_forward() {
+    let (mut s, _, _, pick) = row_history_fixture();
+    s.execute("appearance.copyFrom", &pick).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert!(s.fill_active);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0));
+    assert!(!s.fill_active);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0));
+    assert!(s.fill_active);
+    s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.fill_active);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(!s.fill_active);
+    assert!(s.execute("appearance.setActiveItem", &json!({"index": 999})).is_err());
+    assert!(!s.fill_active);
+    let (mut s, _, _, pick) = row_history_fixture();
+    s.begin_undo_group();
+    s.execute("appearance.copyFrom", &pick).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.end_undo_group(true);
+    assert_eq!(s.appearance_item(), Some(0));
+    assert!(!s.fill_active);
+}
+
+/// Batch commits save both active and explicitly inactive baselines, including a grouped first edit.
+#[test]
+fn row_history_batch_commits_keep_the_initial_row() {
+    for active in [false, true] {
+        for grouped in [false, true] {
+            let (mut s, _, dst, pick) = row_history_fixture();
+            if !active {
+                s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+            }
+            let before = node(&s, dst);
+            if grouped {
+                s.begin_undo_group();
+                s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+            }
+            let undo = undo_len(&s);
+            assert!(s.execute("command.batch", &json!({"commands": [{"command": "appearance.copyFrom", "params": {"source": u64::MAX}}]})).is_err());
+            assert_eq!(undo_len(&s), undo);
+            s.execute("command.batch", &json!({"commands": [{"command": "appearance.copyFrom", "params": pick}]})).unwrap();
+            s.end_undo_group(false);
+            s.execute("appearance.setActiveItem", &json!({"index": 2})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(node(&s, dst), before);
+            assert_eq!(s.appearance_item(), active.then_some(0));
+        }
+    }
+}
+
+/// A panel reselection cancels automatic preview restoration, but cannot discard the undo baseline.
+#[test]
+fn row_history_preview_reselection_keeps_the_undo_baseline() {
+    for cancel in [false, true] {
+        let (mut s, _, dst, pick) = row_history_fixture();
+        let before = node(&s, dst);
+        s.begin_interaction("Eyedropper").unwrap();
+        s.preview("appearance.copyFrom", &pick).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+        if cancel {
+            s.cancel_interaction().unwrap();
+            assert_eq!(s.appearance_item(), Some(1));
+        } else {
+            s.commit_interaction().unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.appearance_item(), Some(0));
+        }
+        assert_eq!(node(&s, dst), before);
+    }
+}
+
+/// Scope rollback uses its start row, even if the first edit captured a later panel selection.
+#[test]
+fn row_history_scope_uses_its_start_row() {
+    for joined in [false, true] {
+        let (mut s, _, dst, pick) = row_history_fixture();
+        if joined {
+            s.begin_undo_group();
+        }
+        let before = node(&s, dst);
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+        s.execute("appearance.copyFrom", &pick).unwrap();
+        s.end_undo_scope(scope, true);
+        assert_eq!(node(&s, dst), before);
+        assert_eq!(s.appearance_item(), Some(0));
+        s.end_undo_group(false);
+    }
+}
+
+/// Canceling a joined scope restores the enclosing step's metadata, including an earlier remap.
+#[test]
+fn row_history_joined_scope_keeps_only_the_enclosing_edits() {
+    for earlier_remap in [false, true] {
+        let (mut s, _, dst, pick) = row_history_fixture();
+        s.begin_undo_group();
+        if earlier_remap {
+            s.execute("appearance.copyFrom", &pick).unwrap();
+        } else {
+            s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+        }
+        let before = node(&s, dst);
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("appearance.addFill", &json!({})).unwrap();
+        s.end_undo_scope(scope, true);
+        assert_eq!(node(&s, dst), before);
+        s.end_undo_group(false);
+        s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), Some(if earlier_remap { 0 } else { 1 }));
+    }
+}
+
+/// Outside dialog commands edit the baseline's row; no-op and failed commands restore the shown preview.
+#[test]
+fn row_history_dialog_outside_commands_use_the_matching_document_row() {
+    for mode in 0..4 {
+        let (mut s, _, dst, pick) = row_history_fixture();
+        s.begin_interaction("Eyedropper").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+        s.preview("appearance.copyFrom", &pick).unwrap();
+        assert_eq!(s.appearance_item(), Some(1));
+        match mode {
+            0 => {
+                s.execute("paint.setStroke", &json!({"color": "#ffff00"})).unwrap();
+            }
+            1 => {
+                s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+            }
+            2 => {
+                assert!(s.execute("paint.setStroke", &json!({"color": "invalid"})).is_err());
+            }
+            _ => {
+                s.execute("paint.toggleActive", &json!({"fill": true})).unwrap();
+                assert!(s.fill_active);
+            }
+        }
+        if mode > 0 {
+            assert_eq!(s.appearance_item(), Some(1));
+        }
+        s.cancel_interaction().unwrap();
+        if mode == 3 {
+            assert!(s.fill_active);
+        }
+        let n = node(&s, dst);
+        assert_eq!(n.appearance.items.len(), 2);
+        assert_eq!(n.appearance.stroke_at(Some(1)).unwrap().paint.color().unwrap().to_hex(), "#00ff00");
+        if mode == 0 {
+            assert_eq!(n.appearance.stroke_at(Some(0)).unwrap().paint.color().unwrap().to_hex(), "#ffff00");
+            assert_eq!(s.appearance_item(), Some(0));
+        }
+    }
+}
+
+/// Replacing an equal-length stack saves an inactive baseline; appends and other targets keep the row.
+#[test]
+fn row_history_replacements_record_inactive_rows_and_respect_other_targets() {
+    for active in [false, true] {
+        let mut s = session();
+        let (src, dst) = source_and_type_with_a_fill(&mut s);
+        s.execute("select.set", &json!({"ids": [src.0]})).unwrap();
+        s.execute("appearance.removeItem", &json!({"index": 1})).unwrap();
+        s.execute("select.set", &json!({"ids": [dst.0]})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": if active { json!(0) } else { Value::Null }})).unwrap();
+        let original = node(&s, dst);
+        s.execute("appearance.copyFrom", &json!({"source": dst.0, "ids": [src.0]})).unwrap();
+        assert_eq!(s.appearance_item(), active.then_some(0));
+        s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0], "append": true})).unwrap();
+        assert_eq!(s.appearance_item(), active.then_some(0));
+        s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), active.then_some(0));
+        // Change the source paint so the explicit copy replaces a one-fill stack with a different one.
+        s.execute("paint.setFill", &json!({"ids": [src.0], "color": "#ffff00"})).unwrap();
+        s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+        assert_eq!(s.appearance_item(), None);
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        s.execute("paint.toggleActive", &json!({"fill": false})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), active.then_some(0));
+        assert_eq!(s.fill_active, active);
+        assert_eq!(node(&s, dst), original);
+    }
+}
+
+/// An earlier remap in a group does not turn a later ordinary or refused scope edit into a row edit.
+#[test]
+fn row_history_joined_scope_without_row_edits_keeps_panel_actions() {
+    for failed in [false, true] {
+        let (mut s, _, dst, pick) = row_history_fixture();
+        s.begin_undo_group();
+        s.execute("appearance.copyFrom", &pick).unwrap();
+        let before = node(&s, dst);
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 2})).unwrap();
+        if failed {
+            assert!(s.execute("appearance.copyFrom", &json!({"source": u64::MAX})).is_err());
+        } else {
+            s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+        }
+        s.end_undo_scope(scope, true);
+        assert_eq!(node(&s, dst), before);
+        assert_eq!(s.appearance_item(), Some(2));
+        s.end_undo_group(false);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), Some(0));
+    }
+}
+
+/// Ordinary previews do not remap rows, so outside commands honor a later panel selection.
+#[test]
+fn row_history_outside_commands_keep_manual_rows_during_ordinary_previews() {
+    for failed in [false, true] {
+        let (mut s, _, dst, _) = row_history_fixture();
+        s.begin_interaction("Move").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+        s.preview("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+        if failed {
+            assert!(s.execute("paint.setStroke", &json!({"color": "invalid"})).is_err());
+        } else {
+            s.execute("paint.setStroke", &json!({"color": "#ffff00"})).unwrap();
+        }
+        assert_eq!(s.appearance_item(), Some(1));
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.appearance_item(), Some(1));
+        let n = node(&s, dst);
+        assert_eq!(n.appearance.stroke_at(Some(0)).unwrap().paint.color().unwrap().to_hex(), "#000000");
+        assert_eq!(n.appearance.stroke_at(Some(1)).unwrap().paint.color().unwrap().to_hex(), if failed { "#00ff00" } else { "#ffff00" });
+        let (mut s, _, _, _) = row_history_fixture();
+        s.begin_interaction("Move").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+        s.preview("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+        if failed {
+            assert!(s.execute("paint.toggleActive", &json!({"fill": "invalid"})).is_err());
+        } else {
+            s.execute("paint.toggleActive", &json!({"fill": true})).unwrap();
+        }
+        assert_eq!(s.fill_active, !failed);
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.fill_active, !failed);
+    }
+}

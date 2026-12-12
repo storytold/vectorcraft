@@ -45,6 +45,8 @@ pub struct HistoryEntry {
     pub(crate) appearance_item: Option<Option<crate::cmd::appearance::ActiveItem>>,
     /// The step remapped rows; ordinary paint edits leave gradient-mark restoration in charge.
     pub(crate) appearance_item_changed: bool,
+    /// Row edits accumulated by an open group, so a scope can distinguish its own remaps.
+    pub(crate) appearance_item_remaps: u64,
 }
 
 impl Clone for HistoryEntry {
@@ -67,6 +69,7 @@ impl Clone for HistoryEntry {
             gradient_marks: self.gradient_marks,
             appearance_item: self.appearance_item.clone(),
             appearance_item_changed: self.appearance_item_changed,
+            appearance_item_remaps: self.appearance_item_remaps,
         }
     }
 }
@@ -123,6 +126,7 @@ impl HistoryEntry {
             gradient_marks: None,
             appearance_item: None,
             appearance_item_changed: false,
+            appearance_item_remaps: 0,
         }
     }
 
@@ -173,6 +177,7 @@ impl HistoryEntry {
             gradient_marks: None,
             appearance_item: None,
             appearance_item_changed: false,
+            appearance_item_remaps: 0,
         }
     }
 

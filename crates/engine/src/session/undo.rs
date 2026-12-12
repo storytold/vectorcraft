@@ -107,6 +107,7 @@ impl Session {
         let paint_before = self.paint.clone();
         let mut paints_restored = false;
         let active = self.active().map(|st| st.uid);
+        let mut restored_item = None;
         for st in &mut self.docs {
             if only.is_some_and(|uid| uid != st.uid) {
                 continue;
@@ -133,7 +134,7 @@ impl Session {
                     && e.appearance_item_changed
                     && let Some(item) = e.appearance_item
                 {
-                    self.active_appearance_item = item;
+                    restored_item = Some(item);
                 }
                 kept = kept.without_art_in(st.uid);
                 if let Some(m) = e.gradient_marks {
@@ -157,6 +158,9 @@ impl Session {
                 journal.extend(g.journal);
                 steps.extend(g.steps);
             }
+        }
+        if let Some(item) = restored_item {
+            self.restore_appearance_item(item);
         }
         // Clear current marks on all restored art and on changed default paints before applying any saved marks.
         if paints_restored {
@@ -269,6 +273,13 @@ impl Session {
             .as_ref()
             .and_then(|g| g.first.as_ref())
             .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)).and_then(|e| e.color_mode_paints.clone()));
+        let row_metadata = st
+            .undo_group
+            .as_ref()
+            .and_then(|g| g.first.as_ref())
+            .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)))
+            .map(|e| (e.appearance_item.clone(), e.appearance_item_changed));
+        let row_remaps = st.history.undo.last().map_or(0, |e| e.appearance_item_remaps);
         let paint = self.paint.clone();
         let joined = st.undo_group.as_ref().map(|g| (st.doc.clone(), st.selection.clone(), g.first.clone()));
         let isolation = st.isolation;
@@ -276,7 +287,7 @@ impl Session {
             self.begin_undo_group();
         }
         let appearance_item = self.active_appearance_item.clone();
-        Some(UndoScope { uid, appearance_item, journal, joined, isolation, paint, color_mode_paints })
+        Some(UndoScope { uid, appearance_item, row_metadata, row_remaps, journal, joined, isolation, paint, color_mode_paints })
     }
 
     /// End `scope` in its own document, whichever document is active now; undo groups open in other
@@ -287,7 +298,19 @@ impl Session {
     /// that the scope's first edit recorded goes too. The open undo groups drop the cut entries.
     pub fn end_undo_scope(&mut self, scope: UndoScope, cancel: bool) {
         let Some((doc, selection, first)) = scope.joined else {
+            let restore = cancel
+                && self.active().is_some_and(|st| {
+                    st.uid == scope.uid
+                        && st
+                            .undo_group
+                            .as_ref()
+                            .and_then(|g| g.first.as_ref())
+                            .is_some_and(|f| st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, f) && e.appearance_item_changed))
+                });
             self.end_document_undo_group(scope.uid, cancel);
+            if restore {
+                self.restore_appearance_item(scope.appearance_item);
+            }
             return;
         };
         let menu = self.menu.clone();
@@ -298,7 +321,11 @@ impl Session {
         if !cancel || !newest {
             return;
         }
-        let rows_changed = st.history.undo.last().is_some_and(|e| e.appearance_item_changed);
+        let rows_changed = st
+            .history
+            .undo
+            .last()
+            .is_some_and(|e| if first.is_some() { e.appearance_item_remaps != scope.row_remaps } else { e.appearance_item_changed });
         let colors_changed = st.history.undo.last().and_then(|e| e.color_mode_paints.as_ref()) != scope.color_mode_paints.as_ref();
         match &first {
             // The scope's first edit recorded the group's step.
@@ -308,6 +335,11 @@ impl Session {
             }
             Some(f) if g.first.as_ref().is_some_and(|now| Arc::ptr_eq(now, f)) => {
                 if let Some(e) = st.history.undo.last_mut() {
+                    if let Some((item, changed)) = scope.row_metadata {
+                        e.appearance_item = item;
+                        e.appearance_item_changed = changed;
+                        e.appearance_item_remaps = scope.row_remaps;
+                    }
                     e.color_mode_paints = scope.color_mode_paints;
                     e.recost_paints();
                 }
@@ -327,7 +359,7 @@ impl Session {
         }
         st.revision += 1;
         if rows_changed && active == Some(scope.uid) {
-            self.active_appearance_item = scope.appearance_item;
+            self.restore_appearance_item(scope.appearance_item);
         }
         if colors_changed {
             self.paint = scope.paint;

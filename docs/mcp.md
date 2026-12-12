@@ -9129,7 +9129,9 @@ branch sets all of it. With every fill and stroke attribute picked up and applie
 the whole appearance stack of each path, compound path and type object it reaches, whichever Appearance panel row is
 active. A copy onto the selection makes an exception for type with an active object paint row: even a whole copy
 writes its focal rows and keeps its characters' paint of the kinds its stack holds. Type with rows of its own
-otherwise gets the picked rows below its Characters row, and its characters keep no fill or stroke. A copy of some
+otherwise gets the picked rows below its Characters row, and its characters keep no fill or stroke.
+An explicit `ids` whole copy follows that replacement rule and clears the active row on a replaced stack;
+Undo and Redo restore the row with its stack and bring that row's fill or stroke proxy forward. A copy of some
 fill or stroke attributes without `append` onto the selection writes the focal fill and stroke of each selected path, compound path
 and type object: the Appearance panel's active row where it is a row of that kind (in the other selected objects, the row equal to it, else the row at the same place, as a swatch click
 picks it), otherwise the topmost row of that kind, and leaves the other rows as they are. A selected group's members

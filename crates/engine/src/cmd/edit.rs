@@ -847,6 +847,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.effect = e.effect;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
+    turned.appearance_item_remaps = e.appearance_item_remaps;
     turned.appearance_item = restored_item.as_ref().map(|_| appearance_item);
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
@@ -866,7 +867,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
     if let Some(item) = restored_item {
-        s.active_appearance_item = item;
+        s.restore_appearance_item(item);
     }
     let paint_restored = paints.is_some();
     if let Some((before, _)) = paints {
@@ -903,6 +904,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.effect = e.effect;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
+    turned.appearance_item_remaps = e.appearance_item_remaps;
     turned.appearance_item = restored_item.as_ref().map(|_| appearance_item);
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
@@ -921,7 +923,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
     if let Some(item) = restored_item {
-        s.active_appearance_item = item;
+        s.restore_appearance_item(item);
     }
     let paint_restored = paints.is_some();
     if let Some((_, after)) = paints {
