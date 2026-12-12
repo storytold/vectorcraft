@@ -163,6 +163,31 @@ fn missing_fonts_are_asked_about_after_the_missing_links() {
     assert!(!is_open::<MissingFontsDialog>(&app));
 }
 
+/// A PDF whose text opened as type says that it can open with its text as outlines, and where the
+/// PDF Text preference is (`pdfOutlines`); a VectorCraft document does not.
+#[test]
+fn a_pdf_with_editable_text_points_to_the_pdf_text_preference() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let root = folder("pdf-outlines");
+    let mut app = app_for(&root);
+    let font = format!("/Font << /F1 {} 0 R >>", first_extra(1));
+    let page = PdfPage { resources: font, ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET") };
+    let pdf = root.join("text.pdf");
+    std::fs::write(&pdf, pdf_with(&[page], &["<< /Type /Font /Subtype /Type1 /BaseFont /NoSuchFontFamily >>"], None)).unwrap();
+    open(&mut app, &pdf);
+    pump(&mut app);
+    assert_eq!(family(&app).as_deref(), Some("No Such Font Family"));
+    assert_eq!(fields(&app).unwrap()["pdfOutlines"], true, "a PDF read with its text as type");
+    assert!(set_field(&app, "pdfOutlines", json!(false)).is_err(), "read only");
+    answer_cancel(&mut app);
+    let doc = root.join("doc.vectorcraft");
+    save_doc(&mut app, &doc, "No Such Font Family", false);
+    open(&mut app, &doc);
+    pump(&mut app);
+    assert_eq!(family(&app).as_deref(), Some("No Such Font Family"));
+    assert_eq!(fields(&app).unwrap()["pdfOutlines"], false, "a VectorCraft document");
+}
+
 #[test]
 fn the_documents_fonts_folder_is_offered_and_searched_off_the_ui_thread() {
     let root = folder("package");

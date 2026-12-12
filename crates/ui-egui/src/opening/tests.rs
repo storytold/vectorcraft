@@ -114,6 +114,16 @@ fn wait_read(app: &mut VectorcraftApp) {
     }
 }
 
+/// Wait until every file being opened has been read, and hand [`poll`] the error `e` in place of each result.
+pub(crate) fn fail_reads(app: &mut VectorcraftApp, e: &str) {
+    for p in &mut app.opening.pending {
+        let (tx, done) = std::sync::mpsc::channel();
+        let _ = p.done.recv();
+        let _ = tx.send(Err(e.to_string()));
+        p.done = done;
+    }
+}
+
 std::thread_local! {
     /// Opening happens off the UI thread in this test ([`with_threads`]).
     static THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -132,7 +142,6 @@ pub(crate) fn with_threads<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Wait until every file being opened has been read, then open the files that may open now.
 /// Whether the missing-fonts question is open once a frame has drawn the dialogs.
 fn asks_fonts(app: &mut VectorcraftApp) -> bool {
     let ctx = app.ui_ctx.clone().expect("a window context");
@@ -140,6 +149,7 @@ fn asks_fonts(app: &mut VectorcraftApp) -> bool {
     open_dialogs(app).iter().any(|d| d.key.as_deref() == Some(crate::dialogs::missing_fonts::KIND))
 }
 
+/// Wait until every file being opened has been read, then open the files that may open now.
 pub(crate) fn open_ready(app: &mut VectorcraftApp) {
     wait_read(app);
     poll(app);
@@ -525,6 +535,34 @@ fn a_file_asked_for_again_while_it_is_read_opens_once() {
     assert_eq!(app.session.documents().len(), 1);
 }
 
+/// A PDF read off the UI thread takes the PDF Text preference: with Outlines its text opens as
+/// outlines, with Editable as type.
+#[test]
+fn a_pdf_opened_off_the_ui_thread_takes_the_pdf_text_preference() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let font = format!("/Font << /F1 {} 0 R >>", first_extra(1));
+    let page = PdfPage { resources: font, ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET") };
+    let bytes = pdf_with(&[page], &["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"], None);
+    let dir = crate::tests_folder::Folder::new("opening-pdf-text");
+    let file = dir.file("one.pdf", &bytes);
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+    let types = |app: &VectorcraftApp| {
+        let mut n = 0;
+        app.session.active().unwrap().doc.walk(|node| n += usize::from(matches!(node.kind, vectorcraft_doc::NodeKind::Text(_))));
+        n
+    };
+    for (pref, want) in [("outlines", 0), ("text", 1)] {
+        app.run("prefs.set", json!({"key": "pdfTextAs", "value": pref})).unwrap();
+        crate::io::open_file(&mut app, &file, true).unwrap();
+        assert_eq!(app.opening.pending.len(), 1, "read off the UI thread: {pref}");
+        open_ready(&mut app);
+        assert_eq!(types(&app), want, "{pref}");
+        app.run("file.close", json!({})).unwrap();
+        app.ui.pending_fonts.clear();
+    }
+}
+
 /// A document asked for again while a dialog was open, closed meanwhile, opens again once the
 /// dialog closes and asks about its fonts; a file read meanwhile waits for that question too, so
 /// the dialog acts on its own document (#5369).
@@ -709,11 +747,18 @@ fn a_file_opened_while_a_panel_shows_in_its_flyout_opens() {
     assert!(!app.ui.status.starts_with("Opening"), "{}", app.ui.status);
 }
 
-/// A window with a document and the Image Trace panel showing in its icon column's flyout → the app and a runner of
-/// whole app frames.
+/// A window with a document and the Image Trace panel showing in its icon column's flyout ([`panel_in_flyout`]) → the
+/// app and a runner of whole app frames.
 pub(crate) fn with_panel_in_flyout() -> (VectorcraftApp, impl FnMut(&mut VectorcraftApp)) {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
     app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    panel_in_flyout(app)
+}
+
+/// `app` in a window (the one it has, or a new one) with the Image Trace panel showing in its icon column's flyout → the
+/// app and a runner of whole app frames.
+pub(crate) fn panel_in_flyout(app: VectorcraftApp) -> (VectorcraftApp, impl FnMut(&mut VectorcraftApp)) {
+    let mut app = if app.ui_ctx.is_some() { app } else { crate::testing::windowed(app) };
     let ctx = app.ui_ctx.clone().expect("a window");
     let mut time = 0.0;
     let mut frame = move |app: &mut VectorcraftApp| {
