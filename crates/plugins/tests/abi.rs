@@ -477,8 +477,67 @@ fn the_echo_exporter_writes_what_it_is_given() {
     for doc in ["{}", r#"{"a":1}"#, r#"{"ab":12}"#, r#"{"format":"vectorcraft","é":"\u0000"}"#] {
         assert_eq!(decoded(export::run(&input, doc.as_bytes(), &Value::Null, target).unwrap()), doc);
     }
-    let sent: Value = serde_json::from_str(&decoded(export::run(&params, b"{}", &Value::Null, target).unwrap())).unwrap();
+    let mut sent: Value = serde_json::from_str(&decoded(export::run(&params, b"{}", &Value::Null, target).unwrap())).unwrap();
+    for key in ["fuel", "timeMs"] {
+        assert!(sent["_context"][key].as_u64().is_some_and(|f| f > 0), "{key}: {sent}");
+        sent["_context"].as_object_mut().unwrap().remove(key);
+    }
     assert_eq!(sent, json!({"_context": {"mode": "export", "extension": "txt", "name": "a"}}));
+}
+
+/// An export's `_context.fuel` is the instructions the run gets: an export that needs more than it
+/// is told is stopped, one that needs less finishes, and a longer document is told more. Its
+/// `_context.timeMs` is the time budget it runs on, an export's, not the plug-in's own.
+#[test]
+fn an_export_is_told_the_instructions_it_may_run() {
+    use vectorcraft_plugins::export::{self, Target};
+    let target = Target { extension: "tst", name: "a" };
+    let limits = Limits { export_fuel: 500_000, fuel_per_byte: 1_000, wall_time_ms: 8_000, export_wall_time_ms: 7_000, ..Limits::default() };
+    let manifest = tpl::exporter("test.export.fuel", r#"["tst"]"#, "{}");
+    let echo = Plugin::load(&build(&tpl::echo_exporter(&manifest, tpl::Echo::Params)), limits.clone()).unwrap();
+    let told = |doc: &[u8], key: &str| -> u64 {
+        let out = export::run(&echo, doc, &Value::Null, target).unwrap();
+        let sent: Value = serde_json::from_slice(&base64_decode(&out.data_base64)).unwrap();
+        sent["_context"][key].as_u64().unwrap()
+    };
+    let (short, long) = (told(b"{}", "fuel"), told(br#"{"objects":[1,2,3,4,5,6,7,8,9]}"#, "fuel"));
+    assert!(long > short, "{long} {short}");
+    let time = told(b"{}", "timeMs");
+    assert_eq!(time, export::limits(&echo).wall_time_ms);
+    assert_ne!(time, limits.wall_time_ms);
+    // A run of more steps than it is told instructions is stopped; one of a fiftieth of them finishes.
+    let spin = |steps: u64| Plugin::load(&build(&tpl::spinning(&manifest, steps, r#"{"dataBase64":""}"#)), limits.clone()).unwrap();
+    assert_eq!(export::run(&spin(short), b"{}", &Value::Null, target).map(|_| ()), Err(Error::Limit("instruction budget".into())));
+    assert!(export::run(&spin(short / 50), b"{}", &Value::Null, target).is_ok());
+}
+
+/// An import's and a place's `_context` name the instructions the run gets and its time budget, as
+/// an export's do: an import that needs more instructions than it is told is stopped, one that
+/// needs less finishes, a longer file is told more, and the time is an import's budget.
+#[test]
+fn an_import_is_told_the_instructions_it_may_run() {
+    use vectorcraft_plugins::import::{self, Mode, Source};
+    let source = Source { extension: "tst", name: "a" };
+    let limits = Limits { export_fuel: 500_000, fuel_per_byte: 1_000, wall_time_ms: 8_000, export_wall_time_ms: 7_000, ..Limits::default() };
+    let manifest = r#"{"id":"test.import.fuel","name":"Test","version":"1","kind":"importer","extensions":["tst"],"place":true,"params":{}}"#;
+    let one = r#"{"objects":[{"type":"path","path":{"subpaths":[{"closed":false,"anchors":[{"p":[0,0]},{"p":[1,0]}]}]}}]}"#;
+    let budget = import::limits(&Plugin::load(&build(&tpl::returning(manifest, one)), limits.clone()).unwrap());
+    let (short, long) = (br#"{}"#.as_slice(), br#"{"objects":[1,2,3,4,5,6,7,8,9]}"#.as_slice());
+    assert!(budget.run_fuel(long.len()) > budget.run_fuel(short.len()));
+    assert_ne!(budget.wall_time_ms, limits.wall_time_ms);
+    // The importer finds what it is told among its parameters, or declines.
+    for (file, mode) in [(short, Mode::Import), (long, Mode::Import), (short, Mode::Place)] {
+        for needle in [format!(r#""fuel":{},"#, budget.run_fuel(file.len())), format!(r#""timeMs":{}}}"#, budget.wall_time_ms)] {
+            let wasm = build(&tpl::when_given_else(manifest, tpl::Given::Params, &needle, one, r#"{"error":"not told"}"#));
+            let p = Plugin::load(&wasm, limits.clone()).unwrap();
+            assert_eq!(import::run_as(&p, file, &Value::Null, source, mode).map(|i| i.objects.len()), Ok(1), "{needle}");
+        }
+    }
+    // A run of more steps than it is told instructions is stopped; one of a fiftieth of them finishes.
+    let told = budget.run_fuel(short.len());
+    let spin = |steps: u64| Plugin::load(&build(&tpl::spinning(manifest, steps, one)), limits.clone()).unwrap();
+    assert_eq!(import::run(&spin(told), short, &Value::Null, source).map(|_| ()), Err(Error::Limit("instruction budget".into())));
+    assert!(import::run(&spin(told / 50), short, &Value::Null, source).is_ok());
 }
 
 /// Standard base64 (RFC 4648, padded), decoded here so the test needs no other crate.

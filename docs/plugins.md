@@ -1411,12 +1411,18 @@ selection's centre, else the first; `documentData` (filters) what the plug-in la
 it keeps something; see Output); `document` (filters and commands whose manifest lists `context`) the [document
 information](#document-information) asked for. A live effect's `item` says where it sits: `"object"` (one of the object's effects), or
 `{"fill": i}` / `{"stroke": i}` (in the own effects of the object's `i`th fill or stroke, counted from the bottom as in
-`fills` and `strokes`). An export's `_context` is `{"mode": "export", "extension": "plt", "name": "Poster"}` instead:
-the extension of the file being written (one the exporter lists) and its name without the extension (the document's name
-when the export is not given a path), which some formats keep in their header. An import's `_context` is `{"mode":
-"import", "extension": "plt", "name": "Poster"}`: the extension of the file being opened and its name without the
-extension. A place's `_context` is the same with `"mode": "place"`; the importer is given nothing of the document the
-file is placed in.
+`fills` and `strokes`). An export's `_context` is `{"mode": "export", "extension": "plt", "name": "Poster", "fuel":
+10000480000, "timeMs": 300000}` instead: the extension of the file being written (one the exporter lists) and its name
+without the extension (the document's name when the export is not given a path), which some formats keep in their
+header. `fuel` is the instructions this run may use, the export's budget plus 4,000 for each byte of this document, and
+`timeMs` the milliseconds it may take ([the sandbox](#the-sandbox)). The run is stopped at whichever it reaches first,
+with no file written, so an exporter that can estimate its own work declines with a message of its own (`{"error": …}`)
+before it starts instead. `fuel` is exact; how much work fits in `timeMs` depends on the computer. Hosts from before
+`fuel` and `timeMs` leave them out. An import's `_context` is `{"mode": "import", "extension": "plt", "name": "Poster",
+"fuel": 10000480000, "timeMs": 300000}`: the extension of the file being opened, its name without the extension, and
+the instructions and time the run may use, an import's budget plus 4,000 for each byte of the file, as for an export. A
+place's `_context` is the same with `"mode": "place"`; the importer is given nothing of the document the file is placed
+in.
 
 ### Output
 
