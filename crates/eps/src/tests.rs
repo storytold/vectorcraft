@@ -1390,6 +1390,21 @@ fn binary_colorized_images_are_ink_stencils_at_both_levels() {
     }
 }
 
+/// An opaque colorized image is an image of its ink's tints at both levels, black and white pixels
+/// included: no stencil, no color key and no transparency warning, so its white pixels knock out.
+#[test]
+fn an_opaque_colorized_image_writes_every_pixel_as_a_sample() {
+    let mut d = colorized_doc(vec![0, 255, 128], Some(Paint::Solid { color: Color::rgb8(255, 0, 0), swatch: Some("Ink".into()), tint: 1.0 }));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    for level in [Level::Two, Level::Three] {
+        let (ps, samples, warnings) = colorized_samples(&d, level);
+        assert!(!ps.contains("imagemask") && ps.contains("/ImageType 1") && !ps.contains("/MaskColor"), "{level:?}: {ps}");
+        assert_eq!(samples, vec![255, 0, 127], "{level:?}");
+        assert!(warnings.is_empty(), "{level:?}: {warnings:?}");
+    }
+}
+
 #[test]
 fn one_bit_source_uses_the_same_stencil_coverage() {
     let mut d = colorized_doc(vec![0, 255, 255], Some(Paint::solid(Color::rgb8(0, 0, 255))));
@@ -2711,4 +2726,97 @@ fn edit_payloads_and_bounded_malformed_inputs_preserve_benign_fixtures() {
     // Unterminated PostScript string at EOF is refused cleanly.
     let unterminated = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n%%EndComments\n(unterminated";
     assert!(import_with(unterminated, false).is_err());
+}
+
+/// Process tint midtones are converted after mixing in their source model.
+#[test]
+fn opaque_process_tints_mix_before_eps_color_conversion() {
+    // GUARDS: Lab midtones were mixed between converted output endpoints.
+    let color = Color::lab(50.0, 80.0, 70.0);
+    let mut d = colorized_doc(vec![127, 255, 0], Some(Paint::solid(color)));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let want: Vec<_> =
+        [128.0 / 255.0, 0.0, 1.0].into_iter().flat_map(|t| color.tinted(t).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
+    for level in [Level::Two, Level::Three] {
+        let (_, samples, warnings) = colorized_samples(&d, level);
+        assert_eq!(samples, want, "{level:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
+/// RGB process tints flatten alpha after conversion, as explicit RGB pixels do at both levels.
+#[test]
+fn opaque_process_alpha_flattens_in_the_output_color_space() {
+    // GUARDS: source alpha changed Lab tint conversion instead of mixing the converted tint with paper.
+    let color = Color::lab(50.0, 80.0, 70.0);
+    for alpha in [96, 255] {
+        let mut d = colorized_doc(vec![0, 127, 255], Some(Paint::solid(color)));
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let mut png = Vec::new();
+        image::GrayAlphaImage::from_raw(3, 1, vec![0, alpha, 127, alpha, 255, alpha])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        d.images.insert("gray".into(), ImageBlob::png(png));
+        let mut control = d.clone();
+        control.node_mut(id).unwrap().extras_mut().colorize = None;
+        let rgba: Vec<_> = [255u8, 128, 0]
+            .into_iter()
+            .flat_map(|dark| {
+                let [r, g, b] = color.tinted(f32::from(dark) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                [r, g, b, alpha]
+            })
+            .collect();
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(3, 1, rgba).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        control.images.insert("gray".into(), ImageBlob::png(png));
+        for level in [Level::Two, Level::Three] {
+            let (_, actual, _) = colorized_samples(&d, level);
+            let (_, expected, _) = colorized_samples(&control, level);
+            assert_eq!(actual.len(), 9);
+            assert_eq!(actual.len(), expected.len());
+            assert!(actual.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1), "{level:?} alpha {alpha}: {actual:?} vs {expected:?}");
+        }
+    }
+}
+
+/// Selected process plates use the converted source tint before alpha is flattened.
+#[test]
+fn opaque_overprint_process_tints_are_converted_before_plate_selection() {
+    // GUARDS: process overprint passes scaled converted endpoints instead of converting each tint.
+    use vectorcraft_color::cms;
+    let intent = cms::active().settings().intent;
+    for color in [Color::lab(50.0, 20.0, 30.0), Color::gray(0.7), Color::cmyk(0.2, 0.8, 0.4, 0.1)] {
+        let full = color.to_cmyk_managed(intent);
+        let channels: Vec<_> = (0..4).filter(|&i| full[i] > 0.0).collect();
+        assert!(!channels.is_empty());
+        for alpha in [96, 255] {
+            let mut d = colorized_doc(vec![127], Some(Paint::solid(color)));
+            d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+            let id = d.layers[0].children().unwrap()[0].id;
+            let node = d.node_mut(id).unwrap();
+            node.extras_mut().colorize_opaque = true;
+            node.extras_mut().colorize_overprint = true;
+            let mut png = Vec::new();
+            image::GrayAlphaImage::from_raw(1, 1, vec![127, alpha])
+                .unwrap()
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            d.images.insert("gray".into(), ImageBlob::png(png));
+            let converted = color.tinted(128.0 / 255.0).to_cmyk_managed(intent);
+            for level in [Level::Two, Level::Three] {
+                let (_, actual, _) = colorized_samples(&d, level);
+                let selected = if level == Level::Two { &channels[..1] } else { channels.as_slice() };
+                let expected: Vec<_> = selected.iter().map(|&i| (converted[i] * f32::from(alpha)).round() as u8).collect();
+                assert!(!actual.is_empty());
+                assert_eq!(actual.len(), expected.len());
+                assert!(
+                    actual.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "{color:?} {level:?} alpha {alpha}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
 }

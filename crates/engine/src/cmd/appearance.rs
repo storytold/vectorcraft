@@ -318,10 +318,12 @@ pub(crate) fn item_target_at(s: &Session, p: &Value, key: &str, cmd: &str) -> Re
 }
 
 impl ItemTarget {
-    /// Objects a fill/stroke edit changes: the selected objects' own stacks when an item is
-    /// targeted, else the painted leaves ([`paint_targets`]).
+    /// Returns the objects a fill or stroke edit changes: their own stacks when an item is
+    /// targeted, else the painted leaves ([`paint_targets`]). With `target: "contents"`, plain
+    /// groups and layers expand without promotion to their appearance owners.
     pub(crate) fn targets(self, s: &Session, p: &Value) -> Result<Vec<NodeId>> {
         match self {
+            ItemTarget::Top if targets_contents(p)? => super::contents_targets(s, &super::targets(s, p)?),
             ItemTarget::Top => paint_targets(s, p),
             ItemTarget::Item { .. } => appearance_targets(s, p),
         }
@@ -341,7 +343,9 @@ impl ItemTarget {
     pub(crate) fn targets_and_skipped(self, s: &Session, p: &Value, fill: bool) -> Result<(Vec<NodeId>, bool)> {
         let mut ids = self.targets(s, p)?;
         // An item edit of the contents of a Live Paint group goes to its parts of the edited kind too.
-        let skipped = if self == ItemTarget::Top {
+        let skipped = if self == ItemTarget::Top && targets_contents(p)? {
+            super::paint::live_paint_contents_skipped(&s.doc()?.doc, &super::targets(s, p)?, fill)
+        } else if self == ItemTarget::Top {
             super::paint::live_paint_parts_skipped(&s.doc()?.doc, &super::targets(s, p)?, fill)
         } else {
             contents_skipped(s, p, fill)?
@@ -570,17 +574,17 @@ pub(crate) fn subject_roots(s: &Session) -> Result<Vec<NodeId>> {
     }
 }
 
-/// Objects whose own appearance stack a command edits: `ids`/`id` (layers too; an id inside
-/// another given one is dropped), else the [`subject_roots`]; with `target: "contents"` the painted
-/// objects inside the groups and layers among them ([`leaf_targets`]), without the hidden source paths
-/// of Live Paint groups.
+/// Returns the objects whose own appearance stacks a command edits, using `ids`/`id` (including layers)
+/// or the [`subject_roots`], and dropping an id inside another given one.
+/// With `target: "contents"`, plain groups and layers expand without promotion to their appearance
+/// owners ([`super::contents_targets`]), excluding the hidden source paths of Live Paint groups.
 pub(crate) fn appearance_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let roots = appearance_roots(s, p)?;
     if !targets_contents(p)? {
         return Ok(roots);
     }
     let (_, _, hidden) = super::paint::live_paint_split(&s.doc()?.doc, &roots);
-    let mut ids = leaf_targets(s, &roots)?;
+    let mut ids = super::contents_targets(s, &roots)?;
     ids.retain(|id| !hidden.contains(id));
     Ok(ids)
 }
@@ -602,7 +606,7 @@ pub(crate) fn contents_skipped(s: &Session, p: &Value, fill: bool) -> Result<Has
     if !targets_contents(p)? {
         return Ok(HashSet::new());
     }
-    Ok(super::paint::live_paint_parts_skipped(&s.doc()?.doc, &appearance_roots(s, p)?, fill))
+    Ok(super::paint::live_paint_contents_skipped(&s.doc()?.doc, &appearance_roots(s, p)?, fill))
 }
 
 /// The faces and the edges of the Live Paint groups whose contents `p` targets (`target: "contents"`). A command that
@@ -1911,6 +1915,9 @@ fn target_contents(s: &mut Session, p: &Value) -> Result<Value> {
 fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "appearance.copyFrom";
     let clicked = object_param(p, "source", C)?.ok_or_else(|| bad(C, "missing `source` id"))?;
+    // An object in a compound gives the appearance that draws it, the compound's, which is not one of its own targets.
+    let d = &s.doc()?.doc;
+    let clicked = d.node(clicked).map_or(clicked, |n| super::appearance_owner(d, n).id);
     let (reverse, append) = (switch_or(p, "reverse", false, C)?, switch_or(p, "append", false, C)?);
     let defaults_only = switch_or(p, "defaultsOnly", false, C)?;
     if defaults_only && (reverse || append || p.get("ids").is_some()) {
@@ -1929,7 +1936,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some((id, path)) = super::brushsym::selected_part(s)?
     {
         let d = &s.doc()?.doc;
-        let src = Arc::new(d.node(super::path::compound_or_self(d, clicked)).ok_or(EngineError::NoNode(clicked))?.clone());
+        let src = Arc::new(d.node(clicked).ok_or(EngineError::NoNode(clicked))?.clone());
         // Type with rows of its own gives the paints a pick onto whole objects takes from it ([`Picked::of`]).
         let picked = Picked::of(&src);
         let (fill, stroke) = if matches!(src.kind, NodeKind::Text(_)) && !src.appearance.items.is_empty() {
@@ -1938,7 +1945,9 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             (super::paint::proxy_paint(&src, false, None), super::paint::proxy_paint(&src, true, None))
         };
         let a = attrs.appearance;
-        if !vectorcraft_doc::symbol_overrides::takes_part_paint(&src) || !(a.fill.color || a.stroke.color) {
+        // A compound shape has a fill and stroke to give, though an object of a symbol's art cannot be one.
+        let gives_paint = vectorcraft_doc::symbol_overrides::takes_part_paint(&src) || src.is_compound_shape();
+        if !gives_paint || !(a.fill.color || a.stroke.color) {
             return Err(super::brushsym::part_only());
         }
         super::brushsym::edit_part(s, id, &path, "Eyedropper", |o| {
@@ -1980,13 +1989,13 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         // up (its hidden source paths are not what it draws) passes to the next object.
         let d = &s.doc()?.doc;
         let mut first = None;
-        for root in &selected {
-            if d.node(*root).and_then(live_paint_look).is_some() {
-                first = Some(*root);
+        for root in selected.iter().filter_map(|id| d.node(*id)).map(|n| super::appearance_owner(d, n)) {
+            if live_paint_look(root).is_some() {
+                first = Some(root.id);
                 break;
             }
-            let (_, _, hidden) = super::paint::live_paint_split(d, &[*root]);
-            if let Some(leaf) = leaf_targets(s, &[*root])?.into_iter().find(|id| !hidden.contains(id)) {
+            let (_, _, hidden) = super::paint::live_paint_split(d, &[root.id]);
+            if let Some(leaf) = leaf_targets(s, &[root.id])?.into_iter().find(|id| !hidden.contains(id)) {
                 first = Some(leaf);
                 break;
             }
