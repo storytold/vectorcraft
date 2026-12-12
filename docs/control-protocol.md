@@ -957,8 +957,10 @@ Relink: the Links panel's Relink… button and flyout item (or `ui.relinkDialog 
 dialog for the selected images and placed documents (fields `ids`, `links`: `[{name, ids}]`, one row per linked file,
 `scope`: `each`/`selected`/`all`/`missingInFolder`, default `selected`, `path` and `paths`). With nothing selected and
 no `ids`, it fails with "select the images to relink, or pass ids". `ui.dialog.set {field: "path", value}` then `ui.dialog.confirm` runs
-`links.relink {ids, path, scope}` as one undo step; without `path` a file is picked. With `scope: "each"`, each confirm
-takes `path` (or picks a file) for the next row of `links`, adds it to `paths` and keeps the dialog open, returning
+`links.relink {ids, path, scope}` as one undo step. Without `path`, a file is picked. With one placed document and
+Selected Instances, enter a replacement page or artboard number, starting at 1, or leave the field blank to keep the
+current page. The same optional `page` field accepts a positive integer or `null` from `ui.dialog.set`. With
+`scope: "each"`, each confirm takes `path` (or picks a file) for the next row of `links`, adds it to `paths` and keeps the dialog open, returning
 `{next}` (the next row's name); the last row's confirm runs `links.relink {scope: "each", paths}` for every row as one
 undo step. The Links panel (`window.panel {panel: "links"}`) shows `links.list` and the first selected image's
 `links.info`; `links.editOriginal` and `links.reveal` (Edit › Edit Original, Show in Folder) hand the linked file to

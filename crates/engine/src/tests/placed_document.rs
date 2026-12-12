@@ -741,6 +741,48 @@ fn colour_at(doc: &Document, r: Rect) -> [u8; 3] {
 }
 
 #[test]
+fn relink_can_choose_a_page_for_one_placed_document() {
+    let dir = Folder::new("placed-relink-page");
+    for format in ["pdf", "ai"] {
+        let original = dir.file(&format!("original.{format}"));
+        let replacement = dir.file(&format!("replacement.{format}"));
+        pdf_source(&original, format, &[RED, BLUE], 0);
+        pdf_source(&replacement, format, &[BLUE, RED], 1);
+        let mut s = session();
+        let first = place(&mut s, &original);
+        let r = s.execute("file.place", &json!({"path": original, "page": 2, "crop": "media", "at": [70, 60]})).unwrap();
+        let second = NodeId(r["ids"][0].as_u64().unwrap());
+        let old_bounds = bounds(&s, second);
+        let crop = placed(&s, second).page_box;
+
+        s.execute("links.relink", &json!({"ids": [first.0, second.0], "path": replacement})).unwrap();
+        assert_eq!((placed(&s, first).link.page, placed(&s, second).link.page), (Some(1), Some(2)));
+        assert!(near(colour_at(&s.doc().unwrap().doc, old_bounds), RED));
+
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute("links.relink", &json!({"ids": [second.0], "path": replacement, "page": 1})).unwrap();
+        assert_eq!(result["relinked"], json!([second.0]));
+        assert_eq!((placed(&s, second).link.page, placed(&s, second).page_box), (Some(1), crop));
+        assert_eq!(bounds(&s, second), old_bounds);
+        assert!(near(colour_at(&s.doc().unwrap().doc, old_bounds), BLUE));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(*s.doc().unwrap().doc, *before);
+
+        let history = s.doc().unwrap().history.undo.len();
+        for invalid in [
+            json!({"ids": [second.0], "path": replacement, "page": 0}),
+            json!({"ids": [second.0], "path": replacement, "page": 99}),
+            json!({"ids": [first.0, second.0], "path": replacement, "page": 1}),
+            json!({"ids": [second.0], "path": replacement, "page": 1, "scope": "all"}),
+        ] {
+            assert!(s.execute("links.relink", &invalid).is_err(), "{invalid}");
+            assert_eq!(*s.doc().unwrap().doc, *before);
+            assert_eq!(s.doc().unwrap().history.undo.len(), history);
+        }
+    }
+}
+
+#[test]
 fn link_pages_opens_each_picked_pdf_page_as_a_linked_placed_document() {
     let dir = Folder::new("open-pdf-link-pages");
     let src = dir.file("flyer.pdf");

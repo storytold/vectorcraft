@@ -79,7 +79,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Relink",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected ones; with folder and nothing selected, every missing link), path | folder, scope?: selected (default: ids) | all (ids and every other object linked to the same file as one of them, in the layers, opacity-mask art, symbols, graph designs, patterns and the art of stored brushes) | missingInFolder (with path: ids, then every other missing link whose file name is in path's folder, each to the file of its name there; names not there are in notFound; with copy, only images are looked for) | each (with paths), paths?: [{ids, path}] (with scope each, in place of ids, path and folder: each link to its own file; an id in two entries is an error), copy?: false (with path or paths, for images of a saved document: copy the file into the document's folder and link to the copy; the names Name.png, Name 2.png … Name 99.png are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is used; an error for a DCS file that reads plate files of its own), preserve?: transforms|bounds|fileDimensions|fit|fill (how the new file takes each image's place this time, as links.placementOptions describes; default: each image's Placement Options; fit keeps the new file's aspect ratio inside the old bounds: Replace)} link images (or placed documents, each showing the same artboard or page of the new file) to the file at path, or each to the file of its link's name in folder; embedded images become linked; each keeps its bounds. An image changed by Perspective Distort or Free Distort keeps its corners, with the new file's pixels between them, whatever preserve or its Placement Options say, and its clipping is handled as links.update handles it. One undo step → {relinked: [ids], notFound: [file names], copied?: [{from, to}], kept?: [{from, to}] (with copy; to is the file name alone when the document's folder is outside the automation read roots), warnings?: (as links.update's, and, when preserve is given, one naming the distorted images it was not applied to)}",
+            "{ids?: [image or placed document ids] (default: the selected ones; with folder and nothing selected, every missing link), path | folder, scope?: selected (default: ids) | all (ids and every other object linked to the same file as one of them, in the layers, opacity-mask art, symbols, graph designs, patterns and the art of stored brushes) | missingInFolder (with path: ids, then every other missing link whose file name is in path's folder, each to the file of its name there; names not there are in notFound; with copy, only images are looked for) | each (with paths), paths?: [{ids, path}] (with scope each, in place of ids, path and folder: each link to its own file; an id in two entries is an error), copy?: false (with path or paths, for images of a saved document: copy the file into the document's folder and link to the copy; the names Name.png, Name 2.png … Name 99.png are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is used; an error for a DCS file that reads plate files of its own), page?: n (positive, 1-based; a different page or artboard for one placed document with path and scope selected), preserve?: transforms|bounds|fileDimensions|fit|fill (how the new file takes each image's place this time, as links.placementOptions describes; default: each image's Placement Options; fit keeps the new file's aspect ratio inside the old bounds: Replace)} link images (or placed documents, each keeping its current artboard or page unless page is supplied) to the file at path, or each to the file of its link's name in folder; embedded images become linked; each keeps its bounds. An image changed by Perspective Distort or Free Distort keeps its corners, with the new file's pixels between them, whatever preserve or its Placement Options say, and its clipping is handled as links.update handles it. One undo step → {relinked: [ids], notFound: [file names], copied?: [{from, to}], kept?: [{from, to}] (with copy; to is the file name alone when the document's folder is outside the automation read roots), warnings?: (as links.update's, and, when preserve is given, one naming the distorted images it was not applied to)}",
             has_doc,
             relink
         ),
@@ -2472,6 +2472,21 @@ fn each_paths(p: &Value, cmd: &str) -> Result<Vec<(Vec<NodeId>, String)>> {
     Ok(out)
 }
 
+/// A page override needs one placed document and a chosen replacement file.
+fn relink_page(p: &Value, scope: Scope, doc: &Document, ids: &[NodeId], cmd: &str) -> Result<Option<u32>> {
+    let Some(value) = p.get("page").filter(|v| !v.is_null()) else { return Ok(None) };
+    let page = value
+        .as_u64()
+        .and_then(|number| u32::try_from(number).ok())
+        .filter(|page| *page > 0)
+        .ok_or_else(|| bad(cmd, "page must be a positive whole number"))?;
+    let one_document = matches!(ids, [id] if matches!(stored(doc, *id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(_))));
+    if scope != Scope::Selected || str_param(p, "folder").is_some() || str_param(p, "path").is_none() || !one_document {
+        return Err(bad(cmd, "page needs path and exactly one placed document in scope selected"));
+    }
+    Ok(Some(page))
+}
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.relink";
     // How the new file takes the image's place this time (default: its Placement Options).
@@ -2485,6 +2500,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let st = s.doc()?;
     let folder_param = str_param(p, "folder");
+    let path_param = str_param(p, "path");
     match scope {
         Scope::Each if p.get("path").is_some() || folder_param.is_some() || p.get("ids").is_some() => return Err(each_mismatch(C)),
         Scope::Selected | Scope::All | Scope::MissingInFolder if p.get("paths").is_some() => return Err(each_mismatch(C)),
@@ -2495,7 +2511,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let each = if scope == Scope::Each { Some(each_paths(p, C)?) } else { None };
     // With copy: the saved document's folder, which the file is copied into.
-    let copy_to = match (bool_or(p, "copy", false), str_param(p, "path").is_some() || each.is_some()) {
+    let copy_to = match (bool_or(p, "copy", false), path_param.is_some() || each.is_some()) {
         (false, _) => None,
         (true, false) => return Err(bad(C, "copy needs path: the file to copy into the document's folder")),
         (true, true) => {
@@ -2533,6 +2549,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "select the images to relink, or pass ids"));
     }
+    let page = relink_page(p, scope, &doc, &ids, C)?;
     // All Instances: the other stored objects linked to the same files, each once.
     if scope == Scope::All {
         let paths: BTreeSet<&str> = ids.iter().filter_map(|id| image(id).flatten()).map(|l| l.path.as_str()).collect();
@@ -2555,7 +2572,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // (ids, the file) per file to read.
     let mut files: Vec<(Vec<NodeId>, String)> = vec![];
     let mut not_found = vec![];
-    match (each, str_param(p, "path"), folder_param) {
+    match (each, path_param, folder_param) {
         (Some(each), _, _) => files = each,
         (None, Some(path), _) if scope == Scope::MissingInFolder => {
             let path = absolute_path(path);
@@ -2587,7 +2604,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         for id in ids {
             match stored(&doc, id).map(|n| &n.kind) {
                 Some(NodeKind::PlacedDocument(pl)) => {
-                    let k = (pl.page(), pl.bounding, pl.page_box);
+                    let k = (page.unwrap_or_else(|| pl.page()), pl.bounding, pl.page_box);
                     match documents.iter_mut().find(|(e, _)| *e == k) {
                         Some((_, ids)) => ids.push(id),
                         None => documents.push((k, vec![id])),
