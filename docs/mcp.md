@@ -13419,7 +13419,7 @@ the status bar to "Pasting…". Finishing an earlier paste can clear that messag
 or running. If an offer queued for a system read changes outside VectorCraft's reads, the status bar asks you to paste again. This
 includes changes caused by another app requesting a delayed format.
 A decoded bitmap waits while a dialog is open or a
-drag is held, and the status bar then says it is pasted when the dialog closes or the drag ends. A press the canvas
+drag is held, and the status bar shows "Pasting when the dialog closes or the drag ends…". A press the canvas
 gave a tool whose release never arrived (no gesture on the canvas and no pointer button down) is dropped after the
 canvas's next pass, so the paste goes in. `file.cancelPlace` drops every queued paste with no undo step; a paste that
 asks its own Swatch Conflict or Paste Profile Mismatch question waits for that answer.

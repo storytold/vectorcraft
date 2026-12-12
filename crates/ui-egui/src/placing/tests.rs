@@ -2204,6 +2204,7 @@ fn a_file_read_while_a_dialog_is_open_waits_for_it_to_close() {
     let question = crate::tests::picks::show_question(&mut app);
     poll_read(&mut app);
     assert!(names(&app).is_empty() && app.placing.pending.len() == 1, "the file waits for the dialog");
+    assert!(status_text(&mut app).contains("Placing photo.tif…"), "a decoded file keeps its Place label");
     crate::tests::picks::close_shown(&mut app, question);
     placed(&mut app);
     assert_eq!(names(&app), ["photo.tif"]);
@@ -2469,6 +2470,81 @@ fn primary(pos: egui::Pos2, pressed: bool) -> egui::Event {
     egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
 }
 
+/// The actual status bar's painted text, including its busy indicator.
+fn status_text(app: &mut VectorcraftApp) -> String {
+    let ctx = app.ui_ctx.clone().unwrap();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 600.0))), ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| crate::chrome::status_bar(app, ui));
+    out.textures_delta.clear();
+    crate::tests_labels::text_shapes(&out).iter().map(|(t, _)| t.galley.text()).collect::<Vec<_>>().join("\n")
+}
+
+/// The busy indicator shows the waiting message for a decoded paste, independently of ui.status.
+/// A read still in flight, a failed read and a disconnected reader keep the reading label.
+#[test]
+fn the_status_bar_distinguishes_a_waiting_paste_from_a_read() {
+    for fails in [false, true] {
+        let mut app = paste_during_a_press();
+        wait(&mut app);
+        let p = app.placing.pending.first_mut().unwrap();
+        let result = p.done.recv().unwrap();
+        let (tx, done) = channel();
+        p.done = done;
+        poll(&mut app);
+        assert!(status_text(&mut app).contains("Pasting…"), "a read still in flight");
+        if fails {
+            tx.send(Err("read failed".into())).unwrap();
+        } else {
+            tx.send(result).unwrap();
+        }
+        poll(&mut app);
+        app.status("Another message");
+        let shown = status_text(&mut app);
+        assert_eq!(shown.contains(WAITING), !fails, "{shown}");
+        assert_eq!(shown.contains("Pasting…"), fails, "{shown}");
+        // Once consumed, another poll must keep the cached result rather than treating the reader
+        // as disconnected. Cancel also clears the busy indicator without replacing a newer message.
+        drop(tx);
+        poll(&mut app);
+        assert_eq!(status_text(&mut app), shown);
+        cancel_all(&mut app);
+        assert!(status_text(&mut app).contains("Another message"));
+    }
+
+    let mut app = paste_during_a_press();
+    wait(&mut app);
+    let (tx, done) = channel();
+    app.placing.pending[0].done = done;
+    drop(tx);
+    poll(&mut app);
+    assert!(status_text(&mut app).contains("Pasting…"), "a disconnected reader does not promise a paste");
+    let view = app.view_info();
+    crate::canvas::dispatch(&mut app, &vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Up, 380.0, 270.0), view);
+    let before = state(&app);
+    poll(&mut app);
+    assert!(app.placing.pending.is_empty());
+    assert!(status_text(&mut app).contains("the file stopped being read"));
+    let after = state(&app);
+    assert!(after.0 == before.0 && after.2 == before.2, "a disconnected reader pastes nothing and records no undo step");
+}
+
+/// A decoded paste behind a question uses the waiting busy label until the question closes.
+#[test]
+fn the_status_bar_shows_a_paste_waiting_for_a_dialog() {
+    let (mut app, _) = pasting_app(true, Some(Flavour { mime: PNG, data: picture(Png, 60, 40) }), None, true);
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    let question = crate::tests::picks::show_question(&mut app);
+    poll_read(&mut app);
+    assert!(status_text(&mut app).contains(WAITING));
+    assert_eq!(app.placing.pending.len(), 1);
+    crate::tests::picks::close_shown(&mut app, question);
+    poll(&mut app);
+    assert!(app.placing.pending.is_empty());
+    assert!(!status_text(&mut app).contains(WAITING));
+    let pasted = app.session.doc().unwrap().selection.objects.first().and_then(|id| app.session.doc().unwrap().doc.node(*id));
+    assert!(matches!(pasted.map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Image(_))));
+}
+
 /// A Paste the user gives with another app's 60 × 40 PNG on the clipboard, read off the UI thread, while the Selection
 /// tool's marquee press from (350, 250) to (380, 270) is held in the engine → the app.
 fn paste_during_a_press() -> VectorcraftApp {
@@ -2498,6 +2574,7 @@ fn a_paste_waiting_on_a_press_whose_release_was_lost_is_pasted() {
     poll_read(&mut app);
     assert_eq!(app.placing.pending.len(), 1, "the paste waits for the press");
     assert_eq!(app.ui.status, WAITING);
+    assert!(status_text(&mut app).contains(WAITING));
     canvas_frame(&mut app, vec![]);
     assert!(app.canvas.grab.is_none() && !app.session.pointer_held() && !app.session.tool_busy(), "the lost press is dropped");
     poll(&mut app);
@@ -2554,6 +2631,17 @@ fn a_press_is_kept_while_a_pointer_button_is_down() {
     assert_eq!(app.placing.pending.len(), 1, "the paste waits");
 }
 
+/// A press delivered outside the canvas is not the canvas's to drop.
+#[test]
+fn a_press_not_owned_by_the_canvas_is_kept() {
+    let mut app = paste_during_a_press();
+    assert!(app.canvas.grab.is_none());
+    canvas_frame(&mut app, vec![]);
+    poll_read(&mut app);
+    assert!(app.session.pointer_held() && app.session.tool_busy(), "the press stays held");
+    assert_eq!(app.placing.pending.len(), 1, "the paste still waits for its press");
+}
+
 /// A paste whose bitmap could not be decoded, or whose copy could not be read at all, keeps "Pasting…" while a press is
 /// held, not the line that says it will be pasted, and reports the failure once the press ends, with nothing pasted.
 #[test]
@@ -2574,6 +2662,7 @@ fn a_failed_paste_read_during_a_press_does_not_say_it_will_paste() {
         poll_read(&mut app);
         assert_eq!(app.placing.pending.len(), 1, "fails: {fails}: the paste waits for the press");
         assert_eq!(app.ui.status, "Pasting…", "fails: {fails}");
+        assert!(status_text(&mut app).contains("Pasting…"), "a failed decode keeps the reading label");
         crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Up, 380.0, 270.0), view);
         poll(&mut app);
         assert!(app.placing.pending.is_empty());

@@ -189,6 +189,14 @@ pub struct Pending {
     select_on_failure: Option<Reselect>,
 }
 
+impl Pending {
+    /// The busy indicator names a decoded paste that is waiting, even when another status message
+    /// has replaced the one set when its read started. The status bar adds the ellipsis.
+    pub(crate) fn busy_label(&self) -> &str {
+        if self.paste && self.ready.as_ref().is_some_and(pastes) { WAITING.trim_end_matches('…') } else { &self.label }
+    }
+}
+
 /// The user's selection, which a Replace swapped for the object it replaces ([`Placing::select_on_failure`]).
 #[derive(Clone)]
 pub(crate) struct Reselect {
@@ -524,8 +532,9 @@ fn spawn_labeled(
 /// the document as it was before it began, without the placed art. A tool that is busy while the
 /// button is not held is waiting between its clicks (the Dimension tool after its first point):
 /// the file is placed unless the tool has a preview open (the Flare tool after its center drag).
-/// A paste whose bitmap was read and has to wait replaces the status bar's "Pasting…" with [`WAITING`] (a status set
-/// since, another message, stays); one whose read failed keeps "Pasting…" until it reports the failure.
+/// A paste whose bitmap was read and has to wait shows [`WAITING`] through the busy indicator.
+/// Its stored "Pasting…" status also becomes [`WAITING`]; a newer message is preserved. A failed
+/// read keeps "Pasting…" until it reports the failure.
 pub fn poll(app: &mut VectorcraftApp) {
     settle_swatch_paste(app);
     while let Some(p) = app.placing.pending.first_mut() {
@@ -560,9 +569,9 @@ pub fn poll(app: &mut VectorcraftApp) {
 /// the drag in progress to end ([`poll`]).
 pub(crate) const WAITING: &str = "Pasting when the dialog closes or the drag ends…";
 
-/// Whether `r`, what a paste read, has something to paste: neither the read nor the bitmap failed.
+/// Whether the paste read completed without a clipboard or bitmap error.
 fn pastes(r: &Result<Read, String>) -> bool {
-    matches!(r, Ok(Read::Paste(paste)) if !matches!(paste.pasted, Some(Pasted::Image(_, Err(_)) | Pasted::Unreadable(_))))
+    matches!(r, Ok(Read::Paste(paste)) if matches!(paste.pasted, Ok(None | Some(Pasted::Image(_, Ok(_)) | Pasted::Flavour(_)))))
 }
 
 /// Clears the status bar when it still shows that `p` is being read, or that its paste waits.
