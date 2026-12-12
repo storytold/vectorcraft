@@ -419,6 +419,64 @@ fn select_same_appearance_attribute() {
     assert_eq!(s.doc().unwrap().selection.objects, vec![a, b]);
 }
 
+/// The radius of object `id`'s first effect, as stored.
+fn stored_radius(s: &Session, id: NodeId) -> Value {
+    node(s, id).appearance.effects[0].params["radius"].clone()
+}
+
+/// `a` with a Feather at the default 5 pt (stored `5.0`), `b` with one set to 5 pt as a dialog writes
+/// a typed whole number (stored `5`), `c` with a Gaussian Blur of that radius.
+fn feathers(s: &mut Session) -> [NodeId; 3] {
+    let a = rect(s, 10.0);
+    run(s, "effect.apply", json!({"effect": "stylize.feather"}));
+    let b = rect(s, 100.0);
+    run(s, "effect.apply", json!({"effect": "stylize.feather", "params": {"radius": 5}}));
+    let c = rect(s, 200.0);
+    run(s, "effect.apply", json!({"effect": "blur.gaussian", "params": {"radius": 5}}));
+    assert!(stored_radius(s, a).is_f64() && stored_radius(s, b).is_u64(), "one radius in both number forms");
+    [a, b, c]
+}
+
+/// Select > Same > Appearance and Appearance Attribute find an object whose effect has the same
+/// settings with a number stored in the other form (5 and 5.0), and not another effect of that value.
+#[test]
+fn select_same_finds_an_effect_stored_in_another_number_form() {
+    for command in ["select.same.appearance", "select.same.appearanceAttribute"] {
+        let mut s = session();
+        let [a, b, _] = feathers(&mut s);
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        run(&mut s, command, json!({}));
+        assert_eq!(s.doc().unwrap().selection.objects, vec![a, b], "{command}");
+    }
+}
+
+/// A file keeps each effect's numbers as they were stored, the whole number and the float, though
+/// the two effects are equal.
+#[test]
+fn saving_and_reopening_keeps_each_effect_s_number_form() {
+    let mut s = session();
+    let [a, b, _] = feathers(&mut s);
+    let doc = vectorcraft_format::load(&vectorcraft_format::save_file(&s.doc().unwrap().doc)).unwrap();
+    let radius = |id: NodeId| doc.node(id).unwrap().appearance.effects[0].params["radius"].clone();
+    assert_eq!((radius(a), radius(b)), (stored_radius(&s, a), stored_radius(&s, b)));
+    assert!(radius(a).is_f64() && radius(b).is_u64());
+}
+
+/// An object whose effect is set away from its style's value and back is linked to the style again,
+/// also when the value comes back in the other number form.
+#[test]
+fn an_effect_set_back_to_its_style_s_value_links_the_object_again() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0);
+    run(&mut s, "effect.apply", json!({"effect": "stylize.feather"}));
+    run(&mut s, "graphicStyle.new", json!({"name": "Soft"}));
+    run(&mut s, "effect.setParams", json!({"index": 0, "params": {"radius": 10}}));
+    assert_eq!(linked(&mut s, "Soft"), Vec::<u64>::new());
+    run(&mut s, "effect.setParams", json!({"index": 0, "params": {"radius": 5}}));
+    assert!(stored_radius(&s, a).is_u64() && style(&s, "Soft").appearance.effects[0].params["radius"].is_f64());
+    assert_eq!(linked(&mut s, "Soft"), vec![a.0]);
+}
+
 /// Select > Same > Appearance Attribute refuses an `item` that is not a whole number and leaves
 /// the selection as it was.
 #[test]

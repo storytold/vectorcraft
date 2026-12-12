@@ -1215,6 +1215,25 @@ fn shared_effects_and_new_fills_reach_every_selected_object() {
     assert!(s.execute("appearance.moveItem", &json!({"from": 1, "to": 0, "aligned": true})).is_err());
 }
 
+/// An aligned edit of the first object's Feather reaches the other object's equal Feather where it is
+/// (under a Roughen), also when its radius is stored as the whole number a dialog writes (`5`) against
+/// the default's `5.0`: the Feather is removed and the Roughen stays.
+#[test]
+fn an_aligned_edit_reaches_an_effect_stored_in_another_number_form() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0);
+    run(&mut s, "effect.apply", json!({"effect": "stylize.feather"}));
+    let b = rect(&mut s, 200.0);
+    run(&mut s, "effect.apply", json!({"effect": "distort.roughen"}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.feather", "params": {"radius": 5}}));
+    let radius = |s: &Session, id: NodeId, k: usize| node(s, id).appearance.effects[k].params["radius"].clone();
+    assert!(radius(&s, a, 0).is_f64() && radius(&s, b, 1).is_u64(), "one radius in both number forms");
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(&mut s, "effect.remove", json!({"index": 0, "item": null, "aligned": true}));
+    let left = |id: NodeId| node(&s, id).appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+    assert_eq!((left(a), left(b)), (vec![], vec!["distort.roughen".to_string()]));
+}
+
 /// Aligned rows copied to `to`: refused when the selected stacks differ, and placed at `to` in each object when the
 /// stacks are the same, as an aligned move is.
 #[test]

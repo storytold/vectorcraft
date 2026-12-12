@@ -3,7 +3,12 @@ use super::stroke_style::{ArrowAlign, Arrowhead, Dash, LineCap, LineJoin, Stroke
 use super::{BlendMode, Deserialize, Paint, Serialize};
 
 /// A live effect in an appearance stack. Parameters are interpreted by `vectorcraft-effects`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// Two effects are equal when they are the same effect with the same settings and both shown or both
+/// hidden. A setting's number counts by its value ([`Effect::same_settings`]): a dialog stores a typed
+/// whole number as `5` and an effect's defaults hold `5.0`, and both are one radius. Equal effects
+/// draw the same.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Effect {
     /// Stable id, e.g. `stylize.dropShadow`, `distort.roughen`, `path.offsetPath`, `warp.arc`.
     pub id: String,
@@ -13,7 +18,55 @@ pub struct Effect {
     pub visible: bool,
 }
 
+impl PartialEq for Effect {
+    fn eq(&self, other: &Self) -> bool {
+        self.visible == other.visible && self.same_settings(other)
+    }
+}
+
+/// Are `a` and `b` one value of a setting? Numbers are equal by value, however each is stored (`5`
+/// and `5.0`): effects read their numbers as floats. The comparison is exact: an integer past what
+/// a float holds exactly equals only that integer. Lists and objects are equal part by part, and
+/// every other value as it is stored: the text `"5"` is no number.
+fn same_value(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x == y || same_number(x, y),
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_value(x, y)),
+        (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(key, x)| y.get(key).is_some_and(|y| same_value(x, y))),
+        _ => a == b,
+    }
+}
+
+/// The `surface` of each map in the settings' `mapArt` list, as stored. It is the one number an
+/// effect reads as an integer only: a classic 3D effect leaves out a map whose surface is stored as
+/// a float (`1.0`), so there the two forms are different settings.
+fn mapped_surfaces(params: &serde_json::Value) -> Option<Vec<Option<&serde_json::Value>>> {
+    Some(params.get("mapArt")?.as_array()?.iter().map(|map| map.get("surface")).collect())
+}
+
+/// Are `a` and `b`, which are not equal as stored, one number: an integer and a float that is that
+/// whole number exactly (`0` and `-0.0` too)?
+fn same_number(a: &serde_json::Number, b: &serde_json::Number) -> bool {
+    let whole = |n: &serde_json::Number| n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from));
+    let (int, float) = match (whole(a), whole(b)) {
+        (Some(i), None) => (i, b.as_f64()),
+        (None, Some(i)) => (i, a.as_f64()),
+        // Two integers, or two floats: equal only as stored.
+        _ => return false,
+    };
+    // Every whole float in an i128's range converts to it exactly; a larger one is no i64 or u64.
+    float.is_some_and(|f| f.fract() == 0.0 && f.abs() < 1e30 && f as i128 == int)
+}
+
 impl Effect {
+    /// Is `other` the same effect with the same settings, shown or hidden? Each setting is compared
+    /// by its value, whichever way its numbers are stored (`5` or `5.0`), except the one whose two
+    /// forms draw differently: the `surface` of a map directly in the settings' `mapArt` list.
+    pub fn same_settings(&self, other: &Effect) -> bool {
+        self.id == other.id && same_value(&self.params, &other.params) && mapped_surfaces(&self.params) == mapped_surfaces(&other.params)
+    }
+
     /// Whether this effect gives an image's fill or stroke a shape to paint: it is a visible
     /// Convert to Shape or Outline Object.
     pub fn gives_image_shape(&self) -> bool {
