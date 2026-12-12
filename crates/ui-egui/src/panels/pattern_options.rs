@@ -519,7 +519,7 @@ mod tests {
     fn a_width_of_zero_types_over_a_previewed_one() {
         use egui::{Key, Modifiers};
         let mut panel = editing_panel();
-        let type_zero =|panel: &mut Panel| {
+        let type_zero = |panel: &mut Panel| {
             panel.click_role("Width", craft::ui::contract::Role::SPIN_BUTTON);
             panel.key(Key::A, Modifiers::COMMAND);
             panel.type_text("30");
