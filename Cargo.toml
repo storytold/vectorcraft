@@ -143,7 +143,7 @@ usvg = { version = "0.48", default-features = false, features = ["svgz"] }
 # unmaintained, #1730): the PDF writer places glyphs itself. A test of the PDF crate turns it on.
 krilla = { version = "0.8", default-features = false, features = ["raster-images"] }
 skrifa = "0.47"
-harfrust = "0.13"
+harfrust = "0.16"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rustix = { version = "1.1", default-features = false }
 # Zstandard decoder (pure Rust, builds for wasm32 too): the editing copy an EPS carries of its art.
