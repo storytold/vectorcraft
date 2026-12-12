@@ -888,18 +888,72 @@ mod job_settings_tests {
         PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", copies: 1, collate: true, paper, direct_pdf: false }
     }
 
+    fn pdf_field<'a>(bytes: &'a mut [u8], open: &str, close: &str) -> &'a mut [u8] {
+        let mut matches = bytes.windows(open.len()).enumerate().filter_map(|(at, w)| (w == open.as_bytes()).then_some(at));
+        let start = matches.next().unwrap_or_else(|| panic!("missing PDF field {open}")) + open.len();
+        assert!(matches.next().is_none(), "duplicate PDF field {open}");
+        let len = bytes[start..]
+            .windows(close.len())
+            .position(|w| w == close.as_bytes())
+            .unwrap_or_else(|| panic!("missing closing delimiter for PDF field {open}"));
+        &mut bytes[start..start + len]
+    }
+
+    fn set_pdf_export_time(bytes: &mut [u8], second: u8) {
+        let mut info_date = *b"20000101000000Z";
+        info_date[13] = second;
+        let mut xmp_date = *b"2000-01-01T00:00:00+00:00";
+        xmp_date[18] = second;
+        let mut instance_id = *b"AAAAAAAAAAAAAAAAAAAAAA==";
+        instance_id[0] = second;
+        for (open, close, value) in [
+            ("/CreationDate(D:", ")", info_date.as_slice()),
+            ("/ModDate(D:", ")", info_date.as_slice()),
+            ("<xmp:CreateDate>", "</xmp:CreateDate>", xmp_date.as_slice()),
+            ("<xmp:ModifyDate>", "</xmp:ModifyDate>", xmp_date.as_slice()),
+            ("<xmpMM:InstanceID>", "</xmpMM:InstanceID>", instance_id.as_slice()),
+            ("<xmpMM:DocumentID>", "</xmpMM:DocumentID>", instance_id.as_slice()),
+            ("/ID[(", ")(", instance_id.as_slice()),
+        ] {
+            let field = pdf_field(bytes, open, close);
+            assert_eq!(field.len(), value.len(), "PDF field {open} must keep its byte length");
+            field.copy_from_slice(value);
+        }
+        // Default print output has no PDF/X MetadataDate or provenance history dates.
+        for absent in ["<xmp:MetadataDate>", "<stEvt:when>"] {
+            assert!(!bytes.windows(absent.len()).any(|w| w == absent.as_bytes()), "normalize the new PDF date field {absent}");
+        }
+        // krilla hashes the Info dates into the instance ID. With no author in this fixture,
+        // the document ID uses that hash too. Both appear in XMP and the trailer's /ID array.
+        let ids = pdf_field(bytes, "/ID[", "]");
+        let field = pdf_field(ids, ")(", ")");
+        assert_eq!(field.len(), instance_id.len(), "the trailer instance ID must keep its byte length");
+        field.copy_from_slice(&instance_id);
+    }
+
     #[test]
     fn system_copy_policy_preserves_the_requested_output() {
         use vectorcraft_ui_egui::print::PrintService as _;
         let mut session = vectorcraft_engine::Session::new();
         session.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+        session.execute("shape.rectangle", &serde_json::json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap();
         assert_eq!(super::SystemPrint::default().makes_copies(), super::queue_makes_copies(cfg!(windows)));
         for windows in [false, true] {
             let params = serde_json::json!({"settings": {"copies": 3}, "spoolerCopies": super::queue_makes_copies(windows)});
             let reply = session.execute("file.print", &params).unwrap();
             let copies = if windows { 3 } else { 1 };
             let expected = session.execute("file.print", &serde_json::json!({"settings": {"copies": copies}})).unwrap();
-            assert_eq!(reply["dataBase64"], expected["dataBase64"], "platform policy preserves all requested copies");
+            let pdf = |reply: &serde_json::Value| vectorcraft_format::base64_decode(reply["dataBase64"].as_str().unwrap()).unwrap();
+            let mut actual = pdf(&reply);
+            let mut expected = pdf(&expected);
+            // Exercise different export times without relying on the clock or process environment.
+            set_pdf_export_time(&mut actual, b'0');
+            set_pdf_export_time(&mut expected, b'1');
+            assert_ne!(actual, expected, "the comparison must tolerate different creation dates");
+            set_pdf_export_time(&mut expected, b'0');
+            assert_eq!(actual, expected, "platform policy preserves all requested copies and their content");
+            let actual = vectorcraft_pdf::info(&actual, None).unwrap();
+            assert_eq!(actual.pages.len(), copies);
             assert_eq!(reply["pages"], 3);
             assert_eq!(reply.get("copies").is_none(), windows);
             let params = serde_json::json!({"settings": {"copies": 3}, "spoolerCopies": super::queue_makes_copies(windows), "maxPages": 2});
