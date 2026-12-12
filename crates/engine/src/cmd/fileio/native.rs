@@ -265,14 +265,25 @@ const MAX_PROFILES: usize = 8;
 
 /// Make the profiles a file carries available (those not installed here), named as in the file →
 /// a warning per profile that can't be used.
-pub(super) fn install_profiles(profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
+pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
     // A document is tagged with an RGB and a CMYK profile at most: more is junk.
     profiles
         .into_iter()
         .take(MAX_PROFILES)
-        .filter(|(name, _)| cms::profile(name).is_none())
-        .filter_map(|(name, icc)| {
-            cms::register_icc(&icc, Some(name.clone())).err().map(|e| format!("the colour profile “{name}” the file carries can't be used: {e}"))
+        .filter_map(|(name, icc)| match cms::register_document_icc(&icc, &name) {
+            Ok((info, owner)) => {
+                doc.carried_profiles.extend(owner);
+                for tag in [&mut doc.color_profiles.rgb, &mut doc.color_profiles.cmyk] {
+                    if tag.as_deref() == Some(&name) {
+                        *tag = Some(info.name.clone());
+                    }
+                }
+                None
+            }
+            Err(e) => {
+                let label = cms::document_profile_name(&name).unwrap_or(&name);
+                Some(format!("the colour profile “{label}” the file carries can't be used: {e}"))
+            }
         })
         .collect()
 }

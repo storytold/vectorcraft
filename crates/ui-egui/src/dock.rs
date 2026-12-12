@@ -227,6 +227,8 @@ struct BodyInputs {
     fonts: u64,
     /// The plug-ins installed.
     plugins: u64,
+    /// The profile catalog generation and its warnings. Only Separations draws those controls.
+    separations_profiles: Option<(u64, Vec<String>)>,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
 }
@@ -269,6 +271,13 @@ impl BodyInputs {
             font_preview: app.font_preview_owner.is_some(),
             fonts: vectorcraft_text::layout_inputs(),
             plugins: vectorcraft_plugins::registry::revision(),
+            separations_profiles: (id == "separations").then(|| {
+                // Discovery can change without an app command. Refresh before looking up the
+                // memoized body so a fresh listing can invalidate the previous display.
+                use vectorcraft_color::cms;
+                let (_, warnings) = cms::installed::listing_and_warnings(false);
+                (cms::profiles_generation(), warnings)
+            }),
             lang: crate::i18n::current(),
         }
     }
@@ -654,6 +663,29 @@ mod tests {
         let active = panel.app().session.fill_active;
         panel.app().session.fill_active = !active;
         assert!(runs_in(&mut panel, 2) > 0, "the other well brought to the front runs the Color panel again");
+    }
+
+    #[test]
+    fn idle_separations_panel_refreshes_after_installed_profile_warnings_clear() {
+        use vectorcraft_color::cms;
+        const TEST: &str = "dock::tests::idle_separations_panel_refreshes_after_installed_profile_warnings_clear";
+        if !crate::testing::in_own_process(TEST) {
+            return; // The isolated child changes the process-wide ICC folders.
+        }
+        const FILE: &str = "icc-profile-warning-fixture";
+        let dir = vectorcraft_testkit::TempDir::new("separations-memo");
+        let folder = dir.join(FILE);
+        std::fs::write(&folder, b"not a directory").unwrap();
+        cms::installed::use_folders(vec![folder.clone()]);
+        let mut panel = panel("separations");
+        let shows_warning = |panel: &Panel| panel.texts().iter().any(|(text, _)| text.contains(FILE));
+        assert!(shows_warning(&panel), "the failed folder scan shows a warning");
+
+        std::fs::remove_file(&folder).unwrap();
+        cms::installed::rescan();
+        assert!(cms::installed::warnings().is_empty());
+        panel.frame();
+        assert!(!shows_warning(&panel), "an idle frame clears the warning after the scan");
     }
 
     /// Frames that change nothing replay the Layers panel's body, and a new object, drawn by a command run elsewhere,

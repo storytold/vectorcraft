@@ -289,6 +289,7 @@ fn main() -> ExitCode {
 /// metadata templates there and starts new documents from the New Document profiles there. `VECTORCRAFT_NO_PREFS` and
 /// `VECTORCRAFT_CONFIG_DIR` apply as they do there.
 fn with_stores(mut h: Headless) -> Headless {
+    vectorcraft_engine::store::configure_os_color_profiles(true);
     prefs_dir::attach_scripts_dir(&mut h.session);
     prefs_dir::attach_startup_scripts_dir(&mut h.session);
     prefs_dir::attach_script_data(&mut h.session);
@@ -425,6 +426,12 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
     Server::new(backend).serve(std::io::BufReader::new(stdin), std::io::stdout()).map_err(|e| e.to_string())
 }
 
+/// File consumers resolve system profiles without attaching preference-backed stores.
+fn file_session() -> Headless {
+    vectorcraft_engine::store::configure_os_color_profiles(true);
+    Headless::new()
+}
+
 fn commands() -> Result<(), String> {
     let mut h = Headless::new();
     let v = h.call("engine.commands", json!({}))?;
@@ -493,7 +500,7 @@ fn convert(args: &[String]) -> Result<(), String> {
     if template && (artboard.is_some() || range.is_some()) {
         return Err("a .ait template holds every artboard: --artboard and --range don't apply".into());
     }
-    let mut h = Headless::new();
+    let mut h = file_session();
     let opened = if editing_data || legacy_names.is_some() {
         let mut params = json!({"path": input});
         if editing_data {
@@ -625,7 +632,7 @@ fn with_pixel_scale(mut params: Value, path: &str, size: &RasterSize) -> Value {
 
 fn info(args: &[String]) -> Result<(), String> {
     let file = args.first().ok_or("info needs a FILE")?;
-    let mut h = Headless::new();
+    let mut h = file_session();
     let opened = h.call("app.open", json!({"path": file})).map_err(|e| format!("open {file}: {e}"))?;
     let base = h.call("engine.execute", json!({"command": "file.info", "params": {}}))?;
     let doc = h.session.doc().map_err(|e| e.to_string())?.doc.clone();
@@ -695,7 +702,7 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
         return write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out)).map_err(|e| format!("{output}: {e}"));
     }
     // Opened as the app opens it: the fonts it carries, its type measured, its linked files read.
-    let mut h = Headless::new();
+    let mut h = file_session();
     h.call("app.open", json!({"path": input})).map_err(|e| format!("{input}: {e}"))?;
     let doc = &h.session.doc().map_err(|e| e.to_string())?.doc;
     // A picture without a visible pixel is an error, and the file manager keeps the file's icon.
@@ -986,7 +993,7 @@ fn bench(args: &[String]) -> Result<(), String> {
         }
     }
     let file = file.ok_or("bench needs a FILE")?;
-    let mut hl = Headless::new();
+    let mut hl = file_session();
     hl.call("app.open", json!({ "path": file })).map_err(|e| format!("open {file}: {e}"))?;
     let doc = hl.session.doc().map_err(|e| e.to_string())?.doc.clone();
     let b = doc.artboards.first().map(|a| a.rect).ok_or("document has no artboard")?;

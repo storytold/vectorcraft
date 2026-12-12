@@ -707,6 +707,76 @@ fn colours_are_in_the_profiles_assigned_to_the_document() {
     assert!(icc_streams(&r.bytes) == [cms::icc_bytes(&working).unwrap().to_vec()]);
 }
 
+#[test]
+fn an_unavailable_assigned_profile_keeps_the_other_models_pinned_source() {
+    struct RestoreFolders(Vec<std::path::PathBuf>);
+    impl Drop for RestoreFolders {
+        fn drop(&mut self) {
+            cms::installed::use_folders(std::mem::take(&mut self.0));
+        }
+    }
+    struct RemoveProfile(String);
+    impl Drop for RemoveProfile {
+        fn drop(&mut self) {
+            cms::unregister_icc(&self.0);
+        }
+    }
+    let active = Arc::new(Cms::new(&ColorSettings::default()).unwrap());
+    cms::with_active(active.clone(), || {
+        let _folders = RestoreFolders(cms::installed::folders());
+        let dir = vectorcraft_testkit::TempDir::new("pdf-assigned-profile-fallback");
+        let name = "PDF RGB";
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        let original = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+        let mut bytes = original.to_vec();
+        let from = utf16(cms::DISPLAY_P3);
+        let to = utf16(&format!("{name:<width$}", width = cms::DISPLAY_P3.len()));
+        let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+        bytes[at..at + to.len()].copy_from_slice(&to);
+        let path = dir.join("rgb.icc");
+        std::fs::write(&path, &bytes).unwrap();
+        cms::installed::use_folders(vec![dir.to_path_buf()]);
+        assert_eq!(cms::profile(name).unwrap().kind, cms::ProfileKind::Rgb, "listed without pinning the source");
+        std::fs::remove_file(&path).unwrap();
+        assert!(cms::profile(name).is_some(), "the deleted file is still listed");
+
+        // This document is exported without becoming the active document.
+        let mut d = doc(ColorMode::Cmyk, &[Color::cmyk(0.1, 0.2, 0.3, 0.4)]);
+        d.color_profiles.rgb = Some(name.into());
+        d.color_profiles.cmyk = Some(DEVICE_CMYK.into());
+        let warning = format!(
+            "the document's RGB profile “{name}” isn't available: its RGB colours are written in the working RGB space, {}",
+            active.settings().rgb
+        );
+        let (source, notes) = crate::output::document_cms(&d);
+        assert_eq!(source.settings().cmyk, DEVICE_CMYK);
+        assert_eq!(source.settings().rgb, active.settings().rgb);
+        assert_eq!(notes.as_slice(), std::slice::from_ref(&warning));
+        let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
+        assert_eq!(icc_streams(&r.bytes), [cms::icc_bytes(DEVICE_CMYK).unwrap().to_vec()]);
+        assert_eq!(r.warnings, [warning]);
+
+        // A carried source with its own identity also survives the other model's failure.
+        std::fs::write(&path, &bytes).unwrap();
+        cms::installed::rescan();
+        let (carried, _owner) = cms::register_document_icc(&original, name).unwrap();
+        let _profile = RemoveProfile(carried.name.clone());
+        assert_eq!(cms::document_profile_name(&carried.name), Some(name));
+        d.color_profiles.rgb = Some(carried.name.clone());
+        d.color_profiles.cmyk = Some(format!("Missing Press (document ICC {})", "0".repeat(64)));
+        let (source, notes) = crate::output::document_cms(&d);
+        assert_eq!(source.settings().rgb, carried.name);
+        assert_eq!(source.settings().cmyk, active.settings().cmyk);
+        assert_eq!(
+            notes,
+            [format!(
+                "the document's CMYK profile “Missing Press” isn't available: its CMYK colours are written in the working CMYK space, {}",
+                active.settings().cmyk
+            )]
+        );
+    });
+}
+
 /// A 4 × 4 greyscale PNG of one level.
 fn grey_png(level: u8) -> Vec<u8> {
     let img = craft_image_codecs::Image::from_raw(4, 4, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, vec![level; 16])

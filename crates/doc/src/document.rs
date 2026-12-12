@@ -83,6 +83,7 @@ impl Document {
             guide_cache: _,
             inline_cycles: _,
             mounted_art: _,
+            carried_profiles: _,
         } = self;
         *version == other.version
             && *title == other.title
@@ -254,6 +255,7 @@ impl Document {
             transparency_grid: false,
             layers_open: None,
             color_profiles: ColorProfiles::default(),
+            carried_profiles: Default::default(),
             export_settings: Default::default(),
             extra: Default::default(),
             slices: vec![],

@@ -16,10 +16,10 @@ craft-theme = { workspace = true }
 kurbo = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { version = "0.10", default-features = false }
 thiserror = { workspace = true }
 moxcms = "0.8"
 
 [dev-dependencies]
 proptest = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { version = "0.10", default-features = false }

@@ -925,7 +925,8 @@ impl VectorcraftApp {
         // panel (Show on Shape Creation).
         panels::transform::show_on_shape_creation(self, &ctx);
         for t in self.session.take_toasts() {
-            toast::post(&ctx, &WindowKey::main(), Toast::new(t.message).tone(tone(t.level)).timeout(Some(t.seconds as f32)));
+            let message = if t.localize { crate::i18n::msg(&t.message) } else { t.message };
+            toast::post(&ctx, &WindowKey::main(), Toast::new(message).tone(tone(t.level)).timeout(Some(t.seconds as f32)));
         }
         menus::native::sync(self, &ctx);
         // A palette event whose start failed tries again after this pass's input.

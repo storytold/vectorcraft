@@ -234,8 +234,8 @@ fn restore_or_import(
 /// Decode a native file and install its colour profiles, preserving profile and depth warnings.
 /// The caller must assemble any external resources and bind file fonts before layout.
 pub(crate) fn decode_native_file(bytes: &[u8]) -> Result<(Document, vectorcraft_format::FileInfo, Vec<String>)> {
-    let f = vectorcraft_format::load_file(bytes).map_err(err)?;
-    let mut warnings = super::native::install_profiles(f.profiles);
+    let mut f = vectorcraft_format::load_file(bytes).map_err(err)?;
+    let mut warnings = super::native::install_profiles(&mut f.doc, f.profiles);
     warnings.extend(f.depth_notes);
     Ok((f.doc, f.info, warnings))
 }

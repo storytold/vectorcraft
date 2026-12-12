@@ -147,8 +147,8 @@ fn question_key(q: &ProfileQuestion) -> Value {
 fn open_dialog(name: &str, q: &ProfileQuestion) -> ProfileMismatchDialog {
     let (mode, kind) = if q.model_label() == "CMYK" { (ProfileMode::Cmyk, ProfileKind::Cmyk) } else { (ProfileMode::Rgb, ProfileKind::Rgb) };
     let missing = q.issue.id() == "missing";
-    let question =
-        if missing { PromptQuestion::missing(&q.working) } else { PromptQuestion::mismatch(q.profile.as_deref().unwrap_or_default(), &q.working) };
+    let name_on_file = crate::panels::separations::profile_label(q.profile.as_deref().unwrap_or_default());
+    let question = if missing { PromptQuestion::missing(&q.working) } else { PromptQuestion::mismatch(&name_on_file, &q.working) };
     let mut dialog = ProfileMismatchDialog::new(name, mode, question).rememberable(false);
     if let Some((_, action)) = ACTIONS.iter().find(|(id, _)| *id == q.default.id()) {
         dialog = dialog.action(*action);

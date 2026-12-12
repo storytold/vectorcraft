@@ -483,7 +483,9 @@ pub(super) fn pixel_region(view: &CanvasView, max_side: usize) -> Option<[i64; 4
 /// way; `Pane` hands over to the pane's own picture.
 pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, win: Win, kind: BodyKind) {
     if kind == BodyKind::Pane {
-        return super::panes::pane_picture(app, ui, space, win);
+        super::panes::pane_picture(app, ui, space, win);
+        schedule_profile_retry(ui.ctx());
+        return;
     }
     let view = space.view;
     let rect = view.rect;
@@ -569,6 +571,15 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
         reproject_frame(app, &cx.painter, &at, at.rect, (key.doc, at.rotation));
     });
     RasterDisplay::painted(tl!("Artwork"), size, paint).picture().show_at(ui, rect);
+    schedule_profile_retry(ui.ctx());
+}
+
+// Drawing can discover the first failed proof device. Check after both synchronous rendering
+// and offscreen panes; render workers request a repaint when their result is ready.
+fn schedule_profile_retry(ctx: &egui::Context) {
+    if let Some(delay) = vectorcraft_color::cms::installed::retry_after() {
+        ctx.request_repaint_after(delay);
+    }
 }
 
 /// What the cached frame depends on.
@@ -625,6 +636,7 @@ pub(super) fn cache_key(
 /// [`CacheKey::color`] now: the active color settings, the working color settings and the loaded
 /// profiles' generation.
 fn color_key() -> (vectorcraft_color::cms::ColorSettings, vectorcraft_color::cms::ColorSettings, u64) {
+    vectorcraft_color::cms::installed::refresh_failed();
     (vectorcraft_color::cms::active_settings(), vectorcraft_color::cms::working_settings(), vectorcraft_color::cms::profiles_generation())
 }
 

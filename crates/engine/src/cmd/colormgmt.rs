@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Color Settings…",
             ["Edit"],
             Some("Cmd+Shift+K"),
-            "{rgb?: profile, cmyk?: profile (built in: \"VectorCraft Generic CMYK (SWOP-like)\" (default), \"VectorCraft Coated CMYK (FOGRA51)\" and \"VectorCraft Uncoated CMYK (FOGRA52)\" (computed from Fogra's characterization data), \"Device CMYK (uncalibrated)\"), intent?: \"perceptual\"|\"relative\"|\"saturation\"|\"absolute\", bpc?: bool, rgbPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\", cmykPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\"|\"preserveNumbers\", askMismatchOpen?: bool, askMismatchPaste?: bool, askMissingOpen?: bool (all false by default)} set the working spaces, the color management policies and the Ask boxes → {rgb, cmyk, intent, bpc, rgbPolicy, cmykPolicy, askMismatchOpen, askMismatchPaste, askMissingOpen, profiles: [{name, kind, builtin}]}. With askMismatchOpen or askMissingOpen on, the desktop app's File › Open asks what to do when the profile of a document's color mode is not the working space, or it has none (document.open takes the answer as profileChoice; it never asks); with askMismatchPaste on, Paste asks whether colors copied from a document with another profile keep their numbers or convert (edit.paste takes it as profileMismatch; see clipboard.profileMismatch). A policy decides what opening a document (document.open, file.newFromTemplate, file.revert) does with an RGB or CMYK profile it is tagged with that is not the working space: preserveEmbedded (default) keeps it; off and preserveNumbers take it off and keep the color numbers; convert converts the colors of that model into the working space with the intent and bpc and takes it off. The open reply's warnings name each profile taken off or converted, and a document a policy changed opens with unsaved changes. The desktop app and vectorcraft-cli keep them in `Color Settings.json` next to the preferences and use them again at the next start (not with VECTORCRAFT_NO_PREFS); saved settings naming a profile that is gone leave the defaults",
+            "{rgb?: profile, cmyk?: profile (built in: \"VectorCraft Generic CMYK (SWOP-like)\" (default), \"VectorCraft Coated CMYK (FOGRA51)\" and \"VectorCraft Uncoated CMYK (FOGRA52)\" (computed from Fogra's characterization data), \"Device CMYK (uncalibrated)\"), intent?: \"perceptual\"|\"relative\"|\"saturation\"|\"absolute\", bpc?: bool, rgbPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\", cmykPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\"|\"preserveNumbers\", askMismatchOpen?: bool, askMismatchPaste?: bool, askMissingOpen?: bool (all false by default)} set the working spaces, the color management policies and the Ask boxes → {rgb, cmyk, intent, bpc, rgbPolicy, cmykPolicy, askMismatchOpen, askMismatchPaste, askMissingOpen, profiles: [{name, kind, builtin, system: installed in the operating system (color.installedProfiles)}]}. With askMismatchOpen or askMissingOpen on, the desktop app's File › Open asks what to do when the profile of a document's color mode is not the working space, or it has none (document.open takes the answer as profileChoice; it never asks); with askMismatchPaste on, Paste asks whether colors copied from a document with another profile keep their numbers or convert (edit.paste takes it as profileMismatch; see clipboard.profileMismatch). A policy decides what opening a document (document.open, file.newFromTemplate, file.revert) does with an RGB or CMYK profile it is tagged with that is not the working space: preserveEmbedded (default) keeps it; off and preserveNumbers take it off and keep the color numbers; convert converts the colors of that model into the working space with the intent and bpc and takes it off. The open reply's warnings name each profile taken off or converted, and a document a policy changed opens with unsaved changes. The desktop app and vectorcraft-cli keep them in `Color Settings.json` next to the preferences and use them again at the next start (not with VECTORCRAFT_NO_PREFS); saved settings naming a profile that is gone leave the defaults",
             always,
             color_settings
         ),
@@ -57,9 +57,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Color Profile…",
             [],
             None,
-            "{name} forget a profile color.loadProfile loaded, and the copy kept of it (built-in profiles and the working spaces stay) → {removed: name}",
+            "{name} forget a profile color.loadProfile loaded, and the copy kept of it (built-in profiles, document-carried profiles, profiles installed in the operating system and the working spaces stay) → {removed: name}",
             always,
             remove_profile
+        ),
+        cmd!(
+            "color.installedProfiles",
+            "Installed Color Profiles",
+            [],
+            None,
+            "{kind?: \"rgb\"|\"cmyk\" (default both), rescan?: bool (default false: VectorCraft reads the folders at most every 5 seconds; true reparses every file within the limits, including unchanged invalid files, and keeps profiles already used as first read)} list the RGB and CMYK ICC profiles installed in the operating system that the profile lists offer, by name → {profiles: [{name, kind, path}], folders: [path], warnings: [text: a scan error with the affected path. The scan skips missing folders without a warning. It also skips dangling `.icc` or `.icm` symlinks without a warning when their metadata lookup returns `NotFound`. If the scan tries to read a profile file and fails, it leaves out that file unless a setting has already used its profile. The scan retries the file on its next reading]}. The desktop app and vectorcraft-cli read the system's color profile folders (Windows: `System32\\spool\\drivers\\color`; macOS: the ColorSync `Profiles` folders of the system, the computer and the user; Linux: `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc`) and their subfolders 3 levels down, at most 1000 `.icc`/`.icm` files of at most 32 MB each. The scan skips directory symlinks inside those folders. Other sessions, the web build and desktop or headless automation under file roots list none. A profile is named by its description (the file name without its extension when it has none) and listed when it is an input, display, output or color space profile in RGB or CMYK that converts to and from sRGB; gray, device link, abstract and named color profiles are not, nor one with the name of a built-in profile, a loaded profile or an installed profile listed before it. Edit › Color Settings, Assign Profile, Document Setup, Proof Setup, Print and Save PDF list them with the others, and a setting names one by its name; the file is read from its folder and not copied, and a profile a setting has used stays as first read, and listed, until the next start. A later use of a profile that failed to load can trigger another reading once the listing is 5 seconds old, even if the last reading left the profile out.",
+            always,
+            installed_profiles
         ),
         cmd!(
             "edit.assignProfile",
@@ -224,7 +233,7 @@ fn settings_json(st: &ColorSettings) -> Value {
         "askMismatchOpen": st.ask_mismatch_open,
         "askMismatchPaste": st.ask_mismatch_paste,
         "askMissingOpen": st.ask_missing_open,
-        "profiles": cms::profiles().iter().map(|p| json!({"name": p.name, "kind": p.kind, "builtin": p.builtin})).collect::<Vec<_>>(),
+        "profiles": cms::profiles().iter().map(|p| json!({"name": p.name, "kind": p.kind, "builtin": p.builtin, "system": p.system})).collect::<Vec<_>>(),
     })
 }
 
@@ -240,7 +249,13 @@ fn touch_all(s: &mut Session) {
 /// in place of the working spaces (none, or no document open: the working spaces). The open
 /// documents redraw when the active settings change.
 pub(crate) fn use_front_profiles(s: &mut Session) {
-    let (rgb, cmyk) = s.active().map(|d| doc_profiles(&d.doc)).unwrap_or_default();
+    let (rgb, cmyk) = s
+        .active()
+        .map(|d| {
+            d.doc.retain_carried_profiles();
+            doc_profiles(&d.doc)
+        })
+        .unwrap_or_default();
     if cms::use_document_profiles(rgb.as_deref(), cmyk.as_deref()) {
         touch_all(s);
     }
@@ -293,7 +308,13 @@ fn load_profile(s: &mut Session, p: &Value) -> Result<Value> {
     // hold the old one. A profile the front document is assigned, loaded after it was removed, is
     // in use again.
     let active = cms::active_settings();
-    let (rgb, cmyk) = s.active().map(|d| doc_profiles(&d.doc)).unwrap_or_default();
+    let (rgb, cmyk) = s
+        .active()
+        .map(|d| {
+            d.doc.retain_carried_profiles();
+            doc_profiles(&d.doc)
+        })
+        .unwrap_or_default();
     let front = [rgb, cmyk].iter().any(|n| n.as_deref() == Some(info.name.as_str()));
     if front || [&working.rgb, &working.cmyk, &active.rgb, &active.cmyk].contains(&&info.name) {
         cms::set_active(&working).map_err(|e| bad(C, e.to_string()))?;
@@ -313,9 +334,12 @@ fn load_profile(s: &mut Session, p: &Value) -> Result<Value> {
 fn remove_profile(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "color.removeProfile";
     let name = text_param(p, "name", C)?.ok_or_else(|| bad(C, "missing `name`"))?;
-    let info = cms::profiles().into_iter().find(|i| i.name == name).ok_or_else(|| bad(C, format!("no profile named `{name}`")))?;
+    let info = cms::profile(name).ok_or_else(|| bad(C, format!("no profile named `{name}`")))?;
     if info.builtin {
         return Err(bad(C, format!("`{name}` is a built-in profile and stays")));
+    }
+    if info.system {
+        return Err(bad(C, format!("`{name}` is installed in the operating system: remove its file there")));
     }
     let working = cms::working_settings();
     if working.rgb == name || working.cmyk == name {
@@ -323,6 +347,9 @@ fn remove_profile(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let active = cms::active_settings();
     if !cms::unregister_icc(&info.name) {
+        if cms::carried_profile(&info.name).is_some() {
+            return Err(bad(C, "The profile is part of document data and cannot be removed here."));
+        }
         return Err(bad(C, format!("no profile named `{name}`")));
     }
     s.unstore_profile(&info.name);
@@ -338,6 +365,28 @@ fn remove_profile(s: &mut Session, p: &Value) -> Result<Value> {
     // Documents behind the front one draw through their own profiles: those assigned it redraw.
     touch_assigned(s, &info.name);
     Ok(json!({"removed": info.name}))
+}
+
+/// The installed profiles the profile lists offer (`color.installedProfiles`).
+fn installed_profiles(_: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "color.installedProfiles";
+    let kind = match text_param(p, "kind", C)? {
+        None => None,
+        Some("rgb") => Some(cms::ProfileKind::Rgb),
+        Some("cmyk") => Some(cms::ProfileKind::Cmyk),
+        Some(k) => return Err(bad(C, format!("`kind` must be \"rgb\" or \"cmyk\", not `{k}`"))),
+    };
+    // The profiles and warnings of one reading; a loaded profile keeps its name over an installed one.
+    let (installed, warnings) = cms::installed::listing_and_warnings(switch_or(p, "rescan", false, C)?);
+    let loaded: Vec<String> = cms::profiles().into_iter().filter(|o| !o.builtin && !o.system).map(|o| o.name).collect();
+    let profiles: Vec<Value> = installed
+        .iter()
+        .filter(|i| kind.is_none_or(|k| i.kind == k))
+        .filter(|i| !loaded.contains(&i.name))
+        .map(|i| json!({"name": i.name, "kind": i.kind, "path": i.path.to_string_lossy()}))
+        .collect();
+    let folders: Vec<String> = cms::installed::folders().iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    Ok(json!({"profiles": profiles, "folders": folders, "warnings": warnings}))
 }
 
 /// Redraw the open documents assigned the profile `name`.
@@ -370,6 +419,7 @@ pub fn doc_profiles(d: &vectorcraft_doc::Document) -> (Option<String>, Option<St
 /// assigned profiles in place of the working spaces, whether or not it is in front
 /// ([`cms::for_document`]).
 pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
+    d.retain_carried_profiles();
     let (rgb, cmyk) = doc_profiles(d);
     cms::for_document(rgb.as_deref(), cmyk.as_deref())
 }
@@ -377,14 +427,18 @@ pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
 fn assign_profile(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.assignProfile";
     let (mut rgb, mut cmyk) = doc_profiles(&s.doc()?.doc);
-    let pick = |key: &str, cur: &mut Option<String>, kind: cms::ProfileKind| -> Result<bool> {
+    let mut chosen_owners = Vec::new();
+    let mut pick = |key: &str, cur: &mut Option<String>, kind: cms::ProfileKind| -> Result<bool> {
         match p.get(key) {
             None => Ok(false),
             Some(Value::Null) => Ok(cur.take().is_some()),
             Some(Value::String(n)) => {
+                let owner = cms::carried_profile(n);
                 let Some(info) = cms::profile(n).filter(|k| k.kind == kind) else {
                     return Err(bad(C, format!("unknown {key} profile `{n}`")));
                 };
+                cms::validate_profile(&info.name, kind).map_err(|e| bad(C, e.to_string()))?;
+                chosen_owners.extend(owner);
                 let changed = cur.as_deref() != Some(info.name.as_str());
                 *cur = Some(info.name);
                 Ok(changed)
@@ -397,12 +451,16 @@ fn assign_profile(s: &mut Session, p: &Value) -> Result<Value> {
         let profiles = vectorcraft_doc::ColorProfiles { rgb: rgb.clone(), cmyk: cmyk.clone() };
         s.edit("Assign Profile", |d, _| {
             d.color_profiles = profiles;
+            d.retain_carried_profiles();
             Ok(())
         })?;
         // The document draws through its profiles now, and a Document Color Mode later in the same
         // batch converts through them. The working spaces stay as they are.
         use_front_profiles(s);
+    } else {
+        s.doc()?.doc.retain_carried_profiles();
     }
+    drop(chosen_owners);
     Ok(json!({"rgb": rgb, "cmyk": cmyk}))
 }
 
@@ -923,46 +981,56 @@ pub(crate) fn apply_open_policies_choosing(
     let (cmyk_policy, cmyk_chosen) = chosen(ColorMode::Cmyk, working.cmyk_policy);
     // The profile a missing answer assigns, checked before anything changes.
     let assign = match (choice, &question) {
-        (Some(ProfileChoice::AssignWorking), Some(q)) => Some(q.working.clone()),
+        (Some(ProfileChoice::AssignWorking), Some(q)) => {
+            let kind = if q.model == ColorMode::Rgb { cms::ProfileKind::Rgb } else { cms::ProfileKind::Cmyk };
+            cms::validate_profile(&q.working, kind).map_err(|e| bad("document.open", e.to_string()))?;
+            Some(q.working.clone())
+        }
         (Some(ProfileChoice::Assign(name)), Some(q)) => {
             let kind = if q.model == ColorMode::Rgb { cms::ProfileKind::Rgb } else { cms::ProfileKind::Cmyk };
             let (key, n) = (q.model_label().to_ascii_lowercase(), name);
             let info = cms::profile(name).filter(|p| p.kind == kind).ok_or_else(|| bad("document.open", format!("unknown {key} profile `{n}`")))?;
+            cms::validate_profile(&info.name, kind).map_err(|e| bad("document.open", e.to_string()))?;
             Some(info.name)
         }
         _ => None,
     };
     let (rgb, cmyk) = doc_profiles(d);
     let mut notes = Vec::new();
+    let dest = cms::working();
     // What each model's policy does with its profile: `None` keeps it; `Some` takes it off, after
     // converting the colors from the profile it holds. `by_choice`: the prompt's answer decided.
     let mut decide =
-        |label: &str, tag: Option<String>, working: &str, policy: Policy, by_choice: bool, kind: cms::ProfileKind| -> Option<Option<String>> {
+        |label: &str, tag: Option<String>, working: &str, policy: Policy, by_choice: bool, kind: cms::ProfileKind| -> Option<Option<cms::Cms>> {
             let tag = tag.filter(|t| t != working)?;
-            let available = cms::profile(&tag).is_some_and(|p| p.kind == kind);
+            let shown = cms::document_profile_name(&tag).unwrap_or(&tag);
             match policy {
                 Policy::PreserveEmbedded => None,
                 Policy::Off | Policy::PreserveNumbers if by_choice => {
-                    notes.push(format!("the {label} profile “{tag}” the file is tagged with was discarded, as chosen when it was opened"));
+                    notes.push(format!("the {label} profile “{shown}” the file is tagged with was discarded, as chosen when it was opened"));
                     Some(None)
                 }
                 Policy::Off | Policy::PreserveNumbers => {
                     notes.push(format!(
-                        "the {label} profile “{tag}” the file is tagged with was not used: Color Settings' {label} policy is {}",
+                        "the {label} profile “{shown}” the file is tagged with was not used: Color Settings' {label} policy is {}",
                         policy.label()
                     ));
                     Some(None)
                 }
-                Policy::Convert if available => {
-                    notes.push(format!(
-                        "the {label} colors were converted from the profile “{tag}” the file is tagged with into the working space “{working}”"
-                    ));
-                    Some(Some(tag))
-                }
-                Policy::Convert => {
-                    notes.push(format!("the {label} profile “{tag}” the file is tagged with is not available, so its colors were not converted"));
-                    None
-                }
+                Policy::Convert => match dest.with_source_profile(&tag, kind) {
+                    Ok(source) => {
+                        notes.push(format!(
+                            "the {label} colors were converted from the profile “{shown}” the file is tagged with into the working space “{working}”"
+                        ));
+                        Some(Some(source))
+                    }
+                    Err(_) => {
+                        notes.push(format!(
+                            "the {label} profile “{shown}” the file is tagged with is not available, so its colors were not converted"
+                        ));
+                        None
+                    }
+                },
             }
         };
     let rgb_do = decide("RGB", rgb, &working.rgb, rgb_policy, rgb_chosen, cms::ProfileKind::Rgb);
@@ -978,17 +1046,15 @@ pub(crate) fn apply_open_policies_choosing(
         changed = true;
     }
     if rgb_do.is_none() && cmyk_do.is_none() {
+        d.retain_carried_profiles();
         return Ok((notes, changed));
     }
-    let (from_rgb, from_cmyk) = (rgb_do.clone().flatten(), cmyk_do.clone().flatten());
+    let (from_rgb, from_cmyk) = (rgb_do.as_ref().and_then(|s| s.as_ref()), cmyk_do.as_ref().and_then(|s| s.as_ref()));
     if from_rgb.is_some() || from_cmyk.is_some() {
-        let source = cms::for_document(from_rgb.as_deref(), from_cmyk.as_deref());
-        let dest = cms::working();
         let intent = working.intent;
-        let (rgb_on, cmyk_on) = (from_rgb.is_some(), from_cmyk.is_some());
         let conv = |c: &Color| match c {
-            Color::Rgb { .. } if rgb_on => source.convert_into(&dest, c, intent),
-            Color::Cmyk { .. } if cmyk_on => source.convert_into(&dest, c, intent),
+            Color::Rgb { .. } => from_rgb.map_or(*c, |source| source.convert_into(&dest, c, intent)),
+            Color::Cmyk { .. } => from_cmyk.map_or(*c, |source| source.convert_into(&dest, c, intent)),
             _ => *c,
         };
         convert_colors(d, &conv);
@@ -1000,6 +1066,7 @@ pub(crate) fn apply_open_policies_choosing(
     if cmyk_do.is_some() {
         d.color_profiles.cmyk = None;
     }
+    d.retain_carried_profiles();
     Ok((notes, true))
 }
 
@@ -1014,13 +1081,8 @@ pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, co
 /// the working spaces. An assigned profile that is not available (removed since) is the working
 /// space, as the document draws through it ([`cms::for_document`]).
 pub(crate) fn effective_profiles(d: &vectorcraft_doc::Document) -> [String; 2] {
-    let working = cms::working_settings();
-    let (rgb, cmyk) = doc_profiles(d);
-    let available = |name: Option<String>, kind: cms::ProfileKind| name.filter(|n| cms::profile(n).is_some_and(|p| p.kind == kind));
-    [
-        available(rgb, cms::ProfileKind::Rgb).unwrap_or_else(|| cms::canonical_name(&working.rgb).to_string()),
-        available(cmyk, cms::ProfileKind::Cmyk).unwrap_or_else(|| cms::canonical_name(&working.cmyk).to_string()),
-    ]
+    let c = doc_cms(d);
+    [c.settings().rgb.clone(), c.settings().cmyk.clone()]
 }
 
 /// What Paste does with the colors of a model when the document they were copied from showed them
@@ -1130,7 +1192,7 @@ pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcra
             .map(|(model, from, to, policy)| {
                 let kind = if model == ColorMode::Rgb { cms::ProfileKind::Rgb } else { cms::ProfileKind::Cmyk };
                 // Both profiles must be here to convert between them.
-                let here = |name: &str| cms::profile(name).is_some_and(|p| p.kind == kind);
+                let here = |name: &str| cms::validate_profile(name, kind).is_ok();
                 let convertible = here(from) && here(&to);
                 let default = if convertible { PasteProfile::of(policy) } else { PasteProfile::PreserveNumbers };
                 PasteMismatch { model, from: from.clone(), to, default, convertible }
@@ -1493,6 +1555,12 @@ fn setup_params(p: &Value, setup: &mut cms::ProofSetup, cmd: &str) -> Result<()>
         {
             return Err(bad(cmd, format!("unknown RGB profile `{name}`")));
         }
+        match &t {
+            ProofTarget::Cmyk(name) => cms::validate_profile(name, cms::ProfileKind::Cmyk),
+            ProofTarget::Rgb(name) => cms::validate_profile(name, cms::ProfileKind::Rgb),
+            _ => Ok(()),
+        }
+        .map_err(|e| bad(cmd, e.to_string()))?;
         setup.target = t;
     }
     if let Some(i) = intent_param(p, cmd)? {

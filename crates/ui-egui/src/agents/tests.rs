@@ -84,6 +84,9 @@ fn agent_request(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, m
 // where; their requests open and save only inside the agent folders, while the person is not confined.
 #[test]
 fn agents_reach_the_window_only_inside_the_agent_folders() {
+    if !crate::testing::in_own_process("agents::tests::agents_reach_the_window_only_inside_the_agent_folders") {
+        return;
+    }
     let base = folders("on");
     let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(true, true));
     let ctx = app.ui_ctx.clone().unwrap_or_default();
@@ -193,6 +196,9 @@ fn an_agent_cannot_set_its_own_consent() {
 
 #[test]
 fn agent_folders_reaches_the_window_with_unusable_saved_roots() {
+    if !crate::testing::in_own_process("agents::tests::agent_folders_reaches_the_window_with_unusable_saved_roots") {
+        return;
+    }
     let base = folders("agent-folders-window");
     let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(true, true));
     app.run("prefs.agents", json!({"readRoot": s(base.join("in/a.svg"))})).unwrap();

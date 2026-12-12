@@ -788,6 +788,7 @@ fn main() -> std::process::ExitCode {
             }
         }
     };
+    vectorcraft_engine::store::configure_os_color_profiles(roots.is_none());
     let (settings, settings_report) = open_store();
     if settings_report.has_problems() {
         log::warn!("the preferences were not read as saved: {settings_report:?}");

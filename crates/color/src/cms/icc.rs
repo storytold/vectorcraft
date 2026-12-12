@@ -45,6 +45,17 @@ struct SameModel {
     black: [f32; 2],
 }
 
+/// A carried profile disappearing changes named lookups even when only numeric tables survive.
+struct CatalogLifetime(bool);
+
+impl Drop for CatalogLifetime {
+    fn drop(&mut self) {
+        if self.0 {
+            super::installed_changed();
+        }
+    }
+}
+
 /// A parsed ICC profile plus lazily-built transforms to/from sRGB.
 pub struct IccProfile {
     pub name: String,
@@ -53,6 +64,7 @@ pub struct IccProfile {
     pub kind: ProfileKind,
     /// The file it was loaded from (empty for profiles made in code).
     source: Vec<u8>,
+    catalog_lifetime: CatalogLifetime,
     profile: ColorProfile,
     srgb: ColorProfile,
     to_srgb: [OnceLock<Xf>; 4],
@@ -108,6 +120,7 @@ impl IccProfile {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             kind,
             source: Vec::new(),
+            catalog_lifetime: CatalogLifetime(false),
             profile,
             srgb: ColorProfile::new_srgb(),
             to_srgb: Default::default(),
@@ -129,6 +142,11 @@ impl IccProfile {
         }
         let p = ColorProfile::new_from_slice(bytes).map_err(|e| CmsError::BadProfile(format!("{e:?}")))?;
         Ok(Self { source: bytes.to_vec(), ..Self::from_profile(name, p)? })
+    }
+
+    pub(super) fn with_document_lifetime(mut self) -> Self {
+        self.catalog_lifetime.0 = true;
+        self
     }
 
     /// The profile as an ICC file: the bytes it was loaded from, else encoded.
@@ -345,6 +363,20 @@ impl IccProfile {
     /// Whether transforms can be built for this profile (checked at registration).
     pub fn usable(&self) -> bool {
         self.to_xf(Intent::RelativeColorimetric).is_some() && self.inverse_xf(Intent::RelativeColorimetric).is_some()
+    }
+
+    /// Whether it is an input, display, output or color space profile. Device link, abstract and
+    /// named color profiles are not.
+    pub fn device_or_color_space(&self) -> bool {
+        matches!(
+            self.profile.profile_class,
+            ProfileClass::InputDevice | ProfileClass::DisplayDevice | ProfileClass::OutputDevice | ProfileClass::ColorSpace
+        )
+    }
+
+    /// Whether the file carries a description, which names the profile when no name is given.
+    pub(super) fn described(&self) -> bool {
+        text(&self.profile.description).is_some()
     }
 }
 

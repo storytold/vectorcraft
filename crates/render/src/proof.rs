@@ -150,6 +150,7 @@ pub(crate) struct PlateLut {
     /// ones, in that swatch's color, and else as the swatch of its name ([`plates_shown`]).
     swatches: Vec<(String, bool, Color)>,
     cms: Arc<Cms>,
+    device: Cms,
     /// [`cms::profiles_generation`].
     profiles: u64,
     /// What pixels shown through these tables are kept under ([`ImageKey::plates`]): never reused.
@@ -165,10 +166,10 @@ impl PlateLut {
     /// Numbers outside Separations Preview, the inks as the proof's device shows them.
     fn shown(&self, cmyk: [f32; 4]) -> [f32; 3] {
         match self.proof.separations.as_deref() {
-            Some(visible) => plate_rgb(&self.cms, &self.proof, visible, &Inks { cmyk, spot: None, registration: false }),
+            Some(visible) => plate_rgb(&self.device, &self.proof, visible, &Inks { cmyk, spot: None, registration: false }),
             None => {
                 let [c, m, y, k] = cmyk;
-                self.cms.proof_color(&Color::Cmyk { c, m, y, k }, &self.proof)
+                self.device.proof_color(&Color::Cmyk { c, m, y, k }, &self.proof)
             }
         }
     }
@@ -179,7 +180,7 @@ impl PlateLut {
     fn shown_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
         match self.proof.separations {
             Some(_) => self.shown(self.cms.srgb_to_cmyk(rgb, self.proof.intent)),
-            None => self.cms.proof_srgb(rgb, &self.proof),
+            None => self.device.proof_srgb(rgb, &self.proof),
         }
     }
 }
@@ -203,7 +204,15 @@ pub(crate) fn ink_plate_lut(ink: crate::ink::Ink, doc: &Document) -> Option<Arc<
 /// neither is on.
 pub(crate) fn plate_lut(opts: &RenderOptions, doc: &Document) -> Option<Arc<PlateLut>> {
     let proof = opts.proof.as_ref().filter(|p| p.separations.is_some() || preserves(p))?;
-    let (c, profiles) = (cms::active(), cms::profiles_generation());
+    cms::installed::refresh_failed();
+    let c = cms::active();
+    let (device, profiles) = loop {
+        let profiles = cms::profiles_generation();
+        let device = c.resolved_proof(proof);
+        if profiles == cms::profiles_generation() {
+            break (device, profiles);
+        }
+    };
     // The spot ones are the spot plates of `vectorcraft_doc::inks::plates`; their colors are part
     // of the tables' identity, so a swatch edit shows.
     let swatches: Vec<(String, bool, Color)> = doc
@@ -221,7 +230,7 @@ pub(crate) fn plate_lut(opts: &RenderOptions, doc: &Document) -> Option<Arc<Plat
         luts.remove(0);
     }
     let generation = PLATE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
-    let l = Arc::new(PlateLut { proof: proof.clone(), swatches, cms: c, profiles, generation, rgb: OnceLock::new(), cmyk: OnceLock::new() });
+    let l = Arc::new(PlateLut { proof: proof.clone(), swatches, cms: c, device, profiles, generation, rgb: OnceLock::new(), cmyk: OnceLock::new() });
     luts.push(l.clone());
     Some(l)
 }
@@ -503,6 +512,7 @@ impl How<'_> {
 /// symbol art and member that is still the node its kept art was made from is drawn from that art,
 /// with its `Arc`. `kept` then holds this frame's art, or nothing when neither preview is on.
 pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Option<Prepared>) -> Cow<'a, Document> {
+    cms::installed::refresh_failed();
     if !overprints(opts) {
         *kept = None;
         return Cow::Borrowed(doc);

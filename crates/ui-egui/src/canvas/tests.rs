@@ -1640,6 +1640,59 @@ fn keeping_color_settings(test: fn()) {
     vectorcraft_color::cms::with_active(vectorcraft_color::cms::active(), test);
 }
 
+#[test]
+fn a_proof_device_first_failing_during_draw_schedules_an_idle_retry() {
+    if !crate::testing::in_own_process("canvas::tests::a_proof_device_first_failing_during_draw_schedules_an_idle_retry") {
+        return;
+    }
+    keeping_color_settings(|| {
+        use vectorcraft_color::cms;
+        let dir = vectorcraft_testkit::TempDir::new("canvas-first-proof-failure");
+        let name = "Retry RGB";
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        let mut bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap().to_vec();
+        let from = utf16(cms::DISPLAY_P3);
+        let to = utf16(&format!("{name:<width$}", width = cms::DISPLAY_P3.len()));
+        let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+        bytes[at..at + to.len()].copy_from_slice(&to);
+        let path = dir.join("retry.icc");
+        std::fs::write(&path, bytes).unwrap();
+        cms::installed::use_folders(vec![dir.to_path_buf()]);
+        assert!(cms::profile(name).is_some(), "listed without pinning the device");
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap();
+        app.canvas.worker_started = true; // exercise the synchronous renderer's first failure
+        let ctx = crate::testing::ui_context();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+        let tick = |app: &mut VectorcraftApp, time| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| show(app, ui));
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        for time in [0.0, 1.0, 2.0] {
+            tick(&mut app, time);
+        }
+        assert!(tick(&mut app, 3.0) > std::time::Duration::from_secs(5), "the idle canvas has no retry pending");
+        std::fs::remove_file(path).unwrap();
+        let mut view = vectorcraft_render::proof::view();
+        view.setup.target = cms::ProofTarget::Rgb(name.into());
+        view.proof_colors = true;
+        vectorcraft_render::proof::set_view(view);
+        app.canvas.key = None;
+        assert!(cms::installed::retry_after().is_none(), "no device lookup has failed before drawing");
+        let delay = tick(&mut app, 4.0);
+        assert!(cms::installed::retry_after().is_some(), "drawing discovered the failure");
+        assert!(delay <= std::time::Duration::from_secs(5), "the first failed frame must wake without further input: {delay:?}");
+    });
+}
+
 /// A placed document's bitmap made in the background renders the canvas again only where the
 /// objects showing its file are: both copies of the file are in the part rendered again. A change
 /// of the fonts renders all of the canvas of a document that shows a placed document, so the fonts

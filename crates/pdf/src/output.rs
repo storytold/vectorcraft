@@ -163,30 +163,25 @@ impl Default for ColorOut {
 /// the defaults), so the two can differ. An assigned profile that isn't available leaves its
 /// working space, with a warning in the second value.
 pub(crate) fn document_cms(doc: &Document) -> (Arc<Cms>, Vec<String>) {
-    let active = cms::active();
-    let mut settings = active.settings().clone();
+    doc.retain_carried_profiles();
+    let mut source = cms::active();
     let mut notes = vec![];
     let assigned = [(&doc.color_profiles.rgb, ProfileKind::Rgb, "RGB"), (&doc.color_profiles.cmyk, ProfileKind::Cmyk, "CMYK")];
     for (name, kind, label) in assigned {
         let Some(name) = name else { continue };
-        let space = if kind == ProfileKind::Rgb { &mut settings.rgb } else { &mut settings.cmyk };
-        match cms::profile(name).filter(|p| p.kind == kind) {
-            Some(p) => *space = p.name,
-            None => notes.push(format!(
-                "the document's {label} profile “{name}” isn't available: its {label} colours are written in the working {label} space, {space}"
-            )),
+        match source.with_source_profile(name, kind) {
+            Ok(own) => source = Arc::new(own),
+            Err(_) => {
+                let name = cms::document_profile_name(name).unwrap_or(name);
+                let space = if kind == ProfileKind::Rgb { &source.settings().rgb } else { &source.settings().cmyk };
+                let space = cms::document_profile_name(space).unwrap_or(space);
+                notes.push(format!(
+                    "the document's {label} profile “{name}” isn't available: its {label} colours are written in the working {label} space, {space}"
+                ));
+            }
         }
     }
-    if settings == *active.settings() {
-        return (active, notes);
-    }
-    match Cms::new(&settings) {
-        Ok(own) => (Arc::new(own), notes),
-        Err(e) => {
-            notes.push(format!("the document's colour profiles can't be used ({e}): its colours are written in the working spaces"));
-            (active, notes)
-        }
-    }
+    (source, notes)
 }
 
 /// The profile of `set`'s destination and its colour model; `None` without conversion. A blank

@@ -445,3 +445,83 @@ fn a_dwg_worker_with_a_time_limit_exits_when_the_time_is_up() {
         assert!(out.stdout.is_empty(), "{} bytes written", out.stdout.len());
     }
 }
+
+/// Profiles are generated from our built-in matrix data in a disposable home directory.
+#[test]
+fn convert_discovers_installed_profiles_without_loading_preferences() {
+    use vectorcraft_color::cms;
+    let home = tempfile::tempdir().unwrap();
+    let profiles = if cfg!(windows) {
+        home.path().join(r"System32\spool\drivers\color")
+    } else if cfg!(target_os = "macos") {
+        home.path().join("Library/ColorSync/Profiles")
+    } else {
+        home.path().join(".local/share/icc")
+    };
+    std::fs::create_dir_all(&profiles).unwrap();
+    let mut bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap().to_vec();
+    let old: Vec<_> = cms::DISPLAY_P3.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let name = "VC11316RGB";
+    let new: Vec<_> = name.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    assert_eq!(old.len(), new.len());
+    let positions: Vec<_> = bytes.windows(old.len()).enumerate().filter_map(|(i, b)| (b == old).then_some(i)).collect();
+    assert!(!positions.is_empty());
+    for i in positions {
+        bytes[i..i + new.len()].copy_from_slice(&new);
+    }
+    let profile = profiles.join("test.icc");
+    std::fs::write(&profile, &bytes).unwrap();
+    let input = home.path().join("input.vectorcraft");
+    let output = home.path().join("output.vectorcraft");
+    let mut session = vectorcraft_testkit::fixtures::session_with(20.0, 20.0);
+    let art = vectorcraft_testkit::fixtures::rect(&mut session, 4.0, 4.0, 12.0, 12.0);
+    session.execute("paint.setFill", &serde_json::json!({"ids": [art.0], "color": "#994d33"})).unwrap();
+    let mut doc = (*session.doc().unwrap().doc).clone();
+    doc.color_profiles.rgb = Some(name.into());
+    std::fs::write(&input, vectorcraft_format::save_file(&doc)).unwrap();
+    let preferences = home.path().join("preferences");
+    std::fs::create_dir_all(&preferences).unwrap();
+    let saved_settings = serde_json::to_vec(&cms::ColorSettings { rgb_policy: cms::Policy::Off, ..Default::default() }).unwrap();
+    let settings_file = preferences.join("Color Settings.json");
+    std::fs::write(&settings_file, &saved_settings).unwrap();
+    let invoke = |subcommand: &str, destination: &std::path::Path| {
+        Command::new(crate::bin())
+            .arg(subcommand)
+            .arg(&input)
+            .arg(destination)
+            .env("HOME", home.path())
+            .env("SystemRoot", home.path())
+            .env("VECTORCRAFT_CONFIG_DIR", &preferences)
+            .env_remove("VECTORCRAFT_NO_PREFS")
+            .output()
+            .unwrap()
+    };
+    let result = invoke("convert", &output);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let native = vectorcraft_format::load_file(&std::fs::read(&output).unwrap()).unwrap();
+    assert_eq!(native.profiles.get(name), Some(&bytes), "convert resolves the unembedded assignment");
+    let thumbnail = |destination: &std::path::Path| {
+        let result = invoke("thumbnail", destination);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        vectorcraft_doc::ImageBlob::png(std::fs::read(destination).unwrap()).rgba().unwrap().2
+    };
+    let shown = thumbnail(&home.path().join("valid.png"));
+    let mut unavailable = Vec::new();
+    for content in [None, Some(b"invalid".as_slice())] {
+        std::fs::remove_file(&profile).unwrap();
+        if let Some(content) = content {
+            std::fs::write(&profile, content).unwrap();
+        }
+        let result = invoke("convert", &output);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let native = vectorcraft_format::load_file(&std::fs::read(&output).unwrap()).unwrap();
+        assert!(!native.profiles.contains_key(name), "missing or invalid installed profiles are not embedded");
+        unavailable.push(thumbnail(&home.path().join(format!("unavailable-{}.png", unavailable.len()))));
+        if content.is_none() {
+            std::fs::write(&profile, &bytes).unwrap();
+        }
+    }
+    assert_ne!(shown, unavailable[0], "thumbnail rendering resolves the installed assignment");
+    assert_eq!(unavailable[0], unavailable[1], "missing and invalid devices use the same fallback");
+    assert_eq!(std::fs::read(&settings_file).unwrap(), saved_settings, "file-opening commands leave saved preferences untouched");
+}

@@ -197,21 +197,23 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
         app.channel = None;
         app.deferred_control = None;
     }
+    if update.changed {
+        app.automation_roots = Some(if link.status().port.is_none() {
+            AutomationRoots::none()
+        } else {
+            // As at confined desktop startup, keep OS profile discovery off for this process,
+            // including after the link restarts. Apply this and the roots before publishing requests.
+            vectorcraft_engine::store::configure_os_color_profiles(false);
+            // Opened only when something changed: the default folder is created on the way.
+            roots_for(&agents.settings, agents.default_folder.as_deref()).unwrap_or_else(|e| {
+                link.note(LinkProblem::App(format!("Agents can't open or save files: {e}")));
+                AutomationRoots::none()
+            })
+        });
+    }
     if let Some(requests) = update.requests {
         app.channel = Some(ControlChannel::new(requests));
     }
-    if !update.changed {
-        return;
-    }
-    app.automation_roots = Some(if link.status().port.is_none() {
-        AutomationRoots::none()
-    } else {
-        // Opened only when something changed: the default folder is created on the way.
-        roots_for(&agents.settings, agents.default_folder.as_deref()).unwrap_or_else(|e| {
-            link.note(LinkProblem::App(format!("Agents can't open or save files: {e}")));
-            AutomationRoots::none()
-        })
-    });
 }
 
 /// The keys `prefs.agents` takes.
