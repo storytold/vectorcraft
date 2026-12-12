@@ -393,6 +393,34 @@ fn scissors_snap_to_an_uncuttable_end_gives_way_to_a_cut_at_the_pointer() {
     assert!(markers[0].distance(cut) < 1e-6);
 }
 
+/// A snap to the end of a lone open line stays: the line is not cut just inside its end, and
+/// the click reports that an open path cannot be cut at its end.
+#[test]
+fn scissors_preserves_the_endpoint_snap_on_a_lone_open_line() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width":800,"height":600})).unwrap();
+    let line = NodeId(session.execute("shape.line", &json!({"x1":100,"y1":300,"x2":200,"y2":300})).unwrap()["id"].as_u64().unwrap());
+    session.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+    let view = ViewInfo { smart_guides: false, snap_to_point: true, snap_to_grid: false, snap_to_pixel: false, ..ViewInfo::default() };
+    session.select_tool("scissors", view).unwrap();
+    let document = json!(session.doc().unwrap().doc.as_ref());
+    let selection = session.doc().unwrap().selection.clone();
+    let undo = session.doc().unwrap().history.undo.len();
+    let redo = session.doc().unwrap().history.redo.len();
+
+    let raw = Point::new(100.8, 300.0);
+    session.pointer(&PointerEvent::new(PointerKind::Move, raw.x, raw.y), view).unwrap();
+    assert!(review_8655_session_markers(&session.overlays(view)).is_empty(), "the snapped endpoint has no cut marker");
+    let error = session.pointer(&PointerEvent::new(PointerKind::Down, raw.x, raw.y), view).unwrap_err();
+    assert!(error.to_string().contains("cannot split an open path at its end point"), "preserve the snapped endpoint error: {error}");
+    session.pointer(&PointerEvent::new(PointerKind::Up, raw.x, raw.y), view).unwrap();
+
+    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document, "the endpoint snap must not create a tiny separate piece");
+    assert_eq!(session.doc().unwrap().selection, selection);
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(session.doc().unwrap().history.redo.len(), redo);
+}
+
 fn review_8655_session_markers(overlays: &[Overlay]) -> Vec<Point> {
     overlays
         .iter()

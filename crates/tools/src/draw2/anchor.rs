@@ -106,10 +106,14 @@ enum ScissorsCut {
 }
 
 impl ScissorsCut {
-    fn point(&self, cx: &ToolContext) -> Option<Point> {
-        let (id, si) = match *self {
+    fn subpath(&self) -> (NodeId, usize) {
+        match *self {
             Self::Anchor { id, si, .. } | Self::Segment { id, si, .. } => (id, si),
-        };
+        }
+    }
+
+    fn point(&self, cx: &ToolContext) -> Option<Point> {
+        let (id, si) = self.subpath();
         let sp = cx.doc.node(id)?.path_data()?.subpaths.get(si)?;
         if sp.anchors.len() < 2 {
             return None;
@@ -200,16 +204,16 @@ impl AnchorTool {
         })
     }
 
-    /// Keep a shared art snap unless it prevents a cut the raw pointer could make. Outside art
-    /// still supplies alignment and intersection guides; pixel and grid snapping keep precedence.
+    /// Keep a shared art snap unless it prevents a cut on another subpath at the raw pointer.
+    /// A snap with no path hit can also give way. Outside art still supplies alignment and
+    /// intersection guides; pixel and grid snapping keep precedence.
     fn scissors_point(cx: &ToolContext, raw: Point, snapped: Point) -> (Point, bool) {
-        let eligible = |p| Self::scissors_cut_point(cx, p).is_some();
-        let fallback = (cx.smart_guides || cx.snap_to_point)
-            && !cx.snaps_to_pixel(PixelOp::Drawing)
-            && !cx.snap_to_grid
-            && snapped != raw
-            && !eligible(snapped)
-            && eligible(raw);
+        let fallback = (cx.smart_guides || cx.snap_to_point) && !cx.snaps_to_pixel(PixelOp::Drawing) && !cx.snap_to_grid && snapped != raw && {
+            let snapped_cut = Self::scissors_cut(cx, snapped);
+            snapped_cut.and_then(|cut| cut.point(cx)).is_none()
+                && Self::scissors_cut(cx, raw)
+                    .is_some_and(|cut| cut.point(cx).is_some() && snapped_cut.is_none_or(|hit| hit.subpath() != cut.subpath()))
+        };
         (if fallback { raw } else { snapped }, fallback)
     }
 
