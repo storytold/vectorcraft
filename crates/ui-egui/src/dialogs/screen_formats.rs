@@ -53,10 +53,6 @@ pub(crate) const FORMATS: [(&str, &str, Option<u8>, bool); 14] = [
     ("AI", "ai", None, false),
     ("VectorCraft", "vectorcraft", None, false),
 ];
-/// The labels of [`FORMATS`], in order.
-pub(crate) const FORMAT_LABELS: [&str; 14] =
-    ["PNG", "PNG 8", "JPG 100", "JPG 80", "JPG 50", "WebP", "GIF", "TIFF", "SVG", "PDF", "PDF Print", "EPS", "AI", "VectorCraft"];
-
 /// The printer's marks a PDF Print row writes: trim marks, registration targets, colour bars and
 /// page information.
 pub(crate) fn print_marks() -> Value {
@@ -385,7 +381,18 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
     let mut rows: Vec<Value> = fields.get("formats").and_then(Value::as_array).cloned().unwrap_or_default();
     let preset = text(fields, "preset").to_string();
     let sizes: Vec<Entry<String>> = SIZES.iter().map(|s| Entry::new((*s).to_string(), *s)).collect();
-    let formats: Vec<Entry<usize>> = FORMAT_LABELS.iter().enumerate().map(|(i, l)| Entry::new(i, *l)).collect();
+    let formats: Vec<Entry<usize>> = FORMATS
+        .iter()
+        .enumerate()
+        .map(|(i, (label, _, _, print))| {
+            if *print {
+                // This describes the choice. A saved PDF row can have its own marks.
+                Entry::new(i, tl!("PDF Print (adds printer's marks when chosen)")).closed_label(*label)
+            } else {
+                Entry::new(i, *label)
+            }
+        })
+        .collect();
     let (mut edited, mut add, mut open_settings) = (false, false, false);
     let (mut platform, mut remove) = (None, None);
     let one = rows.len() == 1;
@@ -612,6 +619,54 @@ mod tests {
         let panel = export_panel();
         let (label, button) = (panel.painted("Formats:")[0], panel.rect_role("iOS", Role::BUTTON));
         assert!((label.center().y - button.center().y).abs() <= 1.5, "the label {label:?}, the button {button:?}");
+    }
+
+    #[test]
+    fn print_pdf_choice_explains_its_defaults_and_does_not_describe_custom_marks_as_enabled() {
+        let mut panel = export_panel();
+        let label = "PDF Print (adds printer's marks when chosen)";
+        let row = json!({"format": "pdf", "scale": "1x", "suffix": ""});
+        set(&panel, "formats", json!([row]));
+
+        panel.click_role("Format", Role::COMBO_BOX);
+        assert!(panel.shows_role("PDF", Role::LIST_BOX_OPTION));
+        panel.click_role(label, Role::LIST_BOX_OPTION);
+        assert_eq!(fields(&panel)["formats"][0]["marks"], print_marks());
+        assert_eq!(fields(&panel)["formats"][0]["suffix"], "-print");
+
+        let custom = json!({
+            "format": "pdf", "scale": "1x", "suffix": "-custom",
+            "marks": {"trim": false, "registration": false, "colorBars": false, "pageInfo": false},
+        });
+        set(&panel, "formats", json!([custom.clone()]));
+        panel.frame();
+        assert_eq!(panel.value_role("Format", Role::COMBO_BOX).as_deref(), Some(label));
+        assert_eq!(fields(&panel)["formats"][0], custom, "reading the choice leaves all four marks off");
+        panel.click_role("Format", Role::COMBO_BOX);
+        panel.click_role("PDF", Role::LIST_BOX_OPTION);
+        assert_eq!(fields(&panel)["formats"][0], json!({"format": "pdf", "scale": "1x", "suffix": "-custom"}));
+    }
+
+    #[test]
+    fn asset_export_offers_the_same_explanation_in_its_format_picker() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        app.run("assets.add", json!({"ids": [rect["id"]]})).unwrap();
+        // A populated panel places settings above the footer. The picker reveals the current PDF
+        // row on open, where plain PDF and PDF Print are next to each other.
+        app.run("assets.settings.set", json!({"formats": [{"format": "pdf", "scale": "1x", "suffix": ""}]})).unwrap();
+        let mut panel = Panel::new(app, crate::panels::asset_export::show);
+        panel.room(egui::vec2(420.0, 1000.0));
+        panel.frame();
+        assert_eq!(panel.value_role("Format", Role::COMBO_BOX).as_deref(), Some("PDF"));
+
+        let print = "PDF Print (adds printer's marks when chosen)";
+        panel.click_role("Format", Role::COMBO_BOX);
+        assert!(panel.shows_role("PDF", Role::LIST_BOX_OPTION), "the format picker opens on the plain PDF row");
+        panel.click_role(print, Role::LIST_BOX_OPTION);
+        let settings = panel.app().run("document.exportSettings", json!({})).unwrap();
+        assert_eq!(settings["settings"]["formats"][0]["marks"], print_marks());
     }
 
     #[test]
