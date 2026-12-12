@@ -177,8 +177,7 @@ impl Exporter<'_> {
                 !cmyk_image && self.convert && doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !crate::images::is_grey(&blob.bytes);
             let to_cmyk = matches!(out.pixels(), Some(crate::output::Pixels::Cmyk(_)));
             let r = if cmyk_image {
-                let icc = out.cmyk_image_icc(blob);
-                crate::images::recode_cmyk(blob, size, c, interpolate, out.cmyk_pixels(), None, out.cmyk_tag(icc.as_deref()))
+                out.recode_cmyk_image(blob, size, c, interpolate, None)
             } else {
                 crate::images::recode(&blob.bytes, size, c, interpolate, out.pixels(), profiles, to_srgb)
             };
@@ -265,9 +264,7 @@ impl Exporter<'_> {
                     *a = ((u32::from(*a) * u32::from(s) + 127) / 255) as u8;
                 }
             }
-            let icc = self.out.cmyk_image_icc(blob);
-            let tag = self.out.cmyk_tag(icc.as_deref());
-            let r = crate::images::recode_cmyk(blob, size, self.compression, interpolate, self.out.cmyk_pixels(), Some(alpha), tag);
+            let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha));
             if let (Some(w), Some(_)) = (r.warning, &r.image) {
                 self.warn(w);
             }

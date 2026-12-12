@@ -512,6 +512,7 @@ impl DocSettings {
         d.artboard_ruler_origins = profile.artboard_ruler_origins.into_iter().filter(|(id, _)| d.artboards.iter().any(|a| a.id == *id)).collect();
         d.transparency_grid = profile.transparency_grid;
         d.print_setup = profile.print_setup;
+        d.carried_profiles = profile.carried_profiles;
         d.color_profiles = profile.color_profiles;
         // The resolution stays the preset's (raster_effects_ppi); the other raster effects settings
         // are the profile's.

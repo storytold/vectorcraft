@@ -599,6 +599,37 @@ fn the_output_settings_convert_cmyk_images_and_compression_recompresses_them_in_
     assert_eq!(blob.cmyk().unwrap().data, flat(ink, 16));
 }
 
+#[test]
+fn destination_matching_document_uses_the_images_own_cmyk_profile() {
+    let scope = Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() }).unwrap());
+    let ink = [10, 100, 200, 30];
+    let export = |profile, masked| {
+        let blob = cmyk_tiff_with(ink, 2, 2, &cms::icc_bytes(profile).unwrap());
+        let d = if masked {
+            let mut d = masked_doc(png(image::GrayImage::from_raw(2, 2, vec![255, 128, 0, 64]).unwrap()), true, false);
+            d.images.insert("img".into(), blob);
+            d
+        } else {
+            image_doc(blob, 2, 2)
+        };
+        let settings = opts(json!({"output": {"conversion": "destination", "destination": DEVICE_CMYK, "profiles": "none"}}));
+        let out = cms::with_active(scope.clone(), || export_with_report(&d, &settings)).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let w = written(&out.bytes);
+        assert_eq!(w.iter().find(|w| w.space == "DeviceCMYK").unwrap().smask, masked);
+        blobs(&import(&out.bytes).unwrap()).iter().find_map(|b| b.cmyk()).unwrap().data
+    };
+    let press = scope.with_cmyk_icc(&cms::icc_bytes(GENERIC_CMYK).unwrap()).unwrap();
+    let lab = press.lab(&Color::cmyk(ink[0] as f32 / 255.0, ink[1] as f32 / 255.0, ink[2] as f32 / 255.0, ink[3] as f32 / 255.0));
+    let expected = scope.lab_to_cmyk(lab, scope.settings().intent).map(|v| (v * 255.0).round() as u8);
+    for masked in [false, true] {
+        let converted = export(GENERIC_CMYK, masked);
+        assert_ne!(converted, flat(ink, 4), "the differing image profile requires conversion");
+        assert!(close(&converted[..4], &expected, 3), "the embedded CMYK profile supplies the source transform");
+        assert_eq!(export(DEVICE_CMYK, masked), flat(ink, 4), "an image in the destination profile keeps its samples");
+    }
+}
+
 /// A version 2.1 output profile of CMYK colors with a one-tag table (`cprt`), its header and table
 /// consistent with its size; `edit` changes it after it is made.
 fn cmyk_profile(edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {

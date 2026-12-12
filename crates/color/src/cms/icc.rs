@@ -8,6 +8,7 @@ use moxcms::{
     ColorProfile, DataColorSpace, Layout, LocalizableString, LutMultidimensionalType, LutStore, LutWarehouse, Matrix3d, ProfileClass, ProfileText,
     RenderingIntent, ToneReprCurve, TransformF32Executor, TransformOptions, Vector3d,
 };
+use sha2::{Digest, Sha256};
 
 use super::{CmsError, Intent, ProfileKind, lab, profiles_generation};
 
@@ -64,6 +65,7 @@ pub struct IccProfile {
     pub kind: ProfileKind,
     /// The file it was loaded from (empty for profiles made in code).
     source: Vec<u8>,
+    identity: OnceLock<String>,
     catalog_lifetime: CatalogLifetime,
     profile: ColorProfile,
     srgb: ColorProfile,
@@ -120,6 +122,7 @@ impl IccProfile {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             kind,
             source: Vec::new(),
+            identity: OnceLock::new(),
             catalog_lifetime: CatalogLifetime(false),
             profile,
             srgb: ColorProfile::new_srgb(),
@@ -152,6 +155,16 @@ impl IccProfile {
     /// The profile as an ICC file: the bytes it was loaded from, else encoded.
     pub fn bytes(&self) -> Result<Vec<u8>, CmsError> {
         if self.source.is_empty() { encode(&self.profile) } else { Ok(self.source.clone()) }
+    }
+
+    pub(super) fn identity(&self) -> &str {
+        self.identity.get_or_init(|| {
+            let digest = if self.source.is_empty() { encode(&self.profile).map(Sha256::digest) } else { Ok(Sha256::digest(&self.source)) };
+            match digest {
+                Ok(digest) => format!("icc:{digest:x}"),
+                Err(_) => format!("instance:{}", self.id),
+            }
+        })
     }
 
     fn layout(&self) -> Layout {

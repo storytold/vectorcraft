@@ -864,7 +864,7 @@ impl Session {
     /// Keep Edit › Color Settings (the working spaces, intent and black point compensation) in the
     /// file `path`, and make the settings saved there the active ones (#6335). After
     /// [`Session::attach_profile_store`] and [`configure_os_color_profiles`]: they may name a profile
-    /// either one makes available. If the settings can't be read or applied, the defaults stay
+    /// either one makes available. If the settings can't be read or applied, the current settings stay
     /// in use. The session logs a warning and gives the app a message ([`Session::take_toasts`]).
     /// The message names a working profile that is missing, unreadable, or of the wrong kind.
     /// The file stays as it is until the settings change.
@@ -876,7 +876,7 @@ impl Session {
             let message = match read {
                 Err(e) => {
                     log::warn!("not using the saved color settings {}: {e}", path.display());
-                    Some("The saved Color Settings could not be read. The default settings are used.".to_string())
+                    Some("The saved Color Settings could not be read. The current settings were kept.".to_string())
                 }
                 Ok(settings) => cms::set_active(&settings).err().map(|e| {
                     log::warn!("not using the saved color settings {}: {e}", path.display());
@@ -895,9 +895,11 @@ impl Session {
                     };
                     match gone {
                         Some(gone) => {
-                            format!("The saved Color Settings use the profile “{gone}”, which is no longer available. The default settings are used.")
+                            format!(
+                                "The saved Color Settings use the profile “{gone}”, which is no longer available. The current settings were kept."
+                            )
                         }
-                        None => "The saved Color Settings could not be used. The default settings are used.".to_string(),
+                        None => "The saved Color Settings could not be used. The current settings were kept.".to_string(),
                     }
                 }),
             };

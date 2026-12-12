@@ -1581,8 +1581,15 @@ The desktop app and vectorcraft-cli also list the RGB and CMYK ICC profiles inst
 `color.installedProfiles {kind?, rescan?}` returns them as `{profiles: [{name, kind, path}], folders, warnings}`. The
 folders read are `System32\spool\drivers\color` on Windows, the system, computer and user ColorSync `Profiles` folders
 on macOS, and `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc` on Linux,
-with subfolders down to 3 levels, at most 1000 `.icc`/`.icm` files and at most 32 MB per file. VectorCraft skips
-directory symlinks inside scanned folders. It skips missing scan folders without a warning. It also skips dangling
+with subfolders down to 3 levels, at most 100,000 directory entries, 1,000 profile candidates and at most
+32 MB per file. The scan walks the folders in path order and stops when it reaches the profile candidate limit.
+The scan stops opening subfolders and later roots when it spends its directory entry budget. It still checks
+profile files already collected within that budget. The warning says whether the scan encountered a skipped entry
+or left directories unread. Reaching the profile candidate limit warns of possible omissions. A successful read
+or parse rejection applies to all aliases of the same `.icc` or `.icm` file. If a path cannot be read, the scan can
+try another alias within the limits. Described profiles count once and undescribed profiles count once per distinct
+file stem. Each name keeps the earliest eligible path seen for the file. VectorCraft skips directory symlinks
+inside scanned folders. It skips missing scan folders without a warning. It also skips dangling
 `.icc` or `.icm` symlinks without a warning when their metadata lookup returns `NotFound`. Other scan errors
 appear in `warnings` with the affected path. If the scan tries to read a profile file and fails, it leaves out that
 file unless a setting has already used its profile. The scan retries the file on its next reading. A profile is named
@@ -1597,12 +1604,15 @@ the folders at most every 5 seconds unless `rescan: true` requests an immediate 
 name refreshes the listing once it is 5 seconds old. If a setting cannot load a listed profile, the next reading
 tries the file again and leaves the profile out if it still cannot read it. A later use of the name starts another
 reading once the listing is 5 seconds old, even if the last reading left the profile out. These retries continue
-until the profile loads or the app restarts. After a successful retry or rescan, the active document uses a recovered
+until the profile loads or the app restarts. For an alias, the scan retries the file path whose parse it cached,
+even if the file's size and modification time are unchanged. After a successful retry or rescan, the active document uses a recovered
 assigned profile on the next color conversion when the configured RGB and CMYK working profiles can both load in their expected color spaces.
-`rescan: true` re-reads eligible files even when their size and modification time match the previous scan.
+The normal scan also re-reads an alias whose target changed, even when its size and modification time match the previous scan.
+`rescan: true` re-reads eligible files even when their identity, size and modification time match the previous scan.
 A profile a setting has used stays as it was
 first read until the next start, even when its file changes or is removed. Its entry remains listed while discovery
-is enabled. Saved Color Settings that name an installed profile whose file was removed leave the defaults, and the
+is enabled. Assign Profile and Color Settings retry validation if a concurrent scan or another consumer's first
+use invalidates the staged selection. Saved Color Settings that name an installed profile whose file was removed keep the current settings, and the
 desktop app shows a message naming the profile, also when a profile of the other kind has that name. Document-carried
 profiles in Assign Profile, Document Setup and profile-mismatch messages show their description followed by
 “(document profile)” beside the name. Carried bytes stay available while their document, snapshots, clipboard data
@@ -1627,6 +1637,7 @@ The dialog's Save… and Load… buttons save and load a custom proof setup
 ([Save or load a custom proof setup](https://help.adobe.com/archive/en_US/illustrator/cs4/illustrator_cs4_help.pdf#page=148)).
 The buttons and the saved setups in View › Proof Setup are desktop only; the web build has neither. Load…'s picker
 starts in the Proof Setups folder once a save has made it.
+To save a setup using a device available only through an open document, first load its ICC as a standalone profile.
 `view.proofSetup.save {path}` writes the current proof setup, or the settings it is given as `view.proofSetup` takes
 them, to a proof setup file without changing the proof view; the device must be `workingCmyk`, `cmyk:<profile>` or
 `rgb:<profile>`. `view.proofSetup.load {path}` reads one back, makes it the proof setup and turns Proof Colors on;
@@ -2361,9 +2372,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
 - **Color Settings** (`edit.colorSettings`): the RGB and CMYK working spaces, intent, black point
   compensation and color management policies go into `Color Settings.json` when they change, and are the active
   settings again at the next start, after the profiles above are registered (#6335). Saved settings that name a
-  profile that is no longer there, or a damaged file, leave the defaults (logged, and the desktop app shows a
-  message), and the next change writes over
-  the file; settings saved without policies take the default, `preserveEmbedded`. `rgbPolicy` (`off`,
+  profile that is no longer there, or a damaged file, leave the current settings in place. The desktop app
+  reports the failure, and the next settings change replaces the file. Settings saved without policies take the
+  default, `preserveEmbedded`. `rgbPolicy` (`off`,
   `preserveEmbedded`, `convert`) and `cmykPolicy` (the same and `preserveNumbers`) decide what `document.open`,
   `file.newFromTemplate` and `file.revert` do with an RGB or CMYK profile the file is tagged with that is not the
   working space: keep it, take it off and keep the color numbers (`off`, `preserveNumbers`), or convert the colors
@@ -2397,19 +2408,25 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `assignProfile`) states the answer, else the policy applies. The reply's `profileChoice` names the choice given
   for the document's question, not what it did: `convert` from a profile that is not available keeps the profile,
   and a warning says the colors were not converted. Copy remembers the profiles the colors showed through (a
-  document's assigned profile that was removed since counts as the working space it draws through); pasting them
+  document's assigned profile unavailable at Copy counts as the working space it draws through); pasting them
   into a document with another RGB or CMYK profile keeps their numbers or converts them, as `profileMismatch` on the
   paste commands and `edit.dropSelection` says (`preserveNumbers` or `convert` for both models, or `{rgb?, cmyk?}`
   with one for each; `null` is the same as leaving it out), else as the model's policy does (`convert` converts, the
-  others keep the numbers). Colors whose source or destination profile is not available keep their numbers, also
-  with `convert`. `clipboard.profileMismatch` lists the models that differ, only those whose colors the copied
-  objects use (with `sourceDocument` and `ids`, the objects a drop brings; with `allArtboards: true`, without the
+  others keep the numbers). Copy retains the resolved source transform even if its registered name is later
+  removed or replaced. Mismatches compare the retained profile bytes, so the same name with different bytes can
+  require conversion. If the clipboard lacks the source transform, colors keep their numbers, also with `convert`.
+  An unavailable destination assignment uses its working space. `clipboard.profileMismatch` lists the differing
+  profiles for color models the copied objects use (with `sourceDocument` and `ids`, the objects a drop brings;
+  with `allArtboards: true`, without the
   background colors of copied artboards, which Paste on All Artboards leaves behind), and gives `convertible: false`
-  for a model whose colors can't convert. With `askMismatchPaste` on, the desktop app asks first on Paste and on a
+  for a model whose colors can't convert. `clipboardProfileId` and `documentProfileId` identify the resolved
+  profiles for comparison during the session. `clipboardProfileId` is `null` when the clipboard lacks a source
+  transform. With `askMismatchPaste` on, the desktop app asks first on Paste and on a
   drag between documents, and offers only Preserve Numbers for a model that can't convert. A question about both
-  models has a choice for each, each starting on its model's policy. When the profiles a paste brings or the swatch
-  conflicts it raises change while the paste question or Swatch Conflict is open, OK asks again about them. New from
-  Template and File › Revert follow the policies without asking.
+  models has a choice for each, each starting on its model's policy. OK asks again if the clipboard or document
+  profile changes while the profile question is open, including when its ICC bytes change under the same name.
+  The dialog explains when equally named profiles contain different ICC data. Swatch Conflict asks again if its conflicts change. New from Template and File › Revert follow the policies
+  without asking.
 
 Not remembered: the document, anything else. Nothing is read or written when
 `VECTORCRAFT_NO_PREFS` is set, and a server confined with `--automation-read-root` or
@@ -10705,14 +10722,17 @@ conversion it keeps its profile. With `destination` and a CMYK destination, or a
 are converted to, an RGB image that carries an ICC profile is converted from that profile to sRGB with the same intent
 and then to the destination, instead of having its numbers read as sRGB (a profile the color engine can't read leaves
 them read as sRGB, with a warning); a gray image keeps its profile, as gray is not converted. An RGB destination other
-than sRGB that is the document's own RGB profile leaves RGB colors and RGB images as they are, so a tagged RGB image keeps its profile
-there.
+than sRGB that matches the document's own RGB profile keeps the document's RGB numbers. Tagged RGB images keep their
+own profile there when profiles are included. When `profiles` is `none`, Convert to Destination uses a tagged RGB or
+CMYK image's own profile before removing it on conversion to the same color model. An image already in the destination
+profile keeps its samples. If the required conversion cannot be applied, the export reports that the image is missing.
 `preserveNumbers` (and PDF/X-1a, which converts the same way) keeps the numbers of untagged content only: an RGB image
 that carries an ICC profile is converted from that profile to sRGB with the same intent, and then to a CMYK or other
 RGB destination, the document's own RGB profile included (written as sRGB when colours are ICC-tagged), while an untagged RGB image keeps its numbers in an RGB
 destination and converts from sRGB to a CMYK one. A gray image that carries one is converted to sRGB grays in an
-sRGB destination and keeps its profile in the others, and a profile the color engine can't
-read leaves the image as it is in an RGB destination, with a warning, and its numbers read as sRGB in a CMYK one.
+sRGB destination and keeps its profile in the others when profiles are included. The export reports an unreadable profile.
+A CMYK destination converts those samples as sRGB. An untagged non-sRGB RGB destination leaves out the image when
+`profiles` is `none` and the image needs its profile for conversion.
 In both modes, any other image whose colors are converted (a CMYK image, an RGB image going to a CMYK destination, or
 with `destination` an RGB image going to an RGB one other than sRGB) but whose pixels are more than VectorCraft decodes
 or can't be written that way is left out with the warning "an image couldn't be converted to the Output destination and
@@ -10720,8 +10740,9 @@ is missing from the picture", rather than written in its own colors. One whose p
 the warning "an image couldn't be decoded and is missing from the picture", as without a conversion. A tagged RGB image
 that `preserveNumbers` converts in an RGB destination but whose pixels can't be decoded keeps its profile, with a
 warning, as with `destination` and an sRGB destination.
-The destination is any profile `edit.colorSettings` lists (default: the document's
-for its colour mode). `profiles` (`all`, `destination`, or `taggedSource` for a document assigned profiles with
+A named destination resolves from the catalog shown by `edit.colorSettings`. A blank destination uses the
+document's profile for its colour mode, except in PDF/X-1a, and Document CMYK uses its CMYK profile.
+Convert to Destination keeps same-model values when the resolved ICC profile is identical. `profiles` (`all`, `destination`, or `taggedSource` for a document assigned profiles with
 `edit.assignProfile`) writes colours in ICC-based spaces with their profiles embedded: CMYK with the destination's or
 the document's CMYK profile, RGB as sRGB, grey with the sRGB tone curve (PDF/A, PDF/X-3 and PDF/X-4 files are
 always tagged, whatever `profiles` says). In PDF/X-3 and PDF/X-4 files, CMYK colors whose profile is the profile of a
@@ -10736,7 +10757,8 @@ preset's value), `profiles` writes device colours and gray and RGB images keep t
 PDF/X-1a). Set to `none`, it also writes every image without the profile it carries, and a JPEG kept as it is without
 its `ICC_PROFILE` segments, its other segments and compressed samples unchanged; PDF/A, PDF/X-3 and PDF/X-4 files keep
 the profiles they tag images with, except CMYK images when CMYK colors are DeviceCMYK. The Save PDF dialog lists the unset value as Default. `outputIntent` embeds a profile as the file's
-`/GTS_PDFX` output intent with `outputCondition`, `outputConditionId` and `registry`, and `trapped` sets `/Trapped`
+`/GTS_PDFX` output intent with `outputCondition`, `outputConditionId` and `registry`. An explicit profile name resolves
+from the catalog. A blank PDF/X intent embeds the CMYK profile in effect. `trapped` sets `/Trapped`
 (PDF/A files keep their own output intent). Type is written as selectable, searchable text in embedded subset fonts
 with a ToUnicode map (fonts whose licence forbids embedding stay outlines, with a warning); `advanced: {outlineText:
 true}` writes every glyph as an outline instead. The hyphen that ends a line broken inside a word (`hyphenate`, or a

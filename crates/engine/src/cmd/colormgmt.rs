@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Color Settings…",
             ["Edit"],
             Some("Cmd+Shift+K"),
-            "{rgb?: profile, cmyk?: profile (built in: \"VectorCraft Generic CMYK (SWOP-like)\" (default), \"VectorCraft Coated CMYK (FOGRA51)\" and \"VectorCraft Uncoated CMYK (FOGRA52)\" (computed from Fogra's characterization data), \"Device CMYK (uncalibrated)\"), intent?: \"perceptual\"|\"relative\"|\"saturation\"|\"absolute\", bpc?: bool, rgbPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\", cmykPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\"|\"preserveNumbers\", askMismatchOpen?: bool, askMismatchPaste?: bool, askMissingOpen?: bool (all false by default)} set the working spaces, the color management policies and the Ask boxes → {rgb, cmyk, intent, bpc, rgbPolicy, cmykPolicy, askMismatchOpen, askMismatchPaste, askMissingOpen, profiles: [{name, kind, builtin, system: installed in the operating system (color.installedProfiles)}]}. With askMismatchOpen or askMissingOpen on, the desktop app's File › Open asks what to do when the profile of a document's color mode is not the working space, or it has none (document.open takes the answer as profileChoice; it never asks); with askMismatchPaste on, Paste asks whether colors copied from a document with another profile keep their numbers or convert (edit.paste takes it as profileMismatch; see clipboard.profileMismatch). A policy decides what opening a document (document.open, file.newFromTemplate, file.revert) does with an RGB or CMYK profile it is tagged with that is not the working space: preserveEmbedded (default) keeps it; off and preserveNumbers take it off and keep the color numbers; convert converts the colors of that model into the working space with the intent and bpc and takes it off. The open reply's warnings name each profile taken off or converted, and a document a policy changed opens with unsaved changes. The desktop app and vectorcraft-cli keep them in `Color Settings.json` next to the preferences and use them again at the next start (not with VECTORCRAFT_NO_PREFS); saved settings naming a profile that is gone leave the defaults",
+            "{rgb?: profile, cmyk?: profile (built in: \"VectorCraft Generic CMYK (SWOP-like)\" (default), \"VectorCraft Coated CMYK (FOGRA51)\" and \"VectorCraft Uncoated CMYK (FOGRA52)\" (computed from Fogra's characterization data), \"Device CMYK (uncalibrated)\"), intent?: \"perceptual\"|\"relative\"|\"saturation\"|\"absolute\", bpc?: bool, rgbPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\", cmykPolicy?: \"off\"|\"preserveEmbedded\"|\"convert\"|\"preserveNumbers\", askMismatchOpen?: bool, askMismatchPaste?: bool, askMissingOpen?: bool (all false by default)} set the working spaces, the color management policies and the Ask boxes → {rgb, cmyk, intent, bpc, rgbPolicy, cmykPolicy, askMismatchOpen, askMismatchPaste, askMissingOpen, profiles: [{name, kind, builtin, system: installed in the operating system (color.installedProfiles)}]}. With askMismatchOpen or askMissingOpen on, the desktop app's File › Open asks what to do when the profile of a document's color mode is not the working space, or it has none (document.open takes the answer as profileChoice; it never asks); with askMismatchPaste on, Paste asks whether colors copied from a document with another profile keep their numbers or convert (edit.paste takes it as profileMismatch; see clipboard.profileMismatch). A policy decides what opening a document (document.open, file.newFromTemplate, file.revert) does with an RGB or CMYK profile it is tagged with that is not the working space: preserveEmbedded (default) keeps it; off and preserveNumbers take it off and keep the color numbers; convert converts the colors of that model into the working space with the intent and bpc and takes it off. The open reply's warnings name each profile taken off or converted, and a document a policy changed opens with unsaved changes. The desktop app and vectorcraft-cli keep them in `Color Settings.json` next to the preferences and use them again at the next start (not with VECTORCRAFT_NO_PREFS); saved settings naming a profile that is gone keep the current settings",
             always,
             color_settings
         ),
@@ -62,11 +62,11 @@ pub fn specs() -> Vec<CommandSpec> {
             remove_profile
         ),
         cmd!(
-            "color.installedProfiles",
+            query "color.installedProfiles",
             "Installed Color Profiles",
             [],
             None,
-            "{kind?: \"rgb\"|\"cmyk\" (default both), rescan?: bool (default false: VectorCraft reads the folders at most every 5 seconds; true reparses every file within the limits, including unchanged invalid files, and keeps profiles already used as first read)} list the RGB and CMYK ICC profiles installed in the operating system that the profile lists offer, by name → {profiles: [{name, kind, path}], folders: [path], warnings: [text: a scan error with the affected path. The scan skips missing folders without a warning. It also skips dangling `.icc` or `.icm` symlinks without a warning when their metadata lookup returns `NotFound`. If the scan tries to read a profile file and fails, it leaves out that file unless a setting has already used its profile. The scan retries the file on its next reading]}. The desktop app and vectorcraft-cli read the system's color profile folders (Windows: `System32\\spool\\drivers\\color`; macOS: the ColorSync `Profiles` folders of the system, the computer and the user; Linux: `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc`) and their subfolders 3 levels down, at most 1000 `.icc`/`.icm` files of at most 32 MB each. The scan skips directory symlinks inside those folders. Other sessions, the web build and desktop or headless automation under file roots list none. A profile is named by its description (the file name without its extension when it has none) and listed when it is an input, display, output or color space profile in RGB or CMYK that converts to and from sRGB; gray, device link, abstract and named color profiles are not, nor one with the name of a built-in profile, a loaded profile or an installed profile listed before it. Edit › Color Settings, Assign Profile, Document Setup, Proof Setup, Print and Save PDF list them with the others, and a setting names one by its name; the file is read from its folder and not copied, and a profile a setting has used stays as first read, and listed, until the next start. A later use of a profile that failed to load can trigger another reading once the listing is 5 seconds old, even if the last reading left the profile out.",
+            "{kind?: \"rgb\"|\"cmyk\" (default both), rescan?: bool (default false: VectorCraft reads the folders at most every 5 seconds; true reparses every file within the limits, including unchanged invalid files, and keeps profiles already used as first read)} list the RGB and CMYK ICC profiles installed in the operating system that the profile lists offer, by name → {profiles: [{name, kind, path}], folders: [path], warnings: [text: scan errors with affected paths, or a warning that a count limit may have left the listing incomplete. The scan skips missing folders without a warning. It also skips dangling `.icc` or `.icm` symlinks without a warning when their metadata lookup returns `NotFound`. If the scan tries to read a profile file and fails, it leaves out that file unless a setting has already used its profile. The scan retries the file on its next reading]}. The desktop app and vectorcraft-cli read the system's color profile folders (Windows: `System32\\spool\\drivers\\color`; macOS: the ColorSync `Profiles` folders of the system, the computer and the user; Linux: `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc`) and their subfolders 3 levels down, at most 100,000 directory entries and 1,000 profile candidates in `.icc` or `.icm` files of at most 32 MB each. File aliases share one parse. Described profiles count once per file and undescribed profiles count once per distinct file stem. The scan skips directory symlinks inside those folders. Other sessions, the web build and desktop or headless automation under file roots list none. A profile is named by its description (the file name without its extension when it has none) and listed when it is an input, display, output or color space profile in RGB or CMYK that converts to and from sRGB; gray, device link, abstract and named color profiles are not, nor one with the name of a built-in profile, a loaded profile or an installed profile listed before it. Edit › Color Settings, Assign Profile, Document Setup, Proof Setup, Print and Save PDF list them with the others, and a setting names one by its name; the file is read from its folder and not copied, and a profile a setting has used stays as first read, and listed, until the next start. A later use of a profile that failed to load can trigger another reading once the listing is 5 seconds old, even if the last reading left the profile out.",
             always,
             installed_profiles
         ),
@@ -111,7 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Proof Setup",
             ["View", "Proof Setup"],
             None,
-            "{target?: \"workingCmyk\"|\"cmyk:<profile>\"|\"rgb:<profile>\"|\"legacyMacRgb\"|\"srgb\"|\"monitorRgb\"|\"protanopia\"|\"deuteranopia\"|\"tritanopia\" (cmyk: and rgb: name a CMYK or RGB profile of color.loadProfile or the built-in ones: the device to simulate), intent? (used while preserveNumbers is off), simulatePaper?: bool, preserveNumbers?: bool (Preserve CMYK or RGB Numbers: the colors' numbers in the document's space go to the device unchanged), simulateBlack?: bool (Simulate Black Ink: the device's black shows as the dark gray it prints; simulatePaper does this too; CMYK devices only, as simulatePaper), proof?: bool (also turn Proof Colors on)} → proof state",
+            "{target?: \"workingCmyk\"|\"cmyk:<profile>\"|\"rgb:<profile>\"|\"legacyMacRgb\"|\"srgb\"|\"monitorRgb\"|\"protanopia\"|\"deuteranopia\"|\"tritanopia\" (cmyk: and rgb: name an available CMYK or RGB profile: the device to simulate), intent? (used while preserveNumbers is off), simulatePaper?: bool, preserveNumbers?: bool (Preserve CMYK or RGB Numbers: the colors' numbers in the document's space go to the device unchanged), simulateBlack?: bool (Simulate Black Ink: the device's black shows as the dark gray it prints; simulatePaper does this too; CMYK devices only, as simulatePaper), proof?: bool (also turn Proof Colors on)} → proof state",
             always,
             proof_setup
         ),
@@ -120,7 +120,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Proof Setup…",
             [],
             None,
-            "{path?: file | name?: a setup in the Proof Setups folder next to the preferences (at most 100 characters and no path characters; exactly one of the two), target?, intent?, simulatePaper?, preserveNumbers?, simulateBlack? (as view.proofSetup; default: the current proof setup's)} write a custom proof setup to a VectorCraft proof setup file (.vcproof, JSON) without changing the proof view. The target must be a device: workingCmyk, cmyk:<profile> or rgb:<profile> → {path, target, intent, simulatePaper, preserveNumbers, simulateBlack}",
+            "{path?: file | name?: a setup in the Proof Setups folder next to the preferences (at most 100 characters and no path characters; exactly one of the two), target?, intent?, simulatePaper?, preserveNumbers?, simulateBlack? (as view.proofSetup; default: the current proof setup's)} write a custom proof setup to a VectorCraft proof setup file (.vcproof, JSON) without changing the proof view. The target must be a device: workingCmyk, cmyk:<profile> or rgb:<profile>. A profile available only through an open document must be loaded as a standalone profile before saving → {path, target, intent, simulatePaper, preserveNumbers, simulateBlack}",
             always,
             proof_file::save
         ),
@@ -437,7 +437,6 @@ fn assign_profile(s: &mut Session, p: &Value) -> Result<Value> {
                 let Some(info) = cms::profile(n).filter(|k| k.kind == kind) else {
                     return Err(bad(C, format!("unknown {key} profile `{n}`")));
                 };
-                cms::validate_profile(&info.name, kind).map_err(|e| bad(C, e.to_string()))?;
                 chosen_owners.extend(owner);
                 let changed = cur.as_deref() != Some(info.name.as_str());
                 *cur = Some(info.name);
@@ -447,6 +446,14 @@ fn assign_profile(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let changed = pick("rgb", &mut rgb, cms::ProfileKind::Rgb)? | pick("cmyk", &mut cmyk, cms::ProfileKind::Cmyk)?;
+    let selections: Vec<_> = [(rgb.as_deref(), cms::ProfileKind::Rgb), (cmyk.as_deref(), cms::ProfileKind::Cmyk)]
+        .into_iter()
+        .filter_map(|(name, kind)| {
+            let key = if kind == cms::ProfileKind::Rgb { "rgb" } else { "cmyk" };
+            p.get(key).and_then(Value::as_str).and(name).map(|name| (name, kind))
+        })
+        .collect();
+    cms::validate_profiles(&selections).map_err(|e| bad(C, e.to_string()))?;
     if changed {
         let profiles = vectorcraft_doc::ColorProfiles { rgb: rgb.clone(), cmyk: cmyk.clone() };
         s.edit("Assign Profile", |d, _| {
@@ -1077,12 +1084,10 @@ pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, co
     convert_style_colors(d, conv);
 }
 
-/// The RGB and CMYK profiles the colors of `d` show through, by name: those it is assigned, else
-/// the working spaces. An assigned profile that is not available (removed since) is the working
-/// space, as the document draws through it ([`cms::for_document`]).
-pub(crate) fn effective_profiles(d: &vectorcraft_doc::Document) -> [String; 2] {
-    let c = doc_cms(d);
-    [c.settings().rgb.clone(), c.settings().cmyk.clone()]
+/// The RGB and CMYK names of one resolved source context. Unavailable document assignments
+/// have already fallen back to its working spaces ([`cms::for_document`]).
+pub(crate) fn effective_profiles(context: &cms::Cms) -> [String; 2] {
+    [context.settings().rgb.clone(), context.settings().cmyk.clone()]
 }
 
 /// What Paste does with the colors of a model when the document they were copied from showed them
@@ -1165,7 +1170,7 @@ pub struct PasteMismatch {
     pub to: String,
     /// What the model's policy does with them; Preserve Numbers when they can't convert.
     pub default: PasteProfile,
-    /// Both profiles are available, so the colors can convert; otherwise they keep their numbers
+    /// The retained source and resolved destination can convert; otherwise they keep their numbers
     /// whatever the choice.
     pub convertible: bool,
 }
@@ -1180,20 +1185,44 @@ impl PasteMismatch {
 /// The models whose colors pasting `clip` into `d` brings from another profile: RGB, CMYK or both,
 /// each only when the copied objects or the resources they carry hold a color of that model. The
 /// background colors of copied artboards count only with `boards` (Paste on All Artboards doesn't
-/// paste the artboards).
-pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcraft_doc::Document, boards: bool) -> Vec<PasteMismatch> {
+/// paste the artboards). The query includes resolved identities to recheck a pending choice.
+pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcraft_doc::Document, boards: bool) -> Vec<Value> {
+    let dest = doc_cms(d);
+    paste_mismatches_with(clip, &dest, boards)
+        .iter()
+        .map(|mismatch| {
+            let kind = paste_profile_kind(mismatch.model);
+            let mut line = mismatch.to_json();
+            line["clipboardProfileId"] = json!(clip.source_cms.as_ref().and_then(|source| source.source_profile_identity(kind)));
+            line["documentProfileId"] = json!(dest.source_profile_identity(kind));
+            line
+        })
+        .collect()
+}
+
+fn paste_profile_kind(model: ColorMode) -> cms::ProfileKind {
+    match model {
+        ColorMode::Rgb => cms::ProfileKind::Rgb,
+        ColorMode::Cmyk => cms::ProfileKind::Cmyk,
+    }
+}
+
+fn paste_mismatches_with(clip: &super::clipboard::Clipboard, dest: &cms::Cms, boards: bool) -> Vec<PasteMismatch> {
     let Some([from_rgb, from_cmyk]) = &clip.source_profiles else { return vec![] };
-    let [to_rgb, to_cmyk] = effective_profiles(d);
+    let [to_rgb, to_cmyk] = effective_profiles(dest);
     let working = cms::working_settings();
     let mut out: Vec<PasteMismatch> =
         [(ColorMode::Rgb, from_rgb, to_rgb, working.rgb_policy), (ColorMode::Cmyk, from_cmyk, to_cmyk, working.cmyk_policy)]
             .into_iter()
-            .filter(|(_, from, to, _)| cms::canonical_name(from) != cms::canonical_name(to))
+            .filter(|(model, from, to, _)| {
+                clip.source_cms.as_ref().map_or_else(
+                    || cms::canonical_name(from) != cms::canonical_name(to),
+                    |source| !source.same_source_profile(dest, paste_profile_kind(*model)),
+                )
+            })
             .map(|(model, from, to, policy)| {
-                let kind = if model == ColorMode::Rgb { cms::ProfileKind::Rgb } else { cms::ProfileKind::Cmyk };
-                // Both profiles must be here to convert between them.
-                let here = |name: &str| cms::validate_profile(name, kind).is_ok();
-                let convertible = here(from) && here(&to);
+                // Names alone cannot identify source bytes. The destination is already resolved.
+                let convertible = clip.source_cms.is_some();
                 let default = if convertible { PasteProfile::of(policy) } else { PasteProfile::PreserveNumbers };
                 PasteMismatch { model, from: from.clone(), to, default, convertible }
             })
@@ -1224,8 +1253,8 @@ pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcra
 /// The clipboard `clip` as pasting it into `d` brings it: for each mismatched model
 /// ([`paste_mismatches`]), its colors keep their numbers or convert from the source profile into
 /// the destination's with the working intent, as `choice` says for that model (default: the
-/// model's policy, [`PasteProfile::of`]). A source or destination profile that is not available
-/// keeps the numbers. `boards`: as [`paste_mismatches`].
+/// model's policy, [`PasteProfile::of`]). An unavailable destination assignment uses its working
+/// space. The clipboard retains its resolved source after catalog removal. `boards`: as [`paste_mismatches`].
 /// → the converted clipboard (`None` when nothing converts; its resources paste as another
 /// document's) and a line for each mismatched model (`{model, clipboard, document, choice}`).
 pub(crate) fn paste_profiles(
@@ -1234,7 +1263,8 @@ pub(crate) fn paste_profiles(
     choice: Option<PasteChoice>,
     boards: bool,
 ) -> (Option<super::clipboard::Clipboard>, Vec<Value>) {
-    let mismatches = paste_mismatches(clip, d, boards);
+    let dest = doc_cms(d);
+    let mismatches = paste_mismatches_with(clip, &dest, boards);
     let mut report = Vec::new();
     let (mut rgb_on, mut cmyk_on) = (false, false);
     for m in &mismatches {
@@ -1253,13 +1283,9 @@ pub(crate) fn paste_profiles(
         }
         report.push(line);
     }
-    if !rgb_on && !cmyk_on {
-        return (None, report);
-    }
-    let Some([from_rgb, from_cmyk]) = &clip.source_profiles else { return (None, report) };
-    let source = cms::for_document(Some(from_rgb), Some(from_cmyk));
-    let dest = doc_cms(d);
-    let intent = cms::working_settings().intent;
+    let Some(source) = clip.source_cms.as_ref().filter(|_| rgb_on || cmyk_on) else { return (None, report) };
+    let intent = dest.settings().intent;
+    let source = dest.with_source_profiles(source);
     let conv = |c: &Color| match c {
         Color::Rgb { .. } if rgb_on => source.convert_into(&dest, c, intent),
         Color::Cmyk { .. } if cmyk_on => source.convert_into(&dest, c, intent),
@@ -1543,6 +1569,11 @@ fn proof_setup(s: &mut Session, p: &Value) -> Result<Value> {
 /// and `simulateBlack`, as `view.proofSetup` reads them) into `setup`. A `cmyk:` or `rgb:` target
 /// must name a CMYK or RGB profile that is loaded.
 fn setup_params(p: &Value, setup: &mut cms::ProofSetup, cmd: &str) -> Result<()> {
+    let intent = intent_param(p, cmd)?;
+    let simulate_paper = switch_or(p, "simulatePaper", setup.simulate_paper, cmd)?;
+    let preserve_numbers = switch_or(p, "preserveNumbers", setup.preserve_numbers, cmd)?;
+    let simulate_black = switch_or(p, "simulateBlack", setup.simulate_black, cmd)?;
+    on_param(p, "proof", cmd)?;
     if let Some(t) = text_param(p, "target", cmd)? {
         let t = ProofTarget::parse(t).ok_or_else(|| bad(cmd, format!("unknown proof target `{t}`")))?;
         if let ProofTarget::Cmyk(name) = &t
@@ -1563,12 +1594,12 @@ fn setup_params(p: &Value, setup: &mut cms::ProofSetup, cmd: &str) -> Result<()>
         .map_err(|e| bad(cmd, e.to_string()))?;
         setup.target = t;
     }
-    if let Some(i) = intent_param(p, cmd)? {
+    if let Some(i) = intent {
         setup.intent = i;
     }
-    setup.simulate_paper = switch_or(p, "simulatePaper", setup.simulate_paper, cmd)?;
-    setup.preserve_numbers = switch_or(p, "preserveNumbers", setup.preserve_numbers, cmd)?;
-    setup.simulate_black = switch_or(p, "simulateBlack", setup.simulate_black, cmd)?;
+    setup.simulate_paper = simulate_paper;
+    setup.preserve_numbers = preserve_numbers;
+    setup.simulate_black = simulate_black;
     Ok(())
 }
 

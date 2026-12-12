@@ -18,8 +18,9 @@
 //! profile out. [`rescan`] reparses every bounded file, including unchanged invalid files; it does
 //! not replace pinned bytes. Frame boundaries retry failed devices before reusing cached pixels.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::{ErrorKind, Read};
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -38,8 +39,10 @@ pub struct Installed {
 
 /// Subfolders are read down to this many levels below a folder [`use_folders`] names.
 pub const MAX_DEPTH: usize = 3;
-/// At most this many `.icc` and `.icm` files are looked at in one reading of the folders.
+/// At most this many profile candidates are considered per scan; described file aliases count once.
 pub const MAX_FILES: usize = 1000;
+/// Directory entries inspected across every configured root, including non-profile entries.
+pub const MAX_ENTRIES: usize = 100_000;
 /// A larger file is skipped without being read.
 pub const MAX_BYTES: u64 = 32 << 20;
 /// [`list`] reads the folders again when its listing is older than this. Only files that are new or
@@ -50,14 +53,54 @@ const FRESH: Duration = Duration::from_secs(5);
 struct Limits {
     depth: usize,
     files: usize,
+    entries: usize,
     bytes: u64,
 }
 
-const LIMITS: Limits = Limits { depth: MAX_DEPTH, files: MAX_FILES, bytes: MAX_BYTES };
+const LIMITS: Limits = Limits { depth: MAX_DEPTH, files: MAX_FILES, entries: MAX_ENTRIES, bytes: MAX_BYTES };
 
-/// A file as it was last read: its size, its modification time and the profile it holds (`None`
-/// when it is not one that is listed).
-type Seen = (u64, Option<SystemTime>, Option<Installed>);
+/// A discovery diagnostic, with directory paths kept separate from translated text.
+#[derive(Clone, Debug)]
+pub enum ScanWarning {
+    Io(String),
+    FileLimit,
+    EntryLimit { path: PathBuf, skipped_entries: bool },
+}
+
+impl ScanWarning {
+    const FILE_LIMIT: &str = "Installed color profile listing may be incomplete: profile file limit reached";
+    const ENTRY_LIMIT: &str = "{path}: installed color profile listing is incomplete: directory entry limit reached";
+    const UNREAD_DIRECTORIES: &str = "{path}: installed color profile listing may be incomplete: directory entry limit reached";
+
+    /// English templates for translation catalogs.
+    pub const TRANSLATION_KEYS: [&'static str; 3] = [Self::FILE_LIMIT, Self::ENTRY_LIMIT, Self::UNREAD_DIRECTORIES];
+
+    /// Translate the warning's English template, then insert its path as literal text.
+    pub fn message(&self, translate: impl FnOnce(&str) -> String) -> String {
+        match self {
+            Self::Io(error) => translate(error),
+            Self::FileLimit => translate(Self::FILE_LIMIT),
+            Self::EntryLimit { path, skipped_entries } => {
+                let key = if *skipped_entries { Self::ENTRY_LIMIT } else { Self::UNREAD_DIRECTORIES };
+                translate(key).replace("{path}", &path.to_string_lossy())
+            }
+        }
+    }
+}
+
+fn warning_messages(warnings: &[ScanWarning]) -> Vec<String> {
+    warnings.iter().map(|warning| warning.message(str::to_owned)).collect()
+}
+
+/// A file as last read, including the target identity for paths that may be retargeted.
+#[derive(Clone, PartialEq, Eq)]
+struct Seen {
+    identity: FileIdentity,
+    len: u64,
+    modified: Option<SystemTime>,
+    /// The flag records whether the profile has a description or uses the file stem.
+    profile: Option<(Installed, bool)>,
+}
 
 #[derive(Clone, Default)]
 struct State {
@@ -70,17 +113,19 @@ struct State {
     #[cfg(test)]
     test_now: Option<Instant>,
     seen: HashMap<PathBuf, Seen>,
+    /// Listed alias paths whose cached parse belongs to another path.
+    alias_sources: HashMap<PathBuf, PathBuf>,
     listed: Arc<Vec<Installed>>,
     /// How many files have been read and parsed since [`use_folders`].
     parsed: usize,
     /// The folders and files the last reading could not read ([`warnings`]).
-    warnings: Vec<String>,
-    /// The listed profiles [`load`] could not read since the last reading, with the error.
+    warnings: Vec<ScanWarning>,
+    /// The listed profiles [`load_kind`] could not read since the last reading, with the error.
     failed: HashMap<String, CmsError>,
     /// Names whose load failed and can trigger another reading, even if they are no longer listed.
     retry_names: HashSet<String>,
     /// Reparse failed devices even if a later scan found invalid bytes with unchanged metadata.
-    retry_paths: HashMap<String, PathBuf>,
+    retry_paths: HashMap<String, HashSet<PathBuf>>,
     /// How many times the folders have been read since [`use_folders`].
     readings: u64,
     epoch: u64,
@@ -206,11 +251,16 @@ pub fn rescan() -> Arc<Vec<Installed>> {
 }
 
 fn listing(now: bool) -> Arc<Vec<Installed>> {
-    listing_and_warnings(now).0
+    listing_details(now).0
 }
 
 /// The installed profiles and [`warnings`] of one reading: [`rescan`] when `now`, else [`list`].
 pub fn listing_and_warnings(now: bool) -> (Arc<Vec<Installed>>, Vec<String>) {
+    let (profiles, warnings) = listing_details(now);
+    (profiles, warning_messages(&warnings))
+}
+
+fn listing_details(now: bool) -> (Arc<Vec<Installed>>, Vec<ScanWarning>) {
     loop {
         let mut snapshot = {
             let st = state();
@@ -240,10 +290,15 @@ pub fn listing_and_warnings(now: bool) -> (Arc<Vec<Installed>>, Vec<String>) {
     }
 }
 
-/// The folders and files the last reading of the folders could not read, each with the error.
-/// They are left out of the listing unless a setting has already used the
-/// file's profile. A folder that does not exist is not one of them.
+/// Warnings from the last scan, including paths that could not be read and count limits reached.
+/// A failed read omits the file unless a setting has already used its profile. Missing folders
+/// are skipped silently.
 pub fn warnings() -> Vec<String> {
+    warning_messages(&state().warnings)
+}
+
+/// Warnings from the last scan, with paths available for localized display.
+pub fn warning_details() -> Vec<ScanWarning> {
     state().warnings.clone()
 }
 
@@ -258,7 +313,9 @@ pub fn refresh_failed() {
         st.retry_names.iter().cloned().collect()
     };
     for name in names {
-        let _ = load(&name);
+        // Recovery may belong to a rejected request or a different color model. A consumer
+        // must accept the candidate before its bytes become pinned.
+        let _ = candidate(&name);
     }
 }
 
@@ -272,7 +329,7 @@ pub fn retry_after() -> Option<Duration> {
 }
 
 /// Read the folders: parse the files that are new or changed since the last reading, and list the
-/// profiles. A profile already read from its file ([`load`]) stays listed under its name as it was.
+/// profiles. A profile already read from its file ([`load_kind`]) stays listed under its name as it was.
 #[cfg(test)]
 fn read(st: &mut State, limits: Limits) {
     read_using(st, limits, false, read_one);
@@ -280,43 +337,120 @@ fn read(st: &mut State, limits: Limits) {
 
 /// Read the folders with `read_file` giving the profile a file holds. With `open_listed`, every file is
 /// reparsed even when its metadata is unchanged, including files previously found invalid.
-fn read_using(st: &mut State, limits: Limits, open_listed: bool, read_file: impl Fn(&Path, u64, u64) -> Result<Option<Installed>, String>) {
-    let mut files = Vec::new();
+fn read_using(st: &mut State, limits: Limits, open_listed: bool, read_file: impl Fn(&Path, u64, u64) -> Result<Option<(Installed, bool)>, String>) {
     let mut warnings = Vec::new();
-    for folder in &st.folders {
-        walk(folder, 0, limits, &mut files, &mut warnings);
-    }
-    let mut seen = HashMap::with_capacity(files.len());
-    let retry_paths: HashSet<_> = st.retry_paths.values().collect();
-    for (path, len, modified) in files {
+    let mut entries = DirectoryBudget { remaining: limits.entries, warned: false };
+    let mut seen = HashMap::new();
+    let retry_paths: HashSet<_> = st.retry_paths.values().flatten().collect();
+    // Keep identity handles alive for the scan so their file indices cannot be reused.
+    // A missing value records a file already counted, whose first path could not be read.
+    // A successful read, including a parse with no usable profile, applies to all aliases.
+    let mut aliases = HashMap::<FileIdentity, Option<ScannedFile>>::new();
+    let mut unreadable_paths = HashSet::new();
+    let mut files_left = limits.files;
+    let mut charge = || {
+        files_left = files_left.saturating_sub(1);
+        if files_left == 0 {
+            return Break(());
+        }
+        Continue(())
+    };
+    let mut visit = |(path, len, modified, identity): FileEntry, warnings: &mut Vec<ScanWarning>| {
+        if unreadable_paths.contains(&path) {
+            return Continue(());
+        }
+        let (slot, progress) = match aliases.entry(identity.clone()) {
+            Entry::Occupied(slot) => (slot.into_mut(), Continue(())),
+            Entry::Vacant(slot) => (slot.insert(None), charge()),
+        };
+        if let Some(ScannedFile { profile, paths }) = slot {
+            let Some((profile, described)) = profile else { return Continue(()) };
+            let name = if *described { profile.name.clone() } else { file_stem(&path) };
+            if !available_name(&name) {
+                return Continue(());
+            }
+            match paths.entry(name) {
+                // Overlapping roots can expose an earlier path after a later alias. Keep the path
+                // that would win the duplicate-name comparison, including for equal file stems.
+                Entry::Occupied(mut winner) if path < *winner.get() => {
+                    winner.insert(path);
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(slot) => {
+                    slot.insert(path);
+                    return charge();
+                }
+            }
+            return Continue(());
+        }
         let entry = match st.seen.remove(&path) {
-            Some(s) if !open_listed && !retry_paths.contains(&path) && s.0 == len && s.1 == modified => s,
+            Some(s)
+                if !open_listed
+                    && !retry_paths.contains(&path)
+                    && identity.reusable()
+                    && s.identity == identity
+                    && s.len == len
+                    && s.modified == modified =>
+            {
+                s
+            }
             _ => {
                 st.parsed += 1;
                 match read_file(&path, len, limits.bytes) {
-                    Ok(found) => (len, modified, found),
-                    // Not kept: the next reading reads the file again.
+                    Ok(profile) => Seen { identity, len, modified, profile },
+                    // Another path can still reach this file, now or on the next scan.
                     Err(e) => {
-                        warnings.push(e);
-                        continue;
+                        warnings.push(ScanWarning::Io(e));
+                        unreadable_paths.insert(path);
+                        return progress;
                     }
                 }
             }
         };
+        let paths = entry.profile.iter().map(|(profile, _)| (profile.name.clone(), path.clone())).collect();
+        *slot = Some(ScannedFile { profile: entry.profile.clone(), paths });
         seen.insert(path, entry);
+        progress
+    };
+    let mut folders: Vec<_> = st.folders.iter().collect();
+    folders.sort_unstable();
+    for folder in folders {
+        if !entries.can_open(folder, &mut warnings) {
+            break;
+        }
+        if walk(folder, 0, limits, &mut entries, &mut warnings, &mut visit).is_break() {
+            warnings.push(ScanWarning::FileLimit);
+            break;
+        }
     }
     st.warnings = warnings;
     st.readings += 1;
     // Invalidate cached conversions after a load error.
     st.failed.clear();
     let kept: Vec<Installed> = st.loaded.iter().map(|(entry, _)| entry.clone()).collect();
-    let mut listed: Vec<Installed> = seen.values().filter_map(|s| s.2.clone()).collect();
+    let mut listed = Vec::new();
+    let mut alias_sources = HashMap::new();
+    for ScannedFile { profile, paths } in aliases.into_values().flatten() {
+        let Some((profile, _)) = profile else { continue };
+        for (name, path) in paths {
+            if path != profile.path {
+                alias_sources.insert(path.clone(), profile.path.clone());
+            }
+            listed.push(Installed { name, kind: profile.kind, path });
+        }
+    }
     listed.sort_by(by_name);
     let mut names: HashSet<String> = kept.iter().map(|p| p.name.clone()).collect();
-    listed.retain(|p| names.insert(p.name.clone()));
+    listed.retain(|p| available_name(&p.name) && names.insert(p.name.clone()));
     listed.extend(kept);
     listed.sort_by(by_name);
+    // Paths absent from the parse cache will be read again anyway.
+    st.retry_paths.retain(|_, paths| {
+        paths.retain(|path| seen.contains_key(path));
+        !paths.is_empty()
+    });
     st.seen = seen;
+    st.alias_sources = alias_sources;
     st.read_at = Some(st.now());
     if *st.listed != listed {
         st.listed = Arc::new(listed);
@@ -328,46 +462,124 @@ fn by_name(a: &Installed, b: &Installed) -> std::cmp::Ordering {
     a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)).then_with(|| a.path.cmp(&b.path))
 }
 
-/// Add the `.icc` and `.icm` files under `dir` (with their size and modification time) to `files`,
-/// down to `limits.depth` levels of subfolders and up to `limits.files` files. A link is followed
-/// to a file, never to a folder. A folder or file that can't be read is added to `warnings`, except
-/// one that does not exist.
-fn walk(dir: &Path, depth: usize, limits: Limits, files: &mut Vec<(PathBuf, u64, Option<SystemTime>)>, warnings: &mut Vec<String>) {
-    if depth > limits.depth || files.len() >= limits.files {
-        return;
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum FileIdentity {
+    #[cfg(windows)]
+    Windows { volume: u64, index: u64, created: Option<u64> },
+    #[cfg(unix)]
+    Inode(u64, u64),
+    #[cfg(not(unix))]
+    Path(PathBuf),
+}
+
+impl FileIdentity {
+    /// A path alone groups repeat visits within a scan but cannot identify its previous target.
+    fn reusable(&self) -> bool {
+        #[cfg(not(unix))]
+        if matches!(self, Self::Path(_)) {
+            return false;
+        }
+        true
     }
+}
+
+fn file_identity(path: &Path, metadata: &std::fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        FileIdentity::Inode(metadata.dev(), metadata.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        #[cfg(windows)]
+        if let Ok(handle) = winapi_util::Handle::from_path(path)
+            && let Ok(info) = winapi_util::file::information(&handle)
+        {
+            // Keep the identity, not the open handle. The creation time also helps distinguish
+            // reused file indices after the underlying file is replaced.
+            return FileIdentity::Windows { volume: info.volume_serial_number(), index: info.file_index(), created: info.creation_time() };
+        }
+        FileIdentity::Path(path.into())
+    }
+}
+
+type FileEntry = (PathBuf, u64, Option<SystemTime>, FileIdentity);
+
+struct ScannedFile {
+    profile: Option<(Installed, bool)>,
+    paths: HashMap<String, PathBuf>,
+}
+
+struct DirectoryBudget {
+    remaining: usize,
+    warned: bool,
+}
+
+impl DirectoryBudget {
+    fn can_open(&mut self, path: &Path, warnings: &mut Vec<ScanWarning>) -> bool {
+        if self.remaining != 0 {
+            return true;
+        }
+        self.warn(path, false, warnings);
+        false
+    }
+
+    fn warn(&mut self, path: &Path, skipped_entries: bool, warnings: &mut Vec<ScanWarning>) {
+        if !self.warned {
+            warnings.push(ScanWarning::EntryLimit { path: path.to_owned(), skipped_entries });
+            self.warned = true;
+        }
+    }
+}
+
+/// Visit profile candidates within the shared directory entry budget, following links to files.
+/// The visitor stops traversal when it reaches its file budget.
+fn walk(
+    dir: &Path,
+    depth: usize,
+    limits: Limits,
+    budget: &mut DirectoryBudget,
+    warnings: &mut Vec<ScanWarning>,
+    visit: &mut impl FnMut(FileEntry, &mut Vec<ScanWarning>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
             if e.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(dir).is_err_and(|err| err.kind() == ErrorKind::NotFound) {
-                return;
+                return Continue(());
             }
-            warnings.push(format!("{}: {e}", dir.display()));
-            return;
+            warnings.push(ScanWarning::Io(format!("{}: {e}", dir.display())));
+            return Continue(());
         }
     };
     let mut listed = Vec::new();
     for e in entries {
+        if budget.remaining == 0 {
+            budget.warn(dir, true, warnings);
+            break;
+        }
+        budget.remaining -= 1;
         match e {
             Ok(e) => listed.push(e),
-            Err(e) => warnings.push(format!("{}: {e}", dir.display())),
+            Err(e) => warnings.push(ScanWarning::Io(format!("{}: {e}", dir.display()))),
         }
     }
-    listed.sort_by_key(|e| e.file_name());
+    listed.sort_by_cached_key(|e| e.file_name());
     for e in listed {
-        if files.len() >= limits.files {
-            return;
-        }
         let path = e.path();
         let ft = match e.file_type() {
             Ok(ft) => ft,
             Err(err) => {
-                warnings.push(format!("{}: {err}", path.display()));
+                warnings.push(ScanWarning::Io(format!("{}: {err}", path.display())));
                 continue;
             }
         };
         if ft.is_dir() {
-            walk(&path, depth + 1, limits, files, warnings);
+            if depth < limits.depth && budget.can_open(&path, warnings) {
+                walk(&path, depth + 1, limits, budget, warnings, visit)?;
+            }
             continue;
         }
         let profile = path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("icc") || x.eq_ignore_ascii_case("icm"));
@@ -375,12 +587,16 @@ fn walk(dir: &Path, depth: usize, limits: Limits, files: &mut Vec<(PathBuf, u64,
             continue;
         }
         match std::fs::metadata(&path) {
-            Ok(m) if m.is_file() => files.push((path, m.len(), m.modified().ok())),
+            Ok(m) if m.is_file() => {
+                let identity = file_identity(&path, &m);
+                visit((path, m.len(), m.modified().ok(), identity), warnings)?;
+            }
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => warnings.push(format!("{}: {err}", path.display())),
+            Err(err) => warnings.push(ScanWarning::Io(format!("{}: {err}", path.display()))),
         }
     }
+    Continue(())
 }
 
 /// The file's bytes, when it holds at most `max`.
@@ -395,7 +611,7 @@ fn read_bytes(path: &Path, max: u64) -> Result<Vec<u8>, CmsError> {
 
 /// The profile the file at `path` (`len` bytes) holds, when it is one that is listed: `Ok(None)` when
 /// it holds none, an error when the file can't be read.
-fn read_one(path: &Path, len: u64, max: u64) -> Result<Option<Installed>, String> {
+fn read_one(path: &Path, len: u64, max: u64) -> Result<Option<(Installed, bool)>, String> {
     if len > max {
         return Ok(None);
     }
@@ -404,36 +620,45 @@ fn read_one(path: &Path, len: u64, max: u64) -> Result<Option<Installed>, String
         Err(CmsError::Io(e)) => return Err(e),
         Err(e) => return Err(e.to_string()),
     };
-    Ok(parse_installed(path, &bytes).map(|(entry, _)| entry))
+    Ok(parse_file(path, &bytes, true).map(|(entry, profile)| (entry, profile.described())))
 }
 
 /// Parse and validate the same identity for both listing and effective use. Never override the
 /// description with the requested name before checking it.
 fn parse_installed(path: &Path, bytes: &[u8]) -> Option<(Installed, IccProfile)> {
+    parse_file(path, bytes, false)
+}
+
+fn parse_file(path: &Path, bytes: &[u8], scanning: bool) -> Option<(Installed, IccProfile)> {
     let mut p = IccProfile::from_bytes(None, bytes).ok()?;
     if p.kind == ProfileKind::Gray || !p.device_or_color_space() || !p.usable() {
         return None;
     }
-    let name = if p.described() {
-        p.name.clone()
-    } else {
-        let stem = path.file_stem()?;
-        stem.to_string_lossy().trim().to_string()
-    };
-    if name.is_empty() || builtin_name(&name) {
+    let name = if p.described() { p.name.clone() } else { file_stem(path) };
+    if (!scanning || p.described()) && !available_name(&name) {
         return None;
     }
     p.name = name.clone();
     Some((Installed { name, kind: p.kind, path: path.to_path_buf() }, p))
 }
 
-/// Whether a built-in profile has the name `name`, now or in an earlier version.
-fn builtin_name(name: &str) -> bool {
-    canonical_name(name) != name
-        || BUILTIN_RGB.contains(&name)
-        || BUILTIN_CMYK.contains(&name)
-        || name == GRAY
-        || super::document_profile_name(name).is_some()
+fn file_stem(path: &Path) -> String {
+    path.file_stem().unwrap_or_default().to_string_lossy().trim().to_string()
+}
+
+/// Installed profiles need a name distinct from built-ins and document identities.
+fn available_name(name: &str) -> bool {
+    !name.is_empty()
+        && canonical_name(name) == name
+        && !BUILTIN_RGB.contains(&name)
+        && !BUILTIN_CMYK.contains(&name)
+        && name != GRAY
+        && super::document_profile_name(name).is_none()
+}
+
+#[cfg(test)]
+fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
+    load_kind(name, None)
 }
 
 /// The installed profile `name`, read from its file the first time and then kept until
@@ -442,31 +667,112 @@ fn builtin_name(name: &str) -> bool {
 /// reading the file until the next reading. A lookup that previously failed or is absent from the
 /// listing refreshes it after [`FRESH`]. Clearing a cached error changes
 /// [`super::profiles_generation`] so that conversions made without the profile are made again.
-pub(super) fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
+pub(super) fn load_kind(name: &str, expected: Option<ProfileKind>) -> Option<Result<Arc<IccProfile>, CmsError>> {
     loop {
-        let refresh = {
-            let st = state();
-            !st.folders.is_empty()
-                && st.listing_is_stale()
-                && st.pinned(name).is_none()
-                && (st.retry_names.contains(name) || !st.listed.iter().any(|entry| entry.name == name))
+        let candidate = match candidate_kind(name, expected)? {
+            Ok(candidate) => candidate,
+            Err(e) => return Some(Err(e)),
         };
-        if refresh {
-            listing_and_warnings(false);
+        if try_commit(std::slice::from_ref(&candidate)) {
+            return Some(Ok(candidate.profile));
         }
-        let (entry, folder_generation, epoch) = {
+    }
+}
+
+/// A read validated without pinning. Commit only after the whole request has been accepted.
+pub(super) struct Candidate {
+    entry: Installed,
+    folder_generation: u64,
+    readings: u64,
+    pub(super) profile: Arc<IccProfile>,
+}
+
+/// Pin the entire selection if it is still current. A conflict calls for staging it again.
+pub(super) fn try_commit(candidates: &[Candidate]) -> bool {
+    #[cfg(test)]
+    if let Some(change) = tests::BEFORE_COMMIT.with_borrow_mut(Option::take) {
+        change();
+    }
+    let mut st = state();
+    for candidate in candidates {
+        if st.folder_generation != candidate.folder_generation
+            || match st.pinned(&candidate.entry.name) {
+                Some(p) => !Arc::ptr_eq(p, &candidate.profile),
+                None => st.readings != candidate.readings || !st.listed.contains(&candidate.entry),
+            }
+        {
+            return false;
+        }
+    }
+    for candidate in candidates {
+        if st.pinned(&candidate.entry.name).is_none() {
+            st.loaded.push((candidate.entry.clone(), candidate.profile.clone()));
+            st.retry_names.remove(&candidate.entry.name);
+            st.retry_paths.remove(&candidate.entry.name);
+            st.epoch = st.epoch.wrapping_add(1);
+        }
+    }
+    true
+}
+
+pub(super) fn candidate(name: &str) -> Option<Result<Candidate, CmsError>> {
+    candidate_kind(name, None)
+}
+
+pub(super) fn wrong_kind(name: &str, expected: ProfileKind) -> CmsError {
+    CmsError::Unsupported(format!("{name} is not {} profile", if expected == ProfileKind::Rgb { "an RGB" } else { "a CMYK" }))
+}
+
+/// Refresh a stale catalog before staging any of the profiles in a selection that needs it.
+pub(super) fn refresh_for<'a>(profiles: impl IntoIterator<Item = (&'a str, Option<ProfileKind>)>) {
+    let refresh = {
+        let st = state();
+        !st.folders.is_empty()
+            && st.listing_is_stale()
+            && profiles.into_iter().any(|(name, expected)| {
+                st.pinned(name).is_none()
+                    && (st.retry_names.contains(name)
+                        || st.listed.iter().find(|entry| entry.name == name).is_none_or(|entry| expected.is_some_and(|kind| entry.kind != kind)))
+            })
+    };
+    if refresh {
+        listing_details(false);
+    }
+}
+
+pub(super) fn candidate_in_listing(name: &str, kind: ProfileKind) -> Option<Result<Candidate, CmsError>> {
+    candidate_using(name, Some(kind), false)
+}
+
+pub(super) fn candidate_kind(name: &str, expected: Option<ProfileKind>) -> Option<Result<Candidate, CmsError>> {
+    candidate_using(name, expected, true)
+}
+
+fn candidate_using(name: &str, expected: Option<ProfileKind>, refresh: bool) -> Option<Result<Candidate, CmsError>> {
+    loop {
+        if refresh {
+            refresh_for([(name, expected)]);
+        }
+        let (entry, folder_generation, readings, epoch) = {
             let mut st = state();
             if let Some(p) = st.pinned(name) {
-                return Some(Ok(p.clone()));
+                if let Some(kind) = expected.filter(|kind| *kind != p.kind) {
+                    return Some(Err(wrong_kind(name, kind)));
+                }
+                let entry = st.loaded.iter().find(|(entry, _)| entry.name == name)?.0.clone();
+                return Some(Ok(Candidate { entry, folder_generation: st.folder_generation, readings: st.readings, profile: p.clone() }));
             }
             if let Some(e) = st.failed.get(name) {
                 return Some(Err(e.clone()));
             }
             let entry = st.listed.iter().find(|p| p.name == name)?.clone();
+            if let Some(kind) = expected.filter(|kind| *kind != entry.kind) {
+                return Some(Err(wrong_kind(name, kind)));
+            }
             if st.retry_names.insert(name.to_string()) {
                 st.epoch = st.epoch.wrapping_add(1);
             }
-            (entry, st.folder_generation, st.epoch)
+            (entry, st.folder_generation, st.readings, st.epoch)
         };
         let read = {
             let _discovery = DISCOVERY_IO.read().unwrap_or_else(|e| e.into_inner());
@@ -491,21 +797,22 @@ pub(super) fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
         if st.folder_generation != folder_generation || st.epoch != epoch {
             continue;
         }
-        match &read {
-            Ok(p) => {
-                st.retry_names.remove(name);
-                st.retry_paths.remove(name);
-                st.loaded.push((entry, p.clone()));
-            }
-            Err(e) => {
-                st.retry_names.insert(name.to_string());
-                st.failed.insert(name.to_string(), e.clone());
-                st.seen.remove(&entry.path);
-                st.retry_paths.insert(name.to_string(), entry.path);
+        if read.is_ok() {
+            st.retry_names.remove(name);
+            st.retry_paths.remove(name);
+        }
+        if let Err(e) = &read {
+            st.retry_names.insert(name.to_string());
+            st.failed.insert(name.to_string(), e.clone());
+            // A failed alias load can leave an invalid parse cached under a different path.
+            let paths = std::iter::once(entry.path.clone()).chain(st.alias_sources.get(&entry.path).cloned());
+            for path in paths {
+                st.seen.remove(&path);
+                st.retry_paths.entry(name.to_string()).or_default().insert(path);
             }
         }
         st.epoch = st.epoch.wrapping_add(1);
-        return Some(read);
+        return Some(read.map(|profile| Candidate { entry, folder_generation, readings, profile }));
     }
 }
 
@@ -517,6 +824,32 @@ mod tests {
     std::thread_local! {
         pub(super) static RESCAN_AFTER_LOAD_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static AFTER_LOAD_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        pub(super) static BEFORE_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn in_own_process(name: &str) -> bool {
+        let full = format!("cms::installed::tests::{name}");
+        if std::env::var("VC_INSTALLED_EXACT_TEST").as_deref() == Ok(full.as_str()) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &full, "--nocapture"])
+            .env("VC_INSTALLED_EXACT_TEST", &full)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;")),
+            "{full}: expected exactly one passing child test\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[test]
+    #[should_panic(expected = "expected exactly one passing child test")]
+    fn isolated_icc_tests_reject_an_unmatched_selector() {
+        in_own_process("renamed_or_missing_test");
     }
 
     /// A folder of the test's own. One test at a time uses the process-wide folders, and none are
@@ -553,6 +886,9 @@ mod tests {
 
     #[test]
     fn opting_out_preserves_pinned_profiles_and_clears_discovery_state() {
+        if !in_own_process("opting_out_preserves_pinned_profiles_and_clears_discovery_state") {
+            return;
+        }
         let rgb = described(cms::DISPLAY_P3, "Pinned RGB");
         let cmyk = described(cms::GENERIC_CMYK, "Pinned CMYK");
         let rgb_path = PathBuf::from("rgb.icc");
@@ -565,7 +901,7 @@ mod tests {
             folders: vec![PathBuf::from("synthetic")],
             folder_generation: 1,
             listed: Arc::new(vec![rgb_entry.clone(), cmyk_entry.clone()]),
-            retry_paths: HashMap::from([("Unresolved RGB".into(), PathBuf::from("unresolved.icc"))]),
+            retry_paths: HashMap::from([("Unresolved RGB".into(), HashSet::from([PathBuf::from("unresolved.icc")]))]),
             loaded: vec![(rgb_entry, rgb_profile.clone()), (cmyk_entry, cmyk_profile.clone())],
             ..State::default()
         };
@@ -602,6 +938,9 @@ mod tests {
 
     #[test]
     fn lists_rgb_and_cmyk_profiles_and_skips_the_rest() {
+        if !in_own_process("lists_rgb_and_cmyk_profiles_and_skips_the_rest") {
+            return;
+        }
         let f = Folders::new("kinds");
         let deep = f.dir.join("Vendor").join("Press");
         std::fs::create_dir_all(&deep).unwrap();
@@ -623,6 +962,9 @@ mod tests {
 
     #[test]
     fn a_new_profile_is_resolved_by_name_after_the_listing_expires() {
+        if !in_own_process("a_new_profile_is_resolved_by_name_after_the_listing_expires") {
+            return;
+        }
         let f = Folders::new("new-by-name");
         use_folders(vec![f.dir.clone()]);
         assert!(list().is_empty());
@@ -645,6 +987,9 @@ mod tests {
 
     #[test]
     fn a_profile_without_a_description_is_named_by_its_file() {
+        if !in_own_process("a_profile_without_a_description_is_named_by_its_file") {
+            return;
+        }
         let f = Folders::new("stem");
         let mut p = moxcms::ColorProfile::new_from_slice(&icc_bytes(cms::DISPLAY_P3).unwrap()).unwrap();
         p.description = None;
@@ -655,6 +1000,9 @@ mod tests {
 
     #[test]
     fn the_limits_stop_the_reading() {
+        if !in_own_process("the_limits_stop_the_reading") {
+            return;
+        }
         let f = Folders::new("limits");
         let bytes = described(cms::DISPLAY_P3, "Test Limits RGB");
         let mut dir = f.dir.clone();
@@ -670,7 +1018,7 @@ mod tests {
             read(&mut st, limits);
             (st.seen.len(), st.parsed, st.listed)
         };
-        let all = Limits { depth: 3, files: 10, bytes: MAX_BYTES };
+        let all = Limits { depth: 3, files: 10, entries: MAX_ENTRIES, bytes: MAX_BYTES };
         assert_eq!(read_with(all).0, 3);
         // Three levels down is past a depth of 2.
         assert_eq!(read_with(Limits { depth: 2, ..all }).0, 2);
@@ -685,6 +1033,9 @@ mod tests {
 
     #[test]
     fn a_second_reading_parses_only_new_and_changed_files() {
+        if !in_own_process("a_second_reading_parses_only_new_and_changed_files") {
+            return;
+        }
         let f = Folders::new("reread");
         let path = f.dir.join("press.icc");
         std::fs::write(&path, described(cms::GENERIC_CMYK, "Test Reread CMYK")).unwrap();
@@ -703,6 +1054,9 @@ mod tests {
 
     #[test]
     fn a_file_that_could_not_be_read_is_read_again_and_named_in_the_warnings() {
+        if !in_own_process("a_file_that_could_not_be_read_is_read_again_and_named_in_the_warnings") {
+            return;
+        }
         let f = Folders::new("retry");
         let path = f.dir.join("press.icc");
         std::fs::write(&path, described(cms::GENERIC_CMYK, "Test Retry CMYK")).unwrap();
@@ -713,7 +1067,7 @@ mod tests {
         let reader = |p: &Path, len: u64, max: u64| if fail.get() && p == path.as_path() { Err(denied.clone()) } else { read_one(p, len, max) };
         read_using(&mut st, LIMITS, false, reader);
         assert!(st.listed.is_empty());
-        assert_eq!(st.warnings, std::slice::from_ref(&denied));
+        assert_eq!(warning_messages(&st.warnings), std::slice::from_ref(&denied));
         // Access comes back without the file changing.
         fail.set(false);
         read_using(&mut st, LIMITS, false, reader);
@@ -724,6 +1078,9 @@ mod tests {
 
     #[test]
     fn a_folder_that_cannot_be_read_is_named_in_the_warnings() {
+        if !in_own_process("a_folder_that_cannot_be_read_is_named_in_the_warnings") {
+            return;
+        }
         let f = Folders::new("warn");
         let file = f.dir.join("not-a-folder");
         std::fs::write(&file, b"x").unwrap();
@@ -736,6 +1093,9 @@ mod tests {
 
     #[test]
     fn a_listed_profile_that_cannot_be_read_is_read_again_after_the_next_reading() {
+        if !in_own_process("a_listed_profile_that_cannot_be_read_is_read_again_after_the_next_reading") {
+            return;
+        }
         let f = Folders::new("load-fail");
         let file = f.dir.join("press.icc");
         let name = "Test Load Fail CMYK";
@@ -762,6 +1122,9 @@ mod tests {
 
     #[test]
     fn a_failed_load_during_a_reading_can_be_retried() {
+        if !in_own_process("a_failed_load_during_a_reading_can_be_retried") {
+            return;
+        }
         let f = Folders::new("load-during-reading");
         let file = f.dir.join("press.icc");
         let name = "Test Load During Reading CMYK";
@@ -785,6 +1148,9 @@ mod tests {
 
     #[test]
     fn a_profile_that_could_not_be_read_for_a_setting_is_checked_at_the_next_reading() {
+        if !in_own_process("a_profile_that_could_not_be_read_for_a_setting_is_checked_at_the_next_reading") {
+            return;
+        }
         let f = Folders::new("load-recheck");
         let file = f.dir.join("press.icc");
         let name = "Test Load Recheck CMYK";
@@ -804,6 +1170,9 @@ mod tests {
 
     #[test]
     fn a_profile_that_could_not_be_read_is_tried_again_once_the_listing_is_old() {
+        if !in_own_process("a_profile_that_could_not_be_read_is_tried_again_once_the_listing_is_old") {
+            return;
+        }
         let f = Folders::new("load-again");
         let file = f.dir.join("press.icc");
         let name = "Test Load Again CMYK";
@@ -823,6 +1192,9 @@ mod tests {
 
     #[test]
     fn a_profile_left_out_after_a_failed_load_is_listed_and_loaded_when_it_returns() {
+        if !in_own_process("a_profile_left_out_after_a_failed_load_is_listed_and_loaded_when_it_returns") {
+            return;
+        }
         let f = Folders::new("load-return");
         let file = f.dir.join("press.icc");
         let moved = f.dir.join("press.bak");
@@ -850,6 +1222,9 @@ mod tests {
 
     #[test]
     fn of_two_profiles_with_one_name_the_first_by_path_is_listed() {
+        if !in_own_process("of_two_profiles_with_one_name_the_first_by_path_is_listed") {
+            return;
+        }
         let f = Folders::new("same-name");
         std::fs::write(f.dir.join("b.icc"), described(cms::DISPLAY_P3, "Test Same Name")).unwrap();
         std::fs::write(f.dir.join("a.icc"), described(cms::PROPHOTO_RGB, "Test Same Name")).unwrap();
@@ -861,6 +1236,9 @@ mod tests {
 
     #[test]
     fn installed_profiles_are_listed_and_used_by_name_and_a_loaded_one_wins() {
+        if !in_own_process("installed_profiles_are_listed_and_used_by_name_and_a_loaded_one_wins") {
+            return;
+        }
         let f = Folders::new("use");
         let file = f.dir.join("press.icc");
         let bytes = described(cms::GENERIC_CMYK, "Test Installed Press");
@@ -901,6 +1279,9 @@ mod tests {
 
     #[test]
     fn without_folders_nothing_is_listed() {
+        if !in_own_process("without_folders_nothing_is_listed") {
+            return;
+        }
         let _f = Folders::new("none");
         use_folders(Vec::new());
         assert!(rescan().is_empty());
@@ -909,6 +1290,9 @@ mod tests {
 
     #[test]
     fn manual_scan_reparses_unchanged_metadata_including_invalid_content() {
+        if !in_own_process("manual_scan_reparses_unchanged_metadata_including_invalid_content") {
+            return;
+        }
         let f = Folders::new("manual-content");
         let path = f.dir.join("screen.icc");
         let bytes = described(cms::DISPLAY_P3, "Test Manual A");
@@ -933,6 +1317,9 @@ mod tests {
 
     #[test]
     fn an_in_flight_success_cannot_restore_a_reset_configuration() {
+        if !in_own_process("an_in_flight_success_cannot_restore_a_reset_configuration") {
+            return;
+        }
         let f = Folders::new("reset-during-load");
         let name = "Test Reset RGB";
         let a = f.dir.join("a");
@@ -1021,6 +1408,9 @@ mod tests {
 
     #[test]
     fn failed_proof_recovers_at_a_frame_boundary_without_an_explicit_scan() {
+        if !in_own_process("failed_proof_recovers_at_a_frame_boundary_without_an_explicit_scan") {
+            return;
+        }
         let f = Folders::new("proof-redraw");
         let name = "Test Redraw CMYK";
         let path = f.dir.join("press.icc");
@@ -1048,6 +1438,9 @@ mod tests {
 
     #[test]
     fn a_rescan_during_a_successful_load_retries_the_current_listing() {
+        if !in_own_process("a_rescan_during_a_successful_load_retries_the_current_listing") {
+            return;
+        }
         let f = Folders::new("rescan-success");
         let path = f.dir.join("screen.icc");
         let name = "Test Rescan RGB";
@@ -1067,6 +1460,9 @@ mod tests {
 
     #[test]
     fn an_in_flight_error_cannot_populate_a_reset_state() {
+        if !in_own_process("an_in_flight_error_cannot_populate_a_reset_state") {
+            return;
+        }
         let f = Folders::new("reset-error");
         let path = f.dir.join("screen.icc");
         let name = "Test Reset Error RGB";
@@ -1081,6 +1477,9 @@ mod tests {
     }
     #[test]
     fn active_assignments_retry_only_after_the_failed_listing_expires() {
+        if !in_own_process("active_assignments_retry_only_after_the_failed_listing_expires") {
+            return;
+        }
         let f = Folders::new("active-retry");
         let name = "Retry Active RGB";
         let path = f.dir.join("rgb.icc");
@@ -1118,6 +1517,9 @@ mod tests {
 
     #[test]
     fn assignment_selection_restarts_when_a_profile_recovers_during_construction() {
+        if !in_own_process("assignment_selection_restarts_when_a_profile_recovers_during_construction") {
+            return;
+        }
         let f = Folders::new("selection-generation");
         let name = "Recovered Selection RGB";
         let path = f.dir.join("rgb.icc");
@@ -1144,6 +1546,9 @@ mod tests {
 
     #[test]
     fn carried_profiles_live_only_while_an_owner_or_context_needs_them() {
+        if !in_own_process("carried_profiles_live_only_while_an_owner_or_context_needs_them") {
+            return;
+        }
         let _f = Folders::new("carried-lifetime");
         let name = "Carried Lifetime RGB";
         let bytes = described(cms::DISPLAY_P3, name);
@@ -1177,6 +1582,9 @@ mod tests {
 
     #[test]
     fn carried_profile_release_invalidates_proof_tables_after_the_last_snapshot() {
+        if !in_own_process("carried_profile_release_invalidates_proof_tables_after_the_last_snapshot") {
+            return;
+        }
         let _f = Folders::new("carried-proof-release");
         let name = "Expired Proof Device RGB";
         let bytes = described(cms::DISPLAY_P3, name);
@@ -1199,6 +1607,9 @@ mod tests {
 
     #[test]
     fn carried_profiles_stay_separate_from_an_unreadable_installed_name() {
+        if !in_own_process("carried_profiles_stay_separate_from_an_unreadable_installed_name") {
+            return;
+        }
         let f = Folders::new("carried-unreadable-name");
         let name = "Unavailable Installed RGB";
         let path = f.dir.join("rgb.icc");
@@ -1215,5 +1626,579 @@ mod tests {
         assert_eq!(cms::icc_bytes(&info.name).unwrap().as_ref(), bytes);
         drop(owner);
         assert!(cms::profile(&info.name).is_none());
+    }
+    #[test]
+    fn carried_comparisons_do_not_pin_different_installed_bytes() {
+        if !in_own_process("carried_comparisons_do_not_pin_different_installed_bytes") {
+            return;
+        }
+        let f = Folders::new("rejected-pins");
+        let name = "Unselected RGB";
+        let path = f.dir.join("rgb.icc");
+        let original = described(cms::DISPLAY_P3, name);
+        let replacement = described(cms::WIDE_GAMUT_RGB, name);
+        std::fs::write(&path, &original).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        let (carried, owner) = cms::register_document_icc(&replacement, name).unwrap();
+        assert_ne!(carried.name, name);
+        assert!(state().loaded.is_empty(), "comparing different embedded bytes must not pin the installed file");
+        set_listing_age(FRESH);
+        refresh_failed();
+        assert!(state().loaded.is_empty(), "an idle recovery pass must not pin an unselected profile");
+        std::fs::write(&path, &replacement).unwrap();
+        rescan();
+        cms::validate_profiles(&[(name, ProfileKind::Rgb), (cms::DEVICE_CMYK, ProfileKind::Cmyk)]).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(cms::icc_bytes(name).unwrap().as_ref(), replacement);
+        assert_eq!(cms::icc_bytes(&carried.name).unwrap().as_ref(), replacement);
+        drop(owner);
+        use_folders(vec![f.dir.clone()]);
+        std::fs::write(&path, &original).unwrap();
+        rescan();
+        let (same, owner) = cms::register_document_icc(&original, name).unwrap();
+        assert!(same.system && owner.is_none(), "matching carried bytes select the installed profile");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(cms::icc_bytes(name).unwrap().as_ref(), original, "an accepted matching registration pins its bytes");
+    }
+
+    #[test]
+    fn prepared_profiles_reject_a_reset_or_conflicting_pin() {
+        if !in_own_process("prepared_profiles_reject_a_reset_or_conflicting_pin") {
+            return;
+        }
+        let f = Folders::new("prepared-generation");
+        let name = "Prepared RGB";
+        let path = f.dir.join("rgb.icc");
+        std::fs::write(&path, described(cms::DISPLAY_P3, name)).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        let candidate = candidate(name).unwrap().unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        assert!(!try_commit(&[candidate]));
+        assert!(state().loaded.is_empty());
+        let removed = super::candidate(name).unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        rescan();
+        assert!(!try_commit(&[removed]), "a candidate omitted by a concurrent scan cannot be committed");
+        assert!(state().loaded.is_empty());
+        std::fs::write(&path, described(cms::DISPLAY_P3, name)).unwrap();
+        rescan();
+        let before_rescan = super::candidate(name).unwrap().unwrap();
+        std::fs::write(&path, described(cms::WIDE_GAMUT_RGB, name)).unwrap();
+        rescan();
+        assert!(!try_commit(&[before_rescan]), "a rescan of the same path and name invalidates an unpinned read");
+        assert!(state().loaded.is_empty());
+        let candidate = super::candidate(name).unwrap().unwrap();
+        std::fs::write(&path, described(cms::DISPLAY_P3, name)).unwrap();
+        load(name).unwrap().unwrap();
+        assert!(!try_commit(&[candidate]));
+        assert_eq!(cms::icc_bytes(name).unwrap().as_ref(), described(cms::DISPLAY_P3, name));
+    }
+
+    #[test]
+    fn rejected_working_context_leaves_the_other_profile_unpinned() {
+        if !in_own_process("rejected_working_context_leaves_the_other_profile_unpinned") {
+            return;
+        }
+        let f = Folders::new("working-context-validation");
+        let name = "Working RGB Selection";
+        let path = f.dir.join("rgb.icc");
+        std::fs::write(&path, described(cms::DISPLAY_P3, name)).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+
+        let settings = ColorSettings { rgb: name.into(), cmyk: "Missing Working CMYK".into(), ..Default::default() };
+        assert!(cms::Cms::new(&settings).is_err());
+        assert!(state().loaded.is_empty(), "a rejected working context cannot keep earlier bytes");
+
+        let replacement = described(cms::WIDE_GAMUT_RGB, name);
+        std::fs::write(&path, &replacement).unwrap();
+        rescan();
+        let chosen = ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..settings };
+        cms::Cms::new(&chosen).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(cms::icc_bytes(name).unwrap().as_ref(), replacement);
+    }
+
+    #[test]
+    fn working_profiles_use_the_same_catalog_after_a_refresh() {
+        if !in_own_process("working_profiles_use_the_same_catalog_after_a_refresh") {
+            return;
+        }
+        let f = Folders::new("working-refresh");
+        let rgb = "Working Refresh RGB";
+        let cmyk = "Working Refresh CMYK";
+        let rgb_path = f.dir.join("rgb.icc");
+        let cmyk_path = f.dir.join("cmyk.icc");
+        std::fs::write(&rgb_path, described(cms::DISPLAY_P3, rgb)).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        assert_eq!(names(&rescan()), [(rgb, ProfileKind::Rgb)]);
+        let replacement = described(cms::WIDE_GAMUT_RGB, rgb);
+        std::fs::write(&rgb_path, &replacement).unwrap();
+        std::fs::write(&cmyk_path, described(cms::GENERIC_CMYK, cmyk)).unwrap();
+        let settings = ColorSettings { rgb: rgb.into(), cmyk: cmyk.into(), ..Default::default() };
+
+        set_listing_age(Duration::ZERO);
+        assert!(cms::Cms::new(&settings).is_err(), "a fresh listing still defers a miss");
+        assert!(state().loaded.is_empty(), "the rejected selection pins neither profile");
+        set_listing_age(FRESH);
+        let resolved = cms::Cms::new(&settings).expect("both profiles resolve in the first request after expiry");
+        assert_eq!(resolved.settings(), &settings);
+        assert_eq!(state().readings, 2, "the miss triggers one refresh");
+        std::fs::remove_file(&rgb_path).unwrap();
+        std::fs::remove_file(&cmyk_path).unwrap();
+        assert_eq!(cms::icc_bytes(rgb).unwrap().as_ref(), replacement);
+        assert_eq!(cms::icc_bytes(cmyk).unwrap().as_ref(), described(cms::GENERIC_CMYK, cmyk));
+    }
+
+    #[test]
+    fn profile_selection_retries_a_competing_pin() {
+        if !in_own_process("profile_selection_retries_a_competing_pin") {
+            return;
+        }
+        let f = Folders::new("selection-pin");
+        let name = "Competing Selection RGB";
+        let path = f.dir.join("rgb.icc");
+        let bytes = described(cms::DISPLAY_P3, name);
+        std::fs::write(&path, &bytes).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        BEFORE_COMMIT.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                load(name).unwrap().unwrap();
+                std::fs::remove_file(path).unwrap();
+            }))
+        });
+
+        cms::validate_profile(name, ProfileKind::Rgb).expect("assignment should accept the profile already pinned by another consumer");
+        assert_eq!(cms::icc_bytes(name).unwrap().as_ref(), bytes);
+    }
+
+    #[test]
+    fn working_profiles_restage_together_after_a_concurrent_scan() {
+        if !in_own_process("working_profiles_restage_together_after_a_concurrent_scan") {
+            return;
+        }
+        let f = Folders::new("selection-rescan");
+        let rgb = "Concurrent Scan RGB";
+        let cmyk = "Concurrent Scan CMYK";
+        let rgb_path = f.dir.join("rgb.icc");
+        let cmyk_path = f.dir.join("cmyk.icc");
+        let cmyk_bytes = described(cms::GENERIC_CMYK, cmyk);
+        std::fs::write(&rgb_path, described(cms::DISPLAY_P3, rgb)).unwrap();
+        std::fs::write(&cmyk_path, &cmyk_bytes).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        let listing = rescan();
+        let replacement = described(cms::WIDE_GAMUT_RGB, rgb);
+        let replace_with = replacement.clone();
+        BEFORE_COMMIT.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                std::fs::write(rgb_path, replace_with).unwrap();
+                assert_eq!(rescan(), listing, "a rescan can keep the same names and paths while the bytes change");
+            }))
+        });
+
+        let settings = ColorSettings { rgb: rgb.into(), cmyk: cmyk.into(), ..Default::default() };
+        let resolved = cms::Cms::new(&settings).expect("a concurrent scan should restage both working profiles");
+        assert_eq!(resolved.settings(), &settings);
+        std::fs::remove_file(f.dir.join("rgb.icc")).unwrap();
+        std::fs::remove_file(cmyk_path).unwrap();
+        assert_eq!(cms::icc_bytes(rgb).unwrap().as_ref(), replacement);
+        assert_eq!(cms::icc_bytes(cmyk).unwrap().as_ref(), cmyk_bytes);
+    }
+
+    #[test]
+    fn matching_carried_profile_retries_a_competing_pin() {
+        if !in_own_process("matching_carried_profile_retries_a_competing_pin") {
+            return;
+        }
+        let f = Folders::new("carried-pin");
+        let name = "Concurrent Carried RGB";
+        let bytes = described(cms::DISPLAY_P3, name);
+        std::fs::write(f.dir.join("rgb.icc"), &bytes).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        BEFORE_COMMIT.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                load(name).unwrap().unwrap();
+            }))
+        });
+
+        let (profile, owner) = cms::register_document_icc(&bytes, name).unwrap();
+        assert!(profile.system && owner.is_none(), "the embedded bytes already match the installed profile");
+        assert_eq!(profile.name, name);
+    }
+
+    #[test]
+    fn a_listing_at_the_file_cap_warns_of_possible_omissions() {
+        if !in_own_process("a_listing_at_the_file_cap_warns_of_possible_omissions") {
+            return;
+        }
+        let f = Folders::new("exact-file-cap");
+        let name = "Only ICC Candidate";
+        std::fs::write(f.dir.join("only.icc"), described(cms::DISPLAY_P3, name)).unwrap();
+        let mut st = State { folders: vec![f.dir.clone()], ..State::default() };
+        read(&mut st, Limits { files: 1, ..LIMITS });
+        assert_eq!(names(&st.listed), [(name, ProfileKind::Rgb)]);
+        assert!(
+            warning_messages(&st.warnings).iter().any(|w| w.contains("may be incomplete") && w.contains("profile file limit")),
+            "the cap alone does not prove any candidates were omitted: {:?}",
+            st.warnings
+        );
+    }
+
+    #[test]
+    fn file_budget_skips_later_roots() {
+        if !in_own_process("file_budget_skips_later_roots") {
+            return;
+        }
+        let f = Folders::new("file-budget-roots");
+        let first = f.dir.join("a");
+        let nested = first.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("a.icc"), described(cms::DISPLAY_P3, "Within File Budget")).unwrap();
+        let later = f.dir.join("b");
+        std::fs::create_dir(&later).unwrap();
+        std::fs::write(later.join("b.icc"), described(cms::DISPLAY_P3, "Beyond File Budget")).unwrap();
+        let unreadable_root = f.dir.join("z-file");
+        std::fs::write(&unreadable_root, []).unwrap();
+        let mut st = State { folders: vec![first, later, unreadable_root.clone()], ..State::default() };
+
+        read(&mut st, Limits { files: 1, ..LIMITS });
+        assert_eq!(names(&st.listed), [("Within File Budget", ProfileKind::Rgb)]);
+        assert_eq!(st.warnings.len(), 1, "the file limit must stop the walk before it opens the later root: {:?}", st.warnings);
+        assert!(warning_messages(&st.warnings)[0].contains("profile file limit"));
+
+        read(&mut st, LIMITS);
+        assert_eq!(st.listed.len(), 2);
+        assert!(warning_messages(&st.warnings).iter().any(|w| w.starts_with(unreadable_root.to_str().unwrap())));
+    }
+
+    #[test]
+    fn directory_entry_budget_is_shared_and_reports_incomplete_scans() {
+        if !in_own_process("directory_entry_budget_is_shared_and_reports_incomplete_scans") {
+            return;
+        }
+        let f = Folders::new("entry-budget");
+        for i in 0..6 {
+            std::fs::write(f.dir.join(format!("{i}.txt")), b"not a profile").unwrap();
+        }
+        let mut st = State { folders: vec![f.dir.clone()], ..State::default() };
+        read(&mut st, Limits { entries: 2, ..LIMITS });
+        assert!(warning_messages(&st.warnings).iter().any(|w| w.contains("incomplete") && w.contains("directory entry")));
+        assert_eq!(st.parsed, 0);
+        read(&mut st, Limits { entries: 6, ..LIMITS });
+        assert!(st.warnings.is_empty(), "using the full budget still gives a complete listing when nothing was skipped");
+        let first = f.dir.join("first");
+        let second = f.dir.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(first.join("a.icc"), described(cms::DISPLAY_P3, "Entry First RGB")).unwrap();
+        std::fs::write(second.join("b.icc"), described(cms::WIDE_GAMUT_RGB, "Entry Second RGB")).unwrap();
+        st.folders = vec![first, second];
+        read(&mut st, Limits { entries: 1, ..LIMITS });
+        let limited = st.listed.len();
+        assert!(warning_messages(&st.warnings).iter().any(|w| w.contains("incomplete")));
+        read(&mut st, LIMITS);
+        assert!(st.warnings.is_empty() && st.listed.len() > limited, "the budget is shared across roots");
+
+        let nested = f.dir.join("nested");
+        let subfolder = nested.join("press");
+        std::fs::create_dir_all(&subfolder).unwrap();
+        std::fs::write(subfolder.join("press.icc"), described(cms::DISPLAY_P3, "Nested Press RGB")).unwrap();
+        st.folders = vec![nested];
+        read(&mut st, Limits { entries: 1, ..LIMITS });
+        assert!(st.listed.is_empty() && warning_messages(&st.warnings).iter().any(|w| w.contains("incomplete")));
+        read(&mut st, Limits { entries: 2, ..LIMITS });
+        assert!(st.warnings.is_empty() && names(&st.listed) == [("Nested Press RGB", ProfileKind::Rgb)]);
+        st.folders = vec![f.dir.join("0.txt")];
+        read(&mut st, LIMITS);
+        assert!(!st.warnings.is_empty(), "enumeration errors also mark an incomplete result");
+    }
+
+    #[test]
+    fn entry_budget_warning_translates_before_inserting_the_directory() {
+        let f = Folders::new("entry-budget-translation");
+        let key = "{path}: installed color profile listing is incomplete: directory entry limit reached";
+        for name in ["first", "second {path}"] {
+            let root = f.dir.join(name);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("one.txt"), []).unwrap();
+            std::fs::write(root.join("two.txt"), []).unwrap();
+            let mut st = State { folders: vec![root.clone()], ..State::default() };
+            read(&mut st, Limits { entries: 1, ..LIMITS });
+            assert_eq!(st.warnings.len(), 1);
+            let translated = st.warnings[0].message(|template| {
+                assert_eq!(template, key, "the lookup key is independent of the directory");
+                "Limite atteinte dans {path}".into()
+            });
+            assert_eq!(translated, format!("Limite atteinte dans {}", root.display()));
+        }
+    }
+
+    #[test]
+    fn entry_budget_skips_subdirectories_and_later_roots_but_keeps_collected_profiles() {
+        let f = Folders::new("entry-budget-traversal");
+        let root = f.dir.join("a");
+        for name in ["a-nested", "c-nested"] {
+            let nested = root.join(name);
+            std::fs::create_dir_all(&nested).unwrap();
+            std::fs::write(nested.join("extra.txt"), []).unwrap();
+        }
+        let profile = root.join("b.icc");
+        std::fs::write(&profile, []).unwrap();
+        let later = f.dir.join("z-file");
+        std::fs::write(&later, []).unwrap();
+        let mut st = State { folders: vec![root, later], ..State::default() };
+        let reader =
+            |path: &Path, _, _| Ok(Some((Installed { name: "Within Entry Budget".into(), kind: ProfileKind::Rgb, path: path.into() }, true)));
+
+        read_using(&mut st, Limits { entries: 3, ..LIMITS }, false, reader);
+        assert_eq!(names(&st.listed), [("Within Entry Budget", ProfileKind::Rgb)]);
+        assert_eq!(st.warnings.len(), 1, "only the exhausted budget is reported: {:?}", st.warnings);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn an_unreadable_icc_path_does_not_hide_a_readable_alias() {
+        for first_disappears in [true, false] {
+            let f = Folders::new("readable-alias");
+            let first = f.dir.join("a.icc");
+            let alias = f.dir.join("b.icc");
+            std::fs::write(&first, []).unwrap();
+            std::fs::hard_link(&first, &alias).unwrap();
+            let mut st = State { folders: vec![f.dir.clone(), f.dir.clone()], ..State::default() };
+            let reader = |path: &Path, _, _| {
+                if path == first {
+                    if first_disappears {
+                        std::fs::remove_file(&first).unwrap();
+                    }
+                    Err("the first path could not be opened".into())
+                } else {
+                    Ok(Some((Installed { name: "Readable ICC Alias".into(), kind: ProfileKind::Rgb, path: path.into() }, true)))
+                }
+            };
+
+            read_using(&mut st, Limits { files: 2, ..LIMITS }, false, reader);
+            assert_eq!(names(&st.listed), [("Readable ICC Alias", ProfileKind::Rgb)]);
+            assert_eq!(st.listed[0].path, alias, "overlapping roots must not select the unreadable path");
+            assert_eq!(st.warnings.len(), 1, "reading aliases of one file spends only one candidate");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn file_aliases_do_not_use_the_described_profile_budget() {
+        if !in_own_process("file_aliases_do_not_use_the_described_profile_budget") {
+            return;
+        }
+        let f = Folders::new("alias-budget");
+        let path = f.dir.join("a.icc");
+        std::fs::write(&path, described(cms::DISPLAY_P3, "Aliased RGB")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&path, f.dir.join("b.icc")).unwrap();
+        #[cfg(windows)]
+        std::fs::hard_link(&path, f.dir.join("b.icc")).unwrap();
+        std::fs::hard_link(&path, f.dir.join("c.icc")).unwrap();
+        std::fs::write(f.dir.join("z.icc"), described(cms::WIDE_GAMUT_RGB, "Other RGB")).unwrap();
+        let mut st = State { folders: vec![f.dir.clone()], ..State::default() };
+        read(&mut st, Limits { files: 2, ..LIMITS });
+        assert_eq!(st.parsed, 2, "aliases are parsed once before the file budget is charged");
+        assert_eq!(st.listed.len(), 2);
+        read(&mut st, Limits { files: 2, ..LIMITS });
+        assert_eq!(st.parsed, 2, "aliased profiles reuse their unchanged files");
+        std::fs::hard_link(&path, f.dir.join("a.icm")).unwrap();
+        let mut profile = moxcms::ColorProfile::new_from_slice(&icc_bytes(cms::DISPLAY_P3).unwrap()).unwrap();
+        profile.description = None;
+        std::fs::write(&path, super::super::icc::encode(&profile).unwrap()).unwrap();
+        st.seen.clear();
+        st.parsed = 0;
+        read(&mut st, Limits { files: 3, ..LIMITS });
+        assert_eq!(names(&st.listed), [("a", ProfileKind::Rgb), ("b", ProfileKind::Rgb), ("c", ProfileKind::Rgb)]);
+        assert_eq!(st.parsed, 1, "undescribed aliases keep names without reparsing");
+        let reserved = f.dir.join(format!("{}.icc", cms::DISPLAY_P3));
+        std::fs::hard_link(&path, &reserved).unwrap();
+        std::fs::hard_link(&path, f.dir.join(" .icc")).unwrap();
+        st.seen.clear();
+        read(&mut st, LIMITS);
+        assert!(
+            st.listed.iter().any(|p| p.name == "a") && !st.listed.iter().any(|p| p.name == cms::DISPLAY_P3),
+            "an excluded first filename cannot suppress valid undescribed aliases"
+        );
+        std::fs::write(&path, b"invalid profile").unwrap();
+        st.seen.clear();
+        st.parsed = 0;
+        read(&mut st, LIMITS);
+        assert_eq!(st.parsed, 2, "invalid aliases are also parsed only once");
+        assert_eq!(st.listed.len(), 1);
+        std::fs::remove_file(&path).unwrap();
+        st.seen.clear();
+        read(&mut st, LIMITS);
+        assert!(st.listed.iter().any(|p| p.name == "Other RGB"), "a dangling alias cannot hide a later profile");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn retargeted_icc_alias_does_not_reuse_the_previous_targets_parse() {
+        if in_own_process("retargeted_icc_alias_does_not_reuse_the_previous_targets_parse") {
+            let folders = Folders::new("alias-retarget");
+            let alias = folders.dir.join("a.icc");
+            let original = folders.dir.join("b.icc");
+            let replacement = folders.dir.join("c.icc");
+            let first = described(cms::DISPLAY_P3, "First Alias Target");
+            let second = described(cms::DISPLAY_P3, "Other Alias Target");
+            assert_eq!(first.len(), second.len(), "the cache must distinguish targets with equal sizes");
+            std::fs::write(&original, first).unwrap();
+            std::fs::write(&replacement, second).unwrap();
+            let modified = std::fs::metadata(&original).unwrap().modified().unwrap();
+            std::fs::File::options().write(true).open(&replacement).unwrap().set_modified(modified).unwrap();
+            let link = |target: &Path| {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, &alias).unwrap();
+                #[cfg(windows)]
+                std::fs::hard_link(target, &alias).unwrap();
+            };
+            link(&original);
+            use_folders(vec![folders.dir.clone()]);
+            let expected = [("First Alias Target", ProfileKind::Rgb), ("Other Alias Target", ProfileKind::Rgb)];
+            assert_eq!(names(&list()), expected);
+
+            std::fs::remove_file(&alias).unwrap();
+            link(&replacement);
+            set_listing_age(FRESH);
+            let listed = list();
+            assert_eq!(names(&listed), expected, "both physical profiles remain listed after retargeting");
+            assert_eq!(listed[0].path, original);
+            assert_eq!(listed[1].path, alias);
+            let parsed = state().parsed;
+            set_listing_age(FRESH);
+            assert_eq!(names(&list()), expected);
+            assert_eq!(state().parsed, parsed, "unchanged targets still reuse cached parses");
+            assert!(load("Other Alias Target").unwrap().is_ok(), "the replacement is available through an ordinary lookup");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn aliases_keep_the_earliest_path_for_a_duplicate_profile_name() {
+        if !in_own_process("aliases_keep_the_earliest_path_for_a_duplicate_profile_name") {
+            return;
+        }
+        let f = Folders::new("alias-precedence");
+        let [a, b, z] = ["a", "b", "z"].map(|root| f.dir.join(root));
+        for root in [&a, &b, &z] {
+            std::fs::create_dir(root).unwrap();
+        }
+        let name = "Alias Precedence RGB";
+        // The parent is visited first. The earliest alias is too deep for that walk and is only
+        // reached when `a` is visited as its own root.
+        let deep = a.join("one/two/three");
+        std::fs::create_dir_all(&deep).unwrap();
+        let first = deep.join("press.icc");
+        let other = b.join("press.icc");
+        let last = z.join("press.icc");
+        let bytes = described(cms::DISPLAY_P3, name);
+        std::fs::write(&last, &bytes).unwrap();
+        std::fs::hard_link(&last, &first).unwrap();
+        std::fs::write(&other, described(cms::WIDE_GAMUT_RGB, name)).unwrap();
+        use_folders(vec![z, b, a, f.dir.clone()]);
+
+        assert_eq!(rescan()[0].path, first, "an earlier alias outranks a distinct file of the same name");
+        assert_eq!(state().parsed, 2, "both files are parsed once");
+        let modified = std::fs::metadata(&first).unwrap().modified().unwrap();
+        std::fs::write(&first, vec![0; bytes.len()]).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&first).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        assert!(load(name).unwrap().is_err(), "the preferred alias has invalid bytes");
+        set_listing_age(FRESH);
+        assert_eq!(list()[0].path, other, "a failed alias read expires the cached parse even with unchanged metadata");
+        std::fs::write(&first, &bytes).unwrap();
+        assert_eq!(rescan()[0].path, first);
+        assert_eq!(cms::icc_bytes(name).unwrap().as_ref(), bytes);
+
+        // With no descriptions, the same precedence applies to equal stems of aliased files.
+        for (path, builtin) in [(&last, cms::DISPLAY_P3), (&other, cms::WIDE_GAMUT_RGB)] {
+            let mut profile = moxcms::ColorProfile::new_from_slice(&icc_bytes(builtin).unwrap()).unwrap();
+            profile.description = None;
+            std::fs::write(path, super::super::icc::encode(&profile).unwrap()).unwrap();
+        }
+        assert_eq!(rescan().iter().find(|p| p.name == "press").unwrap().path, first);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_repaired_icc_alias_recovers_with_unchanged_metadata() {
+        if !in_own_process("a_repaired_icc_alias_recovers_with_unchanged_metadata") {
+            return;
+        }
+        let f = Folders::new("alias-repair");
+        let original = f.dir.join("first.icc");
+        let alias = f.dir.join("screen.icc");
+        let mut profile = moxcms::ColorProfile::new_from_slice(&icc_bytes(cms::DISPLAY_P3).unwrap()).unwrap();
+        profile.description = None;
+        let bytes = super::super::icc::encode(&profile).unwrap();
+        std::fs::write(&original, &bytes).unwrap();
+        std::fs::hard_link(&original, &alias).unwrap();
+        let modified = std::fs::metadata(&alias).unwrap().modified().unwrap();
+        let replace = |contents: &[u8]| {
+            std::fs::write(&alias, contents).unwrap();
+            std::fs::File::options().write(true).open(&alias).unwrap().set_modified(modified).unwrap();
+        };
+        use_folders(vec![f.dir.clone()]);
+        assert_eq!(names(&rescan()), [("first", ProfileKind::Rgb), ("screen", ProfileKind::Rgb)]);
+
+        replace(&vec![0; bytes.len()]);
+        assert!(load("screen").unwrap().is_err());
+        set_listing_age(FRESH);
+        assert!(list().is_empty(), "the retry scan finds the invalid profile");
+        replace(&bytes);
+        set_listing_age(FRESH);
+        refresh_failed();
+
+        let profile = load("screen").expect("the ordinary retry scan should recover the alias").unwrap();
+        assert_eq!(profile.bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn clearing_pending_assignments_publishes_conversion_flags_first() {
+        if !in_own_process("clearing_pending_assignments_publishes_conversion_flags_first") {
+            return;
+        }
+        let _f = Folders::new("publish-flags");
+        cms::set_active(&ColorSettings::default()).unwrap();
+        cms::use_document_profiles(Some("Missing Publication RGB"), None);
+        assert!(cms::ACTIVE_FLAGS.load(std::sync::atomic::Ordering::Acquire) as u8 & cms::ACTIVE_PENDING != 0);
+        cms::AFTER_ACTIVE_PUBLISH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| {
+                assert!(!cms::rgb_is_srgb(), "readers observing cleared pending must see the new RGB flags");
+                assert!(cms::cmyk_is_device(), "the same publication includes the CMYK flags");
+            }))
+        });
+        cms::use_document_profiles(Some(cms::DISPLAY_P3), Some(cms::DEVICE_CMYK));
+        assert!(cms::ACTIVE_FLAGS.load(std::sync::atomic::Ordering::Acquire) as u8 & cms::ACTIVE_PENDING == 0);
+    }
+    #[test]
+    fn wrong_model_document_assignments_do_not_pin_the_rejected_file() {
+        if !in_own_process("wrong_model_document_assignments_do_not_pin_the_rejected_file") {
+            return;
+        }
+        let f = Folders::new("wrong-model-pin");
+        let name = "Wrong Model Device";
+        let path = f.dir.join("device.icc");
+        std::fs::write(&path, described(cms::GENERIC_CMYK, name)).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        assert!(cms::validate_profile(name, ProfileKind::Gray).is_err());
+        assert!(state().loaded.is_empty(), "unsupported working models do no pinning");
+        assert_eq!(cms::for_document(Some(name), None).settings().rgb, cms::working_settings().rgb);
+        assert!(state().loaded.is_empty(), "document fallback must not pin the rejected CMYK device");
+        assert!(cms::validate_profile(name, ProfileKind::Rgb).is_err());
+        assert!(state().loaded.is_empty());
+        std::fs::write(&path, described(cms::DISPLAY_P3, name)).unwrap();
+        rescan();
+        assert_eq!(cms::for_document(Some(name), None).settings().rgb, name);
+        std::fs::remove_file(&path).unwrap();
+        assert!(cms::validate_profile(name, ProfileKind::Rgb).is_ok(), "a matching source is pinned");
     }
 }

@@ -827,9 +827,9 @@ fn loading_or_removing_the_proof_profile_redraws() {
 
 /// Sets the default proof view and unregisters the profiles when dropped, also after a failed
 /// assertion.
-struct ProofReset([&'static str; 2]);
+struct ProofReset<const N: usize>([&'static str; N]);
 
-impl Drop for ProofReset {
+impl<const N: usize> Drop for ProofReset<N> {
     fn drop(&mut self) {
         vectorcraft_render::proof::set_view(Default::default());
         for name in self.0 {
@@ -1680,9 +1680,14 @@ fn paste_keeps_or_converts_colors_from_another_profile() {
     let r = exec(&mut s, "clipboard.profileMismatch", json!({}));
     // Only RGB: the objects use no CMYK color.
     let srgb = cms::canonical_name(cms::SRGB);
+    let [mismatch] = r["mismatches"].as_array().unwrap().as_slice() else { panic!("{r}") };
+    let mut fields = mismatch.as_object().unwrap().clone();
+    let from = fields.remove("clipboardProfileId").unwrap();
+    let to = fields.remove("documentProfileId").unwrap();
+    assert!(from.is_string() && to.is_string() && from != to, "{mismatch}");
     assert_eq!(
-        r["mismatches"],
-        json!([{"model": "rgb", "clipboard": cms::WIDE_GAMUT_RGB, "document": srgb, "default": "preserveNumbers", "convertible": true}])
+        serde_json::Value::Object(fields),
+        json!({"model": "rgb", "clipboard": cms::WIDE_GAMUT_RGB, "document": srgb, "default": "preserveNumbers", "convertible": true})
     );
     let pasted = |s: &mut Session, p: serde_json::Value| {
         let r = exec(s, "edit.paste", p);
@@ -1737,9 +1742,15 @@ fn a_drop_takes_the_profile_mismatch_choice() {
     assert_eq!(exec(&mut s, "clipboard.profileMismatch", json!({}))["mismatches"], json!([]), "the clipboard is empty");
     let dragged = json!({"sourceDocument": source, "ids": [blue.0]});
     let srgb = cms::canonical_name(cms::SRGB);
+    let r = exec(&mut s, "clipboard.profileMismatch", dragged.clone());
+    let [mismatch] = r["mismatches"].as_array().unwrap().as_slice() else { panic!("{r}") };
+    let mut fields = mismatch.as_object().unwrap().clone();
+    let from = fields.remove("clipboardProfileId").unwrap();
+    let to = fields.remove("documentProfileId").unwrap();
+    assert!(from.is_string() && to.is_string() && from != to, "{mismatch}");
     assert_eq!(
-        exec(&mut s, "clipboard.profileMismatch", dragged.clone())["mismatches"],
-        json!([{"model": "rgb", "clipboard": cms::WIDE_GAMUT_RGB, "document": srgb, "default": "preserveNumbers", "convertible": true}])
+        serde_json::Value::Object(fields),
+        json!({"model": "rgb", "clipboard": cms::WIDE_GAMUT_RGB, "document": srgb, "default": "preserveNumbers", "convertible": true})
     );
     for bad in [json!({"sourceDocument": source}), json!({"ids": [blue.0]}), json!({"sourceDocument": 999_999, "ids": [blue.0]})] {
         assert!(s.execute("clipboard.profileMismatch", &bad).is_err(), "{bad}");
@@ -1889,11 +1900,9 @@ fn a_stale_installed_assignment_copies_colors_in_the_space_used_to_draw_them() {
     assert!(moved != original && cms::delta_e2000(drawing.lab(&original), destination.lab(&moved)) < 1.0);
 }
 
-/// Colors copied from a document whose profile was removed after the copy can't convert: the
-/// mismatch says so (convertible false, and default preserveNumbers under a converting policy), and
-/// a paste that asks to convert keeps their numbers.
+/// Copy owns its source transform, so removing its registered name still allows conversion.
 #[test]
-fn colors_from_a_profile_removed_after_the_copy_keep_their_numbers() {
+fn colors_from_a_profile_removed_after_the_copy_keep_their_source_transform() {
     const NAME: &str = "Copied Wide RGB";
     let _g = settings();
     let _reset = ColorSettingsReset { profile: Some(NAME), paths: vec![] };
@@ -1908,12 +1917,15 @@ fn colors_from_a_profile_removed_after_the_copy_keep_their_numbers() {
     exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
     let m = exec(&mut s, "clipboard.profileMismatch", json!({}))["mismatches"][0].clone();
     assert_eq!((&m["default"], &m["convertible"]), (&json!("convert"), &json!(true)), "both profiles are here: {m}");
+    let source = cms::for_document(Some(NAME), None);
+    let dest = vectorcraft_engine::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+    let expected = source.convert_into(&dest, &Color::from_hex("#3366cc").unwrap(), cms::working_settings().intent);
     exec(&mut s, "color.removeProfile", json!({"name": NAME}));
     let m = exec(&mut s, "clipboard.profileMismatch", json!({}))["mismatches"][0].clone();
-    assert_eq!((&m["clipboard"], &m["default"], &m["convertible"]), (&json!(NAME), &json!("preserveNumbers"), &json!(false)), "{m}");
+    assert_eq!((&m["clipboard"], &m["default"], &m["convertible"]), (&json!(NAME), &json!("convert"), &json!(true)), "{m}");
     let r = exec(&mut s, "edit.paste", json!({"profileMismatch": "convert"}));
-    assert_eq!(r["profileMismatch"][0]["choice"], "preserveNumbers");
-    assert_eq!(pasted_fill(&s, &r), vectorcraft_color::Color::from_hex("#3366cc").unwrap());
+    assert_eq!(r["profileMismatch"][0]["choice"], "convert");
+    assert_eq!(pasted_fill(&s, &r), expected);
 }
 
 /// Paste on All Artboards leaves copied artboards behind, so their backgrounds raise no mismatch for
@@ -2214,7 +2226,8 @@ fn removing_a_user_shadow_refreshes_current_contexts_and_keeps_snapshots() {
 
 #[test]
 fn native_carried_profiles_isolate_os_collisions_and_round_trip() {
-    if check_carried_profile_reopen_in_child().unwrap() {
+    if std::env::var_os("VC_CARRIED_REOPEN").is_some() {
+        assert!(check_carried_profile_reopen_in_child().unwrap(), "the isolated reopen checks completed");
         return;
     }
     let _r = restored_settings();
@@ -2688,4 +2701,157 @@ fn a_cmyk_tiff_opened_with_preserve_embedded_profiles_shows_its_inks_through_its
     let own_now = rgb8(cms::working().with_cmyk_icc(&icc).unwrap().cmyk_to_srgb(magenta, false));
     assert!(near_rgb(middle_color(&mut r, &unflagged), other), "{:?} vs {other:?}", middle_color(&mut r, &unflagged));
     assert!(near_rgb(middle_color(&mut r, &flagged), own_now), "{:?} vs {own_now:?}", middle_color(&mut r, &flagged));
+}
+
+#[test]
+fn failed_profile_requests_leave_installed_files_unpinned() {
+    let _r = restored_settings();
+    let folder = installed_folder("failed-requests");
+    let path = folder.dir.join("vendor/screen.icm");
+    let replacement = icc_profile_named(cms::WIDE_GAMUT_RGB, INSTALLED_RGB).unwrap();
+    let mut s = session();
+    let before = doc_profiles(&s.doc().unwrap().doc);
+    exec(&mut s, "color.installedProfiles", json!({"rescan": true}));
+    assert!(s.execute("edit.assignProfile", &json!({"rgb": INSTALLED_RGB, "cmyk": "Missing selection"})).is_err());
+    assert_eq!(doc_profiles(&s.doc().unwrap().doc), before);
+    let cmyk_path = folder.dir.join("press.icc");
+    let cmyk_bytes = std::fs::read(&cmyk_path).unwrap();
+    std::fs::remove_file(&cmyk_path).unwrap();
+    assert!(s.execute("edit.assignProfile", &json!({"rgb": INSTALLED_RGB, "cmyk": INSTALLED_CMYK})).is_err());
+    assert_eq!(doc_profiles(&s.doc().unwrap().doc), before);
+    std::fs::write(&cmyk_path, &cmyk_bytes).unwrap();
+    std::fs::write(&path, &replacement).unwrap();
+    cms::installed::rescan();
+    exec(&mut s, "edit.assignProfile", json!({"rgb": INSTALLED_RGB, "cmyk": INSTALLED_CMYK}));
+    std::fs::remove_file(cmyk_path).unwrap();
+    assert_eq!(cms::icc_bytes(INSTALLED_CMYK).unwrap().as_ref(), cmyk_bytes);
+    assert_eq!(cms::icc_bytes(INSTALLED_RGB).unwrap().as_ref(), replacement);
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).color_profiles.rgb = Some("Missing retained RGB".into());
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": null}));
+    assert_eq!(s.doc().unwrap().doc.color_profiles.rgb.as_deref(), Some("Missing retained RGB"));
+}
+
+#[test]
+fn invalid_proof_options_leave_installed_devices_unpinned() {
+    let _r = restored_settings();
+    let _proof_reset = ProofReset([INSTALLED_RGB, INSTALLED_CMYK]);
+    let folder = installed_folder("invalid-proof-options");
+    let path = folder.dir.join("vendor/screen.icm");
+    let original = std::fs::read(&path).unwrap();
+    let replacement = icc_profile_named(cms::WIDE_GAMUT_RGB, INSTALLED_RGB).unwrap();
+    let mut s = session();
+    for cmd in ["view.proofSetup", "view.proofSetup.save"] {
+        for invalid in [json!({"intent": "invalid"}), json!({"simulatePaper": "yes"}), json!({"proof": "yes"})] {
+            cms::installed::use_folders(vec![folder.dir.clone()]);
+            std::fs::write(&path, &original).unwrap();
+            cms::installed::rescan();
+            let mut params = invalid;
+            params["target"] = json!(format!("rgb:{INSTALLED_RGB}"));
+            if cmd.ends_with("save") {
+                params["path"] = json!(folder.root.join("bad.vcproof"));
+            }
+            assert!(s.execute(cmd, &params).is_err(), "{cmd}: {params}");
+            std::fs::write(&path, &replacement).unwrap();
+            cms::installed::rescan();
+            exec(&mut s, "view.proofSetup", json!({"target": format!("rgb:{INSTALLED_RGB}"), "intent": "relative"}));
+            assert_eq!(cms::icc_bytes(INSTALLED_RGB).unwrap().as_ref(), replacement, "a rejected proof request must not keep earlier bytes");
+        }
+    }
+}
+
+#[test]
+fn installed_catalog_queries_leave_the_action_journal_unchanged() {
+    let _r = restored_settings();
+    let _folder = installed_folder("catalog-query");
+    let mut s = session();
+    let before = s.journal.len();
+    exec(&mut s, "color.installedProfiles", json!({}));
+    exec(&mut s, "color.installedProfiles", json!({"rescan": true}));
+    assert!(s.execute("color.installedProfiles", &json!({"kind": "gray"})).is_err());
+    assert_eq!(s.journal.len(), before, "queries and failed queries must not become Action steps");
+    let node = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    assert!(s.journal.len() > before && s.doc().unwrap().doc.node(node).is_some());
+}
+
+#[test]
+fn a_saved_proof_device_must_outlive_its_source_document() {
+    let _r = restored_settings();
+    let folder = fresh_dir("scoped-proof-save");
+    let path = folder.join("proof.vcproof");
+    let name = "Scoped RGB";
+    let _proof_reset = ProofReset(["Scoped RGB"]);
+    let bytes = icc_profile_named(cms::DISPLAY_P3, name).unwrap();
+    let (info, owner) = cms::register_document_icc(&bytes, name).unwrap();
+    let mut s = session();
+    let params = json!({"path": path, "target": format!("rgb:{}", info.name)});
+    exec(&mut s, "view.proofSetup", json!({"target": format!("rgb:{}", info.name)}));
+    let error = s.execute("view.proofSetup.save", &params).unwrap_err().to_string();
+    assert!(error.contains("standalone profile"), "{error}");
+    assert!(!path.exists());
+    cms::register_icc(&bytes, Some(info.name.clone())).unwrap();
+    exec(&mut s, "view.proofSetup.save", params);
+    drop(owner);
+    exec(&mut s, "view.proofSetup.read", json!({"path": path}));
+    cms::unregister_icc(&info.name);
+    assert!(s.execute("view.proofSetup.read", &json!({"path": path})).is_err());
+}
+
+#[test]
+fn failed_saved_settings_keep_the_current_nondefault_spaces() {
+    let _r = restored_settings();
+    let folder = fresh_dir("restore-current");
+    let path = folder.join("settings.json");
+    let chosen = cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), cmyk: cms::DEVICE_CMYK.into(), ..Default::default() };
+    cms::set_active(&chosen).unwrap();
+    for bytes in [b"invalid".to_vec(), serde_json::to_vec(&cms::ColorSettings { rgb: "Missing restore RGB".into(), ..Default::default() }).unwrap()] {
+        std::fs::write(&path, bytes).unwrap();
+        let mut s = Session::new();
+        s.attach_color_settings(path.clone());
+        assert_eq!(cms::working_settings(), chosen);
+        let messages = s.take_toasts();
+        assert!(messages.iter().any(|m| m.message.contains("current settings were kept")), "{messages:?}");
+    }
+    std::fs::write(&path, serde_json::to_vec(&cms::ColorSettings::default()).unwrap()).unwrap();
+    let mut s = Session::new();
+    s.attach_color_settings(path);
+    assert!(s.take_toasts().is_empty());
+    assert_eq!(cms::working_settings(), cms::ColorSettings::default());
+}
+
+#[test]
+fn clipboard_converts_with_copy_time_bytes_even_after_a_same_name_replacement() {
+    let _r = restored_settings();
+    let _folder = installed_folder("clipboard-shadow");
+    let _cleanup = ColorSettingsReset { profile: Some(INSTALLED_RGB), paths: vec![] };
+    let original = icc_profile_named(cms::WIDE_GAMUT_RGB, INSTALLED_RGB).unwrap();
+    cms::register_icc(&original, Some(INSTALLED_RGB.into())).unwrap();
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    exec(&mut s, "paint.setFill", json!({"ids": [id.0], "color": "#3366cc"}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": INSTALLED_RGB}));
+    let source = vectorcraft_engine::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+    select(&mut s, &[id]);
+    exec(&mut s, "edit.copy", json!({}));
+    assert_eq!(exec(&mut s, "clipboard.profileMismatch", json!({}))["mismatches"], json!([]), "identical source and destination skip conversion");
+    exec(&mut s, "color.removeProfile", json!({"name": INSTALLED_RGB}));
+    cms::installed::rescan();
+    let mismatch = exec(&mut s, "clipboard.profileMismatch", json!({}));
+    assert_eq!(mismatch["mismatches"][0]["clipboard"], INSTALLED_RGB, "same names with different bytes still mismatch");
+    assert_ne!(mismatch["mismatches"][0]["clipboardProfileId"], mismatch["mismatches"][0]["documentProfileId"]);
+    exec(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+    let dest = vectorcraft_engine::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+    let original_color = Color::from_hex("#3366cc").unwrap();
+    let expected = source.convert_into(&dest, &original_color, cms::working_settings().intent);
+    let r = exec(&mut s, "edit.paste", json!({"profileMismatch": "convert"}));
+    assert_eq!(r["profileMismatch"][0]["choice"], "convert");
+    assert_eq!(pasted_fill(&s, &r), expected);
+    assert_ne!(expected, original_color);
+    s.clipboard.source_cms = None;
+    let unavailable = exec(&mut s, "clipboard.profileMismatch", json!({}));
+    assert_eq!(unavailable["mismatches"][0]["convertible"], false, "a catalog entry cannot replace missing copy-time bytes");
+    assert_eq!(unavailable["mismatches"][0].get("clipboardProfileId"), Some(&serde_json::Value::Null));
+    let preserved = exec(&mut s, "edit.paste", json!({"profileMismatch": "convert"}));
+    assert_eq!(preserved["profileMismatch"][0]["choice"], "preserveNumbers");
+    assert_eq!(pasted_fill(&s, &preserved), original_color);
 }

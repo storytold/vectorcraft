@@ -64,6 +64,99 @@ fn paste_id_open() -> DialogId {
     dialog_id(PASTE_KIND)
 }
 
+#[test]
+fn paste_reasks_after_a_same_name_destination_replacement() {
+    with_profile_recheck_process("paste_reasks_after_a_same_name_destination_replacement", || {
+        let mut app = app();
+        let name = "Paste Recheck Display";
+        let register = |builtin| cms::register_icc(&cms::icc_bytes(builtin).unwrap(), Some(name.into())).unwrap();
+        let count = |app: &VectorcraftApp| app.session.doc().unwrap().doc.layers[0].children().unwrap().len();
+        let doc = json!({"width": 100, "height": 100});
+        register(cms::DISPLAY_P3);
+        app.run("edit.colorSettings", json!({"askMismatchPaste": true})).unwrap();
+        app.run("file.new", doc.clone()).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": name})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("paint.setFill", json!({"color": "#3366cc"})).unwrap();
+        app.run("edit.copy", json!({})).unwrap();
+        app.run("file.new", doc).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": name})).unwrap();
+        register(cms::WIDE_GAMUT_RGB);
+        let before = count(&app);
+        assert_eq!(app.run("edit.paste", json!({})).unwrap()["dialog"], PASTE_KIND);
+        set_field(&app, paste_id_open(), "rgb", json!("convert")).unwrap();
+
+        register(cms::PROPHOTO_RGB);
+        answer_ok(&mut app, paste_id_open());
+        assert_eq!(count(&app), before, "the old answer cannot paste through the new destination");
+        assert_eq!(fields(&app, paste_id_open())["rgb"], "preserveNumbers", "the new question starts with the policy");
+        let ctx = app.ui_ctx.clone().unwrap();
+        ctx.enable_accesskit();
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() };
+        let output = crate::testing::app_frame(&mut app, &ctx, raw);
+        let update = output.platform_output.accesskit_update.expect("a dialog accessibility tree");
+        let labels: Vec<_> = update.nodes.iter().flat_map(|(_, n)| [n.label(), n.value()].into_iter().flatten()).collect();
+        assert!(
+            labels.iter().any(|label| label.contains(name) && label.contains("different ICC data")),
+            "the reopened dialog explains what differs: {labels:?}"
+        );
+
+        // Re-registering identical bytes and changing an unrelated profile both keep the question valid.
+        register(cms::PROPHOTO_RGB);
+        cms::register_icc(&cms::icc_bytes(cms::DISPLAY_P3).unwrap(), Some("Unrelated Recheck RGB".into())).unwrap();
+        answer_ok(&mut app, paste_id_open());
+        assert_eq!(count(&app), before + 1, "the current answer completes the paste");
+        assert!(app.pending_paste.is_none());
+    });
+}
+
+#[test]
+fn drop_reasks_after_a_same_name_source_replacement() {
+    with_profile_recheck_process("drop_reasks_after_a_same_name_source_replacement", || {
+        let mut app = app();
+        let name = "Drop Recheck Display";
+        let register = |builtin| cms::register_icc(&cms::icc_bytes(builtin).unwrap(), Some(name.into())).unwrap();
+        let doc = json!({"width": 100, "height": 100});
+        register(cms::DISPLAY_P3);
+        app.run("edit.colorSettings", json!({"askMismatchPaste": true})).unwrap();
+        app.run("file.new", doc.clone()).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": name})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("paint.setFill", json!({"color": "#3366cc"})).unwrap();
+        let src = app.session.doc().unwrap();
+        let params = json!({"sourceDocument": src.uid, "ids": [src.selection.objects[0].0], "grab": [15, 15], "at": [40, 40]});
+        app.run("file.new", doc).unwrap();
+        let count = |app: &VectorcraftApp| app.session.doc().unwrap().doc.layers[0].children().unwrap().len();
+        let before = count(&app);
+        assert_eq!(app.run(DROP, params).unwrap()["dialog"], PASTE_KIND);
+        set_field(&app, paste_id_open(), "rgb", json!("convert")).unwrap();
+
+        register(cms::WIDE_GAMUT_RGB);
+        answer_ok(&mut app, paste_id_open());
+        assert_eq!(count(&app), before, "the old answer cannot drop colors from the new source");
+        assert_eq!(fields(&app, paste_id_open())["rgb"], "preserveNumbers");
+        answer_ok(&mut app, paste_id_open());
+        assert_eq!(count(&app), before + 1);
+    });
+}
+
+fn with_profile_recheck_process(name: &str, check: impl FnOnce()) {
+    let full = format!("dialogs::profile_mismatch::tests::{name}");
+    const CHILD: &str = "VECTORCRAFT_TEST_PROFILE_RECHECK";
+    if std::env::var(CHILD).as_deref() == Ok(full.as_str()) {
+        check();
+        return;
+    }
+    let output =
+        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &full, "--nocapture"]).env(CHILD, &full).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{full}:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 /// The native file of a document with a blue rectangle, assigned `rgb` (none: untagged).
 fn file(rgb: Option<&str>) -> Vec<u8> {
     let mut s = Session::new();

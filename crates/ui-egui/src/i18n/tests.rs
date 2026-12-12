@@ -512,10 +512,12 @@ fn language_command_sets_the_preference() {
     }
 }
 
-/// Every `tl!("…")` literal in this crate's sources (test modules aside).
+/// Every `tl!("…")` literal in this crate's sources (test modules aside), plus shared profile
+/// discovery templates shown in the Separations panel.
 pub fn tl_literals() -> std::collections::BTreeSet<String> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut literals = std::collections::BTreeSet::new();
+    let mut literals =
+        vectorcraft_color::cms::installed::ScanWarning::TRANSLATION_KEYS.into_iter().map(str::to_owned).collect::<std::collections::BTreeSet<_>>();
     let mut stack = vec![dir];
     while let Some(d) = stack.pop() {
         for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {

@@ -185,7 +185,17 @@ fn encode_options(p: &Value, file: &str) -> Result<(ProofSetup, Vec<u8>)> {
     const C: &str = "view.proofSetup.save";
     let mut setup = proof::view().setup;
     setup_params(p, &mut setup, C)?;
+    // Keep a carried device alive while validation determines whether it can be saved.
+    let _device_owner = match &setup.target {
+        ProofTarget::Rgb(name) | ProofTarget::Cmyk(name) => cms::carried_profile(name),
+        _ => None,
+    };
     check_device(&setup.target).map_err(|e| bad(C, e))?;
+    if let ProofTarget::Rgb(name) | ProofTarget::Cmyk(name) = &setup.target
+        && cms::profile_is_document_scoped(name)
+    {
+        return Err(bad(C, "Load the device ICC as a standalone profile before saving this proof setup."));
+    }
     let bytes = encode(&setup);
     if bytes.len() > MAX_FILE {
         return Err(bad(C, format!("{file}: larger than {MAX_FILE} bytes")));

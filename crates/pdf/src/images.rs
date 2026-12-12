@@ -338,8 +338,8 @@ pub(crate) struct ToSrgb<'a> {
     pub sixteen_bit: bool,
     /// The colour output whose [`crate::output::ColorOut::tagged_pixels`] then convert a colour
     /// image converted from its profile, when other colour images are not converted (`recode`'s
-    /// `convert`): to an RGB destination whose untagged images keep their numbers (Preserve
-    /// Numbers). Its table is built when the first such image needs it.
+    /// `convert`): to an RGB destination whose untagged images keep their numbers. Its table is
+    /// built when the first such image needs it.
     pub then: Option<&'a crate::output::ColorOut>,
     /// Gray images are converted too: with an sRGB destination
     /// ([`crate::output::ColorOut::converts_grey_images`]). In the others they keep their profile.
@@ -387,11 +387,13 @@ pub(crate) fn jpeg_data(bytes: &[u8], remove: bool) -> Option<Vec<u8>> {
     if remove { vectorcraft_doc::cmyk::jpeg_without_icc(bytes) } else { Some(bytes.to_vec()) }
 }
 
-/// The ICC profile image `bytes` carries ([`source_icc`]), when it is a well-formed profile of
-/// colour space `space` (`GRAY` or `RGB `, [`valid_icc`]): `None` without one, `Some(None)` when
-/// the CMS can't read it.
-fn source_profile(bytes: &[u8], space: [u8; 4]) -> Option<Option<IccProfile>> {
-    let icc = source_icc(bytes).filter(|icc| valid_icc(icc, space))?;
+/// The ICC profile image `bytes` carries ([`source_icc`]). `None` without a profile of the given
+/// space. `Some(None)` when the CMS can't read it, or when `strict` also reports an invalid header.
+fn source_profile(bytes: &[u8], space: [u8; 4], strict: bool) -> Option<Option<IccProfile>> {
+    let icc = source_icc(bytes)?;
+    if !valid_icc(&icc, space) {
+        return strict.then_some(None);
+    }
     Some(IccProfile::from_bytes(None, &icc).ok())
 }
 
@@ -575,10 +577,15 @@ pub(crate) fn recode(
     // Grey pixels keep their profile unless the destination is sRGB ([`ToSrgb::grey`]).
     let then = to_srgb.and_then(|t| t.then);
     let to_srgb = to_srgb.filter(|t| !grey || t.grey);
+    // A profile-specific conversion into an untagged RGB destination must succeed before the
+    // original profile can be stripped. The export reports images that cannot be converted.
+    let strict = then.is_some() && profiles == SourceProfiles::Remove;
     // Converted to the destination as sRGB, as before, when the profile can't be read.
     let mut note = None;
-    let source = match to_srgb.and_then(|t| Some((source_profile(bytes, if grey { *b"GRAY" } else { *b"RGB " })?, t))) {
+    let source = match to_srgb.and_then(|t| Some((source_profile(bytes, if grey { *b"GRAY" } else { *b"RGB " }, strict)?, t))) {
+        Some((Some(p), t)) if t.then.is_some_and(|out| out.keeps_tagged_rgb_samples(&p)) => None,
         Some((Some(p), t)) => Some((p, t)),
+        Some((None, _)) if strict => return Recoded { unconverted: true, ..keep },
         Some((None, _)) if convert.is_some() => {
             note = Some(CONVERTED_AS_SRGB);
             None
@@ -592,7 +599,7 @@ pub(crate) fn recode(
     // What the header declares is decoded within the image allowance, not whatever it asks for.
     // Grey pixels aren't converted.
     if decoder.set_limits(limits()).is_err() {
-        return Recoded { unconverted: convert.is_some() && !grey, ..keep };
+        return Recoded { unconverted: !grey && (convert.is_some() || (strict && source.is_some())), ..keep };
     }
     let (mut kind, pixels) = if grey {
         // Only the pixels tell monochrome images from greyscale ones: decoded unless both keep it.
@@ -615,13 +622,14 @@ pub(crate) fn recode(
     // allowance can.
     let mut img = match pixels.map_or_else(|| decoded_within(bytes), Ok) {
         Ok(img) => img,
-        Err(limited) => return Recoded { unconverted: limited && convert.is_some(), ..keep },
+        Err(limited) => return Recoded { unconverted: (limited && convert.is_some()) || (strict && source.is_some()), ..keep },
     };
     // Converted from its profile: then by `convert`, else by the conversion `to_srgb` gives.
     let mut from_profile = false;
     if let Some((p, t)) = &source {
         let srgb = match into_srgb(img, p, t.intent) {
             Some(s) => Some(s),
+            None if strict => return Recoded { unconverted: true, ..keep },
             None if convert.is_some() => {
                 // Converted to the destination as sRGB: decoded again (a colour image), as the
                 // conversion took the pixels.

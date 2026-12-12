@@ -365,8 +365,15 @@ fn paste_dialog(ctx: &egui::Context, mismatches: &[Value]) -> HostedParamDialog 
         let id = m["model"].as_str().unwrap_or_default();
         let model = id.to_ascii_uppercase();
         let (from, to) = (m["clipboard"].as_str().unwrap_or_default(), m["document"].as_str().unwrap_or_default());
-        let text = tl!("The pasted colors come from a document whose {model} profile is “{from}”; this document's is “{to}”.");
-        let note = crate::i18n::fmt(text, &[("model", model.as_str()), ("from", from), ("to", to)]);
+        let from_id = m["clipboardProfileId"].as_str();
+        let to_id = m["documentProfileId"].as_str();
+        let note = if from == to && from_id.is_some() && to_id.is_some() && from_id != to_id {
+            let text = tl!("The {model} profiles share the name “{name}” but contain different ICC data.");
+            crate::i18n::fmt(text, &[("model", model.as_str()), ("name", from)])
+        } else {
+            let text = tl!("The pasted colors come from a document whose {model} profile is “{from}”; this document's is “{to}”.");
+            crate::i18n::fmt(text, &[("model", model.as_str()), ("from", from), ("to", to)])
+        };
         let blocked: Vec<&str> = PASTE_CHOICES.iter().map(|(value, _)| *value).filter(|value| !allowed(m, value)).collect();
         let kind = ParamKind::radio(options.clone(), Some(picked(&start, id).to_string()));
         params.push(Param::read_only_text(format!("{id}Note"), model.clone(), note));
@@ -441,7 +448,8 @@ fn paste_confirm(app: &mut VectorcraftApp, ask: PasteAsk, choice: Value) -> Resu
 }
 
 /// Do the profiles paste `command` with `params` would bring differ from `asked`, the ones the
-/// question was about? A paste that no longer brings any asks nothing.
+/// question was about? The query includes resolved profile identities so replacing the bytes
+/// under the same name also asks again. A paste that no longer brings any asks nothing.
 pub(crate) fn paste_changed(app: &mut VectorcraftApp, command: &str, params: &Value, asked: &[Value]) -> bool {
     paste_mismatches(app, command, params).is_some_and(|now| !now.is_empty() && now != asked)
 }

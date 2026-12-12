@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Profile Mismatch",
             [],
             None,
-            "{sourceDocument?, ids?: as edit.dropSelection, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind)} → {mismatches: [{model: \"rgb\"|\"cmyk\", clipboard, document, default: \"preserveNumbers\"|\"convert\", convertible}]} the color models whose colors the copied objects (with sourceDocument and ids: the objects edit.dropSelection drops) use and whose profile in the document they were copied from (its assigned profile, else the working space then; an assigned profile removed since: the working space) is not the active document's: Paste keeps their numbers or converts them into the document's profile as edit.paste* and edit.dropSelection {profileMismatch} say, else as the model's policy of edit.colorSettings does (convert: converts; the others: keeps the numbers). convertible: false when either profile is not available (removed with color.removeProfile): the colors then keep their numbers whatever the choice, and default is preserveNumbers. With askMismatchPaste on, the desktop app asks first. Objects from outside an open document have none",
+            "{sourceDocument?, ids?: as edit.dropSelection, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind)} → {mismatches: [{model: \"rgb\"|\"cmyk\", clipboard, document, default: \"preserveNumbers\"|\"convert\", convertible, clipboardProfileId, documentProfileId}]} the color models whose colors the copied objects (with sourceDocument and ids: the objects edit.dropSelection drops) use and whose profile in the document they were copied from (its assigned profile, else the working space then; an assigned profile unavailable at Copy: the working space used then) is not the active document's: Paste keeps their numbers or converts them into the document's profile as edit.paste* and edit.dropSelection {profileMismatch} say, else as the model's policy of edit.colorSettings does (convert: converts; the others: keeps the numbers). Copy retains the resolved source profile even after removal or replacement. The two profile IDs identify the resolved profiles for comparison during the session (clipboardProfileId is null if the clipboard lacks a source transform). convertible says whether the retained source and resolved destination can convert; otherwise the colors keep their numbers whatever the choice, and default is preserveNumbers. With askMismatchPaste on, the desktop app asks first. Objects from outside an open document have none",
             has_doc,
             profile_mismatch
         ),
@@ -122,6 +122,8 @@ pub struct Clipboard {
     /// from outside an open document. Paste compares them with the destination's
     /// ([`super::colormgmt::paste_mismatches`]).
     pub source_profiles: Option<[String; 2]>,
+    /// Resolved source bytes at copy time, independent of later catalog replacement or removal.
+    pub source_cms: Option<SourceCms>,
     /// Keeps carried source profiles available after closing the source document.
     pub carried_profiles: vectorcraft_color::cms::ProfileOwners,
     /// The colors were converted for this paste ([`super::colormgmt::paste_profiles`]): back in the
@@ -131,6 +133,24 @@ pub struct Clipboard {
     /// The units of the document the objects came from. The clipboard's SVG writes its size in
     /// them, as Save As SVG writes that document's.
     pub units: vectorcraft_doc::Unit,
+}
+
+/// Copy-time source transforms; equality compares the actual profile bytes.
+#[derive(Clone, Debug)]
+pub struct SourceCms(pub std::sync::Arc<vectorcraft_color::cms::Cms>);
+
+impl std::ops::Deref for SourceCms {
+    type Target = vectorcraft_color::cms::Cms;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq for SourceCms {
+    fn eq(&self, other: &Self) -> bool {
+        use vectorcraft_color::cms::ProfileKind;
+        self.same_source_profile(other, ProfileKind::Rgb) && self.same_source_profile(other, ProfileKind::Cmyk)
+    }
 }
 
 /// The layer an object was copied from, as Paste Remembers Layers finds it again: the top-level
@@ -367,9 +387,10 @@ impl Clipboard {
     }
 
     fn keep_source_profiles(&mut self, context: &vectorcraft_color::cms::Cms) {
-        let profiles = [context.settings().rgb.clone(), context.settings().cmyk.clone()];
+        let profiles = super::colormgmt::effective_profiles(context);
         self.carried_profiles.retain_named(profiles.iter().map(String::as_str));
         self.source_profiles = Some(profiles);
+        self.source_cms = Some(SourceCms(std::sync::Arc::new(context.clone())));
     }
 
     /// Every object of `src` (each top-level layer's contents) with its resources, for Place and
@@ -502,6 +523,7 @@ impl Clipboard {
             guides: self.guides.clone(),
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
+            source_cms: self.source_cms.clone(),
             carried_profiles: self.carried_profiles.clone(),
             colors_converted: self.colors_converted,
             units: self.units,
@@ -604,7 +626,7 @@ fn profile_mismatch(s: &mut Session, p: &Value) -> Result<Value> {
     let clip = dropped.as_ref().unwrap_or(&s.clipboard);
     // Paste on All Artboards leaves the copied artboards, and so their backgrounds, behind.
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;
-    let list: Vec<Value> = super::colormgmt::paste_mismatches(clip, &s.doc()?.doc, !all_artboards).iter().map(|m| m.to_json()).collect();
+    let list = super::colormgmt::paste_mismatches(clip, &s.doc()?.doc, !all_artboards);
     Ok(json!({ "mismatches": list }))
 }
 

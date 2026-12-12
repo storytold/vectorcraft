@@ -309,9 +309,9 @@ fn settings_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     // Profile pickers have refreshed the listing above. Keep filesystem messages bounded, as
     // with other status notes, and translate only where they are displayed.
-    let warnings = cms::installed::warnings();
+    let warnings = cms::installed::warning_details();
     for warning in warnings.iter().take(3) {
-        let message = crate::i18n::msg(warning);
+        let message = warning.message(crate::i18n::msg);
         let mut shown: String = message.chars().take(500).map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
         if message.chars().nth(500).is_some() {
             shown.push('…');

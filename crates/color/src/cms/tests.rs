@@ -748,3 +748,17 @@ fn absolute_cmyk_conversion_keeps_the_absolute_appearance() {
         assert!(d < 2.0, "{ink:?} → {moved:?}: ΔE {d}");
     }
 }
+
+#[test]
+fn retained_sources_use_the_current_conversion_options() {
+    let source = Cms::new(&ColorSettings { cmyk: GENERIC_CMYK.into(), bpc: true, ..Default::default() }).unwrap();
+    let destination = Cms::new(&ColorSettings { cmyk: DEVICE_CMYK.into(), bpc: false, ..Default::default() }).unwrap();
+    let retained = destination.with_source_profiles(&source);
+    let expected = Cms::new(&ColorSettings { bpc: destination.settings().bpc, ..source.settings().clone() }).unwrap();
+    let sample = Color::cmyk(0.4, 0.3, 0.2, 0.8);
+    let intent = destination.settings().intent;
+    let wanted = expected.convert_into(&destination, &sample, intent);
+    assert_ne!(wanted, source.convert_into(&destination, &sample, intent), "the fixture distinguishes changed black-point options");
+    assert_eq!(retained.convert_into(&destination, &sample, intent), wanted, "retaining profiles must not freeze conversion options");
+    assert!(retained.same_source_profile(&source, ProfileKind::Cmyk));
+}
