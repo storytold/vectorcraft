@@ -74,6 +74,7 @@ use serde_json::{Value, json};
 
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
+pub(crate) use batch::save_without_file;
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_with_notes, encode_with_warnings, export_art_bounds,
@@ -89,6 +90,7 @@ pub(crate) use load::import_svg;
 pub(crate) use load::is_placeholder;
 pub(crate) use load::is_raster_image;
 pub(crate) use load::page_or_editing_data;
+pub(crate) use load::samples_png;
 pub(crate) use load::source;
 pub use load::{
     Loaded, RasterImage, ReadFile, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read, open_template, raster_image,
@@ -106,7 +108,7 @@ pub(crate) use native::preview_png;
 pub(crate) use native::small_preview_png;
 pub use native::with_compression_pref;
 pub(crate) use pdfimport::opened_page_document;
-pub use pdfimport::{LoadOptions, page_document, pages_can_link};
+pub use pdfimport::{LoadOptions, carries_copy, page_document, pages_can_link};
 pub(crate) use psdlayers::import_active as psd_layers;
 pub use psdlayers::{LAYER_WARNINGS as PSD_LAYER_WARNINGS, MERGED_WARNING as PSD_MERGED_WARNING, PsdInfo, info as psd_info};
 pub(crate) use psdslices::over as psd_slices;
@@ -126,7 +128,7 @@ pub use screens::{
     PRESET_FILE_EXTS as SCREEN_EXPORT_PRESET_EXTS, PRESET_FILE_FORMAT as SCREEN_EXPORT_PRESET_FORMAT, PRESET_KEYS as SCREEN_EXPORT_PRESET_KEYS,
     PRESETS as SCREEN_PRESETS, SHARED_KEYS as SCREEN_SETTINGS_KEYS, ScreenExport, ScreenExportPreset, ScreenSize,
     builtin_presets as screen_export_builtin_presets, first_file as screen_first_file, preset_list as screen_export_preset_list,
-    preset_rows as screen_preset_rows,
+    preset_rows as screen_preset_rows, validate_naming as validate_screen_naming,
 };
 pub(crate) use svg::{lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing};
 
@@ -175,7 +177,7 @@ pub(crate) use access::{drive_share_path, share_path, touched};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{may_read, may_write};
 pub use commands::specs;
-pub use export_names::{artboard_file_names, with_black_output};
+pub use export_names::{artboard_file_names, in_document_portal, portal_grants_only, with_black_output};
 pub(crate) use export_names::{artboard_file_names_keeping_dots, default_name, merge, unique_file_names_keeping_dots, write_or_return};
 use export_names::{distinct_names_by, write_encoded};
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};

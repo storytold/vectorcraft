@@ -1,0 +1,1 @@
+A linked-file check that finishes while a confirmation or popup is open now waits for it to close before applying its result. Its update question can no longer replace an existing confirmation, and checks continue while a panel flyout is open.

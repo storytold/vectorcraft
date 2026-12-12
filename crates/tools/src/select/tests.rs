@@ -206,6 +206,40 @@ fn an_enclosing_marquee_measures_a_group_without_its_locked_guides() {
     assert!(crate::select::inside(&ToolContext { guides: true, ..cx(&d, &none, &p) }, r, vec![gid]).is_empty(), "shown and unlocked");
 }
 
+thread_local! {
+    pub(super) static HOVER_POINTS_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn selection_reuses_a_hover_anchor_for_the_cursor_and_measures_after_changes() {
+    let (d, id) = doc_with_rect();
+    let selection = Selection::default();
+    let paint = paint();
+    let memo = PreviewMemo::default();
+    let context = ToolContext { revision: (1, 1), preview_memo: Some(&memo), smart_guides: true, snap_to_point: true, ..cx(&d, &selection, &paint) };
+    let mut tool = SelectionTool::default();
+    let at = Point::new(100.0, 100.0);
+    let count = || HOVER_POINTS_MEASURED.with(std::cell::Cell::get);
+    let start = count();
+    tool.pointer(&context, &ev(PointerKind::Move, at.x, at.y));
+    assert_eq!(tool.cursor(&context, at, Mods::default()), Cursor::ArrowHollow);
+    assert_eq!(count() - start, 1, "the pointer move and cursor share the anchor query");
+
+    let center = Point::new(150.0, 150.0);
+    assert_eq!(SelectionTool::hover_point(&context, center), Some((center, "center")));
+    let no_guides = ToolContext { smart_guides: false, ..context };
+    assert_eq!(SelectionTool::hover_point(&no_guides, center), None);
+
+    assert_eq!(SelectionTool::hover_point(&context, at), Some((at, "anchor")));
+    let mut moved = d.clone();
+    moved.node_mut(id).unwrap().transform(Affine::translate((150.0, 0.0)), false);
+    let after_edit = ToolContext { revision: (1, 2), doc: &moved, ..context };
+    assert_eq!(SelectionTool::hover_point(&after_edit, at), None);
+    let after_miss = count();
+    assert_eq!(SelectionTool::hover_point(&after_edit, at), None);
+    assert_eq!(count(), after_miss, "the cursor also reuses a miss");
+}
+
 /// #955: grabbed by an anchor and dropped near another object's anchor, the anchor lands
 /// exactly on it with Smart Guides, even where lining the bounds up would leave it beside it.
 #[test]
@@ -316,6 +350,23 @@ fn the_anchor_search_does_not_search_the_hit_path_twice() {
     d.insert(Some(l), 0, g).unwrap();
     let (s, p) = (Selection::default(), paint());
     assert_eq!(SelectionTool::hover_point(&cx(&d, &s, &p), c), Some((Point::new(304.0, 304.0), "anchor")));
+}
+
+#[test]
+fn the_anchor_search_keeps_the_first_rounded_distance_tie_at_the_reach() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let first = Point::new(4.0, 5e-8);
+    let second = Point::new(4.0, 0.0);
+    let pointer = Point::ZERO;
+    assert!((first - pointer).hypot2() > (second - pointer).hypot2());
+    assert_eq!(first.distance(pointer), second.distance(pointer));
+
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[first, second], false));
+    let node = Node::path(NodeId(1), path, Appearance::default_art());
+    let mut budget = 3;
+    assert_eq!(anchor_near(&node, pointer, 4.0, &mut budget, None), Some(first));
+    assert_eq!(budget, 1);
 }
 
 /// #11235: while a mask is edited, a press on a selected Shaper original shape over the art the
@@ -2266,6 +2317,37 @@ fn handle_drag_scales() {
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 300.0, 300.0)), vec![Action::Commit]);
 }
 
+/// At Selection & Anchor Display › Size 7 the canvas draws the box's handles 12 points square, so a
+/// press 5.5 screen points out from a corner handle's centre along each axis, on the drawn square,
+/// scales the selection at any zoom. At the default Size the handle is drawn 8 points square and
+/// the same press turns the selection from the rotate zone.
+#[test]
+fn a_press_on_a_large_handles_outer_rim_scales() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    for zoom in [1.0, 2.0] {
+        let rim = 200.0 + 5.5 / zoom;
+        let base = ToolContext { zoom, ..cx(&d, &s, &p) };
+        let mut t = SelectionTool::default();
+        assert_eq!(t.pointer(&base, &ev(PointerKind::Down, rim, rim)), vec![Action::Begin("Rotate".into())], "{zoom}");
+        let large = ToolContext { anchor_size: 7, ..base };
+        assert!(crate::select::bbox_handle_at(&large, Point::new(rim, rim)), "{zoom}");
+        let mut t = SelectionTool::default();
+        assert_eq!(t.cursor(&large, Point::new(rim, rim), Mods::default()), Cursor::ResizeNwSe, "{zoom}");
+        assert_eq!(t.pointer(&large, &ev(PointerKind::Down, rim, rim)), vec![Action::Begin("Scale".into())], "{zoom}");
+    }
+    // The drawn square stays square to the screen in a view turned 45°: a press 5.5 screen points
+    // right of and below the corner handle's centre, 7.8 pt along the box's own axes, scales.
+    let screen = turned_view(45.0);
+    let f = screen.unwrap_or_else(|| panic!("a turned view"));
+    let turned = ToolContext { screen, anchor_size: 7, ..cx(&d, &s, &p) };
+    let rim = Point::new(200.0, 200.0) + f.right * 5.5 + f.down * 5.5;
+    let mut t = SelectionTool::default();
+    assert_eq!(t.pointer(&turned, &ev(PointerKind::Down, rim.x, rim.y)), vec![Action::Begin("Scale".into())]);
+}
+
 #[test]
 fn backquote_move_uses_release_state_and_one_commit() {
     let (d, id) = doc_with_rect();
@@ -3311,6 +3393,88 @@ fn a_ruler_guide_under_the_centre_point_keeps_the_pointer() {
     let down = t.pointer(&c, &ev(PointerKind::Down, centre.x, centre.y));
     let drag = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 150.0));
     assert!(drag.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "guide.move")), "the guide drags: {down:?} {drag:?}");
+}
+
+/// #11385: a live triangle's centre point is the point it was drawn about, not the middle of its
+/// bounding box (15 pt higher), and a press there takes it.
+#[test]
+fn a_live_triangles_centre_point_is_where_it_was_drawn_about() {
+    let (d, id) = doc_with_live_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let drawn_about = Point::new(200.0, 200.0);
+    let [(got, at)] = shown_centers(&c)[..] else { panic!("one centre point: {:?}", shown_centers(&c)) };
+    assert_eq!(got, id);
+    assert!(at.distance(drawn_about) < 1e-9, "{at:?}");
+    assert!(hit_center(&c, Point::new(200.0, 185.0), c.point_tol()).is_none(), "the box's middle is not the centre point");
+}
+
+/// #11385: a turned object's centre point is the middle of its box turned with it, so it stays put
+/// when the object turns about it; the middle of a box square to the page moves.
+#[test]
+fn a_turned_objects_centre_point_stays_put() {
+    let (mut d, id) = doc_with_live_triangle();
+    let n = d.node_mut(id).unwrap();
+    // A plain path: the triangle without its live shape, showing its centre point.
+    if let NodeKind::Path { live, .. } = &mut n.kind {
+        *live = None;
+    }
+    n.edit_attrs(|a| a.show_center = Some(true));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let before = shown_centers(&cx(&d, &s, &p))[0].1;
+    assert!(before.distance(Point::new(200.0, 185.0)) < 1e-9, "{before:?}");
+    let turn = Affine::translate(before.to_vec2()) * Affine::rotate(-37f64.to_radians()) * Affine::translate(-before.to_vec2());
+    d.node_mut(id).unwrap().transform(turn, false);
+    let after = shown_centers(&cx(&d, &s, &p))[0].1;
+    assert!(after.distance(before) < 1e-9, "{before:?} → {after:?}");
+}
+
+/// #11385: the Selection tool's rotate zone turns a single live triangle about the point it was
+/// drawn about, where its centre point is.
+#[test]
+fn the_rotate_zone_turns_a_live_triangle_about_its_centre_point() {
+    let (d, id) = doc_with_live_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let mut t = SelectionTool::default();
+    // Just outside the box's top-right corner, (251.96, 140).
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Down, 259.0, 133.0)), vec![Action::Begin("Rotate".into())]);
+    let drag = t.pointer(&c, &ev(PointerKind::Drag, 300.0, 260.0));
+    let Some(Action::Preview(_, v)) = drag.iter().find(|a| matches!(a, Action::Preview(cmd, _) if cmd == "object.transform")) else {
+        panic!("a rotate preview: {drag:?}")
+    };
+    let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    let m = Affine::new([m[0], m[1], m[2], m[3], m[4], m[5]]);
+    let drawn_about = Point::new(200.0, 200.0);
+    assert!((m * drawn_about).distance(drawn_about) < 1e-9, "{m:?}");
+    assert!((m * Point::new(200.0, 140.0)).distance(Point::new(200.0, 140.0)) > 1.0, "it turns");
+}
+
+/// #11385: a single live triangle gives the rotate tools its drawn-about center only alone: with
+/// one of its anchors direct-selected, or with a ruler guide selected beside it, the rotate zone
+/// turns about the middle of the selection's box.
+#[test]
+fn selected_anchors_or_guides_turn_a_live_triangle_about_its_box() {
+    let (d, id) = doc_with_live_triangle();
+    let mut alone = Selection::default();
+    alone.add(id);
+    let p = paint();
+    let b = OrientedBox::aligned(Rect::new(150.0, 150.0, 250.0, 220.0));
+    assert!(single_shape_center(&d, &alone).is_some_and(|c| c.distance(Point::new(200.0, 200.0)) < 1e-9));
+    let mut anchors = alone.clone();
+    anchors.anchors.entry(id).or_default().insert((0, 0));
+    assert_eq!(single_shape_center(&d, &anchors), None, "an anchor selected");
+    assert_eq!(rotate_pivot(&cx(&d, &anchors, &p), &b), b.center(), "an anchor selected");
+    let mut guides = alone.clone();
+    guides.guides.push(id);
+    assert_eq!(single_shape_center(&d, &guides), None, "a guide selected");
+    assert_eq!(rotate_pivot(&cx(&d, &guides, &p), &b), b.center(), "a guide selected");
 }
 
 /// #6437: in Outline view, where an image is drawn as its frame, a click inside it on the edge of

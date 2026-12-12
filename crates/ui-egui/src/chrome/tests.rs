@@ -3751,6 +3751,47 @@ fn control_bar_panel_links_open_anchored_popovers() {
     assert!(bar.find("Break Link to Graphic Style").is_none(), "a second click closes Graphic Styles");
 }
 
+/// The Transparency panel the Control bar's Opacity: link opens lays out across the popover's body: its two dividers
+/// visibly cover both ends of the Blend Mode and Opacity row, and the Opacity field shows whole, with nothing cut off.
+#[test]
+fn the_control_bar_transparency_popover_lays_its_panel_out_across_the_body() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 700.0)).settle();
+    let opacity_link = caption(&bar, "Opacity:").expect("Opacity: link");
+    bar.click_on(&opacity_link).settle();
+    let shapes = bar.fixture.frame_clipped_shapes();
+    let control =
+        |name, role| bar.fixture.by_role(role).into_iter().find(|t| bar.tree().name_of(t.node) == Some(name)).expect("the panel control has bounds");
+    let blend = control("Blend Mode", Role::COMBO_BOX).rect;
+    let field = control("Opacity", Role::SPIN_BUTTON);
+    let isolate = bar.find("Isolate Blending").expect("the panel shows Isolate Blending").rect;
+    let seen = bar.fixture.visible(&field).expect("the Opacity field is visible").rect.intersect(bar.fixture.ctx().content_rect());
+    let field = field.rect;
+    assert!(seen.contains_rect(field), "the Opacity field {field:?} shows whole, not cut at {seen:?}");
+
+    let dividers: Vec<egui::Rect> = shapes
+        .into_iter()
+        .map(|(clip, shape)| shape.visual_bounding_rect().intersect(clip).intersect(bar.fixture.ctx().content_rect()))
+        .filter(|r| r.height() > 0.0 && r.height() <= 2.0 && r.width() >= 8.0)
+        .filter(|r| r.top() >= blend.bottom() && r.bottom() <= isolate.top())
+        .filter(|r| r.left() >= blend.left() - 40.0 && r.left() <= field.right())
+        .collect();
+    assert_eq!(dividers.len(), 2, "two visible dividers between the Blend Mode row and Isolate Blending: {dividers:?}");
+    for divider in dividers {
+        assert!(
+            divider.left() <= blend.left() + 1.0 && divider.right() >= field.right() - 1.0,
+            "the visible divider {divider:?} covers the Blend Mode and Opacity row from {} to {}",
+            blend.left(),
+            field.right()
+        );
+    }
+}
+
 /// The Control bar's Fill and Stroke chips open a swatches popover as tall as its swatches and footer: in a window
 /// with room to spare it ends above the window's bottom, and a taller window does not make it taller.
 #[test]
@@ -3902,7 +3943,7 @@ fn properties_paint_chips_close_their_popover_on_a_second_click() {
 }
 
 /// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
-/// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1700 points it
+/// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1720 points it
 /// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points the fields leave and
 /// every node the bar keeps lies inside it.
 #[test]
@@ -3918,9 +3959,9 @@ fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
     for field in [x, y, w, h] {
         assert!(bar.find(field).is_some(), "1600: {field} shows: {:?}", bar.names());
     }
-    bar.room(egui::vec2(1700.0, 300.0)).settle();
+    bar.room(egui::vec2(1720.0, 300.0)).settle();
     for name in [x, y, w, h, "Profile", "Recolor Artwork", "Global Edit Options"] {
-        assert!(bar.find(name).is_some(), "1700: {name} shows: {:?}", bar.names());
+        assert!(bar.find(name).is_some(), "1720: {name} shows: {:?}", bar.names());
     }
     let profile = bar.find("Profile").unwrap();
     let named = bar.texts().into_iter().filter(|t| t.text.starts_with("Uni") && profile.rect.intersects(t.bounds)).count();
