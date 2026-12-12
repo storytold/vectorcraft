@@ -125,8 +125,12 @@ impl TracePresetChanges {
 impl Session {
     /// Samples Ignore Color in the source image's pixel space, using the same colors Image Trace
     /// traces: display sRGB through the chosen CMYK profile for readable CMYK inks, decoded RGB
-    /// otherwise. A trace group samples its source image. Transparent pixels have no sample.
+    /// otherwise. A trace group samples its source image. Transparent pixels and coordinates that
+    /// are not finite have no sample.
     pub fn trace_ignore_sample(&self, id: NodeId, pixel: Point) -> Option<[u8; 3]> {
+        if !pixel.is_finite() {
+            return None;
+        }
         let d = &self.active()?.doc;
         let node = d.node(id)?;
         let node = if is_trace_group(node) { node.children()?.first()? } else { node };
@@ -2364,6 +2368,17 @@ mod cmyk_tests {
     fn sampling_ignore_color_matches_the_cmyk_trace_raster() {
         ignored_sample(false);
         ignored_sample(true);
+    }
+
+    /// A coordinate that is not a number has no sample, though the pixel readers would take it as 0.
+    #[test]
+    fn ignore_samples_need_finite_coordinates() {
+        let mut s = session(true);
+        let id = place(&mut s, three_inks(), 40, 20);
+        assert!(s.trace_ignore_sample(id, Point::new(0.0, 0.0)).is_some());
+        for pixel in [Point::new(f64::NAN, 0.0), Point::new(0.0, f64::NAN), Point::new(f64::INFINITY, 0.0)] {
+            assert_eq!(s.trace_ignore_sample(id, pixel), None, "{pixel:?}");
+        }
     }
 
     #[test]
