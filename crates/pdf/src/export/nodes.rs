@@ -532,7 +532,7 @@ impl Exporter<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
-                self.warn_mesh_ink_loss(n);
+                self.warn_mesh_ink_loss(n, force);
                 let g = expanded.unwrap_or_else(|| vectorcraft_effects::expand_live_deep(Some(self.doc), n));
                 // The pieces draw the image as it is shown, under its color mask's key.
                 let piece = match (&n.kind, &alpha) {
@@ -556,10 +556,27 @@ impl Exporter<'_> {
         }
     }
 
-    /// Inspect meshes before deep expansion removes their point links, including nested art.
-    fn warn_mesh_ink_loss(&mut self, n: &Node) {
-        for child in n.children().into_iter().flatten() {
-            self.warn_mesh_ink_loss(child);
+    /// Inspect meshes in exported subtrees before deep expansion removes their point links.
+    /// Forced export includes a hidden root. Blend steps use their interpolated visibility.
+    fn warn_mesh_ink_loss(&mut self, n: &Node, force: bool) {
+        if !force && !n.visible {
+            return;
+        }
+        if let NodeKind::Layer { template, printable, .. } = n.kind
+            && (template || !(printable || self.non_printing))
+        {
+            return;
+        }
+        if let NodeKind::Blend { children, spec } = &n.kind {
+            // Interpolation can make hidden keys and their members visible. Inspect those
+            // steps while they still hold meshes, before deep expansion tessellates them.
+            for child in vectorcraft_doc::blend::blend_expand(children, spec) {
+                self.warn_mesh_ink_loss(&child, false);
+            }
+        } else {
+            for child in n.children().into_iter().flatten() {
+                self.warn_mesh_ink_loss(child, false);
+            }
         }
         if let NodeKind::Mesh(m) = &n.kind
             && m.is_valid()

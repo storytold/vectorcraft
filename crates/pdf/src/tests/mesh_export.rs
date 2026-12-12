@@ -316,17 +316,87 @@ fn mesh_ink_shadings_reject_too_many_colorants() {
     }
 }
 
-/// Deep expansion must report ink loss before an envelope flattens its nested meshes.
+/// Deep expansion reports ink loss only for nested art the export includes.
+#[test]
+fn blend_mesh_expansion_warns_for_visible_steps_of_hidden_keys() {
+    use std::sync::Arc;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    for (other, loses) in [
+        (Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), true),
+        (Paint::solid(Color::WHITE), false),
+        (Paint::Solid { color: Color::cmyk(0.0, 0.1, 0.4, 0.05), swatch: Some("Gold".into()), tint: 0.5 }, false),
+    ] {
+        for (key_visible, grouped, root_visible, paired) in [false, true]
+            .into_iter()
+            .flat_map(|v| [false, true].map(move |g| (v, g)))
+            .flat_map(|(v, g)| [false, true].map(move |r| (v, g, r)))
+            .flat_map(|(v, g, r)| [false, true].map(move |p| (v, g, r, p)))
+        {
+            let mut d = doc(|_, _| other.color().unwrap(), 1.0);
+            let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+            d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+            let id = d.node(d.layers[0].id).unwrap().children().unwrap()[0].id;
+            let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+            for p in &mut m.points {
+                p.set_paint(&other);
+            }
+            m.points[0].set_paint(&Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 });
+            let mut key = d.node(id).unwrap().clone();
+            key.id = d.alloc_id();
+            key.visible = key_visible;
+            // Group interpolation also makes its interpolated children visible.
+            if grouped {
+                key = Node::group(d.alloc_id(), vec![Arc::new(key)]);
+                key.visible = key_visible;
+            }
+            let mut last = key.clone();
+            last.id = d.alloc_id();
+            let mut keys = vec![Arc::new(key)];
+            if paired {
+                keys.push(Arc::new(last));
+            }
+            let blend = d.node_mut(id).unwrap();
+            blend.visible = root_visible;
+            blend.kind = NodeKind::Blend { children: keys, spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() }) };
+            let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+            let draws = root_visible && (key_visible || paired);
+            assert_eq!(
+                report.warnings.iter().any(|w| w.contains("exported without the spot ink there")),
+                loses && draws,
+                "keys visible {key_visible}, grouped {grouped}, root visible {root_visible}, paired {paired}: {:?}",
+                report.warnings
+            );
+            assert_eq!(kinds(&import(&report.bytes).unwrap()).1 > 0, draws, "exported paths match blend visibility");
+        }
+    }
+}
+
 #[test]
 fn nested_mesh_expansion_warns_only_when_it_loses_ink() {
     use craft_geom::Affine;
     use std::sync::Arc;
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
-    for other in [
+    for (other, (mesh_visible, group_visible, layer, include_non_printing, draws), (root_visible, symbol)) in [
         Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)),
         Paint::solid(Color::WHITE),
         Paint::Solid { color: Color::cmyk(0.0, 0.1, 0.4, 0.05), swatch: Some("Gold".into()), tint: 0.5 },
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|paint| {
+        [
+            (true, true, None, false, true),
+            (false, true, None, false, false),
+            (true, false, None, false, false),
+            (true, true, Some((false, true)), false, true),
+            (true, true, Some((false, false)), false, false),
+            (true, true, Some((false, false)), true, true),
+            (true, true, Some((true, true)), true, false),
+        ]
+        .map(|case| (paint.clone(), case))
+    })
+    .flat_map(|(paint, case)| [(true, false), (false, false), (true, true), (false, true)].map(|root| (paint.clone(), case, root)))
+    {
         let mut d = doc(|_, _| other.color().unwrap(), 1.0);
         let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
         d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
@@ -338,8 +408,21 @@ fn nested_mesh_expansion_warns_only_when_it_loses_ink() {
         m.points[0].set_paint(&Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 });
         let mut mesh = d.node(id).unwrap().clone();
         mesh.id = d.alloc_id();
+        mesh.visible = mesh_visible;
         let group_id = d.alloc_id();
-        let group = Node::group(group_id, vec![Arc::new(mesh)]);
+        let mut group = match layer {
+            Some((template, printable)) => {
+                let mut layer = Node::layer(group_id, "Nested", vectorcraft_doc::LayerColor::Preset(1));
+                if let NodeKind::Layer { children, template: t, printable: p, .. } = &mut layer.kind {
+                    *t = template;
+                    *p = printable;
+                    children.push(Arc::new(mesh));
+                }
+                layer
+            }
+            None => Node::group(group_id, vec![Arc::new(mesh)]),
+        };
+        group.visible = group_visible;
         d.node_mut(id).unwrap().kind = NodeKind::Envelope {
             content: vec![Arc::new(group)],
             kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
@@ -348,9 +431,24 @@ fn nested_mesh_expansion_warns_only_when_it_loses_ink() {
             options: EnvelopeOptions::default(),
             frame: Box::new(Affine::IDENTITY),
         };
-        let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        d.node_mut(id).unwrap().visible = root_visible;
+        if symbol {
+            let art = d.node(id).unwrap().clone();
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Envelope".into(), art: Arc::new(art) });
+            let instance = d.node_mut(id).unwrap();
+            instance.visible = true;
+            instance.kind = NodeKind::SymbolInstance { symbol: "Envelope".into(), xf: Affine::IDENTITY };
+        }
+        let mut options = PdfOptions::uncompressed();
+        options.settings.include_non_printing = include_non_printing;
+        let report = export_with_report(&d, &options).unwrap();
         let loses = matches!(other, Paint::Solid { color: Color::Cmyk { c, .. }, swatch: None, .. } if c > 0.0);
-        assert_eq!(report.warnings.iter().any(|w| w.contains("exported without the spot ink there")), loses, "{:?}", report.warnings);
-        assert!(!report.bytes.is_empty());
+        assert_eq!(
+            report.warnings.iter().any(|w| w.contains("exported without the spot ink there")),
+            loses && draws && (root_visible || symbol),
+            "root visible {root_visible}, symbol {symbol}, mesh visible {mesh_visible}, group visible {group_visible}, layer {layer:?}, include non-printing {include_non_printing}: {:?}",
+            report.warnings
+        );
+        assert_eq!(kinds(&import(&report.bytes).unwrap()).1 > 0, draws && (root_visible || symbol), "exported paths match visibility");
     }
 }
