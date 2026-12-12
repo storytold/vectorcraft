@@ -1131,3 +1131,96 @@ fn flattened_near_duplicate_endpoint_uses_the_emitted_span_color() {
         assert!((ramp.at(t)[0] - want).abs() <= 1.0 / 255.0, "at {t}: {:?}, expected {want}", ramp.at(t));
     }
 }
+
+#[test]
+fn flattened_spread_gradients_rasterize_when_writer_runs_are_capped() {
+    let _settings = settings_lock();
+    for kind in ["linear", "radial"] {
+        for spread in ["repeat", "reflect", "pad"] {
+            for repeats in [1, 100] {
+                let mut s = session();
+                let g = rect(&mut s, 10.0, 10.0, 300.0, 30.0, "#000000");
+                run(
+                    &mut s,
+                    "paint.setFill",
+                    json!({"ids": [g], "gradient": {
+                        "kind": kind, "spread": spread, "repeats": repeats, "start": [10, 25], "end": [110, 25],
+                        "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]
+                    }}),
+                );
+                run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+                let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+                let capped = spread != "pad" && repeats == 100;
+                assert_eq!(rasterized > 0, capped, "{kind} {spread} {repeats}");
+                assert_eq!(region_gradients(&s, ids[0]).is_empty(), capped);
+            }
+        }
+    }
+    // Runs can fit while their combined stops exceed the writer's separate stop budget.
+    for count in [2, 100] {
+        let mut s = session();
+        let g = rect(&mut s, 0.0, 10.0, 200.0, 30.0, "#000000");
+        let stops: Vec<_> = (0..count)
+            .map(|i| {
+                json!({"offset": i as f64 / (count - 1) as f64,
+            "color": if i % 2 == 0 { "#ff0000" } else { "#0000ff" }})
+            })
+            .collect();
+        run(
+            &mut s,
+            "paint.setFill",
+            json!({"ids": [g], "gradient": {"kind": "linear", "spread": "repeat", "repeats": 100,
+            "start": [0, 25], "end": [100, 25], "stops": stops}}),
+        );
+        run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+        let (_, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+        assert_eq!(rasterized > 0, count > 2, "{count} stops in each of 200 runs");
+    }
+}
+
+#[test]
+fn flattened_gradients_keep_overprint_only_for_unchanged_source_samples() {
+    let _settings = settings_lock();
+    for mode in ["rgb", "cmyk"] {
+        for constant in [false, true] {
+            for (preserve, alpha, opacity, backdrop) in
+                [(true, false, 100, false), (false, false, 100, false), (true, false, 50, false), (true, true, 50, false), (true, true, 50, true)]
+            {
+                let mut s = session();
+                run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": mode}));
+                let mut inputs = vec![];
+                if backdrop {
+                    inputs.push(rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#00ff00"));
+                }
+                let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+                run(
+                    &mut s,
+                    "paint.setFill",
+                    json!({"ids": [g], "gradient": {"kind": "linear", "stops": [
+            {"offset": 0, "color": "#ff0000", "opacity": opacity}, {"offset": 1, "color": if constant {"#ff0000"} else {"#0000ff"}, "opacity": opacity}]}}),
+                );
+                run(&mut s, "object.setOverprint", json!({"ids": [g], "fill": true}));
+                // This disjoint child makes the group require flattening without altering the gradient.
+                let trigger = rect(&mut s, 10.0, 150.0, 20.0, 20.0, "#000000");
+                run(&mut s, "transparency.set", json!({"ids": [trigger], "opacity": 50}));
+                inputs.extend([g, trigger]);
+                let group = run(&mut s, "object.group", json!({"ids": inputs}))["id"].as_u64().unwrap();
+                let (ids, _, rasterized) =
+                    flatten(&mut s, json!({"ids": [group], "preset": "high", "preserveOverprints": preserve, "preserveAlpha": alpha}));
+                assert_eq!(rasterized, 0);
+                let kept: Vec<_> = regions(&s, ids[0])
+                    .into_iter()
+                    .filter_map(|r| match &r.appearance.items[0] {
+                        AppearanceItem::Fill(f) if outline(&r).winding(Point::new(100.0, 60.0)) != 0 => Some(f.overprint),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!kept.is_empty());
+                assert!(
+                    kept.iter().all(|v| *v == (preserve && (opacity == 100 || alpha) && !backdrop)),
+                    "{preserve} {alpha} {opacity} {backdrop}: {kept:?}"
+                );
+            }
+        }
+    }
+}

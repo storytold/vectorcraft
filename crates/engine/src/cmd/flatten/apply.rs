@@ -489,18 +489,17 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
     let mut vector: Vec<(usize, RegionFill)> = vec![];
     let mut complex: Vec<usize> = vec![];
     let mut gradients_only = !all;
-    // Per region, whether a gradient or mesh shows in it.
-    let mut meets_gradient = vec![false; regions.len()];
     for (k, r) in regions.iter().enumerate() {
         // Art outside the clipping path of its clip group draws nothing there.
         let shown = |i: &&usize| b.kinds[**i] == Kind::Vector || !(clips_count() && b.hidden(**i, &r.sources));
         let unflat: Vec<usize> = r.sources.iter().filter(shown).copied().filter(|&i| b.kinds[i] != Kind::Vector).collect();
-        meets_gradient[k] = unflat.iter().any(|&i| b.gradient_art[i]);
         let fill = match unflat.as_slice() {
             _ if all => Filled::Complex,
             [] => region_fill(&elems, &r.sources, o, cmyk),
             // The one gradient there composites with constant art: its colors make a gradient.
-            [i] if smooth_region(&elems, &r.sources) => b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(&elems, &r.sources, g, o, cmyk)),
+            [i] if smooth_region(&elems, &r.sources) => {
+                b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(&elems, &r.sources, &r.path, g, o, cmyk))
+            }
             _ => Filled::Complex,
         };
         match fill {
@@ -534,20 +533,25 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
         }
     }
     let raster_rect = if all { plain.iter().filter_map(|n| reach(n)).reduce(|a, b| a.union(b)) } else { bounds(&complex) };
+    let paths: Vec<Vec<PathData>> = (0..b.shapes.len()).map(|i| b.gradients(i)).collect();
     let gradients = if all {
-        b.gradient_art
+        paths.into_iter().flatten().filter(|p| po::area(p, FillRule::NonZero) > 1e-6).collect()
+    } else {
+        complex
             .iter()
-            .enumerate()
-            .filter_map(|(i, g)| {
-                if !g {
-                    return None;
-                }
-                let path = if clips_count() { b.clipped_path(i) } else { b.shapes[i].path.clone() };
-                (po::area(&path, FillRule::NonZero) > 1e-6).then_some(path)
+            .flat_map(|&k| {
+                let region = &regions[k];
+                region
+                    .sources
+                    .iter()
+                    .flat_map(|&i| &paths[i])
+                    .filter_map(|p| {
+                        let hit = po::boolean(p, FillRule::NonZero, &region.path, FillRule::NonZero, po::BoolOp::Intersect);
+                        (po::area(&hit, FillRule::NonZero) > 1e-6).then_some(hit)
+                    })
+                    .collect::<Vec<_>>()
             })
             .collect()
-    } else {
-        complex.iter().filter(|&&k| meets_gradient[k]).map(|&k| regions[k].path.clone()).collect()
     };
     let area = raster_rect.map(|rect| {
         let clip = o.clip_complex_regions.then(|| PathData::new(complex.iter().flat_map(|&k| regions[k].path.subpaths.iter().cloned()).collect()));
@@ -672,7 +676,7 @@ fn region_fill(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: bool
     original_or_process(c.top, color, px, k, o)
 }
 
-/// Retain an unchanged solid ink; sampled gradient paints cannot supply a constant region.
+/// Retain an unchanged solid ink; the gradient caller handles its own overprint.
 fn original_or_process(top: Option<&Fill>, color: Color, px: Px, k: Option<f32>, o: &FlattenOptions) -> Filled {
     let rgb = [px[0], px[1], px[2]];
     // A paint showing as it is keeps its colour (spot, process, swatch) and overprint.
@@ -702,7 +706,7 @@ type RampColor = [f32; 5];
 /// flat color: `g`'s geometry with stops of the colors the art composites at each place along
 /// it (CMYK in a `cmyk` document), where the colors between those stops stay within
 /// [`RAMP_TOLERANCE`] of the art's with at most [`RAMP_STOPS`] stops. Rasterized where they don't.
-fn ramp_fill(elems: &[Elem], sources: &[usize], placed: &PlacedRamp, o: &FlattenOptions, cmyk: bool) -> Filled {
+fn ramp_fill(elems: &[Elem], sources: &[usize], path: &PathData, placed: &PlacedRamp, o: &FlattenOptions, cmyk: bool) -> Filled {
     use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
     let g = &placed.paint;
     let Some(places) = &placed.places else { return Filled::Complex };
@@ -710,12 +714,16 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], placed: &PlacedRamp, o: &Flatten
     let mut painted = false;
     let mut first_sample = None;
     let mut constant = true;
+    let mut overprint = o.preserve_overprints;
     let mut at = |t: f32| -> RampColor {
         let mut c = Composer::new(sources);
         c.along = Some(t);
         let got = region_color(&mut c, elems, o, cmyk);
         failed |= c.unsampled;
         painted |= got.painted;
+        // Keep overprint only while every sampled color and alpha still equals the top
+        // source gradient. Composed colors already include the paint underneath them.
+        overprint &= c.top.is_some_and(|f| f.overprint && f.unchanged_at(t, &got.px, got.k));
         let [a, b, c, d] = match got.color {
             Color::Cmyk { c, m, y, k } => [c, m, y, k],
             other => {
@@ -766,12 +774,24 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], placed: &PlacedRamp, o: &Flatten
         let mut c = Composer::new(sources);
         c.along = Some(0.0);
         let got = region_color(&mut c, elems, o, cmyk);
-        return original_or_process(c.top, color(first), got.px, got.k, o);
+        return match original_or_process(c.top, color(first), got.px, got.k, o) {
+            Filled::Paint(f) => Filled::Paint(RegionFill { overprint: f.overprint || overprint, ..f }),
+            other => other,
+        };
     }
     let stops = stops.into_iter().map(|(t, c)| GradientStop { opacity: c[4], ..GradientStop::new(t, color(c)) }).collect();
     let gradient = Gradient { stops, spread: g.gradient.spread, repeats: g.gradient.repeats, ..Gradient::new(g.gradient.kind, vec![]) };
     let paint = GradientPaint { gradient, geom: g.geom, angle: g.angle, swatch: None, freeform: None };
-    Filled::Paint(RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint: false })
+    // Writers unroll spread gradients over the region bounds. Refuse both truncated runs and
+    // stop-budget reduction: either would change a fit already accepted at our tolerance.
+    if paint.gradient.is_spread() {
+        let Some(bounds) = path.bounds() else { return Filled::Complex };
+        let Some(padded) = paint.gradient.padded_over(&paint.resolve(bounds), bounds) else { return Filled::Complex };
+        if padded.capped || padded.gradient.stops.len() < paint.gradient.stops.len() * padded.runs {
+            return Filled::Complex;
+        }
+    }
+    Filled::Paint(RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint })
 }
 
 /// Fit the span using the endpoint retained in the output, retrying the source jump if needed.
@@ -1779,12 +1799,35 @@ mod ramp_tests {
     use super::*;
 
     #[test]
+    fn spread_ramps_reject_unrepresentable_placements_and_empty_output_paths() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientPaint, GradientSpread};
+        for (invalid, empty) in [(false, false), (true, false), (false, true)] {
+            let path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 20.0));
+            let mut paint = GradientPaint::new(Gradient { spread: GradientSpread::Repeat, ..Gradient::default() });
+            paint.geom = Some(GradientGeom {
+                start: craft_geom::Point::new(if invalid { f64::NAN } else { 0.0 }, 0.0),
+                end: craft_geom::Point::new(100.0, 0.0),
+                aspect: 1.0,
+                focal: None,
+            });
+            let appearance = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(1), path.clone(), appearance);
+            n.opacity = 0.5;
+            let mut builder = Builder::default();
+            let elem = builder.elem(&n).unwrap();
+            let output = if empty { PathData::default() } else { path };
+            let filled = ramp_fill(&[elem], &[0], &output, builder.ramps[0].as_deref().unwrap(), &FlattenOptions::default(), false);
+            assert_eq!(matches!(filled, Filled::Complex), invalid || empty);
+        }
+    }
+
+    #[test]
     fn ramp_fit_rejects_invalid_boundaries_and_omits_unpainted_regions() {
         let mut placed = PlacedRamp { paint: vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default()), places: None };
         let options = FlattenOptions::default();
-        assert!(matches!(ramp_fill(&[], &[], &placed, &options, false), Filled::Complex));
+        assert!(matches!(ramp_fill(&[], &[], &PathData::default(), &placed, &options, false), Filled::Complex));
         placed.places = Some(vec![0.0, 1.0]);
-        assert!(matches!(ramp_fill(&[], &[], &placed, &options, false), Filled::Nothing));
+        assert!(matches!(ramp_fill(&[], &[], &PathData::default(), &placed, &options, false), Filled::Nothing));
     }
 
     #[test]

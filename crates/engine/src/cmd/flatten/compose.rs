@@ -44,6 +44,19 @@ pub(super) struct Fill {
     ramp: Option<Box<[Ramp; 2]>>,
 }
 
+impl Fill {
+    /// Whether the composed sample still has this gradient's color and alpha, including inks.
+    pub(super) fn unchanged_at(&self, t: f32, px: &Px, k: Option<f32>) -> bool {
+        let Some(ramps) = &self.ramp else { return false };
+        let source = ramps[0].at(t);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        self.blend == BlendMode::Normal
+            && near(self.opacity, 1.0)
+            && source.iter().zip(px).all(|(a, b)| near(*a, *b))
+            && k.is_none_or(|k| near(ramps[1].at(t)[0], k))
+    }
+}
+
 /// What color `c` composites as ([`Fill::planes`]), in a CMYK document when `cmyk`.
 fn planes_of(c: &Color, cmyk: bool) -> [[f32; 3]; 2] {
     if cmyk {
@@ -60,12 +73,44 @@ fn smooth(b: BlendMode) -> bool {
     matches!(b, BlendMode::Normal | BlendMode::Multiply | BlendMode::Screen | BlendMode::Exclusion)
 }
 
-/// Whether a gradient or mesh paints in `n` or in the art it holds.
-fn paints_gradient(n: &Node) -> bool {
-    n.visible
-        && (matches!(n.kind, NodeKind::Mesh(_))
-            || n.appearance.items.iter().any(|i| i.visible() && matches!(i.paint(), Paint::Gradient(_)))
-            || n.children().is_some_and(|children| children.iter().any(|c| paints_gradient(c))))
+/// Paths where gradient art contributes, retaining clips before growing each path by its
+/// enclosing effects. A distant solid sibling must not enlarge these warning extents.
+fn gradient_paths(n: &Node) -> Vec<PathData> {
+    if !n.visible || n.opacity <= 0.0 || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+        return vec![];
+    }
+    let own = matches!(n.kind, NodeKind::Mesh(_))
+        || n.appearance.items.iter().any(|i| i.visible() && i.opacity() > 0.0 && matches!(i.paint(), Paint::Gradient(_)));
+    if own {
+        return reach(n).map(|b| vec![shapes::rectangle(b)]).unwrap_or_default();
+    }
+    let Some(children) = n.children() else { return vec![] };
+    let mut paths: Vec<PathData> = children.iter().skip(usize::from(n.clips())).flat_map(|c| gradient_paths(c)).collect();
+    if n.clips() {
+        let Some(first) = children.first() else { return vec![] };
+        let Some((clip, rule)) = effects::clip_outline(first) else { return vec![] };
+        let paint = first.clip_paint();
+        // The clipping path's fill paints behind the children inside the clip. Its stroke
+        // paints over them outside the clip too; an enclosing clip still constrains both.
+        if let Some(fill) = paint.fill {
+            paths.extend(gradient_paths(&fill));
+        }
+        let clip = PathData::from_bezpath(&clip);
+        for path in &mut paths {
+            *path = po::boolean(path, FillRule::NonZero, &clip, rule, po::BoolOp::Intersect);
+        }
+        if let Some(stroke) = paint.stroke {
+            paths.extend(gradient_paths(&stroke));
+        }
+    }
+    if let Some(bounds) = n.visual_bounds() {
+        let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
+        let outset = rows.map(|i| effects::outset(i.effects(), bounds)).fold(effects::outset(&n.appearance.effects, bounds), f64::max);
+        if outset > 0.0 {
+            paths = paths.into_iter().filter_map(|p| p.bounds().map(|b| shapes::rectangle(b.inflate(outset, outset)))).collect();
+        }
+    }
+    paths
 }
 
 /// Whether a region can draw `g` as a gradient of its composited colors: a linear or radial
@@ -146,6 +191,8 @@ pub(super) struct Builder {
     pub(super) ramps: Vec<Option<Arc<PlacedRamp>>>,
     /// Per shape, whether a gradient or mesh paints in it, in art drawn as pixels too.
     pub(super) gradient_art: Vec<bool>,
+    /// Gradient extents within a shape standing for a whole masked or effect-bearing object.
+    pub(super) gradient_paths: Vec<Option<Vec<PathData>>>,
     /// Per shape, the clipping path of the innermost clip group it is in (a clipping path's own
     /// entry is the clip group around its group).
     pub(super) clip_of: Vec<Option<usize>>,
@@ -171,6 +218,7 @@ impl Builder {
         self.kinds.push(kind);
         self.ramps.push(ramp);
         self.gradient_art.push(kind.is_gradient());
+        self.gradient_paths.push(None);
         self.clip_of.push(self.clip);
         Some(self.shapes.len() - 1)
     }
@@ -191,9 +239,11 @@ impl Builder {
 
     /// A shape intersected with every enclosing clipping path.
     pub(super) fn clipped_path(&self, shape: usize) -> PathData {
+        self.clip_path(shape, self.shapes[shape].path.clone(), self.shapes[shape].rule)
+    }
+
+    fn clip_path(&self, shape: usize, mut path: PathData, mut rule: FillRule) -> PathData {
         let mut clip = self.clip_of[shape];
-        let mut path = self.shapes[shape].path.clone();
-        let mut rule = self.shapes[shape].rule;
         while let Some(c) = clip {
             let mask = &self.shapes[c];
             path = po::boolean(&path, rule, &mask.path, mask.rule, po::BoolOp::Intersect);
@@ -203,13 +253,26 @@ impl Builder {
         if rule == FillRule::NonZero { path } else { po::boolean(&path, rule, &path, rule, po::BoolOp::Union) }
     }
 
+    /// Warning extents clipped by every surrounding clipping path.
+    pub(super) fn gradients(&self, shape: usize) -> Vec<PathData> {
+        if !self.gradient_art[shape] {
+            return vec![];
+        }
+        match &self.gradient_paths[shape] {
+            Some(paths) => paths.iter().map(|p| self.clip_path(shape, p.clone(), FillRule::NonZero)).collect(),
+            None => vec![self.clipped_path(shape)],
+        }
+    }
+
     pub(super) fn elem(&mut self, n: &Node) -> Option<Elem> {
         if !n.visible {
             return None;
         }
         let body = if masked(n) || has_effects(n) {
             let shape = self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, Kind::Other)?;
-            self.gradient_art[shape] = paints_gradient(n);
+            let paths = gradient_paths(n);
+            self.gradient_art[shape] = !paths.is_empty();
+            self.gradient_paths[shape] = Some(paths);
             Body::Complex
         } else {
             match &n.kind {

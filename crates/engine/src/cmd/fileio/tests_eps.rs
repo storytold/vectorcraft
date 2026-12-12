@@ -675,3 +675,118 @@ fn hard_endpoint_gradients_keep_their_printed_padding() {
         printed_difference(&s, &bytes, craft_geom::Rect::new(30.0, 30.0, 310.0, 170.0), |x, _| (x - 100.0).abs() < 2.0 || (x - 240.0).abs() < 2.0);
     assert!(off <= 3, "error {off} at {at:?}");
 }
+
+#[test]
+fn gradient_warnings_in_effect_groups_follow_gradient_extents() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for format in ["eps", "pdf"] {
+        for whole in [false, true] {
+            for (distance, clipped) in [(80.0, false), (2.0, false), (80.0, true)] {
+                let mut s = session(200.0, 100.0, 2);
+                let solid = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+                let g = s.execute("shape.rectangle", &json!({"x": 200.0 + distance, "y": 20, "width": 30, "height": 30})).unwrap()["id"].clone();
+                s.execute(
+                    "paint.setFill",
+                    &json!({"ids": [g], "gradient": {"kind": "linear", "stops": [
+                    {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
+                )
+                .unwrap();
+                let group = if clipped {
+                    let clip = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+                    s.execute("object.clippingMask.make", &json!({"ids": [solid, g, clip]})).unwrap()["id"].clone()
+                } else {
+                    s.execute("object.group", &json!({"ids": [solid, g]})).unwrap()["id"].clone()
+                };
+                s.execute("effect.apply", &json!({"ids": [group], "effect": "stylize.dropShadow"})).unwrap();
+                let mut options = json!({"artboards": [0], "thumbnails": false,
+                    "flattener": {"balance": if whole {0} else {100}, "clipComplexRegions": !whole}});
+                if format == "eps" {
+                    options["previewFormat"] = json!("none");
+                } else {
+                    options["compatibility"] = json!("1.3");
+                    options["preserveEditing"] = json!(false);
+                }
+                let cmd = if format == "eps" { "document.exportEps" } else { "document.exportPdf" };
+                let first = s.execute(cmd, &options).unwrap();
+                assert_eq!(
+                    warnings(&first).iter().any(|w| w.contains("gradients or meshes")),
+                    distance < 10.0 && !clipped,
+                    "{format}, whole {whole}, distance {distance}, clipped {clipped}: {:?}",
+                    warnings(&first)
+                );
+                options["artboards"] = json!([0, 1]);
+                let both = s.execute(cmd, &options).unwrap();
+                assert_eq!(warnings(&both).iter().any(|w| w.contains("gradients or meshes")), !clipped);
+            }
+        }
+    }
+}
+
+/// A clipping path paints its fill inside the clip and its stroke outside it too. Both
+/// contribute to raster warnings, but an enclosing clipping path can hide either one.
+#[test]
+fn painted_clipping_gradients_give_raster_warnings() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for format in ["eps", "pdf"] {
+        for whole in [false, true] {
+            for masked in [false, true] {
+                for (stroke, both, hidden) in [
+                    (false, false, false),
+                    (true, false, false),
+                    (false, true, false),
+                    (true, true, false),
+                    (false, false, true),
+                    (true, false, true),
+                    (false, true, true),
+                    (true, true, true),
+                ] {
+                    let mut s = session(200.0, 100.0, 1);
+                    let solid = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+                    // Only the stroke reaches the page when the clip starts beyond its edge.
+                    let clip =
+                        s.execute("shape.rectangle", &json!({"x": if stroke {202} else {40}, "y": 20, "width": 30, "height": 30})).unwrap()["id"]
+                            .clone();
+                    let group = s.execute("object.clippingMask.make", &json!({"ids": [solid, clip]})).unwrap()["id"].clone();
+                    if both {
+                        s.execute(if stroke { "paint.setFill" } else { "paint.setStroke" }, &json!({"ids": [clip], "color": "#ffffff"})).unwrap();
+                    }
+                    let paint = json!({"ids": [clip], "gradient": {"kind": "linear", "stops": [
+                        {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}});
+                    s.execute(if stroke { "paint.setStroke" } else { "paint.setFill" }, &paint).unwrap();
+                    if stroke || both {
+                        s.execute("stroke.set", &json!({"ids": [clip], "weight": 20})).unwrap();
+                    }
+                    let group = if hidden {
+                        let outer = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 35, "height": 80})).unwrap()["id"].clone();
+                        s.execute("object.clippingMask.make", &json!({"ids": [group, outer]})).unwrap()["id"].clone()
+                    } else {
+                        group
+                    };
+                    if masked {
+                        s.execute("paint.setFill", &json!({"color": "#ffffff", "defaultsOnly": true})).unwrap();
+                        s.execute("paint.setStroke", &json!({"none": true, "defaultsOnly": true})).unwrap();
+                        let mask = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 260, "height": 100})).unwrap()["id"].clone();
+                        s.execute("transparency.makeOpacityMask", &json!({"ids": [group, mask]})).unwrap();
+                    } else {
+                        s.execute("effect.apply", &json!({"ids": [group], "effect": "stylize.dropShadow"})).unwrap();
+                    }
+                    let mut options = json!({"artboards": [0], "thumbnails": false,
+                        "flattener": {"balance": if whole {0} else {100}, "clipComplexRegions": !whole}});
+                    if format == "eps" {
+                        options["previewFormat"] = json!("none");
+                    } else {
+                        options["compatibility"] = json!("1.3");
+                        options["preserveEditing"] = json!(false);
+                    }
+                    let result = s.execute(if format == "eps" { "document.exportEps" } else { "document.exportPdf" }, &options).unwrap();
+                    assert_eq!(
+                        warnings(&result).iter().any(|w| w.contains("gradients or meshes")),
+                        !hidden,
+                        "{format}, whole {whole}, masked {masked}, stroke {stroke}, both {both}, hidden {hidden}: {:?}",
+                        warnings(&result)
+                    );
+                }
+            }
+        }
+    }
+}
