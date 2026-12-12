@@ -151,7 +151,7 @@ pub struct Prefs {
     pub move_locked_with_artboard: bool,
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
     /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
-    /// segment dragged with Direct Selection or the Anchor Point tool). On, both handles keep their
+    /// segment dragged with Direct Selection, the Anchor Point tool or the Pen with Alt). On, both handles keep their
     /// directions and only change length; a handle pushed through its anchor makes that anchor a
     /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
     pub reshape_keeps_handle_angles: bool,

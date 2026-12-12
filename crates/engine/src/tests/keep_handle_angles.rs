@@ -6,7 +6,7 @@ use craft_geom::kurbo::ParamCurveNearest;
 use craft_geom::{ParamCurve, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
-use vectorcraft_tools::{PointerEvent, PointerKind};
+use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use super::history;
 use crate::*;
@@ -217,4 +217,38 @@ fn a_blend_spine_reshape_journals_keep_angles_and_perpendicular_wins() {
     let chord = b.p - a.p;
     let upright = |h: Vec2| h.hypot() > 1e-6 && h.dot(chord).abs() < 1e-9 * h.hypot() * chord.hypot();
     assert!(upright(a.h_out - a.p) && upright(b.h_in - b.p), "Shift stands both handles upright: {a:?} {b:?}");
+}
+
+/// Pen borrows Anchor Point for an Alt-drag. Both use the preference, while Shift wins over it.
+#[test]
+fn pen_alt_and_anchor_point_reshapes_follow_the_preference_unless_shift_is_held() {
+    for tool in ["pen", "anchorPoint"] {
+        for on in [false, true] {
+            for shift in [false, true] {
+                let mut s = session();
+                keep_angles(&mut s, on);
+                let id = curve(&mut s);
+                let from = subpath(&s, id).segment(0).eval(0.4);
+                let to = from + Vec2::new(10.0, -15.0);
+                let original = subpath(&s, id);
+                let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+                let mods = Mods { alt: tool == "pen", shift, ..Mods::default() };
+                s.select_tool(tool, v).unwrap();
+                let before = history(&s).0;
+                for (kind, at) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+                    s.pointer(&PointerEvent::new(kind, at.x, at.y).with_mods(mods), v).unwrap();
+                }
+                let bent = subpath(&s, id);
+                assert_ne!(bent, original, "{tool}, preference {on}, Shift {shift}: reshaped the segment");
+                assert_eq!(keeps_directions(&bent), on && !shift, "{tool}, preference {on}, Shift {shift}");
+                if shift {
+                    let (a, b) = (bent.anchors[0], bent.anchors[1]);
+                    assert!(a.h_out.x == a.p.x && b.h_in.x == b.p.x, "{tool}: Shift stands both handles upright");
+                }
+                assert_eq!(history(&s).0, before + 1, "one undo step");
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(subpath(&s, id), original, "Undo restores the segment");
+            }
+        }
+    }
 }
