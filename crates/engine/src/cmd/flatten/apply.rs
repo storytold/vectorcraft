@@ -1,12 +1,15 @@
 use std::collections::HashSet;
 
-use super::analysis::{Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach};
+use super::analysis::{
+    Scratch, carry, finite, flatten_groups, has_effects, instance_group, masked, outlined_text, overlapping, painted, reach,
+    symbols_show_transparency,
+};
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, Px, WHITE};
 use super::options::FlattenOptions;
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob, ImageObject, Inks,
-    Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, composite, effects, isolated_doc, leaves, outline_strokes,
-    planes_cmyk, po, separate, shape_node, shapes, unique_key,
+    Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob,
+    ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
+    outline_strokes, planes_cmyk, po, separate, shape_node, shapes, unique_key,
 };
 
 // ---------- plan ----------
@@ -20,6 +23,8 @@ pub(super) struct Plan {
     pub(super) work: Vec<Kept>,
     /// The objects with transparency of their own.
     pub(super) transparent: Vec<NodeId>,
+    /// The swatches of placed documents' files that the document has none of the name of.
+    swatches: Vec<Swatch>,
 }
 
 /// One group of overlapping objects with transparency and what replaces it.
@@ -109,18 +114,22 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
     // Geometry effects first: what is left on the art are raster effects.
     let baked = effects::bake_document(&tmp).unwrap_or(tmp);
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
-    let mut sc = Scratch { brushes: vectorcraft_brush::library(&baked), doc: baked.clone() };
+    let mut sc = Scratch::new(baked.clone(), o.clone());
     let plain: Vec<Node> = art.iter().map(|n| sc.plain(n)).collect();
+    sc.refresh_image_alpha();
+    let o = &sc.o;
     // Each object as its clip groups and clipping layers show it.
     let clipped: Vec<Node> = plain.iter().zip(roots).map(|(n, id)| clipped_by_ancestors(src, *id, n, None)).collect();
     let reaches: Vec<Option<Rect>> = plain.iter().zip(&clipped).map(|(n, c)| reach(n).zip(reach(c)).map(|(a, b)| a.intersect(b))).collect();
-    let see_through: Vec<bool> = plain.iter().map(|n| o.shows_transparency(&baked, n) || o.draws_see_through_image(n)).collect();
+    // Baking the art placed documents show can have added images.
+    let see_through: Vec<bool> = plain.iter().map(|n| o.shows_transparency(&sc.doc, n) || o.draws_see_through_image(n)).collect();
     let cmyk = src.color_mode == ColorMode::Cmyk;
     let mut out = Plan {
         flat: vec![],
         kept: vec![],
         work: vec![],
         transparent: roots.iter().zip(&see_through).filter(|(_, t)| **t).map(|(id, _)| *id).collect(),
+        swatches: sc.doc.swatches_iter().filter(|w| src.swatch(&w.name).is_none()).cloned().collect(),
     };
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
@@ -660,10 +669,12 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
         }
     } else if !o.preserve_alpha || !o.anti_alias {
         // The art's coverage: drawn opaque, so only its own edges (and soft effects) are partial.
+        let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
         let cover: Vec<Node> = art
             .iter()
             .map(|n| {
                 let mut c = n.clone();
+                expand_see_through(doc, &mut c);
                 opaque(&mut c);
                 c
             })
@@ -714,6 +725,44 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
 fn raster_scale(rect: Rect, ppi: f64) -> f64 {
     let scale = (ppi / 72.0).min((MAX_PIXELS / (rect.width() * rect.height()).max(1.0)).sqrt());
     scale.min((f64::from(vectorcraft_render::MAX_RASTER_SIDE) - 4.0) / rect.width().max(rect.height()).max(1.0))
+}
+
+/// The placed documents and symbol instances of `n`, art of `doc`, whose art shows transparency
+/// replaced by that art, for [`opaque`].
+fn expand_see_through(doc: &Document, n: &mut Node) {
+    if !n.visible {
+        return;
+    }
+    // Outline type before the coverage document restores the host's composite fonts. Each
+    // placement, including a nested one, supplies its own definitions while making its outlines.
+    let read = match &n.kind {
+        NodeKind::PlacedDocument(p) => vectorcraft_doc::placed_document::read_cached(p),
+        _ => None,
+    };
+    let _lent = read.as_ref().map(|e| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&e.doc.composite_fonts));
+    let group = match &n.kind {
+        NodeKind::Text(_) => {
+            if let Some(outline) = outlined_text(n) {
+                *n = outline;
+            }
+            return;
+        }
+        NodeKind::PlacedDocument(_) => Some(carry(n, vectorcraft_doc::live::expanded_group(n, None))),
+        NodeKind::SymbolInstance { .. } => instance_group(doc, n),
+        _ => {
+            for c in n.children_mut().into_iter().flatten() {
+                expand_see_through(doc, Arc::make_mut(c));
+            }
+            return;
+        }
+    };
+    let Some(mut g) = group else { return };
+    for c in g.children_mut().into_iter().flatten() {
+        expand_see_through(doc, Arc::make_mut(c));
+    }
+    if g.children().into_iter().flatten().any(|c| c.shows_transparency()) {
+        *n = g;
+    }
 }
 
 /// `n` at full opacity with Normal blending throughout (objects, fills and strokes).
@@ -772,6 +821,20 @@ fn has_layer_container_transparency(n: &Node) -> bool {
     !n.has_default_transparency() || n.children().into_iter().flatten().any(|c| c.is_layer() && has_layer_container_transparency(c))
 }
 
+/// Whether the art that the placed documents of `doc` show has transparency that `o` flattens.
+pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) -> bool {
+    if !doc.has_placed() {
+        return false;
+    }
+    let mut shown = doc.with_placed_art().into_owned();
+    shown.placed_as_groups();
+    let o = o.with_image_alpha(&shown);
+    let mut seen = BTreeSet::new();
+    shown.layers.iter().any(|l| o.shows_transparency(&shown, l) || o.draws_see_through_image(l))
+        || has_transparent_tile_images(&shown, &o)
+        || shown.layers.iter().any(|l| symbols_show_transparency(&shown, l, &o, &mut seen))
+}
+
 /// [`flatten_document`] for `doc` whose pattern tile images were expanded already
 /// ([`expand_transparent_tile_images`]).
 pub(crate) fn flatten_expanded(doc: &Document, o: &FlattenOptions) -> Result<Option<Document>> {
@@ -779,7 +842,8 @@ pub(crate) fn flatten_expanded(doc: &Document, o: &FlattenOptions) -> Result<Opt
     let needs_flatten = outlining
         || doc.layers.iter().any(|l| {
             (o.no_transparency.is_some() && has_layer_container_transparency(l)) || o.shows_transparency(doc, l) || o.draws_see_through_image(l)
-        });
+        })
+        || placed_art_shows_transparency(doc, o);
     if !needs_flatten {
         return Ok(None);
     }
@@ -912,6 +976,7 @@ pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan
     let one_pass = separate(d, &plan.flat.iter().flat_map(|f| f.roots.iter().copied()).collect::<Vec<_>>());
     // A sublayer that becomes flat art gives its ruler guides to the layer that held it.
     let guides = held_guides(d, plan.flat.iter().flat_map(|f| f.roots.iter().copied()));
+    lend_swatches(d, &plan);
     for f in plan.flat {
         // A group always has objects.
         let Some(top) = place_of(d, &f.roots) else { continue };
@@ -985,6 +1050,28 @@ pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan
     ids.sort_by_key(|id| d.index_path(*id));
     sel.set(ids.iter().copied());
     Ok((ids, vector, rasterized))
+}
+
+/// Adds to `d` the swatches of `plan` that its regions' colors link to, and those that these link
+/// to in turn.
+fn lend_swatches(d: &mut Document, plan: &Plan) {
+    if plan.swatches.is_empty() {
+        return;
+    }
+    let mut linked: BTreeSet<String> = BTreeSet::new();
+    let mut paints: Vec<Paint> = plan.flat.iter().flat_map(|f| &f.regions).map(|(_, f)| f.paint.clone()).collect();
+    while let Some(mut paint) = paints.pop() {
+        paint.map_links(&mut |_, link, _| {
+            if let Some(name) = link
+                && linked.insert(name.clone())
+                && let Some(w) = plan.swatches.iter().find(|w| w.name == *name)
+            {
+                paints.push(w.paint.clone());
+            }
+            false
+        });
+    }
+    d.swatches.extend(plan.swatches.iter().filter(|w| linked.contains(&w.name)).cloned());
 }
 
 /// The object of `roots` (in paint order) whose place their flattened group takes: the topmost one

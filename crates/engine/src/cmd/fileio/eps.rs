@@ -13,7 +13,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
 use vectorcraft_render::Rendered;
 
-use super::super::flatten::{FlattenOptions, expand_transparent_tile_images, flatten_expanded};
+use super::super::flatten::{FlattenOptions, expand_transparent_tile_images, flatten_expanded, placed_art_shows_transparency};
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
 
@@ -382,7 +382,7 @@ fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
-    let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l));
+    let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l)) || placed_art_shows_transparency(source, &set.flatten);
     let flat = flatten_expanded(source, &set.flatten)?;
     let drawn = flat.as_ref().unwrap_or(source);
     let mut enc = Encoded { warnings, joiner: Some("_"), ..Encoded::default() };

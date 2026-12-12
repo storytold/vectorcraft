@@ -711,7 +711,7 @@ fn add_resources(d: &mut Document, src: &Document, prefix: &str) {
     for (k, b) in &src.images {
         d.images.entry(format!("{prefix}{k}")).or_insert_with(|| b.clone());
     }
-    for w in &src.swatches {
+    for w in src.swatches_iter() {
         if d.swatch(&w.name).is_none() {
             d.swatches.push(w.clone());
         }

@@ -1,4 +1,6 @@
-use super::analysis::draws_image;
+use std::borrow::Cow;
+
+use super::analysis::{draws_image, see_through};
 use super::apply::{apply, plan};
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::target_roots;
@@ -162,6 +164,15 @@ impl FlattenOptions {
         }
         let solid = matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. }));
         !self.keeps_colorize || !solid || blob.is_some_and(|b| b.gray_source().is_none())
+    }
+
+    /// These options counting all see-through images in `d`, including images added while baking
+    /// placed art, with [`Self::no_transparency`]'s existing keys.
+    pub(super) fn with_image_alpha(&self, d: &Document) -> Cow<'_, Self> {
+        let Some(keys) = &self.no_transparency else { return Cow::Borrowed(self) };
+        let images = d.images.iter().filter(|(_, b)| see_through(b));
+        let keys = keys.iter().cloned().chain(images.map(|(k, _)| k.clone())).collect();
+        Cow::Owned(Self { no_transparency: Some(keys), ..self.clone() })
     }
 
     /// `n` shows an image whose see-through pixels count as transparency.

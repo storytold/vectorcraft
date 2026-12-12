@@ -8,7 +8,7 @@
 //! cut into atomic regions: the faces of the planar arrangement of every fill, outlined stroke and
 //! clipping path in them ([`po::regions`]). The same paints cover each whole region, so its colour
 //! is exact: those paints composited as the renderer composites them ([`Composer`], blend modes by
-//! [`composite`]), with white under the finished art (or nothing with Preserve Alpha); in CMYK documents their inks
+//! [`composite`]; a placed document's are those of the art it shows), with white under the finished art (or nothing with Preserve Alpha); in CMYK documents their inks
 //! composite, plane by plane ([`cmyk_planes`]), and the colour is CMYK. Each region becomes a path
 //! filled with that flat colour. Where gradients, patterns, images, opacity masks or raster
 //! effects reach there is no single colour: those regions are rendered into one image per group,
@@ -32,10 +32,10 @@ use craft_pathops as po;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::blend::{cmyk_planes, composite, planes_cmyk};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
 use vectorcraft_doc::cmyk::Inks;
-use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind, PlacedDocument};
 use vectorcraft_render::effects;
 
 use super::edit::roots_of;
@@ -52,7 +52,9 @@ mod presets;
 mod report;
 
 pub(crate) use analysis::{carry, outlined_text, see_through_images};
-pub(crate) use apply::{expand_transparent_tile_images, flatten_document, flatten_expanded, has_transparent_tile_images};
+pub(crate) use apply::{
+    expand_transparent_tile_images, flatten_document, flatten_expanded, has_transparent_tile_images, placed_art_shows_transparency,
+};
 #[cfg(test)]
 pub(crate) use apply::{with_clips_ignored, with_every_region};
 pub use commands::specs;
