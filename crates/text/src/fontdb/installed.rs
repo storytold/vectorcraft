@@ -4,7 +4,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::build::make_face;
 #[cfg(not(target_arch = "wasm32"))]
-use super::face::{FontBytes, file_stamp};
+use super::face::file_stamp;
 #[cfg(not(target_arch = "wasm32"))]
 use super::scan::enumerate_faces;
 use super::{Arc, FontDb, FontFace, Path, PathBuf};
@@ -88,7 +88,7 @@ impl FontDb {
             for data in files {
                 let data = Arc::new(data);
                 for (i, spec) in enumerate_faces(&data) {
-                    if let Some(mut f) = make_face(FontBytes::Owned(data.clone()), i, spec, Some(path.to_path_buf())) {
+                    if let Some(mut f) = make_face(craft::font_catalog::FaceData::from_owned(data.clone(), i), spec, Some(path.to_path_buf())) {
                         f.file_stamp = stamp;
                         faces.push(Arc::new(f));
                     }
