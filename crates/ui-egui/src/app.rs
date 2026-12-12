@@ -232,6 +232,8 @@ impl VectorcraftApp {
             context: 0,
             ui_ctx: None,
             #[cfg(not(target_arch = "wasm32"))]
+            home_previews: None,
+            #[cfg(not(target_arch = "wasm32"))]
             updates_rt: Default::default(),
             frame_rate: Default::default(),
             hover_doc: None,

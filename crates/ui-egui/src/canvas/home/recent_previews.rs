@@ -1,69 +1,127 @@
 //! Home shows the previews already embedded in recent native files.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use craft::host::queue::{JobQueue, Priority, QueueOptions};
+use craft::host::{Jobs, Wake, default_jobs};
 use craft::platform::watch::FileStamp;
 use craft::ui::primitives::textures::{LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::shell::{RecentFile, ThumbKey};
 
 /// The same on-disk limit as the file manager's thumbnail command.
 const MAX_FILE: u64 = 256 << 20;
-type Stamps = HashMap<PathBuf, Option<FileStamp>>;
+/// Check for replacements while Home is visible without probing on every paint.
+const REFRESH: Duration = Duration::from_secs(2);
 
-pub(super) struct RecentPreviews {
-    ctx: egui::Context,
+struct Entry {
+    stamp: Option<FileStamp>,
+    /// None while a probe is queued or running.
+    next_check: Option<Instant>,
+}
+
+pub(crate) struct RecentPreviews {
+    pub(super) ctx: Arc<egui::Context>,
     pub(super) thumbnails: Thumbnails<ThumbKey>,
+    probes: JobQueue<PathBuf, Option<FileStamp>>,
+    entries: RefCell<HashMap<PathBuf, Entry>>,
 }
 
 impl RecentPreviews {
-    pub(super) fn new(ctx: &egui::Context, recent: &[RecentFile]) -> Self {
-        let thumbnails = Thumbnails::in_context(ctx, "vectorcraft.home.recent-previews", ThumbnailOptions::new().lanes(1));
-        let source = Self { ctx: ctx.clone(), thumbnails };
-        if !craft::ui::runtime::measure::active(ctx) {
-            let paths: HashSet<_> = recent.iter().map(|file| file.path.as_path()).collect();
-            let removed = source.with_stamps(|stamps| {
-                let count = stamps.len();
-                stamps.retain(|path, _| paths.contains(path.as_path()));
-                stamps.len() != count
-            });
-            if removed {
-                source.thumbnails.retain(ctx, |key| matches!(key, ThumbKey::Recent(path) if paths.contains(path.as_path())));
-            }
-        }
-        source
+    pub(super) fn new(ctx: &egui::Context) -> Self {
+        Self::with_jobs(ctx, default_jobs())
     }
 
-    fn with_stamps<R>(&self, f: impl FnOnce(&mut Stamps) -> R) -> R {
-        self.ctx.data_mut(|data| f(data.get_temp_mut_or_default::<Stamps>(egui::Id::new("vectorcraft.home.preview-stamps"))))
+    fn with_jobs(ctx: &egui::Context, jobs: Arc<dyn Jobs>) -> Self {
+        let thumbnails = Thumbnails::in_context(ctx, "vectorcraft.home.recent-previews", ThumbnailOptions::new().lanes(1));
+        let ctx = Arc::new(ctx.clone());
+        let repaint = Arc::downgrade(&ctx);
+        let viewport = ctx.viewport_id();
+        let probes = JobQueue::new(
+            jobs,
+            Wake::new(move || {
+                if let Some(ctx) = repaint.upgrade() {
+                    ctx.request_repaint_of(viewport);
+                }
+            }),
+            QueueOptions { lanes: 2, name: "recent-preview-stamps", ..QueueOptions::default() },
+        );
+        Self { ctx, thumbnails, probes, entries: RefCell::default() }
+    }
+
+    pub(super) fn refresh(&mut self, recent: &[RecentFile]) {
+        self.collect(recent, Instant::now());
+    }
+
+    fn collect(&mut self, recent: &[RecentFile], now: Instant) {
+        if craft::ui::runtime::measure::active(&self.ctx) {
+            return;
+        }
+        let wanted: HashSet<_> = recent.iter().map(|file| file.path.as_path()).filter(|path| is_native(path)).collect();
+        let entries = self.entries.get_mut();
+        let previous_count = entries.len();
+        entries.retain(|path, _| wanted.contains(path.as_path()));
+        let removed = entries.len() != previous_count;
+        if removed {
+            self.probes.reprioritize(|path, priority| wanted.contains(path.as_path()).then_some(priority));
+        }
+
+        let mut changed = HashSet::new();
+        while let Some(finished) = self.probes.try_recv() {
+            if let Some(entry) = entries.get_mut(&finished.key) {
+                entry.next_check = Some(now + REFRESH);
+                if entry.stamp != finished.result {
+                    entry.stamp = finished.result;
+                    changed.insert(finished.key);
+                }
+            }
+        }
+        if removed || !changed.is_empty() {
+            // The store would otherwise show the old picture while its replacement loads.
+            self.thumbnails
+                .retain(&self.ctx, |key| matches!(key, ThumbKey::Recent(path) if wanted.contains(path.as_path()) && !changed.contains(path)));
+        }
+    }
+
+    fn revision_with(&self, key: &ThumbKey, now: Instant, probe: impl FnOnce(&Path) -> Option<FileStamp> + Send + 'static) -> Revision {
+        let ThumbKey::Recent(path) = key else { return Revision::default() };
+        if !is_native(path) {
+            return Revision::default();
+        }
+        let mut entries = self.entries.borrow_mut();
+        if craft::ui::runtime::measure::active(&self.ctx) {
+            return Revision::of(&entries.get(path).and_then(|entry| entry.stamp));
+        }
+        let entry = entries.entry(path.clone()).or_insert(Entry { stamp: None, next_check: Some(now) });
+        if let Some(next) = entry.next_check {
+            if now >= next {
+                entry.next_check = None;
+                let path = path.clone();
+                self.probes.submit(path.clone(), Priority::VISIBLE, move |_| probe(&path));
+            } else {
+                self.ctx.request_repaint_after(next.duration_since(now));
+            }
+        }
+        Revision::of(&entry.stamp)
     }
 }
 
-fn native_path(key: &ThumbKey) -> Option<&Path> {
-    let ThumbKey::Recent(path) = key else { return None };
-    let ext = path.extension()?.to_str()?;
-    vectorcraft_format::is_native_ext(ext).then_some(path.as_path())
+fn is_native(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(vectorcraft_format::is_native_ext)
 }
 
 impl ThumbSource<ThumbKey> for RecentPreviews {
     fn revision(&self, key: &ThumbKey, _: &ThumbRequest) -> Revision {
-        let Some(path) = native_path(key) else { return Revision::default() };
-        if craft::ui::runtime::measure::active(&self.ctx) {
-            return Revision::default();
-        }
-        let stamp = FileStamp::at(path);
-        let previous = self.with_stamps(|stamps| stamps.insert(path.to_path_buf(), stamp));
-        if previous.is_some_and(|previous| previous != stamp) {
-            // The store would otherwise show the old picture while its replacement loads.
-            self.thumbnails.retain(&self.ctx, |stored| stored != key);
-        }
-        Revision::of(&stamp)
+        self.revision_with(key, Instant::now(), FileStamp::at)
     }
 
     fn render(&self, key: &ThumbKey, request: &ThumbRequest) -> ThumbRender {
-        let Some(path) = native_path(key) else { return ThumbRender::Blank };
-        let Some(stamp) = self.with_stamps(|stamps| stamps.get(path).copied().flatten()) else { return ThumbRender::Blank };
-        let path = path.to_path_buf();
+        let ThumbKey::Recent(path) = key else { return ThumbRender::Blank };
+        let Some(stamp) = self.entries.borrow().get(path).and_then(|entry| entry.stamp) else { return ThumbRender::Blank };
+        let path = path.clone();
         let side = f64::from(request.side);
         ThumbRender::Later(Box::new(move |cancel| {
             if cancel.is_cancelled() || FileStamp::at(&path) != Some(stamp) {
