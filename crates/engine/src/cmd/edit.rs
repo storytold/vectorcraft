@@ -828,6 +828,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let menu = s.menu.clone();
     let marks = s.gradient_marks();
     let paint = s.paint.clone();
+    let appearance_item = s.active_appearance_item.clone();
     let st = s.doc_mut()?;
     let e = st.history.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
     let (uid, restored) = (st.uid, e.gradient_marks);
@@ -844,6 +845,9 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let mut turned = crate::HistoryEntry::turned(e.label, doc, selection, &st.doc, costs);
     turned.named = e.named;
     turned.effect = e.effect;
+    let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
+    turned.appearance_item_changed = e.appearance_item_changed;
+    turned.appearance_item = restored_item.as_ref().map(|_| appearance_item);
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| marks.undoing(step));
@@ -861,6 +865,9 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    if let Some(item) = restored_item {
+        s.active_appearance_item = item;
+    }
     let paint_restored = paints.is_some();
     if let Some((before, _)) = paints {
         s.paint = before;
@@ -877,6 +884,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     let menu = s.menu.clone();
     let marks = s.gradient_marks();
     let paint = s.paint.clone();
+    let appearance_item = s.active_appearance_item.clone();
     let st = s.doc_mut()?;
     let e = st.history.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
     let (uid, restored) = (st.uid, e.gradient_marks);
@@ -893,6 +901,9 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     let mut turned = crate::HistoryEntry::turned(e.label, doc, selection, &st.doc, costs);
     turned.named = e.named;
     turned.effect = e.effect;
+    let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
+    turned.appearance_item_changed = e.appearance_item_changed;
+    turned.appearance_item = restored_item.as_ref().map(|_| appearance_item);
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| step.redoing(marks));
@@ -909,6 +920,9 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    if let Some(item) = restored_item {
+        s.active_appearance_item = item;
+    }
     let paint_restored = paints.is_some();
     if let Some((_, after)) = paints {
         s.paint = after;

@@ -43,6 +43,7 @@ impl Session {
         }
         let menu = self.menu.clone();
         let gradient_marks = self.gradient_marks();
+        let appearance_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
         let before = st.doc.clone();
         let before_sel = st.selection.clone();
@@ -178,7 +179,14 @@ impl Session {
                         Some(l) if *l.selection == before_sel => l.selection.clone(),
                         _ => Arc::new(before_sel),
                     };
+                    let baseline = Arc::as_ptr(&before);
                     st.push_undo(label.to_string(), before, selection, Some(gradient_marks));
+                    if let Some(e) = st.history.undo.last_mut()
+                        && Arc::as_ptr(&e.doc) == baseline
+                        && e.appearance_item.is_none()
+                    {
+                        e.appearance_item = Some(appearance_item);
+                    }
                 }
                 Ok(v)
             }
@@ -837,8 +845,8 @@ impl Session {
         }
         let st = self.doc_mut()?;
         if let Some(it) = &mut st.interaction {
-            it.active_appearance_item =
-                (before_item != after_item).then_some(crate::interaction::PreviewAppearanceItem { before: before_item, after: after_item });
+            // A later edit in the same undo group may remap a row this preview left unchanged.
+            it.active_appearance_item = Some(crate::interaction::PreviewAppearanceItem { before: before_item, after: after_item });
             it.used_defaults_only |= ran_defaults_only;
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).

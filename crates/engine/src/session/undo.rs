@@ -106,6 +106,7 @@ impl Session {
         let mut kept = self.gradient_marks();
         let paint_before = self.paint.clone();
         let mut paints_restored = false;
+        let active = self.active().map(|st| st.uid);
         for st in &mut self.docs {
             if only.is_some_and(|uid| uid != st.uid) {
                 continue;
@@ -128,6 +129,12 @@ impl Session {
                 && st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, &first))
                 && let Some(e) = st.history.undo.pop()
             {
+                if active == Some(st.uid)
+                    && e.appearance_item_changed
+                    && let Some(item) = e.appearance_item
+                {
+                    self.active_appearance_item = item;
+                }
                 kept = kept.without_art_in(st.uid);
                 if let Some(m) = e.gradient_marks {
                     marks.push((st.uid, m, g.paint, e.color_mode_paints.is_some()));
@@ -268,7 +275,8 @@ impl Session {
         if joined.is_none() {
             self.begin_undo_group();
         }
-        Some(UndoScope { uid, journal, joined, isolation, paint, color_mode_paints })
+        let appearance_item = self.active_appearance_item.clone();
+        Some(UndoScope { uid, appearance_item, journal, joined, isolation, paint, color_mode_paints })
     }
 
     /// End `scope` in its own document, whichever document is active now; undo groups open in other
@@ -283,12 +291,14 @@ impl Session {
             return;
         };
         let menu = self.menu.clone();
+        let active = self.active().map(|st| st.uid);
         let Some(st) = self.document_mut(scope.uid) else { return };
         let Some(g) = &mut st.undo_group else { return };
         let newest = g.first.as_ref().is_some_and(|f| st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, f)));
         if !cancel || !newest {
             return;
         }
+        let rows_changed = st.history.undo.last().is_some_and(|e| e.appearance_item_changed);
         let colors_changed = st.history.undo.last().and_then(|e| e.color_mode_paints.as_ref()) != scope.color_mode_paints.as_ref();
         match &first {
             // The scope's first edit recorded the group's step.
@@ -316,6 +326,9 @@ impl Session {
             st.history_restores += 1;
         }
         st.revision += 1;
+        if rows_changed && active == Some(scope.uid) {
+            self.active_appearance_item = scope.appearance_item;
+        }
         if colors_changed {
             self.paint = scope.paint;
         }

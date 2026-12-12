@@ -1336,12 +1336,13 @@ fn a_pick_of_some_attributes_without_an_active_row_writes_the_top_object_fill_of
     assert_eq!(character_fill(&n), "#000000");
 }
 
-/// A whole pick replaces type's own rows, whichever is active: the picked rows paint below the characters, which
+/// A whole pick with no active row replaces type's own rows: the picked rows paint below the characters, which
 /// keep no fill or stroke of their own.
 #[test]
 fn a_whole_pick_puts_the_picked_rows_below_the_characters_of_type_with_rows() {
     let mut s = session();
     let (src, dst) = source_and_type_with_a_fill(&mut s);
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
     s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
     let n = node(&s, dst);
     let fills: Vec<String> = (0..n.appearance.items.len()).filter(|i| n.appearance.items[*i].is_fill()).map(|i| fill_hex(&n, Some(i))).collect();
@@ -1515,5 +1516,239 @@ fn a_partial_pick_keeps_a_same_kind_fallback_or_a_shifted_equal_row() {
 fn a_partial_pick_with_a_missing_mapped_row_uses_topmost_rows() {
     for fill in [true, false] {
         check_focal_pick_kind(fill, 2, &[(true, "#ffff00"), (false, "#00ff00")], 0);
+    }
+}
+
+/// Default picks honor an active object row on type, including refusal and repeated picks.
+#[test]
+fn a_default_pick_writes_the_active_type_row_and_preserves_characters() {
+    let mut s = session();
+    let (src, dst) = source_and_type_with_a_fill(&mut s);
+    let row = s.appearance_item().unwrap();
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let top = node(&s, dst).appearance.items.len() - 1;
+    s.execute("appearance.setItem", &json!({"index": top, "color": "#00ff00"})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+    let before = node(&s, dst);
+    let undo = undo_len(&s);
+    assert!(s.execute("appearance.copyFrom", &json!({"source": u64::MAX})).is_err());
+    assert_eq!(node(&s, dst), before);
+    assert_eq!(s.appearance_item(), Some(row));
+    assert_eq!(undo_len(&s), undo);
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    assert_eq!(fill_hex(&node(&s, dst), Some(row)), "#ff0000");
+    assert_eq!(character_fill(&node(&s, dst)), character_fill(&before));
+    assert_eq!(fill_hex(&node(&s, dst), Some(top)), "#00ff00");
+    assert_eq!(node(&s, dst).appearance.contents_at(), before.appearance.contents_at());
+    assert_eq!(s.appearance_item(), Some(row));
+    assert_eq!(undo_len(&s), undo + 1);
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    assert_eq!(undo_len(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, dst), before);
+    assert_eq!(s.appearance_item(), Some(row));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(fill_hex(&node(&s, dst), Some(row)), "#ff0000");
+    assert_eq!(character_fill(&node(&s, dst)), character_fill(&before));
+}
+
+/// A fill insertion moves the active stroke in both history directions, and subsequent paint edits follow it.
+#[test]
+fn undo_and_redo_restore_the_active_stroke_after_a_pick_inserts_a_fill() {
+    for (redo, preview) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = session();
+        let (src, dst) = source_and_target(&mut s);
+        s.execute("appearance.addStroke", &json!({})).unwrap();
+        s.execute("appearance.setItem", &json!({"index": 2, "color": "#00ff00"})).unwrap();
+        s.execute("appearance.removeItem", &json!({"index": 0})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        let pick = json!({"source": src.0, "pickUp": {"appearance": {"stroke": {"weight": false}}}});
+        let before = node(&s, dst);
+        let undo = undo_len(&s);
+        assert!(s.execute("appearance.copyFrom", &json!({"source": u64::MAX})).is_err());
+        assert_eq!(node(&s, dst), before);
+        assert_eq!(s.appearance_item(), Some(0));
+        assert_eq!(undo_len(&s), undo);
+        if preview {
+            s.begin_interaction("Eyedropper").unwrap();
+            s.preview("appearance.copyFrom", &pick).unwrap();
+            assert_eq!(s.appearance_item(), Some(1));
+            assert!(s.preview("appearance.copyFrom", &json!({"source": u64::MAX})).is_err());
+            assert_eq!(node(&s, dst), before);
+            assert_eq!(s.appearance_item(), Some(0));
+            s.preview("appearance.copyFrom", &pick).unwrap();
+            s.cancel_interaction().unwrap();
+            assert_eq!(node(&s, dst), before);
+            assert_eq!(s.appearance_item(), Some(0));
+            assert_eq!(undo_len(&s), undo);
+            s.begin_interaction("Eyedropper").unwrap();
+            s.preview("appearance.copyFrom", &pick).unwrap();
+            s.commit_interaction().unwrap();
+        } else {
+            s.execute("appearance.copyFrom", &pick).unwrap();
+        }
+        let after = node(&s, dst);
+        assert_eq!(s.appearance_item(), Some(1));
+        s.execute("appearance.copyFrom", &pick).unwrap();
+        assert_eq!(undo_len(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node(&s, dst), before);
+        assert_eq!(s.appearance_item(), Some(0));
+        if redo {
+            // Changing the panel row without editing must not change which row Redo restores.
+            s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(node(&s, dst), after);
+            assert_eq!(s.appearance_item(), Some(1));
+        }
+        let at = usize::from(redo);
+        s.execute("paint.setStroke", &json!({"color": "#ffff00"})).unwrap();
+        let n = node(&s, dst);
+        assert_eq!(n.appearance.stroke_at(Some(at)).unwrap().paint.color().unwrap().to_hex(), "#ffff00");
+        assert_eq!(n.appearance.stroke_at(Some(at + 1)).unwrap().paint.color().unwrap().to_hex(), "#00ff00");
+    }
+}
+
+/// An active object stroke follows the same default-pick rule as an active fill.
+#[test]
+fn a_default_pick_writes_the_active_type_stroke_and_preserves_character_stroke() {
+    let mut s = session();
+    let (src, dst) = source_and_type_with_a_fill(&mut s);
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffff00"})).unwrap();
+    s.execute("appearance.addStroke", &json!({})).unwrap();
+    let at = node(&s, dst).appearance.items.len() - 1;
+    s.execute("appearance.setActiveItem", &json!({"index": at})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0})).unwrap();
+    let n = node(&s, dst);
+    assert!(n.appearance.stroke_at(Some(at)).unwrap().paint.is_none());
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    assert_eq!(t.runs[0].style.stroke.color().unwrap().to_hex(), "#ffff00");
+    assert_eq!(character_fill(&n), "#000000");
+    // Explicit targets keep the whole-stack rule, even while an object paint row is active.
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+    assert_eq!(character_fill(&node(&s, dst)), "none");
+    assert_eq!(node(&s, dst).appearance.items, node(&s, src).appearance.items);
+}
+
+/// Removing the active row and restoring a stack with no active row use the same history state.
+#[test]
+fn appearance_history_restores_removed_rows_and_an_inactive_panel() {
+    let mut s = session();
+    let (_, dst) = source_and_type_with_a_fill(&mut s);
+    let at = s.appearance_item().unwrap();
+    let before = node(&s, dst);
+    s.execute("appearance.removeItem", &json!({"index": at})).unwrap();
+    assert_eq!(s.appearance_item(), None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, dst), before);
+    assert_eq!(s.appearance_item(), Some(at));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.begin_undo_group();
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    s.execute("appearance.setItem", &json!({"index": at, "color": "#ffff00"})).unwrap();
+    s.end_undo_group(false);
+    s.execute("appearance.setActiveItem", &json!({"index": at})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), None);
+    assert_eq!(node(&s, dst), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(at));
+    assert_eq!(fill_hex(&node(&s, dst), Some(at)), "#ffff00");
+    s.execute("edit.clearHistory", &json!({})).unwrap();
+    assert!(s.execute("edit.undo", &json!({})).is_err());
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+    assert_eq!(s.appearance_item(), Some(at));
+    assert_eq!(fill_hex(&node(&s, dst), Some(at)), "#ffff00");
+}
+
+/// An unchanged preview still records the row that a later edit in its group can move.
+#[test]
+fn appearance_history_keeps_the_row_before_a_grouped_preview_and_pick() {
+    for cancel in [false, true] {
+        let mut s = session();
+        let (src, dst) = source_and_target(&mut s);
+        s.execute("appearance.addStroke", &json!({})).unwrap();
+        s.execute("appearance.setItem", &json!({"index": 2, "color": "#00ff00"})).unwrap();
+        s.execute("appearance.removeItem", &json!({"index": 0})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        let before = node(&s, dst);
+        let undo = undo_len(&s);
+        s.begin_undo_group();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+        s.commit_interaction().unwrap();
+        assert_eq!(s.appearance_item(), Some(0));
+        s.execute("appearance.copyFrom", &json!({"source": src.0, "pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+        let after = node(&s, dst);
+        assert_eq!(s.appearance_item(), Some(1));
+        s.end_undo_group(cancel);
+        if cancel {
+            assert_eq!(node(&s, dst), before);
+            assert_eq!(s.appearance_item(), Some(0));
+            assert_eq!(undo_len(&s), undo);
+        } else {
+            assert_eq!(undo_len(&s), undo + 1);
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(node(&s, dst), before);
+            assert_eq!(s.appearance_item(), Some(0));
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(node(&s, dst), after);
+            assert_eq!(s.appearance_item(), Some(1));
+        }
+    }
+}
+
+/// Scope rollback restores its row only while that document is active, for new and joined groups.
+#[test]
+fn appearance_history_scope_cancellation_preserves_the_active_document_row() {
+    // New group, joined empty group, or joined group with an earlier edit.
+    for (mode, background, cancel) in [
+        (0, false, false),
+        (0, false, true),
+        (0, true, false),
+        (0, true, true),
+        (1, false, false),
+        (1, false, true),
+        (1, true, false),
+        (1, true, true),
+        (2, false, false),
+        (2, false, true),
+        (2, true, false),
+        (2, true, true),
+    ] {
+        let mut s = session();
+        let (src, dst) = source_and_target(&mut s);
+        s.execute("appearance.addStroke", &json!({})).unwrap();
+        s.execute("appearance.setItem", &json!({"index": 2, "color": "#00ff00"})).unwrap();
+        s.execute("appearance.removeItem", &json!({"index": 0})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        if mode > 0 {
+            s.begin_undo_group();
+            if mode > 1 {
+                s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+            }
+        }
+        let uid = s.doc().unwrap().uid;
+        let before = node(&s, dst);
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("appearance.copyFrom", &json!({"source": src.0, "pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+        let after = node(&s, dst);
+        assert_eq!(s.appearance_item(), Some(1));
+        if background {
+            s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+            rect(&mut s, 10.0);
+            s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+        }
+        let active = s.doc().unwrap().uid;
+        s.end_undo_scope(scope, cancel);
+        assert_eq!(s.doc().unwrap().uid, active);
+        assert_eq!(s.appearance_item(), Some(if background || !cancel { 1 } else { 0 }));
+        let restored = s.docs.iter().find(|st| st.uid == uid).unwrap().doc.node(dst).unwrap();
+        assert_eq!(restored, if cancel { &before } else { &after });
+        s.end_undo_group(false);
     }
 }

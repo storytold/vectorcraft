@@ -216,6 +216,8 @@ pub(crate) type BatchSteps = (usize, Vec<(usize, Option<usize>)>);
 pub struct UndoScope {
     /// The document ([`DocState::uid`]).
     pub(crate) uid: u64,
+    /// The active Appearance row when the scope began.
+    pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
     /// The journal's length when the scope began.
     pub(crate) journal: usize,
     /// When the document's undo group was open already: the document, its selection and the document
