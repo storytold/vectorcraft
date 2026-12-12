@@ -5754,6 +5754,8 @@ Whole selected paths also contribute all their points to Align and both Distribu
 A pixel-aligned path is then snapped to the pixel grid, which can move the key anchor when its segment becomes horizontal or vertical.
 Negative `spacing` is accepted by both Distribute commands. When spacing is used, a negative value reverses the steps from the reference, so points can cross its line or bounds and reverse their order.
 When `to` is omitted or `"key"`, `object.distribute {spacing}` and `object.distributeSpacing {spacing}` keep the key anchor in place and put the other points `spacing` apart from it, using their original order along the axis. Positive spacing steps outward; negative spacing crosses the reference. Pixel snapping can move a key anchor on a segment that becomes horizontal or vertical after either command.
+Without `spacing`, both Distribute commands keep a key anchor fixed at its original rank along the axis.
+The step is the original first-to-last span divided by the number of intervals; the other points are placed at that step from the key.
 With `to: "selection"` or `"artboard"`, `object.align`, `object.distribute` and `object.distributeSpacing` do not treat the key anchor as the key: it moves with the other points, as without a key anchor.
 The key anchor goes when it is deselected or deleted, when it is the only point left selected, when `select.key {}` cancels it, and when a key object or key guide replaces it.
 An anchor that is not a selected anchor point (a selected segment's end is not one) is an error, and the key stays as it was.
@@ -5761,7 +5763,9 @@ The result has `keyAnchor: {id, anchor}` with a key anchor, and `document.inspec
 With anchor points selected (Direct Selection) and a key object, `object.align` to the key moves the selected points to the key object's edges or center, and the key object keeps its place and shape.
 `object.distribute {spacing}` and `object.distributeSpacing {spacing}` place the selected points from the key object, stepping outward for positive spacing and across the reference for negative spacing, whatever `to` is. `object.distribute` measures from the chosen edge or center line, so points can remain inside the key object: for a key spanning x=250–350, right-edge distribution with spacing 10 places three points to its left at x=320, 330 and 340. `object.distributeSpacing` measures from the full bounds instead, placing those points at x=220, 230 and 240. With `spacing: -10`, the same three points go to x=380, 370 and 360 for right-edge distribution, or x=280, 270 and 260 for Distribute Spacing.
 When a selected group or compound path contains the key object, aligning to the key and distributing with `spacing` keep that whole group or compound path in place. `object.align` aligns to the key object's own bounds, and the Distribute commands use the chosen line or full bounds of the group or compound path for spacing. For example, with the group starting at x=250 and the key path at x=300, left-edge distribution with spacing 10 places the nearest point to the left at x=240. If what they space from has no bounds, as with an empty group, both Distribute commands with `spacing` return an error and move nothing; without `spacing` they still work.
-Without `spacing` and with `to` left out or `"key"`, the Distribute commands space the points among themselves and leave the key object's points in place, with all the points of a selected group or compound path that contains it. With `to: "selection"` or `"artboard"`, `object.align` and the Distribute commands without `spacing` move a key path's selected points with the others (all its points if the whole path is selected). These are VectorCraft's own rules.
+Without `spacing` and with `to` left out or `"key"`, the Distribute commands space the points among themselves and leave the key object's points in place, with all the points of a selected group or compound path that contains it. Without `spacing`, both Distribute commands keep a key anchor fixed at its original rank along the axis.
+The step is the original first-to-last span divided by the number of intervals; the other points are placed at that step from the key.
+With `to: "selection"` or `"artboard"`, `object.align` and the Distribute commands without `spacing` move a key path's selected points with the others (all its points if the whole path is selected). These are VectorCraft's own rules.
 The canvas draws the key anchor as a larger filled square in a frame, and the Align panel and the Control bar then name the Align To choice Align to Key Anchor.
 The `ui.pointer` and `pointer_gesture` replies list it as `key` beside `selection`.
 The command palette lists `select.key` as Cancel Key Object and runs it without an id.
@@ -11208,8 +11212,8 @@ compared as the fraction it stores (its share of the corner's maximum, at most a
 shown again adds no undo step. The Corner Radius field beside the link sets the same corners. Each change runs one
 `object.setLiveShape` with `items`, one undo step, and the corners that were not picked keep their radius and kind.
 When a corner edit changes the drawn anchor layout, independently selected corners keep all their drawn anchors
-selected, including alongside selected segments. Segments follow their mapped endpoints and are dropped if those
-endpoints no longer share an edge. `addon.pathtools.cornerSet` follows the same selection rules.
+selected, including alongside selected segments. Edges between corners follow the outgoing end of the first corner
+and the incoming end of the next. Other segments follow their mapped endpoints and are dropped if those endpoints no longer share an edge. `addon.pathtools.cornerSet` follows the same selection rules.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.setLiveShape","params":{"id":12,"corners":[1],"radius":16}}}

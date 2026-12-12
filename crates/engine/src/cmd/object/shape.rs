@@ -609,8 +609,8 @@ pub(in crate::cmd) fn same_corner_anchor(before: &[Vec<usize>], r: AnchorRef, af
 }
 
 /// Cut corners while following selected anchors, segment endpoints and the key through the
-/// drawn layout. An anchor selection expands to each corner's drawn anchors; explicit segments
-/// survive only when their mapped endpoints still share an edge.
+/// drawn layout. An anchor selection expands to each corner's drawn anchors. Edges between
+/// corners follow their outgoing and incoming ends; other segments need adjacent mapped endpoints.
 pub(in crate::cmd) fn recut(
     path: &mut PathData,
     live: &mut Option<Box<LiveShape>>,
@@ -635,10 +635,10 @@ pub(in crate::cmd) fn recut(
             }
             c.corners_of(&independent)
         });
-        (selected, c.sources().to_vec())
+        (selected, c.sources().to_vec(), sel.segments.get(&id).cloned().unwrap_or_default())
     });
     set_corners(path, live, picked, radius, kind);
-    if let Some((selected, layout)) = before
+    if let Some((selected, layout, segments)) = before
         && let Some(c) = LiveCorners::new(path, live.as_deref())
         && c.sources() != layout
     {
@@ -669,7 +669,37 @@ pub(in crate::cmd) fn recut(
                 to
             })
             .collect();
+        // An edge between corners runs from the outgoing end of its first corner to the
+        // incoming end of the next. A single anchor map cannot express both roles.
+        let edges: Vec<std::collections::BTreeMap<_, _>> = c
+            .sources()
+            .iter()
+            .zip(&path.subpaths)
+            .map(|(sources, sp)| {
+                (0..sp.segment_count())
+                    .filter_map(|k| {
+                        let pair = (sources[k], sources[(k + 1) % sources.len()]);
+                        (pair.0 != pair.1).then_some((pair, k))
+                    })
+                    .collect()
+            })
+            .collect();
+        let kept: BTreeSet<_> = segments
+            .iter()
+            .filter_map(|&(si, k)| {
+                let was = layout.get(si)?;
+                let pair = (*was.get(k)?, *was.get((k + 1) % was.len())?);
+                edges.get(si)?.get(&pair).copied().map(|k| (si, k))
+            })
+            .collect();
         sel.renumber_anchors(id, &mapped, path);
+        for &(si, k) in &kept {
+            let n = path.subpaths[si].anchors.len();
+            sel.anchors.entry(id).or_default().extend([(si, k), (si, (k + 1) % n)]);
+        }
+        if !kept.is_empty() {
+            sel.segments.entry(id).or_default().extend(kept);
+        }
         if let Some(selected) = selected {
             let anchors = c.anchors_of(&selected);
             if !anchors.is_empty() {

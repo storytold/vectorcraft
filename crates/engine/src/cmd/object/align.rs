@@ -508,7 +508,9 @@ struct Spot {
 
 /// [`distribute`] and [`distribute_spacing`] of the selected anchor points (whole paths among them
 /// give all theirs): the points between the first and the last along the axis are spaced evenly,
-/// or `gap` apart from the first. With a gap and a `key`, the key stays where it is and the points
+/// or `gap` apart from the first. Without a gap, a key anchor fixes its rank in that evenly
+/// spaced sequence: the step is the original span divided by the number of intervals.
+/// With a gap and a `key`, the key stays where it is and the points
 /// are placed in their original order along the axis, stepping outward for a positive gap and
 /// across the reference for a negative gap. A key object's own points
 /// stay where they are when it is the `key`, and the other points are spaced without them. A point
@@ -541,9 +543,13 @@ fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64
     if n < if gap.is_some() { 2 } else { 3 } {
         return ok();
     }
-    // Where the items start. With a gap they are placed from the key, else from the first point.
+    // With a key anchor, its rank fixes the sequence origin, with or without a gap.
     let starts: Vec<f64> = match gap {
-        None => (0..n).map(|i| first + (last - first) * i as f64 / (n - 1) as f64).collect(),
+        None => {
+            let step = (last - first) / (n - 1) as f64;
+            let origin = fixed.and_then(|key| items.iter().position(|q| q.anchor == Some(key))).map_or(first, |i| items[i].at - step * i as f64);
+            (0..n).map(|i| origin + step * i as f64).collect()
+        }
         Some(gap) => {
             let from = items.iter().position(|q| q.anchor.is_none() || q.anchor == fixed).unwrap_or(0);
             let mut starts: Vec<f64> = items.iter().map(|q| q.at).collect();

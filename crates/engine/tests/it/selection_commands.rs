@@ -556,12 +556,12 @@ fn corner_recuts_expand_independent_anchors_alongside_selected_segments() {
     use vectorcraft_doc::LiveCorners;
     for command in ["object.setLiveShape", "addon.pathtools.cornerSet"] {
         for corner in [0, 1] {
-            for drop_segment in [false, true] {
+            for cut_segment_start in [false, true] {
                 let (mut s, id, _) = session();
                 let segment = (corner + 1) % 4;
                 s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, corner]], "mode": "set"})).unwrap();
                 s.execute("select.segments", &json!({"id": id.0, "segments": [[0, segment]], "mode": "add"})).unwrap();
-                let cuts = if drop_segment { vec![corner, segment] } else { vec![corner] };
+                let cuts = if cut_segment_start { vec![corner, segment] } else { vec![corner] };
                 let p = if command == "object.setLiveShape" {
                     json!({"id": id.0, "corners": cuts, "radius": 2})
                 } else {
@@ -575,12 +575,12 @@ fn corner_recuts_expand_independent_anchors_alongside_selected_segments() {
                 assert!(independent.len() > 1, "the selected corner was cut");
                 let mut expected = independent.clone();
                 let segments = st.selection.segments.get(&id).cloned().unwrap_or_default();
-                assert_eq!(segments.is_empty(), drop_segment, "{command}, corner {corner}");
+                assert_eq!(segments.len(), 1, "{command}, corner {corner}");
                 for (si, k) in segments {
                     let n = node.path_data().unwrap().subpaths[si].anchors.len();
                     expected.extend([(si, k), (si, (k + 1) % n)]);
                 }
-                assert_eq!(st.selection.anchors.get(&id), Some(&expected), "{command}, corner {corner}, drop {drop_segment}");
+                assert_eq!(st.selection.anchors.get(&id), Some(&expected), "{command}, corner {corner}, cut edge start {cut_segment_start}");
                 let after = st.selection.clone();
                 s.execute(command, &p).unwrap();
                 assert_eq!(s.active().unwrap().selection, after, "an unchanged cut keeps the mixed selection");
@@ -590,7 +590,7 @@ fn corner_recuts_expand_independent_anchors_alongside_selected_segments() {
 }
 
 #[test]
-fn corner_recuts_remap_segments_only_when_their_endpoints_still_join() {
+fn corner_recuts_keep_edges_between_incoming_and_outgoing_corner_ends() {
     for command in ["object.setLiveShape", "addon.pathtools.cornerSet"] {
         for corner in [0, 1] {
             for segment in [0, 1, 2, 3] {
@@ -609,11 +609,11 @@ fn corner_recuts_remap_segments_only_when_their_endpoints_still_join() {
                 s.execute(command, &p).unwrap();
                 let sel = &s.active().unwrap().selection;
                 let expected = if corner == 0 {
-                    (segment != 0).then_some(segment)
+                    Some(segment)
                 } else {
                     match segment {
                         0 => Some(0),
-                        1 => None,
+                        1 => Some(2),
                         2 => Some(3),
                         _ => Some(4),
                     }
@@ -628,6 +628,12 @@ fn corner_recuts_remap_segments_only_when_their_endpoints_still_join() {
                 let after = sel.clone();
                 s.execute(command, &p).unwrap();
                 assert_eq!(s.active().unwrap().selection, after, "an unchanged cut keeps selection");
+                let mut sharp = p.clone();
+                sharp["radius"] = json!(0);
+                s.execute(command, &sharp).unwrap();
+                let sel = &s.active().unwrap().selection;
+                assert_eq!(sel.segments.get(&id), Some(&[(0, segment)].into()), "sharpening keeps the original edge");
+                assert_eq!(sel.anchors.get(&id), Some(&[(0, segment), (0, (segment + 1) % 4)].into()));
             }
         }
     }
@@ -839,5 +845,105 @@ fn implicit_all_corners_includes_vertices_added_by_the_same_shape_edit() {
     assert!(c.base.anchor_count() > 6);
     for k in 0..c.base.anchor_count() {
         assert_eq!(c.kind(k), CornerKind::Chamfer, "corner {k}, including newly added corners");
+    }
+}
+
+#[test]
+fn distribution_without_spacing_fixes_the_key_rank_in_the_original_span() {
+    for command in ["object.distribute", "object.distributeSpacing"] {
+        for whole in [false, true] {
+            for target in ["key", "selection", "auto"] {
+                for vertical in [false, true] {
+                    for key in 0..3 {
+                        let (mut s, _, _) = session();
+                        let id = NodeId(s.execute("path.create", &json!({"d": "M100 100 L110 110 L180 180"})).unwrap()["id"].as_u64().unwrap());
+                        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1], [0, 2]], "mode": "set"})).unwrap();
+                        s.execute("select.key", &json!({"id": id.0, "anchor": [0, key]})).unwrap();
+                        if whole {
+                            s.doc_mut().unwrap().selection.anchors.clear();
+                        }
+                        let before = s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+                        let selection = s.active().unwrap().selection.clone();
+                        let mut p = if target == "auto" { json!({}) } else { json!({"to": target}) };
+                        if command == "object.distribute" {
+                            p[if vertical { "vertical" } else { "horizontal" }] = json!("center");
+                        } else {
+                            p["axis"] = json!(if vertical { "vertical" } else { "horizontal" });
+                        }
+                        let mut invalid = p.clone();
+                        invalid["spacing"] = json!("invalid");
+                        assert!(s.execute(command, &invalid).is_err());
+                        assert_eq!(s.active().unwrap().selection, selection);
+                        assert_eq!(s.active().unwrap().doc.node(id).unwrap().path_data(), Some(&before));
+                        s.execute(command, &p).unwrap();
+                        let st = s.active().unwrap();
+                        let path = st.doc.node(id).unwrap().path_data().unwrap();
+                        let original = [100.0, 110.0, 180.0];
+                        assert_eq!(path.anchor_count(), original.len(), "distribution preserves every anchor");
+                        let origin = if target != "selection" { original[key] - 40.0 * key as f64 } else { 100.0 };
+                        for (i, a) in path.subpaths[0].anchors.iter().enumerate() {
+                            let (along, across) = if vertical { (a.p.y, a.p.x) } else { (a.p.x, a.p.y) };
+                            assert_eq!(along, origin + 40.0 * i as f64, "{command}, {target}, whole {whole}, key {key}, vertical {vertical}");
+                            assert_eq!(across, original[i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sharpening_a_corner_drops_its_removed_curve_selection() {
+    for command in ["object.setLiveShape", "addon.pathtools.cornerSet"] {
+        for corner in [0, 1] {
+            let (mut s, id, _) = session();
+            let mut p = if command == "object.setLiveShape" {
+                json!({"id": id.0, "corners": [corner], "radius": 2})
+            } else {
+                json!({"ids": [id.0], "anchors": [corner], "radius": 2})
+            };
+            s.execute(command, &p).unwrap();
+            let st = s.active().unwrap();
+            let node = st.doc.node(id).unwrap();
+            let c = vectorcraft_doc::LiveCorners::of(node).unwrap();
+            let sources = &c.sources()[0];
+            let sp = &node.path_data().unwrap().subpaths[0];
+            let curve = (0..sp.segment_count()).find(|&k| sources[k] == corner && sources[(k + 1) % sources.len()] == corner).unwrap();
+            s.execute("select.segments", &json!({"id": id.0, "segments": [[0, curve]], "mode": "set"})).unwrap();
+            let before = s.active().unwrap().selection.clone();
+            let mut invalid = p.clone();
+            invalid["radius"] = json!("invalid");
+            assert!(s.execute(command, &invalid).is_err());
+            assert_eq!(s.active().unwrap().selection, before);
+            p["radius"] = json!(0);
+            s.execute(command, &p).unwrap();
+            let st = s.active().unwrap();
+            assert!(!st.selection.segments.contains_key(&id));
+            assert!(!st.selection.anchors.contains_key(&id));
+            assert_eq!(st.doc.node(id).unwrap().path_data().unwrap().anchor_count(), 4);
+        }
+    }
+}
+
+#[test]
+fn distribution_without_spacing_rejects_a_key_relative_span_outside_the_canvas() {
+    for command in ["object.distribute", "object.distributeSpacing"] {
+        let (mut s, _, _) = session();
+        let limit = vectorcraft_engine::MAX_COORD;
+        let d = format!("M{} 0 L{} 0 L{} 0", -limit * 0.9, limit * 0.8, limit * 0.9);
+        let id = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1], [0, 2]], "mode": "set"})).unwrap();
+        s.execute("select.key", &json!({"id": id.0, "anchor": [0, 1]})).unwrap();
+        let before = s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+        let selection = s.active().unwrap().selection.clone();
+        let revision = s.active().unwrap().revision;
+        let journal = s.journal.clone();
+        let p = if command == "object.distribute" { json!({"to": "key", "horizontal": "center"}) } else { json!({"to": "key"}) };
+        assert!(s.execute(command, &p).is_err(), "the translated span exceeds the coordinate limit");
+        assert_eq!(s.active().unwrap().doc.node(id).unwrap().path_data(), Some(&before));
+        assert_eq!(s.active().unwrap().selection, selection);
+        assert_eq!(s.active().unwrap().revision, revision);
+        assert_eq!(s.journal, journal);
     }
 }
