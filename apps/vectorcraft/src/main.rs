@@ -35,6 +35,7 @@ mod build_flavor;
 mod clipboard;
 #[cfg(feature = "wgpu")]
 mod compositor_gpu;
+mod crash_notice;
 mod cursor_theme;
 mod display_profile;
 #[cfg(feature = "wgpu")]
@@ -275,6 +276,9 @@ fn nightly_root() -> Option<&'static std::path::Path> {
 
 struct App {
     app: VectorcraftApp,
+    /// The crash log entries the launch notice is about, with the log folder, until the status bar
+    /// has drawn the notice; then they are marked reported (`crash_notice::mark_reported`).
+    pending_crash_notice: Option<(std::path::PathBuf, crash_notice::Previous)>,
     /// The preferences, written through [`prefs::save_tick`] and on exit.
     settings: SharedSettings<AppSettings>,
     /// Reports preferences that can't be saved.
@@ -771,6 +775,8 @@ fn main() -> std::process::ExitCode {
     if let Some(report) = &previous_hang {
         log::warn!("the last session was closed while it did not answer; its report:\n{}", report.trim_end());
     }
+    // Crash log entries that no earlier launch reported (`crash_notice`).
+    let previous_crashes = crash_notice::at_launch(log_dir().filter(|_| prefs_enabled()).as_deref(), std::time::SystemTime::now());
     // The roots confine the control channel: a bad one keeps the app from starting rather than
     // leaving agents unconfined. Without a control port there is nothing to confine.
     let roots = if control_port.is_none() {
@@ -1174,13 +1180,31 @@ fn main() -> std::process::ExitCode {
                 });
                 vectorcraft_ui_egui::hang_beacon::watch_input(&vectorcraft_ui_egui::hang_beacon::BEACON, &cc.egui_ctx);
                 hang_watch::start(log_dir().filter(|_| prefs_enabled()), hang.clone());
+                let crash_dir = log_dir().filter(|_| prefs_enabled());
+                let (copy_dir, crash_since) = (crash_dir.clone(), previous_crashes.since);
                 app.services.troubleshooting = Some(Box::new(move || {
-                    hang_watch::troubleshooting(&hang, &vectorcraft_ui_egui::hang_beacon::BEACON, std::time::SystemTime::now())
+                    let mut text = hang_watch::troubleshooting(&hang, &vectorcraft_ui_egui::hang_beacon::BEACON, std::time::SystemTime::now());
+                    text.push_str(&crash_notice::troubleshooting(copy_dir.as_deref(), crash_since));
+                    text
                 }));
                 // A message about the graphics processor, or a stopped plug-in, comes first.
                 if previous_hang.is_some() && app.ui.status.is_empty() {
                     vectorcraft_ui_egui::troubleshooting::last_session_stopped(&mut app);
                 }
+                // A hang report's message comes before the crash log's. The entries are marked
+                // reported once the status bar has drawn the notice; behind another message, or when
+                // a later message replaces it first, they wait for the next launch.
+                let pending_crash_notice = if previous_crashes.text.is_none() {
+                    if let Some(dir) = &crash_dir {
+                        crash_notice::mark_reported(dir, &previous_crashes);
+                    }
+                    None
+                } else if app.ui.status.is_empty() {
+                    vectorcraft_ui_egui::troubleshooting::earlier_session_error(&mut app);
+                    crash_dir.map(|dir| (dir, previous_crashes))
+                } else {
+                    None
+                };
                 // The previous nightly session did not finish normally: say so once, in the window
                 // that is now up, and only then let a clean exit clear the record.
                 if previous_nightly_unclean {
@@ -1250,6 +1274,7 @@ fn main() -> std::process::ExitCode {
                 let window_frame = window_frame::service(cc, custom_titlebar);
                 Ok(Box::new(App {
                     app,
+                    pending_crash_notice,
                     settings,
                     unsaved,
                     files,
