@@ -226,6 +226,48 @@ fn map_art_maps_a_symbol_onto_a_surface_of_extrude_and_bevel_classic() {
     assert!(params.get("__mapArt").is_none() && params.get("__mapSurface").is_none(), "the dialog's own state stays out of the effect");
 }
 
+/// On the Lighting page the selected light's rows line up with the page's own rows: Intensity's slider starts where
+/// Ambient Light's does, in the 3D effects and in the classic ones.
+#[test]
+fn the_light_settings_start_at_the_lighting_pages_controls() {
+    use craft::ui::contract::Role;
+    use craft::ui::dialog::StackDialog as _;
+
+    use super::super::three_d;
+    use crate::tests::panel_harness::Panel;
+
+    fn whole_frame(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        app.tick(ui.ctx());
+        app.ui(ui);
+    }
+    fn settle(panel: &mut Panel) {
+        for _ in 0..6 {
+            panel.frame();
+        }
+    }
+
+    for effect_name in [EXTRUDE, CLASSIC_EXTRUDE] {
+        let mut panel = Panel::new(with_symbol("M50 50L150 50L150 150L50 150Z"), whole_frame);
+        panel.room(vec2(1440.0, 900.0));
+        settle(&mut panel);
+        if let Err(e) = effect::open(&mut panel.app(), &json!({"effect": effect_name, "item": null})) {
+            panic!("{effect_name}: the dialog did not open: {e}");
+        }
+        settle(&mut panel);
+        let ctx = panel.ctx().clone();
+        let page = three_d::with_fields(&mut panel.app(), |d| d.set_json_field(&ctx, "__page", json!("lighting")));
+        assert!(matches!(page, Some(Ok(()))), "{effect_name}: {page:?}");
+        if effect_name == CLASSIC_EXTRUDE {
+            let surface = three_d::with_fields(&mut panel.app(), |d| d.set_json_field(&ctx, "surface", json!("plastic")));
+            assert!(matches!(surface, Some(Ok(()))), "{effect_name}: {surface:?}");
+        }
+        settle(&mut panel);
+        let intensity = panel.rect_role("Intensity", Role::SLIDER);
+        let ambient = panel.rect_role("Ambient Light", Role::SLIDER);
+        assert!((intensity.left() - ambient.left()).abs() <= 0.5, "{effect_name}: Intensity at {intensity:?}, Ambient Light at {ambient:?}");
+    }
+}
+
 /// Map Art's Symbol: a symbol highlighted with the arrow keys maps nothing and leaves the drawing as it was, Escape
 /// closes the list with the dialog open and nothing changed, and Enter maps the symbol.
 #[test]
@@ -949,4 +991,54 @@ fn the_light_color_and_the_custom_shading_color_are_color_wells() {
     h.set("shadingCustom", json!("#336699"));
     assert_eq!(color_well(&h).as_deref(), Some("#336699"), "the custom shading color is a well that shows the color");
     h.cancel();
+}
+
+/// In Revolve and Revolve (Classic), the Axis side reset mark sits at least `space.gap.inline` to the right of the
+/// label's colon when Axis side is set to its default or to Right.
+#[test]
+fn a_3d_rows_reset_mark_stands_off_its_labels_colon() {
+    const LABEL: &str = "Axis side";
+    let mut h = ThreeD::new(app_with(SQUARE));
+    h.settle();
+    let gap = craft::ui::style::StyleCx::with_root(h.fixture.ctx(), |cx| cx.tokens.space.gap.inline);
+    for (effect, edge) in [REVOLVE, CLASSIC_REVOLVE].into_iter().flat_map(|e| [(e, None), (e, Some("right"))]) {
+        let case = format!("{effect}, edge {edge:?}");
+        assert!(h.app().three_d_dialog.is_none(), "{case}: the previous dialog is closed");
+        reopen(&mut h, json!({"effect": effect, "item": null}));
+        h.set("__page", json!("object"));
+        if let Some(edge) = edge {
+            h.set("edge", json!(edge));
+        }
+        let shapes = h.fixture.frame_shapes();
+        let texts = h.fixture.texts();
+        let label = texts
+            .iter()
+            .find(|run| run.text.trim().trim_end_matches(':').trim_end() == LABEL)
+            .unwrap_or_else(|| panic!("{case}: missing {LABEL} label"));
+        let row = label.rect.y_range();
+        let colon = if label.text.trim_end().ends_with(':') {
+            label
+        } else {
+            texts
+                .iter()
+                .filter(|run| run.text.trim() == ":" && row.contains(run.rect.center().y) && run.rect.center().x > label.rect.center().x)
+                .min_by(|a, b| a.rect.left().total_cmp(&b.rect.left()))
+                .unwrap_or_else(|| panic!("{case}: missing {LABEL} colon"))
+        };
+        let mut marks = shapes.iter().filter_map(|shape| match shape {
+            egui::Shape::Circle(mark) if row.contains(mark.center.y) => Some(mark),
+            _ => None,
+        });
+        let mark = marks.next().unwrap_or_else(|| panic!("{case}: missing {LABEL} reset mark"));
+        assert!(marks.next().is_none(), "{case}: multiple circles line up with the {LABEL} label");
+        if edge.is_none() {
+            assert_eq!(mark.fill.a(), 0, "{case}: the {LABEL} reset ring has a visible fill");
+            assert!(mark.stroke.width > 0.0 && mark.stroke.color.a() > 0, "{case}: the {LABEL} reset ring needs a visible stroke");
+        } else {
+            assert!(mark.fill.a() > 0, "{case}: the {LABEL} reset dot needs a visible fill");
+        }
+        let apart = mark.visual_bounding_rect().left() - colon.rect.right();
+        assert!(apart >= gap, "{case}: the {LABEL} reset mark is {apart} past the colon, less than {gap}");
+        h.cancel();
+    }
 }
