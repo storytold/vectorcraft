@@ -521,6 +521,26 @@ impl Tool for AnchorTool {
     fn busy(&self) -> bool {
         !matches!(self.state, State::Idle)
     }
+    fn interaction_abandoned(&mut self) {
+        self.state = State::Idle;
+        self.guides.clear();
+        self.measure = None;
+        self.space_resume = None;
+        self.translated_anchor = None;
+        self.snap = HandleSnap::default();
+    }
+    fn interaction_anchor_paths(&self) -> Vec<NodeId> {
+        match self.state {
+            State::Idle => vec![],
+            State::Convert { id, .. }
+            | State::Handle { id, .. }
+            | State::Move { id, .. }
+            | State::SpineMove { id, .. }
+            | State::SpineConvert { id, .. }
+            | State::SpineHandle { id, .. }
+            | State::Reshape { id, .. } => vec![id],
+        }
+    }
     /// Escape during an Anchor Point drag (an anchor pulled into a smooth point or moved, a
     /// handle, a segment, a blend spine's point, handle or segment) cancels it: what it moved goes
     /// back and the release does nothing. Escape after a press that has not moved yet drops the
@@ -634,17 +654,19 @@ impl Tool for AnchorTool {
                     State::Convert { id, si, ai, .. } => {
                         // Shift pressed once the drag is under way keeps the pulled-out handles at
                         // 45° steps; Shift at the press moved the anchor instead (`moving`).
-                        let q = Self::pulled_out(cx, p, ev.mods.shift, || Self::began_anchor_pos(cx, id, si, ai));
-                        Action::Preview(
-                            "path.convertAnchor".into(),
-                            json!({"id": id.0, "subpath": si, "anchor": ai, "to": "smooth", "x": q.x, "y": q.y}),
-                        )
+                        let anchor = self.translated_anchor.or_else(|| Self::began_anchor_pos(cx, id, si, ai));
+                        let q = Self::pulled_out(cx, p, ev.mods.shift, || anchor);
+                        let mut params = json!({"id": id.0, "subpath": si, "anchor": ai, "to": "smooth", "x": q.x, "y": q.y});
+                        if let Some(at) = self.translated_anchor {
+                            params["at"] = json!([at.x, at.y]);
+                        }
+                        Action::Preview("path.convertAnchor".into(), params)
                     }
                     State::Move { id, si, ai, from, start, .. } => {
                         let d = Self::move_delta(cx, start, p, ev.mods.shift);
                         self.measure = Some((p, d.x, d.y));
                         let q = from + d;
-                        if matches!(self.space_resume, Some(SpaceResume::Handle { .. })) {
+                        if matches!(self.space_resume, Some(SpaceResume::Convert { .. } | SpaceResume::Handle { .. })) {
                             self.translated_anchor = Some(q);
                         }
                         Action::Preview("path.moveAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai, "x": q.x, "y": q.y}))

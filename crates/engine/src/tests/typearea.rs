@@ -732,6 +732,29 @@ fn changing_rounded_area_handle_keeps_other_corners_live() {
 }
 
 #[test]
+fn changing_one_rounded_handle_does_not_retrim_the_other_materialized_endpoint() {
+    use vectorcraft_doc::LiveCorners;
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("path.setHandle", &json!({"id": id.0, "anchor": 1, "which": "out", "x": 200.0, "y": 70.0, "independent": true})).unwrap();
+    s.execute("path.setHandle", &json!({"id": id.0, "anchor": 2, "which": "in", "x": 200.0, "y": 110.0, "independent": true})).unwrap();
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [1, 2], "radius": 12})).unwrap();
+    let before = text(&s, id).area_frame().unwrap();
+    let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+    let endpoints: Vec<_> = live.sources()[0].iter().enumerate().filter_map(|(ai, source)| (*source == 1).then_some(ai)).collect();
+    assert_eq!(endpoints.len(), 2, "corner 1's cut has two drawn endpoints");
+    let changed = endpoints[0];
+    let untouched = endpoints[1];
+    let target = before.subpaths[0].anchors[changed].h_out + craft_geom::Vec2::new(2.0, 3.0);
+
+    s.execute("path.setHandle", &json!({"id": id.0, "anchor": changed, "which": "out", "x": target.x, "y": target.y, "independent": true})).unwrap();
+    let after = text(&s, id).area_frame().unwrap();
+    assert!(near(after.subpaths[0].anchors[changed].h_out, target));
+    assert!(near(after.subpaths[0].anchors[untouched].h_in, before.subpaths[0].anchors[untouched].h_in));
+    assert!(near(after.subpaths[0].anchors[untouched].h_out, before.subpaths[0].anchors[untouched].h_out));
+}
+
+#[test]
 fn changing_rounded_area_incoming_handle_keeps_the_drawn_handle_position() {
     use vectorcraft_doc::LiveCorners;
     let mut s = session();
@@ -788,6 +811,39 @@ fn setting_rounded_area_handle_keeps_requested_anchor_kind_and_other_corners() {
     let live = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
     assert_eq!(live.base.anchor_count(), 5);
     assert!((1..4).all(|i| live.radius(i) > 0.0));
+}
+
+#[test]
+fn editing_a_rounded_handle_closes_an_open_area_frame() {
+    let mut s = session();
+    let path = s.execute("path.create", &json!({"d": "M40 40 L200 40 L200 140 L40 140"})).unwrap();
+    let id = id_of(&s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY, "fit": "none"})).unwrap());
+    s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 10})).unwrap();
+    let before = text(&s, id).area_frame().unwrap();
+    assert!(!before.is_closed());
+    let (si, ai, anchor) = before.anchors().find(|(_, _, a)| a.has_out()).unwrap();
+    let target = anchor.h_out + craft_geom::Vec2::new(3.0, 5.0);
+
+    s.execute("path.setHandle", &json!({"id": id.0, "subpath": si, "anchor": ai, "which": "out", "x": target.x, "y": target.y, "independent": true}))
+        .unwrap();
+    assert!(text(&s, id).area_frame().unwrap().is_closed());
+}
+
+#[test]
+fn convert_anchor_applies_a_space_translation_to_an_open_area_frame() {
+    let mut s = session();
+    let path = s.execute("path.create", &json!({"d": "M40 40 L200 40 L200 140 L40 140"})).unwrap();
+    let id = id_of(&s.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": STORY, "fit": "none"})).unwrap());
+    let before = text(&s, id).area_frame().unwrap();
+    let from = before.subpaths[0].anchors[0].p;
+    let at = from + craft_geom::Vec2::new(10.0, 10.0);
+    let handle = at + craft_geom::Vec2::new(20.0, 0.0);
+
+    s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 0, "to": "smooth", "at": [at.x, at.y], "x": handle.x, "y": handle.y})).unwrap();
+    let frame = text(&s, id).area_frame().unwrap();
+    assert!(frame.is_closed());
+    assert!(near(frame.subpaths[0].anchors[0].p, at));
+    assert!(near(frame.subpaths[0].anchors[0].h_out, handle));
 }
 
 #[test]

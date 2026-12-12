@@ -46,8 +46,14 @@ impl Document {
             return (0, 0);
         }
         let own = size_of::<Document>() + ALLOC + ARC;
-        let mut w =
-            Walk { docs: [self, other], seen: [None, None], bytes: [own, own], appearances: Default::default(), text_chunks: Default::default() };
+        let mut w = Walk {
+            docs: [self, other],
+            seen: [None, None],
+            bytes: [own, own],
+            appearances: Default::default(),
+            text_chunks: Default::default(),
+            counted_text_chunks: Default::default(),
+        };
         w.list(&self.layers, &other.layers);
         for i in 0..self.symbols.len().max(other.symbols.len()) {
             match (self.symbols.get(i), other.symbols.get(i)) {
@@ -156,8 +162,10 @@ struct Walk<'a> {
     /// For each side, the appearances counted so far (by address): objects that share one (a
     /// graphic style applied to them all) count it once.
     appearances: [HashSet<usize>; 2],
-    /// Anchor chunks held anywhere across the comparison, built only for unmatched text nodes.
+    /// Anchor chunks held anywhere by the other document, built as soon as a text frame is counted.
     text_chunks: [Option<HashSet<usize>>; 2],
+    /// Anchor chunks already counted across all text nodes on each side.
+    counted_text_chunks: [HashSet<usize>; 2],
 }
 
 impl Walk<'_> {
@@ -198,9 +206,13 @@ impl Walk<'_> {
             self.alone(1, b);
             return;
         }
-        let [ca, cb] = &mut self.appearances;
-        self.bytes[0] += node_bytes(a, Some(b), ca, None);
-        self.bytes[1] += node_bytes(b, Some(a), cb, None);
+        let has_text_frame = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if text_frame_paths(t).next().is_some());
+        if has_text_frame(a) || has_text_frame(b) {
+            self.ensure_text_chunks(0);
+            self.ensure_text_chunks(1);
+        }
+        self.bytes[0] += node_bytes(a, Some(b), &mut self.appearances[0], self.text_chunks[0].as_ref(), &mut self.counted_text_chunks[0]);
+        self.bytes[1] += node_bytes(b, Some(a), &mut self.appearances[1], self.text_chunks[1].as_ref(), &mut self.counted_text_chunks[1]);
         match (a.children(), b.children()) {
             (Some(x), Some(y)) => self.list(x, y),
             (x, y) => {
@@ -224,41 +236,10 @@ impl Walk<'_> {
             return;
         }
         if matches!(&n.kind, NodeKind::Text(t) if text_frame_paths(t).next().is_some()) && self.text_chunks[side].is_none() {
-            fn add(n: &Node, chunks: &mut HashSet<usize>) {
-                let mut path_chunks = |path: &PathData| {
-                    chunks.extend(path.subpaths.iter().flat_map(|sp| sp.anchors.chunk_allocations().map(|(id, _)| id)));
-                };
-                match &n.kind {
-                    NodeKind::Text(t) => {
-                        text_frame_paths(t).for_each(&mut path_chunks);
-                        if let crate::TextKind::OnPath { path, .. } = &t.kind {
-                            path_chunks(path);
-                        }
-                    }
-                    NodeKind::Path { path, live, .. } => {
-                        path_chunks(path);
-                        if let Some(crate::LiveShape::Path { base, .. }) = live.as_deref() {
-                            path_chunks(base);
-                        }
-                    }
-                    _ => {}
-                }
-                for c in n.children().into_iter().flatten() {
-                    add(c, chunks);
-                }
-                if let Some(mask) = &n.extras().mask {
-                    add(&mask.art, chunks);
-                }
-            }
-            let other = self.docs[1 - side];
-            let mut chunks = HashSet::new();
-            for root in other.layers.iter().chain(other.symbols.iter().map(|s| &s.art)).chain(other.patterns.iter().flat_map(|p| &p.art)) {
-                add(root, &mut chunks);
-            }
-            self.text_chunks[side] = Some(chunks);
+            self.ensure_text_chunks(side);
         }
         if let (Some(b), Some(counted)) = (self.bytes.get_mut(side), self.appearances.get_mut(side)) {
-            *b += node_bytes(n, None, counted, self.text_chunks[side].as_ref());
+            *b += node_bytes(n, None, counted, self.text_chunks[side].as_ref(), &mut self.counted_text_chunks[side]);
         }
         for c in n.children().into_iter().flatten() {
             self.alone(side, c);
@@ -266,6 +247,44 @@ impl Walk<'_> {
         if let Some(m) = &n.extras().mask {
             self.alone(side, &m.art);
         }
+    }
+
+    fn ensure_text_chunks(&mut self, side: usize) {
+        if self.text_chunks[side].is_some() {
+            return;
+        }
+        fn add(n: &Node, chunks: &mut HashSet<usize>) {
+            let mut path_chunks = |path: &PathData| {
+                chunks.extend(path.subpaths.iter().flat_map(|sp| sp.anchors.chunk_allocations().map(|(id, _)| id)));
+            };
+            match &n.kind {
+                NodeKind::Text(t) => {
+                    text_frame_paths(t).for_each(&mut path_chunks);
+                    if let crate::TextKind::OnPath { path, .. } = &t.kind {
+                        path_chunks(path);
+                    }
+                }
+                NodeKind::Path { path, live, .. } => {
+                    path_chunks(path);
+                    if let Some(crate::LiveShape::Path { base, .. }) = live.as_deref() {
+                        path_chunks(base);
+                    }
+                }
+                _ => {}
+            }
+            for c in n.children().into_iter().flatten() {
+                add(c, chunks);
+            }
+            if let Some(mask) = &n.extras().mask {
+                add(&mask.art, chunks);
+            }
+        }
+        let other = self.docs[1 - side];
+        let mut chunks = HashSet::new();
+        for root in other.layers.iter().chain(other.symbols.iter().map(|s| &s.art)).chain(other.patterns.iter().flat_map(|p| &p.art)) {
+            add(root, &mut chunks);
+        }
+        self.text_chunks[side] = Some(chunks);
     }
 
     /// Whether the document across from `side` holds node `n` somewhere.
@@ -303,7 +322,13 @@ impl Walk<'_> {
 /// One node's own heap: the node, and what it owns besides its children and mask art (counted
 /// as nodes of their own). Its appearance counts unless `other`, its other version, shares it, or
 /// another node of the same side shares it and was counted already (its address is in `counted`).
-fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>, shared_text_chunks: Option<&HashSet<usize>>) -> usize {
+fn node_bytes(
+    n: &Node,
+    other: Option<&Node>,
+    counted: &mut HashSet<usize>,
+    shared_text_chunks: Option<&HashSet<usize>>,
+    counted_text_chunks: &mut HashSet<usize>,
+) -> usize {
     fn boxed<T>(b: &Option<Box<T>>) -> usize {
         b.as_ref().map_or(0, |_| ALLOC + size_of::<T>())
     }
@@ -356,7 +381,7 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>, shar
                 NodeKind::Text(t) => Some(t.as_ref()),
                 _ => None,
             });
-            ALLOC + text_bytes(t) + text_frame_bytes(t, was, shared_text_chunks)
+            ALLOC + text_bytes(t) + text_frame_bytes(t, was, shared_text_chunks, counted_text_chunks)
         }
         NodeKind::Image(im) => ALLOC + size_of::<ImageObject>() + im.key.capacity(),
         NodeKind::SymbolInstance { symbol, .. } => symbol.capacity(),
@@ -381,16 +406,17 @@ fn text_frame_paths(t: &TextObject) -> impl Iterator<Item = &PathData> {
     frame.into_iter().chain(base)
 }
 
-fn text_frame_bytes(t: &TextObject, other: Option<&TextObject>, shared: Option<&HashSet<usize>>) -> usize {
+fn text_frame_bytes(t: &TextObject, other: Option<&TextObject>, shared: Option<&HashSet<usize>>, counted: &mut HashSet<usize>) -> usize {
     // A drawn contour may share anchor chunks with its live base or either path of the
     // other history version. Count those allocations only once, and only if retained here.
-    let mut chunks: HashSet<_> = other
+    let mut excluded: HashSet<_> = other
         .into_iter()
         .flat_map(text_frame_paths)
         .flat_map(|p| p.subpaths.iter())
         .flat_map(|sp| sp.anchors.chunk_allocations().map(|(id, _)| id))
         .collect();
-    let geometry: usize = text_frame_paths(t).map(|p| path_bytes_excluding(p, &mut chunks, shared)).sum();
+    excluded.extend(shared.into_iter().flat_map(|chunks| chunks.iter().copied()));
+    let geometry: usize = text_frame_paths(t).map(|p| path_bytes_excluding(p, counted, Some(&excluded))).sum();
     geometry
         + t.frame_corners.as_deref().map_or(0, |live| {
             ALLOC
@@ -702,6 +728,70 @@ mod tests {
             }
             assert_eq!(duplicated.retained_bytes_each(&removed), (retained, removed.retained_bytes(&duplicated)));
         }
+    }
+
+    #[test]
+    fn deleting_all_copies_counts_their_shared_frame_chunks_once() {
+        let mut duplicated = Document::new(1000.0, 1000.0);
+        let mut base = shapes::rectangle(kurbo::Rect::new(0.0, 0.0, 100.0, 50.0));
+        base.subpaths[0].anchors = (0..4096).map(|i| Anchor::corner(craft_geom::Point::new(i as f64, 0.0))).collect();
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Frame", crate::CharStyle::default());
+        t.kind = crate::TextKind::Area { frame: base };
+        let id = duplicated.alloc_id();
+        let layer = duplicated.layers[0].id;
+        duplicated.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        let mut copy = duplicated.node(id).unwrap().clone();
+        copy.id = duplicated.alloc_id();
+        let copy_id = copy.id;
+        duplicated.insert(Some(layer), usize::MAX, copy).unwrap();
+
+        let mut removed = duplicated.clone();
+        removed.remove(id).unwrap();
+        removed.remove(copy_id).unwrap();
+        let mut single = duplicated.clone();
+        single.remove(copy_id).unwrap();
+
+        let all_copies = duplicated.retained_bytes(&removed);
+        let one_copy = single.retained_bytes(&removed);
+        assert!(all_copies <= one_copy + 8192, "shared chunks were counted for each text node: {all_copies} vs {one_copy}");
+    }
+
+    #[test]
+    fn paired_frame_versions_exclude_chunks_retained_by_a_sibling_frame() {
+        let mut before = Document::new(1000.0, 1000.0);
+        let count = 1024;
+        let anchors = (0..count)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * i as f64 / count as f64;
+                Anchor::corner(craft_geom::Point::new(100.0 * angle.cos(), 100.0 * angle.sin()))
+            })
+            .collect();
+        let base = craft_geom::PathData::single(craft_geom::SubPath::new(anchors, true));
+        let mut radii = vec![0.0; count];
+        radii[1] = 0.5;
+        let live = crate::LiveShape::Path { base, radii, kinds: vec![craft_geom::shapes::CornerKind::Round; count], radii_relative: false };
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Frame", crate::CharStyle::default());
+        t.kind = crate::TextKind::Area { frame: live.to_path() };
+        t.frame_corners = Some(Box::new(live));
+        let id = before.alloc_id();
+        let layer = before.layers[0].id;
+        before.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        let mut copy = before.node(id).unwrap().clone();
+        copy.id = before.alloc_id();
+        before.insert(Some(layer), usize::MAX, copy).unwrap();
+
+        let mut after = before.clone();
+        let NodeKind::Text(t) = &mut after.node_mut(id).unwrap().kind else { panic!("area fixture") };
+        let Some(live) = t.frame_corners.as_deref_mut() else { panic!("live frame") };
+        let crate::LiveShape::Path { radii, .. } = live else { panic!("path frame") };
+        radii[1] = 0.75;
+        let next_frame = live.to_path();
+        if let crate::TextKind::Area { frame } = &mut t.kind {
+            *frame = next_frame;
+        }
+
+        let old_only = before.retained_bytes(&after);
+        assert!(old_only < 16_384, "the sibling frame still owns the old drawn chunks: {old_only}");
     }
 
     #[test]

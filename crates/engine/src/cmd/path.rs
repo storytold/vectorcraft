@@ -732,6 +732,7 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
             && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
             && t.set_area_handle_with_mapping((si, ai), (out, pos), at, independent, symmetric, &mut mapped_sources)
         {
+            t.close_area_frame();
             super::typecmd::refresh_bounds(t);
             let within = t
                 .area_frame()

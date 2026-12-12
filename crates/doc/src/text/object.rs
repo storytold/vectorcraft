@@ -542,16 +542,14 @@ impl TextObject {
                 && !lc.is_cut()
             {
                 let mut base = lc.base.transformed(lc.xf);
+                let mut base_refs = Vec::with_capacity(base.anchor_count());
+                for (bsi, sp) in base.subpaths.iter().enumerate() {
+                    base_refs.extend((0..sp.anchors.len()).map(|bai| (bsi, bai)));
+                }
                 let mut mapped = Vec::with_capacity(refs.len());
                 for &(si, ai) in refs {
                     let Some(source) = lc.sources().get(si).and_then(|sp| sp.get(ai)).copied() else { return false };
-                    let mut offset = 0;
-                    let source_ref = base.subpaths.iter().enumerate().find_map(|(bsi, sp)| {
-                        let found = (offset..offset + sp.anchors.len()).contains(&source).then_some((bsi, source - offset));
-                        offset += sp.anchors.len();
-                        found
-                    });
-                    let Some(source_ref) = source_ref else { return false };
+                    let Some(&source_ref) = base_refs.get(source) else { return false };
                     mapped.push(source_ref);
                 }
                 if !move_anchors(&mut base, self.xf.inverse(), &mapped, d) {
@@ -684,8 +682,9 @@ impl TextObject {
                 && before.subpaths.iter().zip(&after.subpaths).all(|(a, b)| a.anchors.len() == b.anchors.len());
             if same_shape && let Some(lc) = crate::LiveCorners::new(&before, Some(live.as_ref())) {
                 let mut base = lc.base.transformed(lc.xf);
-                let mut radii: Vec<_> = (0..base.anchor_count()).map(|i| lc.radius(i)).collect();
-                let mut kinds: Vec<_> = (0..base.anchor_count()).map(|i| lc.kind(i)).collect();
+                let base_anchor_count = base.anchor_count();
+                let mut radii: Vec<_> = (0..base_anchor_count).map(|i| lc.radius(i)).collect();
+                let mut kinds: Vec<_> = (0..base_anchor_count).map(|i| lc.kind(i)).collect();
                 let mut sources = lc.sources().to_vec();
                 // Saved live metadata and the drawn contour can come from inconsistent input.
                 // Reject it before using drawn indices to address the source outline.
@@ -693,11 +692,11 @@ impl TextObject {
                     || sources
                         .iter()
                         .zip(&before.subpaths)
-                        .any(|(refs, sp)| refs.len() != sp.anchors.len() || refs.iter().any(|source| *source >= base.anchor_count()))
+                        .any(|(refs, sp)| refs.len() != sp.anchors.len() || refs.iter().any(|source| *source >= base_anchor_count))
                 {
                     return false;
                 }
-                let mut origins: Vec<_> = (0..base.anchor_count()).collect();
+                let mut origins: Vec<_> = (0..base_anchor_count).collect();
                 let mut expand = std::collections::BTreeSet::new();
                 for (si, (old, new)) in before_in_document.subpaths.iter().zip(&path.subpaths).enumerate() {
                     for (ai, (a, b)) in old.anchors.iter().zip(&new.anchors).enumerate() {
@@ -706,57 +705,25 @@ impl TextObject {
                         }
                     }
                 }
-                // Clearing a cut's radius materializes the whole cut, even if just one of its
-                // endpoints changed. Otherwise the unedited endpoint would disappear.
-                for source in expand.into_iter().rev() {
-                    let mut first = 0;
-                    for (si, sp) in base.subpaths.iter_mut().enumerate() {
-                        if source < first + sp.anchors.len() {
-                            let refs: Vec<_> = sources[si].iter().enumerate().filter_map(|(ai, k)| (*k == source).then_some(ai)).collect();
-                            if refs.len() > 1 {
-                                let local = source - first;
-                                // Keep every drawn endpoint of this cut, in contour order. A cut at
-                                // the first vertex wraps around the contour's start.
-                                let mut refs = refs;
-                                let wraps = refs.first() == Some(&0) && refs.last() == Some(&(before.subpaths[si].anchors.len() - 1));
-                                if wraps {
-                                    refs.rotate_right(1);
-                                }
-                                let anchors: Vec<_> = refs.iter().map(|ai| before.subpaths[si].anchors[*ai]).collect();
-                                let extra = anchors.len() - 1;
-                                sp.anchors.splice(local..=local, anchors);
-                                origins.splice(source..=source, vec![origins[source]; extra + 1]);
-                                radii.splice(source..=source, vec![0.0; extra + 1]);
-                                kinds.splice(source..=source, vec![lc.kind(source); extra + 1]);
-                                for from in &mut sources {
-                                    for k in from {
-                                        if *k > source {
-                                            *k += extra;
-                                        }
-                                    }
-                                }
-                                for (offset, ai) in refs.into_iter().enumerate() {
-                                    sources[si][ai] = source + offset;
-                                }
-                                if wraps {
-                                    // Keep the drawn contour's start at its original endpoint.
-                                    // The other endpoint belongs at the end of this subpath.
-                                    let len = sp.anchors.len();
-                                    sp.anchors.rotate_left(1);
-                                    origins[first..first + len].rotate_left(1);
-                                    radii[first..first + len].rotate_left(1);
-                                    kinds[first..first + len].rotate_left(1);
-                                    for k in &mut sources[si] {
-                                        *k = first + (*k - first + len - 1) % len;
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                        first += sp.anchors.len();
-                    }
+                let neighboring_handles =
+                    LiveCornerEdit { base: &mut base, radii: &mut radii, kinds: &mut kinds, sources: &mut sources, origins: &mut origins }
+                        .materialize_cuts(&before, &lc, expand);
+                // Materialized drawn endpoints already include trimming from their neighboring
+                // live corners. Preserve the adjacent side controls so a recut does not trim them
+                // a second time.
+                let mut base_refs = Vec::with_capacity(base.anchor_count());
+                for (bsi, sp) in base.subpaths.iter().enumerate() {
+                    base_refs.extend((0..sp.anchors.len()).map(|bai| (bsi, bai)));
                 }
                 let mut edited_handles = Vec::new();
+                for (si, ai, out) in neighboring_handles {
+                    if let (Some(&source), Some(drawn)) =
+                        (sources.get(si).and_then(|refs| refs.get(ai)), after.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)))
+                        && let Some(&(bsi, bai)) = base_refs.get(source)
+                    {
+                        edited_handles.push(((bsi, bai), out, if out { drawn.h_out } else { drawn.h_in }));
+                    }
+                }
                 let mut changed = false;
                 for (si, (old_sp, new_sp)) in before.subpaths.iter().zip(&after.subpaths).enumerate() {
                     if old_sp.closed != new_sp.closed
@@ -943,6 +910,98 @@ impl TextObject {
         if !matching {
             self.frame_corners = None;
         }
+    }
+}
+
+/// The live shape data updated together while a text-frame cut is materialized.
+struct LiveCornerEdit<'a> {
+    base: &'a mut PathData,
+    radii: &'a mut Vec<f64>,
+    kinds: &'a mut Vec<craft_geom::shapes::CornerKind>,
+    sources: &'a mut [Vec<usize>],
+    origins: &'a mut Vec<usize>,
+}
+
+impl LiveCornerEdit<'_> {
+    /// Materialize edited cuts and return adjacent side handles that a remaining live cut would
+    /// trim again unless their drawn positions are preserved.
+    fn materialize_cuts(
+        &mut self,
+        before: &PathData,
+        lc: &crate::LiveCorners<'_>,
+        expand: std::collections::BTreeSet<usize>,
+    ) -> Vec<(usize, usize, bool)> {
+        let Self { base, radii, kinds, sources, origins } = self;
+        let original_counts: Vec<_> = base.subpaths.iter().map(|sp| sp.anchors.len()).collect();
+        let mut neighboring_handles = Vec::new();
+        // Clearing a cut's radius materializes the whole cut, even if just one of its endpoints
+        // changed. Otherwise the unedited endpoint would disappear.
+        for source in expand.into_iter().rev() {
+            let mut first = 0;
+            for (si, sp) in base.subpaths.iter_mut().enumerate() {
+                if source < first + sp.anchors.len() {
+                    let refs: Vec<_> = sources[si].iter().enumerate().filter_map(|(ai, k)| (*k == source).then_some(ai)).collect();
+                    if refs.len() > 1 {
+                        let local = source - first;
+                        // Keep every drawn endpoint of this cut, in contour order. A cut at the first
+                        // vertex wraps around the contour's start.
+                        let mut refs = refs;
+                        let wraps = refs.first() == Some(&0) && refs.last() == Some(&(before.subpaths[si].anchors.len() - 1));
+                        if wraps {
+                            refs.rotate_right(1);
+                        }
+                        // The first/last materialized endpoints carry the controls of their adjacent
+                        // sides. Preserve sides that are still trimmed by a live neighboring corner.
+                        let original_count = original_counts[si];
+                        let previous = if sp.closed && local == 0 { original_count - 1 } else { local.saturating_sub(1) };
+                        let next = (local + 1) % original_count;
+                        if (sp.closed || local > 0)
+                            && lc.radius(first + previous) > 0.0
+                            && let Some(&ai) = refs.first()
+                        {
+                            neighboring_handles.push((si, ai, false));
+                        }
+                        if (sp.closed || local + 1 < original_count)
+                            && lc.radius(first + next) > 0.0
+                            && let Some(&ai) = refs.last()
+                        {
+                            neighboring_handles.push((si, ai, true));
+                        }
+                        let anchors: Vec<_> = refs.iter().map(|ai| before.subpaths[si].anchors[*ai]).collect();
+                        let extra = anchors.len() - 1;
+                        sp.anchors.splice(local..=local, anchors);
+                        origins.splice(source..=source, vec![origins[source]; extra + 1]);
+                        radii.splice(source..=source, vec![0.0; extra + 1]);
+                        kinds.splice(source..=source, vec![lc.kind(source); extra + 1]);
+                        for from in sources.iter_mut() {
+                            for k in from {
+                                if *k > source {
+                                    *k += extra;
+                                }
+                            }
+                        }
+                        for (offset, ai) in refs.into_iter().enumerate() {
+                            sources[si][ai] = source + offset;
+                        }
+                        if wraps {
+                            // Keep the drawn contour's start at its original endpoint. The other
+                            // endpoint belongs at the end of this subpath.
+                            let len = sp.anchors.len();
+                            sp.anchors.rotate_left(1);
+                            origins[first..first + len].rotate_left(1);
+                            radii[first..first + len].rotate_left(1);
+                            kinds[first..first + len].rotate_left(1);
+                            for k in &mut sources[si] {
+                                *k = first + (*k - first + len - 1) % len;
+                            }
+                        }
+                    }
+                    break;
+                }
+                first += sp.anchors.len();
+            }
+        }
+        neighboring_handles
     }
 }
 

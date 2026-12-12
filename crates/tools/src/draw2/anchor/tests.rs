@@ -59,6 +59,47 @@ fn resumed_handle_drag_keeps_space_translation_and_shift_uses_that_anchor() {
     }
 }
 
+#[test]
+fn resumed_convert_drag_keeps_space_translation() {
+    use vectorcraft_doc::{Appearance, Document, Node, Selection};
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 300.0, 300.0, 450.0));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node::path(id, path, Appearance::default_art())).unwrap();
+    let mut selected = Selection::default();
+    selected.set([id]);
+    selected.anchors.insert(id, [(0, 0)].into());
+    let paint = paint();
+    let cx = cx(&d, &selected, &paint);
+    let mut tool = AnchorTool::lent_by_pen();
+    tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 300.0));
+    tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 105.0, 305.0));
+
+    let space = Mods { space: true, ..Mods::default() };
+    tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 105.0, 305.0).with_mods(space));
+    tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 115.0, 315.0).with_mods(space));
+    let actions = tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 120.0, 330.0).with_mods(Mods { shift: true, ..Mods::default() }));
+    let Action::Preview(command, params) = &actions[0] else { panic!("resumed convert preview: {actions:?}") };
+    assert_eq!(command, "path.convertAnchor");
+    assert_eq!(params["at"], json!([110.0, 310.0]));
+    let delta = craft_geom::Vec2::new(params["x"].as_f64().unwrap() - 110.0, params["y"].as_f64().unwrap() - 310.0);
+    assert!((delta.x - delta.y).abs() < 1e-6 && delta.x > 0.0, "Shift constrains about the translated anchor: {params}");
+}
+
+#[test]
+fn lent_frame_gesture_registers_its_path_for_topology_invalidation() {
+    let id = NodeId(42);
+    let mut tool = AnchorTool::lent_by_pen();
+    tool.state = State::Handle { id, si: 0, ai: 2, out: true, start: Point::ZERO, began: true };
+    assert_eq!(tool.interaction_anchor_paths(), [id]);
+    tool.interaction_abandoned();
+    assert!(!tool.busy());
+    assert!(tool.interaction_anchor_paths().is_empty());
+    assert!(tool.space_resume.is_none());
+    assert!(tool.translated_anchor.is_none());
+}
+
 /// The Anchor Point tool has its own caret cursor, not the Pen's start-a-path one, and over a
 /// segment the Reshape Segment cursor, kept while the segment is dragged.
 #[test]
