@@ -19,7 +19,7 @@ use vectorcraft_doc::{Document, NodeId, NodeKind};
 use crate::{Overlay, Tool};
 
 pub use artboard::{ArtboardTool, EDGE_BUTTON_TIP, EDGE_BUTTON_TIP_LOCKED};
-pub use eyedropper::EyedropperTool;
+pub use eyedropper::{EyedropperTool, sample_color_at};
 pub use free::{DistortMode, FreeTransformTool};
 pub use gradient::GradientTool;
 pub(crate) use measure::end_point as measure_end_point;

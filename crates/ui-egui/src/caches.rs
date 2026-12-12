@@ -127,6 +127,9 @@ pub struct CanvasCache {
     /// outlines, with what it was found for: finding it again, which can sample a color, waits
     /// until one of those changes.
     pub hover_object: Option<(canvas::HoverObjectKey, Option<vectorcraft_doc::NodeId>)>,
+    /// The colour a Shift-click would sample at one point, so a still pointer does not sample again
+    /// each frame ([`canvas::selection::SampledColor`]).
+    pub(crate) sample_color: Option<canvas::selection::SampledColor>,
     /// Where the press of the gesture running on the canvas landed, in document points: a move carried out of the
     /// canvas drops its art there relative to the pointer (`canvas::drops`).
     pub grab: Option<Point>,

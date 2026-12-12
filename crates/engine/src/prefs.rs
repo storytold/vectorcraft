@@ -38,6 +38,11 @@ fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<S
     Ok(tag.or_else(|| vectorcraft_doc::setup::LANGUAGES.first().map(|(_, t, _)| *t)).unwrap_or_default().to_string())
 }
 
+/// Show Sampling Ring stays on when a saved preferences file has no such setting.
+fn show_sampling_ring_on() -> bool {
+    true
+}
+
 /// Application preferences (Edit → Preferences). Every field is reachable through `prefs.get` /
 /// `prefs.set {key, value}` (camelCase keys, validated against [`cmd::prefscmds::PREF_SPECS`]).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -398,6 +403,10 @@ pub struct Prefs {
     pub width_profile_order: Vec<String>,
     /// General → Use Japanese Crop Marks: the style of Create Trim Marks and Effect → Crop Marks.
     pub japanese_crop_marks: bool,
+    /// General → Show Sampling Ring: Shift with the Eyedropper draws the sampling ring. On unless
+    /// turned off; a preferences file written before the option existed leaves it on.
+    #[serde(default = "show_sampling_ring_on")]
+    pub show_sampling_ring: bool,
     /// Appearance panel → New Art Has Basic Appearance (on): new art takes one fill and stroke;
     /// off, the whole appearance of the last selection (`appearance.setNewArtBasic`).
     pub new_art_basic: bool,
@@ -766,6 +775,7 @@ impl Default for Prefs {
             width_profiles: vec![],
             width_profile_order: vec![],
             japanese_crop_marks: false,
+            show_sampling_ring: true,
             new_art_basic: true,
             color_themes: vec![],
             new_doc_presets: vec![],

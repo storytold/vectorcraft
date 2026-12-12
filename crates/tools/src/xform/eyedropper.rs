@@ -187,8 +187,10 @@ pub(crate) fn sample_source(cx: &ToolContext, p: Point) -> Option<(vectorcraft_d
 }
 
 /// The visible color under `p`, including image pixels, pattern tiles, mesh colors, intermediate
-/// gradient colors, the steps a blend draws and an envelope's distorted contents.
-pub(crate) fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
+/// gradient colors, the steps a blend draws and an envelope's distorted contents. A gradient is
+/// one colour at `p`, not the gradient fill. None where no art is drawn, which is where a click
+/// samples nothing until a miss samples the artboard paper.
+pub fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
     sample_at(cx, p).map(|(c, _)| c)
 }
 

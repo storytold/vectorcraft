@@ -1764,6 +1764,137 @@ fn a_move_of_the_selection_moves_its_marks_without_building_them() {
     assert!(kept_marks_are_current(&app), "after an undo");
 }
 
+/// The hex of a sampled colour, or none.
+fn hex(color: Option<vectorcraft_color::Color>) -> Option<String> {
+    color.map(|c| c.to_hex())
+}
+
+/// Shift's sampling ring takes one colour from the art under the pointer, a point on a gradient included, and the
+/// solid the click replaces. Reading it leaves the document as it is. The outline stays a separate question: Shift
+/// still outlines the sampled object.
+#[test]
+fn shift_sampling_ring_takes_one_color_and_leaves_the_document() {
+    let mut app = blank();
+    let gradient = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]});
+    let id = id_of(&app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 10})).unwrap());
+    app.run("paint.setFill", json!({"ids": [id.0], "gradient": gradient})).unwrap();
+    // A new rectangle has a 1 pt black stroke. The ends of the box are that stroke, so the sample
+    // would be black there until the stroke is cleared and the fill shows.
+    app.run("paint.setStroke", json!({"ids": [id.0], "none": true})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.select_tool("eyedropper");
+    let revision = app.session.active().unwrap().revision;
+    let shift = held(true, false, false, false);
+    let left = sampling_colors(&mut app, Point::new(0.0, 5.0), shift);
+    let right = sampling_colors(&mut app, Point::new(100.0, 5.0), shift);
+    assert_eq!(hex(left.0), Some("#ffffff".to_string()), "the start of the gradient");
+    assert_eq!(hex(right.0), Some("#000000".to_string()), "the end of the gradient");
+    assert_eq!(hex(left.1), Some("#ff0000".to_string()), "the solid the click replaces");
+    assert_eq!(hex(right.1), Some("#ff0000".to_string()));
+    assert_eq!(sampling_colors(&mut app, Point::new(400.0, 400.0), shift).0, None, "empty canvas has no sample");
+    assert_eq!(app.session.active().unwrap().revision, revision, "a sample changes nothing");
+    assert_eq!(hex(sampling_colors(&mut app, Point::new(0.0, 5.0), shift).0), Some("#ffffff".to_string()), "the same point again");
+}
+
+/// The ring is hidden when the click would not sample into the active fill or stroke. Shift on its own shows it.
+#[test]
+fn sampling_ring_hides_when_the_click_would_not_sample() {
+    let mut app = blank();
+    app.select_tool("eyedropper");
+    let shift = held(true, false, false, false);
+    assert!(!sampling_ring_hidden(&app, &shift), "Shift samples");
+    assert!(sampling_ring_hidden(&app, &held(true, true, false, false)), "Shift+Alt appends");
+    assert!(sampling_ring_hidden(&app, &held(true, false, false, true)), "Space pans or turns the view");
+    assert!(sampling_ring_hidden(&app, &held(true, false, true, false)), "Cmd lends a selection tool");
+    assert!(sampling_ring_hidden(&app, &NO_KEYS), "without Shift the click copies the appearance");
+    app.ui.screen_mode = 3;
+    assert!(sampling_ring_hidden(&app, &shift), "Presentation Mode");
+    app.ui.screen_mode = 0;
+    app.session.set_tool_option("imageTraceIgnoreColor", &json!({"binding": 1}));
+    assert!(sampling_ring_hidden(&app, &shift), "an armed Ignore Color pick");
+    app.session.set_tool_option("imageTraceIgnoreColor", &serde_json::Value::Null);
+    app.session.set_tool_option("brushKeyColor", &json!(true));
+    assert!(sampling_ring_hidden(&app, &shift), "an armed Key Color pick");
+    app.session.set_tool_option("brushKeyColor", &json!(false));
+    app.run("prefs.set", json!({"key": "showSamplingRing", "value": false})).unwrap();
+    assert!(sampling_ring_hidden(&app, &shift), "Show Sampling Ring is off");
+    app.run("prefs.set", json!({"key": "showSamplingRing", "value": true})).unwrap();
+    assert!(!sampling_ring_hidden(&app, &shift), "Show Sampling Ring is on");
+    app.select_tool("selection");
+    assert!(sampling_ring_hidden(&app, &shift), "another tool");
+    app.select_tool("livePaintBucket");
+    assert!(!sampling_ring_hidden(&app, &held(true, true, false, false)), "Alt+Shift on the Live Paint Bucket samples one colour");
+    assert!(sampling_ring_hidden(&app, &shift), "Shift on the bucket paints an edge");
+    assert!(sampling_ring_hidden(&app, &held(false, true, false, false)), "Alt on the bucket copies a paint");
+}
+
+/// A Live Paint Bucket stop pick whose stop is still selected samples into it. Once that stop is cleared, the click
+/// only switches back, so the ring stays hidden.
+#[test]
+fn sampling_ring_hides_when_an_armed_stop_pick_only_switches_back() {
+    let mut app = blank();
+    app.select_tool("livePaintBucket");
+    app.run("paint.editGradient", json!({"stroke": false, "kind": "linear"})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.select_tool("eyedropper");
+    app.session.set_tool_option("stop", &json!("livePaintBucket"));
+    let shift = held(true, false, false, false);
+    assert!(!sampling_ring_hidden(&app, &shift), "the selected stop still takes a sample");
+    app.run("gradient.selectStop", json!({"index": null})).unwrap();
+    assert!(sampling_ring_hidden(&app, &shift), "the click only switches back to the bucket");
+}
+
+/// Picked mesh points take a Shift-click on other art as a fill, so the bottom half is that point's colour even
+/// when the Stroke well is in front. A Shift-click on the mesh itself samples into that well, and a mesh has no
+/// stroke, so the bottom half is empty.
+#[test]
+fn sampling_ring_bottom_is_the_picked_mesh_point_on_other_art() {
+    let mut app = blank();
+    let mesh = id_of(&app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap());
+    app.run("object.mesh.create", json!({"ids": [mesh.0], "rows": 1, "cols": 1})).unwrap();
+    let other = id_of(&app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 40, "height": 40})).unwrap());
+    app.run("paint.setFill", json!({"ids": [other.0], "color": "#ff0000"})).unwrap();
+    app.run("select.set", json!({"ids": [mesh.0]})).unwrap();
+    app.select_tool("eyedropper");
+    app.session.set_tool_option("meshPoints", &json!([{"id": mesh.0, "index": 0}]));
+    app.run("paint.toggleActive", json!({"fill": false})).unwrap();
+    let shift = held(true, false, false, false);
+    let on_other = sampling_colors(&mut app, Point::new(220.0, 220.0), shift);
+    let on_mesh = sampling_colors(&mut app, Point::new(30.0, 30.0), shift);
+    assert_eq!(hex(on_other.1), Some("#ffffff".to_string()), "other art writes the picked point's fill");
+    assert_eq!(on_mesh.1, None, "the mesh has no stroke for the well in front");
+    // Ctrl does not change the click, and the outline looks the hover up with every key held.
+    let held = Mods { ctrl: true, ..shift };
+    sampling_colors(&mut app, Point::new(30.0, 30.0), held);
+    let (key, _) = app.canvas.hover_object.as_ref().expect("the ring stores the hover the outline reuses");
+    assert_eq!(key.at, Point::new(30.0, 30.0));
+    assert_eq!(key.mods, held, "the ring asks with the keys the outline will");
+}
+
+/// An armed freeform-point pick writes that point. While the point is still selected the ring shows and its bottom
+/// half is the point's colour, even though the paint is a gradient. Once the point is cleared the click only
+/// switches back, so the ring stays hidden. With no point armed, a gradient still leaves the bottom empty.
+#[test]
+fn sampling_ring_follows_an_armed_freeform_point() {
+    let mut app = blank();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 80, "height": 80})).unwrap();
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+    app.run("paint.freeform.setPoint", json!({"index": 0, "color": "#00ff00"})).unwrap();
+    app.select_tool("eyedropper");
+    let shift = held(true, false, false, false);
+    let open = sampling_colors(&mut app, Point::new(40.0, 40.0), shift);
+    assert_eq!(open.1, None, "a gradient with no armed point leaves the bottom empty");
+    assert!(!sampling_ring_hidden(&app, &shift), "Shift still samples");
+    app.session.set_tool_option("freeformPoint", &json!("selection"));
+    assert!(!sampling_ring_hidden(&app, &shift), "the selected point still takes a sample");
+    let armed = sampling_colors(&mut app, Point::new(40.0, 40.0), shift);
+    assert_eq!(hex(armed.1), Some("#00ff00".to_string()), "the click writes that point");
+    app.run("paint.freeform.selectPoint", json!({"index": null})).unwrap();
+    assert!(sampling_ring_hidden(&app, &shift), "the click only switches back");
+}
+
 /// The mesh of the anchor marks the canvas keeps.
 fn kept_mesh(app: &VectorcraftApp) -> Arc<egui::Mesh> {
     let marks = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");
