@@ -1327,6 +1327,7 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
     let mut controls = CharacterControls::new(tl!("Character"), &values, &[], &styles)
         .unit(unit)
+        .leading_unit(doc_unit(app.session.east_asian_type_unit()))
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)

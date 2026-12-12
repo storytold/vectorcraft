@@ -177,6 +177,26 @@ fn the_stroke_weight_shows_the_stroke_units_decimals() {
 }
 
 #[test]
+fn character_font_size_and_leading_use_separate_units() {
+    let mut app = app_with_rect();
+    let id = run(&mut app, "text.create", json!({"x": 10, "y": 150, "text": "日本語", "size": 24}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [id]}));
+    run(&mut app, "text.setStyle", json!({"leading": 32}));
+    run(&mut app, "prefs.set", json!({"key": "unitsType", "value": "Q"}));
+    run(&mut app, "prefs.set", json!({"key": "unitsAsianType", "value": "Ha"}));
+    let mut panel = Panel::new(app, character::show);
+    assert!(reads(panel.value("Font size"), Unit::Q, 24.0), "{:?}", panel.value("Font size"));
+    assert!(reads(panel.value("Leading"), Unit::Ha, 32.0), "{:?}", panel.value("Leading"));
+    panel.type_into("Leading", "20");
+    let id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+    let app = panel.app();
+    let node = app.session.active().unwrap().doc.node(id).unwrap();
+    let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected type") };
+    assert!((text.first_style().leading.unwrap() - 20.0 * 72.0 / 101.6).abs() < 0.0001);
+    assert_eq!(text.first_style().size, 24.0);
+}
+
+#[test]
 fn the_preferences_dialog_shows_the_documents_units() {
     let mut app = app_with_rect();
     run(&mut app, "document.setUnits", json!({"units": "Millimeters"}));

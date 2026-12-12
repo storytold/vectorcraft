@@ -1235,7 +1235,7 @@ mod tests {
         for bad in [
             json!({"stroke": "inches", "general": "points"}),
             json!({"stroke": "inches", "asianType": "q"}),
-            json!({"stroke": "inches", "type": "q"}),
+            json!({"stroke": "inches", "type": "ha"}),
             json!({"stroke": "furlongs"}),
             json!({"stroke": 3}),
             json!([]),

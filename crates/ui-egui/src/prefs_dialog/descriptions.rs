@@ -181,8 +181,8 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "The unit for new documents from built-in sizes other than pixel sizes and for opened files that record no unit; choosing one here and clicking OK also sets the active document's units.",
     ),
     ("unitsStroke", "Stroke weights, dashes and gaps show in this unit, and numbers typed for them are read in it."),
-    ("unitsType", "Type sizes, leading and baseline shift show in this unit, and numbers typed for them are read in it."),
-    ("unitsAsianType", "The unit for East Asian type measurements, which no field uses yet."),
+    ("unitsType", "Type sizes and baseline shift show in this unit, and numbers typed for them are read in it."),
+    ("unitsAsianType", "Leading in the Character controls shows in this unit and reads bare numbers in it."),
     ("numbersWithoutUnitsArePoints", "When on, a number typed without a unit into a field in picas is read in points."),
     ("identifyObjectsBy", "With XML ID, object names show as XML IDs in the Layers panel, the Variables panel and Layer Options."),
     // Guides & Grid
