@@ -1,6 +1,6 @@
 use super::compare::{
-    MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageView, compare, comparison_samples, difference,
-    pixels_compared,
+    MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
+    comparison_samples, pixels_compared,
 };
 use super::plan::{made_only, make_slots, plan, readable_all};
 use super::slots::{
@@ -2068,8 +2068,9 @@ fn shown_artboard(doc: &Document, visible: &Document, page: Page, page_rect: Rec
         return *only;
     }
     let mut best: Option<(usize, f64)> = None;
+    let mut comparison = None;
     for (i, a) in sized.iter().filter_map(|&i| Some((i, doc.artboards.get(i)?))) {
-        let d = difference(visible, page_rect, doc, a.rect).any;
+        let d = comparison.get_or_insert_with(|| PageComparison::new(visible, page_rect, doc)).difference(a.rect);
         if best.is_none_or(|(_, b)| d < b) {
             best = Some((i, d));
         }
@@ -2130,8 +2131,9 @@ fn page_boards(doc: &Document, visible: &Document, first: usize, pages: &[Rect])
                 let weigh: Vec<usize> = many.iter().copied().take(MAX_BOARDS_WEIGHED.saturating_sub(weighed)).collect();
                 weighed += weigh.len();
                 let mut best: Option<(usize, f64)> = None;
+                let mut comparison = None;
                 for (j, a) in weigh.iter().filter_map(|&j| Some((j, boards.get(j)?))) {
-                    let d = difference(visible, *page, doc, a.rect).any;
+                    let d = comparison.get_or_insert_with(|| PageComparison::new(visible, *page, doc)).difference(a.rect);
                     if best.is_none_or(|(_, b)| d < b) {
                         best = Some((j, d));
                     }
@@ -2538,6 +2540,7 @@ mod candidate_tests {
         // third page has no weighing left and takes artboard 18.
         let shown = page_boards(&doc, &page, 0, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
         assert_eq!(shown, Some(vec![0.0, 150.0, wide]));
+        assert_eq!(super::super::compare::take_reference_page_draws(), 1);
     }
 
     /// The first page of a PDF of some artboards shows an artboard that leaves one for each later
@@ -2570,6 +2573,7 @@ mod candidate_tests {
         let fits = |r: &Rect| (r.width() - 100.0).abs() <= 0.5 && (r.height() - 100.0).abs() <= 0.5;
         let first = shown_artboard(&doc, &page, Page::Artboard, pages[0], fits);
         assert_eq!(first, 0);
+        assert_eq!(super::super::compare::take_reference_page_draws(), 1);
         let shown = page_boards(&doc, &page, first, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
         assert_eq!(shown, Some(vec![0.0, 150.0]));
     }

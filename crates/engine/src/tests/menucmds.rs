@@ -4498,6 +4498,85 @@ fn insert_character_goes_to_the_type_tool_caret() {
     assert_eq!(plain(&s, t), "ab\u{2028}Xcd", "the replacement is one undo step");
 }
 
+/// `type.insert {font?, style?}` sets the inserted text alone in that font: the rest of its
+/// formatting, a glyph choice aside, is that of the text it goes into. Text in that font already
+/// keeps its Variable Font settings, and a font that isn't available comes with a warning.
+#[test]
+fn inserted_characters_take_the_given_font() {
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY, variable_font};
+    vectorcraft_text::FontDb::global().add_font(variable_font().expect("the test font builds"));
+    let own = vectorcraft_text::FALLBACK_FAMILY;
+    let runs = |s: &Session, id: NodeId| match &node(s, id).kind {
+        NodeKind::Text(t) => t.runs.iter().map(|r| (r.text.clone(), r.style.font_family.clone(), r.style.font_style.clone(), r.style.size)).collect(),
+        _ => Vec::new(),
+    };
+    let run = |text: &str, font: &str, style: &str| (text.to_string(), font.to_string(), style.to_string(), 30.0);
+    let mut s = session();
+    let (a, b) = (text(&mut s, "ab"), text(&mut s, "cd"));
+    s.execute("text.setStyle", &json!({"ids": [a.0, b.0], "font": own, "style": "Regular", "size": 30})).unwrap();
+    s.execute("text.setRangeStyle", &json!({"id": b.0, "start": 1, "end": 2, "font": VARIABLE_FAMILY, "fontAxes": {"wght": 650}})).unwrap();
+    let steps = undo_len(&s);
+    let r = s.execute("type.insert", &json!({"text": "l", "font": VARIABLE_FAMILY, "ids": [a.0, b.0]})).unwrap();
+    assert_eq!(r, json!({"ids": [a.0, b.0]}));
+    assert_eq!(undo_len(&s), steps + 1);
+    assert_eq!(runs(&s, a), [run("ab", own, "Regular"), run("l", VARIABLE_FAMILY, "Regular")]);
+    // The same font by its PostScript name is no other font.
+    s.execute("type.insert", &json!({"text": "n", "font": "VaritestSans-Regular", "ids": [b.0]})).unwrap();
+    assert_eq!(runs(&s, b), [run("c", own, "Regular"), run("dln", VARIABLE_FAMILY, "Regular")]);
+    let NodeKind::Text(t) = &node(&s, b).kind else { panic!("not text") };
+    assert_eq!(t.runs[1].style.font_axes.get("wght"), Some(&650.0), "its own font keeps the axes");
+
+    // A style alone, and empty text, which takes the font without an empty run left over.
+    s.execute("type.insert", &json!({"text": "n", "style": "Bold", "ids": [a.0]})).unwrap();
+    assert_eq!(runs(&s, a).last(), Some(&run("n", VARIABLE_FAMILY, "Bold")));
+    s.execute("text.setText", &json!({"ids": [a.0], "text": ""})).unwrap();
+    s.execute("type.insert", &json!({"text": "x", "font": own, "style": "Regular", "ids": [a.0]})).unwrap();
+    assert_eq!(runs(&s, a), [run("x", own, "Regular")]);
+
+    // A missing font, and then the text is in it already; and a value that is no font.
+    for _ in 0..2 {
+        let r = s.execute("type.insert", &json!({"text": "y", "font": "No Such Family 4711", "ids": [a.0]})).unwrap();
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains("No Such Family 4711")), "{r}");
+    }
+    let before = (undo_len(&s), runs(&s, a));
+    for p in [json!({"text": "z", "font": 5, "ids": [a.0]}), json!({"text": "z", "style": true, "ids": [a.0]})] {
+        assert!(s.execute("type.insert", &p).is_err(), "{p}");
+    }
+    assert_eq!((undo_len(&s), runs(&s, a)), before, "a refused value changes nothing");
+
+    // At the Type tool's caret: deleting the selected text leaves the surrounding font alone.
+    // The next nonempty insertion can choose its own font.
+    sel(&mut s, &[b]);
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b.0, "anchor": 0, "caret": 4}));
+    s.execute("type.insert", &json!({"text": "", "font": VARIABLE_FAMILY})).unwrap();
+    assert_eq!(runs(&s, b), [run("", own, "Regular")]);
+    s.execute("type.insert", &json!({"text": "n", "font": VARIABLE_FAMILY})).unwrap();
+    assert_eq!(runs(&s, b), [run("n", VARIABLE_FAMILY, "Regular")]);
+}
+
+/// With Performance › Real-time Drawing and Editing off, the typing waits for its session to end: a
+/// character inserted while typing applies it first, as a step of its own, and goes in at the
+/// caret after it.
+#[test]
+fn inserting_a_character_while_deferred_typing_keeps_the_typing() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    s.prefs.placeholder_text = false;
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    for k in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(k, 50.0, 300.0), v).unwrap();
+    }
+    let t = s.doc().unwrap().selection.objects[0];
+    s.tool_text("ab", v).unwrap();
+    s.execute("type.insert", &json!({"text": "c"})).unwrap();
+    assert_eq!(plain(&s, t), "abc");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(plain(&s, t), "ab", "the insertion is a step of its own");
+}
+
 /// `type.insert` by code (#5108): `code` as a Windows Alt+0 code types (Windows-1252 for
 /// 128–159, the code point otherwise), `unicode` as a hex code point.
 #[test]
@@ -4677,12 +4756,132 @@ fn rotating_a_ruler_guide_makes_an_angled_guide() {
     assert!(a.midpoint(b).distance(mid) < 1e-6 && close(a.distance(b), len), "it turns about its middle");
     // Counter-clockwise on the page: the downward vertical line now points 30° toward the right.
     assert!(close(line_angle(&ends), 60.0), "{ends:?}");
+    // Its bounding box turned with it: the box angle is the turn, which `absolute` reads.
+    assert!(close(node(&s, path).bbox_angle, 30.0), "{}", node(&s, path).bbox_angle);
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert!(close(line_angle(&line_ends(&s, path).0), 30.0));
+    assert!(close(node(&s, path).bbox_angle, 60.0), "{}", node(&s, path).bbox_angle);
+    // An absolute 0° stands it upright again, about its middle.
+    s.execute("object.rotate", &json!({"angle": 0, "absolute": true})).unwrap();
+    let (ends, _) = line_ends(&s, path);
+    assert!(close(line_angle(&ends), 90.0), "{ends:?}");
+    assert!(close(ends[0].0, 100.0) && close(ends[1].0, 100.0), "{ends:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(guides(&s), vec![(true, 100.0)]);
     assert!(s.doc().unwrap().doc.node(path).is_none());
+}
+
+/// A horizontal and a vertical ruler guide reflected with art across a slanted axis become guide paths whose boxes
+/// turn as the art's box does, so the selection box keeps that angle.
+#[test]
+fn reflecting_ruler_guides_keeps_their_box_axes_together() {
+    let mut s = session();
+    let a = rect(&mut s, 300.0, 100.0, 100.0, 50.0);
+    s.execute("guide.add", &json!({"vertical": false, "pos": 45})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("guide.select", &json!({"indexes": [0, 1], "toggle": true})).unwrap();
+    s.execute("object.reflect", &json!({"axis": 75})).unwrap();
+    assert!(guides(&s).is_empty(), "both ruler guides become paths");
+    let paths: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
+    assert_eq!(paths.len(), 2, "both guide paths are selected with the art");
+    for id in &paths {
+        assert!(matches!(node(&s, *id).kind, NodeKind::Path { guide: true, .. }), "the path is a guide");
+    }
+    let angle = node(&s, a).bbox_angle;
+    assert!(!close(angle, 0.0), "the art's box turns: {angle}");
+    for id in &paths {
+        assert!(close(node(&s, *id).bbox_angle, angle), "each guide path's box turns as the art's: {}", node(&s, *id).bbox_angle);
+    }
+    let all = selected(&s);
+    assert!(close(s.doc().unwrap().doc.bbox_angle(&all), angle), "the selection box keeps that angle");
+}
+
+/// A rotation notes `guideBox` in the journal, whatever is selected, and its replay turns a guide path's box as the
+/// command did; `guideBox: false` leaves the box square, is kept in the journal and is repeated by Transform Again. A
+/// move notes nothing. A saved step without `guideBox`
+/// (recorded before guide paths' boxes turned) leaves the box square to the page, so an absolute 45° recorded after it
+/// turns the line as far as when it was recorded.
+#[test]
+fn a_saved_rotate_without_guide_box_keeps_the_guide_path_square() {
+    let turned = |s: &mut Session, guide_box: Option<bool>| {
+        s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+        let mut p = json!({"angle": 30});
+        if let Some(on) = guide_box {
+            p["guideBox"] = json!(on);
+        }
+        s.replay("object.rotate", &p).unwrap();
+        let [path] = selected(s)[..] else { panic!("one guide path selected") };
+        path
+    };
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["guideBox"], true, "{:?}", s.journal.last());
+    // Transforms of art alone note it too, even when the resolved matrix is axis-aligned, so replaying on another
+    // selection turns the guide path's box. A move always translates and notes nothing.
+    let r = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    sel(&mut s, &[r]);
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["guideBox"], true, "{:?}", s.journal.last());
+    // This resolves to a quarter turn here, but replaying on unrotated art would turn by 120 degrees.
+    s.execute("object.rotate", &json!({"angle": 120, "absolute": true})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["guideBox"], true, "{:?}", s.journal.last());
+    s.execute("object.scale", &json!({"sx": 150, "basis": "page"})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["guideBox"], true, "{:?}", s.journal.last());
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("guideBox").is_none(), "{:?}", s.journal.last());
+    s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("guideBox").is_none(), "{:?}", s.journal.last());
+    // guideBox: false leaves the box square, the journal keeps the false, and Transform Again repeats it.
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30, "guideBox": false})).unwrap();
+    let [path] = selected(&s)[..] else { panic!("one guide path selected") };
+    assert!(close(node(&s, path).bbox_angle, 0.0), "guideBox false: {}", node(&s, path).bbox_angle);
+    assert_eq!(s.journal.last().unwrap().1["guideBox"], false, "{:?}", s.journal.last());
+    sel(&mut s, &[]);
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    let [again] = selected(&s)[..] else { panic!("the second guide path selected") };
+    assert!(again != path && close(node(&s, again).bbox_angle, 0.0), "Transform Again: {}", node(&s, again).bbox_angle);
+    assert_eq!(s.journal.last().unwrap().1["guideBox"], false, "{:?}", s.journal.last());
+    assert!(s.execute("object.rotate", &json!({"angle": 30, "guideBox": 1})).is_err(), "guideBox must be a bool");
+    // An old saved repeat leaves the new guide path's box square even after a live rotation stored true.
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let [path] = selected(&s)[..] else { panic!("one guide path selected") };
+    assert!(close(node(&s, path).bbox_angle, 30.0), "default rotation: {}", node(&s, path).bbox_angle);
+    sel(&mut s, &[]);
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.replay("object.transformAgain", &json!({})).unwrap();
+    let [again] = selected(&s)[..] else { panic!("the second guide path selected") };
+    assert!(again != path && close(node(&s, again).bbox_angle, 0.0), "an old saved repeat: {}", node(&s, again).bbox_angle);
+    // Store true again so a null option must apply the same legacy fallback as an omitted key.
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    sel(&mut s, &[]);
+    s.execute("guide.add", &json!({"vertical": false, "pos": 500})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.replay("object.transformAgain", &json!({"guideBox": null})).unwrap();
+    let [null_again] = selected(&s)[..] else { panic!("the third guide path selected") };
+    assert!(null_again != again && close(node(&s, null_again).bbox_angle, 0.0), "a null saved repeat: {}", node(&s, null_again).bbox_angle);
+    let mut s = session();
+    let path = turned(&mut s, Some(true));
+    assert!(close(node(&s, path).bbox_angle, 30.0), "a replay noted with guideBox: {}", node(&s, path).bbox_angle);
+    let mut s = session();
+    let path = turned(&mut s, None);
+    assert!(close(node(&s, path).bbox_angle, 0.0), "an old saved step: {}", node(&s, path).bbox_angle);
+    s.replay("object.rotate", &json!({"angle": 45, "absolute": true})).unwrap();
+    assert!(close(line_angle(&line_ends(&s, path).0), 180.0 - 75.0), "{:?}", line_ends(&s, path).0);
 }
 
 /// A ruler guide turned by a quarter turn stays a ruler guide, horizontal now, through the same
@@ -4756,6 +4955,20 @@ fn a_ruler_guide_rotates_with_the_selected_art() {
     assert!(!s.doc().unwrap().selection.anchors.is_empty());
     s.execute("object.rotate", &json!({"angle": 90})).unwrap();
     assert!(!guides(&s)[0].0, "the vertical guide is horizontal now: {:?}", guides(&s));
+    // An oblique turn of direct-selected anchors turns the guide path's box unless guideBox is false.
+    for (params, angle) in [(json!({"angle": 30}), 30.0), (json!({"angle": 30, "guideBox": false}), 0.0)] {
+        let mut s = session();
+        let a = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+        s.execute("guide.add", &json!({"vertical": true, "pos": 600})).unwrap();
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+        assert!(!s.doc().unwrap().selection.anchors.is_empty());
+        s.execute("object.rotate", &params).unwrap();
+        assert!(guides(&s).is_empty(), "the ruler guide becomes a guide path");
+        let paths: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
+        let [path] = paths[..] else { panic!("the guide path is selected with the anchors") };
+        assert!(close(node(&s, path).bbox_angle, angle), "{}: {}", params, node(&s, path).bbox_angle);
+    }
 }
 
 /// The reply to a transform lists the guide paths it makes of ruler guides: for a guide alone,
@@ -6180,6 +6393,130 @@ fn crop_image_trim_cuts_to_the_opaque_pixels_as_they_are() {
     let r = s.execute("object.cropImage", &json!({"trim": true})).unwrap();
     assert_eq!((r["trimmed"].as_bool(), r["width"].as_u64()), (Some(false), Some(30)), "{r}");
     assert_eq!(bounds(&s, img), b);
+}
+
+/// A crop on the pixel grid and a trim keep the samples as the file stores them (gray or color, 8
+/// or 16 bits), its compatible ICC profile and its resolution; a pixel-grid crop resampled to a
+/// resolution keeps the compatible profile and gray. Undo brings the image back.
+#[test]
+fn crop_and_trim_keep_the_samples_depth_and_icc_profile() {
+    use image::{DynamicImage, ImageEncoder as _, imageops::crop_imm};
+    // A made-up ICC profile for color space `space`.
+    let profile = |space: &[u8; 4]| {
+        let mut icc = vec![7u8; 588];
+        icc[..4].copy_from_slice(&588u32.to_be_bytes());
+        icc[12..16].copy_from_slice(b"mntr");
+        icc[16..20].copy_from_slice(space);
+        icc[36..40].copy_from_slice(b"acsp");
+        icc
+    };
+    // 40 × 30 px, transparent past the block at (10, 5)–(30, 25) px, its left column barely there.
+    let v = |x: u32, y: u32| u16::try_from(0x1234 + x * 0x0403 + y * 0x0211).unwrap();
+    let alpha = |x: u32, y: u32| match ((10..30).contains(&x) && (5..25).contains(&y), x) {
+        (false, _) => 0,
+        (true, 10) => 1,
+        (true, _) => u16::MAX,
+    };
+    let rgba16 = image::ImageBuffer::from_fn(40, 30, |x, y| image::Rgba([v(x, y), v(y, x), u16::MAX - v(x, y), alpha(x, y)]));
+    let graya16 = image::ImageBuffer::from_fn(40, 30, |x, y| image::LumaA([v(x, y), alpha(x, y)]));
+    let rgba8 = image::RgbaImage::from_fn(40, 30, |x, y| image::Rgba([(v(x, y) >> 8) as u8, 9, 200, alpha(x, y).min(255) as u8]));
+    let graya8 = image::GrayAlphaImage::from_fn(40, 30, |x, y| image::LumaA([(v(x, y) >> 8) as u8, alpha(x, y).min(255) as u8]));
+    let rgb16 = image::ImageBuffer::from_fn(40, 30, |x, y| image::Rgb([v(x, y), v(y, x), 0x00FF]));
+    let gray16 = image::ImageBuffer::from_fn(40, 30, |x, y| image::Luma([v(x, y)]));
+    // (what, the pixels, the block cut out of them)
+    let cases = [
+        ("RGBA 16", DynamicImage::ImageRgba16(rgba16.clone()), DynamicImage::ImageRgba16(crop_imm(&rgba16, 10, 5, 20, 20).to_image())),
+        ("gray and alpha 16", DynamicImage::ImageLumaA16(graya16.clone()), DynamicImage::ImageLumaA16(crop_imm(&graya16, 10, 5, 20, 20).to_image())),
+        ("RGBA 8", DynamicImage::ImageRgba8(rgba8.clone()), DynamicImage::ImageRgba8(crop_imm(&rgba8, 10, 5, 20, 20).to_image())),
+        ("gray and alpha 8", DynamicImage::ImageLumaA8(graya8.clone()), DynamicImage::ImageLumaA8(crop_imm(&graya8, 10, 5, 20, 20).to_image())),
+        ("RGB 16", DynamicImage::ImageRgb16(rgb16.clone()), DynamicImage::ImageRgb16(crop_imm(&rgb16, 10, 5, 20, 20).to_image())),
+        ("gray 16", DynamicImage::ImageLuma16(gray16.clone()), DynamicImage::ImageLuma16(crop_imm(&gray16, 10, 5, 20, 20).to_image())),
+    ];
+    for (what, px, want) in cases {
+        let icc = profile(if px.color().has_color() { b"RGB " } else { b"GRAY" });
+        let mut png = Vec::new();
+        let mut enc = image::codecs::png::PngEncoder::new(&mut png);
+        enc.set_icc_profile(icc.clone()).unwrap();
+        px.write_with_encoder(enc).unwrap();
+        let png = crate::cmd::fileio::ppi::with_png_resolution(&png, (144.0, 144.0));
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "art.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let img = selected(&s)[0];
+        let stored = |s: &Session| {
+            let NodeKind::Image(im) = node(s, img).kind else { panic!("an image") };
+            s.doc().unwrap().doc.images[&im.key].bytes.clone()
+        };
+        let opened = stored(&s);
+        let b = bounds(&s, img);
+        let pt = b.width() / 40.0;
+        let block = Rect::new(b.x0 + 10.0 * pt, b.y0 + 5.0 * pt, b.x0 + 30.0 * pt, b.y0 + 25.0 * pt);
+        let rect = json!([block.x0, block.y0, block.width(), block.height()]);
+        // Only an image with alpha has anything to trim.
+        let runs = [(json!({ "rect": rect }), "crop"), (json!({"trim": true}), "trim")];
+        for (p, run) in runs.into_iter().take(if px.color().has_alpha() { 2 } else { 1 }) {
+            let case = format!("{what}, {run}");
+            s.execute("object.cropImage", &p).unwrap();
+            let bytes = stored(&s);
+            let (cut, kept) = vectorcraft_doc::decode::decode_within(&bytes, crate::cmd::fileio::MAX_RASTER_ALLOC).unwrap().unwrap();
+            assert!(cut == want, "{case}: {:?} pixels of {:?}", (cut.width(), cut.height()), cut.color());
+            assert_eq!(kept.as_deref(), Some(icc.as_slice()), "{case}: the ICC profile");
+            let ppi = crate::cmd::fileio::ppi::resolution(&bytes).unwrap_or_default();
+            assert!((ppi.0 - 144.0).abs() < 0.1 && (ppi.1 - 144.0).abs() < 0.1, "{case}: {ppi:?} ppi");
+            let c = bounds(&s, img);
+            assert!(close(c.x0, block.x0) && close(c.y0, block.y0) && close(c.x1, block.x1) && close(c.y1, block.y1), "{case}: {c:?}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(stored(&s) == opened, "{case}: undone");
+        }
+        s.execute("object.cropImage", &json!({"rect": rect, "ppi": 18.0 / pt})).unwrap();
+        let bytes = stored(&s);
+        let (cut, kept) = vectorcraft_doc::decode::decode_within(&bytes, crate::cmd::fileio::MAX_RASTER_ALLOC).unwrap().unwrap();
+        assert_eq!((cut.width(), cut.height(), cut.color().has_color()), (5, 5, px.color().has_color()), "{what}, resampled");
+        assert_eq!(kept.as_deref(), Some(icc.as_slice()), "{what}, resampled: the ICC profile");
+    }
+}
+
+/// Trimming an image without transparent borders changes nothing, and a fully transparent
+/// image is refused without an edit, for both sample depths and both alpha layouts.
+#[test]
+fn crop_image_trim_no_op_and_transparent_failure_keep_the_original() {
+    use image::DynamicImage as D;
+    let opaque = [
+        D::ImageLuma8(image::GrayImage::from_pixel(4, 3, image::Luma([9]))),
+        D::ImageLuma16(image::ImageBuffer::from_pixel(4, 3, image::Luma([0x1234]))),
+        D::ImageRgb8(image::RgbImage::from_pixel(4, 3, image::Rgb([9, 20, 30]))),
+        D::ImageRgb16(image::ImageBuffer::from_pixel(4, 3, image::Rgb([0x1234, 20, 30]))),
+    ];
+    let alpha = [0, 1].into_iter().flat_map(|a| {
+        [
+            D::ImageLumaA8(image::GrayAlphaImage::from_pixel(4, 3, image::LumaA([9, a]))),
+            D::ImageLumaA16(image::ImageBuffer::from_pixel(4, 3, image::LumaA([0x1234, u16::from(a)]))),
+            D::ImageRgba8(image::RgbaImage::from_pixel(4, 3, image::Rgba([9, 20, 30, a]))),
+            D::ImageRgba16(image::ImageBuffer::from_pixel(4, 3, image::Rgba([0x1234, 20, 30, u16::from(a)]))),
+        ]
+        .into_iter()
+        .map(move |px| (px, a == 0))
+    });
+    for (px, transparent) in opaque.into_iter().map(|px| (px, false)).chain(alpha) {
+        let mut png = Vec::new();
+        px.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "art.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let img = selected(&s)[0];
+        let original = node(&s, img);
+        let before = s.doc().unwrap().history.undo.len();
+        let result = s.execute("object.cropImage", &json!({"trim": true}));
+        if transparent {
+            assert!(result.unwrap_err().to_string().contains("the image is fully transparent"));
+        } else {
+            assert_eq!(result.unwrap()["trimmed"], false);
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), before);
+        let NodeKind::Image(im) = node(&s, img).kind else { panic!("an image") };
+        assert_eq!(node(&s, img), original);
+        assert_eq!(s.doc().unwrap().doc.images[&im.key].bytes.as_slice(), png.as_slice());
+    }
 }
 
 #[test]
