@@ -15,7 +15,7 @@ use super::super::{Result, Session, bad, check_numbers, number_or, parse_range, 
 use super::{err, source};
 
 /// The `document.open` options besides the file. The PDF ones (pages, box, password, text,
-/// layers) and the DXF ones are ignored by other formats.
+/// layers) and the DXF and SVG options are ignored by other formats.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoadOptions {
     /// 1-based pages to import, such as `"2-3, 5"`; `None` = every page.
@@ -46,6 +46,8 @@ pub struct LoadOptions {
     pub import_slices: bool,
     /// How a DXF drawing comes in (the `dxf` param, see [`super::dxfimport`]).
     pub dxf: vectorcraft_cad::ImportOptions,
+    /// Sizing of SVG art read through the standard SVG parser.
+    pub svg_sizing: vectorcraft_svg::ImportSizing,
     /// An Illustrator EPS or `.ai` that carries the editing copy of its art opens from it (its
     /// layers, hidden objects and the art outside its artboards); else only what its page or PDF
     /// part prints comes in.
@@ -86,6 +88,7 @@ impl Default for LoadOptions {
             hidden_layers: false,
             import_slices: true,
             dxf: Default::default(),
+            svg_sizing: Default::default(),
             editing_data: true,
             trust_editing_data: false,
             legacy_names: vectorcraft_eps::NameEncoding::default(),
@@ -104,7 +107,7 @@ impl LoadOptions {
     /// is given), `layers` (true | false), `hiddenLayers` (true | false),
     /// `importSlices` (true | false), `editingData` (true | false | `always`), `embeddedFonts` (true | false),
     /// `legacyNameEncoding` (one of [`vectorcraft_eps::NameEncoding::LABELS`]), `linkPages` (true |
-    /// false) and `dxf` (the DXF import options).
+    /// false), `dxf` (the DXF import options) and `svgSizing` (`legacy` | `standard`).
     pub fn from_params(cmd: &str, p: &Value) -> Result<Self> {
         let pages = match p.get("pages").filter(|v| !v.is_null()).or_else(|| p.get("page").filter(|v| !v.is_null())) {
             None => None,
@@ -162,6 +165,12 @@ impl LoadOptions {
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "linkPages must be true or false"))?,
         };
         let dxf = super::dxfimport::options(cmd, p.get("dxf"))?;
+        use vectorcraft_svg::ImportSizing;
+        let svg_sizing = match text_param(p, "svgSizing", cmd)?.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("legacy") => ImportSizing::Legacy,
+            Some("standard") => ImportSizing::Standard,
+            Some(_) => return Err(bad(cmd, "svgSizing must be legacy or standard")),
+        };
         let embedded_fonts = match p.get("embeddedFonts").filter(|v| !v.is_null()) {
             None => true,
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "embeddedFonts must be true or false"))?,
@@ -179,6 +188,7 @@ impl LoadOptions {
             hidden_layers,
             import_slices,
             dxf,
+            svg_sizing,
             editing_data,
             trust_editing_data,
             embedded_fonts,
