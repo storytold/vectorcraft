@@ -335,17 +335,37 @@ fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.deletePoint";
     let i = point_index(s, p, C)?;
+    let selected = s.freeform_point;
+    let saved = s.press_point;
+    let outside = !s.in_tool_actions && !s.previewing;
+    let count = |point: Option<(usize, StopOwner)>| point.and_then(|(_, owner)| owner.freeform_point_count(s));
+    let selected_count = count(selected);
+    let saved_count = if outside { count(saved.flatten()) } else { None };
     edit(s, p, C, |f, _| {
         check_index(f, i)?;
         if f.remove_point(i) { Ok(()) } else { Err("a freeform gradient keeps at least one point".into()) }
     })?;
     // The points after it moved down one.
-    let sel = s.selected_freeform_point().and_then(|j| match j.cmp(&i) {
+    let after_delete = |j: usize| match j.cmp(&i) {
         std::cmp::Ordering::Less => Some(j),
         std::cmp::Ordering::Equal => None,
         std::cmp::Ordering::Greater => Some(j - 1),
-    });
-    s.select_freeform_point(sel);
+    };
+    // A preview may have cleared only the visible mark. Explicit targets can edit another
+    // object, proxy or appearance row: adjust each mark only when its own paint lost a point.
+    let adjust = |point: Option<(usize, StopOwner)>, before: Option<usize>| {
+        point.and_then(|(j, owner)| {
+            if before.zip(owner.freeform_point_count(s)).is_some_and(|(before, after)| after < before) {
+                after_delete(j).map(|j| (j, owner))
+            } else {
+                Some((j, owner))
+            }
+        })
+    };
+    let selected = adjust(selected, selected_count);
+    let saved = if outside { saved.map(|point| adjust(point, saved_count)) } else { saved };
+    s.freeform_point = selected;
+    s.press_point = saved;
     Ok(json!({ "index": i }))
 }
 

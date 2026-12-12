@@ -355,6 +355,8 @@ pub struct StopOwner {
     /// The object whose paint the active proxy shows: a Live Paint group without faces (or edges)
     /// first in the selection shows the next object's.
     source: Option<NodeId>,
+    /// The paint row on `source` (`None`: topmost), independently of the panel's raw row.
+    source_item: Option<usize>,
     part: bool,
     fill: bool,
     item: Option<usize>,
@@ -365,10 +367,12 @@ pub struct StopOwner {
 impl StopOwner {
     pub(crate) fn of(s: &Session) -> Self {
         let st = s.active();
+        let source = s.proxy_source(!s.fill_active).map(|(n, item)| (n.id, item));
         Self {
             doc: st.map(|d| d.uid),
             object: st.and_then(|d| d.selection.objects.first().copied()),
-            source: s.proxy_source(!s.fill_active).map(|(n, _)| n.id),
+            source: source.map(|(id, _)| id),
+            source_item: source.and_then(|(_, item)| item),
             part: st.is_some_and(|d| d.selection.symbol_part.is_some()),
             fill: s.fill_active,
             item: s.appearance_item(),
@@ -379,6 +383,13 @@ impl StopOwner {
     /// The tool whose gradient the stop is on; None for the selection's paint.
     pub(crate) fn painter(&self) -> Option<&'static str> {
         self.painter
+    }
+
+    /// Point count on this mark's paint, even when another proxy or object is active.
+    pub(crate) fn freeform_point_count(self, s: &Session) -> Option<usize> {
+        let st = s.docs.iter().find(|st| Some(st.uid) == self.doc)?;
+        let n = st.doc.node(self.source?)?;
+        Some(n.proxy_freeform(!self.fill, self.source_item)?.0.points.len())
     }
 
     /// Whether Undo or Redo in document `doc` puts back the gradient this stop is on: the gradient of an object in

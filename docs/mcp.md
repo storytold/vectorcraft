@@ -10103,6 +10103,8 @@ Choosing another tool between a gesture's `down` and its `up` ends the gesture. 
 shapes such as rectangles, ellipses, polygons, and stars, as well as object moves and transforms, just as Escape does.
 The switch keeps a Pencil stroke, a Pen point, or a Flare whose rings are being dragged. Freeform point selections
 and deselections made by commands during the gesture stay; a point removed only by the drag preview is restored.
+A failed command batch also rolls back changes to the gesture's saved point selection. Point deletion updates only
+selections on the edited gradient, including explicit object, stroke, and appearance-item targets.
 
 `tool.selectLastSelection` (Select Last Selection Tool, `{}`) chooses the selection tool chosen last, as Ctrl+` does on
 Windows and Linux ([the help page](https://helpx.adobe.com/illustrator/using/default-keyboard-shortcuts.html) lists the

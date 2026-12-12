@@ -422,6 +422,190 @@ fn a_canceled_move_restores_preview_only_freeform_deselection() {
     }
 }
 
+/// A failed batch restores the press selection; a successful batch keeps its change.
+#[test]
+fn a_batch_during_a_move_restores_or_keeps_freeform_selection() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    for fail in [true, false] {
+        for selected in [None, Some(0)] {
+            let (mut s, id) = freeform_rect();
+            let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+            s.select_tool("selection", v).unwrap();
+            run(&mut s, "paint.freeform.selectPoint", json!({"index": 1}));
+            s.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 120.0), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 170.0, 150.0), v).unwrap();
+            let mut commands = vec![json!({"command": "paint.freeform.selectPoint", "params": {"index": selected}})];
+            if fail {
+                commands.push(json!({"command": "paint.freeform.deletePoint", "params": {"index": 999999}}));
+            }
+            let result = s.execute("command.batch", &json!({"commands": commands}));
+            if fail {
+                assert!(result.unwrap_err().to_string().contains("no point"));
+            } else {
+                result.unwrap();
+            }
+            s.drop_tool_press(v).unwrap();
+            let expected = if fail { Some(1) } else { selected };
+            assert_eq!(s.selected_freeform_point(), expected, "failed: {fail}, selection: {selected:?}");
+            if let Some(i) = expected {
+                let before = points(&s, id).points[i].color;
+                run(&mut s, "paint.freeform.setPoint", json!({"color": "#010203"}));
+                assert_ne!(points(&s, id).points[i].color, before);
+            } else {
+                assert!(s.execute("paint.freeform.setPoint", &json!({"spread": 0.4})).is_err());
+            }
+        }
+    }
+}
+
+/// Deleting a point during a drag-out adjusts the saved selection independently of the preview.
+#[test]
+fn a_deletion_during_a_drag_out_keeps_the_saved_freeform_selection() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    for (selected, deleted, expected) in [(0, 1, Some(0)), (1, 0, Some(0)), (0, 0, None), (0, 999999, Some(0))] {
+        let (mut s, id) = freeform_rect();
+        s.prefs.real_time_drawing = true;
+        let v = ViewInfo::default();
+        s.select_tool("gradient", v).unwrap();
+        let before = points(&s, id);
+        let at = before.points[selected].at;
+        run(&mut s, "paint.freeform.selectPoint", json!({"index": selected}));
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 400.0, 400.0), v).unwrap();
+        assert_eq!(s.selected_freeform_point(), None);
+        let result = s.execute("paint.freeform.deletePoint", &json!({"index": deleted}));
+        let mut wanted = before.clone();
+        if deleted == 999999 {
+            assert!(result.unwrap_err().to_string().contains("no point"));
+        } else {
+            result.unwrap();
+            wanted.remove_point(deleted);
+        }
+        s.select_tool("directSelection", v).unwrap();
+        assert_eq!(points(&s, id), wanted, "selected: {selected}, deleted: {deleted}");
+        assert_eq!(s.selected_freeform_point(), expected, "selected: {selected}, deleted: {deleted}");
+    }
+}
+
+/// Deletion through the other paint proxy leaves the saved fill point alone.
+#[test]
+fn a_deletion_on_another_proxy_keeps_the_saved_freeform_selection() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    for fail in [false, true] {
+        let (mut s, id) = freeform_rect();
+        run(&mut s, "paint.editGradient", json!({"kind": "freeform", "stroke": true}));
+        run(&mut s, "paint.freeform.selectPoint", json!({"index": 1}));
+        let before = points(&s, id);
+        let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+        s.select_tool("selection", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 120.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 170.0, 150.0), v).unwrap();
+        run(&mut s, "paint.toggleActive", json!({}));
+        let result = s.execute("paint.freeform.deletePoint", &json!({"index": if fail { 999999 } else { 0 }}));
+        if fail {
+            assert!(result.unwrap_err().to_string().contains("no point"));
+        } else {
+            result.unwrap();
+        }
+        s.drop_tool_press(v).unwrap();
+        run(&mut s, "paint.toggleActive", json!({}));
+        assert_eq!(s.selected_freeform_point(), Some(1));
+        assert_eq!(points(&s, id), before);
+    }
+}
+
+/// Explicit paint and object targets update only marks belonging to the edited gradient.
+#[test]
+fn a_deletion_with_explicit_targets_updates_only_the_saved_points_paint() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    for mode in ["stroke", "saved fill", "object", "group", "other item", "saved item"] {
+        for fail in [false, true] {
+            let (mut s, id) = freeform_rect();
+            run(&mut s, "paint.editGradient", json!({"kind": "freeform", "stroke": true}));
+            let other = if matches!(mode, "object" | "group") {
+                let other = shape(&mut s, "shape.rectangle", 300.0, 100.0, 100.0, 100.0);
+                run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+                let ids = if mode == "group" { vec![id.0, other.0] } else { vec![id.0] };
+                run(&mut s, "select.set", json!({"ids": ids}));
+                other
+            } else {
+                id
+            };
+            if mode == "group" {
+                run(&mut s, "object.group", json!({}));
+            }
+            let rows = if matches!(mode, "other item" | "saved item") {
+                run(&mut s, "appearance.addFill", json!({}));
+                let fills: Vec<_> = node(&s, id).appearance.items.iter().enumerate().filter(|(_, item)| item.is_fill()).map(|(i, _)| i).collect();
+                assert!(fills.len() > 1);
+                let (lower, upper) = (fills[0], *fills.last().unwrap());
+                run(&mut s, "appearance.setActiveItem", json!({"index": lower}));
+                Some((lower, upper))
+            } else {
+                None
+            };
+            let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+            s.select_tool("selection", v).unwrap();
+            run(&mut s, "paint.freeform.selectPoint", json!({"index": 1}));
+            let before = s.proxy_freeform(false).unwrap().0;
+            s.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 120.0), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 170.0, 150.0), v).unwrap();
+            assert_eq!(s.selected_freeform_point(), Some(1), "{mode}: the press keeps its point");
+            let mut params = json!({"index": if fail { 999999 } else { 0 }});
+            let (target, stroke, item) = match mode {
+                "stroke" => {
+                    params["stroke"] = json!(true);
+                    (id, true, None)
+                }
+                "saved fill" => {
+                    run(&mut s, "paint.toggleActive", json!({}));
+                    params["stroke"] = json!(false);
+                    (id, false, None)
+                }
+                "object" => {
+                    params["ids"] = json!([other.0]);
+                    (other, false, None)
+                }
+                "group" => (id, false, None),
+                "other item" | "saved item" => {
+                    let (lower, upper) = rows.unwrap();
+                    let index = if mode == "saved item" {
+                        run(&mut s, "appearance.setActiveItem", json!({"index": upper}));
+                        lower
+                    } else {
+                        upper
+                    };
+                    params["item"] = json!(index);
+                    (id, false, Some(index))
+                }
+                _ => panic!("unknown target case"),
+            };
+            let target_before = node(&s, target).proxy_freeform(stroke, item).unwrap().0.points.len();
+            let result = s.execute("paint.freeform.deletePoint", &params);
+            if fail {
+                assert!(result.unwrap_err().to_string().contains("no point"), "{mode}");
+            } else {
+                result.unwrap();
+            }
+            s.drop_tool_press(v).unwrap();
+            if mode == "saved fill" {
+                run(&mut s, "paint.toggleActive", json!({}));
+            } else if mode == "saved item" {
+                run(&mut s, "appearance.setActiveItem", json!({"index": rows.unwrap().0}));
+            }
+            let changed = !fail && matches!(mode, "saved fill" | "group" | "saved item");
+            let mut wanted = before.clone();
+            if changed {
+                wanted.remove_point(0);
+            }
+            assert_eq!(s.proxy_freeform(false).unwrap().0, wanted, "{mode}, failed: {fail}");
+            assert_eq!(s.selected_freeform_point(), Some(if changed { 0 } else { 1 }), "{mode}, failed: {fail}");
+            let target_after = node(&s, target).proxy_freeform(stroke, item).unwrap().0.points.len();
+            assert_eq!(target_after + usize::from(!fail), target_before, "{mode}: only an accepted deletion persists");
+        }
+    }
+}
+
 #[test]
 fn lines_join_split_and_follow_the_selection() {
     let (mut s, id) = freeform_rect();
