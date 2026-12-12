@@ -8631,6 +8631,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-eps",
  "vectorcraft-format",
+ "vectorcraft-freehand",
  "vectorcraft-js",
  "vectorcraft-metafile",
  "vectorcraft-pdf",
@@ -8699,6 +8700,15 @@ dependencies = [
  "vectorcraft-brush",
  "vectorcraft-doc",
  "vectorcraft-testkit",
+]
+
+[[package]]
+name = "vectorcraft-freehand"
+version = "0.25.3"
+dependencies = [
+ "flate2",
+ "proptest",
+ "vectorcraft-freehand",
 ]
 
 [[package]]

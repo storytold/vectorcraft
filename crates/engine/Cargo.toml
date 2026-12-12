@@ -43,6 +43,7 @@ vectorcraft-eps = { workspace = true }
 vectorcraft-metafile = { workspace = true }
 vectorcraft-plugins = { workspace = true }
 vectorcraft-affinity = { workspace = true }
+vectorcraft-freehand = { workspace = true }
 craft-cdr = { workspace = true }
 # `.pcraft` documents opened and placed as images (cmd/fileio/pcraftread.rs).
 craft-doc = { workspace = true }
@@ -128,6 +129,7 @@ craft-jxl = { workspace = true }
 hayro-ccitt = { workspace = true }
 craft-stream-codecs = { workspace = true }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
+vectorcraft-freehand = { workspace = true, features = ["synth"] }
 # The embedded preview's bounded reader, fuzzed with the native files (tests/import_fuzz.rs).
 vectorcraft-quicklook = { workspace = true }
 craft-cdr = { workspace = true, features = ["synth"] }

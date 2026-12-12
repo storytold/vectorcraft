@@ -38,6 +38,12 @@ pub mod dxfimport;
 mod encode;
 pub mod eps;
 mod export;
+mod freehand;
+
+/// Maximum input accepted by the FreeHand reader, in bytes.
+pub fn freehand_input_limit() -> usize {
+    vectorcraft_freehand::Limits::default().max_input
+}
 pub(crate) mod imagemap;
 pub(crate) mod importer;
 pub mod jxlread;
@@ -200,6 +206,8 @@ mod tests_artboard_fill;
 mod tests_cdr;
 #[cfg(test)]
 mod tests_cmx;
+#[cfg(test)]
+mod tests_freehand;
 #[cfg(test)]
 mod tests_pdf;
 #[cfg(test)]

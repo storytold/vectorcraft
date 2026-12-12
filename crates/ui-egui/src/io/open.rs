@@ -778,7 +778,19 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
-    let bytes = read(app, path)?;
+    let bytes = if let Some(head) = &app.services.read_head
+        && fileio::readable_format_for_name(path).is_some_and(|format| format.id == "freehand")
+    {
+        // One extra byte distinguishes an exact fit from a truncated drawing, even if the file grows.
+        let limit = fileio::freehand_input_limit();
+        let bytes = head(path, limit + 1)?;
+        if bytes.len() > limit {
+            return Err("the FreeHand file is larger than can be read".into());
+        }
+        bytes
+    } else {
+        read(app, path)?
+    };
     if background && opens_as(path).is_none() {
         // A DWG drawing is converted off the UI thread too, before its import options open.
         if crate::dialogs::dxf_import::convert_in_background(app, path, &bytes, Some(path.to_string()), None) {
@@ -803,6 +815,30 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         note_recent(app, path);
     }
     Ok(r)
+}
+
+#[test]
+fn oversized_freehand_keeps_the_unsaved_drawing() {
+    let limit = fileio::freehand_input_limit();
+    let services = crate::Services {
+        read: Some(Box::new(|_| panic!("unexpected whole-file read"))),
+        read_head: Some(Box::new(move |_, max| {
+            assert_eq!(max, limit + 1);
+            Ok(vec![0; max])
+        })),
+        ..Default::default()
+    };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    app.run("file.new", json!({"width": 40, "height": 40})).unwrap();
+    app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 10, "height": 10})).unwrap();
+    let before = app.session.doc().unwrap().doc.clone();
+    for (name, background) in [("large.FH11", true), ("large.ft11", false)] {
+        assert_eq!(open_file(&mut app, name, background).unwrap_err(), "the FreeHand file is larger than can be read");
+        assert!(app.opening.pending.is_empty());
+        let current = app.session.doc().unwrap();
+        assert!(current.is_dirty());
+        assert_eq!(current.doc, before);
+    }
 }
 
 /// File → New from Template…: a template (or any readable file) as a new untitled document. Without
