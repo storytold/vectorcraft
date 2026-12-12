@@ -623,9 +623,13 @@ impl Node {
     }
 
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
-    /// end point, and the place a generator's art is drawn again at, with what `sc` scales.
+    /// end point, the place a generator's art is drawn again at, with what `sc` scales, and the axes
+    /// a graph's art is drawn square to.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
+        if let Some(graph) = &mut e.graph {
+            graph.angle = crate::orient::transformed_angle(graph.angle, a);
+        }
         if let Some(dimension) = &mut e.dimension {
             dimension.transform(a);
         }
@@ -1134,8 +1138,8 @@ impl Node {
 impl Node {
     /// Whether this object shows any transparency, itself or anything inside it: object, fill or
     /// stroke opacity below 100%, a blend mode, an opacity mask, effects, transparent gradient
-    /// stops (characters' fills and strokes included) or a colorized image. Hidden objects show
-    /// none.
+    /// stops (characters' fills and strokes included) or a colorized image that is not opaque
+    /// ([`Self::colorize_opaque`]). Hidden objects show none.
     pub fn shows_transparency(&self) -> bool {
         self.shows_transparency_with(&|_| true)
     }
@@ -1159,7 +1163,7 @@ impl Node {
         self.opacity < 1.0
             || self.blend != BlendMode::Normal
             || self.extras().mask.as_ref().is_some_and(|m| !m.disabled)
-            || (matches!(self.kind, NodeKind::Image(_)) && self.extras().colorize.is_some() && colorize(self))
+            || (matches!(self.kind, NodeKind::Image(_)) && self.extras().colorize.is_some() && !self.colorize_opaque() && colorize(self))
             || effects(&self.appearance.effects)
             || self
                 .appearance

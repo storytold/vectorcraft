@@ -1499,6 +1499,8 @@ fn vc_run(host: &Rc<Host>, args: Vec<Data>) -> std::result::Result<Data, HostErr
     let id = id.clone();
     let params = match args.get(1) {
         None | Some(Data::Undefined) => json!({}),
+        // The interpreter leaves out a property set to `undefined` at every depth (`read_plain` in
+        // vectorcraft-js), so the command takes its default; an explicit `null` stays null.
         Some(d @ Data::Object(_)) => to_json(d),
         Some(_) => return Err(HostError::Type(PARAMS_NOT_OBJECT.to_string())),
     };
@@ -2859,6 +2861,8 @@ impl Session {
             let changed = !st.same_content(&b.doc) && (recorded || !cmd::distortcmds::only_grid_view_changed(&st.doc, &b.doc));
             let mut swatch_edits = st.history.swatch_prefix.take().unwrap_or_default();
             swatch_edits.extend(st.history.undo.iter_mut().flat_map(|e| std::mem::take(&mut e.swatch_edits)));
+            // Only retained edits count: a row edit the script undid must not restore a row.
+            let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
             st.history = std::mem::take(&mut b.history);
             st.recovery.clone_from(&b.recovery);
             if changed {
@@ -2866,6 +2870,11 @@ impl Session {
                 if let Some(e) = st.history.undo.last_mut() {
                     e.swatch_edits.extend(swatch_edits);
                     e.recost_paints();
+                    if row_remaps > 0 {
+                        e.appearance_item = Some(c.active_appearance_item.clone());
+                        e.appearance_item_changed = true;
+                        e.appearance_item_remaps = row_remaps;
+                    }
                 }
                 changed_names.push(st.title());
             }

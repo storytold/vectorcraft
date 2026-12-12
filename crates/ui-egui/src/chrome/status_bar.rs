@@ -668,7 +668,7 @@ fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
         .into_iter()
         .chain(app.background.jobs.iter().filter(|j| !j.label.is_empty() && !j.cancelled()).map(|j| j.label.as_str()))
         .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
-        .chain(app.placing.pending.iter().map(|p| p.label.as_str()))
+        .chain(app.placing.pending.iter().map(|p| p.busy_label()))
         .collect()
 }
 
@@ -912,7 +912,5 @@ pub(super) fn listed_notes(notes: &[String], most: usize) -> String {
     lines.join("\n")
 }
 
-/// Contextual hint for the active tool: segments of (text, bold). Keys in bold segments are
-/// written as shortcuts are ("Alt+Click"); [`hint_segments`] names them for the platform.
 /// The hint of the Zoom tool with Performance › Animated Zoom on.
 pub(super) const ANIMATED_ZOOM_HINT: &str = "zoom.animated";

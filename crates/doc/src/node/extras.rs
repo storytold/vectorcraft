@@ -68,12 +68,18 @@ pub struct NodeExtras {
     pub objects_on_path: Option<Box<crate::objects_on_path::ObjectsOnPath>>,
     /// A grayscale or 1-bit image's fill color (`paint.setFill` on the image): a solid paint that
     /// colorizes it. Each pixel is drawn in this color, as opaque as the pixel is dark, so white
-    /// pixels are transparent. `None`: the image shows its own pixels.
+    /// pixels are transparent (unless [`Self::colorize_opaque`]). `None`: the image shows its own
+    /// pixels.
     pub colorize: Option<Box<vectorcraft_color::Paint>>,
     /// Attributes panel › Overprint Fill on a colorized image: its color prints over the inks
     /// below instead of knocking them out. It counts only while [`Self::colorize`] is set
     /// ([`crate::Node::colorize_overprints`]).
     pub colorize_overprint: bool,
+    /// A colorized image that is opaque, as a PDF image in one ink is: each pixel is the
+    /// [`Self::colorize`] color at the tint the pixel's darkness gives, over paper white, so white
+    /// pixels knock out what is below instead of being clear. It counts only while
+    /// [`Self::colorize`] is set ([`crate::Node::colorize_opaque`]).
+    pub colorize_opaque: bool,
     /// Pathfinder panel › Make Compound Shape: this group is a compound shape
     /// ([`Node::is_compound_shape`], [`crate::compound_shape`]).
     pub compound_shape: bool,
@@ -138,6 +144,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     objects_on_path: None,
     colorize: None,
     colorize_overprint: false,
+    colorize_opaque: false,
     compound_shape: false,
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),

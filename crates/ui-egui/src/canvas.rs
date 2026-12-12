@@ -5,8 +5,8 @@
 use craft::behavior::{CanvasView, PressPhase, ZoomScheme};
 use craft::keymap::Mods;
 use craft::ui::canvas::{
-    Canvas, CanvasScrollbars, CanvasSpace, ContextSource, RotateView, ShownBars, ToolHostResponse, ToolPass, ViewCommands, ViewRequest, ViewTarget,
-    canvas_space, tool_pass, with_canvas_space,
+    Canvas, CanvasScrollbars, CanvasSpace, ContextSource, MomentaryTool, RotateView, ShownBars, ToolHost, ToolHostResponse, ToolPass, ViewCommands,
+    ViewRequest, ViewTarget, canvas_space, tool_pass, with_canvas_space,
 };
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::primitives::PaintSlot;
@@ -148,6 +148,8 @@ struct Body {
     context_key: bool,
     /// A view a compass or scroll bar edit made this pass.
     edited: Option<CanvasView>,
+    /// The body already painted an absolute view from a Hand drag.
+    hand_pan: bool,
     /// The Quick Pen tool took this pass's wheel for its arc size ([`quick_pen_wheel::arc_size`]).
     arc_view: Option<CanvasView>,
     /// What this pass's pan by whole device pixels left ([`pan_on_device_pixels`]).
@@ -281,7 +283,27 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
                     .and_then(|v| v.pan_rest.filter(|rest| rest.kept == Some((v.center, v.zoom, v.rotation))));
                 pan_on_device_pixels(rest, ui.ctx().input(|i| i.max_texture_side), &mut space, pass.as_mut())
             });
-            body = with_canvas_space(ui, space, |ui| show_body(app, ui, &space, pass.as_ref(), win, kind, bar_shapes));
+            let mut tool = pass.as_ref().map(|pass| BodyTool { pass, advanced: None });
+            body = with_canvas_space(ui, space, |ui| {
+                if let Some(tool) = &mut tool
+                    && kind == BodyKind::Live
+                    && app.ui.screen_mode != 3
+                    && !ui.input(|i| i.pointer.any_pressed())
+                    && continuing_hand(app, ui, tool.pass)
+                {
+                    tool.advanced = Some(tool_adapter::run(app, ui, tool.pass));
+                }
+                if let Some(BodyTool { advanced: Some((reply, overlays_at)), .. }) = &mut tool
+                    && let Some(view) = reply.view.filter(|_| reply.pan.is_some() || reply.cancelled)
+                {
+                    space.set_view(settled_on_device_pixels(pan, view, false).0);
+                    *overlays_at = overlays_at.map(|_| app.view_info());
+                    let mut body = with_canvas_space(ui, space, |ui| show_body(app, ui, &space, tool, win, kind, bar_shapes));
+                    body.hand_pan = true;
+                    return body;
+                }
+                show_body(app, ui, &space, tool, win, kind, bar_shapes)
+            });
             body.arc_view = arc_turn.then_some(arc_view);
             body.pan = pan;
         }
@@ -296,7 +318,7 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
         rulers::apply(app, ui, out);
     }
     let pressed = matches!(output.press.phase, PressPhase::Down { .. });
-    let Body { reply, context_at, context_key, edited, arc_view, pan } = body;
+    let Body { reply, context_at, context_key, edited, hand_pan, arc_view, pan } = body;
     let request = reply
         .as_ref()
         .and_then(|r| r.context.as_ref())
@@ -310,8 +332,9 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     let view_now =
         if keeps_given { given } else { edited.or(reply.and_then(|r| r.view)).or(arc_view).or(pan.map(|p| p.view)).or(output.view).unwrap_or(cv) };
     // Pointer drags of the Hand, compass and scroll bars request absolute views without carrying a rounding remainder.
-    let absolute_drag = (edited.is_some() || app.session.tool_id() == "hand" || tool_adapter::view_tool_held(app))
-        && ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let absolute_drag = hand_pan
+        || (edited.is_some() || app.session.tool_id() == "hand" || tool_adapter::view_tool_held(app))
+            && ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
     let (view_now, pan) = settled_on_device_pixels(pan, view_now, !absolute_drag);
     if let Some(view) = doc_windows::view_mut(app, win) {
         view.set_canvas(&view_now, scaling);
@@ -433,13 +456,31 @@ fn settled_on_device_pixels(rest: Option<PanRest>, view: CanvasView, carry: bool
     }
 }
 
-/// The body of the canvas in order: controls that take presses first, the tool host, the selection's marks and the
-/// display-only widgets over it, the picture last.
+struct BodyTool<'a> {
+    pass: &'a ToolPass,
+    /// A Hand drag may apply its input before the body paints its overlays.
+    advanced: Option<(ToolHostResponse, Option<vectorcraft_engine::ViewInfo>)>,
+}
+
+/// A Hand gesture that already owns its press can settle its view before drawing the body.
+fn continuing_hand(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) -> bool {
+    if !ToolHost::in_gesture(ui.ctx(), pass.id) {
+        return false;
+    }
+    // A grabbed tool stays latched even if the Space key comes up before the mouse.
+    match app.canvas.momentary.as_mut().and_then(|tools| tools.tool(Mods::default(), true)) {
+        Some(tool) => tool == MomentaryTool::Hand,
+        None => app.session.tool_id() == "hand",
+    }
+}
+
+/// The body's controls take any new press before the tool host. The selection's marks and
+/// display-only widgets are drawn after it, with the picture last.
 fn show_body(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
     space: &CanvasSpace,
-    pass: Option<&ToolPass>,
+    tool: Option<BodyTool<'_>>,
     win: Win,
     kind: BodyKind,
     bar_shapes: Vec<egui::Shape>,
@@ -507,11 +548,17 @@ fn show_body(
         }
         let editing = app.session.tool_wants_text();
         let editor = crate::type_editing::show(app, ui);
-        out.reply = pass.map(|pass| tool_adapter::run(app, ui, pass));
-        if let Some(editor) = editor
-            && pass.is_some_and(|pass| matches!(pass.press.phase, PressPhase::Release { .. } | PressPhase::Cancel { .. }))
-        {
-            crate::type_editing::keep_keys(app, ui.ctx(), editor);
+        if let Some(BodyTool { pass, advanced }) = tool {
+            let (reply, overlays_at) = advanced.unwrap_or_else(|| tool_adapter::run(app, ui, pass));
+            if let Some(view_info) = overlays_at {
+                tool_adapter::show_overlays(app, ui, space, view_info);
+            }
+            out.reply = Some(reply);
+            if let Some(editor) = editor
+                && matches!(pass.press.phase, PressPhase::Release { .. } | PressPhase::Cancel { .. })
+            {
+                crate::type_editing::keep_keys(app, ui.ctx(), editor);
+            }
         }
         // An edit the tool host started (a double-click on type) shows its editor in the same pass, so the keys of the
         // next frame are the edit's.
@@ -619,24 +666,25 @@ fn scroll_bars(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Op
     (bar_view != space.view).then_some(bar_view)
 }
 
-/// The size of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
-/// the first when it has gone). The size is measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
+/// The bounds of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
+/// the first when it has gone). The bounds are measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
 /// Fit All in Window zooms up to the greatest zoom of `scheme`, as Fit Artboard does.
 pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win, scheme: &ZoomScheme) -> ViewTarget {
     let all = app.content_bounds_of(win.0);
     let (Some(st), Some(view)) = (app.session.documents().get(win.0), doc_windows::view(app, win)) else {
         return ViewTarget::new(Size::new(1.0, 1.0));
     };
-    let target = ViewTarget::new(document_size(all)).fit_ceiling(scheme.max_device());
+    let target = ViewTarget::over(document_bounds(all)).fit_ceiling(scheme.max_device());
     match st.doc.artboards.get(view.artboard).or(st.doc.artboards.first()) {
         Some(a) => target.artboard(a.rect),
         None => target,
     }
 }
 
-/// The size the view fits and an autoscroll stops at: the art and the artboards together (`all`), at least 1 × 1.
-pub(crate) fn document_size(all: Option<Rect>) -> Size {
-    all.map_or(Size::new(1.0, 1.0), |r| Size::new(r.width().max(1.0), r.height().max(1.0)))
+/// The bounds the view fits and an autoscroll stops at: the art and the artboards together (`all`), at least 1 × 1.
+/// They start wherever the topmost and leftmost of those are, which may be above or left of the first artboard.
+pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
+    all.map_or(Rect::new(0.0, 0.0, 1.0, 1.0), |r| Rect::from_origin_size(r.origin(), (r.width().max(1.0), r.height().max(1.0))))
 }
 
 #[cfg(test)]

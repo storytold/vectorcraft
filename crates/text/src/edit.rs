@@ -69,6 +69,29 @@ pub fn insertion_style(runs: &[TextRun], start: usize, end: usize) -> CharStyle 
     style
 }
 
+/// Set the font for inserted text and clear its glyph choice. Keep the version and variable font
+/// settings when the requested family and style name the same font.
+pub fn with_insert_font(mut style: CharStyle, family: String, face_style: String) -> CharStyle {
+    style.glyph_alternate = None;
+    let named = family.eq_ignore_ascii_case(&style.font_family) && face_style.eq_ignore_ascii_case(&style.font_style);
+    if named {
+        return style;
+    }
+    let db = crate::FontDb::global();
+    // A composite font resolves to its base face, which is a different font.
+    let face = |family: &str, style: &str| match db.resolve(family, style) {
+        Some((face, crate::FontMatch::Exact)) if db.composite_font(family).is_none() => Some(face.id()),
+        _ => None,
+    };
+    if !face(&family, &face_style).is_some_and(|id| face(&style.font_family, &style.font_style) == Some(id)) {
+        style.font_family = family;
+        style.font_style = face_style;
+        style.font_version = None;
+        style.font_axes.clear();
+    }
+    style
+}
+
 /// Merge adjacent runs with equal styles and drop empty runs (keeping one run so the object
 /// remembers its style). Inline graphic runs never merge: each stays one [`INLINE_CHAR`]; one
 /// whose text is anything else (malformed input) becomes plain text. A run with a glyph choice
