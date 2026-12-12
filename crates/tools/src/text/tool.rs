@@ -19,6 +19,9 @@ impl Tool for TypeTool {
     fn busy(&self) -> bool {
         self.press.is_some() || self.selecting
     }
+    fn edits_on_release(&self) -> bool {
+        self.press.is_some()
+    }
     fn wants_text(&self) -> bool {
         self.editing.is_some()
     }

@@ -830,6 +830,8 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let paint = s.paint.clone();
     let st = s.doc_mut()?;
     let e = st.history.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
+    s.history_steps += 1;
+    let st = s.doc_mut()?;
     let (uid, restored) = (st.uid, e.gradient_marks);
     let marks = if let Some((_, after)) = &e.color_mode_paints { marks.matching_defaults(&paint, after) } else { marks };
     let label = e.label.clone();
@@ -879,6 +881,8 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     let paint = s.paint.clone();
     let st = s.doc_mut()?;
     let e = st.history.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
+    s.history_steps += 1;
+    let st = s.doc_mut()?;
     let (uid, restored) = (st.uid, e.gradient_marks);
     let marks = if let Some((before, _)) = &e.color_mode_paints { marks.matching_defaults(&paint, before) } else { marks };
     let label = e.label.clone();
