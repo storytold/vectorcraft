@@ -74,6 +74,46 @@ fn ramps(g: &GradientPaint) -> bool {
     matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) && !g.gradient.dither && !g.gradient.stops.is_empty()
 }
 
+/// A placed gradient and its validated source span boundaries, shared by every region.
+pub(super) struct PlacedRamp {
+    pub(super) paint: GradientPaint,
+    pub(super) places: Option<Vec<f32>>,
+}
+
+impl PlacedRamp {
+    fn new(paint: GradientPaint) -> Self {
+        let places = source_places(&paint.gradient);
+        Self { paint, places }
+    }
+}
+
+/// Source boundaries are prepared once, before any region samples the gradient.
+pub(super) fn source_places(gradient: &vectorcraft_color::Gradient) -> Option<Vec<f32>> {
+    #[cfg(test)]
+    SOURCE_PREPARATIONS.with(|n| n.set(n.get() + 1));
+    let mut places: Option<Vec<f32>> = gradient.expanded().map(|(t, ..)| t.is_finite().then_some(t.clamp(0.0, 1.0))).collect();
+    if let Some(places) = &mut places {
+        places.extend([0.0, 1.0]);
+        places.sort_by(f32::total_cmp);
+        places.dedup();
+    }
+    places
+}
+
+#[cfg(test)]
+thread_local! {
+    static SOURCE_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count boundary preparations during one flattening operation, without timing assertions.
+#[cfg(test)]
+pub(crate) fn with_source_preparations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = SOURCE_PREPARATIONS.with(std::cell::Cell::get);
+    let result = f();
+    let after = SOURCE_PREPARATIONS.with(std::cell::Cell::get);
+    (result, after - before)
+}
+
 /// One object of the art being flattened, with the transparency the renderer gives it.
 pub(super) struct Elem {
     opacity: f32,
@@ -103,7 +143,7 @@ pub(super) struct Builder {
     pub(super) shapes: Vec<po::Shape>,
     pub(super) kinds: Vec<Kind>,
     /// Per shape, the gradient fill of a [`Kind::Ramp`] shape, placed in the document.
-    pub(super) ramps: Vec<Option<Arc<GradientPaint>>>,
+    pub(super) ramps: Vec<Option<Arc<PlacedRamp>>>,
     /// Per shape, whether a gradient or mesh paints in it, in art drawn as pixels too.
     pub(super) gradient_art: Vec<bool>,
     /// Per shape, the clipping path of the innermost clip group it is in (a clipping path's own
@@ -125,7 +165,7 @@ impl Builder {
         self.shape_with(path, rule, kind, None)
     }
 
-    fn shape_with(&mut self, path: PathData, rule: FillRule, kind: Kind, ramp: Option<Arc<GradientPaint>>) -> Option<usize> {
+    fn shape_with(&mut self, path: PathData, rule: FillRule, kind: Kind, ramp: Option<Arc<PlacedRamp>>) -> Option<usize> {
         path.bounds()?;
         self.shapes.push(po::Shape::new(path, rule, self.shapes.len() as u64));
         self.kinds.push(kind);
@@ -149,21 +189,18 @@ impl Builder {
         false
     }
 
-    /// Whether shape `shape` has area inside all of its enclosing clipping paths.
-    pub(super) fn has_clipped_area(&self, shape: usize) -> bool {
+    /// A shape intersected with every enclosing clipping path.
+    pub(super) fn clipped_path(&self, shape: usize) -> PathData {
         let mut clip = self.clip_of[shape];
         let mut path = self.shapes[shape].path.clone();
         let mut rule = self.shapes[shape].rule;
         while let Some(c) = clip {
             let mask = &self.shapes[c];
             path = po::boolean(&path, rule, &mask.path, mask.rule, po::BoolOp::Intersect);
-            if po::area(&path, FillRule::NonZero) <= 1e-6 {
-                return false;
-            }
             rule = FillRule::NonZero;
             clip = self.clip_of[c];
         }
-        true
+        if rule == FillRule::NonZero { path } else { po::boolean(&path, rule, &path, rule, po::BoolOp::Union) }
     }
 
     pub(super) fn elem(&mut self, n: &Node) -> Option<Elem> {
@@ -218,7 +255,7 @@ impl Builder {
                                 let cmyk = self.cmyk;
                                 let plane = |p: usize| Ramp::new(&placed.gradient, &|c| planes_of(c, cmyk)[p]);
                                 fills.push(fill([[0.0; 3]; 2], Some(Box::new([plane(0), plane(1)]))));
-                                ramp = Some(Arc::new(placed));
+                                ramp = Some(Arc::new(PlacedRamp::new(placed)));
                             }
                             p => {
                                 let kind = if matches!(p, Paint::Gradient(_)) { Kind::Gradient } else { Kind::Other };
@@ -294,7 +331,7 @@ pub(super) fn smooth_region(elems: &[Elem], sources: &[usize]) -> bool {
                 _ => continue,
             };
             let safe = safe && smooth(e.blend);
-            let covers = opaque && e.opacity >= 1.0 && e.blend == BlendMode::Normal;
+            let covers = opaque && e.knockout != Knockout::On && e.opacity >= 1.0 && e.blend == BlendMode::Normal;
             result = Some(match result {
                 Some((prior_safe, prior_opaque)) => (safe && (covers || prior_safe), covers || prior_opaque),
                 None => (safe, covers),
@@ -434,5 +471,25 @@ impl<'a> Composer<'a> {
             acc = [0, 1, 2, 3].map(|i| acc[i] * (1.0 - s) + own[i]);
         }
         unpremul(acc)
+    }
+}
+
+#[cfg(test)]
+mod ramp_tests {
+    use super::*;
+    use vectorcraft_color::{Gradient, GradientStop};
+
+    #[test]
+    fn placed_ramp_prepares_valid_boundaries_and_rejects_nonfinite_ones() {
+        let paint = |offsets: &[f32]| {
+            let stops = offsets.iter().map(|t| GradientStop::new(*t, Color::rgb(1.0, 0.0, 0.0))).collect();
+            GradientPaint::new(Gradient::new(GradientKind::Linear, stops))
+        };
+        let prepared = PlacedRamp::new(paint(&[1.0, -1.0, 0.5, 0.5, 2.0]));
+        let places = prepared.places.as_ref().unwrap();
+        assert!(places.len() >= 2, "cached boundaries contain a span");
+        assert!(places.windows(2).all(|w| w[0] < w[1]));
+        assert!(places.contains(&0.5) && places.iter().all(|t| (0.0..=1.0).contains(t)));
+        assert!(PlacedRamp::new(paint(&[0.0, f32::NAN, 1.0])).places.is_none());
     }
 }

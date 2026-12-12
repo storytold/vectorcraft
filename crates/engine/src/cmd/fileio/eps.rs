@@ -13,7 +13,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
 use vectorcraft_render::Rendered;
 
-use super::super::flatten::{FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting};
+use super::super::flatten::{FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting_in};
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
 
@@ -385,7 +385,7 @@ fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
     let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l));
-    let (flat, gradients) = flatten_expanded_noting(source, &set.flatten)?;
+    let (flat, gradients) = flatten_expanded_noting_in(source, &set.flatten, &regions)?;
     let drawn = flat.as_ref().unwrap_or(source);
     let mut enc = Encoded { warnings, joiner: Some("_"), ..Encoded::default() };
     if transparent && (flat.is_some() || expanded.is_some()) {

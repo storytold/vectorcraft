@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::analysis::{Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach};
-use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, Px, WHITE, smooth_region};
+use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob, ImageObject, Inks,
@@ -74,8 +74,8 @@ pub(super) struct Area {
     clip: Option<PathData>,
     /// The raster/vector balance rasterizes the whole group (it splits into too many regions).
     pub(super) whole: bool,
-    /// A gradient or mesh shows in it.
-    pub(super) gradients: bool,
+    /// The clipped paths where a gradient or mesh shows in this raster.
+    pub(super) gradients: Vec<PathData>,
 }
 
 impl Area {
@@ -535,9 +535,19 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
     }
     let raster_rect = if all { plain.iter().filter_map(|n| reach(n)).reduce(|a, b| a.union(b)) } else { bounds(&complex) };
     let gradients = if all {
-        b.gradient_art.iter().enumerate().any(|(i, g)| *g && (!clips_count() || b.has_clipped_area(i)))
+        b.gradient_art
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| {
+                if !g {
+                    return None;
+                }
+                let path = if clips_count() { b.clipped_path(i) } else { b.shapes[i].path.clone() };
+                (po::area(&path, FillRule::NonZero) > 1e-6).then_some(path)
+            })
+            .collect()
     } else {
-        complex.iter().any(|&k| meets_gradient[k])
+        complex.iter().filter(|&&k| meets_gradient[k]).map(|&k| regions[k].path.clone()).collect()
     };
     let area = raster_rect.map(|rect| {
         let clip = o.clip_complex_regions.then(|| PathData::new(complex.iter().flat_map(|&k| regions[k].path.subpaths.iter().cloned()).collect()));
@@ -659,12 +669,17 @@ fn region_fill(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: bool
     if !painted {
         return Filled::Nothing;
     }
+    original_or_process(c.top, color, px, k, o)
+}
+
+/// Retain an unchanged solid ink; sampled gradient paints cannot supply a constant region.
+fn original_or_process(top: Option<&Fill>, color: Color, px: Px, k: Option<f32>, o: &FlattenOptions) -> Filled {
     let rgb = [px[0], px[1], px[2]];
     // A paint showing as it is keeps its colour (spot, process, swatch) and overprint.
     let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
     let same = |f: &Fill| px[3] >= 1.0 - 1e-4 && near(&f.planes[0], &rgb) && k.is_none_or(|k| near(&f.planes[1][..1], &[k]));
-    let (paint, overprint) = match c.top {
-        Some(f) if o.preserve_overprints && same(f) => (f.paint.clone(), f.overprint),
+    let (paint, overprint) = match top {
+        Some(f) if matches!(f.paint, Paint::Solid { .. }) && o.preserve_overprints && same(f) => (f.paint.clone(), f.overprint),
         _ => (Paint::solid(color), false),
     };
     Filled::Paint(RegionFill { paint, alpha: px[3], overprint })
@@ -687,8 +702,10 @@ type RampColor = [f32; 5];
 /// flat color: `g`'s geometry with stops of the colors the art composites at each place along
 /// it (CMYK in a `cmyk` document), where the colors between those stops stay within
 /// [`RAMP_TOLERANCE`] of the art's with at most [`RAMP_STOPS`] stops. Rasterized where they don't.
-fn ramp_fill(elems: &[Elem], sources: &[usize], g: &vectorcraft_color::GradientPaint, o: &FlattenOptions, cmyk: bool) -> Filled {
+fn ramp_fill(elems: &[Elem], sources: &[usize], placed: &PlacedRamp, o: &FlattenOptions, cmyk: bool) -> Filled {
     use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+    let g = &placed.paint;
+    let Some(places) = &placed.places else { return Filled::Complex };
     let mut failed = false;
     let mut painted = false;
     let mut first_sample = None;
@@ -713,12 +730,6 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], g: &vectorcraft_color::GradientP
     // The places of its expanded stops (as the renderer mixes them) split the gradient into spans
     // the colors change smoothly over; at a place two stops share, the color jumps, so each span
     // starts just past its first place. A place that is not a number leaves the region rasterized.
-    if g.gradient.expanded().any(|(t, ..)| !t.is_finite()) {
-        return Filled::Complex;
-    }
-    let mut places: Vec<f32> = g.gradient.expanded().map(|(t, ..)| t.clamp(0.0, 1.0)).chain([0.0, 1.0]).collect();
-    places.sort_by(f32::total_cmp);
-    places.dedup();
     // Before the first place the gradient shows its first stop, which stops sharing place 0 hide
     // from the first span.
     let mut stops: Vec<(f32, RampColor)> = vec![(0.0, at(0.0))];
@@ -726,17 +737,14 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], g: &vectorcraft_color::GradientP
         let (t0, t1) = (w[0], w[1]);
         let first = at(t0 + (t1 - t0) * 1e-5);
         let last = at(t1);
-        match stops.last() {
-            Some((t, c)) if *t == t0 && near_ramp(c, &first) => {}
-            _ => stops.push((t0, first)),
-        }
-        if !split(&mut at, (t0, first), (t1, last), 0, &mut stops) {
+        if !append_span(&mut at, (t0, first), (t1, last), &mut stops) {
             return Filled::Complex;
         }
-        stops.push((t1, last));
-        if stops.len() > RAMP_STOPS {
-            return Filled::Complex;
-        }
+    }
+    // Smooth output formats pad with the first and last nonzero spans. A different outer
+    // hard-stop color cannot be represented by that padding, so keep this region rasterized.
+    if !near_ramp(&at(0.0), &at(1e-5 * places[1])) || !near_ramp(&at(2.0), &at(1.0)) {
+        return Filled::Complex;
     }
     // Past the last place it shows its last stop, which stops sharing place 1 hide from the last
     // span.
@@ -755,12 +763,52 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], g: &vectorcraft_color::GradientP
     if let Some((_, first)) = stops.first().copied()
         && constant
     {
-        return Filled::Paint(RegionFill { paint: Paint::solid(color(first)), alpha: first[4], overprint: false });
+        let mut c = Composer::new(sources);
+        c.along = Some(0.0);
+        let got = region_color(&mut c, elems, o, cmyk);
+        return original_or_process(c.top, color(first), got.px, got.k, o);
     }
     let stops = stops.into_iter().map(|(t, c)| GradientStop { opacity: c[4], ..GradientStop::new(t, color(c)) }).collect();
     let gradient = Gradient { stops, spread: g.gradient.spread, repeats: g.gradient.repeats, ..Gradient::new(g.gradient.kind, vec![]) };
     let paint = GradientPaint { gradient, geom: g.geom, angle: g.angle, swatch: None, freeform: None };
     Filled::Paint(RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint: false })
+}
+
+/// Fit the span using the endpoint retained in the output, retrying the source jump if needed.
+fn append_span(
+    at: &mut impl FnMut(f32) -> RampColor,
+    (t0, first): (f32, RampColor),
+    (t1, last): (f32, RampColor),
+    stops: &mut Vec<(f32, RampColor)>,
+) -> bool {
+    let retained = stops.last().filter(|(t, c)| *t == t0 && near_ramp(c, &first)).map(|(_, c)| *c);
+    let start = retained.unwrap_or_else(|| {
+        stops.push((t0, first));
+        first
+    });
+    let checkpoint = stops.len();
+    if !split(at, (t0, start), (t1, last), 0, stops) {
+        // A retained endpoint must pass the check used for the emitted span. If it cannot,
+        // keep the source jump and retry without the failed fit's intermediate stops.
+        stops.truncate(checkpoint);
+        if retained.is_none() || start == first {
+            return false;
+        }
+        stops.push((t0, first));
+        if !split(at, (t0, first), (t1, last), 0, stops) {
+            return false;
+        }
+    }
+    stops.push((t1, last));
+    // Exact constant spans need only their outer boundaries, regardless of source stop count.
+    while stops.len() >= 3 {
+        let n = stops.len();
+        if stops[n - 3].1 != last || stops[n - 2].1 != last {
+            break;
+        }
+        stops.remove(n - 2);
+    }
+    stops.len() <= RAMP_STOPS
 }
 
 /// Whether colors `a` and `b` of a region's gradient look alike: their alphas, and their channels
@@ -954,6 +1002,13 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
     Ok((flat.or(expanded), gradients))
 }
 
+/// Whole-document flattening with the gradient warning restricted to output pages.
+pub(crate) fn flatten_document_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, bool)> {
+    let expanded = expand_transparent_tile_images(doc, o)?;
+    let (flat, gradients) = flatten_expanded_noting_in(expanded.as_ref().unwrap_or(doc), o, regions)?;
+    Ok((flat.or(expanded), gradients))
+}
+
 fn has_layer_container_transparency(n: &Node) -> bool {
     !n.has_default_transparency() || n.children().into_iter().flatten().any(|c| c.is_layer() && has_layer_container_transparency(c))
 }
@@ -968,11 +1023,18 @@ pub(crate) fn flatten_expanded(doc: &Document, o: &FlattenOptions) -> Result<Opt
 /// The flattened document, and whether a gradient or mesh went into an image.
 pub(crate) fn flatten_expanded_noting(doc: &Document, o: &FlattenOptions) -> Result<(Option<Document>, bool)> {
     let mut gradients = false;
-    let flat = flatten_expanded_with(doc, o, &mut gradients)?;
+    let flat = flatten_expanded_with(doc, o, &mut gradients, None)?;
     Ok((flat, gradients))
 }
 
-fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, gradients: &mut bool) -> Result<Option<Document>> {
+/// Like whole-document flattening, but report only gradient rasters intersecting an output page.
+pub(crate) fn flatten_expanded_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, bool)> {
+    let mut gradients = false;
+    let flat = flatten_expanded_with(doc, o, &mut gradients, Some(regions))?;
+    Ok((flat, gradients))
+}
+
+fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, gradients: &mut bool, regions: Option<&[Rect]>) -> Result<Option<Document>> {
     let outlining = o.text_to_outlines || o.strokes_to_outlines || !o.preserve_overprints;
     let needs_flatten = outlining
         || doc.layers.iter().any(|l| {
@@ -989,7 +1051,17 @@ fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, gradients: &mut boo
         roots.extend(children.iter().skip(usize::from(l.clips())).filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
     }
     let plan = plan(&d, &roots, o, true)?;
-    *gradients = plan.flat.iter().any(|f| f.area.as_ref().is_some_and(|a| a.gradients));
+    *gradients = plan.flat.iter().filter_map(|f| f.area.as_ref()).flat_map(|a| &a.gradients).any(|path| {
+        regions.is_none_or(|rs| {
+            rs.iter().any(|r| {
+                path.bounds().is_some_and(|b| b.intersect(*r).area() > 0.0)
+                    && po::area(
+                        &po::boolean(path, FillRule::NonZero, &shapes::rectangle(*r), FillRule::NonZero, po::BoolOp::Intersect),
+                        FillRule::NonZero,
+                    ) > 1e-6
+            })
+        })
+    });
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
         if changed {
             if o.no_transparency.is_some() {
@@ -1699,5 +1771,59 @@ mod tests {
         let p = plan(doc, &[far, a, longer], &o, false).unwrap();
         assert!(p.kept.is_empty(), "{:?}", p.kept);
         assert_eq!(p.flat.iter().map(|f| f.roots.clone()).collect::<Vec<_>>(), vec![vec![far, a, longer]]);
+    }
+}
+
+#[cfg(test)]
+mod ramp_tests {
+    use super::*;
+
+    #[test]
+    fn ramp_fit_rejects_invalid_boundaries_and_omits_unpainted_regions() {
+        let mut placed = PlacedRamp { paint: vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default()), places: None };
+        let options = FlattenOptions::default();
+        assert!(matches!(ramp_fill(&[], &[], &placed, &options, false), Filled::Complex));
+        placed.places = Some(vec![0.0, 1.0]);
+        assert!(matches!(ramp_fill(&[], &[], &placed, &options, false), Filled::Nothing));
+    }
+
+    #[test]
+    fn ramp_split_accepts_a_smooth_span_and_rejects_exhausted_fits() {
+        let mut stops = vec![];
+        let mut linear = |t| [t, 0.0, 0.0, 0.0, 1.0];
+        assert!(split(&mut linear, (0.0, [0.0, 0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 0.0, 0.0, 0.0, 1.0]), 0, &mut stops));
+        assert!(stops.is_empty());
+        let mut discontinuity = |t| [if t < 0.3 { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0, 1.0];
+        assert!(!split(&mut discontinuity, (0.0, [0.0, 0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 0.0, 0.0, 0.0, 1.0]), 0, &mut stops));
+        let mut curved = |t: f32| [t * t, 0.0, 0.0, 0.0, 1.0];
+        stops = vec![(0.0, [0.0; 5]); RAMP_STOPS];
+        assert!(!split(&mut curved, (0.0, [0.0, 0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 0.0, 0.0, 0.0, 1.0]), 0, &mut stops));
+    }
+    #[test]
+    fn ramp_span_retries_a_source_jump_and_respects_the_output_budget() {
+        let color = |red| [red, 1.0, 1.0, 0.0, 1.0];
+        let first = color(0.4964);
+        let last = color(0.5);
+        // The source endpoints fit each quarter sample, but the nearby retained endpoint needs
+        // more subdivisions than the remaining budget. Keeping the jump fits in that budget.
+        let mut at = |t: f32| {
+            color(
+                0.4964
+                    + 0.0036 * t
+                    + if t == 0.5 {
+                        0.0038
+                    } else if t == 0.25 || t == 0.75 {
+                        -0.0038
+                    } else {
+                        0.0
+                    },
+            )
+        };
+        let mut stops = vec![(0.0, color(0.5)); RAMP_STOPS - 2];
+        assert!(append_span(&mut at, (0.0, first), (1.0, last), &mut stops));
+        assert!(stops.len() <= RAMP_STOPS);
+        assert!(stops.iter().any(|&(t, c)| t == 0.0 && c == first), "the source jump is retained");
+        let mut full = vec![(0.0, color(0.5)); RAMP_STOPS];
+        assert!(!append_span(&mut at, (0.0, first), (1.0, last), &mut full));
     }
 }

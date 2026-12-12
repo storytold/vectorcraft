@@ -609,3 +609,69 @@ fn selected_only_writes_the_selection() {
     let ps = postscript(&b64(&s.execute("document.exportEps", &json!({"selectedOnly": true, "previewFormat": "none"})).unwrap()));
     assert_eq!(dsc(&ps, "BoundingBox").as_deref(), Some("100 80 150 100"));
 }
+
+#[test]
+fn gradient_raster_warnings_follow_the_exported_pages() {
+    for format in ["eps", "pdf"] {
+        let mut s = session(400.0, 200.0, 2);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let second = s.doc().unwrap().doc.artboards[1].rect.x0;
+        let g = s.execute("shape.rectangle", &json!({"x": second + 20.0, "y": 20, "width": 100, "height": 100})).unwrap()["id"].clone();
+        s.execute(
+            "paint.setFill",
+            &json!({"ids": [g], "gradient": {"kind": "conic", "stops": [
+            {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
+        )
+        .unwrap();
+        s.execute("transparency.set", &json!({"ids": [g], "opacity": 50})).unwrap();
+        for boards in [json!([0]), json!([1]), json!([0, 1])] {
+            let r = if format == "eps" {
+                s.execute("document.exportEps", &json!({"artboards": boards, "previewFormat": "none", "thumbnails": false})).unwrap()
+            } else {
+                s.execute("document.exportPdf", &json!({"artboards": boards, "compatibility": "1.3", "preserveEditing": false, "thumbnails": false}))
+                    .unwrap()
+            };
+            let warns = warnings(&r).iter().any(|w| w.contains("gradients or meshes"));
+            assert_eq!(warns, boards.as_array().unwrap().contains(&json!(1)), "{format} {boards}");
+        }
+        let mut options = json!({"format": format, "useArtboards": false, "thumbnails": false});
+        if format == "pdf" {
+            options["compatibility"] = json!("1.3");
+            options["preserveEditing"] = json!(false);
+        }
+        let whole = s.execute("document.export", &options).unwrap();
+        assert!(warnings(&whole).iter().any(|w| w.contains("gradients or meshes")));
+        if format == "pdf" {
+            let bleed = s
+                .execute(
+                    "document.exportPdf",
+                    &json!({"artboards": [0], "compatibility": "1.3",
+                "preserveEditing": false, "bleed": {"right": 72}}),
+                )
+                .unwrap();
+            assert!(warnings(&bleed).iter().any(|w| w.contains("gradients or meshes")), "art in the bleed counts");
+        }
+        assert!(s.execute("document.export", &json!({"format": format, "artboards": [99]})).is_err());
+    }
+}
+
+#[test]
+fn hard_endpoint_gradients_keep_their_printed_padding() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let g = gradient_rect(&mut s, 50);
+    s.execute(
+        "paint.setFill",
+        &json!({"ids": [g], "gradient": {"kind": "linear", "stops": [
+        {"offset": 0, "color": "#ffff00"}, {"offset": 0, "color": "#ff0000"},
+        {"offset": 1, "color": "#0000ff", "opacity": 50}, {"offset": 1, "color": "#00ff00"}]}}),
+    )
+    .unwrap();
+    s.execute("paint.setGradientGeom", &json!({"ids": [g], "start": [100, 100], "end": [240, 100]})).unwrap();
+    let (bytes, code, warnings) = flat_eps(&mut s, "high");
+    assert!(code.contains("image"));
+    assert!(warnings.iter().any(|w| w.contains("gradients or meshes")));
+    let (off, at) =
+        printed_difference(&s, &bytes, craft_geom::Rect::new(30.0, 30.0, 310.0, 170.0), |x, _| (x - 100.0).abs() < 2.0 || (x - 240.0).abs() < 2.0);
+    assert!(off <= 3, "error {off} at {at:?}");
+}

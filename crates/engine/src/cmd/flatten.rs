@@ -6,12 +6,13 @@
 //! that overlap only others without it stay as they are (their type and strokes are outlined on
 //! request), as do groups without transparency. The others are
 //! cut into atomic regions: the faces of the planar arrangement of every fill, outlined stroke and
-//! clipping path in them ([`po::regions`]). The same paints cover each whole region, so its colour
-//! is exact: those paints composited as the renderer composites them ([`Composer`], blend modes by
+//! clipping path in them ([`po::regions`]). Where the paints are solid, one exact color represents
+//! the region: those paints composited as the renderer composites them ([`Composer`], blend modes by
 //! [`composite`]), with white under the finished art (or nothing with Preserve Alpha); in CMYK documents their inks
-//! composite, plane by plane ([`cmyk_planes`]), and the colour is CMYK. Each region becomes a path
-//! filled with that flat colour. Where gradients, patterns, images, opacity masks or raster
-//! effects reach there is no single colour: those regions are rendered into one image per group,
+//! composite, plane by plane ([`cmyk_planes`]), and the color is CMYK. Each constant region becomes a path
+//! filled with that flat color. A region with one eligible linear or radial gradient keeps its
+//! geometry and gets stops fitted to its sampled composite colors. Other gradients, patterns,
+//! images, opacity masks and raster effects are rendered into one image per group,
 //! clipped to them with Clip Complex Regions (else the image is a rectangle that takes in the
 //! regions it overlaps). The raster/vector balance rasterizes whole groups that split into more
 //! regions than it allows (all of them at 0). For files without transparency (PDF/X-1a, PDF/X-3)
@@ -55,11 +56,13 @@ pub(crate) use analysis::{carry, outlined_text, see_through_images};
 #[cfg(test)]
 pub(crate) use apply::flatten_expanded;
 pub(crate) use apply::{
-    expand_transparent_tile_images, flatten_document, flatten_document_noting, flatten_expanded_noting, has_transparent_tile_images,
+    expand_transparent_tile_images, flatten_document, flatten_document_noting_in, flatten_expanded_noting_in, has_transparent_tile_images,
 };
 #[cfg(test)]
 pub(crate) use apply::{with_clips_ignored, with_every_region};
 pub use commands::specs;
+#[cfg(test)]
+pub(crate) use compose::with_source_preparations;
 pub use options::FlattenOptions;
 pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};
 pub use report::{FlattenReport, Highlight, Overprints, report};

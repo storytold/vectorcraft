@@ -13,7 +13,7 @@ use vectorcraft_pdf::{
     leaves_out_bleed, page_bleed,
 };
 
-use super::super::flatten::{FlattenOptions, GRADIENTS_RASTERIZED, flatten_document_noting, see_through_images};
+use super::super::flatten::{FlattenOptions, GRADIENTS_RASTERIZED, flatten_document_noting_in, see_through_images};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
@@ -614,7 +614,15 @@ fn encode_carrying_at(
     if set.pdf13() {
         vectorcraft_doc::cancel::progress(0, 0, "Flattening transparency");
     }
-    let (flat, flattened, gradients) = flatten_for(cmd, doc, set, p)?;
+    let [top, bottom, left, right] = page_bleed(&set.bleed, doc);
+    let regions: Vec<_> = doc
+        .artboards
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| opts.artboards.as_ref().is_none_or(|boards| boards.contains(i)))
+        .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
+        .collect();
+    let (flat, flattened, gradients) = flatten_for(cmd, doc, set, p, &regions)?;
     vectorcraft_doc::cancel::check()?;
     if let Some(o) = flattened {
         let kind = if set.standard.flattens() { set.standard.label() } else { set.compatibility.label() };
@@ -644,7 +652,13 @@ pub const DEFAULT_FLATTENER: &str = "High Resolution";
 /// alpha, and discarded overprints are dropped. Layers the pages leave out (non-printing ones, unless asked
 /// for) are left out of the flattening, hidden. → the document to write (`None`: `doc` as it is)
 /// and whether its transparency was flattened and a gradient or mesh went into an image.
-fn flatten_for(cmd: &str, doc: &Document, set: &PdfSettings, p: &Value) -> Result<(Option<Document>, Option<FlattenOptions>, bool)> {
+fn flatten_for(
+    cmd: &str,
+    doc: &Document,
+    set: &PdfSettings,
+    p: &Value,
+    regions: &[craft_geom::Rect],
+) -> Result<(Option<Document>, Option<FlattenOptions>, bool)> {
     if !set.pdf13() {
         return Ok((None, None, false));
     }
@@ -662,7 +676,7 @@ fn flatten_for(cmd: &str, doc: &Document, set: &PdfSettings, p: &Value) -> Resul
     // its art: it is clipped to its regions (opaque inside them). Rasters keep no alpha either.
     o.clip_complex_regions = true;
     o.preserve_alpha = false;
-    let (flat, gradients) = flatten_document_noting(shown.as_ref().unwrap_or(doc), &o)?;
+    let (flat, gradients) = flatten_document_noting_in(shown.as_ref().unwrap_or(doc), &o, regions)?;
     Ok(match flat {
         Some(flat) => (Some(flat), Some(o), gradients),
         None => (shown, None, false),
