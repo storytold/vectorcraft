@@ -184,7 +184,7 @@ fn desktop_print_refusal_after_another_status_line_still_reaches_the_status_bar(
 #[test]
 fn desktop_print_refusal_keeps_an_earlier_script_print_failure() {
     let (mut app, release) = late_refusal_app();
-    let job = PreparedPrint { printer: "Engraver".into(), title: "Script batch".into(), pdf: Vec::new(), sheets: 1 };
+    let job = PreparedPrint { printer: "Engraver".into(), title: "Script batch".into(), pdf: Vec::new(), copies: 1, collate: true, sheets: 1 };
     crate::print::send_script_prints(&mut app, vec![job]).unwrap();
     crate::background::wait_all(&mut app);
     let script_failure = app.ui.status.clone();
