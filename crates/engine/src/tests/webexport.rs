@@ -430,6 +430,16 @@ fn files_are_written_beside_the_path() {
     assert_eq!(r["bytes"].as_u64().unwrap(), std::fs::metadata(&page).unwrap().len() + std::fs::metadata(dir.join("images/page.png")).unwrap().len());
 }
 
+/// A Flatpak file chooser's answer in the document portal keeps only that one name: a page whose
+/// images go beside it is refused before anything is written.
+#[test]
+fn a_page_with_images_into_a_document_portal_folder_is_refused() {
+    let mut s = two_colours();
+    let page = "/run/user/1000/doc/a1b2c3d4/page.html";
+    let error = s.execute("document.exportForWeb", &json!({"path": page, "output": "html", "format": "png24"})).unwrap_err().to_string();
+    assert!(error.contains("only “page.html”") && error.contains("1 other file "), "{error}");
+}
+
 #[test]
 fn an_export_says_when_an_image_could_not_be_decoded() {
     let undecoded =
@@ -703,6 +713,42 @@ fn colour_table_fixed_palette_keeps_an_opaque_color() {
     assert_eq!(v["colors"].as_array().unwrap().len(), 2, "{v}");
     let img = pixels(&one(&mut t, p));
     assert_eq!((img.get_pixel(5, 5).0[3], img.get_pixel(15, 5).0[3], img.get_pixel(25, 5).0), (0, 0, [0, 0, 255, 255]));
+}
+
+/// With diffusion, the pixels of a color mapped to transparent pass no dither error on, so the
+/// opaque pixels beside them keep their own color, with a fixed palette that leaves that color out
+/// and with the reduction's own palette.
+#[test]
+fn pixels_mapped_to_transparent_pass_no_dither_error_on() {
+    // 30×10: light gray, a dark red, and 10 px with nothing (transparent). The fixed palette leaves
+    // the gray out, and without the fix its error turned the dark red beside it black.
+    let mut s = session(30.0, 10.0);
+    rect(&mut s, [0.0, 0.0, 10.0, 10.0], "#c8c8c8");
+    rect(&mut s, [10.0, 0.0, 10.0, 10.0], "#0a0000");
+    let p = json!({"format": "png8", "dither": "diffusion", "colors": 5, "colorTable": {
+        "customPalette": ["#000000", "#0a0000", "#ffffff", "#c8c8c8"], "transparent": ["#c8c8c8"],
+    }});
+    let img = pixels(&one(&mut s, p.clone()));
+    for y in 0..10 {
+        for x in 0..10 {
+            assert_eq!((img.get_pixel(x, y).0[3], img.get_pixel(x + 10, y).0), (0, [10, 0, 0, 255]), "({x}, {y}) {p}");
+        }
+    }
+    // Grays 0, 85, 170 and 255 with 170 mapped to transparent: the 200 gray becomes transparent, and
+    // the 120 gray beside it stays opaque in 85 and 255. Without the fix the dither took some of its
+    // pixels to 170, which then became transparent.
+    let mut g = session(20.0, 10.0);
+    rect(&mut g, [0.0, 0.0, 10.0, 10.0], "#c8c8c8");
+    rect(&mut g, [10.0, 0.0, 10.0, 10.0], "#787878");
+    let p = json!({"format": "png8", "reduction": "gray", "dither": "diffusion", "colors": 4, "colorTable": {"transparent": ["#aaaaaa"]}});
+    let img = pixels(&one(&mut g, p.clone()));
+    for y in 0..10 {
+        for x in 0..10 {
+            let gray = img.get_pixel(x + 10, y).0;
+            assert_eq!(img.get_pixel(x, y).0[3], 0, "({x}, {y}) {p}");
+            assert!([[85, 85, 85, 255], [255; 4]].contains(&gray), "({}, {y}) is {gray:?}: {p}", x + 10);
+        }
+    }
 }
 
 /// With transparent pixels, the colors of a fixed palette mapped to transparent share the

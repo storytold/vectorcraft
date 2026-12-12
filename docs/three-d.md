@@ -20,10 +20,10 @@ another.
 
 Each solid follows its shape as it is filled. Separate and nested contours are built as drawn. Contours that cross,
 touch or run along each other or themselves, as type often draws a glyph, are first merged into one outline by
-[`vectorcraft-pathops`](../crates/pathops/README.md), keeping every contour but the numerical debris a boolean leaves.
+[`craft-pathops`](https://github.com/storytold/craft-libs/blob/main/crates/pathops/README.md), keeping every contour but the numerical debris a boolean leaves.
 Whether contours meet is judged on the outline as it is followed (see the curve tolerance below), so curves that
 overlap by less than that are built as drawn. All three effects share pathops'
-[limits](../crates/pathops/README.md#limits): a shape it refuses is built from its contours as drawn, where it can be.
+[limits](https://github.com/storytold/craft-libs/blob/main/crates/pathops/README.md#limits): a shape it refuses is built from its contours as drawn, where it can be.
 An open subpath is closed by a straight line either way.
 
 ## 3D and Materials panel
@@ -218,7 +218,7 @@ object is where the art was.
 | Twist | 0° to 360°: the back face turned against the front, the walls following in slices. |
 | Taper | 1–100 %: the back face's size against the front's. Without a twist, each wall (and each bevel band) stays flat, so it is one face, not cut into slices. |
 | Cap | **Solid** closes the front and back; **Hollow** leaves them open, showing the insides of the walls. |
-| Bevel Shape | **None**, **Classic** (a straight chamfer), **Rounded** (convex quarter round), **Cove** (concave), **Step** (two steps) or **Ogee** (an S curve). Our own cross-sections. After them come the custom bevels ([Custom bevels](#custom-bevels)). |
+| Bevel Shape | **None**, **Classic** (a straight chamfer), **Rounded** (convex quarter round), **Cove** (concave), **Step** (two steps) or **Ogee** (an S curve). Our own cross-sections. After them come the custom bevels ([Custom bevels](#custom-bevels)). Picking a bevel enables its size controls, including when dialog automation sets a shape ID from another tab. |
 | Width, Height | How far the bevel reaches across the face and along the depth (0–1,000 pt each). The height is limited to the depth (half of it on each side with Bevel both sides). |
 | Repeat, Space | The cross-section repeated 1–32 times across the width, with a share (0–90 %) of the width flat between repeats. |
 | Bevel Inside | The bevel carved into the shape (the front face shrinks) instead of added around it (the walls stand outside the art). |
@@ -441,8 +441,12 @@ back shows when it is turned past 90°. The plane has a seam ([Seams](#seams)).
 **Front**, **Back**, **Left**, **Right**, **Top** and **Bottom** face the art that way. **Off-Axis** tilts each 20°
 down and 25° aside, so the top and the right show. **Isometric Left/Right/Top/Bottom** lay the art on that plane
 of an isometric view (each visible axis foreshortened equally). These are our own values, from the geometry of
-each view; the dialog shows a preset's name when the angles match it and **Custom** otherwise. The new effects
-open at Off-Axis Front.
+each view; the dialog and the 3D and Materials panel show a preset's name when the angles match it and **Custom**
+otherwise. Revolve has the same **Presets** menu in its **View** section, above Rotation X/Y/Z. It opens and resets
+at Front (0°, 0°, 0°); Extrude & Bevel, Inflate and Rotate open at Off-Axis Front. A preset changes only the three
+rotation angles, preserving shape, perspective, material and lighting settings.
+When selected objects have different rotations, the menu shows **Custom**. Choosing a preset applies its
+rotation to all selected 3D effects.
 
 ## Track cube
 

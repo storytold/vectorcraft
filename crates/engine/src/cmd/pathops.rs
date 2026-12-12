@@ -1,17 +1,17 @@
 //! Pathfinder panel (`object.pathfinder.*`) and Object → Path commands backed by
-//! `vectorcraft-pathops`: Offset Path, Outline Stroke, Simplify, Add Anchor Points, Split Into Grid,
+//! `craft-pathops`: Offset Path, Outline Stroke, Simplify, Add Anchor Points, Split Into Grid,
 //! Clean Up and Divide Objects Below.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, SubPath};
+use craft_pathops as po;
+use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{AnchorRef, Appearance, Document, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::{BoolOp, PathfinderOp};
 
 use super::edit::{selected_roots, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
@@ -361,6 +361,22 @@ fn each_leaf(n: &Node, f: &mut impl FnMut(&Node)) {
             }
         }
         _ => {}
+    }
+}
+
+/// Calls `f` with each leaf shape of [`leaves`] that is shown: a hidden object, and everything
+/// inside a hidden group, is skipped.
+fn each_shown_leaf(n: &Node, f: &mut impl FnMut(&Node)) {
+    if !n.visible {
+        return;
+    }
+    match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            for c in children {
+                each_shown_leaf(c, f);
+            }
+        }
+        _ => each_leaf(n, f),
     }
 }
 
@@ -899,7 +915,7 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
 // ---------- Trap ----------
 
 /// Pathfinder panel › Trap ([`vectorcraft_render::effects::trap`]): the traps between the selected
-/// objects' leaf shapes, as one group of overprinting paths above the topmost selected object.
+/// objects' shown leaf shapes (hidden ones do not print), as one group of overprinting paths above the topmost selected object.
 fn trap(s: &mut Session, p: &Value) -> Result<Value> {
     use vectorcraft_render::effects::trap::{TRAP_LABEL, TrapOptions, TrapSource, trap_appearance, try_traps};
     const ID: &str = "object.pathfinder.trap";
@@ -931,7 +947,7 @@ fn trap(s: &mut Session, p: &Value) -> Result<Value> {
         let mut sources = vec![];
         for id in &roots {
             let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
-            each_leaf(n, &mut |l| {
+            each_shown_leaf(n, &mut |l| {
                 if let Some((path, rule)) = node_path(l) {
                     sources.push(TrapSource { path, rule, fill: style_of(l).appearance.fill_paint() });
                 }

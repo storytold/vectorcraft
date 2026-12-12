@@ -45,6 +45,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("scaleStrokes", "Stroke weights, dashes and effect distances scale with the art, unless the scale chooses otherwise."),
     ("zoomWithMouseWheel", "The mouse wheel zooms the canvas instead of scrolling it."),
     ("ctrlWheelScrollsSideways", "The mouse wheel with Cmd/Ctrl held scrolls the canvas sideways."),
+    (
+        "altSelectsMenuBar",
+        "Alt pressed alone gives the menu bar the keyboard, and Alt with a letter opens a menu; off, F10 and clicks still do, and Alt shortcuts still run.",
+    ),
     ("scrubNumericFields", "Dragging sideways on a numeric field's label changes the field's value."),
     ("trackpadRotateView", "A two-finger rotate gesture on a trackpad rotates the canvas view."),
     ("interpolateControlPoints", "When you move anchor points, each curve with one moved end keeps its shape relative to its ends."),
@@ -53,6 +57,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("holdToolKeys", "Holding a tool's shortcut key chooses the tool until you let go, and then the previous tool is chosen again."),
     ("holdShortcuts", "Holding a key runs the tool or command in its Hold column in Keyboard Shortcuts; a quick press runs its usual shortcut."),
     ("keyHoldDelay", "How long, in seconds, a key must be held before its hold shortcut runs instead of its usual shortcut."),
+    ("escapeDeselects", "Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it."),
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
     ("japaneseCropMarks", "Create Trim Marks draws Japanese-style marks instead of Roman ones."),
     ("newArtBasic", "New art takes only the fill and stroke of the selection; off, it takes the selected object's whole appearance."),
@@ -155,6 +160,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "moveLockedWithArtboard",
         "Locked and hidden artwork inside an artboard moves, scales and is copied with the artboard, as the other artwork does.",
+    ),
+    (
+        "reshapeKeepsHandleAngles",
+        "When you drag a curved segment, both of its handles keep their directions and only change length; a handle pushed through its anchor makes that anchor a corner. Shift-drag overrides this and bends perpendicular to the chord, which can change both handle directions.",
     ),
     ("anchorSize", "The size of anchor points and direction handle ends on the canvas; larger anchors can also be picked from farther away."),
     ("handleStyle", "Draws the ends of direction handles as solid dots, hollow dots or larger solid dots."),
@@ -352,6 +361,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "When a document opens, a linked EPS image that shows its saved preview keeps it instead of reading the EPS file again; changed files still follow Update Links.",
     ),
     ("pdfImportEmbeddedFonts", "Uses a PDF's embedded glyphs for imported text when its font is missing; off, it uses the fallback font."),
+    (
+        "svgImportStandardSizing",
+        "Uses 96 SVG pixels per inch. Pixel-sized and unitless artwork opens at 75% of its legacy size when neither root dimension is physical.",
+    ),
     (
         "smoothBitmaps",
         "Smooths images unless Pixel Preview draws its own pixel raster and uses the setting below. \

@@ -1,13 +1,13 @@
-use super::bounds::{cull_bounds, dotted, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
+use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, ItemGeom, Kept, KeptImage, Made, Reads, Shadow, ShadowEntry};
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
-    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, content_changing, doc_raster_ppi, image_size, linear_key, pan_margin, pcolor,
-    shade_filter, shadow_filter, silhouette,
+    DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, content_changing, doc_raster_ppi, effect_paint, effect_rgb, image_size, linear_key,
+    pan_margin, shade_filter, shadow_filter, silhouette,
 };
 use super::{
-    Affine, Arc, BezPath, FillRule, Frame, GeomContext, Ink, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
+    Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
     blend_mode, effects, fill_rule, peniko,
 };
 
@@ -70,7 +70,7 @@ impl Renderer {
             _ => return None,
         };
         let linear = linear_key(f.view);
-        let key = (n as *const Node as usize, i, f.ink);
+        let key = (n as *const Node as usize, i, f.ink, f.raster_neutral_marks(n));
         let stamp = self.stamp;
         let interacting = f.opts.interacting;
         // What the silhouette reads: as the raster kept for `n` found it, else found now.
@@ -200,7 +200,7 @@ impl Renderer {
                     let mut a: Vec<f32> = pm.data().iter().map(|p| if solid && p.a > 0 { 255.0 } else { p.a as f32 }).collect();
                     effects::pixel::dilate_plane(&mut a, wu, hu, grow / f.px / scale);
                     effects::pixel::blur_plane(&mut a, wu, hu, sigma);
-                    let [cr, cg, cb] = f.ink.rgb(&color);
+                    let [cr, cg, cb] = effect_rgb(f, color);
                     let tint = |v: f32, ch: f32| (v * ch).round().clamp(0.0, 255.0) as u8;
                     for (px, av) in pm.data_mut().iter_mut().zip(&a) {
                         let al = (av * opacity).clamp(0.0, 255.0);
@@ -265,7 +265,7 @@ impl Renderer {
         };
         let filter = match darkness {
             Some(_) => shade_filter(blur),
-            None => shadow_filter(0.0, 0.0, blur, pcolor(f.ink, &color)),
+            None => shadow_filter(0.0, 0.0, blur, effect_paint(f, color)),
         };
         // The offset moves the content rather than the filter: vello_cpu drops layer content
         // that lies entirely outside the viewport before filtering.
@@ -295,7 +295,7 @@ impl Renderer {
         &mut self,
         f: &Frame,
         n: &Node,
-        key: (usize, usize, Ink),
+        key: crate::frame::RasterKey,
         fx: &RasterFx,
         reach: Rect,
         owner: Option<&Arc<Node>>,
@@ -307,8 +307,8 @@ impl Renderer {
             _ => (0.0, 0.0, false),
         };
         let (linear, stamp, size) = (linear_key(f.view), self.stamp, reach.size());
-        let fits = |k: &(usize, usize, Ink), e: &ShadowEntry| {
-            (k.1, k.2) == (key.1, key.2)
+        let fits = |k: &crate::frame::RasterKey, e: &ShadowEntry| {
+            (k.1, k.2, k.3) == (key.1, key.2, key.3)
                 && e.stamp < stamp
                 && e.linear == linear
                 && e.view.is_none()
@@ -467,6 +467,8 @@ impl Renderer {
         let bounds = rasterize_bounds(f.symbols, n, &rfx);
         // Under Rasterize the content reaches as far as its fills' and strokes' raster effects paint.
         let reach = bounds.map_or(reach, |b| reach.union(b));
+        // Object filters also cover paint moved or spread by fill and stroke effects.
+        let reach = if rfx.is_empty() { reach } else { drawn_bounds(f.symbols, n).map_or(reach, |b| reach.union(b)) };
         // One of several placements of a path's Rasterize image ([`Self::draw_staged`]).
         let placement = self.fx_placement.take();
         let (slot, kept) = placement.as_ref().map_or((0, None), |(slot, kept)| (*slot, Some(&**kept)));
@@ -485,7 +487,15 @@ impl Renderer {
         if !f.opts.outline && (opacity < 1.0 || a.blend != vectorcraft_doc::color::BlendMode::Normal || a.isolate) {
             let blends = self.blends_through(a);
             let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
-            let comp = crate::group::Composite { blend: a.blend, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
+            let comp = crate::group::Composite {
+                blend: a.blend,
+                editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, a),
+                opacity,
+                isolated: a.isolate,
+                blends,
+                bounds,
+                ..Default::default()
+            };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_object_fx_art(c, fr, a, cache));
         } else if f.opts.outline {
             // In Outline view, the glyph outlines that effects make of the live type in `a` draw
@@ -541,7 +551,19 @@ impl Renderer {
         if let Some(proof) = separations
             && previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &art))
         {
-            let made = crate::proof::generated_black(f.doc, proof, &art);
+            // Symbol effects outline their type before drawing, so live foreground
+            // restoration cannot reach it. Evaluate from source inks before separating.
+            let source = f.unseparated.and_then(|doc| {
+                matches!(a.kind, NodeKind::SymbolInstance { .. }).then(|| f.unseparated_node(a.id).map(|source| (doc, source))).flatten()
+            });
+            let made = match source {
+                Some((doc, source)) => {
+                    let symbols = doc.symbol_boxes().quick();
+                    let original = self.make_fx_art(&symbols, &Arc::new(source.clone()));
+                    crate::proof::generated_colors(doc, f.opts, &original)
+                }
+                None => crate::proof::generated_black(f.doc, proof, &art),
+            };
             if !Arc::ptr_eq(&made, &art) {
                 if let Some((_, bounds)) = self.three_d_bounds.remove(&(Arc::as_ptr(&art) as usize)) {
                     self.three_d_bounds.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), bounds));
@@ -555,6 +577,24 @@ impl Renderer {
                 art = made;
             }
         }
+        // Restore COLR foregrounds from source paints after the same live adjustments,
+        // including adjustments inherited from a containing group or symbol instance.
+        let original = f.unseparated.and_then(|doc| {
+            let source = f.unseparated_node(a.id)?;
+            let outer = matches!(source.kind, NodeKind::SymbolInstance { .. }).then(|| effects::color_map(&source.appearance.effects)).flatten();
+            let source = match &source.kind {
+                NodeKind::SymbolInstance { symbol, .. } => {
+                    let definition = doc.symbols.iter().find(|s| s.name == *symbol)?;
+                    crate::brush_fx::instance_art(&definition.art, source)
+                }
+                _ => source.clone(),
+            };
+            effects::adjust(&source, outer.as_ref(), &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _| None, &|key| {
+                doc.images.contains_key(key)
+            })
+        });
+        let frame = Frame { unseparated_art: original.as_ref().or(f.unseparated_art), ..*f };
+        let f = &frame;
         // Art the cache did not keep is made again in the next frame.
         let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &art));
         let outer = self.made_again;
@@ -823,6 +863,9 @@ impl Renderer {
     /// Draw `art`, the art [`Self::fx_art`] made for `a`. Type art that `fx_arts` keeps for `a` is
     /// drawn as `fx_owner`, so [`Self::draw_text`] takes its glyph geometry from `texts`.
     fn draw_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, art: &Arc<Node>) {
+        if f.opts.shadows_only {
+            return;
+        }
         let kept =
             matches!(art.kind, NodeKind::Text(_)) && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, art));
         if !kept {
@@ -985,6 +1028,11 @@ impl Renderer {
                 return;
             }
         }
+        // Shadows alone: the silhouettes they are cast by still draw everything.
+        let shadows_only = f.opts.shadows_only.then_some(f);
+        let opts = shadows_only.map(|f| crate::RenderOptions { shadows_only: false, ..f.opts.clone() });
+        let whole = opts.as_ref().map(|opts| Frame { opts, ..*f });
+        let f = whole.as_ref().unwrap_or(f);
         let reach = content.reach;
         // The `Arc` drawn: the caller's, or the node `draw_arc` is drawing.
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
@@ -1038,6 +1086,10 @@ impl Renderer {
                 None => self.draw_shadow_filter(ctx, f, fx, reach, paint),
             }
         }
+        if let Some(f) = shadows_only {
+            // Then those that the content paints below its art.
+            return paint(self, ctx, f);
+        }
         // The content itself (blurred / feathered / filtered), on its pixels: a filter layer's blur
         // works on a coarser grid tied to the canvas, so the blurred art shifted by up to a pixel
         // and looked blocky as the view moved by parts of a pixel (#755).
@@ -1053,22 +1105,26 @@ impl Renderer {
         let pixels = matches!(content.node.kind, NodeKind::Image(_));
         for fx in rfx {
             let RasterFx::InnerGlow { mode, opacity, blur, color, center } = fx else { continue };
-            let filter = shadow_filter(0.0, 0.0, *blur, pcolor(f.ink, color));
-            if pixels {
-                self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, Some((*mode, *opacity)), |r, c, fr, comp| {
-                    if let Some((m, o)) = comp {
-                        c.set_transform(Affine::IDENTITY);
-                        c.push_layer(None, Some(blend_mode(m)), Some(o), None, None);
-                    }
-                    c.set_transform(fr.view);
-                    c.set_fill_rule(fill_rule(rule));
-                    c.push_clip_layer(g);
-                    c.push_layer(None, None, None, None, Some(filter));
+            if *opacity == 0.0 {
+                continue;
+            }
+            let filter = shadow_filter(0.0, 0.0, *blur, effect_paint(f, *color));
+            // Composite against the destination outside the isolated, full-resolution clip.
+            // Only the source filter goes offscreen: reducing the destination outline can erase
+            // a tiny but painted shape when a large blur forces a coarse raster (#8587).
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.push_layer(None, Some(blend_mode(*mode)), Some(*opacity), None, None);
+            ctx.set_transform(f.view);
+            ctx.set_fill_rule(fill_rule(rule));
+            ctx.push_clip_layer(g);
+            self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, None, |r, c, fr, _| {
+                c.set_transform(fr.view);
+                c.push_layer(None, None, None, None, Some(filter));
+                c.set_paint(peniko::Color::BLACK);
+                if pixels {
                     if !*center {
                         // Everything around the visible pixels, so the glow bleeds in from their edges.
                         let pad = blur * 2.0 + 4.0 * fr.px;
-                        c.set_transform(fr.view);
-                        c.set_paint(peniko::Color::BLACK);
                         c.fill_rect(&g.bounding_box().inflate(pad, pad));
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                     }
@@ -1077,31 +1133,7 @@ impl Renderer {
                     if !*center {
                         c.pop_layer();
                     }
-                    c.pop_layer();
-                    // Only where the image shows, as much as it shows.
-                    c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestIn)), None, None, None);
-                    paint(r, c, fr);
-                    c.pop_layer();
-                    c.pop_layer();
-                    if comp.is_some() {
-                        c.pop_layer();
-                    }
-                });
-                continue;
-            }
-            self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, Some((*mode, *opacity)), |_, c, fr, comp| {
-                // The blend layer goes outside the clip: a clip layer is isolated, so a blend
-                // inside it would mix with nothing instead of the content below.
-                if let Some((m, o)) = comp {
-                    c.set_transform(Affine::IDENTITY);
-                    c.push_layer(None, Some(blend_mode(m)), Some(o), None, None);
-                }
-                c.set_transform(fr.view);
-                c.set_fill_rule(fill_rule(rule));
-                c.push_clip_layer(g);
-                c.push_layer(None, None, None, None, Some(filter));
-                c.set_paint(peniko::Color::BLACK);
-                if *center {
+                } else if *center {
                     c.set_fill_rule(fill_rule(rule));
                     c.fill_path(g);
                 } else {
@@ -1113,11 +1145,17 @@ impl Renderer {
                     c.fill_path(&inv);
                 }
                 c.pop_layer();
-                c.pop_layer();
-                if comp.is_some() {
-                    c.pop_layer();
-                }
             });
+            if pixels {
+                // Mask only this isolated glow, never the base image or the canvas. The image's
+                // alpha is painted again on the destination grid, even when the source was coarse.
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestIn)), None, None, None);
+                self.inside_layer(|r| paint(r, ctx, f));
+                ctx.pop_layer();
+            }
+            ctx.pop_layer();
+            ctx.pop_layer();
         }
     }
 }
@@ -1288,6 +1326,14 @@ mod tests {
             mt: false,
             exact_pans: true,
             patch: None,
+            neutral_editor_marks: false,
+            editor_reference: 255,
+            unseparated_art: None,
+            editor_marks: None,
+            unseparated: None,
+            blended_editor_marks: None,
+            editor_probe: None,
+            blending_editor_marks: false,
             doc: &doc,
             symbols: &symbols,
             view: Affine::IDENTITY,
@@ -1295,7 +1341,7 @@ mod tests {
             px: 1.0,
             opts: &opts,
             hidden_inputs: Frame::hidden_inputs(&opts),
-            ink: Ink::Display,
+            ink: crate::Ink::Display,
             output: Affine::IDENTITY,
             plates: None,
         };

@@ -311,8 +311,9 @@ impl<'a> Separator<'a> {
             self.node(plate, Arc::make_mut(n));
             keep_colorized_pixels(n, &d.images, &mut colorized);
         }
-        // A colorized image's pixels say where its color prints, on every plate: they are kept
-        // under their own key, and only the color is separated.
+        // A colorized image's pixels say where its color prints, on every plate, and a mask's say
+        // where its object shows: they are kept under their own key, and only the color is
+        // separated.
         let mut kept = BTreeMap::new();
         for key in colorized {
             if let Some(blob) = d.images.get(&key) {
@@ -365,11 +366,15 @@ fn colorized_key(key: &str) -> String {
 /// ([`Document::shown_image`]). An image whose pixels it shows in `images` don't take its colorize
 /// paint ([`ImageBlob::takes_colorize`]) loses the paint instead, and is separated as the image it
 /// shows.
+/// Those in an opacity mask's art ([`keep_mask_pixels`]) are kept too.
 fn keep_colorized_pixels(n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>, keys: &mut BTreeSet<String>) {
-    if !is_colorized_image(n) && n.children().is_none_or(|ch| ch.is_empty()) {
+    if !is_colorized_image(n) && n.children().is_none_or(|ch| ch.is_empty()) && n.extras().mask.is_none() {
         return;
     }
     let node = Arc::make_mut(n);
+    if let Some(m) = node.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        keep_mask_pixels(&mut m.art, images, keys);
+    }
     let shown = colorized_shown_key(node, images);
     if refuses_colorize(node, images) {
         node.extras_mut().colorize = None;
@@ -387,5 +392,28 @@ fn keep_colorized_pixels(n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>
         for c in ch.iter_mut() {
             keep_colorized_pixels(c, images, keys);
         }
+    }
+}
+
+/// Point the images in opacity mask art `n` at [`colorized_key`], collecting their keys in
+/// `keys`: mask art has no inks, and its luminance is the same on every plate.
+fn keep_mask_pixels(n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>, keys: &mut BTreeSet<String>) {
+    let node = Arc::make_mut(n);
+    if let Some(m) = node.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        keep_mask_pixels(&mut m.art, images, keys);
+    }
+    if let NodeKind::Image(im) = &node.kind {
+        let mask = Document::color_mask_of(node).filter(|m| m.made_for(im) && images.contains_key(&m.key));
+        let key = mask.map_or(&im.key, |m| &m.key).clone();
+        if let Some(e) = node.extras_if_any() {
+            e.color_mask = None;
+        }
+        if let NodeKind::Image(im) = &mut node.kind {
+            im.key = colorized_key(&key);
+            keys.insert(key);
+        }
+    }
+    for c in node.children_mut().into_iter().flatten() {
+        keep_mask_pixels(c, images, keys);
     }
 }

@@ -56,7 +56,7 @@ fn folder(name: &str) -> Workspace {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    Workspace(std::fs::canonicalize(&base).unwrap())
+    Workspace(crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap()))
 }
 
 #[test]
@@ -375,7 +375,7 @@ fn print_to_a_printer_holds_the_job_until_the_run_ends() {
     assert_eq!(jobs.len(), 2);
     assert_eq!((jobs[0].printer.as_str(), jobs[0].sheets, job_pages(&jobs[0])), (ODD_NAME, 4, 4), "two artboards, two copies");
     assert_eq!((jobs[1].printer.as_str(), jobs[1].sheets, job_pages(&jobs[1])), ("Office", 2, 2), "the default printer");
-    assert!(jobs.iter().all(|j| j.title == title && j.pdf.starts_with(b"%PDF")));
+    assert!(jobs.iter().all(|j| j.title == title && j.copies == 1 && j.pdf.starts_with(b"%PDF")));
     // Each job holds the document as it was when print was called: one copy of the second job has
     // the rectangle the script added after the first job, and the first job's two copies do not.
     let paths = |job: &PreparedPrint| {
@@ -386,6 +386,22 @@ fn print_to_a_printer_holds_the_job_until_the_run_ends() {
     assert_eq!(paths(&jobs[0]) % 2, 0, "two equal copies");
     assert_eq!(paths(&jobs[0]) / 2 + 1, paths(&jobs[1]), "the second job has the added rectangle");
     assert!(s.take_script_prints().is_empty(), "a job is taken once");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A job for a queue that makes the copies holds one, and its sheets still count every copy.
+#[test]
+fn a_queue_that_makes_the_copies_gets_one() {
+    let base = folder("spooler-copies");
+    let mut s = session(&base);
+    s.script_printers = Some(printers().with_spooler_copies(true));
+    let source = "var o = new PrintOptions(); o.jobOptions.copies = 3; o.jobOptions.collate = false; app.activeDocument.print(o);";
+    run(&mut s, &base, source).unwrap();
+    let jobs = s.take_script_prints();
+    assert_eq!((jobs[0].copies, jobs[0].collate, jobs[0].sheets, job_pages(&jobs[0])), (3, false, 6, 2));
+    s.script_printers = Some(printers().with_spooler_copies(true));
+    let e = failure(&mut s, &base, "var o = new PrintOptions(); o.jobOptions.copies = 51; app.activeDocument.print(o);");
+    assert!(e.contains("this job has 102"), "{e}");
     let _ = std::fs::remove_dir_all(base);
 }
 

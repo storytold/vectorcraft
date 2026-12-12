@@ -8,8 +8,8 @@ use super::{
     Action, Arc, BezPath, CLICK_TOL_PX, Cursor, Document, EDGE_NAME, FACE_NAME, FillRule, Mods, Node, NodeId, Overlay, Point, PointerEvent,
     PointerKind, Rect, Tool, ToolContext, ToolKey, Value, color_swatches, json, json_ids, path_contains, pick_swatch, plain, swatch_chips,
 };
+use craft_pathops as po;
 use vectorcraft_color::Paint;
-use vectorcraft_pathops as po;
 
 // ---------- Live Paint Bucket ----------
 
@@ -1246,6 +1246,10 @@ impl Tool for LivePaintSelectionTool {
 
     fn busy(&self) -> bool {
         self.drag.is_some()
+    }
+
+    fn edits_on_release(&self) -> bool {
+        false
     }
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {

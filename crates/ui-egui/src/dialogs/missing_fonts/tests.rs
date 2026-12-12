@@ -163,6 +163,31 @@ fn missing_fonts_are_asked_about_after_the_missing_links() {
     assert!(!is_open::<MissingFontsDialog>(&app));
 }
 
+/// A PDF whose text opened as type says that it can open with its text as outlines, and where the
+/// PDF Text preference is (`pdfOutlines`); a VectorCraft document does not.
+#[test]
+fn a_pdf_with_editable_text_points_to_the_pdf_text_preference() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let root = folder("pdf-outlines");
+    let mut app = app_for(&root);
+    let font = format!("/Font << /F1 {} 0 R >>", first_extra(1));
+    let page = PdfPage { resources: font, ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET") };
+    let pdf = root.join("text.pdf");
+    std::fs::write(&pdf, pdf_with(&[page], &["<< /Type /Font /Subtype /Type1 /BaseFont /NoSuchFontFamily >>"], None)).unwrap();
+    open(&mut app, &pdf);
+    pump(&mut app);
+    assert_eq!(family(&app).as_deref(), Some("No Such Font Family"));
+    assert_eq!(fields(&app).unwrap()["pdfOutlines"], true, "a PDF read with its text as type");
+    assert!(set_field(&app, "pdfOutlines", json!(false)).is_err(), "read only");
+    answer_cancel(&mut app);
+    let doc = root.join("doc.vectorcraft");
+    save_doc(&mut app, &doc, "No Such Font Family", false);
+    open(&mut app, &doc);
+    pump(&mut app);
+    assert_eq!(family(&app).as_deref(), Some("No Such Font Family"));
+    assert_eq!(fields(&app).unwrap()["pdfOutlines"], false, "a VectorCraft document");
+}
+
 #[test]
 fn the_documents_fonts_folder_is_offered_and_searched_off_the_ui_thread() {
     let root = folder("package");
@@ -523,4 +548,51 @@ fn the_web_says_how_many_fonts_are_missing() {
     app.ui.status = "Opened with 1 note: fonts".into();
     after_open_for(&mut app, &json!({"warnings": ["fonts"]}), true);
     assert_eq!(app.ui.status, "Opened with 1 note: fonts");
+}
+
+/// The folder continuation belongs to the current open, including cancellation and picker errors.
+#[test]
+fn files_picked_together_wait_for_the_font_folder_answer() {
+    for outcome in ["folder", "cancel", "failure"] {
+        let root = folder(&format!("batch-{outcome}"));
+        std::fs::create_dir_all(root.join("fonts")).unwrap();
+        let mut app = app_for(&root);
+        let picks = crate::tests::picks::scripted(&mut app);
+        let doc = root.join("doc.vectorcraft");
+        save_doc(&mut app, &doc, "No Such Font Family", false);
+        open(&mut app, &doc);
+        pump(&mut app);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let state = host(&app, |h| h.get::<MissingFontsDialog>().unwrap().state.clone());
+        let mut drawing = vectorcraft_doc::Document::new(120.0, 80.0);
+        drawing.title = "Later picked drawing".into();
+        let later = vectorcraft_format::save(&drawing, false);
+        crate::opening::queue(&mut app, [("later.vectorcraft".into(), Some(later))]);
+        assert_eq!(app.opening.queued.len(), 1, "the font question holds the later file");
+        answer_cancel(&mut app);
+        settle(&mut app, Answer { act: Act::Pick, state });
+        crate::opening::poll(&mut app);
+        assert_eq!(app.opening.queued.len(), 1, "the folder picker still belongs to the first file");
+        match outcome {
+            "folder" => picks.answer(&[&root.join("fonts").to_string_lossy()]),
+            "cancel" => picks.cancel(),
+            _ => picks.fail("folder picker failed"),
+        }
+        crate::file_asks::poll(&mut app);
+        if outcome == "folder" {
+            assert!(is_open::<MissingFontsDialog>(&app), "the selected folder reopens Missing Fonts");
+            crate::opening::poll(&mut app);
+            assert_eq!(app.opening.queued.len(), 1, "the reopened question owns the wait");
+            let id = host(&app, |h| h.open_dialogs().last().unwrap().id);
+            host(&app, |h| assert!(h.cancel_by_id(&ctx, id)));
+            crate::opening::poll(&mut app);
+            assert_eq!(app.opening.queued.len(), 1, "the reopened question's answer must be consumed");
+            pump(&mut app);
+        } else if outcome == "failure" {
+            assert!(app.ui.status.contains("folder picker failed"), "{}", app.ui.status);
+        }
+        crate::opening::poll(&mut app);
+        assert!(app.opening.queued.is_empty(), "the answer releases the batch");
+        assert_eq!(app.session.doc().unwrap().title(), "Later picked drawing");
+    }
 }

@@ -1467,6 +1467,62 @@ proptest! {
     }
 }
 
+/// A 4 × 4 gray (`n` 1) or RGB JPEG.
+fn small_jpeg(n: usize) -> Vec<u8> {
+    use vectorcraft_render::encode::jpeg::{ColorModel, JpegOptions, encode};
+    let color_model = if n == 1 { ColorModel::Gray } else { ColorModel::Rgb };
+    let px: Vec<u8> = (0..16 * n).map(|i| (i * 37) as u8).collect();
+    encode(&px, 4, 4, 80, None, &JpegOptions { color_model, embed_icc: false, ..JpegOptions::default() }).unwrap()
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `DCTDecode` image in any color space, with or without a profile, mask or Decode array,
+    /// holding a JPEG of either component count or a cut-short one, is imported and saved again
+    /// without a panic.
+    #[test]
+    fn pdf_jpeg_images_in_any_color_space_never_panic(
+        space in prop::sample::select(vec![
+            "/DeviceRGB", "/DeviceGray", "/DeviceCMYK", "[/CalRGB << /WhitePoint [0.95 1 1.09] >>]", "[/CalGray << /WhitePoint [0.95 1 1.09] >>]",
+            "[/ICCBased 6 0 R]", "[/Lab << /WhitePoint [0.95 1 1.09] >>]", "[/Indexed /DeviceRGB 1 <ff000000ff00>]", "/Nonsense", "[]",
+        ]),
+        n in prop::sample::select(vec![1u8, 3, 4, 0]),
+        profile in prop::sample::select(vec!["gray", "rgb", "cut short", "garbage", "empty"]),
+        components in prop::sample::select(vec![1usize, 3]),
+        cut in prop::option::of(0usize..400),
+        extra in prop::sample::select(vec!["", "/SMask 7 0 R", "/SMask 8 0 R", "/Mask [0 255 0 255 0 255]", "/Mask 7 0 R", "/Decode [1 0 1 0 1 0]", "/Decode [1 0]", "/SMask 5 0 R"]),
+    ) {
+        let icc = match profile {
+            "gray" => vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GRAY).unwrap().to_vec(),
+            "rgb" => vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap().to_vec(),
+            "cut short" => vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap()[..200].to_vec(),
+            "garbage" => (0..300u32).map(|i| (i * 7) as u8).collect(),
+            _ => vec![],
+        };
+        let mut jpeg = small_jpeg(components);
+        if let Some(c) = cut {
+            jpeg.truncate(c);
+        }
+        let stream = |dict: &str, data: &[u8]| {
+            let mut s = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+            s.extend_from_slice(data);
+            s.extend_from_slice(b"\nendstream");
+            s
+        };
+        let mask = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceGray";
+        let more = [
+            stream(&format!("/Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 8 /Filter /DCTDecode /ColorSpace {space} {extra}"), &jpeg),
+            stream(&format!("/N {n}"), &icc),
+            stream(mask, &[0, 128, 255, 64]),
+            stream(&format!("{mask} /Matte [0 0 0]"), &[0, 128, 255, 64]),
+        ];
+        let pdf = handmade_pdf_with("q 50 0 0 50 10 10 cm /Im0 Do Q q 20 0 0 20 70 70 cm /Im0 Do Q", "<< /XObject << /Im0 5 0 R >> >>", "[0 0 100 100]", &more);
+        let what = format!("{space} N {n} ({profile}), a {components}-component JPEG cut at {cut:?}, {extra}");
+        survive(&what, || vectorcraft_pdf::import(&pdf).ok())?;
+    }
+}
+
 /// A page box with junk in it: inverted, empty, huge, NaN or outside the media box.
 fn arb_box() -> impl Strategy<Value = Option<[f64; 4]>> {
     prop_oneof![

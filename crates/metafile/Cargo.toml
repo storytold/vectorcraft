@@ -13,7 +13,7 @@ craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-effects = { workspace = true }
-vectorcraft-pathops = { workspace = true }
+craft-pathops = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vectorcraft-text = { workspace = true }
 craft-metafile = { workspace = true, features = ["write"] }

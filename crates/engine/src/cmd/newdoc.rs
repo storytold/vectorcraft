@@ -451,7 +451,8 @@ impl DocSettings {
         origins.into_iter().map(|o| Rect::from_origin_size(o, (self.width, self.height))).collect()
     }
 
-    /// The new document (title and swatches set by `file.new`).
+    /// The new document (title and swatches set by `file.new`). The transparency grid is shown in a
+    /// document of the Film & Video profile and hidden in the others.
     pub fn document(&self) -> Document {
         let mut d = Document::new_with_mode(self.width, self.height, self.color_mode);
         d.units = self.units;
@@ -459,6 +460,7 @@ impl DocSettings {
         d.setup.bleed = self.bleed;
         d.setup.background = self.background;
         d.setup.align_new_objects_to_pixel_grid = self.align_new_objects_to_pixel_grid;
+        d.transparency_grid = self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE);
         d.artboards = self
             .boards()
             .into_iter()
@@ -829,6 +831,11 @@ pub const CATEGORIES: &[Category] = &[
 /// The built-in categories whose presets start with Align New Objects to Pixel Grid on
 /// (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/pixel-preview-mode-for-web-graphics.html>).
 const PIXEL_ALIGNED_CATEGORIES: [&str; 2] = ["Mobile", "Web"];
+
+/// The New Document profile whose documents start with View › Show Transparency Grid on: Film &
+/// Video, the profile that has transparency grid options
+/// (<https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=68>).
+const TRANSPARENCY_GRID_PROFILE: &str = "Film & Video";
 
 /// The category tabs in order: Recent, Saved, then the built-in categories.
 pub fn category_names() -> impl Iterator<Item = &'static str> {

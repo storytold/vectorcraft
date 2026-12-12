@@ -890,6 +890,40 @@ fn a_pdf_saved_with_the_editing_data_opens_from_it() {
     assert_ne!(names(layers), ["Art"]);
 }
 
+#[test]
+fn bounding_box_import_keeps_editable_pasteboard_art() {
+    let art = format!("0 g\n{}f\n{}f\n", ai::rect(20.0, 28.0, 60.0, 60.0), ai::rect(220.0, 28.0, 245.0, 60.0));
+    let data = ai::editing_data_in([20.0, 28.0, 245.0, 60.0], [0.0, 0.0, 200.0, 100.0], &ai::layer("Art", &art));
+    let file = ai::ai(&compressed(data.as_bytes()), "0 g 20 28 40 32 re f");
+    let mut s = Session::new();
+    let expected_crop = kurbo::Rect::new(20.0, 40.0, 60.0, 72.0);
+    let expected_art = kurbo::Rect::new(20.0, 40.0, 245.0, 72.0);
+
+    open(&mut s, "pasteboard.ai", &file, json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards[0].rect, kurbo::Rect::new(0.0, 0.0, 200.0, 100.0));
+    assert_eq!(doc.art_bounds().unwrap(), expected_art);
+
+    let r = open(&mut s, "pasteboard.ai", &file, json!({"cropTo": "bounding"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(names(&doc.layers), ["Art"], "{r}");
+    assert_eq!(doc.artboards[0].rect, expected_crop);
+    assert_eq!(doc.art_bounds().unwrap(), expected_art);
+
+    open(&mut s, "pasteboard.ai", &file, json!({"cropTo": "bounding", "editingData": false})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards[0].rect, expected_crop);
+    assert_eq!(doc.art_bounds().unwrap(), expected_crop);
+
+    let stale = ai::editing_data_in([20.0, 28.0, 245.0, 60.0], [0.0, 0.0, 180.0, 100.0], &ai::layer("Stale", &art));
+    let file = ai::ai(&compressed(stale.as_bytes()), "0 g 20 28 40 32 re f");
+    let r = open(&mut s, "mismatched.ai", &file, json!({"cropTo": "bounding"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_ne!(names(&doc.layers), ["Stale"], "{r}");
+    assert_eq!(doc.artboards[0].rect, expected_crop);
+    assert_eq!(doc.art_bounds().unwrap(), expected_crop);
+}
+
 /// Art crossing the page's edge opens whole from a PDF's editing data, without the note that the
 /// PDF's art was clipped to the page; without the editing data it is clipped, with the note.
 #[test]
@@ -972,6 +1006,7 @@ fn a_file_whose_pdf_part_cant_be_read_opens_from_its_editing_data() {
         assert_eq!(r["format"], json!(&name[4..]), "{name}: {r}");
         assert_eq!(r["warnings"], json!([unread_pdf_part(&e)]), "{name}: {r}");
         check_sample(&s);
+        assert!(!s.active().unwrap().opened_from_pdf_content, "{name}: read from its editing data");
         assert!(load(name, &file).unwrap().editing_data, "{name}");
         for p in [json!({"pages": "1"}), json!({"layers": false})] {
             assert_eq!(open(&mut s, name, &file, p.clone()).unwrap_err().to_string(), e, "{name}: {p}");
@@ -1039,10 +1074,14 @@ fn a_file_whose_pdf_part_cant_be_read_outlines_its_type_when_asked() {
     let mut s = Session::new();
     let r = open(&mut s, name, &file, json!({})).unwrap();
     assert_eq!(texts_and_paths(&s).0, 1, "by default the editing data's type is type: {r}");
-    let r = open(&mut s, name, &file, json!({"textAs": "outlines"})).unwrap();
+    let r = open(&mut s, "recovered.pdf", &file, json!({"textAsDefault": "outlines"})).unwrap();
+    assert_eq!(texts_and_paths(&s).0, 1, "the PDF default does not outline recovered editing data: {r}");
+    assert_eq!(s.active().unwrap().opened_text_as, vectorcraft_pdf::TextAs::Text);
+    let r = open(&mut s, "recovered.pdf", &file, json!({"textAs": "outlines", "textAsDefault": "text"})).unwrap();
     let (texts, paths) = texts_and_paths(&s);
     assert_eq!(texts, 0, "no type left: {r}");
     assert!(paths > 0, "the outlines are there: {r}");
+    assert_eq!(s.active().unwrap().opened_text_as, vectorcraft_pdf::TextAs::Outlines);
 }
 
 /// An image whose data is cut short in the editing data of a file whose PDF part can't be read is

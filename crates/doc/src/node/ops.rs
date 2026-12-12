@@ -623,9 +623,13 @@ impl Node {
     }
 
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
-    /// end point, and the place a generator's art is drawn again at, with what `sc` scales.
+    /// end point, the place a generator's art is drawn again at, with what `sc` scales, and the axes
+    /// a graph's art is drawn square to.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
+        if let Some(graph) = &mut e.graph {
+            graph.angle = crate::orient::transformed_angle(graph.angle, a);
+        }
         if let Some(dimension) = &mut e.dimension {
             dimension.transform(a);
         }
@@ -825,12 +829,24 @@ impl Node {
     }
 
     /// Fix this node's unplaced gradients to their fit on its current bounds (before a transform
-    /// or warp that refitting wouldn't reproduce). Descendants pin their own when transformed.
+    /// or warp that refitting wouldn't reproduce). Type and symbol instances in perspective fit
+    /// them to their flat bounds, as their art is drawn flat and then projected. Descendants pin
+    /// their own when transformed.
     pub fn pin_gradients(&mut self) {
         if self.appearance.has_unplaced_gradient()
-            && let Some(b) = self.geometric_bounds()
+            && let Some(b) = self.flat_geometric_bounds()
         {
             self.appearance.pin_gradients(b);
+        }
+    }
+
+    /// [`Node::geometric_bounds`], with type and symbol instances measured flat, before any
+    /// projection they are drawn through.
+    fn flat_geometric_bounds(&self) -> Option<Rect> {
+        match &self.kind {
+            NodeKind::Text(t) => t.bounds(),
+            NodeKind::SymbolInstance { xf, .. } => Some(xf.transform_rect_bbox(SYMBOL_SQUARE)),
+            _ => self.geometric_bounds(),
         }
     }
 

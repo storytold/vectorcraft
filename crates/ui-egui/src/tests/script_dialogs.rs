@@ -242,6 +242,38 @@ fn dialog_wait_survives_another_modal() {
     assert!(until_dialog(&mut app), "the script's dialog opens once the other one closes");
 }
 
+/// While a panel shows in its icon column's flyout, a script's dialogs open at once: its `alert`, its Color Picker, its
+/// folder dialog and its ScriptUI dialog. The flyout is not a dialog, and the run does not wait for it to close.
+#[test]
+fn a_scripts_dialogs_open_while_a_panel_shows_in_its_flyout() {
+    use crate::dialogs::script_run::{PICKER_KIND, ScriptFiles};
+    use crate::dialogs::script_window::ScriptWindow;
+    let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app());
+    let flyout = |app: &VectorcraftApp| app.ui.open_panel.as_deref() == Some("imageTrace");
+    start(
+        &mut app,
+        "alert('x'); app.showColorPicker(new RGBColor()); vc.log(Folder.selectDialog('Folder') === null); \
+         var w = new Window('dialog'); w.add('statictext', undefined, 'Hi'); vc.log(w.show());",
+    );
+    script_runs::poll(&mut app);
+    assert!(is_open::<ScriptNotice>(&app) && flyout(&app), "the alert opens over the flyout");
+    assert!(confirm(&mut app, NOTICE_KIND));
+    assert!(until_picker(&mut app) && flyout(&app), "the Color Picker opens over the flyout");
+    answer_picker(&mut app, false);
+    let until = |app: &mut VectorcraftApp, open: fn(&VectorcraftApp) -> bool| {
+        (0..10_000).any(|_| {
+            script_runs::poll(app);
+            open(app)
+        })
+    };
+    assert!(until(&mut app, is_open::<ScriptFiles>) && flyout(&app), "the folder dialog opens over the flyout");
+    cancel(&mut app, PICKER_KIND);
+    assert!(until(&mut app, is_open::<ScriptWindow>) && flyout(&app), "the ScriptUI dialog opens over the flyout");
+    crate::dialogs::script_window::cancel(&mut app).unwrap();
+    assert!(!until_dialog(&mut app), "the run ends");
+    assert_eq!(log(&app), json!([true, 0]));
+}
+
 #[test]
 fn close_while_notification_waits_abandons_or_resumes() {
     let mut app = app();

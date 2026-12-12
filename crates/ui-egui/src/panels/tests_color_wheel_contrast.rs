@@ -45,6 +45,19 @@ fn the_row_cuts_the_ratio_off_and_fails_aa_just_under_it() {
     assert!(shows(&p, "AA Fail") && shows(&p, "AAA Fail"));
 }
 
+/// A gray of 118.6/255 measures 4.5036:1 on white, but the canvas paints it as #777777 (4.478:1):
+/// the row shows the measured ratio and fails AA, as `color.contrast` rates it.
+#[test]
+fn the_row_fails_aa_for_a_color_that_passes_only_before_8_bit_rounding() {
+    let gray = 118.6 / 255.0;
+    let mut app = app("#000000");
+    app.run("paint.setFill", json!({"color": [gray, gray, gray]})).unwrap();
+    app.run("ui.colorWheel", json!({"contrastBackground": "#ffffff"})).unwrap();
+    let p = Panel::new(app);
+    assert!(shows(&p, "4.50:1"));
+    assert!(shows(&p, "AA Fail") && shows(&p, "AAA Fail"));
+}
+
 #[test]
 fn the_contrast_for_menu_shows_the_categories_in_the_interface_language() {
     use vectorcraft_color::wcag::Category;
@@ -176,6 +189,22 @@ fn the_row_follows_the_default_fill_with_nothing_selected() {
     assert!(shows(&p, "21.00:1"));
     p.run("paint.setFill", json!({"color": "#ffffff"}));
     assert!(shows(&p, "1.00:1"), "white on the pinned white");
+}
+
+/// With nothing selected the row follows a change of new art's opacity too, which leaves the paint
+/// and the document's revision as they are.
+#[test]
+fn the_row_follows_new_arts_opacity_with_nothing_selected() {
+    let mut app = app("#000000");
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("ui.colorWheel", json!({"contrastBackground": "#ffffff"})).unwrap();
+    app.session.paint.appearance = Some(app.session.new_art());
+    let mut p = Panel::new(app);
+    assert!(shows(&p, "21.00:1"));
+    p.app_mut().session.paint.opacity = 0.5;
+    p.fx.idle(2);
+    assert!(shows(&p, "3.97:1"), "black at 50 % on the pinned white");
 }
 
 /// During a drag on the wheel every preview raises the document's revision, and the row asks again
@@ -409,4 +438,33 @@ fn ui_color_wheel_answers_junk_params_without_a_panic() {
     }
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     assert_eq!(app.run("ui.colorWheel", json!({"contrast": true})).unwrap()["contrast"], true);
+}
+
+/// Drawing mode changes do not edit the document, but change which containers draw new art.
+#[test]
+fn the_row_follows_draw_inside_without_a_document_edit() {
+    let mut app = app("#000000");
+    let target = app.session.active().unwrap().selection.objects[0];
+    app.run("object.group", json!({})).unwrap();
+    app.run("transparency.set", json!({"opacity": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.default", json!({})).unwrap();
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("ui.colorWheel", json!({"contrastBackground": "#ffffff"})).unwrap();
+    let mut p = Panel::new(app);
+    assert!(shows(&p, "21.00:1"));
+    let revision = p.app().session.active().unwrap().revision;
+    p.app_mut().session.draw_mode = vectorcraft_engine::DrawMode::Inside;
+    p.app_mut().session.draw_inside = Some(target);
+    p.fx.idle(2);
+    let gray = wcag::ratio_text(wcag::contrast_ratio([0.5; 3], [1.0; 3]));
+    assert!(shows(&p, &gray), "Draw Inside measures through the target's group");
+    p.app_mut().session.draw_inside = Some(vectorcraft_doc::NodeId(u64::MAX));
+    p.fx.idle(2);
+    assert!(shows(&p, "21.00:1"), "a stale target falls back to the layer");
+    p.app_mut().session.draw_mode = vectorcraft_engine::DrawMode::Normal;
+    p.app_mut().session.draw_inside = Some(target);
+    p.fx.idle(2);
+    assert!(shows(&p, "21.00:1"), "Normal ignores the remembered target");
+    assert_eq!(p.app().session.active().unwrap().revision, revision);
 }

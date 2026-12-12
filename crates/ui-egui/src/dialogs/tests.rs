@@ -812,7 +812,7 @@ fn a_canceled_transform_each_number_restores_the_value_before_it() {
     }
 }
 
-/// Types `text` into the Scale field `name` of the open dialog and leaves it with Tab.
+/// Types `text` into the number field `name` of the open dialog and leaves it with Tab.
 fn type_scale(panel: &mut crate::tests::panel_harness::Panel, name: &str, text: &str) {
     use craft::ui::contract::Role as Control;
     use egui::{Key, Modifiers};
@@ -851,6 +851,31 @@ fn the_transform_effect_scale_keeps_a_fraction_of_a_percent() {
     assert!(!is_open(&app), "OK closes the dialog");
     let params = &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params;
     assert_eq!((params["scaleH"].as_f64(), params["scaleV"].as_f64()), (Some(99.8), Some(50.25)));
+}
+
+/// A fraction with a unit typed into Move's Horizontal field moves the object by that part of the unit, whatever unit the
+/// document is in.
+#[test]
+fn a_fraction_of_an_inch_in_move_moves_by_half_an_inch() {
+    use crate::tests::panel_harness::Panel;
+
+    for units in ["Points", "Millimeters"] {
+        let mut app = app();
+        app.run("document.setUnits", json!({"units": units})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        assert!(crate::dialogs::object_dialogs::open_from_menu(&mut panel.app(), "object.move"));
+        panel.frame();
+        type_scale(&mut panel, "Horizontal", "1/2 in");
+        panel.click("OK");
+        panel.frame();
+        let app = panel.app();
+        assert!(!is_open(&app), "{units}: OK closes the dialog");
+        let x = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap().x0;
+        assert!((x - 46.0).abs() < 1e-6, "{units}: the left edge is at {x}");
+    }
 }
 
 /// Object > Transform > Transform Each's Scale fields keep a fraction of a percent, as the Transform effect's do.

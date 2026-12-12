@@ -6,6 +6,7 @@ use vectorcraft_engine::Session;
 
 use super::appearance_section::global_edit_results;
 use super::*;
+use crate::i18n::LangExt;
 use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
@@ -422,6 +423,25 @@ fn a_lone_percentage_in_w_is_that_share_of_the_width() {
         let id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
         let width = panel.app().session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().width();
         assert!((width - 15.0).abs() < 1e-6, "the width is {width}");
+    }
+}
+
+/// A fraction with a unit typed into W in Properties or the Transform panel is that part of the unit, whatever unit the
+/// document is in.
+#[test]
+fn a_fraction_of_an_inch_in_w_is_half_an_inch() {
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), super::super::transform::show] {
+        for units in ["Points", "Millimeters"] {
+            let mut app = new_app();
+            app.run("document.setUnits", json!({"units": units})).unwrap();
+            let id = rect(&mut app, 10.0, 20.0, 100.0, 40.0);
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            let mut panel = Panel::new(app, draw);
+            panel.type_into("Width", "1/2 in");
+            let id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+            let width = panel.app().session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().width();
+            assert!((width - 36.0).abs() < 1e-6, "{units}: the width is {width}");
+        }
     }
 }
 
@@ -1053,6 +1073,32 @@ fn unfinished_opacity_is_dropped_by_file_revert() {
     panel.key(Key::Enter, Modifiers::NONE);
     let opacity = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a.as_u64().unwrap())).unwrap().opacity;
     assert_eq!(opacity, 0.01, "Revert drops the unfinished value: 1%, not 20+1");
+}
+
+/// In German at a docked panel's width, the Quick Actions of a rectangle and of type show their whole labels inside the
+/// panel: the buttons continue on a new line instead of being cut. It runs in a process of its own
+/// ([`crate::testing::in_own_process`]): the interface language is the whole process's.
+#[test]
+fn quick_actions_show_their_whole_german_labels() {
+    if !crate::testing::in_own_process("panels::properties::tests::quick_actions_show_their_whole_german_labels") {
+        return;
+    }
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").expect("de registered"));
+    for kind in ["rectangle", "type"] {
+        let mut app = new_app();
+        if kind == "rectangle" {
+            rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+        } else {
+            app.run("text.create", json!({"x": 50, "y": 200, "text": "Hello"})).unwrap();
+        }
+        let panel = Panel::new(app, quick_action_buttons);
+        let texts = panel.texts();
+        assert!(texts.len() > 1, "{kind}: Quick Actions are shown: {texts:?}");
+        assert_eq!(panel.elided_texts(), Vec::<String>::new(), "{kind}: no label is cut to an ellipsis");
+        let room = crate::tests::panel_harness::ROOM.x;
+        let outside: Vec<_> = texts.iter().filter(|(_, r)| r.right() > room + 0.5).collect();
+        assert!(outside.is_empty(), "{kind}: every label is inside the panel: {outside:?}");
+    }
 }
 
 fn undo_depth(app: &VectorcraftApp) -> usize {

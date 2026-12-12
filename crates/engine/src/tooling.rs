@@ -72,6 +72,10 @@ pub struct ViewInfo {
     /// Precise cursors in this call: the canvas's `CanvasSpace::precise`, the preference toggled by
     /// Caps Lock. The one source for the tools' crosshair and for hiding the brush tip.
     pub precise: bool,
+    /// The theme's standard handle side (screen points, `size.handle.md`) the canvas draws the
+    /// bounding box's handles from ([`vectorcraft_tools::box_handle_side`]); without a window,
+    /// [`vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE`].
+    pub theme_handle_side: f64,
 }
 
 impl Default for ViewInfo {
@@ -92,6 +96,7 @@ impl Default for ViewInfo {
             screen: None,
             artboard: 0,
             precise: false,
+            theme_handle_side: vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE,
         }
     }
 }
@@ -612,6 +617,11 @@ impl Session {
             doc: &st.doc,
             ruler_origin: st.doc.ruler_origin_for(view.artboard),
             revision: (st.uid, st.revision),
+            deferred_text_preview: st.interaction.as_ref().is_some_and(|it| {
+                it.label == "Typing"
+                    && std::sync::Arc::ptr_eq(&it.doc, &st.doc)
+                    && it.preview.as_ref().is_some_and(|(cmd, _)| cmd == "text.editRange")
+            }),
             selection: &st.selection,
             zoom: view.zoom,
             isolation: st.isolation,
@@ -658,6 +668,7 @@ impl Session {
                 _ => vectorcraft_tools::MarqueeMode::Touching,
             },
             anchor_size: self.prefs.anchor_size,
+            theme_handle_side: view.theme_handle_side,
             path_only: self.prefs.object_selection_by_path_only,
             unfilled_interiors: self.prefs.select_inside_unfilled_shapes,
             type_path_only: self.prefs.type_selection_by_path_only,
@@ -913,6 +924,31 @@ impl Session {
         self.pointer_event(ev, view, true)
     }
 
+    /// The active document (its uid) and [`Session::history_steps`] while a press is held, until
+    /// its release, whose tool edits the document only on the release (the Blob Brush, the Shape
+    /// Builder, the Knife): no interaction of the tool holds the gesture, so Undo does not see it.
+    /// Returns `None` for gestures whose release leaves the document unchanged.
+    pub(crate) fn unrecorded_gesture(&self) -> Option<(u64, u64)> {
+        let held = self.press_options.is_some() && self.tool.busy() && self.tool.edits_on_release() && !self.in_tool_actions;
+        let recorded = self.holds_interaction() || (self.interaction_joined_by_tool() && !crate::cmd::typing_in_progress(self));
+        (held && !recorded).then(|| self.active().map(|st| (st.uid, self.history_steps))).flatten()
+    }
+
+    /// Drop the press [`Self::unrecorded_gesture`] told of as `before` when Undo or Redo has run
+    /// since in the same document: its release would edit the document the step brought back, and
+    /// an edit clears the steps to redo.
+    pub(crate) fn drop_gesture_after_history(&mut self, before: (u64, u64)) {
+        if self.history_steps == before.1 || self.active().is_none_or(|st| st.uid != before.0) {
+            return;
+        }
+        // The selections the press found belong to the document before the step.
+        self.press_type_selection = None;
+        self.press_point = None;
+        if let Err(e) = self.drop_tool_press(self.last_view) {
+            log::warn!("dropping the gesture after a history step: {e}");
+        }
+    }
+
     /// Drop the press in progress (a long touch, a canceled touch, a second finger): nothing it
     /// began is kept. Its interaction is undone, the tool drops the press ([`Tool::drop_press`]:
     /// Escape, as during a drag, for most tools), and a release returns the tool to rest. Of what
@@ -945,7 +981,9 @@ impl Session {
             return Ok(());
         }
         // Nothing to roll back without a document; the tool still drops the press and gets the release.
-        let _ = self.cancel_interaction();
+        if self.in_interaction() || self.holds_interaction() {
+            let _ = self.cancel_interaction();
+        }
         let before = self.press_options.take();
         let stored = std::mem::take(&mut self.press_options_stored);
         let type_selection = self.press_type_selection.take();
@@ -2018,10 +2056,13 @@ impl Session {
                 Action::Begin(label) => {
                     // The snapshot of the interaction open before, which the tool's drag then joins.
                     let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
+                    // Beginning settles typing in progress and opens a new interaction, even when the
+                    // typing left the document as it was.
+                    let settles_typing = label != "Typing" && crate::cmd::typing_in_progress(self);
                     self.begin_interaction(&label)?;
                     if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
                         it.tool_joined = true;
-                        if open != Some(std::sync::Arc::as_ptr(&it.doc)) {
+                        if settles_typing || open != Some(std::sync::Arc::as_ptr(&it.doc)) {
                             it.tool = true;
                         }
                     }

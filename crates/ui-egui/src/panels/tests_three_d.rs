@@ -352,6 +352,116 @@ fn a_highlighted_bevel_shape_applies_only_once_it_is_chosen() {
     assert_eq!(undo, before.1 + 1, "the choice is one undo step");
 }
 
+/// Revolve's view picker is reachable without the pointer, previews no merely highlighted entry, returns focus on
+/// Escape, and commits a chosen view in one undo step.
+#[test]
+fn revolve_rotation_presets_select_by_keyboard_and_undo_as_one_step() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    set_type(&mut app, "revolve").unwrap();
+    app.three_d.page = "rotation".into();
+    app.session.doc_mut().unwrap().mark_saved();
+    let before = app.session.doc().unwrap().doc.clone();
+    let history = undo_len(&app);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows_role("Presets", Role::COMBO_BOX));
+    assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+    panel.focus("Presets");
+    assert!(panel.focused_role("Presets", Role::COMBO_BOX));
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(panel.app().session.doc().unwrap().doc, before, "highlighting a view edits nothing");
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert!(panel.focused_role("Presets", Role::COMBO_BOX), "Escape returns focus to the picker");
+    assert_eq!(panel.app().session.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&panel.app()), history);
+
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Back"));
+    assert!(panel.focused_role("Presets", Role::COMBO_BOX));
+    let changed = panel.app().session.doc().unwrap().doc.clone();
+    assert_ne!(changed, before);
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(panel.app().session.doc().unwrap().doc, before);
+    assert!(!panel.app().session.doc().unwrap().is_dirty());
+    assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+    panel.app().run("edit.redo", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(panel.app().session.doc().unwrap().doc, changed);
+}
+
+/// Different rotations have no shared preset. Choosing one unifies every object in one undo step.
+#[test]
+fn revolve_rotation_presets_show_custom_for_mixed_axes_and_apply_to_every_object() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    for mixed_axis in ["rotationX", "rotationY", "rotationZ"] {
+        let mut app = app();
+        let a = app.session.active().unwrap().selection.objects[0].0;
+        set_type(&mut app, "revolve").unwrap();
+        let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        let mut params = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+        params[mixed_axis] = json!(90.0);
+        app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null, "params": params})).unwrap();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        app.three_d.page = "rotation".into();
+        app.session.doc_mut().unwrap().mark_saved();
+        let before = app.session.doc().unwrap().doc.clone();
+        let history = undo_len(&app);
+        let mut panel = Panel::new(app, show);
+        for ids in [[a, b], [b, a]] {
+            panel.app().run("select.set", json!({"ids": ids})).unwrap();
+            panel.frame();
+            assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Custom"), "{mixed_axis}");
+            assert_eq!(panel.app().session.doc().unwrap().doc, before, "reading a mixed preset edits nothing");
+            assert_eq!(undo_len(&panel.app()), history);
+        }
+
+        panel.focus("Presets");
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.key(Key::Home, Modifiers::NONE);
+        assert_eq!(panel.app().session.doc().unwrap().doc, before, "highlighting Front edits nothing");
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        {
+            let app = panel.app();
+            let doc = &app.session.doc().unwrap().doc;
+            for id in [a, b] {
+                let params = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params;
+                let params = vectorcraft_effects::merged_params("threeD.revolve", params);
+                for key in ["rotationX", "rotationY", "rotationZ"] {
+                    assert_eq!(params[key].as_f64(), Some(0.0), "Front applies to {id}'s {key}");
+                }
+            }
+        }
+        assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+        assert!(panel.focused_role("Presets", Role::COMBO_BOX));
+        let changed = panel.app().session.doc().unwrap().doc.clone();
+        assert_eq!(undo_len(&panel.app()), history + 1);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(panel.app().session.doc().unwrap().doc, before);
+        assert!(!panel.app().session.doc().unwrap().is_dirty());
+        assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Custom"));
+        panel.app().run("edit.redo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(panel.app().session.doc().unwrap().doc, changed);
+        assert_eq!(panel.value_role("Presets", Role::COMBO_BOX).as_deref(), Some("Front"));
+    }
+}
+
 #[test]
 fn a_change_reaches_each_selected_3d_effect_and_no_other_effect() {
     let mut app = app();
@@ -735,6 +845,40 @@ fn materials_app() -> (VectorcraftApp, egui::Context) {
 
 fn graphics(app: &VectorcraftApp) -> Value {
     effect(app).1.get("graphics").cloned().unwrap_or(Value::Null)
+}
+
+#[test]
+fn effect_menu_materials_opens_and_focuses_the_materials_page() {
+    let (mut app, ctx) = materials_app();
+    ctx.enable_accesskit();
+    let entry = crate::menus::menu_entries(&app)
+        .into_iter()
+        .find(|entry| entry.path == ["Effect", "3D and Materials"] && entry.label == "Materials…")
+        .expect("Materials menu entry");
+    assert!(entry.enabled);
+    let command = entry.command.as_deref().expect("Materials command");
+    let history = undo_len(&app);
+
+    for _ in 0..2 {
+        app.three_d.page = "rotation".into();
+        app.run(command, entry.params.clone()).unwrap();
+        assert!(crate::panel_docking::visible(&app, super::ID));
+        assert_eq!(app.three_d.page, "materials");
+    }
+    named(&controls(&mut app, &ctx), "Add as Single Graphic");
+    assert_eq!(undo_len(&app), history);
+
+    app.run("shape.rectangle", json!({"x": 8, "y": 8, "width": 12, "height": 12})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null})).unwrap();
+    app.three_d.page = "object".into();
+    app.run(command, entry.params.clone()).unwrap();
+    let classic = controls(&mut app, &ctx);
+    named(&classic, "Add as Single Graphic");
+    assert!(!classic.iter().any(|node| node.label() == Some("Roughness")));
+
+    app.ui.screen_mode = 3;
+    assert!(!crate::menus::menu_entries(&app).into_iter().any(|entry| entry.command.as_deref() == Some(command) && entry.enabled));
+    assert!(app.run(command, entry.params).is_err());
 }
 
 #[test]

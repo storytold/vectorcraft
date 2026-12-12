@@ -1,7 +1,7 @@
 //! The tools' overlay list on the canvas: the marks a tool draws (`ToolMarks`), the marquees, the settled
 //! shared outlines and the Distance Guides (framework canvas controls), and the hover tips (`HoverTips`).
 //!
-//! `show` runs once per pass from `tool_adapter::run`, after the tool host took the pass's input, so the list
+//! `show` runs once per pass after the tool host took the pass's input, so the list
 //! it shows is the one the tool just updated. None of these controls takes a press.
 
 use craft::behavior::{CanvasView, HitLevel, HitPriority, HitShape, PartKey, Sense};
@@ -147,8 +147,10 @@ pub struct ToolMarksStyle {
     /// Around a measure's text.
     pad: Vec2,
     radius: CornerRadius,
-    /// A direction handle's end radius when the preferences give no anchor size.
-    handle: f32,
+    /// The theme's small handle end: a handle end's side when the preferences give no anchor size.
+    small: f32,
+    /// The theme's large handle end: Large handle ends are bigger than the anchors as this is than `small`.
+    large: f32,
 }
 
 /// The marks a tool draws over the document: paths, lines, anchors, handles, labels, highlights, measures and stop
@@ -181,7 +183,8 @@ impl Component for ToolMarks<'_> {
             accent: cx.color(tokens.color.accent.solid),
             pad: Vec2::new(tokens.space.pad.control, tokens.space.gap.tight),
             radius: UiTokens::corner(tokens.shape.radius.control),
-            handle: tokens.space.gap.tight,
+            small: tokens.size.handle.sm,
+            large: cx.handle().side,
         }
     }
 
@@ -367,12 +370,13 @@ fn marker(draw: &Draw<'_>, shape: &PaintShape, color: DataColor, filled: bool) {
     }
 }
 
-/// A direction handle's end at `c`: a solid dot, a hollow one or a larger solid one.
+/// A direction handle's end at `c`: a solid dot, a hollow one or a larger solid one, sized with the anchors
+/// ([`handle_end_side`](super::selection::handle_end_side)).
 fn handle_end(draw: &Draw<'_>, c: Pos2, color: DataColor, options: &PathOptionsSettings, style: &ToolMarksStyle) {
-    let r = options.anchor_size.map_or(style.handle, |size| size / 2.0);
+    let anchor = options.anchor_size.unwrap_or(style.small);
+    let r = super::selection::handle_end_side(options.handles, anchor, style.small, style.large) / 2.0;
     match options.handles {
         HandleStyle::Hollow => marker(draw, &PaintShape::Circle(c, r), color, false),
-        HandleStyle::Large => draw.data_fill(&PaintShape::Circle(c, r * 1.5), color),
         _ => draw.data_fill(&PaintShape::Circle(c, r), color),
     }
 }

@@ -375,6 +375,47 @@ fn separations_hide_an_overprinting_image_on_plates_without_its_ink() {
     }
 }
 
+/// On printed separations an overprinting colorized image with a visible Convert to Shape stroke
+/// that knocks out knocks out on every plate, as it does before that stroke becomes a path of its
+/// own: it is drawn on the plates its color puts no ink on. With an overprinting stroke it is
+/// still hidden there, and with an overprinting white stroke that Discard White Overprint knocks
+/// out it is drawn on every plate.
+#[test]
+fn separations_keep_a_shape_row_knockout_of_an_overprinting_image() {
+    fn image(n: &Node) -> Option<&Node> {
+        match &n.kind {
+            NodeKind::Image(_) => Some(n),
+            _ => n.children()?.iter().find_map(|c| image(c)),
+        }
+    }
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
+    let shown = |overprint: bool, white: bool, postscript: bool| {
+        let mut d = doc(ColorMode::Cmyk, Some(spot.clone()));
+        d.setup.discard_white_overprint = white;
+        let id = d.layers[0].children().unwrap()[0].id;
+        let n = d.node_mut(id).unwrap();
+        n.extras_mut().colorize_overprint = true;
+        let color = if white { Color::cmyk(0.0, 0.0, 0.0, 0.0) } else { Color::cmyk(1.0, 0.0, 0.0, 0.0) };
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(color), 0.25);
+        stroke.overprint = overprint;
+        stroke.effects.push(vectorcraft_doc::Effect { id: "convertToShape.rectangle".into(), params: serde_json::json!({}), visible: true });
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations"}})).unwrap();
+        let names: Vec<String> = print_inks(&d, &settings).0.into_iter().map(|i| i.name).collect();
+        let job = plan(&d, &PrintOptions { settings, postscript, ..Default::default() }).unwrap();
+        names.into_iter().zip(&job.plates).map(|(name, p)| (name, image(&p.layers[0]).expect("the image").visible)).collect::<Vec<_>>()
+    };
+    for postscript in [true, false] {
+        for (overprint, white) in [(false, false), (true, true)] {
+            let knocking = shown(overprint, white, postscript);
+            assert!(knocking.len() > 1 && knocking.iter().all(|(_, v)| *v), "postscript {postscript}, white {white}: {knocking:?}");
+        }
+        for (name, visible) in shown(true, false, postscript) {
+            assert_eq!(visible, name == "Ink", "postscript {postscript}: {name}");
+        }
+    }
+}
+
 /// With Discard White Overprint on, an overprinting colorized image in a tint of a spot ink whose
 /// color is white still overprints, in the PDF and on printed separations: it prints as that ink,
 /// not as paper white.
@@ -852,6 +893,36 @@ fn a_devicen_image_of_one_ink_opens_colorized_by_it() {
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].1, [255, 170, 85, 0]);
     assert!(matches!(&images[0].0, Some(Paint::Solid { swatch: Some(s), .. }) if s == "SpotRed"), "{:?}", images[0].0);
+}
+
+/// An Indexed image whose base is one ink (a Separation, or a DeviceN of one colorant) opens as an
+/// image of that ink does: each pixel its palette entry's tint, colorized by the ink. Packed
+/// samples and a Decode array are read as the index.
+#[test]
+fn an_indexed_image_of_one_ink_opens_colorized_by_it() {
+    let devicen = "[/DeviceN [/SpotRed] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >>]";
+    for (base, bpc, more, hex) in [(SPOT_RED, 8, "", "00010201"), (devicen, 2, "", "19"), (SPOT_RED, 4, "/Decode [15 0]", "FEDE")] {
+        let d = separation_page(&format!("[/Indexed {base} 2 <0080FF>]"), 4, bpc, more, hex, &[]);
+        let images = imported_images(&d);
+        assert_eq!(images.len(), 1, "{base} {bpc}");
+        assert_eq!(images[0].1, [255, 127, 0, 127], "{base} {bpc}: the tints 0, 0.5, 1 and 0.5");
+        assert!(matches!(&images[0].0, Some(Paint::Solid { swatch: Some(s), .. }) if s == "SpotRed"), "{base} {bpc}: {:?}", images[0].0);
+    }
+}
+
+/// An Indexed image of one ink (a Separation, or a DeviceN of one colorant) whose palette is
+/// shorter than its entries opens in RGB with the spot ink warning, and adds no swatch for its ink.
+#[test]
+fn an_indexed_image_of_one_ink_with_a_short_palette_stays_rgb() {
+    let devicen = "[/DeviceN [/SpotRed] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >>]";
+    for base in [SPOT_RED, devicen] {
+        let r = separation_report(&format!("[/Indexed {base} 2 <0080>]"), 4, 8, "", "00010201", &[], "q 80 0 0 10 10 50 cm /Im1 Do Q");
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{base}");
+        assert!(!blobs[0].1, "{base}: not colorized");
+        assert!(!r.document.swatches.iter().any(|s| s.spot), "{base}: no swatch for an ink nothing uses");
+        assert_eq!(r.warnings.iter().filter(|w| *w == crate::import_image::UNREAD_TINTS).count(), 1, "{base}: {:?}", r.warnings);
+    }
 }
 
 /// A DeviceN image of process plates only opens in CMYK, each colorant's tint in its plate.

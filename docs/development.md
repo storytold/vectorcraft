@@ -207,7 +207,9 @@ An embedder that also hosts the egui panels depends on `vectorcraft-ui-egui` wit
 engine's on; `vectorcraft-mcp` has the same feature. The panels' interface faces come from the
 framework, with or without these features: Inter Regular and SemiBold (cut to Latin, Greek and
 Cyrillic) and egui's Hack for monospace, which craft-fonts' monospace face leads when the build
-embeds it. `vectorcraft-ui-egui`'s `interface-fonts` feature is still declared but changes nothing.
+embeds it. With `bundled-fonts`, the panels also draw characters that the cut leaves out, such as
+▲ and ▼, in the bundled Inter Regular. `vectorcraft-ui-egui`'s `interface-fonts` feature is still
+declared but changes nothing.
 
 The panels and dialogs draw in egui's proportional and monospace families and the framework's
 semibold family (`craft::ui::fonts::SEMIBOLD`), and egui panics drawing text in a family no font is
@@ -227,12 +229,12 @@ context. It replaces the context's font definitions, so an embedder's own faces 
   vectorcraft-text`, and the same for `vectorcraft-mcp`), and with them do; a test of either can't
   see that configuration, since their dev-dependencies turn the fonts on.
 - `cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts` checks the
-  configuration without them, and `cargo test -p vectorcraft-ui-egui --no-default-features --test
-  install_fonts` that the fonts `embed::install` sets up bind the proportional, monospace and
-  semibold families, so an effect dialog draws. `cargo xtask ci` runs these two tests in its
-  `no-bundled-fonts-tests` step, and its `no-bundled-fonts` step also lints `vectorcraft-ui-egui`
-  without its default features. In CI the gate's `build` job runs the tests (`cargo xtask ci
-  after-archive`) and the `lint` leg runs the rest (`cargo xtask ci checks`).
+  configuration without them. `cargo xtask ci` runs it in its `no-bundled-fonts-tests` step, and its
+  `no-bundled-fonts` step also lints `vectorcraft-ui-egui` without its default features. A test of
+  `vectorcraft-ui-egui` (`--test install_fonts` included) can't check it, since its dev-dependency
+  `vectorcraft-testkit` turns the fonts back on. In CI the gate's `build` job runs the test (`cargo xtask ci
+  after-archive`), skipping it on a pull request that selects only some tests and touches no fonts
+  code, and the `lint` leg runs the rest (`cargo xtask ci checks`).
 
 ### Arabic fonts and the web build
 
@@ -361,7 +363,18 @@ The app decides which cursors exist; whoever draws them works from the list. For
 
 ## Test lint
 
-`cargo xtask test-lint` (part of `cargo xtask ci`) checks tests that a wrong result can pass, in the lines and tests changed since a base. It fails on a hit of any of its rules: an `assert_eq!` or `assert_ne!` of an expression with itself, such as `assert_eq!(x, x)` (`self-compare`), `#[ignore]` without a reason (`ignore-without-reason`), `thread::sleep` in test code (`sleep`), an assertion in test code that compares a clock reading such as `start.elapsed()` or `Instant::now()`, or that passes when a `recv_timeout`, `wait_timeout` or `timeout` wait runs out (`wall-clock`), test code that reads Rust source outside the audits listed in `SOURCE_AUDITS` (`reads-source`), a test that a `cfg` on it or on a `mod` above it excludes from every CI target that builds the crate (`never-run`), a test whose only checks are that a value exists or a collection is not empty (`is_ok`, `is_some`, `!is_empty`, `len() > 0`: `only-weak`), `assert!(….all(…))` on a collection the test does not show to be non-empty (`all-unguarded`), a process test that checks only the exit status (`exit-status-only`), a test with no assertion and no asserting helper (`no-assertion`), a silent early `return` on a value from the code under test (`early-return`), an environment variable that no CI leg sets (`env-gate-unset`), and the hits of `census`, `mirror`, `constant-echo`, `fixture-only` and `exact-pixel`. `never-run` reports a test only when it can evaluate the `cfg` on every such target; a predicate it does not evaluate, such as a `feature`, counts as unknown, so `#[cfg(all(feature = "gpu", not(feature = "gpu")))]` is not reported. A `never-run` test that still builds on macOS or Windows, such as a test of a macOS-only module, is listed without failing; run it locally on that platform. The base is `--base <rev>` or `TEST_LINT_BASE`; in CI it is the first parent of the checked-out commit, and elsewhere the merge base with `upstream/main` or `origin/main`. Hits on unchanged lines are counted but do not fail it, except a `never-run` test in an unchanged file whose last CI route the change takes away: a changed `mod` declaration or `cfg` in a file that loads it, or a removed `mod` or `#[path]` declaration that was the last one loading it. A `// test-lint: allow <rule> <reason>` comment exempts its own line and the line below it; `xtask/src/test_lint.rs` lists the rules and their ids. `cargo xtask test-lint --all` lists every hit in the workspace by crate and rule, and does not fail.
+`cargo xtask test-lint` (part of `cargo xtask ci`) checks tests that a wrong result can pass, in the lines and tests changed since a base. It fails on a hit of any of its rules: an `assert_eq!` or `assert_ne!` of an expression with itself, such as `assert_eq!(x, x)` (`self-compare`), `#[ignore]` without a reason (`ignore-without-reason`), `thread::sleep` in test code (`sleep`), an assertion in test code that compares a clock reading such as `start.elapsed()` or `Instant::now()`, or that passes when a `recv_timeout`, `wait_timeout` or `timeout` wait runs out (`wall-clock`), test code that reads Rust source outside the audits listed in `SOURCE_AUDITS` (`reads-source`), a test that a `cfg` on it or on a `mod` above it excludes from every CI target that builds the crate (`never-run`), a test whose only checks are that a value exists or a collection is not empty (`is_ok`, `is_some`, `!is_empty`, `len() > 0`: `only-weak`), `assert!(….all(…))` on a collection the test does not show to be non-empty (`all-unguarded`), a process test that checks only the exit status (`exit-status-only`), a test with no assertion and no asserting helper (`no-assertion`), a silent early `return` on a value from the code under test (`early-return`), an environment variable that no CI leg sets (`env-gate-unset`), and the hits of `census`, `mirror`, `constant-echo`, `fixture-only`, `exact-pixel`, `path-text`, `path-format` and `verbatim-path` ([Paths in tests](#paths-in-tests)). `never-run` reports a test only when it can evaluate the `cfg` on every such target; a predicate it does not evaluate, such as a `feature`, counts as unknown, so `#[cfg(all(feature = "gpu", not(feature = "gpu")))]` is not reported. A `never-run` test that still builds on macOS or Windows, such as a test of a macOS-only module, is listed without failing; run it locally on that platform. The base is `--base <rev>` or `TEST_LINT_BASE`; in CI it is the first parent of the checked-out commit, and elsewhere the merge base with `upstream/main` or `origin/main`. Hits on unchanged lines are counted but do not fail it, except a `never-run` test in an unchanged file whose last CI route the change takes away: a changed `mod` declaration or `cfg` in a file that loads it, or a removed `mod` or `#[path]` declaration that was the last one loading it. A `// test-lint: allow <rule> <reason>` comment exempts its own line and the line below it; `xtask/src/test_lint.rs` lists the rules and their ids. `cargo xtask test-lint --all` lists every hit in the workspace by crate and rule, and does not fail.
+
+### Paths in tests
+
+The tests run on Linux, macOS and Windows. On Windows, paths are written with `\` between names, letter case does not matter, and `std::fs::canonicalize` returns paths that start with `\\?\`. To write a test that passes on every system:
+
+- Compare `Path`s, not their text: `assert!(same_path(Path::new(&found), &dir.join("sub/a.png")))`. Use `vectorcraft_engine::cmd::findfiles::same_path` to compare components. On Windows it ignores letter case and removable `\\?\` prefixes. On Linux and macOS, unequal paths differing only in case return false. Paths requiring a verbatim prefix, such as `report.ai.`, remain distinct from their unprefixed spellings on Windows.
+- When the text itself is under test, join one name at a time (`dir.join("sub").join("a.png").to_string_lossy()`). `dir.join("sub/a.png")` keeps the `/` on Windows (`path-text`).
+- Build paths with `Path::join`, not `format!("{}/a.png", dir.display())` (`path-format`).
+- For a folder's real path, call `vectorcraft_engine::cmd::findfiles::real_path`. It calls `canonicalize` and removes the `\\?\` prefix, which a script's file access refuses (`verbatim-path`). It keeps the prefix when a name cannot be written without it, such as a folder name that ends in a dot.
+
+`cargo xtask test-lint` checks these three rules in tests, and in production code only in the files that `FILE_ACCESS` in `xtask/src/test_lint/os_paths.rs` lists. Code that a `cfg` keeps off Windows is left out.
 
 ## Tests
 

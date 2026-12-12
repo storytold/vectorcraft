@@ -20,6 +20,31 @@ fn rect(app: &mut VectorcraftApp, x: f64, y: f64) -> NodeId {
     NodeId(app.run("shape.rectangle", json!({"x": x, "y": y, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap())
 }
 
+#[test]
+fn a_selected_graph_offers_data() {
+    let mut app = crate::testing::windowed(app());
+    let data_entry = |app: &VectorcraftApp| menus::context_entries(app).into_iter().find(|entry| entry.label == "Data…");
+    let ordinary = rect(&mut app, 0.0, 0.0);
+    app.run("select.set", json!({"ids": [ordinary.0]})).unwrap();
+    assert!(data_entry(&app).is_none());
+
+    let graph = app.run("graph.create", json!({"type": "column", "x": 20, "y": 20, "width": 200, "height": 120, "csv": ",a,b\nQ1,1,2"})).unwrap();
+    let graph = NodeId(graph["id"].as_u64().unwrap());
+    let child = app.session.active().unwrap().doc.node(graph).unwrap().children().unwrap()[0].id;
+    for selected in [graph, child] {
+        app.run("select.set", json!({"ids": [selected.0]})).unwrap();
+        let entry = data_entry(&app).expect("a graph or its member has a Data action");
+        assert!(entry.enabled);
+        assert_eq!(entry.command.as_deref(), Some("graph.setData"));
+    }
+    let entry = data_entry(&app).unwrap();
+    menus::invoke(&mut app, entry.command.as_deref().unwrap(), entry.params);
+    assert!(app.dialogs().unwrap().with(|host| host.is_open::<crate::dialogs::graph_data::GraphDataDialog>()));
+
+    app.run("select.none", json!({})).unwrap();
+    assert!(data_entry(&app).is_none());
+}
+
 /// One headless frame of the canvas on an 800 × 600 window.
 fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>) {
     let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
@@ -330,9 +355,10 @@ fn the_menu_follows_the_selection() {
     let mut app = app();
     let (a, b) = (rect(&mut app, 0.0, 0.0), rect(&mut app, 50.0, 50.0));
     app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
-    for label in ["Group", "Join", "Make Clipping Mask", "Make Compound Path", "Objects on Path", "Bring to Front", "Move…"] {
+    for label in ["Group", "Make Clipping Mask", "Make Compound Path", "Objects on Path", "Bring to Front", "Move…"] {
         assert!(has(&app, label), "{label} in {:?}", labels(&app));
     }
+    assert!(!has(&app, "Join"), "closed rectangles have no ends to join");
     assert!(!has(&app, "Ungroup") && !has(&app, "Isolate Selected Group"));
     app.run("object.group", json!({})).unwrap();
     assert!(has(&app, "Ungroup") && has(&app, "Isolate Selected Group"));
@@ -351,6 +377,11 @@ fn the_menu_follows_the_selection() {
     let nodes = menus::context_items(&app);
     assert!(!matches!(nodes.first(), Some(Node::Separator)) && !matches!(nodes.last(), Some(Node::Separator)));
     assert!(nodes.windows(2).all(|w| !matches!(w, [Node::Separator, Node::Separator])));
+
+    app.run("path.create", json!({"d": "M200 0 L250 50"})).unwrap();
+    assert!(has(&app, "Join"), "an open path can be closed");
+    app.run("path.join", json!({})).unwrap();
+    assert!(!has(&app, "Join"), "the joined path is now closed");
 }
 
 /// The labels of the context menu's isolation items.

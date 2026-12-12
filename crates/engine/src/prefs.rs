@@ -108,6 +108,11 @@ pub struct Prefs {
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
+    /// General › Alt Key Selects the Menu Bar (on by default; Windows and Linux): a lone Alt press
+    /// gives the window's menu bar the keyboard and Alt with a letter opens its menu. Off, F10 and
+    /// clicks still reach the menus, and a shortcut bound to Alt with a letter still runs. A
+    /// preferences file without the key reads as on.
+    pub alt_selects_menu_bar: bool,
     /// A horizontal drag on a numeric field or its label steps its value (#400).
     pub scrub_numeric_fields: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
@@ -122,6 +127,9 @@ pub struct Prefs {
     /// Seconds a key with a hold shortcut must stay down before the hold shortcut runs (Hold
     /// Shortcut Delay, 0.2 to 1.0). VectorCraft's own default, 0.35.
     pub key_hold_delay: f64,
+    /// Escape Deselects (VectorCraft's own, off by default): a plain Escape that has nothing else
+    /// to end (a tool's edit, a drag, a mode, a rotated view or a full screen mode) deselects.
+    pub escape_deselects: bool,
     /// With View › Show Bounding Box on, the bounding box stays visible while a drag moves the
     /// selection, and the shape tools that show it draw it around the shape being drawn. Off (the
     /// default), it hides during a move and while a shape is drawn, except that a Selection tool
@@ -141,6 +149,12 @@ pub struct Prefs {
     pub ctrl_click_selects_behind: bool,
     pub zoom_to_selection: bool,
     pub move_locked_with_artboard: bool,
+    /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
+    /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
+    /// segment dragged with Direct Selection, the Anchor Point tool or the Pen with Alt). On, both handles keep their
+    /// directions and only change length; a handle pushed through its anchor makes that anchor a
+    /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
+    pub reshape_keeps_handle_angles: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -312,6 +326,8 @@ pub struct Prefs {
     /// machine lacks is drawn in the file's own glyphs (on by default); off, it is set in the
     /// fallback font with the missing-font warning (#4568).
     pub pdf_import_embedded_fonts: bool,
+    /// File Handling › Use standard sizing when opening SVG files.
+    pub svg_import_standard_sizing: bool,
     /// File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview: smooths images
     /// (except images marked pixelated, such as envelope images made with Anti-Alias off) while Pixel Preview draws its own pixel raster (the view zoomed above one screen pixel per
     /// document pixel and the region within the largest texture side); otherwise
@@ -323,10 +339,12 @@ pub struct Prefs {
     /// raster; while it does, `anti_aliased_bitmaps` applies.
     pub smooth_bitmaps: bool,
     pub update_links: String,
-    /// PDF Text: what the text of a PDF, `.ai` or `.ait` file opened or placed from the app
-    /// becomes when the open or place does not say (`text`: editable type in the file's fonts;
-    /// `outlines`: the glyph outlines the file draws). The Import PDF dialog starts from it and
-    /// keeps the choice it confirms.
+    /// PDF Text: what the text of a PDF opened, or placed embedded, from the app becomes when the
+    /// open or place does not say (`text`: editable type in the file's fonts; `outlines`: the glyph
+    /// outlines the file draws). The app sends it as `textAsDefault`, which does not apply to `.ai`
+    /// or `.ait` files, to a PDF saved with an editor's copy of its art or with Preserve Editing, or
+    /// to a linked page. The Import PDF dialog starts from it for a PDF and keeps a choice the user
+    /// picked there.
     pub pdf_text_as: String,
     // Clipboard Handling
     pub copy_as_svg: bool,
@@ -572,6 +590,18 @@ impl Prefs {
         out
     }
 
+    /// Supplies missing file import preferences while keeping explicit command params.
+    pub fn with_open_import_choices(&self, p: &serde_json::Value) -> serde_json::Value {
+        let mut out = self.with_pdf_font_choice(p);
+        if self.svg_import_standard_sizing && out.get("svgSizing").is_none_or(serde_json::Value::is_null) {
+            if !out.is_object() {
+                out = serde_json::json!({});
+            }
+            out["svgSizing"] = serde_json::json!("standard");
+        }
+        out
+    }
+
     /// The Hold Shortcut Delay in seconds, inside its range. A restored settings file is not
     /// checked against the range, so a value outside it is brought inside, and one that is not a
     /// number gives the default.
@@ -613,11 +643,13 @@ impl Default for Prefs {
             scale_strokes: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
+            alt_selects_menu_bar: true,
             scrub_numeric_fields: true,
             trackpad_rotate_view: true,
             hold_tool_keys: true,
             hold_shortcuts: false,
             key_hold_delay: KEY_HOLD_DELAY,
+            escape_deselects: false,
             bounding_box_while_moving_and_drawing: false,
             paste_offset: 10.0,
             selection_tolerance: 3.0,
@@ -628,6 +660,7 @@ impl Default for Prefs {
             ctrl_click_selects_behind: true,
             zoom_to_selection: true,
             move_locked_with_artboard: false,
+            reshape_keeps_handle_angles: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -726,6 +759,7 @@ impl Default for Prefs {
             recent_files_count: 20,
             low_res_proxy_eps: false,
             pdf_import_embedded_fonts: true,
+            svg_import_standard_sizing: false,
             anti_aliased_bitmaps: false,
             smooth_bitmaps: true,
             update_links: s("askWhenModified"),

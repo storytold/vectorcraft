@@ -1,7 +1,7 @@
 //! The Import PDF dialog: opening and placing multi-page and password-protected PDFs.
 
 use craft::ui::dialog::{HeldOk, StackDialog};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
@@ -128,6 +128,29 @@ fn confirming_a_desktop_pdf_import_queues_the_read_and_closes_the_dialog() {
         assert!(!is_open(&app));
         assert_eq!(app.opening.pending.len(), 1);
         assert_eq!(app.opening.pending[0].path, "three.pdf");
+        assert!(crate::opening::any_shown(&app));
+    });
+}
+
+#[test]
+fn files_picked_together_keep_background_visibility_through_pdf_confirmation() {
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        let drawing = vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false);
+        let pdf = three_pages();
+        app.services.read = Some(Box::new(move |path: &str| Ok(if path.ends_with(".pdf") { pdf.clone() } else { drawing.clone() })));
+        crate::opening::queue(&mut app, ["/art/first.vectorcraft", "/art/three.pdf"].map(|name| (name.to_string(), None)));
+        assert!(crate::opening::any_shown(&app));
+        assert_eq!(app.run("file.openInBackground", json!({})).unwrap()["hidden"], 2);
+        crate::opening::tests::open_ready(&mut app);
+        assert!(is_open(&app), "the PDF options still ask for pages");
+        assert!(app.opening.pending.is_empty());
+
+        confirm(&mut app).unwrap();
+        assert_eq!(app.opening.pending.len(), 1);
+        assert!(!crate::opening::any_shown(&app), "the PDF read stays in the background");
+        crate::opening::tests::open_ready(&mut app);
+        assert_eq!(artboard_widths(&app), [100.0, 200.0, 300.0]);
     });
 }
 
@@ -554,6 +577,160 @@ fn the_text_choice_opens_text_as_outlines_and_is_kept() {
     assert_eq!(field(&app, "linksOn"), true, "Editable: All links the pages again");
 }
 
+/// Off the UI thread, OK keeps the Text choice once the file has been read and opens. A read that fails is
+/// reported, and the PDF Text preference stays as it was.
+#[test]
+fn a_background_open_keeps_the_text_choice_only_once_the_file_opens() {
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        io::open_bytes(&mut app, "two.pdf", &text_pages(2), Some("two.pdf".into())).unwrap();
+        set(&mut app, "textAs", json!("outlines"));
+        confirm(&mut app).unwrap();
+        assert!(!is_open(&app));
+        assert_eq!(app.session.prefs.pdf_text_as, "text", "not kept while the file is read");
+        crate::opening::tests::fail_reads(&mut app, "the file is damaged");
+        crate::opening::poll(&mut app);
+        assert_eq!(app.session.documents().len(), 1, "nothing opened");
+        assert!(crate::dialogs::confirm::open_message(&app).is_some(), "the failure is reported in a dialog");
+        assert_eq!(app.session.prefs.pdf_text_as, "text", "a read that fails keeps nothing");
+
+        let mut app = self::app();
+        io::open_bytes(&mut app, "two.pdf", &text_pages(2), Some("two.pdf".into())).unwrap();
+        set(&mut app, "textAs", json!("outlines"));
+        confirm(&mut app).unwrap();
+        assert_eq!(app.session.prefs.pdf_text_as, "text", "not kept while the file is read");
+        crate::opening::tests::open_ready(&mut app);
+        opened(&mut app);
+        assert_eq!(app.session.documents().len(), 2);
+        assert_eq!(type_objects(&app), 0, "the text is outlines");
+        assert_eq!(app.session.prefs.pdf_text_as, "outlines", "kept once the file opens");
+
+        let mut app = self::app();
+        io::open_bytes(&mut app, "two.pdf", &text_pages(2), Some("two.pdf".into())).unwrap();
+        set(&mut app, "textAs", json!("outlines"));
+        confirm(&mut app).unwrap();
+        assert_eq!(crate::opening::cancel_all(&mut app)["cancelled"], 1);
+        crate::opening::tests::open_ready(&mut app);
+        assert_eq!(app.session.documents().len(), 1, "the canceled read opens nothing");
+        assert_eq!(app.session.prefs.pdf_text_as, "text", "the canceled read keeps nothing");
+    });
+}
+
+/// A profile question and any remaining read must finish before the Text choice is kept.
+#[test]
+fn import_pdf_text_choice_waits_for_profile_approval_and_installation() {
+    const CHILD: &str = "VECTORCRAFT_TEST_PDF_PROFILE_COMPLETION";
+    if std::env::var_os(CHILD).is_none() {
+        // Color settings are process-wide, so change them in a separate process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dialogs::tests_import_pdf::import_pdf_text_choice_waits_for_profile_approval_and_installation", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated PDF profile test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    for (background, queued, outcome) in [
+        (false, false, "open"),
+        (false, false, "cancel"),
+        (false, true, "open"),
+        (false, true, "cancel"),
+        (false, true, "gone"),
+        (true, false, "open"),
+        (true, false, "cancel"),
+        (true, false, "fail"),
+        (true, false, "cancelRead"),
+        (true, true, "open"),
+        (true, true, "cancel"),
+        (true, true, "gone"),
+        (true, true, "fail"),
+        (true, true, "cancelRead"),
+    ] {
+        let run = || pdf_profile_completion(background, queued, outcome);
+        if background {
+            crate::opening::tests::with_threads(run);
+        } else {
+            run();
+        }
+    }
+}
+
+fn pdf_profile_completion(background: bool, queued: bool, outcome: &str) {
+    use craft::color_ui::ui::ProfileMismatchDialog;
+    let mut app = app();
+    app.run("edit.colorSettings", json!({"askMissingOpen": true})).unwrap();
+    io::open_bytes(&mut app, "two.pdf", &text_pages(2), Some("two.pdf".into())).unwrap();
+    set(&mut app, "textAs", json!("outlines"));
+    confirm(&mut app).unwrap();
+    assert!(!is_open(&app));
+    if queued {
+        super::confirm::tell(&mut app, "Waiting", "");
+    }
+    if background {
+        crate::opening::tests::open_ready(&mut app);
+    }
+    let context = ctx(&app);
+    super::profile_mismatch::pump(&mut app, &context);
+    assert_eq!(app.session.prefs.pdf_text_as, "text", "waiting: background={background}, queued={queued}, outcome={outcome}");
+    assert_eq!(app.session.documents().len(), 1);
+    let dialogs = app.dialogs().unwrap();
+    if queued {
+        if background {
+            // A modal holds delivery of a background result, before its profile question can queue.
+            assert_eq!(app.opening.pending.len(), 1, "the read waits behind the message");
+            assert!(app.queued_profile_opens.is_empty(), "the result has not reached the profile queue");
+        } else {
+            assert_eq!(app.queued_profile_opens.len(), 1);
+        }
+        let id = dialogs.with(|h| h.get::<super::confirm::Message>().unwrap().id());
+        dialogs.with(|h| h.cancel_by_id(&context, id));
+        super::confirm::pump(&mut app, &context);
+        if background {
+            crate::opening::tests::open_ready(&mut app);
+        }
+        if outcome == "gone" {
+            app.run("edit.colorSettings", json!({"askMissingOpen": false})).unwrap();
+        }
+        super::profile_mismatch::pump(&mut app, &context);
+    }
+    if !(queued && outcome == "gone" && !background) {
+        let id = dialogs.with(|h| h.get::<ProfileMismatchDialog>().unwrap().id());
+        if outcome == "cancel" {
+            dialogs.with(|h| h.cancel_by_id(&context, id));
+        } else {
+            dialogs.with(|h| h.confirm_by_id(&context, id));
+        }
+        super::profile_mismatch::pump(&mut app, &context);
+    }
+    if background && outcome != "cancel" {
+        assert_eq!(app.opening.pending.len(), 1, "the remaining read runs in the background");
+        assert_eq!(app.session.prefs.pdf_text_as, "text", "approval alone keeps nothing");
+        assert_eq!(app.session.documents().len(), 1);
+        match outcome {
+            "fail" => crate::opening::tests::fail_reads(&mut app, "remaining read failed"),
+            "cancelRead" => {
+                crate::opening::cancel_all(&mut app);
+            }
+            _ => {}
+        }
+        crate::opening::tests::open_ready(&mut app);
+    }
+    let success = matches!(outcome, "open" | "gone");
+    assert_eq!(app.session.documents().len(), if success { 2 } else { 1 });
+    assert_eq!(app.session.prefs.pdf_text_as, if success { "outlines" } else { "text" });
+    if success {
+        assert_eq!(type_objects(&app), 0, "the chosen outlines opened");
+    }
+    if outcome == "fail" {
+        assert!(super::confirm::open_message(&app).is_some(), "the remaining read failure is reported");
+    }
+}
+
 /// A PDF that opens without the dialog (one page) takes the PDF Text preference, unless the open
 /// gives `textAs`; a `.ai` file opens as it says.
 #[test]
@@ -570,8 +747,9 @@ fn a_pdf_opened_without_the_dialog_takes_the_pdf_text_preference() {
     io::open_document(&mut app, "one.pdf", &one, None, &json!({"textAs": "text"})).unwrap();
     opened(&mut app);
     assert_eq!(type_objects(&app), 1, "an open that gives textAs keeps it");
-    let p = import_pdf::with_preferred_text_as(&app, "one.ai", &one, serde_json::Value::Null);
-    assert!(p.is_null(), "a .ai file opens as it says: {p}");
+    io::open_document(&mut app, "one.ai", &one, None, &json!({})).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 1, "a .ai file opens as it says");
     // In the dialog too, a .ai file starts from Editable, and its choice is not kept for PDFs.
     assert!(import_pdf::offer(&mut app, "two.ai", &two_pages(false, None), None, None));
     assert_eq!(field(&app, "textAs"), "text", "a .ai file starts from Editable");
@@ -717,20 +895,106 @@ fn an_empty_password_keeps_a_place_linked() {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-empty-password");
     let path = dir.join("one.pdf").to_string_lossy().into_owned();
     std::fs::write(&path, text_pages(1)).unwrap();
-    for password in [json!(""), json!(null)] {
-        let mut p = json!({"path": path, "password": password});
-        import_pdf::place_with_preferred_text_as(&app, &mut p);
-        assert_eq!(p, json!({"path": path, "password": password}), "no textAs with password {password}");
-    }
-    let mut p = json!({"path": path, "password": "pw"});
+    // The preference goes as `textAsDefault`, which does not embed a linked page.
+    let mut p = json!({"path": path, "password": ""});
     import_pdf::place_with_preferred_text_as(&app, &mut p);
-    assert_eq!(p["textAs"], "outlines", "a password embeds the page");
+    assert_eq!(p, json!({"path": path, "password": "", "textAsDefault": "outlines"}));
+    for password in [json!(""), json!(null)] {
+        crate::place::run_for_user(&mut app, &json!({"path": path, "password": password})).unwrap();
+        opened(&mut app);
+        let st = app.session.active().unwrap();
+        let placed = st.doc.node(st.selection.objects[0]).unwrap();
+        assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked with password {password}: {:?}", placed.kind);
+    }
+}
 
-    crate::place::run_for_user(&mut app, &json!({"path": path, "password": ""})).unwrap();
+/// A PDF saved with an editor's copy of its art opens and is placed as its params say, as a `.ai`
+/// file is: the PDF Text preference would open it from its PDF content instead. The Import PDF
+/// dialog starts it from Editable, also once an encrypted one is unlocked, and keeps no choice for
+/// it in the preference.
+#[test]
+fn a_pdf_with_an_editors_copy_of_its_art_does_not_take_the_pdf_text_preference() {
+    let mut app = app();
+    set_pdf_text(&mut app, "outlines");
+    let mut page = PdfPage {
+        resources: format!("/Font << /F1 {} 0 R >>", first_extra(2)),
+        ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET")
+    };
+    page.entries = "/PieceInfo << /Illustrator << /Private << /AIPDFPrivateData1 7 /NumBlock 1 >> >> >>".into();
+    let font = ["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+    let two = pdf_with(&[page.clone(), page.clone()], &font, None);
+    // In the dialog it starts from Editable; OK opens its text as type and leaves the preference.
+    assert!(import_pdf::offer(&mut app, "two.pdf", &two, None, None));
+    assert_eq!((field(&app, "textAs"), field(&app, "__pdf")), (json!("text"), json!(false)));
+    confirm(&mut app).unwrap();
     opened(&mut app);
-    let st = app.session.active().unwrap();
-    let placed = st.doc.node(st.selection.objects[0]).unwrap();
-    assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked: {:?}", placed.kind);
+    assert_eq!(type_objects(&app), 2, "its text as type");
+    assert_eq!(app.session.prefs.pdf_text_as, "outlines", "the preference stays");
+    // Placed without the dialog, the preference does not apply either.
+    let one = pdf_with(std::slice::from_ref(&page), &font, None);
+    crate::place::run(&mut app, &json!({"name": "one.pdf", "dataBase64": vectorcraft_format::base64_encode(&one)})).unwrap();
+    assert_eq!(type_objects(&app), 3, "placed with its text as type");
+    // Encrypted, the copy is found once the file is unlocked: the choice goes back to Editable.
+    let locked = pdf_with(&[page.clone(), page], &font, Some("pw"));
+    assert!(import_pdf::offer(&mut app, "two.pdf", &locked, None, None));
+    assert_eq!(field(&app, "textAs"), "outlines", "locked: not known yet");
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    assert_eq!((field(&app, "__locked"), field(&app, "textAs"), field(&app, "__pdf")), (json!(false), json!("text"), json!(false)));
+    let id = dialog_id(&app).expect("an Import PDF dialog");
+    assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx(&app), id)));
+    // A choice picked before the file is unlocked stays.
+    set_pdf_text(&mut app, "text");
+    assert!(import_pdf::offer(&mut app, "two.pdf", &locked, None, None));
+    set(&mut app, "textAs", json!("outlines"));
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    assert_eq!((field(&app, "__locked"), field(&app, "textAs")), (json!(false), json!("outlines")));
+}
+
+/// A `textAsDefault` the params give is sent as it is: the PDF Text preference does not replace
+/// it, and one that isn't a choice reaches the command, which refuses it.
+#[test]
+fn a_text_as_default_given_is_not_replaced_by_the_preference() {
+    let mut app = app();
+    set_pdf_text(&mut app, "outlines");
+    let one = text_pages(1);
+    io::open_document(&mut app, "one.pdf", &one, None, &json!({"textAsDefault": "text"})).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 1, "an open's textAsDefault");
+    let data = vectorcraft_format::base64_encode(&one);
+    crate::place::run(&mut app, &json!({"name": "one.pdf", "dataBase64": data, "textAsDefault": "text"})).unwrap();
+    assert_eq!(type_objects(&app), 2, "a place's textAsDefault");
+    let e = crate::place::run(&mut app, &json!({"name": "one.pdf", "dataBase64": data, "textAsDefault": "glyphs"})).unwrap_err();
+    assert!(e.contains("textAsDefault must be one of text, outlines"), "{e}");
+    // A place that asks starts the Text choice from it, and does not keep it.
+    place(&mut app, &text_pages(2), json!({"link": false, "textAsDefault": "text"})).unwrap();
+    assert_eq!((field(&app, "textAs"), field(&app, "__textAsGiven")), (json!("text"), json!(false)));
+    confirm(&mut app).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 3, "page 1 placed with its text as type");
+    assert_eq!(app.session.prefs.pdf_text_as, "outlines", "the preference stays");
+}
+
+/// OK keeps the Text choice in the preference only when it was picked: a `textAs` a place gives
+/// starts the choice, and is not kept.
+#[test]
+fn a_text_choice_a_place_gives_is_not_kept() {
+    let mut app = app();
+    place(&mut app, &text_pages(2), json!({"link": false, "textAs": "outlines"})).unwrap();
+    assert_eq!((field(&app, "textAs"), field(&app, "__textAsPicked")), (json!("outlines"), json!(false)));
+    confirm(&mut app).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 0, "placed as outlines");
+    assert_eq!(app.session.prefs.pdf_text_as, "text", "a place's textAs is not kept");
+    // Picked in the dialog, it is kept; setting the choice it already shows is not a pick.
+    place(&mut app, &text_pages(2), json!({"link": false, "textAs": "text"})).unwrap();
+    set(&mut app, "textAs", json!("text"));
+    assert_eq!(field(&app, "__textAsPicked"), false);
+    set(&mut app, "textAs", json!("outlines"));
+    confirm(&mut app).unwrap();
+    opened(&mut app);
+    assert_eq!(app.session.prefs.pdf_text_as, "outlines");
 }
 
 /// With Show Import Options off, an encrypted PDF placed with an empty `password` asks for its
@@ -780,4 +1044,166 @@ fn a_page_the_field_refuses_on_tab_places_the_page_it_restores() {
     assert!(!is_open(&panel.app()));
     let (_, bounds) = placed(&panel.app());
     assert_eq!((bounds.width(), bounds.height()), (100.0, 100.0), "the first page is placed");
+}
+
+/// Two multi-page PDFs picked together in File › Open ask for their pages one at a time: the second
+/// file's Import PDF dialog opens once the first one's OK has opened it, and both files open (#11373).
+#[test]
+fn pdfs_picked_together_ask_for_their_pages_in_turn() {
+    // The files exist on disk: the pages placed from them link to them, and a missing link would ask
+    // a question of its own before the next file opens.
+    let base = std::env::temp_dir().join(format!("vc-pdfs-picked-together-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let (one, two) = (base.join("one.pdf"), base.join("two.pdf"));
+    std::fs::write(&one, three_pages()).unwrap();
+    std::fs::write(&two, three_pages()).unwrap();
+    let (one, two) = (one.to_string_lossy().into_owned(), two.to_string_lossy().into_owned());
+    let mut app = app();
+    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+    let picker = crate::tests::picks::scripted(&mut app);
+    crate::tests::picks::asks(&mut app, "file.open");
+    picker.answer(&[&one, &two]);
+    let ui = ctx(&app);
+    crate::tests::picks::poll(&mut app, &ui);
+    assert!(is_open(&app), "the first file asks for its pages");
+    assert_eq!(app.opening.queued.len(), 1, "the second file waits for the first one's answer");
+    confirm(&mut app).unwrap();
+    crate::opening::poll(&mut app);
+    assert!(is_open(&app), "the second file asks once the first opened");
+    assert!(app.opening.queued.is_empty());
+    confirm(&mut app).unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+    // A PDF opens as a new, unsaved document named after its file.
+    let titles: Vec<String> = app.session.documents().iter().map(|d| d.title()).collect();
+    assert_eq!(titles.len(), 3, "{titles:?}");
+    assert!(titles[1].starts_with("one") && titles[2].starts_with("two"), "{titles:?}");
+}
+
+/// The batch action remains reachable in Import PDF; its ordinary Cancel skips just this PDF.
+#[test]
+fn import_pdf_can_cancel_waiting_files_or_skip_only_the_current_file() {
+    for action in ["batch", "skip", "failure", "single", "place"] {
+        let mut app = app();
+        let mut drawing = vectorcraft_doc::Document::new(120.0, 80.0);
+        drawing.title = "Later picked drawing".into();
+        let later = vectorcraft_format::save(&drawing, false);
+        let mut files = vec![("first.pdf".into(), Some(three_pages()))];
+        if action != "single" {
+            files.push(("later.vectorcraft".into(), Some(later)));
+        }
+        if action == "failure" {
+            app.services.read = Some(Box::new(|_: &str| Err("cannot read".into())));
+            files[1] = ("bad.vectorcraft".into(), None);
+        }
+        if action == "place" {
+            place(&mut app, &three_pages(), json!({"link": false})).unwrap();
+            files.remove(0);
+        }
+        crate::opening::queue(&mut app, files);
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(
+            move |ui, app: &mut VectorcraftApp| {
+                if !std::mem::replace(&mut fonts, true) {
+                    crate::testing::install(ui.ctx());
+                    return;
+                }
+                app.dialogs().unwrap().with(|host| host.run(ui));
+                super::import_pdf::pump(app, ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(4);
+        assert_eq!(crate::menus::enabled(h.state(), "file.cancelOpen"), action != "single");
+        if matches!(action, "single" | "place") {
+            assert!(h.query_by_label("Cancel Opening").is_none(), "a single open or a place has no batch action");
+        } else if action == "batch" {
+            h.get_by_label("Cancel Opening").focus();
+            h.run_steps(2);
+            assert!(h.get_by_label("Cancel Opening").accesskit_node().is_focused());
+            h.get_by_label("Cancel Opening").click_accesskit();
+        } else {
+            h.get_by_label("Cancel").click();
+        }
+        h.run_steps(4);
+        if matches!(action, "single" | "place") {
+            continue;
+        }
+        assert!(!is_open(h.state()));
+        crate::opening::poll(h.state_mut());
+        assert!(h.state().opening.queued.is_empty());
+        if action == "skip" {
+            assert_eq!(h.state().session.doc().unwrap().title(), "Later picked drawing");
+        } else {
+            assert_eq!(h.state().session.documents().len(), 1, "no additional document opened");
+            assert_eq!(crate::dialogs::confirm::open_message(h.state()).is_some(), action == "failure");
+        }
+        assert!(!crate::menus::enabled(h.state(), "file.cancelOpen"));
+    }
+}
+
+/// Both password and page questions keep batch cancellation separate from skipping one file.
+#[test]
+fn protected_pdf_batch_actions_work_before_and_after_unlocking() {
+    for action in ["cancel", "skip", "wrong", "unlock", "single"] {
+        let mut app = app();
+        let before = app.session.documents().len();
+        let protected = pdf(&[PdfPage::new(100.0, 100.0, ""), PdfPage::new(200.0, 100.0, "")], Some("pw"));
+        let mut files = vec![("protected.pdf".into(), Some(protected))];
+        if action != "single" {
+            let mut drawing = vectorcraft_doc::Document::new(120.0, 80.0);
+            drawing.title = "Later picked drawing".into();
+            files.push(("later.vectorcraft".into(), Some(vectorcraft_format::save(&drawing, false))));
+        }
+        crate::opening::queue(&mut app, files);
+        let original_password = field(&app, "password");
+        assert!(try_set(&app, "password", json!(42)).is_err());
+        assert_eq!(field(&app, "password"), original_password, "an invalid field edit keeps the password");
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(
+            move |ui, app: &mut VectorcraftApp| {
+                if !std::mem::replace(&mut fonts, true) {
+                    crate::testing::install(ui.ctx());
+                    return;
+                }
+                app.dialogs().unwrap().with(|host| host.run(ui));
+                super::import_pdf::pump(app, ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(4);
+        assert_eq!(field(h.state(), "__locked"), true);
+        if action == "single" {
+            assert!(h.query_by_label("Cancel Opening").is_none());
+        } else {
+            assert!(h.query_by_label("Cancel Opening").is_some(), "the password question offers batch cancellation");
+        }
+        if matches!(action, "wrong" | "unlock") {
+            h.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Password").focus();
+            h.run_steps(2);
+            assert!(h.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Password").accesskit_node().is_focused());
+            h.input_mut().events.push(egui::Event::Text((if action == "wrong" { "bad" } else { "pw" }).into()));
+            h.run_steps(2);
+            assert_eq!(field(h.state(), "password"), original_password, "typing does not publish an unsubmitted password");
+            h.get_by_label("Open").click();
+            h.run_steps(4);
+            assert_eq!(field(h.state(), "__locked"), action == "wrong");
+            assert_eq!(h.state().session.documents().len(), before, "unlocking asks for pages before opening the file");
+            assert!(!h.state().opening.queued.is_empty(), "the next file still waits");
+        }
+        if matches!(action, "skip" | "single") {
+            h.get_by_label("Cancel").click();
+        } else {
+            h.get_by_label("Cancel Opening").focus();
+            h.run_steps(2);
+            h.get_by_label("Cancel Opening").click_accesskit();
+        }
+        h.run_steps(4);
+        assert!(!is_open(h.state()));
+        crate::opening::poll(h.state_mut());
+        assert!(h.state().opening.queued.is_empty());
+        assert_eq!(h.state().session.documents().len(), before + usize::from(action == "skip"));
+        if action == "skip" {
+            assert_eq!(h.state().session.doc().unwrap().title(), "Later picked drawing");
+        }
+    }
 }

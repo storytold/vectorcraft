@@ -245,7 +245,9 @@ pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
 /// Whether document `uid`'s save has to wait: the document shows a dialog's preview or a drag not
 /// yet committed, which the save would write (typing in progress is saved, as by any Save), or
 /// writing it activates its document, which would put it under an open dialog or file picker of
-/// another document, cancel a drag in progress in the active one, or fail while a script runs.
+/// another document, cancel a drag in progress in the active one, or fail while a script runs. A
+/// panel shown in an icon column's flyout asks nothing, so the save does not wait for it to close
+/// ([`VectorcraftApp::dialog_has_keys`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn held(app: &VectorcraftApp, uid: u64) -> bool {
     if app.session.documents().iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label != "Typing")) {
@@ -253,7 +255,7 @@ fn held(app: &VectorcraftApp, uid: u64) -> bool {
     }
     let active = app.session.active();
     active.map(|d| d.uid) != Some(uid)
-        && (app.any_dialog_open()
+        && (app.dialog_has_keys()
             || app.file_dialog_open()
             || active.is_some_and(|d| d.interaction.is_some())
             || app.canvas.grab.is_some()
@@ -828,6 +830,7 @@ fn report_write_error_over(app: &mut VectorcraftApp, over: Option<DialogId>, exp
     let name = fileio::file_name(path);
     let message = if export { tl!("Can't export “{name}”.") } else { tl!("Can't save “{name}”.") };
     let (message, detail) = (crate::i18n::fmt(message, &[("name", &name)]), crate::i18n::message(crate::i18n::current(), e));
+    let over = over.filter(|parent| app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.stack().contains(*parent))));
     match over {
         Some(parent) => dialogs::confirm::tell_over(app, parent, &message, &detail),
         None => dialogs::confirm::tell(app, &message, &detail),
@@ -869,6 +872,18 @@ pub(crate) fn write_named(
     write_named_as(app, path, name, file_types(&fileio::extension(name)), bytes, then)
 }
 
+/// [`write_named`] with an explicit picker lifetime and error parent.
+pub(crate) fn write_named_for(
+    app: &mut VectorcraftApp,
+    context: WriteContext,
+    path: Option<String>,
+    name: &str,
+    bytes: Vec<u8>,
+    then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    write_named_in(app, context, path, name, file_types(&fileio::extension(name)), bytes, then)
+}
+
 /// [`write_named`] asked from the open dialog `parent`: a failed write is told over it.
 pub(crate) fn write_named_over(
     app: &mut VectorcraftApp,
@@ -878,7 +893,7 @@ pub(crate) fn write_named_over(
     bytes: Vec<u8>,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    write_named_in(app, Some(parent), path, name, file_types(&fileio::extension(name)), bytes, then)
+    write_named_in(app, WriteContext { owner: Owner::Document, over: Some(parent) }, path, name, file_types(&fileio::extension(name)), bytes, then)
 }
 
 /// [`write_named`] with a save panel that shows `filters`, for a file whose extension names no one
@@ -891,23 +906,31 @@ pub(crate) fn write_named_as(
     bytes: Vec<u8>,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    write_named_in(app, None, path, name, filters, bytes, then)
+    write_named_in(app, WriteContext { owner: Owner::Document, over: None }, path, name, filters, bytes, then)
+}
+
+/// The picker lifetime and the dialog over which a failed write is reported.
+pub(crate) struct WriteContext {
+    pub(crate) owner: Owner,
+    pub(crate) over: Option<DialogId>,
 }
 
 /// [`write_named_as`], a failed write told over the dialog `over` when there is one.
 fn write_named_in(
     app: &mut VectorcraftApp,
-    over: Option<DialogId>,
+    context: WriteContext,
     path: Option<String>,
     name: &str,
     filters: Vec<FileFilter>,
     bytes: Vec<u8>,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    let WriteContext { owner, over } = context;
     let ext = fileio::extension(name);
     let (_, folder) = suggested(app, "");
     ask_path(
         app,
+        owner,
         path,
         name.to_string(),
         folder,
@@ -929,6 +952,7 @@ fn write_named_in(
 #[allow(clippy::too_many_arguments)]
 fn ask_path(
     app: &mut VectorcraftApp,
+    owner: Owner,
     path: Option<String>,
     name: String,
     folder: Option<String>,
@@ -948,37 +972,22 @@ fn ask_path(
     if let Some(folder) = folder {
         request = request.directory(folder);
     }
-    Ok(file_asks::ask(app, request, Owner::Document, move |app, picked| {
+    Ok(file_asks::ask(app, request, owner, move |app, picked| {
         let Picked::Saved { path: picked, .. } = picked else { return Err("cancelled".into()) };
         let picked = picked.to_string_lossy().into_owned();
         let path = with_written_extension(&picked, &ext, &keeps);
         if let Some((name, folder)) = portal_ask_again(app, &picked, &path) {
             let folder = folder.map(|p| p.to_string_lossy().into_owned());
-            return ask_path(app, None, name, folder, filters, ext, keeps, then);
+            return ask_path(app, owner, None, name, folder, filters, ext, keeps, then);
         }
         replaces_unasked(app, &picked, &path, then)
     }))
 }
 
-/// Whether `path` is a file in a folder of the document portal (`/run/user/<uid>/doc/<id>/` or
-/// `/run/flatpak/doc/<id>/`), where the save panel's answers point in a Flatpak sandbox. The portal
-/// puts only the name the panel answered into the folder picked in it: a file written there under
-/// another name is written without an error, and the folder gets no file.
-fn in_document_portal(path: &str) -> bool {
-    let rest = path.strip_prefix("/run/flatpak/doc/").or_else(|| {
-        let (uid, rest) = path.strip_prefix("/run/user/")?.split_once('/')?;
-        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        rest.strip_prefix("doc/")
-    });
-    rest.and_then(|r| r.split_once('/')).is_some_and(|(id, name)| !id.is_empty() && !name.is_empty() && !name.contains('/'))
-}
-
 /// Whether the save panel's answer `picked` was made into another name, `path`, in a folder of the
-/// document portal ([`in_document_portal`]).
+/// document portal ([`fileio::in_document_portal`]).
 fn portal_renamed(picked: &str, path: &str) -> bool {
-    path != picked && in_document_portal(picked)
+    path != picked && fileio::in_document_portal(picked)
 }
 
 /// The file name of `path`, for the save panel to ask with again in place of the answer `picked`;
@@ -1116,7 +1125,7 @@ pub(super) fn target_path_keeping(
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     let (name, folder) = suggested(app, ext);
-    ask_path(app, path, name, folder, file_types(ext), ext.to_string(), keeps, then)
+    ask_path(app, Owner::Document, path, name, folder, file_types(ext), ext.to_string(), keeps, then)
 }
 
 /// Keep the active document's saved view current before a save (native files reopen at it), and

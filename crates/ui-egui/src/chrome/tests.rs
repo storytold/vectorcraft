@@ -582,6 +582,50 @@ fn the_app_bar_home_is_small_and_menu_titles_pad_their_text() {
     }
 }
 
+/// A panel menu opened from any group of the dock, the low ones included, stays below the app bar: a long menu stops
+/// under the bar and scrolls, so it never covers the bar's search, workspace switcher or window buttons.
+#[test]
+fn panel_menus_stay_below_the_app_bar() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.session.add_document(vectorcraft_doc::Document::new(612.0, 792.0), None);
+    app.sync_views();
+    let mut bar = Shown::new(app, egui::vec2(1440.0, 900.0), |app, ui| app.ui(ui));
+    bar.settle();
+    // Actions, whose panel menu is long, gets a group of its own low in the dock.
+    crate::menus::invoke(&mut bar.app(), "window.collapseDock", json!({"collapsed": false}));
+    bar.settle();
+    crate::menus::invoke(&mut bar.app(), "window.panel.dock", json!({"panel": "actions", "below": "properties"}));
+    bar.settle();
+    let title_height = craft::ui::runtime::env::Env::of_root(bar.fixture.ctx()).tokens.size.bar.title;
+    let buttons = |bar: &Shown| -> Vec<Target> {
+        let tree = bar.tree();
+        tree.keys().into_iter().filter(|key| tree.name_of(*key) == Some("Panel Menu")).filter_map(|key| bar.fixture.target(key)).collect()
+    };
+    let count = buttons(&bar).len();
+    assert!(count > 1, "the dock shows several panel menu buttons: {:?}", bar.names());
+    for at in 0..count {
+        let mut shown = buttons(&bar);
+        shown.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
+        let button = *shown.get(at).expect("closing a panel menu keeps every dock group's menu button in reach");
+        bar.click_on(&button).settle();
+        let menus: Vec<egui::Rect> = {
+            let tree = bar.tree();
+            tree.keys()
+                .into_iter()
+                .filter(|key| tree.role_of(*key) == Some(Role::MENU))
+                .filter_map(|key| bar.fixture.target(key))
+                .map(|t| t.rect)
+                .collect()
+        };
+        assert!(!menus.is_empty(), "the panel menu at {:?} opens", button.rect);
+        for menu in menus {
+            assert!(menu.top() >= title_height - 0.5, "the panel menu {menu:?} of the button at {:?} reaches over the app bar", button.rect);
+        }
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
 /// A text the status bar painted, with where it lies.
 #[derive(Debug)]
 struct StatusText {
@@ -3010,6 +3054,32 @@ fn the_control_bar_leaves_members_out_in_its_priority_order() {
     left_first(&mut bar, "a rectangle", x, "Opacity:");
 }
 
+/// At every width the Control bar shows a shape tool's number fields on its one line, each label beside its box, or
+/// leaves them out: none wraps onto a second line that the bar cuts off.
+#[test]
+fn the_shape_fields_stay_on_the_control_bar_s_one_line() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let mut bar = control_shown(app);
+    let mut wrapped = Vec::new();
+    for (tool, caption) in
+        [("polygon", "Random"), ("star", "Random"), ("spiral", "Inner Radius"), ("rectangle", "End"), ("ellipse", "End"), ("box3d", "Angle")]
+    {
+        bar.app().select_tool(tool);
+        for width in (400..=2000).step_by(8) {
+            bar.room(egui::vec2(width as f32, 300.0)).settle();
+            let texts = bar.texts();
+            let Some(line) = texts.first().map(|text| text.bounds.center().y) else { continue };
+            // A second line would lie at least half a control below the first.
+            let off = texts.iter().filter(|text| (text.bounds.center().y - line).abs() > 4.0);
+            wrapped.extend(off.map(|text| format!("{tool} at {width}: {:?} at {:?}, the line at {line}", text.text, text.bounds)));
+        }
+        assert!(bar.find(caption).is_some(), "a wide bar shows {caption} with the {tool} tool: {:?}", bar.names());
+    }
+    assert!(wrapped.is_empty(), "{wrapped:#?}");
+}
+
 /// With one stroked path selected, the X, Y, W and H fields leave the Control bar after the path's width profile,
 /// Recolor Artwork and Opacity: every width that shows one of those shows the fields too.
 #[test]
@@ -3751,6 +3821,47 @@ fn control_bar_panel_links_open_anchored_popovers() {
     assert!(bar.find("Break Link to Graphic Style").is_none(), "a second click closes Graphic Styles");
 }
 
+/// The Transparency panel the Control bar's Opacity: link opens lays out across the popover's body: its two dividers
+/// visibly cover both ends of the Blend Mode and Opacity row, and the Opacity field shows whole, with nothing cut off.
+#[test]
+fn the_control_bar_transparency_popover_lays_its_panel_out_across_the_body() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 700.0)).settle();
+    let opacity_link = caption(&bar, "Opacity:").expect("Opacity: link");
+    bar.click_on(&opacity_link).settle();
+    let shapes = bar.fixture.frame_clipped_shapes();
+    let control =
+        |name, role| bar.fixture.by_role(role).into_iter().find(|t| bar.tree().name_of(t.node) == Some(name)).expect("the panel control has bounds");
+    let blend = control("Blend Mode", Role::COMBO_BOX).rect;
+    let field = control("Opacity", Role::SPIN_BUTTON);
+    let isolate = bar.find("Isolate Blending").expect("the panel shows Isolate Blending").rect;
+    let seen = bar.fixture.visible(&field).expect("the Opacity field is visible").rect.intersect(bar.fixture.ctx().content_rect());
+    let field = field.rect;
+    assert!(seen.contains_rect(field), "the Opacity field {field:?} shows whole, not cut at {seen:?}");
+
+    let dividers: Vec<egui::Rect> = shapes
+        .into_iter()
+        .map(|(clip, shape)| shape.visual_bounding_rect().intersect(clip).intersect(bar.fixture.ctx().content_rect()))
+        .filter(|r| r.height() > 0.0 && r.height() <= 2.0 && r.width() >= 8.0)
+        .filter(|r| r.top() >= blend.bottom() && r.bottom() <= isolate.top())
+        .filter(|r| r.left() >= blend.left() - 40.0 && r.left() <= field.right())
+        .collect();
+    assert_eq!(dividers.len(), 2, "two visible dividers between the Blend Mode row and Isolate Blending: {dividers:?}");
+    for divider in dividers {
+        assert!(
+            divider.left() <= blend.left() + 1.0 && divider.right() >= field.right() - 1.0,
+            "the visible divider {divider:?} covers the Blend Mode and Opacity row from {} to {}",
+            blend.left(),
+            field.right()
+        );
+    }
+}
+
 /// The Control bar's Fill and Stroke chips open a swatches popover as tall as its swatches and footer: in a window
 /// with room to spare it ends above the window's bottom, and a taller window does not make it taller.
 #[test]
@@ -3902,7 +4013,7 @@ fn properties_paint_chips_close_their_popover_on_a_second_click() {
 }
 
 /// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
-/// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1700 points it
+/// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1720 points it
 /// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points the fields leave and
 /// every node the bar keeps lies inside it.
 #[test]
@@ -3918,9 +4029,9 @@ fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
     for field in [x, y, w, h] {
         assert!(bar.find(field).is_some(), "1600: {field} shows: {:?}", bar.names());
     }
-    bar.room(egui::vec2(1700.0, 300.0)).settle();
+    bar.room(egui::vec2(1720.0, 300.0)).settle();
     for name in [x, y, w, h, "Profile", "Recolor Artwork", "Global Edit Options"] {
-        assert!(bar.find(name).is_some(), "1700: {name} shows: {:?}", bar.names());
+        assert!(bar.find(name).is_some(), "1720: {name} shows: {:?}", bar.names());
     }
     let profile = bar.find("Profile").unwrap();
     let named = bar.texts().into_iter().filter(|t| t.text.starts_with("Uni") && profile.rect.intersects(t.bounds)).count();

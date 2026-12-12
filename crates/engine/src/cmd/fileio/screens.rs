@@ -253,6 +253,9 @@ impl Row {
         options.entry("preserveEditing").or_insert(json!(false));
         let bleed_given = options.get("bleed").is_some_and(|b| !b.is_null());
         let options = Value::Object(options);
+        if format.id == "eps" {
+            super::eps::check_scoped_export(&options, C)?;
+        }
         // A PDF preset (built-in or saved) becomes its settings.
         let options = if format.id == "pdf" { super::pdf::expand_preset(s, C, &options)?.into_owned() } else { options };
         let mut row = Self { format, size, suffix, folder, options, key: String::new(), bleed_given };
@@ -825,7 +828,7 @@ pub struct ScreenExportPreset {
 
 /// What a preset keeps: the formats, their settings, the naming and the folders; not which art
 /// (it changes with the document) nor where to (unless given).
-pub const PRESET_KEYS: [&str; 14] = [
+pub const PRESET_KEYS: [&str; 15] = [
     "formats",
     "settings",
     "preset",
@@ -833,6 +836,7 @@ pub const PRESET_KEYS: [&str; 14] = [
     "prefix",
     "counterStart",
     "counterPer",
+    "date",
     "folders",
     "subfolders",
     "includeBleed",
@@ -904,10 +908,15 @@ fn preset_settings(s: &Session, cmd: &str, given: &Map<String, Value>) -> Result
     let settings: Map<String, Value> = given.iter().filter(|(k, _)| PRESET_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     // Refuse what an export would refuse, now rather than when the preset is used.
     check_settings(s, &Value::Object(settings.clone())).map_err(|e| bad(cmd, e.to_string()))?;
-    Folders::of(&ScreenParams::of(&Value::Object(settings.clone()))?).map_err(|e| bad(cmd, e.to_string()))?;
+    validate_naming(&Value::Object(settings.clone())).map_err(|e| bad(cmd, e.to_string()))?;
     let mut settings = settings;
     remove_passwords(&mut settings);
     Ok(settings)
+}
+
+/// Validates the naming parameters shared by Export for Screens and its presets.
+pub fn validate_naming(params: &Value) -> Result<()> {
+    Naming::of(&ScreenParams::of(params)?, "").map(drop)
 }
 
 /// The longest export preset name kept (characters), as for asset names (`assets::MAX_NAME`).

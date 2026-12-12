@@ -5,6 +5,18 @@ use super::{
     selected_roots_to_transform,
 };
 
+/// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
+/// omitted or null `origin` gives the transform's default point.
+fn check_origin(p: &Value, cmd: &str) -> Result<()> {
+    match p.get("origin") {
+        None | Some(Value::Null) => Ok(()),
+        Some(v) => match point_param(p, "origin") {
+            Some(o) if v.as_array().is_some_and(|a| a.len() == 2) && o.x.is_finite() && o.y.is_finite() => Ok(()),
+            _ => Err(bad(cmd, "origin must be [x, y] with two numbers")),
+        },
+    }
+}
+
 fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     if let Some(o) = point_param(p, "origin") {
         return Ok(o);
@@ -31,6 +43,34 @@ fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     let lines = guides.into_iter().filter_map(|g| st.doc.guide_line(&g)).map(|(a, b)| Rect::from_points(a, b));
     let b = lines.fold(objects, |acc, r| Some(acc.map_or(r, |acc| acc.union(r))));
     b.map(|b| b.center()).ok_or_else(|| EngineError::Other("selection has no bounds".into()))
+}
+
+/// [`origin_of`] for `object.rotate`: with no `origin` given and `pivot` "shape" (the default), a
+/// single live rectangle, ellipse, polygon or star turns about the center it was drawn about
+/// ([`vectorcraft_doc::LiveShape::center`], where its center point is drawn), unless direct-selected
+/// anchors or ruler guides turn with it. With no `origin` and that policy, the journal notes
+/// `pivot: "shape"` whatever is selected, so a recorded step played later on a single live shape
+/// turns it about its center. `pivot` "box", and a saved step without `pivot` (recorded before it),
+/// turn about the bounding box's center.
+fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
+    let pivot = choice(p, "object.rotate", "pivot", &["shape", "box"])?;
+    let shape = (pivot == Some("shape") || (pivot.is_none() && !s.replaying())) && point_param(p, "origin").is_none();
+    if shape {
+        s.note_journal("pivot", json!("shape"));
+    }
+    if shape && let [id] = ids {
+        let st = s.doc()?;
+        let anchors = !bool_or(p, "copy", false) && effects::preview::anchor_bounds_with(&st.selection, &st.doc, s.bounds_measure()).is_some();
+        let guides = p.get("ids").is_none_or(Value::is_null) && transforms_objects(p) && !editable_guides(s)?.is_empty();
+        let center = st.doc.node(*id).and_then(Node::live_shape).and_then(vectorcraft_doc::LiveShape::center);
+        if !anchors
+            && !guides
+            && let Some(c) = center.filter(|c| c.x.is_finite() && c.y.is_finite())
+        {
+            return Ok(c);
+        }
+    }
+    origin_of(s, p, ids)
 }
 
 /// The selected ruler guides that a transform changes: those that can be edited.
@@ -104,7 +144,7 @@ pub(crate) fn transforms_objects(p: &Value) -> bool {
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`] and [`transforms_objects`] read. The transform commands in this file
 /// check them with [`check_switches`] before they change anything.
-pub(super) const TRANSFORM_SWITCHES: [&str; 6] = ["copy", "strokes", "corners", "patterns", "objects", "typeAreas"];
+pub(super) const TRANSFORM_SWITCHES: [&str; 7] = ["copy", "strokes", "corners", "patterns", "objects", "typeAreas", "guideBox"];
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
@@ -130,6 +170,12 @@ pub(crate) fn apply_transform(s: &mut Session, label: &str, ids: Vec<NodeId>, xf
     apply_transform_moving_guides(s, label, ids, xf, p, anchors, Placing::default())
 }
 
+/// [`apply_transform`] for a command that only ever moves, by `(dx, dy)`: its journal entry gets no `guideBox`, as a
+/// move makes no guide path.
+pub(crate) fn apply_move(s: &mut Session, label: &str, ids: Vec<NodeId>, (dx, dy): (f64, f64), p: &Value) -> Result<Value> {
+    apply_transform_moving_guides(s, label, ids, Affine::translate((dx, dy)), p, true, Placing { pure_move: true, ..Placing::default() })
+}
+
 /// Where [`apply_transform_moving_guides`] puts the selected ruler guides and the copies.
 #[derive(Clone, Copy, Default)]
 struct Placing {
@@ -137,6 +183,8 @@ struct Placing {
     guides: Option<Vec2>,
     /// Each copy goes directly below its original instead of above it.
     below: bool,
+    /// The command only ever moves (Move, Nudge, Move Guide), so its journal entry needs no `guideBox`.
+    pure_move: bool,
 }
 
 /// [`apply_transform`], with the selected ruler guides moved by `placing.guides` instead of by the
@@ -152,10 +200,14 @@ fn apply_transform_moving_guides(
     anchors: bool,
     placing: Placing,
 ) -> Result<Value> {
-    let Placing { guides, below } = placing;
+    let Placing { guides, below, pure_move } = placing;
     let copy = bool_or(p, "copy", false);
     let areas = bool_or(p, "typeAreas", false);
     let objects = transforms_objects(p);
+    // A guide path made from a ruler guide gets its box turned with it ([`Document::transform_ruler_guides`]) unless
+    // `guideBox` is false. A saved step without `guideBox` was recorded before such boxes turned: its path stays
+    // square to the page, so a later absolute rotation in the same recording turns as far as when it was recorded.
+    let turn_box = p.get("guideBox").and_then(Value::as_bool).unwrap_or(!s.replaying());
     let mut sc = if Scaling::factor(xf).is_some() { scaling(s, p) } else { Scaling::default() };
     // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
@@ -190,7 +242,7 @@ fn apply_transform_moving_guides(
         }
         let mut ids = ids;
         if xf != Affine::IDENTITY {
-            ids.extend(crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false))?);
+            ids.extend(crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), turn_box)?);
         }
         ids
     } else if none || (!copy && xf == Affine::IDENTITY) {
@@ -259,7 +311,7 @@ fn apply_transform_moving_guides(
             } else if with_guides && !is_translation {
                 // The guide paths are made already transformed, so they join the reply after the
                 // loop above.
-                targets.extend(d.transform_ruler_guides(sel, xf));
+                targets.extend(d.transform_ruler_guides(sel, xf, turn_box));
             }
             Ok(targets)
         })?;
@@ -267,9 +319,18 @@ fn apply_transform_moving_guides(
         st.moved = from.and_then(|from| moved_by(&from, st, &held, Vec2::new(c[4], c[5])));
         targets
     };
+    // Every command that does more than move notes the resolved value, whatever is selected or the resolved matrix:
+    // replaying on another selection can resolve an oblique matrix even where this one is square to the page.
+    if !pure_move {
+        s.note_journal("guideBox", json!(turn_box));
+    }
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
+        // Only non-translations need the guide box option for Transform Again.
+        if !is_translation {
+            options["guideBox"] = json!(turn_box);
+        }
         if Scaling::factor(xf).is_some() {
             options["strokes"] = json!(sc.strokes);
             options["corners"] = json!(!sc.keep_corners);
@@ -401,7 +462,7 @@ pub(super) fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     if grouped {
         s.begin_named_undo_group(None);
     }
-    let r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, Placing { guides: None, below });
+    let r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, Placing { below, ..Placing::default() });
     let released = match &r {
         Ok(_) if !moved.is_empty() => crate::cmd::shaper::release_outside(s, &moved),
         _ => Ok(false),
@@ -423,7 +484,7 @@ pub(super) fn move_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.move")?;
     check_switches(p, &["interpolate"], "object.move")?;
     let ids = selected_roots_to_transform(s)?;
-    apply_transform(s, "Move", ids, Affine::translate((f64_or(p, "dx", 0.0), f64_or(p, "dy", 0.0))), p, true)
+    apply_move(s, "Move", ids, (f64_or(p, "dx", 0.0), f64_or(p, "dy", 0.0)), p)
 }
 
 /// The arrow keys' step `(dx, dy)` (page axes, y down) along the x and y axes turned by General ›
@@ -487,7 +548,15 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
             return ok();
         }
     }
-    apply_transform_moving_guides(s, "Move", ids, Affine::translate((dx, dy)), p, true, Placing { guides: Some(Vec2::new(gx, gy)), below: false })
+    apply_transform_moving_guides(
+        s,
+        "Move",
+        ids,
+        Affine::translate((dx, dy)),
+        p,
+        true,
+        Placing { guides: Some(Vec2::new(gx, gy)), pure_move: true, ..Placing::default() },
+    )
 }
 
 pub(super) fn about(o: Point, a: Affine) -> Affine {
@@ -498,12 +567,13 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["angle"], "object.rotate")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.rotate")?;
     check_switches(p, &["absolute"], "object.rotate")?;
+    check_origin(p, "object.rotate")?;
     let ids = selected_roots_to_transform(s)?;
     // A bounding box angle is that of objects; ruler guides selected alone have none.
     if bool_or(p, "absolute", false) && ids.is_empty() {
         return Err(bad("object.rotate", "absolute needs objects selected: ruler guides have no bounding box angle"));
     }
-    let o = origin_of(s, p, &ids)?;
+    let o = rotate_origin(s, p, &ids)?;
     let mut angle = f64_or(p, "angle", 0.0);
     if bool_or(p, "absolute", false) {
         angle = craft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&ids));
@@ -516,6 +586,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["sy"], "object.scale")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.scale")?;
+    check_origin(p, "object.scale")?;
     let ids = selected_roots_to_transform(s)?;
     let o = origin_of(s, p, &ids)?;
     let sx = f64_req(p, "sx", "object.scale")?;
@@ -555,6 +626,7 @@ fn basis_frame(s: &mut Session, p: &Value, cmd: &str, ids: &[NodeId]) -> Result<
 
 pub(super) fn reflect(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.reflect")?;
+    check_origin(p, "object.reflect")?;
     let ids = selected_roots_to_transform(s)?;
     let o = origin_of(s, p, &ids)?;
     // A named axis is the bounding box's own (see [`basis_frame`]); an angle is a line on the page.
@@ -608,6 +680,7 @@ pub fn shear_tangent(angle: f64) -> std::result::Result<f64, String> {
 pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["angle"], "object.shear")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.shear")?;
+    check_origin(p, "object.shear")?;
     let t = shear_tangent(f64_or(p, "angle", 0.0)).map_err(|e| bad("object.shear", e))?;
     let ids = selected_roots_to_transform(s)?;
     let o = origin_of(s, p, &ids)?;
@@ -644,9 +717,14 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
         return crate::cmd::distortcmds::transform_again(s, &again);
     }
     let last = s.doc()?.last_transform.clone().ok_or_else(|| EngineError::Other("no previous transform".into()))?;
+    let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);
     let merge = |mut options: Value| {
         if let (Some(o), Some(given)) = (options.as_object_mut(), p.as_object()) {
             o.extend(given.iter().filter(|(_, v)| v.is_boolean()).map(|(k, v)| (k.clone(), v.clone())));
+        }
+        // A saved repeat without guideBox predates turned guide boxes, regardless of the stored transform's option.
+        if legacy_guide_box {
+            options["guideBox"] = json!(false);
         }
         options
     };

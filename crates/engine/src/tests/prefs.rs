@@ -1378,7 +1378,7 @@ fn transform_again_repeats_the_options_of_the_transform_it_repeats() {
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert_eq!(top_left(&s, id), (120.0, 100.0), "the square moved twice");
     assert_eq!(pattern_tiles(&s, id), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], "the tiles stay");
-    assert_eq!(s.journal.last().unwrap().1, json!({"patterns": false}), "the journal keeps the choice");
+    assert_eq!(s.journal.last().unwrap().1, json!({"patterns": false, "guideBox": true}), "the journal keeps the choice");
     s.execute("object.scale", &json!({"sx": 200, "strokes": true})).unwrap();
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance.stroke_width(), 4.0, "the 1 pt stroke scaled twice");
@@ -1394,7 +1394,7 @@ fn a_recorded_transform_again_plays_back_with_its_transform_patterns() {
     let start = s.journal.len();
     s.execute("object.transformAgain", &json!({})).unwrap();
     let action = s.journal_for_action(start);
-    assert_eq!(action, [("object.transformAgain".to_string(), json!({"patterns": false}))], "recorded with the preference off");
+    assert_eq!(action, [("object.transformAgain".to_string(), json!({"patterns": false, "guideBox": true}))], "recorded with the preference off");
     // With the preference on, a Move moves the tiles, and the recorded Transform Again leaves them.
     set_pref(&mut s, "transformPatternTiles", json!(true));
     s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
@@ -3027,6 +3027,25 @@ fn scroll_sideways_with_cmd_wheel_is_on_by_default() {
     assert!(!s.prefs.ctrl_wheel_scrolls_sideways);
     s.execute("prefs.reset", &json!({})).unwrap();
     assert!(s.prefs.ctrl_wheel_scrolls_sideways);
+}
+
+/// General › Alt Key Selects the Menu Bar starts on: in a new session, in a preferences file saved
+/// before the option existed and after a reset. `prefs.set` turns it off, a saved file keeps it
+/// off, and a value that is not a boolean is refused without changing it.
+#[test]
+fn alt_selects_the_menu_bar_is_on_by_default_and_kept_when_saved() {
+    assert!(Prefs::default().alt_selects_menu_bar);
+    let old: Prefs = serde_json::from_value(json!({"zoomWithMouseWheel": false})).unwrap();
+    assert!(old.alt_selects_menu_bar, "a file saved before the option existed reads as on");
+    let mut s = Session::new();
+    s.execute("prefs.set", &json!({"key": "altSelectsMenuBar", "value": false})).unwrap();
+    assert!(!s.prefs.alt_selects_menu_bar);
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(!saved.alt_selects_menu_bar, "a saved file keeps it off");
+    assert!(s.execute("prefs.set", &json!({"key": "altSelectsMenuBar", "value": "no"})).is_err());
+    assert!(!s.prefs.alt_selects_menu_bar, "a refused value leaves it as it was");
+    s.execute("prefs.reset", &json!({})).unwrap();
+    assert!(s.prefs.alt_selects_menu_bar);
 }
 
 /// The Transform panel menu's choice starts as `default` (the panels follow General › Transform

@@ -1,12 +1,14 @@
 //! The PDF export warnings for raster effects whose images the 64 million pixel cap rendered below
 //! the document's raster effects resolution, one per object of the document.
 
+use craft_image_codecs::PngCompression;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::Which;
 
 pub(super) struct FlattenReport {
     pub which: Which,
+    pub png_compression: PngCompression,
     requested_ppi: f64,
     reductions: Vec<Reduction>,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
@@ -21,12 +23,23 @@ struct Reduction {
 
 impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
-        Self { which, requested_ppi: super::effects_scale(doc) * 72.0, reductions: vec![], first_new_id: doc.peek_next_id() }
+        Self {
+            which,
+            png_compression: PngCompression::default(),
+            requested_ppi: super::effects_scale(doc) * 72.0,
+            reductions: vec![],
+            first_new_id: doc.peek_next_id(),
+        }
     }
 
-    /// Note `image` (made for the raster effects of `original`) when the cap lowered its resolution.
+    /// Note `image` (made for the raster effects of `original`) when the cap lowered its resolution:
+    /// an image, or a group of images of one resolution.
     pub fn record(&mut self, original: &Node, image: &Node) {
-        if let NodeKind::Image(image) = &image.kind {
+        if let NodeKind::Group { children, clip: false } = &image.kind {
+            if let Some(first) = children.first() {
+                self.record(original, first);
+            }
+        } else if let NodeKind::Image(image) = &image.kind {
             let [pixel_size, ..] = image.xf.as_coeffs();
             let achieved_ppi = 72.0 / pixel_size;
             if achieved_ppi + 1e-6 < self.requested_ppi {

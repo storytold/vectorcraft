@@ -2848,10 +2848,19 @@ impl Session {
             // was recorded in the run.
             let recorded = !st.history.undo.is_empty();
             let changed = !st.same_content(&b.doc) && (recorded || !cmd::distortcmds::only_grid_view_changed(&st.doc, &b.doc));
+            // Only retained edits count: a row edit the script undid must not restore a row.
+            let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
             st.history = std::mem::take(&mut b.history);
             st.recovery.clone_from(&b.recovery);
             if changed {
-                st.push_undo(STEP_LABEL.to_string(), b.doc.clone(), Arc::new(b.selection.clone()), Some(gradient_marks));
+                st.push_undo(STEP_LABEL.to_string(), st.saved_from(&b.doc), Arc::new(b.selection.clone()), Some(gradient_marks));
+                if row_remaps > 0
+                    && let Some(e) = st.history.undo.last_mut()
+                {
+                    e.appearance_item = Some(c.active_appearance_item.clone());
+                    e.appearance_item_changed = true;
+                    e.appearance_item_remaps = row_remaps;
+                }
                 changed_names.push(st.title());
             }
             if changed || st.revision != b.revision {

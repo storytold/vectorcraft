@@ -169,7 +169,8 @@ fn a_held_confirm_hides_the_paths_outside_the_read_root() {
     let outside = s(base.join("outside/b.svg"));
     let params = json!({"fields": [{"field": "file", "value": outside}], "action": "confirm"});
     let (mut req, reply) = ControlRequest::new("ui.dialog.set", params);
-    app.held_confirms.push(crate::control::HeldConfirm::hold(&mut req, None, crate::control::Hiding::default()));
+    let target = (egui::Id::unique("held-confirm"), 1);
+    app.held_confirms.push(crate::control::HeldConfirm::hold(&mut req, target, None, crate::control::Hiding::default()));
     // The control channel answers the held confirm with the app's refusal.
     req.reply.send(json!({"ok": false, "error": format!("cannot read {outside}")})).unwrap();
     app.poll_held();
@@ -2049,6 +2050,94 @@ fn a_file_picked_in_a_dialog_automation_opened_stays_automations() {
         assert_eq!(install_origin(&app), Some(origin), "{id}");
     }
     let _ = std::fs::remove_dir_all(base);
+}
+
+/// Files picked together in the File › Open dialog automation opened stay automation's while they
+/// wait their turn: the second plug-in, opened after the first one's question is answered, asks a
+/// question that can't be approved either. An unconsumed cancellation and a later read error hold
+/// the remaining files until they are settled (#11373).
+#[test]
+fn files_picked_together_in_a_dialog_automation_opened_stay_automations() {
+    use super::plugins::waiting;
+    let base = std::env::temp_dir().join(format!("vc-ui-approval-picked-many-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let (first, second) = ("test.ui.approval.many.first", "test.ui.approval.many.second");
+    let (one, two) = (base.join("first.wasm"), base.join("second.wasm"));
+    std::fs::write(&one, approval_module(first).0).unwrap();
+    std::fs::write(&two, approval_module(second).0).unwrap();
+    let services = Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), services).with_control(rx);
+    let picker = super::picks::scripted(&mut app);
+    let ctx = app.ui_ctx.clone().expect("the picker's window");
+    let r = request(&mut app, &tx, "ui.menu.invoke", json!({"command": "file.open", "params": {}}));
+    assert!(app.file_dialog_open(), "{r}");
+    picker.answer(&[&s(one.clone()), &s(base.join("missing.wasm")), &s(two.clone())]);
+    super::picks::poll(&mut app, &ctx);
+    // The approval asks about the first file; the later files are still queued.
+    assert!(waiting(&app, first));
+    assert_eq!(app.opening.queued.len(), 2, "later files wait for the first one's question");
+    let question = app.pending_plugin_install.as_ref().unwrap().question.unwrap();
+    assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, question)));
+    crate::opening::poll(&mut app);
+    assert_eq!(app.opening.queued.len(), 2, "the closed approval still waits for its answer to be consumed");
+    assert_eq!(app.pending_plugin_install.as_ref().unwrap().question, Some(question));
+    crate::dialogs::host::pump(&mut app, &ctx);
+    crate::opening::poll(&mut app);
+    assert!(app.pending_plugin_install.is_none(), "the canceled request is retired");
+    assert_eq!(app.opening.queued.len(), 1, "the failed file's message holds the second plug-in");
+    assert!(crate::dialogs::confirm::open_message(&app).is_some_and(|(title, _)| title.contains("missing.wasm")));
+    assert_eq!(request(&mut app, &tx, "ui.dialog.cancel", json!({}))["ok"], true);
+    crate::opening::poll(&mut app);
+    assert!(app.opening.queued.is_empty(), "the remaining file starts after the approval and error are settled");
+    assert!(waiting(&app, second), "{:?}", app.ui.status);
+    assert_eq!(install_origin(&app), Some(InstallOrigin::Automation), "the file that waited is still automation's");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Losing the graphics context cancels its install question, including an answer the old host
+/// has not delivered. Both completed reads and queued files can then open without installing it.
+#[test]
+fn replaced_graphics_context_retires_plugin_approvals_and_releases_files() {
+    for closed in [false, true] {
+        for pump_first in [false, true] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+            let ctx = app.ui_ctx.clone().unwrap();
+            app.adopt_context(&ctx);
+            let id = format!("test.ui.approval.context.{closed}.{pump_first}");
+            let (module, _) = approval_module(&id);
+            crate::io::open_bytes(&mut app, "approval.wasm", &module, None).unwrap();
+            let question = app.pending_plugin_install.as_ref().unwrap().question.unwrap();
+            let old_host = app.dialogs().unwrap();
+            if closed {
+                assert!(old_host.with(|host| host.cancel_by_id(&ctx, question)));
+            }
+            let bytes = vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false);
+            let before = app.session.documents().len();
+            crate::opening::queue(&mut app, [("queued.vectorcraft".into(), Some(bytes.clone()))]);
+            crate::opening::start(&mut app, "ready.vectorcraft", bytes);
+            crate::opening::tests::open_ready(&mut app);
+            app.adopt_context(&ctx);
+            if !closed {
+                crate::dialogs::host::pump(&mut app, &ctx);
+            }
+            crate::opening::poll(&mut app);
+            assert_eq!(app.session.documents().len(), before, "the same context keeps the question or its unconsumed answer");
+            assert_eq!(app.pending_plugin_install.as_ref().and_then(|pending| pending.question), Some(question));
+            let fresh = crate::testing::ui_context();
+            app.adopt_context(&fresh);
+            if pump_first {
+                crate::dialogs::host::pump(&mut app, &fresh);
+                assert!(app.pending_plugin_install.is_none(), "the pump retires the lost question");
+            }
+            crate::opening::tests::open_ready(&mut app);
+            crate::opening::open_queued(&mut app);
+            crate::opening::tests::open_ready(&mut app);
+            assert_eq!(app.session.documents().len(), before + 2, "context replacement releases completed reads and queued files");
+            assert!(app.pending_plugin_install.is_none());
+            assert!(vectorcraft_plugins::registry::get(&id).is_none(), "losing the approval never installs the plug-in");
+        }
+    }
 }
 
 /// A `.wasm` that a control request opens by path (`app.open`) asks a question that can't be

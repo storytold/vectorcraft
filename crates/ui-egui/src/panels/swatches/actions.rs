@@ -264,7 +264,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option
         },
         "merge" => app.run("swatch.merge", json!({ "names": mergeable(app, &sel) })),
         "delete" => {
-            delete(app, del, false);
+            if !del.is_empty() {
+                delete(app, del, false);
+            }
             done
         }
         "editGroup" => {

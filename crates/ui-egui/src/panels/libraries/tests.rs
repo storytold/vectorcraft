@@ -380,6 +380,51 @@ fn the_list_view_shows_hex_values_and_takes_drops_by_row() {
     assert!(!panel.shows("#0044aa"), "back to chips");
 }
 
+#[test]
+fn cmyk_library_items_show_ink_values_and_apply_the_stored_color() {
+    let mut app = app();
+    app.run("file.new", json!({"colorMode": "cmyk"})).unwrap();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    // Original synthetic swatch values from the stock replay. An unnamed drop is keyed by its values.
+    let paint = json!({"c": 18, "m": 72, "y": 27, "k": 11});
+    let added = app.run("library.add", json!({"kind": "fillColor", "color": paint})).unwrap();
+    let key = added["name"].as_str().unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Print Pink", "color": {"c": 24, "m": 64, "y": 20, "k": 9}})).unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Ocean Blue", "color": "#0044aa"})).unwrap();
+    let id = art(&mut app, 10.0, None)[0];
+    let fill = |panel: &Harness| panel.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint().color();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+
+    let ink_values = "C 18% M 72% Y 27% K 11%";
+    let tip = format!("{key}, {ink_values}");
+    assert!(panel.shows(&tip), "the tile's accessible name includes the stored ink values");
+    assert!(panel.painted(&tip).is_empty(), "the tooltip is absent before hovering");
+    panel.hover(&tip);
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    assert!(!panel.painted(&tip).is_empty(), "the actual tooltip shows the CMYK components");
+    assert!(panel.shows("Print Pink, C 24% M 64% Y 20% K 9%"));
+    assert!(panel.shows("Ocean Blue"), "RGB tile keeps its name");
+
+    let cmyk = Color::cmyk(0.18, 0.72, 0.27, 0.11);
+    assert_ne!(fill(&panel), Some(cmyk));
+    panel.frame_with(vec![egui::Event::PointerGone]);
+    panel.frame();
+    panel.click(&tip);
+    assert_eq!(fill(&panel), Some(cmyk), "the tile still applies the exact stored CMYK color");
+    let library = panel.app().run("library.get", json!({})).unwrap();
+    assert_eq!(library["colors"][0]["name"], key, "the displayed values do not replace the item key");
+
+    panel.app().ui.libraries_list_view = true;
+    panel.frame();
+    assert!(!panel.painted(ink_values).is_empty(), "list paints the original ink values");
+    assert!(panel.description(key).is_some_and(|text| text.contains(ink_values)), "the list reads the ink values with the name");
+    assert!(panel.description("Print Pink").is_some_and(|text| text.contains("C 24% M 64% Y 20% K 9%")));
+    assert!(panel.description("Ocean Blue").is_some_and(|text| text.contains("#0044aa")));
+}
+
 /// Dragging in the panel and dropping on it: items move before or after another of their kind
 /// and into or out of groups, groups move by their headers, art and swatches are added where they
 /// are dropped, and a click on a gradient or pattern paints the selection.
@@ -428,6 +473,62 @@ fn a_spot_swatch_dropped_on_the_list_stays_spot() {
     let lib = app.session.libraries.get("Brand").unwrap();
     let inks: Vec<_> = lib.colors.iter().map(|c| (c.spot.as_deref(), c.tint)).collect();
     assert_eq!(inks, [(Some("Kiss-cut"), 1.0), (Some("Kiss-cut"), 0.5)]);
+}
+
+/// A CMYK process swatch dropped on the panel keeps its name, and its chip's tooltip and its list
+/// row show that name with its CMYK values, with no RGB hex (#11410).
+#[test]
+fn a_cmyk_swatch_dropped_on_the_panel_keeps_its_name() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    app.run("swatch.new", json!({"name": "Brand Teal", "color": {"c": 80, "m": 0, "y": 40, "k": 10}, "keepModel": true})).unwrap();
+    let mut panel = Harness::new(app, with_source);
+    panel.frame();
+    // As the Swatches panel drags a swatch: its paint, with its name.
+    let paint = panel.app().session.active().unwrap().doc.swatch("Brand Teal").unwrap().paint.clone();
+    let drag = PanelDrag::Paint { paint, params: json!({"swatch": "Brand Teal"}), rows: None, library: None, source: None };
+    drop_at(&mut panel, drag, BELOW);
+    let names: Vec<String> = panel.app().session.libraries.get("Brand").unwrap().colors.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(names, ["Brand Teal"], "the swatch's name comes along");
+    let values = "C 80% M 0% Y 40% K 10%";
+    let tip = format!("Brand Teal, {values}");
+    panel.hover(&tip);
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    assert!(!panel.painted(&tip).is_empty(), "the chip's tooltip names the swatch with its values");
+    panel.app().ui.libraries_list_view = true;
+    panel.frame();
+    let beside = panel.description("Brand Teal").unwrap_or_default();
+    assert!(beside.contains(values) && !beside.contains('#'), "the row's values: {beside}");
+    // Gray and Lab colors show their own values too, not a hex.
+    panel.app().run("library.add", json!({"kind": "fillColor", "name": "Mid Gray", "color": {"gray": 40}})).unwrap();
+    panel.app().run("library.add", json!({"kind": "fillColor", "name": "Plum", "color": {"l": 52, "a": 70, "b": -30}})).unwrap();
+    panel.frame();
+    let gray = panel.description("Mid Gray").unwrap_or_default();
+    assert!(gray.contains("K 40%") && !gray.contains('#'), "the gray row's value: {gray}");
+    let lab = panel.description("Plum").unwrap_or_default();
+    assert!(lab.contains("L 52 a 70 b -30") && !lab.contains('#'), "the Lab row's values: {lab}");
+}
+
+/// An unnamed color's row shows the values its name was made from: a channel ending in .5 rounds
+/// away from zero in both, and a channel just below zero reads 0 in both, never -0.
+#[test]
+fn an_unnamed_colors_row_rounds_its_values_as_its_name_does() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let mut add = |color: Value| app.run("library.add", json!({"kind": "fillColor", "color": color})).unwrap()["name"].as_str().unwrap().to_string();
+    let lab = add(json!({"l": 52.5, "a": -30.5, "b": -0.4}));
+    let cmyk = add(json!({"c": 12.5, "m": 0, "y": 0, "k": 0}));
+    let gray = add(json!({"gray": 12.5}));
+    assert_eq!([lab.as_str(), cmyk.as_str(), gray.as_str()], ["L=53 a=-31 b=0", "C=13 M=0 Y=0 K=0", "Gray K=13"]);
+    let mut panel = Harness::new(app, with_source);
+    panel.app().ui.libraries_list_view = true;
+    panel.frame();
+    for (name, values) in [(lab, "L 53 a -31 b 0"), (cmyk, "C 13% M 0% Y 0% K 0%"), (gray, "K 13%")] {
+        let beside = panel.description(&name).unwrap_or_default();
+        assert!(beside.contains(values), "{name}'s row: {beside}");
+    }
 }
 
 /// The open dialog opened last, and the value of its field `name`.

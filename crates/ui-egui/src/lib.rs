@@ -290,6 +290,8 @@ pub struct VectorcraftApp {
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
     /// [`UiState::shortcut_sets`] when the set changes.
     pub(crate) shortcut_overrides: Arc<craft::keymap::Overrides>,
+    /// The set Keyboard Shortcuts last migrated its Zoom In primary for, so a repaint does not repeat it.
+    pub(crate) shortcuts_pinned: Option<String>,
     /// Messages waiting for the dialog that shows them.
     pub(crate) told: dialogs::host::Told,
     /// The Type tool's pending edit, kept even when the dialog closes without a prompt answer.
@@ -420,6 +422,13 @@ impl VectorcraftApp {
 
     /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
     /// flyout is not counted: the panel it shows leaves the window's shortcuts to the window, as a docked panel does.
+    /// The questions a file asks as it opens (its profile question, its Missing Fonts dialog, a text file's Text Import
+    /// Options) wait their turn while this is true, so they open while a panel shows in a flyout (#11411). The startup
+    /// recovery offer, a restored document's link questions, a script's dialogs, an action's stop message, a checked
+    /// plug-in install and the linked-file checks behind Ask When Modified wait while it is true too. A package written
+    /// in the background does not ask to show its folder while it is true, and a Type tool press on type set in fonts
+    /// that aren't available starts no edit. A save of another document whose file comparison has answered waits while
+    /// it is true.
     pub(crate) fn dialog_has_keys(&self) -> bool {
         self.dialog_open(OpenFilter::Modal, false)
     }
