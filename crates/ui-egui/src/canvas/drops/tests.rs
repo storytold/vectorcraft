@@ -585,8 +585,20 @@ fn mesh_drops_keep_only_the_destination_documents_links() {
                 *paint = app.session.active().unwrap().doc.swatch("Ink half").unwrap().paint.clone();
                 *params = json!({"swatch": "Ink half"});
             }
-            drop_at(&mut app, Payload::Panel(tint_row), at, DropOperation::Move).unwrap();
+            drop_at(&mut app, Payload::Panel(tint_row.clone()), at, DropOperation::Move).unwrap();
             assert_eq!(mesh(&app).points[4].paint(), app.session.active().unwrap().doc.tint_paint("Ink", 0.5).unwrap());
+            let stored = app.session.active().unwrap().doc.swatch("Ink half").unwrap().paint.color().unwrap();
+            app.run("swatch.delete", json!({"name": "Ink", "unlink": false})).unwrap();
+            drop_at(&mut app, Payload::Panel(tint_row.clone()), at, DropOperation::Move).unwrap();
+            assert_eq!(mesh(&app).points[4].paint(), Paint::solid(stored), "an orphan tint keeps its stored color without a dangling link");
+            app.run("swatch.delete", json!({"name": "Ink half"})).unwrap();
+            let before = mesh(&app);
+            assert!(drop_at(&mut app, Payload::Panel(tint_row), at, DropOperation::Move).is_err());
+            assert_eq!(mesh(&app), before, "a deleted tint row changes nothing");
+            // Restore the local swatch so the foreign proxy below has a matching destination.
+            app.run("swatch.new", json!({"name": "Ink", "color": "#c8a028", "global": global, "spot": spot})).unwrap();
+            drop_at(&mut app, Payload::Panel(row.clone()), at, DropOperation::Move).unwrap();
+            assert!(mesh(&app).points[4].swatch.is_some());
         }
         let linked = mesh(&app).points[4].paint();
         let source = app.session.active().unwrap().uid;

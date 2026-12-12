@@ -115,7 +115,8 @@ impl Exporter<'_> {
         if m.points.iter().any(|p| p.swatch.as_deref() == Some(REGISTRATION) && p.tint > 0.0) {
             self.warn("gradient meshes that mix Registration with other colors are exported without it on the spot plates");
         }
-        // One stop a point, each apart from the next so that every stop draws.
+        // One stop per point, apart so every stop draws. The default midpoint (0.5)
+        // adds no intermediate stops, keeping output colors aligned with mesh vertices.
         let stops = m
             .points
             .iter()
@@ -227,12 +228,13 @@ impl Exporter<'_> {
         // zero tints contribute nothing, even when another stop names their ink.
         let coverage = |i: usize| -> Vec<f32> {
             let s = &g.stops[i];
+            let spot = spot_of(doc, s);
             #[cfg(test)]
             INK_COVERAGE.with(|n| n.set(n.get() + process.len() + spots.len()));
             process
                 .iter()
                 .map(|&k| inks[i][k])
-                .chain(spots.iter().map(|(name, _)| if drawn[i] && spot_of(doc, s) == Some(*name) { s.tint } else { 0.0 }))
+                .chain(spots.iter().map(|(name, _)| if drawn[i] && spot == Some(*name) { s.tint } else { 0.0 }))
                 .collect()
         };
         let color = |v: Vec<f32>| -> Option<krilla::color::Color> { Some(DnColor::new_f32(v, space.clone())?.into()) };

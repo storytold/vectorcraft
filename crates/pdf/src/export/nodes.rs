@@ -556,8 +556,11 @@ impl Exporter<'_> {
         }
     }
 
-    /// Warn when a mesh's expanded pieces cannot retain a printed spot ink.
+    /// Inspect meshes before deep expansion removes their point links, including nested art.
     fn warn_mesh_ink_loss(&mut self, n: &Node) {
+        for child in n.children().into_iter().flatten() {
+            self.warn_mesh_ink_loss(child);
+        }
         if let NodeKind::Mesh(m) = &n.kind
             && m.is_valid()
         {

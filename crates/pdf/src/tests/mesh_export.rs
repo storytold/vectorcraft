@@ -315,3 +315,42 @@ fn mesh_ink_shadings_reject_too_many_colorants() {
         assert!(text.contains("/ShadingType 6"), "fallback still shades in process colors");
     }
 }
+
+/// Deep expansion must report ink loss before an envelope flattens its nested meshes.
+#[test]
+fn nested_mesh_expansion_warns_only_when_it_loses_ink() {
+    use craft_geom::Affine;
+    use std::sync::Arc;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    for other in [
+        Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)),
+        Paint::solid(Color::WHITE),
+        Paint::Solid { color: Color::cmyk(0.0, 0.1, 0.4, 0.05), swatch: Some("Gold".into()), tint: 0.5 },
+    ] {
+        let mut d = doc(|_, _| other.color().unwrap(), 1.0);
+        let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+        d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+        let id = d.node(d.layers[0].id).unwrap().children().unwrap()[0].id;
+        let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+        for p in &mut m.points {
+            p.set_paint(&other);
+        }
+        m.points[0].set_paint(&Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 });
+        let mut mesh = d.node(id).unwrap().clone();
+        mesh.id = d.alloc_id();
+        let group_id = d.alloc_id();
+        let group = Node::group(group_id, vec![Arc::new(mesh)]);
+        d.node_mut(id).unwrap().kind = NodeKind::Envelope {
+            content: vec![Arc::new(group)],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+            fidelity: 50.0,
+            editing: false,
+            options: EnvelopeOptions::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        let loses = matches!(other, Paint::Solid { color: Color::Cmyk { c, .. }, swatch: None, .. } if c > 0.0);
+        assert_eq!(report.warnings.iter().any(|w| w.contains("exported without the spot ink there")), loses, "{:?}", report.warnings);
+        assert!(!report.bytes.is_empty());
+    }
+}

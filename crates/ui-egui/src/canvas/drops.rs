@@ -383,7 +383,7 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
                 let paint = if rows.as_ref().is_some_and(|r| r.document == st.uid) {
                     match params.get("swatch").and_then(Value::as_str) {
                         Some(name) => match st.doc.swatch_link(name) {
-                            Some((base, tint)) => st.doc.tint_paint(&base, tint),
+                            Some((base, tint)) => st.doc.tint_paint(&base, tint).or_else(|| st.doc.swatch(name).map(|w| w.paint.clone())),
                             None => st.doc.swatch(name).map(|w| w.paint.clone()),
                         }
                         .ok_or_else(|| tl!("The swatch no longer exists.").to_string())?,
