@@ -588,7 +588,7 @@ fn the_switch_selection_shortcut_changes_the_pen_loan_until_cmd_is_released() {
     let path = app.session.doc().unwrap().selection.objects[0];
 
     let key_event = |pressed, repeat| egui::Event::Key { key, physical_key: Some(key), pressed, repeat, modifiers: held };
-    let tool_cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
+    let tool_cmd = vectorcraft_tools::Mods { cmd: true, ctrl: held.ctrl, ..Default::default() };
     let at = app.canvas_view().unwrap().to_screen(craft_geom::Point::new(140.0, 140.0));
     key_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(held), egui::Event::PointerMoved(at)]);
     assert_eq!(app.session.hover_tool_id(&tool_cmd), "directSelection", "the white arrow is borrowed first");
