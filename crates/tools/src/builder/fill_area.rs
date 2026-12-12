@@ -161,9 +161,11 @@ type Masks = std::collections::HashMap<NodeId, Option<(PathData, FillRule)>>;
 type Unresolved = (PathData, Rect, Vec<(PathData, FillRule)>);
 
 /// `shape`, the outline of `leaf`, cut to where every clipping mask around `leaf` shows it
-/// ([`clip_to`]). A path in a mask is not cut by that mask. A subpath that a mask could not cut
-/// goes to `unresolved`, as far as the masks before it had cut it. None when the masks hide all of
-/// the rest.
+/// ([`clip_to`]). A path in a mask loses only the parts of its outline on the mask's edge that
+/// bound no filled area of that mask ([`in_own_mask`]), and a mask with a stroke that draws keeps
+/// all of its outline. A subpath that a mask could not cut goes
+/// to `unresolved`, as far as the masks before it had cut it. None when the masks hide all of the
+/// rest.
 fn unmasked(doc: &Document, leaf: &Node, shape: po::Shape, masks: &mut Masks, unresolved: &mut Vec<Unresolved>) -> Option<po::Shape> {
     let Some(line) = doc.ancestry(leaf.id) else { return Some(shape) };
     let filled = leaf.appearance.has_drawn_fill();
@@ -171,14 +173,23 @@ fn unmasked(doc: &Document, leaf: &Node, shape: po::Shape, masks: &mut Masks, un
     for a in line.iter().filter(|a| **a != leaf.id) {
         let Some(n) = doc.node(*a).filter(|n| n.clips()) else { continue };
         let Some(mask) = n.children().and_then(|c| c.first()) else { continue };
-        if line.contains(&mask.id) {
-            continue;
-        }
         let outline = masks.entry(*a).or_insert_with(|| {
             vectorcraft_effects::clip_outline(mask).map(|(bp, rule)| (PathData::from_bezpath(&bp), rule)).filter(|(p, _)| !p.is_empty())
         });
-        // A mask that clips to nothing hides the subpaths no mask could cut as well.
+        // A mask that clips to nothing hides the subpaths no mask could cut, and its own paths, as
+        // well.
         let (m, rule) = outline.as_ref()?;
+        if line.contains(&mask.id) {
+            // A mask's own stroke draws over what it clips ([`Node::clip_paint`]), all along its
+            // outline.
+            if mask.id == leaf.id && leaf.appearance.has_drawn_stroke() {
+                continue;
+            }
+            if let Some(s) = out.take() {
+                out = in_own_mask(s, m, *rule);
+            }
+            continue;
+        }
         around.push(*a);
         if let Some(s) = out.take() {
             out = clip_to(s, filled, m, *rule, &mut cut);
@@ -233,37 +244,72 @@ pub(super) fn clip_to(shape: po::Shape, filled: bool, mask: &PathData, rule: Fil
     let had_closed = !closed.is_empty();
     let mut subs = if had_closed { po::boolean(&PathData::new(closed), shape.rule, mask, rule, po::BoolOp::Intersect).subpaths } else { vec![] };
     for sp in lines {
-        let one = PathData::new(vec![sp]);
         // A subpath whose crossings with the mask are past what can be found is left out of the
         // shape, so no part of it the mask hides bounds an area, and an area it can cut is not
         // filled ([`AreaFinder::find`]).
-        let Some(crossed) = po::addons::pathtools::crossings_on(&one, &[mask]) else {
-            unresolved.push(one);
+        let Some(cut) = split(&sp, mask) else {
+            unresolved.push(PathData::new(vec![sp]));
             continue;
         };
-        let places: Vec<(usize, f64)> = crossed.into_iter().map(|(_, s, t)| (s, t)).collect();
-        let Some(sp) = one.subpaths.first() else { continue };
-        let (cut, at) = po::addons::pathtools::insert_at(sp, &places);
-        subs.extend(cut.cut_at(&at).into_iter().filter(|piece| {
-            let n = piece.segment_count();
-            n > 0 && {
-                let seg = piece.segment(n / 2);
-                // Where the tangent vanishes (a cusp at the middle), the curve runs along its second
-                // derivative there, and a straight segment with that degenerate form along its chord.
-                let d1 = seg.deriv();
-                let dir = [d1.eval(0.5).to_vec2(), d1.deriv().eval(0.5).to_vec2(), seg.p3 - seg.p0]
-                    .into_iter()
-                    .find(|v| v.hypot2() > 0.0)
-                    .unwrap_or_default();
-                shows_through(mask, rule, seg.eval(0.5), dir)
-            }
-        }));
+        subs.extend(cut.into_iter().filter(|piece| middle(piece).is_some_and(|(p, dir)| shows_through(mask, rule, p, dir))));
     }
     if subs.is_empty() {
         return None;
     }
     let rule = if had_closed { FillRule::NonZero } else { shape.rule };
     Some(po::Shape::new(PathData::new(subs), rule, shape.key))
+}
+
+/// `shape`, the outline of a path in the clipping mask `mask` (filled with `rule`), without the
+/// pieces that lie on the mask's outline ([`ON_MASK`]) where no filled area of the mask borders
+/// them ([`shows_through`]): two copies of one outline under even-odd show nothing and bound no
+/// area. The mask is not painted, so its fill is not cut. A subpath with every piece kept stays as
+/// it is, and so does a subpath whose crossings with the mask are past what can be found. None when
+/// nothing stays.
+fn in_own_mask(shape: po::Shape, mask: &PathData, rule: FillRule) -> Option<po::Shape> {
+    let on_edge = |p: Point| mask.nearest(p).is_some_and(|(.., d)| d <= ON_MASK);
+    let mut subs = vec![];
+    for sp in shape.path.subpaths {
+        let Some(cut) = split(&sp, mask) else {
+            subs.push(sp);
+            continue;
+        };
+        let cut: Vec<SubPath> = cut.into_iter().filter(|piece| piece.segment_count() > 0).collect();
+        let count = cut.len();
+        let kept: Vec<SubPath> =
+            cut.into_iter().filter(|piece| middle(piece).is_some_and(|(p, dir)| !on_edge(p) || shows_through(mask, rule, p, dir))).collect();
+        if kept.len() == count {
+            subs.push(sp);
+        } else {
+            subs.extend(kept);
+        }
+    }
+    (!subs.is_empty()).then(|| po::Shape::new(PathData::new(subs), shape.rule, shape.key))
+}
+
+/// `sp` cut where it crosses `mask`. None when its crossings are past what
+/// [`po::addons::pathtools::crossings_on`] finds.
+fn split(sp: &SubPath, mask: &PathData) -> Option<Vec<SubPath>> {
+    let one = PathData::new(vec![sp.clone()]);
+    let crossed = po::addons::pathtools::crossings_on(&one, &[mask])?;
+    let places: Vec<(usize, f64)> = crossed.into_iter().map(|(_, s, t)| (s, t)).collect();
+    let (cut, at) = po::addons::pathtools::insert_at(sp, &places);
+    Some(cut.cut_at(&at))
+}
+
+/// The point at the middle of `piece`'s middle segment and the direction the piece runs there. None
+/// for a piece without segments.
+fn middle(piece: &SubPath) -> Option<(Point, craft_geom::Vec2)> {
+    let n = piece.segment_count();
+    if n == 0 {
+        return None;
+    }
+    let seg = piece.segment(n / 2);
+    // Where the tangent vanishes (a cusp at the middle), the curve runs along its second
+    // derivative there, and a straight segment with that degenerate form along its chord.
+    let d1 = seg.deriv();
+    let dir = [d1.eval(0.5).to_vec2(), d1.deriv().eval(0.5).to_vec2(), seg.p3 - seg.p0].into_iter().find(|v| v.hypot2() > 0.0).unwrap_or_default();
+    Some((seg.eval(0.5), dir))
 }
 
 /// The object directly in `scope` (the isolated object in isolation mode), or else directly in a
