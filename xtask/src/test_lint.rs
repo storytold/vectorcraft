@@ -92,7 +92,17 @@
 //!   macOS or Windows is listed without failing the check: it tests code or behavior of that
 //!   platform and runs locally there;
 //! * `exact-pixel`: in a file that uses egui, an assertion that a screen rect (an identifier `rect`,
-//!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out.
+//!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out;
+//! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
+//!   `.to_string_lossy()`, `.to_str()`) with a literal of several names, or the text of a path one
+//!   `join` built from several names (`dir.join("a/b.png")`): Windows writes `\` between names. In
+//!   the code that reads and writes files ([`os_paths`] lists it), also `==` or `!=` on the text
+//!   of a path, unless the other side is a literal;
+//! * `path-format`: `format!` that writes a separator after the text of a path
+//!   (`format!("{}/a.png", dir.display())`), in test code and in that file code;
+//! * `verbatim-path`: the text of a path straight from `canonicalize`, in test code and in that
+//!   file code, or a test function that returns such a path: on Windows it starts with `\\?\`.
+//!   The path rules leave out code that a `cfg` keeps off Windows.
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -119,6 +129,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+mod os_paths;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
 pub const SOURCE_AUDITS: &[&str] = &[
@@ -183,10 +195,13 @@ pub enum Rule {
     FixtureOnly,
     NeverRun,
     ExactPixel,
+    PathText,
+    PathFormat,
+    VerbatimPath,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 17] = [
+    pub const ALL: [Rule; 20] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -204,6 +219,9 @@ impl Rule {
         Rule::FixtureOnly,
         Rule::NeverRun,
         Rule::ExactPixel,
+        Rule::PathText,
+        Rule::PathFormat,
+        Rule::VerbatimPath,
     ];
 
     pub fn id(self) -> &'static str {
@@ -225,6 +243,9 @@ impl Rule {
             Rule::FixtureOnly => "fixture-only",
             Rule::NeverRun => "never-run",
             Rule::ExactPixel => "exact-pixel",
+            Rule::PathText => "path-text",
+            Rule::PathFormat => "path-format",
+            Rule::VerbatimPath => "verbatim-path",
         }
     }
 
@@ -248,6 +269,11 @@ impl Rule {
             Rule::NeverRun => "make the test build on a target CI runs (Linux, FreeBSD), or run it in a CI leg for its target",
             Rule::ExactPixel => {
                 "assert relationships (inside its container, not overlapping, order, gap at least a spacing token), not a rect equal to numbers"
+            }
+            Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
+            Rule::PathFormat => "build the path with `Path::join`, one name at a time",
+            Rule::VerbatimPath => {
+                "take the Windows `\\\\?\\` prefix off with `vectorcraft_engine::cmd::findfiles::plain` (or get the path from `real_path` there)"
             }
         }
     }
@@ -1667,6 +1693,7 @@ fn mask_with(src: &str, comments: bool) -> Vec<u8> {
 }
 
 /// Blanks the selected comments and literal contents, preserving line breaks and literal quotes.
+/// Unicode whitespace between tokens becomes ASCII spaces at the same byte offsets.
 fn mask_parts(src: &str, comments: bool, literals: bool) -> Vec<u8> {
     let b = src.as_bytes();
     let mut out = b.to_vec();
@@ -1702,6 +1729,13 @@ fn mask_parts(src: &str, comments: bool, literals: bool) -> Vec<u8> {
                 end
             }
             c if c.is_ascii_alphabetic() || c == b'_' => after_ident(b, &mut out, i, literals),
+            c if (c >= 0x80 || c == 0x0b)
+                && let Some(c) = utf8_from(b, i).chars().next().filter(|&c| source_whitespace(c)) =>
+            {
+                let end = i + c.len_utf8();
+                blank(&mut out, i, end);
+                end
+            }
             _ => i + 1,
         };
         i = next.max(i + 1);
@@ -1793,10 +1827,38 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && b[i].is_ascii_whitespace() {
-        i += 1;
+    while let Some(&c) = b.get(i) {
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if (c >= 0x80 || c == 0x0b)
+            && let Some(c) = utf8_from(b, i).chars().next().filter(|&c| source_whitespace(c))
+        {
+            i += c.len_utf8();
+        } else {
+            break;
+        }
     }
     i
+}
+
+/// Rust's Pattern_White_Space token separators, including directional marks.
+/// <https://doc.rust-lang.org/reference/whitespace.html>
+fn source_whitespace(c: char) -> bool {
+    matches!(c, '\u{0009}'..='\u{000d}' | ' ' | '\u{0085}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Whether a source character belongs to a name, including non-ASCII combining marks.
+fn ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !source_whitespace(c))
+}
+
+/// The source character immediately before a byte offset, without decoding the whole prefix.
+fn char_before(b: &[u8], at: usize) -> Option<char> {
+    let mut start = at.checked_sub(1)?;
+    while start > 0 && b[start] & 0xc0 == 0x80 {
+        start -= 1;
+    }
+    std::str::from_utf8(&b[start..at]).ok()?.chars().next()
 }
 
 /// The text of `b` from `at`, at most 1 KiB of it, up to the first byte that does not decode as
@@ -1815,7 +1877,7 @@ fn name_at(b: &[u8], at: usize) -> (usize, usize) {
     let mut start = at;
     loop {
         let s = utf8_from(b, start);
-        let blank = s.len() - s.trim_start().len();
+        let blank = s.len() - s.trim_start_matches(source_whitespace).len();
         if blank == 0 {
             break;
         }
@@ -1824,7 +1886,7 @@ fn name_at(b: &[u8], at: usize) -> (usize, usize) {
     let mut end = start;
     loop {
         let s = utf8_from(b, end);
-        let len = s.find(|c: char| !(c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace()))).unwrap_or(s.len());
+        let len = s.find(|c: char| !ident_char(c)).unwrap_or(s.len());
         end += len;
         if len == 0 || len < s.len() {
             break;
@@ -1838,8 +1900,8 @@ fn words(b: &[u8], word: &[u8], from: usize, to: usize) -> Vec<usize> {
     let mut out = vec![];
     let mut i = from;
     while let Some(at) = find(&b[..to.min(b.len())], word, i) {
-        let before = at.checked_sub(1).and_then(|j| b.get(j)).copied().is_some_and(is_ident);
-        let after = b.get(at + word.len()).copied().is_some_and(is_ident);
+        let before = char_before(b, at).is_some_and(ident_char);
+        let after = utf8_from(b, at + word.len()).chars().next().is_some_and(ident_char);
         if !before && !after {
             out.push(at);
         }
@@ -1920,23 +1982,23 @@ fn norm(b: &[u8]) -> String {
     String::from_utf8_lossy(&b.iter().copied().filter(|c| !c.is_ascii_whitespace()).collect::<Vec<u8>>()).into_owned()
 }
 
-/// [`norm`], except that whitespace between two identifier characters becomes one space, so
-/// `k as usize` stays three words and `kasusize` stays one. Removing the spaces gives [`norm`].
+/// Normalize whitespace, including Unicode whitespace, keeping a space between identifier
+/// characters so `k as usize` stays three words and `kasusize` stays one.
 fn norm_words(b: &[u8]) -> String {
-    let mut out = vec![];
+    let mut out = String::new();
     let mut gap = false;
-    for &c in b {
-        if c.is_ascii_whitespace() {
+    for c in String::from_utf8_lossy(b).chars() {
+        if source_whitespace(c) {
             gap = true;
             continue;
         }
-        if gap && is_ident(c) && out.last().copied().is_some_and(is_ident) {
-            out.push(b' ');
+        if gap && ident_char(c) && out.chars().next_back().is_some_and(ident_char) {
+            out.push(' ');
         }
         gap = false;
         out.push(c);
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// [`norm`], with each cast to a primitive type (`Kind::A as u8`) written as an element of an array
@@ -2062,9 +2124,7 @@ fn fn_after(m: &[u8], attr: usize, from: usize) -> Option<TestFn> {
     if m[from..fn_at].iter().any(|&c| c == b'{' || c == b';') {
         return None;
     }
-    let name_start = skip_ws(m, fn_at + 2);
-    // Identifiers may hold non-ASCII letters (`échec`); their UTF-8 bytes are all 0x80 or above.
-    let name_end = name_start + m[name_start..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
+    let (name_start, name_end) = name_at(m, fn_at + 2);
     if name_end == name_start {
         return None;
     }
@@ -2519,6 +2579,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(sleep_hits(&file));
     hits.extend(wall_clock_hits(&file));
     hits.extend(reads_source_hits(&file));
+    hits.extend(os_paths::hits(&file, ctx.module_cfgs.get(path).map_or(&[], Vec::as_slice)));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -2725,7 +2786,12 @@ fn bound_at(body: &[u8], name: &[u8], pos: usize) -> bool {
 
 /// The last `let` that binds `name` and is in scope at `pos`.
 fn let_binding(body: &[u8], name: &[u8], pos: usize) -> Option<usize> {
-    words(body, b"let", 0, pos).into_iter().rev().find(|&at| {
+    let_binding_for(body, name, pos, &|_| true)
+}
+
+/// The last active `let` that binds `name` in this build.
+fn let_binding_for(body: &[u8], name: &[u8], pos: usize, active: &dyn Fn(usize) -> bool) -> Option<usize> {
+    words(body, b"let", 0, pos).into_iter().rev().filter(|&at| active(at)).find(|&at| {
         let start = at + 3;
         let end = let_pattern_end(body, start);
         if !pattern_binds(body, name, start, end) {
@@ -3301,24 +3367,24 @@ const LOOKUPS: &[&str] = &[
     "find_map",
 ];
 
-/// The lowercase names a `for` or `let` pattern binds. A field label (`Row { c: other }`) binds
-/// the name after it.
+/// Likely binding names in a `for` or `let` pattern, skipping ASCII constants and constructors.
+/// A field label (`Row { c: other }`) binds the name after it.
 fn pattern_names(pattern: &str) -> impl Iterator<Item = String> + '_ {
     let b = pattern.as_bytes();
     pattern
-        .match_indices(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        .filter(move |&(at, _)| at == 0 || !is_ident(b[at - 1]))
-        .map(move |(at, _)| (at, at + b[at..].iter().take_while(|&&c| is_ident(c)).count()))
+        .match_indices(ident_char)
+        .filter(move |&(at, _)| at == 0 || !pattern[..at].chars().next_back().is_some_and(ident_char))
+        .map(move |(at, _)| name_at(b, at))
         .filter(move |&(at, end)| {
             // Inside braces, `name:` labels a field; outside them it starts a type (`let x: u32`).
             let in_braces = b[..at].iter().filter(|&&c| c == b'{').count() > b[..at].iter().filter(|&&c| c == b'}').count();
-            let next = end + b[end..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+            let next = skip_ws(b, end);
             // A path segment (`entry::Row { .. }`, `Kind::empty`) names a module or an item.
             let path = b[next..].starts_with(b"::") || pattern[..at].trim_end().ends_with("::");
             !path && (!in_braces || b.get(next) != Some(&b':') || b.get(next + 1) == Some(&b':'))
         })
         .map(move |(at, end)| &pattern[at..end])
-        .filter(|w| !matches!(*w, "" | "_" | "mut" | "ref") && w.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))
+        .filter(|w| !matches!(*w, "" | "_" | "mut" | "ref") && w.starts_with(|c: char| c.is_lowercase() || c == '_' || !c.is_ascii()))
         .map(str::to_owned)
 }
 
@@ -4498,7 +4564,7 @@ fn closure_mentions(b: &[u8], name: &str, bound: usize, after: usize, to: usize)
         .into_iter()
         .filter(|&at| {
             callback_assignment(b, skip_ws(b, at + name.len()), to).is_none_or(|(target, _, _)| target != at)
-                && !replacements.iter().any(|&(write, end)| end < at && assignment_reaches(b, write, at))
+                && !replacements.iter().any(|&(write, end)| end < at && assignment_reaches(b, write, at, &[]))
         })
         .collect()
 }
@@ -8005,6 +8071,7 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
         }
     }
     let m = masked.as_ref();
+    let statement_cfgs = cfg_spans_of(m, file.src, true);
     let modules = ModuleIndex::new(m);
     let active = |at| !disabled.iter().any(|&(from, to)| from <= at && at <= to);
     let time_modules = time_module_imports(m, &modules, &file.cfgs, &active);
@@ -8045,9 +8112,40 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
             let operands = operands.as_ref();
             let checked: Vec<_> = checked_args.iter().map(|&(f, t)| block_tail(operands, f, t)).collect();
             let body = bodies.iter().filter(|&&(open, close)| open < a.at && a.at < close).max_by_key(|&&(open, _)| open);
-            let bindings = body.map_or_else(Vec::new, |&(open, close)| value_bindings(operands, open, close, last_to));
-            let visible =
-                |name: &str, decl, at| body.is_some_and(|&(open, close)| shadow_binding(&m[open..=close], name, at - open) == Some(decl - open));
+            // Unknown local cfg gates cannot safely overwrite a clock reading. Ordinary
+            // attributes and cfg predicates known to hold in tests keep their bindings.
+            let binding_active = |at| {
+                !statement_cfgs.iter().any(|cfg| {
+                    body.is_some_and(|&(open, _)| open < cfg.at)
+                        && cfg.span.0 <= at
+                        && at <= cfg.span.1
+                        && cfg_expr_value(&cfg.pred, &|atom| (atom == "test").then_some(true)) != Some(true)
+                })
+            };
+            // Possible assignments may add clock provenance, but only definite writes may
+            // clear it. Keep declaration visibility definite so optional shadows cannot hide
+            // an enclosing reading.
+            let possible_write = |at| {
+                binding_active(at)
+                    || (!operands[at..].strip_prefix(b"let").is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_whitespace))
+                        && !statement_cfgs.iter().any(|cfg| {
+                            body.is_some_and(|&(open, _)| open < cfg.at)
+                                && cfg.span.0 <= at
+                                && at <= cfg.span.1
+                                && cfg_expr_value(&cfg.pred, &|atom| (atom == "test").then_some(true)) == Some(false)
+                        }))
+            };
+            let bindings = body.map_or_else(Vec::new, |&(open, close)| {
+                value_bindings_for(operands, open, close, last_to, &BindingFlow { active: &possible_write, known: &[] })
+            });
+            let definite_bindings: Vec<_> = bindings.iter().filter(|((at, ..), _, _)| binding_active(*at)).cloned().collect();
+            let visible = |name: &str, decl, at| {
+                body.is_some_and(|&(open, close)| {
+                    let body = &m[open..=close];
+                    let_binding_for(body, name.as_bytes(), at - open, &|at| binding_active(at + open)).max(inner_binding(body, name, at - open))
+                        == Some(decl - open)
+                })
+            };
             let module = modules.at(a.at);
             let elapsed =
                 !tokio_clock_uses.contains(&module) && !time_modules.iter().any(|i| i.item == "Instant" && i.tokio && i.visible_in(a.at, module));
@@ -8062,7 +8160,9 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
                         .filter(|((at, _, _, end), decl, _)| *end < f || in_shared_loop(operands, *decl, (*at).min(f), (*at).max(f)))
                         .cloned()
                         .collect();
-                    let locals = bound_locals(operands, &available, f, &reads, &|name, decl, f, t| reads_local(operands, name, decl, f, t));
+                    let locals = bound_locals(operands, &available, f, &binding_active, &reads, &|name, decl, f, t| {
+                        reads_local(operands, name, decl, f, t)
+                    });
                     locals
                         .into_iter()
                         .filter(move |(name, decl, _)| reads_local(operands, name, *decl, f, t))
@@ -8084,11 +8184,11 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
                 modules: &modules,
                 import_spans: &import_spans,
             };
-            let waits = timeout_sources(operands, a, &checked, &bindings, &visible, clock);
+            let waits = timeout_sources(operands, a, &checked, &definite_bindings, &visible, clock);
             let attr = attr.filter(|_| {
                 waits.is_some()
                     && !paused
-                    && timeout_sources(operands, a, &checked, &bindings, &visible, WaitClock { paused: true, ..clock }).is_none()
+                    && timeout_sources(operands, a, &checked, &definite_bindings, &visible, WaitClock { paused: true, ..clock }).is_none()
             });
             if let Some(waits) = waits {
                 lets.extend(waits);
@@ -8105,6 +8205,11 @@ fn wall_clock_hits(file: &File) -> Vec<Hit> {
                 hit.gates.extend(file.lines.of(from)..=file.lines.of(to));
                 if let Some(&(open, _)) = body {
                     hit.gates.extend(clock_execution_gates(operands, &file.cfgs, open, a.at, from).into_iter().map(|at| file.lines.of(at)));
+                }
+                for cfg in &statement_cfgs {
+                    if cfg.span.0 <= from && from <= cfg.span.1 {
+                        hit.gates.extend(file.lines.of(cfg.at)..=file.lines.of(cfg.end));
+                    }
                 }
             }
             if let Some((from, to)) = attr {
@@ -8456,6 +8561,7 @@ fn bound_locals(
     m: &[u8],
     bindings: &[ValueBinding],
     to: usize,
+    definite: &dyn Fn(usize) -> bool,
     reads: &dyn Fn(usize, usize) -> Vec<(usize, usize)>,
     reads_local: &dyn Fn(&str, usize, usize, usize) -> bool,
 ) -> Vec<Bound> {
@@ -8479,7 +8585,7 @@ fn bound_locals(
                     let ((write_at, _, _, _), source, _) = write;
                     *write_at >= from && in_shared_loop(m, *source, from, *write_at)
                 })) {
-                    if reads_local(local, *source, from, until) && !clock_source_cleared(m, bindings, (write, local), from, reads, reads_local) {
+                    if reads_local(local, *source, from, until) && !clock_source_cleared(m, bindings, (write, local), from, definite, reads, reads_local) {
                         for budget in clock_copy_budgets(m, write, from, turns) {
                             sources.push((spans.clone(), budget));
                         }
@@ -8501,7 +8607,7 @@ fn bound_locals(
                     }
                 }
             }
-            if !conditional {
+            if !conditional && definite(*at) {
                 out.retain(|((local, source, spans), _, _)| {
                     source != decl
                         || !names.iter().any(|(name, _)| name == local)
@@ -8527,7 +8633,7 @@ fn bound_locals(
     }
     let mut merged: Vec<Bound> = vec![];
     for ((name, decl, spans), write, turns) in out {
-        if clock_copy_budgets(m, write, to, &turns).is_empty() || clock_source_cleared(m, bindings, (write, &name), to, reads, reads_local) {
+        if clock_copy_budgets(m, write, to, &turns).is_empty() || clock_source_cleared(m, bindings, (write, &name), to, definite, reads, reads_local) {
             continue;
         }
         if let Some((_, _, existing)) = merged.iter_mut().find(|(local, source, _)| local == &name && source == &decl) {
@@ -8573,21 +8679,23 @@ fn clock_source_cleared(
     bindings: &[ValueBinding],
     (source, name): (&ValueBinding, &str),
     to: usize,
+    definite: &dyn Fn(usize) -> bool,
     reads: &dyn Fn(usize, usize) -> Vec<(usize, usize)>,
     reads_local: &dyn Fn(&str, usize, usize, usize) -> bool,
 ) -> bool {
     let ((at, _, _, end), decl, _) = source;
     let loops = shared_loop_bodies(m, *decl, (*at).min(to), (*at).max(to));
     bindings.iter().any(|((write, targets, value, until), target_decl, _)| {
-        *decl == *target_decl
+        definite(*write)
+            && *decl == *target_decl
             && targets.iter().any(|(target, _)| target == name)
-            && (*end < *write && *until < to && assignment_reaches(m, *write, to)
+            && (*end < *write && *until < to && assignment_reaches(m, *write, to, &[])
                 || loops.iter().any(|&(open, close)| {
                     let crosses_iteration = *end >= to || in_sibling_arm(m, open, *at, to, false) || in_opposite_if_branch(m, open, *at, to, true);
                     crosses_iteration
                         && open < *write
                         && *write < close
-                        && (*until < to && assignment_reaches(m, *write, to) || *end < *write && assignment_reaches(m, *write, close))
+                        && (*until < to && assignment_reaches(m, *write, to, &[]) || *end < *write && assignment_reaches(m, *write, close, &[]))
                 }))
             && reads(*value, *until).is_empty()
             && !bindings
@@ -8674,31 +8782,39 @@ fn tuple_elements(m: &[u8], mut from: usize, mut to: usize) -> Vec<(usize, usize
     }
 }
 
+/// Binding analysis with build-specific declaration visibility and known unconditional blocks.
+struct BindingFlow<'a> {
+    active: &'a dyn Fn(usize) -> bool,
+    known: &'a [usize],
+}
+
 /// The function returns declarations and assignments that can precede `to`, including later
 /// source positions on a repeating path, in source completion order. A declaration without an
 /// initializer has an empty value span. An assignment ends at its `;` or at the end of its block,
 /// and an assignment that is a match arm's body without braces ends at the arm's `,`. An assignment
 /// to a move closure's copy of a local, or in a closure that is never called, is left out when the
 /// assertion is outside that closure.
-fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBinding> {
+fn value_bindings_for(m: &[u8], open: usize, close: usize, to: usize, flow: &BindingFlow<'_>) -> Vec<ValueBinding> {
     let body = &m[open..=close];
     // Only an enclosing loop can bring a later source position back to this assertion.
     let scan_to = shared_loop_bodies(m, open, to, to).into_iter().map(|(_, close)| close).max().unwrap_or(to);
-    let declarations = value_declarations(m, open, scan_to);
+    let declarations = value_declarations(m, open, scan_to).into_iter().filter(|((at, ..), _)| (flow.active)(*at)).collect::<Vec<_>>();
     let mut out = vec![];
     for eq in (open..scan_to).filter(|&i| m[i] == b'=' && m.get(i + 1) != Some(&b'=') && !b"=!<>+-*/%&|^".contains(&m[i - 1])) {
         let lhs = m[..eq].trim_ascii_end();
-        let n = lhs.iter().rev().take_while(|&&c| is_ident(c)).count();
+        let n = lhs.iter().rev().take_while(|&&c| is_ident(c) || c >= 0x80).count();
         let at = lhs.len() - n;
         let arm = m[..at].trim_ascii_end().ends_with(b"=>");
-        if n == 0 || lhs[at].is_ascii_digit() || !(arm || at_statement_start(m, at)) {
+        if n == 0 || lhs[at].is_ascii_digit() || !(arm || at_statement_start(m, at)) || !(flow.active)(at) {
             continue;
         }
         let end = if arm { arm_end(m, eq) } else { statement_end(m, eq) }.min(block_close(m, at));
         let name = String::from_utf8_lossy(&lhs[at..]);
         let target = declarations.iter().rev().find(|((_, names, _, end), close)| *end < at && at < *close && names.iter().any(|(n, _)| n == &*name));
         if let Some(((decl, ..), scope_end)) = target
-            && shadow_binding(body, &name, at - open).is_none_or(|inner| inner + open <= *decl)
+            && let_binding_for(body, name.as_bytes(), at - open, &|at| (flow.active)(at + open))
+                .max(inner_binding(body, &name, at - open))
+                .is_none_or(|inner| inner + open <= *decl)
         {
             let carried = in_shared_loop(m, *decl, at.min(to), at.max(to));
             if end >= to && !carried {
@@ -8712,7 +8828,7 @@ fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBi
             {
                 continue;
             }
-            let conditional = end >= to || !assignment_reaches(m, at, to.min(*scope_end));
+            let conditional = end >= to || !assignment_reaches(m, at, to.min(*scope_end), flow.known);
             // A move closure writes its own copy, and a closure that is never called writes nothing.
             if conditional
                 && (move_closure_copy_end(m, *decl, close, at, &name).is_some_and(|until| until < to)
@@ -8809,7 +8925,7 @@ fn block_arm_end(b: &[u8], mut first: usize) -> Option<usize> {
 }
 
 /// The conditional body for an `if` or `while`, skipping blocks in its condition.
-fn conditional_body(b: &[u8], keyword: usize, len: usize) -> Option<(usize, usize)> {
+fn clock_conditional_body(b: &[u8], keyword: usize, len: usize) -> Option<(usize, usize)> {
     let after = skip_ws(b, keyword + len);
     if b[after..].starts_with(b"let") && !b.get(after + 3).copied().is_some_and(is_ident) {
         let_body(b, after + 3).map(|(_, open, close)| (open, close))
@@ -8835,7 +8951,7 @@ fn shared_loops(b: &[u8], from: usize, branch: usize, to: usize) -> Vec<(usize, 
         .flat_map(|word| {
             words(b, word, from, branch).into_iter().filter(|&kw| !b[..kw].ends_with(b"r#")).filter_map(move |kw| {
                 let body = match word {
-                    b"while" => conditional_body(b, kw, word.len()),
+                    b"while" => clock_conditional_body(b, kw, word.len()),
                     b"for" => words(b, b"in", kw + word.len(), branch).first().and_then(|inside| loop_body(b, inside + 2)),
                     _ => block_after(b, kw + word.len()),
                 };
@@ -8852,7 +8968,7 @@ fn shared_loops(b: &[u8], from: usize, branch: usize, to: usize) -> Vec<(usize, 
 /// Opposite branches exclude same-iteration writes; possible-execution checks may follow a loop.
 fn in_opposite_if_branch(b: &[u8], from: usize, at: usize, to: usize, may_repeat: bool) -> bool {
     words(b, b"if", from, at).into_iter().filter(|&kw| !b[..kw].ends_with(b"r#")).any(|kw| {
-        let Some((open, close)) = conditional_body(b, kw, 2) else { return false };
+        let Some((open, close)) = clock_conditional_body(b, kw, 2) else { return false };
         let next = skip_ws(b, close + 1);
         if !(open < at && at < close && b[next..].starts_with(b"else") && !b.get(next + 4).copied().is_some_and(is_ident)) {
             return false;
@@ -8867,7 +8983,7 @@ fn execution_guard_gates(b: &[u8], from: usize, at: usize) -> Vec<usize> {
     let mut gates = vec![];
     for (word, len) in [(b"if".as_slice(), 2), (b"while".as_slice(), 5)] {
         for kw in words(b, word, from, at).into_iter().filter(|&kw| !b[..kw].ends_with(b"r#")) {
-            if let Some((open, close)) = conditional_body(b, kw, len)
+            if let Some((open, close)) = clock_conditional_body(b, kw, len)
                 && open < at
                 && at < close
             {
@@ -8929,7 +9045,16 @@ fn clock_execution_gates(b: &[u8], cfgs: &[CfgSpan], from: usize, to: usize, sta
 
 /// Whether a statement starts at this offset.
 fn at_statement_start(m: &[u8], at: usize) -> bool {
-    m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}'))
+    let mut head = m[..at].trim_ascii_end();
+    while head.last() == Some(&b']') {
+        let Some(open) = head.iter().enumerate().rev().find_map(|(i, &c)| (c == b'[' && matching(head, i) == Some(head.len() - 1)).then_some(i))
+        else {
+            return false;
+        };
+        let Some(before) = head[..open].trim_ascii_end().strip_suffix(b"#") else { return false };
+        head = before.trim_ascii_end();
+    }
+    head.last().is_some_and(|c| matches!(c, b'{' | b';' | b'}'))
 }
 
 /// Declarations and the ends of the blocks that contain them.
@@ -8956,7 +9081,7 @@ fn value_declarations(m: &[u8], open: usize, to: usize) -> Vec<(ValueStatement, 
                 p.strip_prefix(b"mut").filter(|r| r.first().is_some_and(u8::is_ascii_whitespace)).map_or(p, <[u8]>::trim_ascii)
             })
             .enumerate()
-            .filter(|(_, p)| !p.is_empty() && *p != b"_" && p.iter().all(|&c| is_ident(c)))
+            .filter(|(_, p)| !p.is_empty() && *p != b"_" && p.iter().all(|&c| is_ident(c) || c >= 0x80))
             .map(|(index, p)| (String::from_utf8_lossy(p).into_owned(), tuple.map(|_| TupleBinding { index, arity, rest })))
             .collect();
         if !names.is_empty() {
@@ -8977,7 +9102,7 @@ fn shadow_binding(body: &[u8], name: &str, at: usize) -> Option<usize> {
 }
 
 /// Whether the assignment reaches `to` in the same block or through plain blocks.
-fn assignment_reaches(m: &[u8], mut at: usize, to: usize) -> bool {
+fn assignment_reaches(m: &[u8], mut at: usize, to: usize, known: &[usize]) -> bool {
     if in_sibling_arm(m, 0, at, to, false) {
         return false;
     }
@@ -8985,7 +9110,19 @@ fn assignment_reaches(m: &[u8], mut at: usize, to: usize) -> bool {
         if matching(m, open).is_some_and(|close| to <= close) {
             return true;
         }
-        if m[open] != b'{' || !m[..open].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';')) {
+        if known.contains(&open) {
+            // The branch runs only when its enclosing expression-bodied closure runs.
+            // Do not carry a captured assignment past that closure's expression boundary.
+            let from = enclosing_open(m, open).map_or(0, |parent| parent + 1);
+            let crosses_closure = (from..open).filter(|&pipe| m[pipe] == b'|').any(|pipe| {
+                closure_params_end(m, pipe, open).filter(|&end| closure_params_head(m[from..=end].trim_ascii())).is_some_and(|end| {
+                    closure_body_start(m, end, m.len()) <= at && closure_body_end(m, pipe, m.len()).is_some_and(|close| at <= close && close < to)
+                })
+            });
+            if crosses_closure {
+                return false;
+            }
+        } else if m[open] != b'{' || !m[..open].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';')) {
             return false;
         }
         at = open;
@@ -10881,6 +11018,7 @@ fn echoes(v: &View) -> Option<Hit> {
 }
 
 /// A target CI builds and runs the tests on.
+#[derive(Clone, Copy)]
 struct Target {
     os: &'static str,
     family: &'static str,
@@ -10983,7 +11121,12 @@ fn attr_commas(s: &str) -> Vec<usize> {
 /// Whether a (whitespace-free) `cfg` predicate holds on `t`: `None` when it depends on something
 /// else (a feature, `debug_assertions`, an unknown key).
 fn cfg_value(p: &str, t: &Target) -> Option<bool> {
-    cfg_expr_value(p, &|atom| target_cfg_value(atom, t))
+    cfg_value_in_build(p, t, true)
+}
+
+/// [`cfg_value`] in a test build, or in the app's when `test` is false.
+fn cfg_value_in_build(p: &str, t: &Target, test: bool) -> Option<bool> {
+    cfg_expr_value(p, &|atom| if atom == "test" { Some(test) } else { target_cfg_value(atom, t) })
 }
 
 /// Evaluate boolean combinations without guessing the values of unknown atoms.
@@ -11219,6 +11362,11 @@ fn cfg_match_arm_end(m: &[u8], from: usize) -> Option<usize> {
 /// Every `cfg` attribute in `src` ([`cfg_attrs`]) with the item it covers, read once per file and
 /// queried for each test or declaration with [`cfgs_at`].
 fn cfg_spans(m: &[u8], src: &[u8]) -> Vec<CfgSpan> {
+    cfg_spans_of(m, src, false)
+}
+
+/// [`cfg_spans`], and with `statements` the attributes through each complete statement.
+fn cfg_spans_of(m: &[u8], src: &[u8], statements: bool) -> Vec<CfgSpan> {
     let mut out = vec![];
     for CfgAttr { pred, at, end, inner } in cfg_attrs(m, src, 0, m.len()) {
         let span = if inner {
@@ -11247,6 +11395,10 @@ fn cfg_spans(m: &[u8], src: &[u8]) -> Vec<CfgSpan> {
             }
             if let Some(close) = cfg_match_arm_end(m, skip_ws(m, after)) {
                 out.push(CfgSpan { pred, at, end, span: (start, close) });
+                continue;
+            }
+            if statements && let Some(stop) = cfg_statement_end(m, after) {
+                out.push(CfgSpan { pred, at, end, span: (start, stop) });
                 continue;
             }
             // A fallback statement scan must never consume its enclosing item's closing delimiter.
@@ -11282,6 +11434,109 @@ fn cfg_spans(m: &[u8], src: &[u8]) -> Vec<CfgSpan> {
         out.push(CfgSpan { pred, at, end, span });
     }
     out
+}
+
+/// The last byte of a semicolon-terminated statement or a semicolon-free conditional.
+fn cfg_statement_end(m: &[u8], from: usize) -> Option<usize> {
+    let mut at = skip_ws(m, from);
+    let starts_with = |at: usize, word: &[u8]| m[at..].strip_prefix(word).is_some_and(|rest| rest.first().is_none_or(|&c| !is_ident(c) && c < 0x80));
+    if starts_with(at, b"if") {
+        let mut end = matching(m, conditional_body(m, at + 2)?)?;
+        loop {
+            let next = skip_ws(m, end + 1);
+            if !starts_with(next, b"else") {
+                return Some(end);
+            }
+            let branch = skip_ws(m, next + 4);
+            let body = if starts_with(branch, b"if") { conditional_body(m, branch + 2)? } else { branch };
+            end = matching(m, body)?;
+        }
+    }
+    let binding = starts_with(at, b"let");
+    let conditional = starts_with(at, b"if");
+    while let Some(&c) = m.get(at) {
+        at = match c {
+            b';' => return Some(at),
+            b')' | b']' | b'}' => return None,
+            b'(' | b'[' => matching(m, at)? + 1,
+            b'{' => {
+                let close = matching(m, at)?;
+                let next = skip_ws(m, close + 1);
+                if !binding && !matches!(m.get(next), Some(b';' | b'.' | b'?')) && !starts_with(next, b"else") {
+                    return conditional.then_some(close);
+                }
+                next
+            }
+            _ => at + 1,
+        };
+    }
+    None
+}
+
+/// Locate the branch body, skipping balanced condition expressions.
+fn conditional_body(m: &[u8], mut at: usize) -> Option<usize> {
+    let mut operand = true;
+    let mut pattern = false;
+    at = skip_ws(m, at);
+    while let Some(&c) = m.get(at) {
+        match c {
+            b'(' | b'[' => {
+                at = matching(m, at)? + 1;
+                operand = false;
+            }
+            b'{' => {
+                // A block can supply an operand, including a let-pattern group. Once the
+                // condition has its value, this brace opens the body, regardless of what
+                // statement follows it.
+                if !operand && !pattern {
+                    return Some(at);
+                }
+                at = matching(m, at)? + 1;
+                operand = false;
+            }
+            b';' | b'}' => return None,
+            b'"' | b'\'' => {
+                // Literal contents are masked, but their quotes still complete an operand.
+                operand = false;
+                at += 1;
+            }
+            b'=' => {
+                pattern = false;
+                operand = true;
+                at += 1;
+            }
+            b'!' | b'&' | b'|' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' => {
+                operand = true;
+                at += 1;
+            }
+            c if is_ident(c) || c >= 0x80 => {
+                // Raw identifiers can spell keywords, but always supply an ordinary operand.
+                let raw = m[at..].starts_with(b"r#");
+                if raw {
+                    at += 2;
+                }
+                let start = at;
+                while m.get(at).is_some_and(|&c| is_ident(c) || c >= 0x80) {
+                    at += 1;
+                }
+                let word = &m[start..at];
+                if raw {
+                    operand = false;
+                    continue;
+                }
+                if word == b"match" {
+                    let arms = conditional_body(m, at)?;
+                    at = matching(m, arms)? + 1;
+                    operand = false;
+                    continue;
+                }
+                pattern |= word == b"let";
+                operand = matches!(word, b"let" | b"unsafe" | b"async" | b"move" | b"const");
+            }
+            _ => at += 1,
+        }
+    }
+    None
 }
 
 /// Whether the files directly in `dir` are crate target roots: `tests`, `benches` or `examples`
@@ -13424,6 +13679,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn review_inactive_clock_assignment_cannot_clear_a_reading() {
+        let src = |assignment: &str| {
+            format!("#[test] fn t() {{ let start = Instant::now(); let mut took = start.elapsed(); {assignment} assert!(took < LIMIT); }}")
+        };
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &src("#[cfg(any())] took = Duration::ZERO;")), [1]);
+        assert!(wall_clock_lines("crates/x/src/tests.rs", &src("took = Duration::ZERO;")).is_empty());
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &src("took = start.elapsed();")), [1]);
+    }
+
+    #[test]
+    fn review_unknown_cfg_clock_writes_remain_possible() {
+        for attr in ["#[cfg(unix)]", "#[cfg(feature = \"optional\")]", "#[cfg_attr(feature = \"optional\", cfg(unix))]"] {
+            let src = format!("#[test] fn t() {{ let mut took = Duration::ZERO; {attr} took = start.elapsed(); assert!(took < LIMIT); }}");
+            assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &src), [1], "{src}");
+            let src = format!("#[test] fn t() {{ let mut took = start.elapsed(); {attr} took = Duration::ZERO; assert!(took < LIMIT); }}");
+            assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &src), [1], "{src}");
+        }
+        for assignment in ["#[cfg(any())] took = start.elapsed();", "#[cfg(not(test))] took = start.elapsed();", "took = Duration::ZERO;"] {
+            let src = format!("#[test] fn t() {{ let mut took = Duration::ZERO; {assignment} assert!(took < LIMIT); }}");
+            assert!(wall_clock_lines("crates/x/src/tests.rs", &src).is_empty(), "{src}");
+        }
+        let src = "#[test] fn t() { let mut took = Duration::ZERO; #[cfg(unix)] took = start.elapsed(); let saved = took; took = Duration::ZERO; assert!(saved < LIMIT); }";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [1]);
+        let src =
+            "#[test] fn t() { let mut took = Duration::ZERO; #[cfg(unix)] took = start.elapsed(); took = Duration::ZERO; assert!(took < LIMIT); }";
+        assert!(wall_clock_lines("crates/x/src/tests.rs", src).is_empty());
+    }
+
+    #[test]
+    fn review_clock_bindings_keep_non_cfg_and_active_attributes() {
+        for attr in ["#[allow(unused)]", "#[cfg(all())]", "#[cfg(test)] #[allow(unused)]", "#[cfg_attr(any(), cfg(any()))]"] {
+            for statements in [
+                format!("{attr} let took = start.elapsed();"),
+                format!("let mut took = Duration::ZERO; {attr} took = start.elapsed();"),
+                format!("{attr} let (took, _) = (start.elapsed(), 0);"),
+            ] {
+                let src = format!("#[test] fn t() {{ {statements} assert!(took < LIMIT); }}");
+                assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &src), [1], "{src}");
+            }
+            let src = format!("#[test] fn t() {{ let mut took = start.elapsed(); {attr} took = Duration::ZERO; assert!(took < LIMIT); }}");
+            assert!(wall_clock_lines("crates/x/src/tests.rs", &src).is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn review_clock_binding_cfg_attributes_contribute_changed_lines() {
+        let src = "#[test] fn t() {\n#[cfg(all())]\nlet took = start.elapsed();\nassert!(took < LIMIT);\n}";
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", src, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+        assert_eq!(hits.len(), 1);
+        assert!(touches(&hits[0], Some(&BTreeSet::from([2]))));
+    }
+
+    #[test]
+    fn review_clock_cfg_bindings_cannot_hide_live_provenance() {
+        for attr in ["#[cfg(any())]", "#[cfg(not(test))]", "#[cfg(feature = \"optional\")]", "#[cfg_attr(all(), cfg(any()))]"] {
+            for statement in [format!("{attr} took = Duration::ZERO;"), format!("{attr} let took = Duration::ZERO;")] {
+                let src = format!("#[test] fn t() {{ let mut took = start.elapsed(); {statement} assert!(took < LIMIT); }}");
+                assert_eq!(wall_clock_lines("crates/x/src/tests.rs", &src), [1], "{src}");
+            }
+            let src = format!("#[test] fn t() {{ {attr} let took = start.elapsed(); assert!(took < LIMIT); }}");
+            assert!(wall_clock_lines("crates/x/src/tests.rs", &src).is_empty(), "{src}");
+        }
+        // An attribute inside a call does not make its assignment a statement.
+        let src = "#[test] fn t() { let mut took = start.elapsed(); run(#[allow(unused)] took = Duration::ZERO); assert!(took < LIMIT); }";
+        assert_eq!(wall_clock_lines("crates/x/src/tests.rs", src), [1]);
+    }
+
     fn wall_clock_lines(path: &str, src: &str) -> Vec<usize> {
         lint_file(path, src, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).map(|h| h.line).collect()
     }
@@ -13824,10 +14147,10 @@ mod tests {
         let m = src.as_bytes();
         let open = src.find('{').unwrap();
         let to = src.find("assert!").unwrap();
-        let bindings = value_bindings(m, open, src.rfind('}').unwrap(), to);
+        let bindings = value_bindings_for(m, open, src.rfind('}').unwrap(), to, &BindingFlow { active: &|_| true, known: &[] });
         let reads = |from, until| if words(m, b"start", from, until).is_empty() { vec![] } else { vec![(from, until)] };
         let reads_local = |local: &str, _, from, until| !words(m, local.as_bytes(), from, until).is_empty();
-        let bound = bound_locals(m, &bindings, m.len(), &reads, &reads_local);
+        let bound = bound_locals(m, &bindings, m.len(), &|_| true, &reads, &reads_local);
         let total: usize = bound.iter().map(|(_, _, spans)| spans.len()).sum();
         let unique: HashSet<_> = bound.iter().flat_map(|(_, _, spans)| spans.iter().copied()).collect();
         println!("{} stored spans, {} distinct spans", total, unique.len());
@@ -13836,7 +14159,7 @@ mod tests {
         let mut overwritten = bindings;
         let at = to;
         overwritten.push(((at, vec![("took".to_owned(), None)], at, at), decl, false));
-        let cleared = bound_locals(m, &overwritten, m.len(), &reads, &reads_local);
+        let cleared = bound_locals(m, &overwritten, m.len(), &|_| true, &reads, &reads_local);
         assert!(cleared.is_empty(), "An unconditional fixed overwrite must clear prior sources.");
     }
 

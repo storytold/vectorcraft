@@ -796,6 +796,49 @@ fn window_menu_panels_without_a_place_open_in_their_icon_group_or_float() {
     assert!(h.tab("openType").is_some());
 }
 
+/// The rect and the clip rect of the first text painted in the last frame that `matches`.
+fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Rect)> {
+    crate::tests_labels::painted_shapes(&h.shapes).into_iter().find_map(|(shape, transform, clip)| match shape {
+        egui::Shape::Text(t) if matches(t.galley.text()) => Some((transform * t.galley.rect.translate(t.pos.to_vec2()), clip)),
+        _ => None,
+    })
+}
+
+/// The Tabs, Character, Paragraph and Links flyouts are tall enough for their empty states. In German, whose messages
+/// wrap onto more lines than the English ones, at the default flyout width and at a narrow one, every line of the
+/// message shows inside the flyout, and the Links message ends above the Link Information section.
+#[test]
+fn an_empty_state_flyout_shows_its_whole_message() {
+    for width in [None, Some(259.0)] {
+        for (panel, needle) in [("tabs", "Tabstopps"), ("character", "Zeichenattribute"), ("paragraph", "Absatzattribute"), ("links", "Platzieren")] {
+            let mut h = Harness::new();
+            h.app.session.prefs.interface_language = "de".into();
+            let mut layout = h.layout();
+            for p in ["tabs", "links"] {
+                let _ = layout.apply(Action::close(p.into()));
+            }
+            let columns = end_dock_mut(&mut layout).expect("the end dock");
+            let column = columns.iter_mut().find(|c| c.iconic).expect("the icon column");
+            for p in ["tabs", "links"] {
+                column.groups.push(Group::new(vec![p.to_string()], 0));
+            }
+            for group in &mut column.groups {
+                group.flyout_width = width;
+            }
+            h.set_layout(layout);
+            h.frames(3);
+            h.app.ui.open_panel = Some(panel.to_string());
+            h.frames(8);
+            let (message, clip) = painted_text(&h, |text| text.contains(needle)).unwrap_or_else(|| panic!("{panel}: the message is painted"));
+            assert!(message.bottom() <= clip.bottom() + 0.5, "{panel} at {width:?}: the message {message:?} is cut off at {clip:?}");
+            if panel == "links" {
+                let (info, _) = painted_text(&h, |text| text == "Verknüpfungsinformationen").expect("the Link Information heading is painted");
+                assert!(message.bottom() <= info.top(), "links at {width:?}: the message {message:?} runs into the heading {info:?}");
+            }
+        }
+    }
+}
+
 /// The tab in front of the docked group that holds `panel`.
 fn front_of_group(layout: &Layout<String>, panel: &str) -> Option<String> {
     dock_columns(layout).into_iter().flat_map(|c| &c.groups).find(|g| g.panels.iter().any(|p| p == panel)).and_then(|g| g.active_panel()).cloned()
