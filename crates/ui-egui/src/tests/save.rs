@@ -971,6 +971,58 @@ fn a_comparison_waits_while_a_dialog_is_open_over_another_document() {
     assert!(written, "the save finishes once the dialog closes");
 }
 
+/// The opened document of [`opened_then_put_back`] (`same` as there) saved with File › Save while a new document is the
+/// current one and a panel shows in its icon column's flyout, and one whole app frame after the comparison answers.
+/// No pass runs between the save's start and the answer, since a pass would collect the answer. → the folder, the file,
+/// its bytes before the save, the saved document's uid, the app and its frame runner.
+fn saved_under_a_flyout(tag: &str, same: bool) -> (std::path::PathBuf, String, Vec<u8>, u64, VectorcraftApp, impl FnMut(&mut VectorcraftApp)) {
+    let (d, path, app) = opened_then_put_back(tag, same);
+    let before = std::fs::read(&path).unwrap();
+    let (mut app, mut frame) = crate::opening::tests::panel_in_flyout(app);
+    let uid = app.session.active().unwrap().uid;
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    frame(&mut app);
+    crate::opening::tests::assert_only_the_flyout(&app);
+    crate::chrome::show_document(&mut app, 0);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    crate::chrome::show_document(&mut app, 1);
+    io::save::wait_for_answers(&mut app);
+    frame(&mut app);
+    crate::background::wait_all(&mut app);
+    (d, path, before, uid, app, frame)
+}
+
+/// A comparison that answers while a panel shows in its icon column's flyout over another document does not wait for
+/// the flyout to close: the panel asks nothing, so the save goes on, writes the file and leaves the flyout open.
+#[test]
+fn a_comparison_goes_on_while_a_panel_shows_in_its_flyout_over_another_document() {
+    let (d, path, _, uid, mut app, mut frame) = saved_under_a_flyout("compare-under-flyout", true);
+    let saved = objects_in(&path);
+    let checking = io::save::checking(&app, uid);
+    let want = app.session.documents().iter().find(|st| st.uid == uid).map(|st| st.doc.node_count());
+    frame(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(saved, want, "the save writes the document while the flyout shows");
+    assert!(!checking, "the comparison is used");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+    crate::opening::tests::assert_only_the_flyout(&app);
+}
+
+/// A comparison that finds the file changed on disk while a panel shows in its icon column's flyout over another
+/// document asks whether to replace it, over the flyout, and writes nothing before the answer.
+#[test]
+fn a_changed_file_is_asked_about_while_a_panel_shows_in_its_flyout_over_another_document() {
+    let (d, path, before, uid, app, _) = saved_under_a_flyout("changed-under-flyout", false);
+    let asked = app.dialog_has_keys();
+    let checking = io::save::checking(&app, uid);
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(asked, "the changed-on-disk question is open");
+    assert!(!checking, "the comparison is used");
+    assert!(unwritten, "nothing is written before the answer");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+}
+
 /// A context whose first frames have run, so it asks for no more frames of its own.
 fn settled() -> egui::Context {
     let ctx = egui::Context::default();

@@ -158,6 +158,14 @@ impl Tool for TypeTool {
         if self.preedit.is_some() {
             return vec![];
         }
+        // Escape during a press that would make type cancels it: the release makes none, and type
+        // being edited stays in editing.
+        if key == ToolKey::Escape && self.press.is_some() {
+            (self.press, self.held, self.drag) = (None, None, None);
+            self.before_press = None;
+            self.snap.clear();
+            return vec![];
+        }
         let Some(t) = self.current(cx) else {
             self.editing = None;
             return vec![];

@@ -853,12 +853,92 @@ fn a_drop_shadow_with_color_draws_as_before() {
 }
 
 #[test]
+fn separations_preview_does_not_reuse_a_shadow_from_another_plate_during_interaction() {
+    let doc = doc_with(
+        Rect::new(20.0, 20.0, 45.0, 45.0),
+        Color::WHITE,
+        vec![("stylize.dropShadow", json!({"x": 35, "y": 0, "blur": 2, "opacity": 100, "mode": "normal", "color": "#00ffff"}))],
+    );
+    let options = |plate: &str, interacting| RenderOptions {
+        background: Some([255; 4]),
+        proof: Some(crate::proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() }),
+        interacting,
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new();
+    let cyan = renderer.render(&doc, 100, 100, Affine::IDENTITY, &options("Cyan", false));
+    let magenta = renderer.render(&doc, 100, 100, Affine::IDENTITY, &options("Magenta", true));
+    let fresh = Renderer::new().render(&doc, 100, 100, Affine::IDENTITY, &options("Magenta", true));
+    assert_ne!(cyan.pixel(65, 32), fresh.pixel(65, 32), "the two plates show different shadow coverage");
+    assert_eq!(magenta.pixels, fresh.pixels, "the new plate matches a fresh render while interacting");
+}
+
+#[test]
 fn shadow_of_offscreen_object_is_not_culled() {
     let d =
         doc_with(Rect::new(-60.0, 20.0, -5.0, 60.0), Color::WHITE, vec![("stylize.dropShadow", json!({"x": 30, "y": 0, "blur": 0, "opacity": 100}))]);
     let img = render(&d);
     let row: Vec<u32> = (0..10).map(|i| lum(img.pixel(i * 10, 40))).collect();
     assert!(lum(img.pixel(10, 40)) < 100, "{row:?}");
+}
+
+/// Item effects can move paint into the view even when the original path is far outside it.
+#[test]
+fn object_shadows_include_moved_fill_and_stroke_geometry() {
+    for stroke in [false, true] {
+        for movement in [0, 10_000, 20_000] {
+            let mut d = doc_with(
+                Rect::new(-10_000.0, 20.0, -100.0, 40.0),
+                Color::WHITE,
+                vec![("stylize.dropShadow", json!({"x": 0, "y": 10, "blur": 0, "opacity": 100}))],
+            );
+            let id = d.layers[0].children().unwrap()[0].id;
+            let n = d.node_mut(id).unwrap();
+            if stroke {
+                let effects = n.appearance.effects.clone();
+                n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 4.0).into();
+                n.appearance.effects = effects;
+            }
+            let item = &mut n.appearance.items[usize::from(stroke)];
+            item.effects_mut().push(Effect { id: "distort.transform".into(), params: json!({"moveH": movement}), visible: true });
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            for threads in [0, 2] {
+                let mut renderer = Renderer::new();
+                renderer.threads = threads;
+                let image = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+                if movement == 10_000 {
+                    assert!(lum(image.pixel(50, 49)) < 100, "stroke {stroke}, threads {threads}: moved paint casts a visible shadow");
+                    assert_eq!(lum(image.pixel(50, 70)), WHITE, "the shadow stays within its painted reach");
+                } else {
+                    assert_eq!(lum(image.pixel(50, 49)), WHITE, "stroke {stroke}, movement {movement}: offscreen paint casts no shadow here");
+                }
+            }
+        }
+    }
+}
+
+/// A fill's raster effects belong to the silhouette of its object's later shadow.
+#[test]
+fn object_shadows_include_fill_raster_effect_reach() {
+    let mut d = doc_with(
+        Rect::new(30.0, -100.0, 70.0, -80.0),
+        Color::WHITE,
+        vec![("stylize.dropShadow", json!({"x": 0, "y": 30, "blur": 0, "opacity": 100}))],
+    );
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 0, "y": 100, "blur": 0, "opacity": 100}),
+        visible: true,
+    });
+    for threads in [0, 2] {
+        let mut renderer = Renderer::new();
+        renderer.threads = threads;
+        let image = renderer.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() });
+        assert!(lum(image.pixel(50, 10)) < 100, "the fill's own shadow reaches the view");
+        assert!(lum(image.pixel(50, 40)) < 100, "threads {threads}: the object casts a shadow of the fill's shadow");
+        assert_eq!(lum(image.pixel(50, 60)), WHITE, "the nested shadows do not cover unrelated pixels");
+    }
 }
 
 #[test]
@@ -2505,7 +2585,7 @@ fn returning_from_a_fractional_pan_rebuilds_the_view_copy_at_the_original_phase(
     }
 }
 
-/// On a CMYK canvas with transparency, the CMY and K planes each keep a whole-object raster. A pan
+/// On a CMYK canvas, the CMY and K planes each keep a whole-object raster. A pan
 /// by half a pixel draws both kept rasters resampled at the same offset, and each channel value
 /// lies within 2 of the range the frames of the whole-pixel pans around it show within one device
 /// pixel. A whole-pixel pan draws both kept rasters and matches a fresh renderer exactly.
@@ -2520,7 +2600,7 @@ fn cmyk_pans_draw_both_planes_kept_rasters_at_fractional_and_whole_offsets() {
     for (dx, dy) in [(0.5, 0.5), (40.0, 0.0)] {
         let mut r = Renderer::new();
         let _ = r.render(&d, 1280, 800, view(0.0, 0.0), &opts);
-        assert_eq!(r.pixel_fx.len(), 2, "transparency draws separate CMY and K rasters");
+        assert_eq!(r.pixel_fx.len(), 2, "a CMYK document draws separate CMY and K rasters");
         let images: Vec<_> = r
             .pixel_fx
             .values()
@@ -2608,7 +2688,7 @@ fn cmyk_cache_trimming_reduces_and_evicts_both_planes_together() {
     let mut r = Renderer::new();
     let _ = r.render(&d, 1280, 800, view, &opts);
     assert!(r.shadows.is_empty(), "the budget covers only the pixel rasters");
-    assert_eq!(r.pixel_fx.len(), 2, "transparency draws separate CMY and K rasters");
+    assert_eq!(r.pixel_fx.len(), 2, "a CMYK document draws separate CMY and K rasters");
     let copies: Vec<_> = r
         .pixel_fx
         .iter_mut()
@@ -2702,7 +2782,7 @@ fn cmyk_cache_trimming_keeps_a_pair_whole_when_one_plane_lacks_a_view_copy() {
     let prepare = || {
         let mut r = Renderer::new();
         let _ = r.render(&d, 1280, 800, view, &opts);
-        assert_eq!(r.pixel_fx.len(), 2, "transparency draws separate CMY and K rasters");
+        assert_eq!(r.pixel_fx.len(), 2, "a CMYK document draws separate CMY and K rasters");
         for (key, e) in &mut r.pixel_fx {
             assert!(e.pan.is_some() && e.k < 1.0 && !e.exact_pans && e.shown.is_some(), "both planes start eligible for resampling");
             e.stamp = u64::from(key.2 == Ink::K);
@@ -2739,7 +2819,7 @@ fn cmyk_pans_keep_planes_in_phase_after_one_whole_raster_is_trimmed() {
     for plane in [Ink::Cmy, Ink::K] {
         let mut r = Renderer::new();
         let initial = r.render(&d, 1280, 800, view(0.0, 0.0), &opts).pixels;
-        assert_eq!(r.pixel_fx.len(), 2, "transparency draws separate CMY and K rasters");
+        assert_eq!(r.pixel_fx.len(), 2, "a CMYK document draws separate CMY and K rasters");
         let images: Vec<_> = r
             .pixel_fx
             .values()
@@ -2752,7 +2832,7 @@ fn cmyk_pans_keep_planes_in_phase_after_one_whole_raster_is_trimmed() {
         for image in &images {
             assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image)), "a stationary frame keeps both source rasters");
         }
-        let e = r.pixel_fx.iter_mut().find(|((_, _, ink), _)| *ink == plane).unwrap().1;
+        let e = r.pixel_fx.iter_mut().find(|((_, _, ink, _), _)| *ink == plane).unwrap().1;
         let (crop, copy, rel) = e.shown.take().unwrap();
         e.image = copy;
         e.k = 1.0;
@@ -3621,6 +3701,33 @@ fn outline_images_filters_the_whole_object_raster_again_after_a_pan() {
     assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "Show Images in Outline Mode filters the content again");
     assert!(pixels != unchanged, "Show Images in Outline Mode changes the image through the effect");
     assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "Show Images in Outline Mode draws as a new renderer does");
+}
+
+#[test]
+fn separations_preview_reuses_effects_beside_editing_guides() {
+    use vectorcraft_doc::NodeKind;
+
+    let mut d =
+        doc_with(Rect::new(15.0, 15.0, 50.0, 50.0), Color::cmyk(1.0, 0.0, 0.0, 0.0), vec![("blur.radial", json!({"amount": 1, "quality": "draft"}))]);
+    let mut guide = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(6.5, 5.5, 60.5, 55.5)), Appearance::default());
+    if let NodeKind::Path { guide: flag, .. } = &mut guide.kind {
+        *flag = true;
+    }
+    d.insert(Some(d.layers[0].id), 1, guide).unwrap();
+    let proof = crate::proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let opts = RenderOptions {
+        background: Some([255; 4]),
+        guide: ([235, 0, 35], false),
+        proof: Some(proof),
+        color_single_plate: true,
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new();
+    let first = renderer.render(&d, 80, 70, Affine::IDENTITY, &opts);
+    let effect = renderer.pixel_fx.values().next().unwrap().image.clone();
+    let second = renderer.render(&d, 80, 70, Affine::IDENTITY, &opts);
+    assert_eq!(second.pixels, first.pixels);
+    assert!(renderer.pixel_fx.values().any(|entry| Arc::ptr_eq(&entry.image, &effect)));
 }
 
 /// A new guide color or style, or turning the Layer Options' screen look on or off, filters the
@@ -4608,6 +4715,11 @@ fn an_image_inner_glow_follows_its_visible_pixels() {
         let mut r = Renderer::new();
         r.threads = threads;
         let img = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert_eq!(img.pixels.len(), 100 * 100 * 4);
+        assert!(
+            img.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+            "threads {threads}: the glow's alpha mask leaves the opaque canvas intact"
+        );
         for (x, y) in [(31, 50), (40, 31), (45, 50)] {
             assert!(lum(img.pixel(x, y)) < 10, "threads {threads}: no glow on the transparent pixels at ({x}, {y}): {:?}", img.pixel(x, y));
         }
@@ -4839,4 +4951,82 @@ fn a_three_d_draft_draws_low_quality_until_it_ends() {
         assert!(r.render(&high, 200, 200, view, &draft).pixels == low_frame, "a draft draws the Low image (blur {blur})");
         assert!(r.render(&high, 200, 200, view, &still).pixels == high_frame, "the frame after the draft draws High again (blur {blur})");
     }
+}
+
+/// A retry after one ink raster is reduced must still draw every fitting symbol and carry
+/// vector black eligibility at the new sampling phase, beside native CMYK image black.
+#[test]
+fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
+    use crate::ink::Ink;
+    use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, NodeKind, Symbol};
+
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.0, 0.0, 0.0, 1.0), vec![("sketch.tornEdges", json!({}))]);
+    d.color_mode = ColorMode::Cmyk;
+    let inks = vectorcraft_doc::cmyk::Inks::new(20, 20, [0, 0, 0, 255].repeat(400)).unwrap();
+    d.images.insert("black".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+    let image = Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "black".into(),
+            width: 20,
+            height: 20,
+            xf: Affine::translate((285.0, 160.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    d.insert(Some(d.layers[0].id), usize::MAX, image).unwrap();
+    let art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(292.0, 172.0, 296.0, 176.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    d.symbols.push(Symbol { dynamic: false, name: "Black".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Black".into(), xf: Affine::IDENTITY });
+    d.insert(Some(d.layers[0].id), usize::MAX, instance).unwrap();
+    let opts = RenderOptions { rich_black: true, image_mips: true, ..Default::default() };
+    let view = Affine::translate((320.0, 200.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    r.render(&d, 640, 400, view, &opts);
+    let e = r.pixel_fx.iter_mut().find(|((_, _, ink, _), _)| *ink == Ink::K).unwrap().1;
+    let (crop, copy, rel) = e.shown.take().unwrap();
+    e.image = copy;
+    e.k = 1.0;
+    e.rel = rel;
+    e.view = Some(crop);
+    e.pan = None;
+    let view = Affine::translate((0.5, 0.5)) * view;
+    let retries = crate::renderer::ink_retries();
+    crate::renderer::SYMBOL_START.set(vectorcraft_doc::MAX_SYMBOL_NODES - 1);
+    let got = r.render(&d, 640, 400, view, &opts);
+    let fresh = Renderer::new().render(&d, 640, 400, view, &opts);
+    crate::renderer::SYMBOL_START.set(0);
+    assert!(crate::renderer::ink_retries() > retries, "asymmetric trimming retries the planes");
+    assert!(got.pixels == fresh.pixels, "retry and fresh frame agree on image and vector black");
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0).to_rgba8(1.0);
+    assert!(got.pixel(300, 190).iter().zip(cyan).all(|(a, b)| a.abs_diff(b) <= 1), "the fitting symbol draws on every pass");
+    assert!(got.pixel(500, 190)[0] > 0, "native image black stays profile-colored");
+}
+
+#[test]
+fn separation_shadow_cache_follows_black_simulation() {
+    let doc =
+        doc_with(Rect::new(15.0, 15.0, 50.0, 50.0), Color::WHITE, vec![("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0, "opacity": 100}))]);
+    let proof = crate::proof::ProofSetup {
+        separations: Some(vec!["Cyan".into(), "Black".into()]),
+        target: crate::proof::ProofTarget::Cmyk(vectorcraft_color::cms::GENERIC_CMYK.into()),
+        ..Default::default()
+    };
+    let plain = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+    let mut simulated = plain.clone();
+    simulated.interacting = true;
+    simulated.proof.as_mut().unwrap().simulate_black = true;
+    let mut renderer = Renderer::new();
+    let before = renderer.render(&doc, 80, 70, Affine::IDENTITY, &plain);
+    let fresh = Renderer::new().render(&doc, 80, 70, Affine::IDENTITY, &simulated);
+    assert!(lum(fresh.pixel(55, 30)) > lum(before.pixel(55, 30)), "press black simulation lightens the shadow");
+    let cached = renderer.render(&doc, 80, 70, Affine::IDENTITY, &simulated);
+    assert_eq!(cached.pixels, fresh.pixels, "interaction invalidates a shadow made for another black simulation");
+    assert_eq!(renderer.render(&doc, 80, 70, Affine::IDENTITY, &plain).pixels, before.pixels, "turning simulation off restores the original shadow");
 }
