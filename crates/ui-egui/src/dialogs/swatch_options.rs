@@ -12,7 +12,7 @@
 //! Hex Color field takes it, that replaces `color` in the next pass); a gradient swatch has `name` only. The Preview
 //! box is the dialog's.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use craft::cms::convert::CmykConverter;
 use craft::color_ui::gradient::{ColorStop, GradientStops, OpacityStop};
@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Model};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 
+use super::color_context::ColorContext;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
 use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values, working_rgb};
@@ -43,17 +44,22 @@ pub const KIND: &str = "swatchOptions";
 pub(super) const NO_WINDOW: &str = "no window";
 const PREVIEW_LABEL: &str = "Swatch Options";
 
-/// The open Swatch Options dialog: the held dialog, the swatch it edits and the parameters its preview last ran with.
+/// The open Swatch Options dialog: its owner, the swatch it edits and its last preview attempt.
 #[derive(Clone, Debug)]
 pub(crate) struct Open {
     /// The held dialog.
     pub(crate) id: DialogId,
     opening: Arc<()>,
     document: (u64, u64),
+    color_context: ColorContext,
     preview_reset: u64,
+    /// The interaction baseline the cached parameters last previewed against, including failed previews.
+    preview_base: Weak<vectorcraft_doc::Document>,
+    /// Rebasing only the selection keeps the document allocation but advances this revision.
+    preview_revision: u64,
     /// The name of the swatch being edited.
     swatch: String,
-    /// The `swatch.edit` parameters of the running preview; `None` while no preview runs.
+    /// The cached `swatch.edit` parameters for the last preview attempt.
     last: Option<Value>,
 }
 
@@ -354,6 +360,7 @@ fn stops_of(g: &GradientPaint) -> GradientStops {
 fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Vec<Param>) -> Result<Value, String> {
     let active = app.session.active().ok_or("no drawing")?;
     let document = (active.uid, active.reverts);
+    let color_context = ColorContext::new(&active.doc);
     let ctx = app.ui_ctx.clone().ok_or(NO_WINDOW)?;
     let dialog = hosted(&ctx, KIND, tl!("Swatch Options"), fields, rows, true, preview_canvas(app));
     if owns_preview(app) {
@@ -369,6 +376,7 @@ fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Ve
         if active.reverts != open.document.1 {
             return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
         }
+        open.color_context.validate(&active.doc)?;
         let edited = open.swatch.clone();
         // The edit replaces the preview, so the preview is dropped first.
         if owns_preview(app) {
@@ -392,7 +400,17 @@ fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Ve
         }
     };
     let id = open_held_with(app, dialog, ok, HeldOptions { parent: None, cancel: Some(Box::new(cancel)) }).ok_or(NO_WINDOW)?;
-    app.ui.swatch_options = Some(Open { id, opening, document, preview_reset: app.session.tool_resets(), swatch: swatch.to_owned(), last: None });
+    app.ui.swatch_options = Some(Open {
+        id,
+        opening,
+        document,
+        color_context,
+        preview_reset: app.session.tool_resets(),
+        preview_base: Weak::new(),
+        preview_revision: 0,
+        swatch: swatch.to_owned(),
+        last: None,
+    });
     Ok(Value::Null)
 }
 
@@ -404,8 +422,7 @@ fn edit_params(swatch: &str, fields: &DialogFields) -> Value {
     p
 }
 
-/// Shows the edit on the canvas while the Preview box is on and drops it when it goes off. It runs each pass; the
-/// parameters it last previewed with are remembered, so a pass that changes nothing runs nothing.
+/// Whether the active interaction belongs to this dialog.
 fn owns_preview(app: &VectorcraftApp) -> bool {
     app.ui.swatch_options.as_ref().is_some_and(|open| {
         open.last.is_some()
@@ -416,19 +433,32 @@ fn owns_preview(app: &VectorcraftApp) -> bool {
     })
 }
 
+/// Keeps the canvas preview in sync with the draft and drops it when Preview is off.
+/// Reuses the last attempt only while its parameters and interaction baseline are unchanged.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(open) = app.ui.swatch_options.as_ref().filter(|open| app.session.active().is_some_and(|st| (st.uid, st.reverts) == open.document))
     else {
         return;
     };
+    if app.session.active().is_some_and(|st| open.color_context.validate(&st.doc).is_err()) {
+        if owns_preview(app) {
+            let _ = app.session.cancel_interaction();
+        }
+        return;
+    }
+    let same_base = app
+        .session
+        .active()
+        .and_then(|st| st.interaction.as_ref())
+        .is_some_and(|it| Weak::ptr_eq(&open.preview_base, &Arc::downgrade(&it.doc)) && open.preview_revision == it.revision);
     let (id, swatch, last) = (open.id, open.swatch.clone(), open.last.clone());
     let owns_preview = owns_preview(app);
     correct(app, id);
     let Some((previewing, fields)) = with_dialog(app, id, |d| (d.is_previewing(), d.fields().clone())) else { return };
     let want = previewing.then(|| edit_params(&swatch, &fields));
     if let Some(params) = &want {
-        // A refused OK drops the interaction under an unchanged dialog: the preview starts again.
-        if want == last && owns_preview {
+        // A canceled interaction must restart even when the draft is unchanged.
+        if want == last && owns_preview && same_base {
             return;
         }
         if !owns_preview && app.session.in_interaction() {
@@ -444,6 +474,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         if begun && let Err(e) = app.session.preview("swatch.edit", params) {
             app.status(e.to_string());
         }
+        // Commands outside this preview keep their own undo step and survive a later cancellation.
+        if begun && let Some(interaction) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
+            interaction.dialog = true;
+        }
     } else if owns_preview {
         // The Preview box went off: the document shows its own colour again. Nothing to report if none was open.
         let _ = app.session.cancel_interaction();
@@ -451,6 +485,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     if let Some(open) = app.ui.swatch_options.as_mut() {
         open.last = want;
         open.preview_reset = app.session.tool_resets();
+        open.preview_base = app.session.active().and_then(|st| st.interaction.as_ref()).map_or_else(Weak::new, |it| Arc::downgrade(&it.doc));
+        open.preview_revision = app.session.active().and_then(|st| st.interaction.as_ref()).map_or(0, |it| it.revision);
     }
 }
 
@@ -819,6 +855,139 @@ mod tests {
                 assert_eq!(saved.to_rgba8(1.0)[..3], [0x33, 0x66, 0x99], "saved in {owner}, new={new}");
             }
         }
+    }
+
+    /// Profile changes cannot commit or preview numeric colors interpreted under the opening context.
+    /// Full frames and profile assignment require an isolated process and take longer than a unit test.
+    #[test]
+    fn changed_color_context_refuses_swatch_edits() {
+        if crate::testing::in_own_process("dialogs::swatch_options::tests::changed_color_context_refuses_swatch_edits") {
+            changed_context(false);
+        }
+    }
+
+    /// New Swatch must also reject a stale draft and accept a reopened one. Its full dialog frames
+    /// change global profiles, so this lifecycle runs in an isolated process.
+    #[test]
+    fn changed_color_context_refuses_new_swatches() {
+        if crate::testing::in_own_process("dialogs::swatch_options::tests::changed_color_context_refuses_new_swatches") {
+            changed_context(true);
+        }
+    }
+
+    fn changed_context(new: bool) {
+        for assignment in [json!({"rgb": cms::DISPLAY_P3}), json!({"cmyk": cms::DEVICE_CMYK})] {
+            for running_preview in [false, true].into_iter().filter(|running| !new || !running) {
+                let (ctx, mut app) = setup();
+                app.run("swatch.new", json!({"name": "Source", "color": "#123456"})).unwrap();
+                app.run("paint.setFill", json!({"color": "#123456"})).unwrap();
+                if new {
+                    super::super::new_swatch::open(&mut app, false, false, None).unwrap();
+                } else {
+                    open(&mut app, "Source").unwrap();
+                }
+                let id = dialog_id(if new { super::super::new_swatch::KIND } else { KIND });
+                let host = app.dialogs().unwrap();
+                let opening_name = with_dialog(&app, id, |d| d.fields().text("name").unwrap().to_owned()).unwrap();
+                if !new {
+                    host.with(|h| h.set_json_field(&ctx, id, "preview", json!(running_preview))).unwrap();
+                    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+                    assert_eq!(app.session.in_interaction(), running_preview);
+                }
+                app.run("edit.assignProfile", assignment.clone()).unwrap();
+                let before = app.session.active().unwrap().doc.clone();
+                if !new {
+                    host.with(|h| h.set_json_field(&ctx, id, "name", json!("Picked"))).unwrap();
+                }
+                host.with(|h| h.set_json_field(&ctx, id, "hex", json!("#336699"))).unwrap();
+                if !new {
+                    host.with(|h| h.set_json_field(&ctx, id, "preview", json!(true))).unwrap();
+                }
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+                assert_eq!(app.session.active().unwrap().doc, before, "a stale draft cannot preview");
+                assert!(!app.session.in_interaction(), "no stale preview interaction");
+                if new {
+                    assert_eq!(
+                        with_dialog(&app, id, |d| d.fields().text("name").unwrap().to_owned()).unwrap(),
+                        opening_name,
+                        "a stale draft cannot update its automatic name"
+                    );
+                    host.with(|h| h.set_json_field(&ctx, id, "name", json!("Picked"))).unwrap();
+                }
+                host.with(|h| h.confirm_by_id(&ctx, id));
+                crate::dialogs::host::pump(&mut app, &ctx);
+                assert_eq!(app.session.active().unwrap().doc, before, "refused OK changes nothing");
+                assert!(with_dialog(&app, id, |_| ()).is_some(), "the refused dialog remains open");
+                host.with(|h| h.cancel_by_id(&ctx, id));
+                crate::dialogs::host::pump(&mut app, &ctx);
+                if new {
+                    super::super::new_swatch::open(&mut app, false, false, None).unwrap();
+                } else {
+                    open(&mut app, "Source").unwrap();
+                    host.with(|h| h.set_json_field(&ctx, id, "preview", json!(false))).unwrap();
+                }
+                host.with(|h| h.set_json_field(&ctx, id, "name", json!("Picked"))).unwrap();
+                host.with(|h| h.set_json_field(&ctx, id, "hex", json!("#336699"))).unwrap();
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+                host.with(|h| h.confirm_by_id(&ctx, id));
+                crate::dialogs::host::pump(&mut app, &ctx);
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+                assert!(with_dialog(&app, id, |_| ()).is_none(), "reopening accepts the current context");
+                assert_eq!(swatch(&app, "Picked").0.unwrap().to_rgba8(1.0)[..3], [0x33, 0x66, 0x99]);
+            }
+        }
+    }
+
+    /// Document and selection edits restart the same draft and survive cancellation; restoring a
+    /// missing target lets the same failed draft preview again.
+    #[test]
+    fn swatch_preview_preserves_outside_edits_and_retries_after_failure() {
+        let (ctx, mut app) = setup();
+        app.run("swatch.new", json!({"name": "Source", "color": "#123456"})).unwrap();
+        let original = swatch(&app, "Source").0;
+        let edited = Color::rgb8(0x33, 0x66, 0x99);
+        open(&mut app, "Source").unwrap();
+        set(&app, &ctx, &[("color", json!(edited))]);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Source").0, Some(edited));
+        let revision = app.session.active().unwrap().revision;
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(app.session.active().unwrap().revision, revision, "an unchanged shown preview is reused");
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let rectangle = vectorcraft_doc::NodeId(id);
+        assert_eq!(swatch(&app, "Source").0, original, "outside edits run below the preview");
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Source").0, Some(edited), "the same draft previews again after an outside edit");
+        for command in ["select.none", "select.all"] {
+            let baseline = app.session.active().unwrap().interaction.as_ref().unwrap().doc.clone();
+            app.run(command, json!({})).unwrap();
+            assert!(
+                Arc::ptr_eq(&baseline, &app.session.active().unwrap().interaction.as_ref().unwrap().doc),
+                "selection keeps the document baseline"
+            );
+            assert_eq!(swatch(&app, "Source").0, original, "selection changes remove the shown preview");
+            crate::dialogs::host::pump(&mut app, &ctx);
+            assert_eq!(swatch(&app, "Source").0, Some(edited), "the unchanged draft previews again after {command}");
+            let revision = app.session.active().unwrap().revision;
+            crate::dialogs::host::pump(&mut app, &ctx);
+            assert_eq!(app.session.active().unwrap().revision, revision, "the restored preview is reused");
+        }
+        app.run("swatch.delete", json!({"name": "Source"})).unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let failed = app.session.active().unwrap().doc.clone();
+        assert!(failed.swatch("Source").is_none(), "the missing target makes the preview fail");
+        let revision = app.session.active().unwrap().revision;
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(app.session.active().unwrap().doc, failed, "a refused preview changes nothing");
+        assert_eq!(app.session.active().unwrap().revision, revision, "an unchanged failed preview is reused");
+        let recreated = Color::rgb8(0xab, 0xcd, 0xef);
+        app.run("swatch.new", json!({"name": "Source", "color": recreated})).unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Source").0, Some(edited), "restoring the target allows the unchanged draft to preview");
+        app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Source").0, Some(recreated), "the outside replacement survives cancellation");
+        assert!(app.session.active().unwrap().doc.node(rectangle).is_some(), "the outside artwork survives cancellation");
     }
 
     #[test]

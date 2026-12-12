@@ -806,11 +806,14 @@ profile when it has one, otherwise the working RGB space of Edit › Color Setti
 also use that space. Both hex fields show and take display sRGB. RGB edits preserve the other native channels;
 HSB in the Color panel uses those same RGB components. Colors outside display sRGB retain their native numeric values.
 Swatch Options and New Swatch show and edit RGB and Web Safe RGB values as components of their opening document's
-RGB space (0 to 255), retaining that color-management context while open. HSB uses degrees for hue and percentages
-for saturation and brightness derived from those RGB components. Their Out of Web Color warning checks those components,
+RGB space (0 to 255), retaining that color-management context while open. If that context changes, reopen the dialog
+before previewing or saving its draft.
+HSB uses degrees for hue and percentages for saturation and brightness derived from those RGB components. Their Out of Web Color warning checks those components,
 and Web Safe RGB snaps each one to the nearest multiple of 0x33, as `swatch.edit` with `mode: "web"` does. Their visible
 Hex Color field shows and takes the display sRGB of the color. Setting a valid `hex` dialog field applies that
-display-sRGB input once on the next draw, which removes the key. `ui.colorPanel` selects the panel mode. A rejected conversion leaves
+display-sRGB input once on the next draw, which removes the key.
+Artboard Options also refuses to save a draft after its opening color context changes.
+`ui.colorPanel` selects the panel mode. A rejected conversion leaves
 the previous mode selected, and
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does.

@@ -141,7 +141,7 @@ impl ArtboardOptionsValue {
 /// What the dialog shows but does not edit, read from the app when it opens.
 struct Setup {
     /// The owning document's profiles, retained for delayed picker answers and Custom selections.
-    profiles: std::sync::Arc<vectorcraft_color::cms::Cms>,
+    color_context: super::color_context::ColorContext,
     /// The lengths the fields keep and show.
     lengths: LengthUnits,
     /// The ruler origin X and Y count from.
@@ -252,7 +252,7 @@ impl StackDialog for ArtboardOptionsDialog {
         match key {
             BACKGROUND => {
                 v.custom_background = Some(color);
-                v.color = custom_background_json(color, &self.setup.profiles);
+                v.color = custom_background_json(color, &self.setup.color_context.profiles);
             }
             GUIDE_LABEL => {
                 v.custom_guide = Some(color);
@@ -517,7 +517,7 @@ fn background_row(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptionsV
         }
         Some(ChosenColor::Custom) => {
             if let Some(c) = v.custom_background {
-                v.color = custom_background_json(c, &s.profiles);
+                v.color = custom_background_json(c, &s.color_context.profiles);
             }
         }
         _ => {}
@@ -587,7 +587,7 @@ fn present(app: &mut VectorcraftApp, mut value: ArtboardOptionsValue, artboard: 
     let fills = fill_colors(app);
     value.seed_customs(&fills);
     let setup = Setup {
-        profiles: vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc),
+        color_context: super::color_context::ColorContext::new(&st.doc),
         lengths: crate::canvas::rulers::general_lengths(app),
         origin: app.ruler_origin(),
         presets: artboard_presets(app),
@@ -648,7 +648,8 @@ pub fn open_new(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// point picked in the dialog.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(host) = app.dialogs() else { return };
-    let Some((target, held, reference)) = host.with(|h| h.get_mut::<ArtboardOptionsDialog>().map(|d| (d.target, d.held.take(), d.value.reference)))
+    let Some((target, color_context, held, reference)) =
+        host.with(|h| h.get_mut::<ArtboardOptionsDialog>().map(|d| (d.target, d.setup.color_context.clone(), d.held.take(), d.value.reference)))
     else {
         return;
     };
@@ -656,7 +657,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         app.ui.transform_panel.reference_point = reference;
     }
     if let Some(value) = held {
-        let answer = confirm(app, target, &value).map(drop).map_err(Label::from);
+        let answer = confirm(app, target, &color_context, &value).map(drop).map_err(Label::from);
         host.with(|h| {
             if let Some(d) = h.get_mut::<ArtboardOptionsDialog>() {
                 d.held.answer(answer);
@@ -671,7 +672,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 /// used (its column and row), all in one undo step. Fitting applies only to this artboard and never
 /// moves its artwork. The Global checkboxes' preferences are set only after the artboard command
 /// succeeds, so an error leaves them as they were.
-fn confirm(app: &mut VectorcraftApp, target: Target, v: &ArtboardOptionsValue) -> Result<Value, String> {
+fn confirm(
+    app: &mut VectorcraftApp,
+    target: Target,
+    color_context: &super::color_context::ColorContext,
+    v: &ArtboardOptionsValue,
+) -> Result<Value, String> {
     let st = app
         .session
         .active()
@@ -680,6 +686,7 @@ fn confirm(app: &mut VectorcraftApp, target: Target, v: &ArtboardOptionsValue) -
     if st.reverts != target.reverts {
         return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
     }
+    color_context.validate(&st.doc)?;
     let globals = global_changes(app, v);
     if v.new {
         let r = confirm_new(app, v)?;
@@ -1082,6 +1089,42 @@ mod tests {
                 let color = app.session.active().unwrap().doc.artboards.last().unwrap().color.unwrap();
                 assert_eq!(rgb8(swatch(&color)), rgb8(picked), "{owner}, create={create}");
             }
+        }
+    }
+
+    /// Delayed background answers and existing custom selections must not escape a changed owner context.
+    /// Document profile assignment changes global profiles, so these dialog lifecycles run in isolation.
+    #[test]
+    fn changed_color_context_refuses_artboard_drafts() {
+        use vectorcraft_color::cms;
+        if !crate::testing::in_own_process("dialogs::artboard_options::tests::changed_color_context_refuses_artboard_drafts") {
+            return;
+        }
+        for create in [false, true] {
+            let mut app = app();
+            app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+            if create {
+                open_new(&mut app).unwrap();
+            } else {
+                open(&mut app).unwrap();
+            }
+            app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+            let picked = Srgba::from_hex("#336699").unwrap();
+            app.dialogs().unwrap().with(|h| h.answer_color(id(), BACKGROUND, picked));
+            let before = app.session.active().unwrap().doc.clone();
+            assert!(ok(&mut app).is_err());
+            assert_eq!(app.session.active().unwrap().doc, before, "refused OK preserves the document");
+            assert!(is_open(&app));
+            app.dialogs().unwrap().with(|h| h.cancel_by_id(&crate::testing::ui_context(), id()));
+            if create {
+                open_new(&mut app).unwrap();
+            } else {
+                open(&mut app).unwrap();
+            }
+            app.dialogs().unwrap().with(|h| h.answer_color(id(), BACKGROUND, picked));
+            ok(&mut app).unwrap();
+            let color = app.session.active().unwrap().doc.artboards.last().unwrap().color.unwrap();
+            assert_eq!(rgb8(swatch(&color)), rgb8(picked), "reopening uses the new profile");
         }
     }
 
