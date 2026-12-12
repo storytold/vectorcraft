@@ -6943,6 +6943,31 @@ fn a_stroke_offset_filter_is_a_stroke_aligned_inside_or_outside() {
     }
 }
 
+/// A style's fill and stroke overprint as their filters' fill (`O`) and stroke (`R`) overprint say:
+/// a die line's stroke aligned inside its path keeps Overprint Stroke, and a fill that overprints
+/// keeps it too.
+#[test]
+fn a_styles_fills_and_strokes_keep_their_overprint() {
+    // GUARDS: a style's stroke that overprints (a die line aligned inside its path) opened without its overprint.
+    let read = |fill_op: u8, stroke_op: u8| {
+        let stroke = OFFSET_STROKE.replacen("0 R", &format!("{stroke_op} R"), 1);
+        let style = offset_stroke_style_with("Edge", "1 /Bool (StrokeOffsetInside) ,\n", &stroke).replacen(
+            "/FillStyle : 0 O",
+            &format!("/FillStyle : {fill_op} O"),
+            1,
+        );
+        let r = read_ok(&format!("%AI9_BeginArtStyles\n{style}%AI9_EndArtStyles\n{}", layer(&styled_square("Edge"))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        let (fill, stroke) = (a[0].appearance.fill().unwrap(), a[0].appearance.stroke().unwrap());
+        assert_eq!(stroke.align, vectorcraft_doc::StrokeAlign::Inside);
+        (fill.overprint, stroke.overprint)
+    };
+    assert_eq!(read(0, 1), (false, true));
+    assert_eq!(read(1, 0), (true, false));
+    assert_eq!(read(0, 0), (false, false));
+}
+
 /// A Stroke Offset stroke keeps the caps, joins, miter limit, dashes and width profile of its
 /// style, as a Stroke Style Filter's does.
 #[test]
