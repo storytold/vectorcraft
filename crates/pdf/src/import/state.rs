@@ -146,6 +146,8 @@ pub(super) struct Builder<'p> {
     /// Images in a Separation space, by key: the paint of their ink, or `None` when they open in
     /// RGB (an ink that can't be told, tints that can't be read).
     pub(super) separation_paints: HashMap<u128, Option<Paint>>,
+    /// Mixed DeviceN resources declined in ordinary or unsupported drawing contexts.
+    pub(super) mixed_raster_declines: HashSet<(u128, bool)>,
     /// The fill overprint (`/op`) and overprint mode (`/OPM`) the interpreter reported last. It
     /// reports them before each image it draws, and an image paints with the fill's overprint.
     pub(super) fill_overprint: (bool, u8),

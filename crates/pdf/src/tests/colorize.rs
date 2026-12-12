@@ -915,15 +915,284 @@ fn a_devicen_image_of_process_plates_opens_in_cmyk() {
     assert_eq!(blobs[0].0.cmyk().unwrap().data, [0, 0, 0, 0, 255, 0, 0, 255]);
 }
 
-/// A DeviceN image of a spot ink and a process plate (a duotone) still opens as RGB: an image can
-/// hold one ink or the process plates, not both.
+/// A synthetic duotone with an exact CMYK projection keeps both ink planes in source order.
 #[test]
-fn a_duotone_devicen_image_still_opens_as_rgb() {
+fn a_duotone_devicen_image_keeps_its_plates() {
     let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
-    let d = separation_page(&space, 2, 8, "", "FF0000FF", &[&type4("{ dup 3 -1 roll 0 4 1 roll }", 2)]);
-    let blobs = image_blobs(&d);
+    let r = separation_report(&space, 4, 8, "", "0000FF0000FFFFFF", &[&type4("{ dup 3 -1 roll 0 4 1 roll }", 2)], "q 80 0 0 10 10 50 cm /Im1 Do Q");
+    let blobs = image_blobs(&r.document);
     assert_eq!(blobs.len(), 1);
-    assert!(!blobs[0].0.is_cmyk() && !blobs[0].1, "RGB, not colorized");
+    let separated = blobs[0].0.separated().expect("one native separated raster");
+    assert!(blobs[0].0.is_cmyk(), "CMYK composite");
+    assert!(!blobs[0].1, "the raster carries its own inks");
+    assert_eq!((separated.width, separated.height), (4, 1));
+    assert_eq!(separated.plates.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Black", "SpotRed"]);
+    assert_eq!(separated.plates[0].data, [0, 255, 0, 255]);
+    assert_eq!(separated.plates[1].data, [0, 0, 255, 255]);
+    assert_eq!(separated.plates[1].cmyk, [0.0, 1.0, 1.0, 0.0]);
+    let spots: Vec<_> = r.document.swatches_iter().filter(|s| s.spot).collect();
+    assert_eq!(spots.len(), 1);
+    assert_eq!(spots[0].name, "SpotRed");
+    assert!(spots[0].global);
+    assert_eq!(spots[0].paint, Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)));
+    r.document.walk(|n| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            assert_eq!(n.opacity, 1.0);
+            assert!(n.extras().mask.is_none(), "zero ink still knocks out");
+            assert!(!n.extras().colorize_overprint);
+        }
+    });
+    assert!(r.warnings.iter().all(|w| !w.contains("mixed DeviceN")), "{:?}", r.warnings);
+}
+
+/// The same duotone drawn plainly (or with overprint off in overprint mode 1) and drawn at 50 %
+/// opacity, with overprint on or in the Multiply blend mode: the first keeps its plates, the
+/// second opens in RGB with a warning, in either order.
+#[test]
+fn a_translucent_or_overprinting_duotone_uses_its_alternate_and_a_plain_one_keeps_its_plates() {
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let image = format!(
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\nFF0000FF>\nendstream"
+    );
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let resources = format!(
+        "/XObject << /Im1 {} 0 R >> /ExtGState << /Half << /ca 0.5 >> /Op << /op true /OPM 1 >> /NoOp << /op false /OPM 1 >> /Mul << /BM /Multiply >> >>",
+        first_extra(1)
+    );
+    // The kept drawing sits low on the page (document y 70 to 80), the other high (30 to 40).
+    for (kept, other) in [("", "/Half gs"), ("/NoOp gs", "/Op gs"), ("", "/Mul gs")] {
+        let kept = format!("q {kept} 80 0 0 10 10 20 cm /Im1 Do Q");
+        let other = format!("q {other} 80 0 0 10 10 60 cm /Im1 Do Q");
+        for content in [format!("{kept} {other}"), format!("{other} {kept}")] {
+            let page = PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, &content) };
+            let pdf = pdf_with(&[page], &[image.as_str(), tint.as_str()], None);
+            let r = import_with_report(&pdf, &ImportOptions::default()).unwrap();
+            let d = &r.document;
+            let mut placed = vec![];
+            d.walk(|n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    placed.push((d.images[&im.key].is_separated(), d.images[&im.key].is_cmyk(), im.xf.translation().y));
+                }
+            });
+            assert_eq!(placed.len(), 2, "{content}");
+            let low = placed.iter().find(|p| p.2 > 50.0).expect("the kept drawing");
+            let high = placed.iter().find(|p| p.2 < 50.0).expect("the other drawing");
+            assert!(low.0, "{content}: the kept drawing is separated");
+            assert!(!high.0 && !high.1, "{content}: the other drawing is RGB");
+            assert!(d.swatch("SpotRed").is_some_and(|s| s.spot), "{content}");
+            assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN images with unsupported graphics state")), "{content}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// A provable projection that puts the process ink in another plate's channel, also copies it
+/// into a second channel, or leaves the spot ink out, a spot ink the file defines a second way,
+/// and samples with a Decode array each open in RGB with a warning and no spot swatch.
+#[test]
+fn a_duotone_with_a_wrong_channel_a_conflicting_ink_or_a_decode_array_uses_its_alternate() {
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let projection = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let wrong_channel = type4("{ dup 0 }", 2);
+    // (black, red, red, black) and (0, 0, 0, black).
+    let black_twice = type4("{ exch dup 3 -1 roll dup 4 -1 roll }", 2);
+    let no_spot = type4("{ pop 0 0 0 4 -1 roll }", 2);
+    let other_red = "[/Separation /SpotRed /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 1 0] /N 1 >>]";
+    for (case, extra, more) in [
+        ("black in the cyan channel", vec![wrong_channel.as_str()], ""),
+        ("black in two channels", vec![black_twice.as_str()], ""),
+        ("no spot channel", vec![no_spot.as_str()], ""),
+        ("conflicting spot definition", vec![projection.as_str(), other_red], ""),
+        ("decode array", vec![projection.as_str()], "/Decode [1 0 0 1]"),
+    ] {
+        let r = separation_report(&space, 2, 8, more, "FF0000FF", &extra, "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{case}");
+        let (blob, colorized) = &blobs[0];
+        assert!(!blob.is_separated() && !blob.is_cmyk() && !colorized, "{case}");
+        assert!(r.document.swatches_iter().all(|s| !s.spot), "{case}");
+        assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), "{case}: {:?}", r.warnings);
+    }
+}
+
+/// Unfiltered 8-bit samples keep their plates as ASCIIHex ones do, with or without a soft mask
+/// that is opaque everywhere, which leaves the image without an opacity mask.
+#[test]
+fn a_duotone_with_unfiltered_samples_keeps_its_plates() {
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let opaque = "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 5 >>\nstream\nFFFF>\nendstream";
+    for smask in ["", &format!("/SMask {} 0 R", first_extra(1) + 2)] {
+        let image = format!(
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 {smask} /Length 4 >>\nstream\nAzzA\nendstream"
+        );
+        let resources = format!("/XObject << /Im1 {} 0 R >>", first_extra(1));
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 80 0 0 10 10 20 cm /Im1 Do Q") };
+        let pdf = pdf_with(&[page], &[image.as_str(), tint.as_str(), opaque], None);
+        let r = import_with_report(&pdf, &ImportOptions::default()).unwrap();
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{smask}");
+        let separated = blobs[0].0.separated().expect("one native separated raster");
+        assert_eq!(separated.plates[0].data, [b'A', b'z']);
+        assert_eq!(separated.plates[1].data, [b'z', b'A']);
+        r.document.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                assert!(n.extras().mask.is_none(), "{smask}: an opaque mask is left out");
+            }
+        });
+        assert!(r.warnings.iter().all(|w| !w.contains("mixed DeviceN")), "{smask}: {:?}", r.warnings);
+    }
+}
+
+/// The same duotone drawn plainly and inside an isolated transparency group: the plain drawing
+/// keeps its plates, the grouped one opens in RGB with a warning.
+#[test]
+fn a_duotone_in_an_isolated_group_uses_its_alternate() {
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let image = format!(
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\nFF0000FF>\nendstream"
+    );
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let form = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Group << /S /Transparency /I true >> /Resources << /XObject << /Im1 {} 0 R >> >> /Length 7 >>\nstream\n/Im1 Do\nendstream",
+        first_extra(1)
+    );
+    let resources = format!("/XObject << /Im1 {} 0 R /Fm1 {} 0 R >>", first_extra(1), first_extra(1) + 2);
+    let content = "q 80 0 0 10 10 20 cm /Im1 Do Q q 80 0 0 10 10 60 cm /Fm1 Do Q";
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, content) };
+    let r = import_with_report(&pdf_with(&[page], &[image.as_str(), tint.as_str(), form.as_str()], None), &ImportOptions::default()).unwrap();
+    let d = &r.document;
+    // The plain drawing sits low on the page (document y 70 to 80), the grouped one high (30 to 40).
+    let mut placed = vec![];
+    d.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            placed.push((d.images[&im.key].is_separated(), d.images[&im.key].is_cmyk(), im.xf.translation().y));
+        }
+    });
+    assert_eq!(placed.len(), 2);
+    assert!(placed.iter().find(|p| p.2 > 50.0).expect("the plain drawing").0, "the plain drawing is separated");
+    let grouped = placed.iter().find(|p| p.2 < 50.0).expect("the grouped drawing");
+    assert!(!grouped.0 && !grouped.1, "the grouped drawing is RGB");
+    assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN images with unsupported graphics state")), "{:?}", r.warnings);
+}
+
+/// An optional image entry, 16-bit samples, a soft mask of another size or space or with a
+/// fractional width, and a color override or duplicate key anywhere in the file each open the
+/// duotone in RGB with a warning and no spot swatch. Without a mask, the RGB image shows the alternate colors: black, then red.
+#[test]
+fn a_duotone_outside_the_supported_dictionaries_or_file_uses_its_alternate() {
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let mask = |w: &str, cs: &str, hex: &str| {
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width {w} /Height 1 /ColorSpace /{cs} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{hex}>\nendstream",
+            hex.len() + 1
+        )
+    };
+    let (wide_mask, rgb_mask) = (mask("3", "DeviceGray", "008040"), mask("2", "DeviceRGB", "000000808080"));
+    let fraction_mask = mask("2.5", "DeviceGray", "0080");
+    let smask = format!("/SMask {} 0 R", first_extra(1) + 2);
+    for (case, bpc, more, hex, unrelated) in [
+        ("interpolate entry", 8, "/Interpolate true", "FF0000FF", None),
+        ("16-bit samples", 16, "", "FFFF00000000FFFF", None),
+        ("mask of another width", 8, smask.as_str(), "FF0000FF", Some(wide_mask.as_str())),
+        ("mask in another space", 8, smask.as_str(), "FF0000FF", Some(rgb_mask.as_str())),
+        ("mask width with a fraction", 8, smask.as_str(), "FF0000FF", Some(fraction_mask.as_str())),
+        ("output intents", 8, "", "FF0000FF", Some("<< /OutputIntents [] >>")),
+        ("default CMYK space", 8, "", "FF0000FF", Some("<< /DefaultCMYK /DeviceCMYK >>")),
+        ("default gray space", 8, "", "FF0000FF", Some("<< /DefaultGray /DeviceGray >>")),
+        ("transfer function", 8, "", "FF0000FF", Some("<< /TR /Identity >>")),
+        ("second transfer function", 8, "", "FF0000FF", Some("<< /TR2 /Default >>")),
+        ("duplicate key", 8, "", "FF0000FF", Some("<< /A 1 /A 2 >>")),
+    ] {
+        let mut extra = vec![tint.as_str()];
+        extra.extend(unrelated);
+        let r = separation_report(&space, 2, bpc, more, hex, &extra, "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{case}");
+        let (blob, colorized) = &blobs[0];
+        assert!(!blob.is_separated() && !blob.is_cmyk() && !colorized, "{case}");
+        assert!(r.document.swatches_iter().all(|s| !s.spot), "{case}");
+        assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), "{case}: {:?}", r.warnings);
+        if more.is_empty() || bpc == 16 {
+            let rgb = image::load_from_memory(&blob.bytes).unwrap().into_rgb8().into_raw();
+            assert!(rgb[..3].iter().all(|&v| v < 80), "{case}: black first, {rgb:?}");
+            assert!(rgb[3] > 150 && rgb[4] < 100 && rgb[5] < 100, "{case}: red second, {rgb:?}");
+        }
+    }
+}
+
+#[test]
+fn a_repeated_duotone_keeps_reordered_midtone_plates_and_separate_alpha() {
+    let space = format!("[/DeviceN [/SpotRed /Black] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let program = type4("{ exch dup 3 -1 roll 0 4 1 roll }", 2);
+    let mask = "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 5 >>\nstream\n0080>\nendstream";
+    let more = format!("/SMask {} 0 R", first_extra(1) + 2);
+    let content = "q 80 0 0 10 10 20 cm /Im1 Do Q q 40 0 0 10 10 60 cm /Im1 Do Q";
+    let r = separation_report(&space, 2, 8, &more, "4080C020", &[&program, mask], content);
+    let d = &r.document;
+    let mut placed = Vec::new();
+    d.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            let Some(s) = d.images[&im.key].separated() else { return };
+            assert_eq!(s.plates[0].name, "SpotRed");
+            assert_eq!(s.plates[0].data, [64, 192]);
+            assert_eq!(s.plates[1].name, "Black");
+            assert_eq!(s.plates[1].data, [128, 32]);
+            let mask = n.extras().mask.as_ref().expect("separate opacity mask");
+            let NodeKind::Image(alpha) = &mask.art.kind else { panic!("raster opacity mask") };
+            assert_eq!(alpha.xf, im.xf);
+            assert_eq!(image::load_from_memory(&d.images[&alpha.key].bytes).unwrap().into_luma8().into_raw(), [0, 128]);
+            placed.push((im.key.clone(), alpha.key.clone(), im.xf.as_coeffs()[0]));
+        }
+    });
+    assert_eq!(placed.len(), 2);
+    assert_eq!(placed[0].0, placed[1].0);
+    assert_eq!(placed[0].1, placed[1].1);
+    assert!(placed[0].2 > placed[1].2 * 1.9 && placed[0].2 < placed[1].2 * 2.1);
+    assert!(r.warnings.iter().all(|w| !w.contains("mixed DeviceN")), "{:?}", r.warnings);
+}
+
+/// A nonlinear function with the same corner colors, extra samples that would be truncated,
+/// and a short row that would be padded all stay on the alternate appearance path.
+#[test]
+fn an_unproven_or_malformed_duotone_uses_its_alternate_appearance() {
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let projection = "{ dup 3 -1 roll 0 4 1 roll }";
+    for (program, hex) in [("{ dup dup mul 3 -1 roll 0 4 1 roll }", "FF0000FF"), (projection, "FF0000FF00"), (projection, "FF0000")] {
+        let content = "q 80 0 0 10 10 20 cm /Im1 Do Q q 80 0 0 10 10 60 cm /Im1 Do Q";
+        let r = separation_report(&space, 2, 8, "", hex, &[&type4(program, 2)], content);
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 2, "{program} {hex}");
+        assert!(blobs.iter().all(|(blob, colorized)| !blob.is_separated() && !blob.is_cmyk() && !colorized));
+        assert!(r.document.swatches_iter().all(|s| !s.spot), "no orphaned spot swatch");
+        assert_eq!(r.warnings.iter().filter(|w| w.contains("mixed DeviceN")).count(), 1, "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_duotone_without_a_complete_bounded_scan_uses_its_alternate() {
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let wide = format!("<< /Unrelated [{}] >>", "0 ".repeat(20_000));
+    let many = vec!["null"; 2_048];
+    for (case, unrelated) in [
+        ("xref budget", many.as_slice()),
+        ("nested item budget", &[wide.as_str()][..]),
+        ("unreadable xref entry", &["garbage"][..]),
+        ("unreadable nested value", &["<< /Unrelated garbage >>"][..]),
+        ("missing reference", &["<< /Unrelated 99999 0 R >>"][..]),
+        ("malformed space-shaped array", &["<< /Unrelated [/DeviceN /Black 17] >>"][..]),
+    ] {
+        let mut extra = vec![tint.as_str()];
+        extra.extend_from_slice(unrelated);
+        let r = separation_report(&space, 2, 8, "", "FF0000FF", &extra, "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{case}");
+        let (blob, colorized) = &blobs[0];
+        assert!(!blob.is_separated() && !blob.is_cmyk() && !colorized, "{case}");
+        assert!(r.document.swatches_iter().all(|s| !s.spot), "{case}");
+        assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), "{case}: {:?}", r.warnings);
+    }
 }
 
 /// A raster drawn again is placed from what the first drawing found, as the same image at its own
@@ -942,4 +1211,306 @@ fn a_raster_drawn_twice_is_one_image_placed_twice() {
     assert_eq!(placed[0].0, placed[1].0);
     assert!(placed[0].1 > placed[1].1 * 1.9 && placed[0].1 < placed[1].1 * 2.1, "{placed:?}");
     assert_eq!(r.document.images.len(), 1);
+}
+
+/// Unrelated DeviceN attributes are scanned, but do not change the selected image's eligibility.
+#[test]
+fn unrelated_devicen_attributes_are_scanned_without_rejecting_valid_spaces() {
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    for (attributes, native) in [
+        ("<< /Subtype /DeviceN >>", true),
+        (
+            "<< /Colorants << /SpotBlue [/Separation /SpotBlue /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 0 0 0] /N 1 >>] >> >>",
+            true,
+        ),
+        ("<< /DefaultCMYK /DeviceCMYK >>", false),
+        ("<< /A 1 /A 2 >>", false),
+        ("42", false),
+        ("<< >> null", false),
+        (
+            "<< /Colorants << /SpotRed [/Separation /SpotRed /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 0 0 0] /N 1 >>] >> >>",
+            false,
+        ),
+    ] {
+        let unrelated =
+            format!("[/DeviceN [/SpotBlue] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 0 0 0] /N 1 >> {attributes}]");
+        let r = separation_report(&space, 2, 8, "", "FF0000FF", &[&tint, &unrelated], "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        assert_eq!(image_blobs(&r.document)[0].0.is_separated(), native, "{attributes}: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), !native, "{attributes}");
+    }
+}
+
+/// Reserved color-space tags are valid ink names in a colorant list.
+#[test]
+fn duotone_colorant_names_are_not_parsed_as_color_spaces() {
+    for name in ["DeviceN", "Separation", "DeviceRGB", "SpotRed"] {
+        let space = format!("[/DeviceN [/{name} /Black] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+        let tint = type4("{ exch dup 3 -1 roll 0 4 1 roll }", 2);
+        let r = separation_report(&space, 2, 8, "", "4080C020", &[&tint], "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        let blobs = image_blobs(&r.document);
+        let separated = blobs[0].0.separated().unwrap_or_else(|| panic!("{name}: {:?}", r.warnings));
+        assert_eq!(separated.plates[0].name, name);
+        assert_eq!(separated.plates[0].data, [64, 192]);
+        assert!(r.document.swatch(name).is_some_and(|s| s.spot), "{name}");
+    }
+}
+
+/// Resource overrides are diagnosed as color conditions, while transparency remains a graphics condition.
+#[test]
+fn a_duotone_cmyk_resource_override_reports_the_color_override() {
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    let image = format!(
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\nFF0000FF>\nendstream"
+    );
+    for (override_space, opacity, warning) in [(true, false, "color overrides"), (false, true, "graphics state"), (false, false, "")] {
+        let defaults = if override_space { "/ColorSpace << /DefaultCMYK /DeviceCMYK >>" } else { "" };
+        let content = if opacity { "/GS gs q 80 0 0 10 10 20 cm /Im1 Do Q" } else { "q 80 0 0 10 10 20 cm /Im1 Do Q" };
+        let page = PdfPage {
+            resources: format!("{defaults} /ExtGState << /GS << /ca 0.5 >> >> /XObject << /Im1 {} 0 R >>", first_extra(1)),
+            ..PdfPage::new(100.0, 100.0, content)
+        };
+        let r = import_with_report(&pdf_with(&[page], &[&image, &tint], None), &ImportOptions::default()).unwrap();
+        let warnings: Vec<_> = r.warnings.iter().filter(|w| w.contains("mixed DeviceN")).collect();
+        if warning.is_empty() {
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert!(image_blobs(&r.document)[0].0.is_separated());
+        } else {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains(warning), "{warnings:?}");
+            assert!(!image_blobs(&r.document)[0].0.is_separated());
+        }
+    }
+}
+
+/// An indirect colorant-name array is data even when its first ink names a color-space family.
+#[test]
+fn indirect_duotone_colorant_names_are_not_parsed_as_color_spaces() {
+    let tint = type4("{ exch dup 3 -1 roll 0 4 1 roll }", 2);
+    for name in ["DeviceN", "Separation", "SpotRed"] {
+        let names = format!("[/{name} /Black]");
+        let space = format!("[/DeviceN {} 0 R /DeviceCMYK {} 0 R]", first_extra(1) + 2, first_extra(1) + 1);
+        let r = separation_report(&space, 2, 8, "", "4080C020", &[&tint, &names], "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{name}: {:?}", r.warnings);
+        let separated = blobs[0].0.separated().unwrap_or_else(|| panic!("{name}: {:?}", r.warnings));
+        assert_eq!(separated.plates[0].name, name);
+        assert_eq!(separated.plates[0].data, [64, 192]);
+        assert_eq!(separated.plates[1].data, [128, 32]);
+        assert!(r.document.swatch(name).is_some_and(|s| s.spot), "{name}");
+    }
+}
+
+/// An all-name array is exempt only in the colorant-list position, never as a color space.
+#[test]
+fn malformed_named_color_spaces_do_not_hide_conflicting_duotone_inks() {
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+    for entry in ["[/Separation /SpotRed /DeviceCMYK /NotAFunction]", "[/DeviceN /SpotRed /DeviceCMYK /NotAFunction]", "[/Separation /SpotRed]"] {
+        for indirect in [false, true] {
+            let resource = if indirect {
+                format!("<< /ColorSpace << /Unused {} 0 R >> >>", first_extra(1) + 3)
+            } else {
+                format!("<< /ColorSpace << /Unused {entry} >> >>")
+            };
+            let mut extra = vec![tint.as_str(), resource.as_str()];
+            if indirect {
+                extra.push(entry);
+            }
+            let r = separation_report(&space, 2, 8, "", "4080C020", &extra, "q 80 0 0 10 10 20 cm /Im1 Do Q");
+            assert!(!image_blobs(&r.document)[0].0.is_separated(), "{entry} indirect={indirect}");
+            assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), "{:?}", r.warnings);
+        }
+    }
+}
+
+/// Reusing an indirect colorant list as a color space does not exempt that second use.
+#[test]
+fn a_duotone_colorant_list_reused_as_a_color_space_is_rejected() {
+    let tint = type4("{ exch dup 3 -1 roll 0 4 1 roll }", 2);
+    let space = format!("[/DeviceN {} 0 R /DeviceCMYK {} 0 R]", first_extra(1) + 2, first_extra(1) + 1);
+    let list_ref = first_extra(1) + 2;
+    let map_ref = first_extra(1) + 4;
+    let map = format!("<< /Private {list_ref} 0 R >>");
+    for (resource, indirect_map, native) in [
+        ("<< >>".to_string(), false, true),
+        (format!("<< /ColorSpace << /Unused {list_ref} 0 R >> >>"), false, false),
+        (format!("<< /ColorSpace << /Private {list_ref} 0 R >> >>"), false, false),
+        (format!("<< /ColorSpace {map_ref} 0 R >>"), true, false),
+        (format!("<< /ColorSpace << /Unused [/Pattern {list_ref} 0 R] >> >>"), false, false),
+        (format!("<< /ColorSpace << /Unused [/Indexed {list_ref} 0 R 1 <000000FFFFFF>] >> >>"), false, false),
+        (format!("<< /ColorSpace << /Unused [/Separation /Other {list_ref} 0 R {} 0 R] >> >>", first_extra(1) + 1), false, false),
+        (format!("<< /ColorSpace << /Unused [/DeviceN [/Other] {list_ref} 0 R {} 0 R] >> >>", first_extra(1) + 1), false, false),
+        ("<< /ColorSpace << /Unused [/Pattern /DeviceRGB] >> >>".to_string(), false, true),
+        ("<< /ColorSpace << /Unused [/Indexed /DeviceRGB 1 <000000FFFFFF>] >> >>".to_string(), false, true),
+        ("<< /ColorSpace 999 0 R >>".to_string(), false, false),
+        (format!("<< /ColorSpace {} 0 R >>", first_extra(1) + 3), false, false),
+    ] {
+        let mut extra = vec![tint.as_str(), "[/Separation /Black]", resource.as_str()];
+        if indirect_map {
+            extra.push(&map);
+        }
+        let r = separation_report(&space, 2, 8, "", "4080C020", &extra, "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        assert_eq!(image_blobs(&r.document)[0].0.is_separated(), native, "{resource}: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), !native);
+    }
+}
+
+/// Private colorized-image keys cannot overwrite a different artwork resource.
+#[test]
+fn separation_private_image_keys_do_not_replace_artwork() {
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
+    for (missing, dangling) in [(false, false), (true, false), (false, true)] {
+        let mut d = doc(ColorMode::Cmyk, Some(spot.clone()));
+        let original = d.images["pic"].clone();
+        let collision = "pic\u{0}colorized";
+        d.images.insert(collision.into(), original.clone());
+        let mut copy = None;
+        d.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                copy = Some(n.clone());
+            }
+        });
+        let mut copy = copy.unwrap();
+        copy.id = d.alloc_id();
+        d.insert(d.default_layer(), 1, copy.clone()).unwrap();
+        copy.id = d.alloc_id();
+        copy.extras_mut().colorize = None;
+        let NodeKind::Image(im) = &mut copy.kind else { panic!("image") };
+        im.key = collision.into();
+        d.insert(d.default_layer(), 2, copy).unwrap();
+        if missing {
+            d.images.remove("pic");
+        }
+        if dangling {
+            d.images.remove(collision);
+        }
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations"}})).unwrap();
+        let job = plan(&d, &PrintOptions { settings, ..Default::default() }).unwrap();
+        let plate = job.plates.last().unwrap();
+        let mut keys = vec![];
+        plate.walk(|n| {
+            if n.extras().colorize.is_some()
+                && let NodeKind::Image(im) = &n.kind
+            {
+                keys.push(im.key.clone());
+            }
+        });
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1], "repeated uses share preserved pixels");
+        if missing {
+            assert_eq!(keys[0], "pic");
+            assert!(!plate.images.contains_key(&keys[0]));
+        } else {
+            assert_ne!(keys[0], collision);
+            assert_eq!(plate.images[&keys[0]], original);
+        }
+        if dangling {
+            assert!(!plate.images.contains_key(collision), "a missing artwork image stays unresolved");
+        } else {
+            assert_eq!(plate.images[collision].coverage().unwrap().2, [0, 0], "ordinary artwork remains separated");
+        }
+    }
+}
+
+/// Reserved ink names are renamed consistently and still convert to process coverage.
+#[test]
+fn duotone_registration_named_spot_converts_to_process() {
+    let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    for source in ["#5BRegistration#5D", "SpotRed"] {
+        let space = format!("[/DeviceN [/Black /{source}] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
+        let r = separation_report(&space, 2, 8, "", "4080C020", &[&tint], "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        let blobs = image_blobs(&r.document);
+        let separated = blobs[0].0.separated().unwrap();
+        let name = &separated.plates[1].name;
+        assert_ne!(name, vectorcraft_color::swatch::REGISTRATION);
+        assert!(r.document.swatch(name).is_some_and(|s| s.spot && s.global));
+        assert_eq!(separated.plates[1].data, [128, 32]);
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations", "spotsToProcess": true}})).unwrap();
+        let inks = crate::print::print_inks(&r.document, &settings).0;
+        assert!(!inks.is_empty());
+        assert!(inks.iter().all(|i| !i.spot));
+        let magenta = plate_document(&r.document, &settings, "Magenta");
+        let converted = image_blobs(&magenta);
+        let coverage = converted[0].0.coverage().unwrap().2;
+        // The spot's first sample is stronger; the Black plate has the opposite order.
+        assert!(coverage[0] > coverage[1], "the spot must contribute to its process channels: {coverage:?}");
+    }
+}
+
+/// Renamed source inks keep distinct swatches and print plates across solid and raster uses.
+#[test]
+fn imported_spot_names_remain_distinct_across_solids_and_rasters() {
+    for reverse in [false, true] {
+        for raster_first in [false, true] {
+            for with_rasters in [false, true] {
+                let mut sources = ["#5BRegistration#5D", "#5BRegistration#5D#202"];
+                if reverse {
+                    sources.reverse();
+                }
+                let base = first_extra(1);
+                let spaces = sources
+                    .map(|source| format!("[/DeviceN [/Black /{source}] /DeviceCMYK {} 0 R]", base + 4 + usize::from(source.ends_with("202"))));
+                let red = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+                let cyan = type4("{ exch 0 0 3 -1 roll }", 2);
+                let images: Vec<_> = (0..2).map(|i| format!(
+                    "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {} 0 R /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\n4080C020>\nendstream", base + 2 + i
+                )).collect();
+                let resources =
+                    format!("/ColorSpace << /CS0 {} 0 R /CS1 {} 0 R >> /XObject << /Im0 {base} 0 R /Im1 {} 0 R >>", base + 2, base + 3, base + 1);
+                let solids = "/CS0 cs 0 1 scn 0 0 10 10 re f /CS1 cs 0 1 scn 20 0 10 10 re f /CS0 cs 0 1 scn 40 0 10 10 re f";
+                let rasters = if with_rasters { "q 20 0 0 10 0 20 cm /Im0 Do Q q 20 0 0 10 30 20 cm /Im1 Do Q" } else { "" };
+                let content = if raster_first { format!("{rasters} {solids}") } else { format!("{solids} {rasters}") };
+                let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, &content) };
+                let bytes = pdf_with(&[page], &[&images[0], &images[1], &spaces[0], &spaces[1], &red, &cyan], None);
+                let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+                let d = &r.document;
+                let spots: Vec<_> = d.swatches_iter().filter(|s| s.spot).collect();
+                assert_eq!(spots.len(), 2);
+                assert_ne!(spots[0].name, spots[1].name, "distinct source inks must not merge");
+                assert!(spots.iter().all(|s| s.name != vectorcraft_color::swatch::REGISTRATION));
+                let expected =
+                    sources.map(|source| if source.ends_with("202") { Color::cmyk(1.0, 0.0, 0.0, 0.0) } else { Color::cmyk(0.0, 1.0, 1.0, 0.0) });
+                let names = expected
+                    .map(|color| spots.iter().find(|s| s.paint.color() == Some(color)).expect("each source keeps its alternate color").name.clone());
+                let mut links = Vec::new();
+                d.walk(|n| {
+                    for item in &n.appearance.items {
+                        if let Paint::Solid { swatch: Some(name), .. } = item.paint() {
+                            links.push(name.clone());
+                        }
+                    }
+                });
+                assert_eq!(links, [names[0].clone(), names[1].clone(), names[0].clone()]);
+                let blobs = image_blobs(d);
+                assert_eq!(blobs.len(), if with_rasters { 2 } else { 0 });
+                for ((blob, _), name) in blobs.iter().zip(&names) {
+                    let separated = blob.separated().expect("the raster keeps its native plates");
+                    assert_eq!(&separated.plates[1].name, name);
+                    assert_eq!(separated.plates[1].data, [128, 32]);
+                }
+                let settings: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations"}})).unwrap();
+                let inks = crate::print::print_inks(d, &settings).0;
+                let plate_names: Vec<_> = inks.iter().filter(|ink| ink.spot).map(|ink| &ink.name).collect();
+                assert_eq!(plate_names.len(), 2);
+                assert!(names.iter().all(|name| plate_names.contains(&name)));
+                assert!(r.warnings.iter().all(|w| !w.contains("mixed DeviceN")), "{:?}", r.warnings);
+            }
+        }
+    }
+}
+
+/// Application-private references to colorant lists do not become color-space declarations.
+#[test]
+fn private_duotone_colorant_list_references_keep_plates() {
+    let tint = type4("{ exch dup 3 -1 roll 0 4 1 roll }", 2);
+    let space = format!("[/DeviceN {} 0 R /DeviceCMYK {} 0 R]", first_extra(1) + 2, first_extra(1) + 1);
+    for private in [format!("{} 0 R", first_extra(1) + 2), "999 0 R".into()] {
+        let info = format!("<< /PieceInfo << /App << /LastModified (D:20260101000000Z) /Private {private} >> >> >>");
+        let r = separation_report(&space, 2, 8, "", "4080C020", &[&tint, "[/Separation /Black]", &info], "q 80 0 0 10 10 20 cm /Im1 Do Q");
+        let valid = !private.starts_with("999");
+        assert_eq!(image_blobs(&r.document)[0].0.is_separated(), valid, "{:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), !valid);
+    }
 }

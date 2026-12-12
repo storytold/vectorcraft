@@ -84,6 +84,7 @@ impl<'p> Builder<'p> {
             jpeg_keys: HashSet::new(),
             intent_cmyk: None,
             separation_paints: HashMap::new(),
+            mixed_raster_declines: HashSet::new(),
             fill_overprint: (false, 0),
             opaque: HashSet::new(),
             warnings: vec![],
@@ -1087,6 +1088,99 @@ impl<'p> Builder<'p> {
         Some((self.colors.native(space, &[1.0])?.paint(), gray))
     }
 
+    /// Place a DeviceN image of one process plate and one spot ink as one native separated TIFF,
+    /// a plate per ink in source order. `false` when the image's space doesn't mix a spot ink with
+    /// other colorants, and, with a warning, when such an image can't be kept that way: the caller
+    /// then draws its alternate appearance. A drawing context
+    /// that can't keep it (overprint, blending, opacity, masks, groups) is decided apart from
+    /// a plain one, so the same image drawn plainly elsewhere still keeps its plates.
+    pub(super) fn draw_mixed_raster(&mut self, key: u128, r: &craft::pdf::interpret::RasterImage<'_>, transform: Affine) -> bool {
+        use crate::import_image::{mixed_ink_pixels, mixed_ink_samples, mixed_ink_space};
+        use vectorcraft_doc::separated::Separated;
+
+        let key = key ^ 0xf183_5fd4_52cf_a495_d59b_ea39_86e3_1c79;
+        let mkey = key ^ 0x5_3a5c;
+        // The interpreter wraps each draw in a group for the image's fill opacity and blend.
+        // Check that group and any enclosing transparency groups before consulting the cache.
+        let plain = self.nested == 0
+            // The overprint mode only matters while overprint is on.
+            && !self.fill_overprint.0
+            && self.blend == BlendMode::Normal
+            && self.mask.is_none()
+            && self.stack.iter().all(|f| match &f.kind {
+                FrameKind::Group { opacity, blend, mask, isolate, knockout } => {
+                    *opacity == 1.0 && *blend == BlendMode::Normal && mask.is_none() && !isolate && !knockout
+                }
+                _ => true,
+            });
+        let color_override = self.scan.cmyk_defaults.get(&r.stream().dict().obj_id()) != Some(&false);
+        let plain = plain && !color_override;
+        let (w, h) = (r.width(), r.height());
+        if plain && let Some(&(sx, sy)) = self.raster_scales.get(&key) {
+            let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
+            let mask = self.placed_alpha_mask(mkey, w, h, xf);
+            self.add_image_masked(key, || None, xf, mask, None);
+            return true;
+        }
+        if self.mixed_raster_declines.contains(&(key, plain)) {
+            return false;
+        }
+        let Some((space, names)) = mixed_ink_space(r.stream()) else { return false };
+        let read = (|| {
+            if color_override {
+                return Err(
+                    "mixed DeviceN images with unsupported ink definitions, tint transforms, or color overrides use their alternate appearance",
+                );
+            }
+            if !plain {
+                return Err("mixed DeviceN images with unsupported graphics state use their alternate appearance");
+            }
+            let bad_samples = "mixed DeviceN images with unsupported or unreadable samples or masks use their alternate appearance";
+            let pixels = mixed_ink_pixels(r, names.len()).ok_or(bad_samples)?;
+            let (mut plates, spot, color) = self
+                .colors
+                .mixed_raster_inks(&space, &names)
+                .ok_or("mixed DeviceN images with unsupported ink definitions, tint transforms, or color overrides use their alternate appearance")?;
+            let img = mixed_ink_samples(r, &names, pixels).ok_or(bad_samples)?;
+            let [first, second] = &mut plates;
+            first.data.reserve_exact(pixels);
+            second.data.reserve_exact(pixels);
+            for &[a, b] in img.samples.as_chunks::<2>().0 {
+                first.data.push(a);
+                second.data.push(b);
+            }
+            let unread = "mixed DeviceN images whose separated image could not be stored use their alternate appearance";
+            let separated = Separated::new(w, h, Vec::from(plates)).ok_or(unread)?;
+            let blob = ImageBlob::separated_tiff(&separated, None, &[]).ok_or(unread)?;
+            let alpha = match img.alpha {
+                Some(a) if a.data.iter().any(|&v| v != 255) => {
+                    Some(ImageBlob::new("image/png", super::state::gray_png(a.data, a.width, a.height).ok_or(unread)?))
+                }
+                _ => None,
+            };
+            Ok((blob, alpha, spot, color, img.scale_factors))
+        })();
+        let (blob, alpha, spot, color, (sx, sy)) = match read {
+            Ok(image) => image,
+            Err(why) => {
+                self.mixed_raster_declines.insert((key, plain));
+                self.warn(why);
+                return false;
+            }
+        };
+        if let Some(alpha) = alpha {
+            let k = alpha.content_key();
+            self.images.insert(k.clone(), alpha);
+            self.image_keys.insert(mkey, (k, w, h));
+        }
+        let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
+        let mask = self.placed_alpha_mask(mkey, w, h, xf);
+        self.colors.mark_raster_ink(&names[spot], color);
+        self.add_image_masked(key, || Some((blob, w, h)), xf, mask, None);
+        self.raster_scales.insert(key, (sx, sy));
+        true
+    }
+
     pub(super) fn add_image(&mut self, key: u128, make: impl FnOnce() -> Option<(ImageBlob, u32, u32)>, xf: Affine) {
         self.add_image_masked(key, make, xf, None, None);
     }
@@ -1106,9 +1200,7 @@ impl<'p> Builder<'p> {
         if self.opaque.contains(&mkey) {
             return Ok(None);
         }
-        let (k, mw, mh) = if let Some(v) = self.image_keys.get(&mkey).cloned() {
-            v
-        } else {
+        if !self.image_keys.contains_key(&mkey) {
             let mut alpha = None;
             r.with_rgba(|_, a| alpha = Some(a), None);
             let alpha = alpha.ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
@@ -1129,15 +1221,19 @@ impl<'p> Builder<'p> {
             let blob = ImageBlob::new("image/png", png);
             let k = blob.content_key();
             self.images.insert(k.clone(), blob);
-            self.image_keys.insert(mkey, (k.clone(), a.width, a.height));
-            (k, a.width, a.height)
-        };
+            self.image_keys.insert(mkey, (k, a.width, a.height));
+        }
+        Ok(self.placed_alpha_mask(mkey, w, h, transform))
+    }
+
+    fn placed_alpha_mask(&mut self, mkey: u128, w: u32, h: u32, transform: Affine) -> Option<OpacityMask> {
+        let (k, mw, mh) = self.image_keys.get(&mkey).cloned()?;
         let xf = transform * Affine::scale_non_uniform(f64::from(w) / f64::from(mw.max(1)), f64::from(h) / f64::from(mh.max(1)));
         let art = Node::new(
             self.id(),
             NodeKind::Image(Box::new(ImageObject { key: k, width: mw, height: mh, xf, link: None, placement: Default::default(), pixels: None })),
         );
-        Ok(Some(OpacityMask::new(art, true)))
+        Some(OpacityMask::new(art, true))
     }
 
     /// An image of key `key` (its blob made by `make` the first time), placed by `xf`, with opacity
