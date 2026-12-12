@@ -1073,3 +1073,141 @@ fn redefined_default_style_paints_the_type_path_in_one_undo_step() {
     assert_eq!(type_path(&s, id), expected);
     assert_eq!(text(&s, id).runs, runs);
 }
+
+/// Null target keys preserve active-row transparency targeting and leave the type object unchanged.
+#[test]
+fn null_targets_preserve_the_active_type_path_transparency_row() {
+    for key in ["ids", "id"] {
+        let mut s = session();
+        let id = area(&mut s);
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        let runs = text(&s, id).runs;
+        let object = s.doc().unwrap().doc.node(id).unwrap().clone();
+        let before = type_path(&s, id);
+        let n = undo_len(&s);
+        let mut params = json!({"opacity": 40});
+        params[key] = Value::Null;
+        s.execute("transparency.set", &params).unwrap();
+        assert_eq!(type_path(&s, id).fill().unwrap().opacity, 0.4);
+        assert_eq!(text(&s, id).runs, runs);
+        let after = s.doc().unwrap().doc.node(id).unwrap();
+        assert_eq!(after.appearance, object.appearance);
+        assert_eq!(after.opacity, object.opacity);
+        assert_eq!(undo_len(&s), n + 1);
+        s.execute("transparency.set", &params).unwrap();
+        assert_eq!(undo_len(&s), n + 1, "unchanged opacity records no step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(type_path(&s, id), before);
+    }
+}
+
+/// Advanced arrow controls edit all selected type path strokes together, preserving characters
+/// and object appearances; repeated scales and absent strokes record no undo step.
+#[test]
+fn advanced_arrows_edit_selected_type_paths() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    let n = undo_len(&s);
+    s.execute("stroke.setAdvanced", &json!({"arrowScale": [150, 250]})).unwrap();
+    assert_eq!(undo_len(&s), n, "an absent stroke stays absent");
+    s.execute("stroke.set", &json!({"startArrow": "Triangle", "endArrow": "Circle", "weight": 3})).unwrap();
+    let originals = [a, b].map(|id| (s.doc().unwrap().doc.node(id).unwrap().appearance.clone(), text(&s, id).runs));
+    let before = type_path(&s, a);
+    let n = undo_len(&s);
+    let params = json!({"ids": null, "id": null, "arrowScale": [150, 250]});
+    s.execute("stroke.setAdvanced", &params).unwrap();
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("stroke.setAdvanced", &params).unwrap();
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("stroke.setAdvanced", &json!({"swapArrows": true})).unwrap();
+    assert_eq!(undo_len(&s), n + 2);
+    for (id, original) in [a, b].into_iter().zip(originals) {
+        let ap = type_path(&s, id);
+        let stroke = ap.stroke().unwrap();
+        let was = before.stroke().unwrap();
+        assert_eq!(stroke.start_arrow, was.end_arrow);
+        assert_eq!(stroke.end_arrow, was.start_arrow);
+        assert_eq!(stroke.arrow_scale, (250.0, 150.0));
+        assert_eq!(text(&s, id).runs, original.1);
+        assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance, original.0);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(type_path(&s, a).stroke().unwrap().start_arrow, before.stroke().unwrap().start_arrow);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(type_path(&s, a), before);
+    assert_eq!(type_path(&s, b), before);
+}
+
+/// Profile flips use the selected type path's active stroke row, leaving other rows and the
+/// type's characters and appearance unchanged; invalid targeting is rejected before editing.
+#[test]
+fn advanced_profile_flips_edit_the_active_type_path_stroke() {
+    use vectorcraft_doc::{AppearanceItem, StrokeLayer};
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("stroke.set", &json!({"profile": "taperStart"})).unwrap();
+    let mut ap = type_path(&s, id);
+    let lower = ap.items.iter().position(|item| !item.is_fill()).unwrap();
+    ap.items.push(AppearanceItem::Stroke(StrokeLayer::new(solid("#0000ff"), 5.0)));
+    s.edit("Prepare type path rows", |d, _| {
+        if let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind {
+            t.type_path_paint = Some(Box::new(ap.clone()));
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": lower})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let runs = text(&s, id).runs;
+    let n = undo_len(&s);
+    for params in [
+        json!({"flipProfile": "along", "item": 99}),
+        json!({"flipProfile": "along", "aligned": "bad"}),
+        json!({"flipProfile": "along", "target": "bad"}),
+    ] {
+        assert!(s.execute("stroke.setAdvanced", &params).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_len(&s), n);
+    }
+    s.execute("stroke.setAdvanced", &json!({"id": null, "flipProfile": "along"})).unwrap();
+    let flipped = type_path(&s, id);
+    assert_ne!(flipped.stroke_at(Some(lower)).unwrap().profile, ap.stroke_at(Some(lower)).unwrap().profile);
+    assert_eq!(flipped.stroke(), ap.stroke(), "the top stroke stays unchanged");
+    assert_eq!(text(&s, id).runs, runs);
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance, before.node(id).unwrap().appearance);
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(type_path(&s, id), ap);
+}
+
+/// Setting and clearing a width profile targets selected type path strokes and records one step
+/// only for changed rows, preserving the characters and the type object's appearance.
+#[test]
+fn width_profile_set_edits_selected_type_paths() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    let runs = text(&s, id).runs;
+    let object = s.doc().unwrap().doc.node(id).unwrap().appearance.clone();
+    let before = type_path(&s, id);
+    let n = undo_len(&s);
+    let params = json!({"ids": null, "points": [[0, 0, 0], [1, 1, 2]]});
+    s.execute("stroke.widthProfile.set", &params).unwrap();
+    assert!(type_path(&s, id).stroke().unwrap().profile.is_some());
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("stroke.widthProfile.set", &params).unwrap();
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("stroke.widthProfile.set", &json!({"points": null})).unwrap();
+    assert_eq!(type_path(&s, id), before);
+    assert_eq!(undo_len(&s), n + 2);
+    assert_eq!(text(&s, id).runs, runs);
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance, object);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(type_path(&s, id).stroke().unwrap().profile.is_some());
+}

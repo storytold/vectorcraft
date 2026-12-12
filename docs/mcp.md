@@ -998,10 +998,11 @@ perspective, other objects and targets that are hidden, locked or outside the is
 leaves the previous selection unchanged. Attaching selected type to perspective ends type path mode and keeps the
 object selection. While only type paths are selected, `paint.setFill`, `paint.setStroke`, `paint.none`,
 `paint.swap`, `paint.default`, `paint.invert`, `paint.complement`, `paint.editGradient`, `paint.setGradientGeom`,
-`stroke.set`, `stroke.weightUp` and `stroke.weightDown` without non-null `ids` or `id` paint the type path's own fill
-and stroke and leave the characters as they are; `item` names a fill or stroke of the type path, and `paint.proxies` and the Stroke
-panel show its paint and stroke. Without `item`, a paint or stroke edit uses the active row only when every target
-has the edited kind at that index; otherwise it uses the topmost row of that kind. Paint opacity proxies use the
+`stroke.set`, `stroke.setAdvanced`, `stroke.widthProfile.set`, `stroke.weightUp` and `stroke.weightDown` without
+non-null `ids` or `id` paint the type path's own fill and stroke and leave the characters as they are; `item` names a
+fill or stroke of the type path, and `paint.proxies` and the Stroke panel show its paint and stroke. Without `item`,
+a paint or stroke edit uses the active row only when every target has the edited kind at that index; otherwise it
+uses the topmost row of that kind. Paint opacity proxies use the
 same resolution. For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient
 once across the targeted type paths' bounds: geometric bounds for fills, stroke paint bounds for strokes. The
 default `span: "object"` fits each path separately; invalid span values are refused. A click or a marquee on a type

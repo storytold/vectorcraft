@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Options",
             [],
             None,
-            "{arrowScale?: [start %, end %], swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, a null ids or id counting as none; without item, a Live Paint group's edges take them and its faces are left alone)",
+            "{arrowScale?: [start %, end %], swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (selected type paths without non-null ids or id edit their own stroke rows, as stroke.set; with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, a null ids or id counting as none; without item, a Live Paint group's edges take them and its faces are left alone)",
             has_doc,
             stroke_advanced
         ),
@@ -698,6 +698,9 @@ pub(crate) fn flip_profile(p: &WidthProfile, along: bool) -> WidthProfile {
     WidthProfile { points: pts }
 }
 
+/// Edit arrowheads, profiles, and brushes on the targeted stroke rows. Selected type paths use
+/// their own rows in one undo step, recording none when no row changes; explicit object targets
+/// and new-art defaults retain their usual routing.
 fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.setAdvanced";
     let scale = match p.get("arrowScale") {
@@ -732,11 +735,8 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
     let bucket_p = if brush.is_none() { super::paint::tool_color_params(s, p, C, true)? } else { None };
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
+    let type_paths = if bucket { vec![] } else { super::typepath::targets(s, p)? };
     let item = item_target(s, p, C)?.of_kind(s, false);
-    let (ids, skipped) = if bucket { (vec![], false) } else { item.targets_and_skipped(s, p, false)? };
-    let new_art = bucket || (no_targets(&ids, p) && !skipped);
-    // The art of a graph design in a series keeps the design's stroke.
-    let ids = super::appearance::drop_design_art_rows(s, ids, item, false, C)?;
     let arrows_and_profile = |st: &mut StrokeLayer| {
         if let Some(sc) = scale {
             st.arrow_scale = sc;
@@ -749,6 +749,25 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
             st.profile = Some(flip_profile(pr, along));
         }
     };
+    if !type_paths.is_empty() {
+        let index = super::typepath::item(s, p, &type_paths, false, C)?;
+        super::typepath::edit(s, &type_paths, "Stroke", |ap, _, _| {
+            let Some(st) = ap.stroke_at_mut(index) else { return Ok(()) };
+            arrows_and_profile(st);
+            if let Some(b) = &brush {
+                if st.brush != *b {
+                    st.brush_options.clear();
+                }
+                st.brush = b.clone();
+            }
+            Ok(())
+        })?;
+        return ok();
+    }
+    let (ids, skipped) = if bucket { (vec![], false) } else { item.targets_and_skipped(s, p, false)? };
+    let new_art = bucket || (no_targets(&ids, p) && !skipped);
+    // The art of a graph design in a series keeps the design's stroke.
+    let ids = super::appearance::drop_design_art_rows(s, ids, item, false, C)?;
     // As stroke.set: with nothing selected, for the next object drawn.
     if new_art
         && (scale.is_some() || swap || flip.is_some())

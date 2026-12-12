@@ -2310,7 +2310,8 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
 /// Set object or row transparency. With selected type paths and no non-null ids or id, only opacity and blend
 /// on an explicit or active row are supported; matching rows change together in one undo step.
 /// Invalid blend values and requests without opacity or blend are refused before editing;
-/// omitted properties remain omitted when forwarding a type path row edit.
+/// omitted properties remain omitted when forwarding a type path row edit. Null target keys count as omitted
+/// when resolving the active type path row.
 fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "transparency.set";
     if !super::typepath::targets(s, p)?.is_empty() {
@@ -2322,7 +2323,12 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
         if super::appearance::targets_contents(p)? {
             return Err(bad(C, "`target: contents` is not supported on selected type paths; give ids to edit the type object"));
         }
-        let ItemTarget::Item { index, .. } = item_target(s, p, C)? else {
+        let mut row_params = p.clone();
+        if let Some(params) = row_params.as_object_mut() {
+            params.remove("ids");
+            params.remove("id");
+        }
+        let ItemTarget::Item { index, .. } = item_target(s, &row_params, C)? else {
             return Err(bad(C, "select a type path fill or stroke row or give `item`; give ids to edit the type object's own transparency"));
         };
         check_numbers(p, &["opacity"], C)?;
