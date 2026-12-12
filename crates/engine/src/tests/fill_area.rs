@@ -255,6 +255,64 @@ fn fill_area_keeps_outline_parts_on_the_mask_edge() {
     assert_eq!((undo_len(&s), stack(&s)), (undo, kids));
 }
 
+/// `ids` clipped by a compound path of `parts` (x, y, side) under `rule`, each a square, or a circle
+/// with `round`, as the clipping group's id.
+fn clip_by_compound(s: &mut Session, ids: &[NodeId], parts: &[(f64, f64, f64)], round: bool, rule: &str) -> NodeId {
+    let kind = if round { "shape.ellipse" } else { "shape.rectangle" };
+    let parts: Vec<u64> =
+        parts.iter().map(|&(x, y, w)| id_of(&s.execute(kind, &json!({"x": x, "y": y, "width": w, "height": w})).unwrap()).0).collect();
+    s.execute("select.set", &json!({"ids": parts})).unwrap();
+    let mask = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    s.execute("path.setFillRule", &json!({"rule": rule})).unwrap();
+    let ids: Vec<u64> = ids.iter().map(|i| i.0).chain([mask.0]).collect();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap())
+}
+
+/// A compound clipping mask of two copies of one square under even-odd shows nothing, so neither
+/// the art it clips nor the mask's own outline bounds an area, unless a stroke on the mask draws
+/// that outline. A ring mask of two squares or two
+/// circles under even-odd still bounds its hole with its inner outline.
+#[test]
+fn fill_area_finds_nothing_in_an_even_odd_mask_that_shows_nothing() {
+    for fill in [true, false] {
+        let mut s = session();
+        if !fill {
+            s.execute("paint.setFill", &json!({"none": true})).unwrap();
+        }
+        let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        clip_by_compound(&mut s, &[square], &[(0.0, 0.0, 100.0), (0.0, 0.0, 100.0)], false, "evenOdd");
+        deselect(&mut s);
+        let (undo, kids) = (undo_len(&s), stack(&s));
+        assert!(s.execute("shapeBuilder.copyRegion", &json!({"point": [50, 50]})).is_err(), "fill {fill}");
+        assert_eq!((undo_len(&s), stack(&s)), (undo, kids));
+    }
+
+    // A stroke on that mask draws its outline, which then bounds the square.
+    let mut s = session();
+    let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let clip = clip_by_compound(&mut s, &[square], &[(0.0, 0.0, 100.0), (0.0, 0.0, 100.0)], false, "evenOdd");
+    let mask = node(&s, clip).children().unwrap()[0].id;
+    s.edit("stroke the mask", |d, _| {
+        d.node_mut(mask).unwrap().appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        Ok(())
+    })
+    .unwrap();
+    deselect(&mut s);
+    let r = s.execute("shapeBuilder.copyRegion", &json!({"point": [50, 50]})).unwrap();
+    assert!((area(&s, id_of(&r)) - 10000.0).abs() < 1.0, "{}", area(&s, id_of(&r)));
+
+    for (round, hole) in [(false, 2500.0), (true, std::f64::consts::PI * 625.0)] {
+        let mut s = session();
+        s.execute("paint.setFill", &json!({"none": true})).unwrap();
+        let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        clip_by_compound(&mut s, &[square], &[(0.0, 0.0, 100.0), (25.0, 25.0, 50.0)], round, "evenOdd");
+        deselect(&mut s);
+        let r = s.execute("shapeBuilder.copyRegion", &json!({"point": [50, 50]})).unwrap();
+        assert!((area(&s, id_of(&r)) - hole).abs() < 2.0, "round {round}: {}", area(&s, id_of(&r)));
+    }
+}
+
 /// In a clipping group inside another, clipped art shows only where both masks show it.
 #[test]
 fn fill_area_takes_art_in_nested_clipping_groups_only_where_every_mask_shows_it() {
