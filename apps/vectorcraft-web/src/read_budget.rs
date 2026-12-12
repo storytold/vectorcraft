@@ -4,6 +4,8 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use vectorcraft_ui_egui::i18n;
+
 use crate::host::MAX_OPEN_BYTES;
 
 /// Why a dropped or pasted file was not read.
@@ -19,13 +21,22 @@ pub(crate) enum Unread {
 
 /// The status line for `name`, a dropped or pasted file that was not read.
 pub(crate) fn unread_text(name: &str, why: Unread) -> String {
-    let cap = MAX_OPEN_BYTES >> 20;
+    unread_text_with(name, why, |template| i18n::t(template).to_owned())
+}
+
+/// Translate the stable template before inserting file data, which may itself contain placeholders.
+fn unread_text_with(name: &str, why: Unread, translate: impl FnOnce(&str) -> String) -> String {
+    let cap = (MAX_OPEN_BYTES >> 20).to_string();
     match why {
-        Unread::NoSize => format!("Couldn't read {name}: the browser didn't report its size"),
-        Unread::TooLarge { size } => format!("Couldn't read {name}: its {size} bytes are over the {cap} MiB a dropped or pasted file can have"),
-        Unread::Busy { size, held } => {
-            format!("Couldn't read {name}: its {size} bytes don't fit beside the {held} bytes of files still being read ({cap} MiB at once)")
-        }
+        Unread::NoSize => i18n::fmt(&translate("Couldn't read {name}: the browser didn't report its size"), &[("name", name)]),
+        Unread::TooLarge { size } => i18n::fmt(
+            &translate("Couldn't read {name}: its {size} bytes are over the {cap} MiB a dropped or pasted file can have"),
+            &[("name", name), ("size", &size.to_string()), ("cap", &cap)],
+        ),
+        Unread::Busy { size, held } => i18n::fmt(
+            &translate("Couldn't read {name}: its {size} bytes don't fit beside the {held} bytes of files still being read ({cap} MiB at once)"),
+            &[("name", name), ("size", &size.to_string()), ("held", &held.to_string()), ("cap", &cap)],
+        ),
     }
 }
 
@@ -86,7 +97,8 @@ impl ReadBudget {
             return Err(Unread::TooLarge { size });
         }
         let held = self.held();
-        // At most MAX_OPEN_BYTES here, so the conversion is exact.
+        // Round up fractional reports so their reservation never understates the size.
+        // At most MAX_OPEN_BYTES here, so the rounded conversion is exact.
         let bytes = size.ceil() as usize;
         if held.saturating_add(bytes) > MAX_OPEN_BYTES {
             return Err(Unread::Busy { size, held });
@@ -143,6 +155,35 @@ mod tests {
         let busy = unread_text("b.png", Unread::Busy { size: 40.0, held: 1234 });
         assert!(busy.contains("40 bytes") && busy.contains("1234 bytes"), "{busy}");
         assert!(unread_text("c.png", Unread::NoSize).contains("size"));
+    }
+
+    #[test]
+    fn rejection_templates_are_translated_before_file_data_is_inserted() {
+        let cases = [
+            (Unread::NoSize, "Couldn't read {name}: the browser didn't report its size", "Sin tamaño: {name}", "Sin tamaño: {size}.png".to_owned()),
+            (
+                Unread::TooLarge { size: CAP + 1.0 },
+                "Couldn't read {name}: its {size} bytes are over the {cap} MiB a dropped or pasted file can have",
+                "Límite {cap} MiB: {size} bytes, {name}",
+                format!("Límite {} MiB: {} bytes, {{size}}.png", MAX_OPEN_BYTES >> 20, CAP + 1.0),
+            ),
+            (
+                Unread::Busy { size: 40.0, held: 1234 },
+                "Couldn't read {name}: its {size} bytes don't fit beside the {held} bytes of files still being read ({cap} MiB at once)",
+                "En uso {held} bytes: {name}, {size} bytes, límite {cap} MiB",
+                format!("En uso 1234 bytes: {{size}}.png, 40 bytes, límite {} MiB", MAX_OPEN_BYTES >> 20),
+            ),
+        ];
+        for (why, english, translated, expected) in cases {
+            let shown = unread_text_with("{size}.png", why, |key| {
+                assert_eq!(key, english, "the lookup must use a stable template without file data");
+                translated.to_owned()
+            });
+            assert_eq!(shown, expected, "translated placeholders can be reordered without rewriting the filename");
+            let fallback = unread_text_with("{size}.png", why, str::to_owned);
+            assert_eq!(fallback, unread_text("{size}.png", why), "missing translations retain the English message");
+            assert!(fallback.contains("{size}.png"), "filename placeholders stay literal");
+        }
     }
 
     #[test]
