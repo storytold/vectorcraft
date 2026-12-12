@@ -304,6 +304,7 @@ fn open_abandoned(path: &Path) -> Option<(Held, u64)> {
 /// again: the caller writes the reports to the log. Each file is opened once.
 pub fn take_previous(dir: &Path) -> Option<String> {
     let mut found: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .inspect_err(|e| log::debug!("hang reports: listing the folder failed: {:?}", e.kind()))
         .ok()?
         .take(MAX_SCANNED_ENTRIES)
         .filter_map(Result::ok)

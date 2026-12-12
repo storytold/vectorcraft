@@ -584,23 +584,48 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&'static str], limit: usize)
         };
         // A paste sent by automation reads only what its roots allow.
         match path.to_str() {
-            Some(p) => vectorcraft_engine::file_access::check_read(p).ok()?,
+            Some(p) => {
+                if vectorcraft_engine::file_access::check_read(p).is_err() {
+                    log::debug!("clipboard: reading a copied file failed: refused by the file access rules");
+                    return None;
+                }
+            }
             // A lossy name would check another file than the one opened.
             None if vectorcraft_engine::file_access::current().is_none() => {}
             None => return None,
         }
         // A device or pipe may never end: only a regular file is read whole.
-        if !std::fs::metadata(&path).ok()?.is_file() {
-            return None;
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return None,
+            Err(e) => {
+                log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+                return None;
+            }
         }
-        let mut file = std::fs::File::open(&path).ok()?;
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) => {
+                log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+                return None;
+            }
+        };
         // The file opened may not be the one looked at: its size is checked before any read.
-        let meta = file.metadata().ok()?;
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+                return None;
+            }
+        };
         if !meta.is_file() || meta.len() > limit as u64 {
             return None;
         }
         let mut head = Vec::with_capacity(FILE_HEAD);
-        (&mut file).take(FILE_HEAD as u64).read_to_end(&mut head).ok()?;
+        if let Err(e) = (&mut file).take(FILE_HEAD as u64).read_to_end(&mut head) {
+            log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+            return None;
+        }
         let mime = file_flavour(&path.to_string_lossy(), &head, mimes)?;
         let data = read_rest(file, head, limit)?;
         (!data.is_empty()).then_some(Flavour { mime, data })
@@ -612,7 +637,10 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&'static str], limit: usize)
 /// past `limit` is read.
 fn read_rest(file: impl Read, mut data: Vec<u8>, limit: usize) -> Option<Vec<u8>> {
     let more = (limit + 1).saturating_sub(data.len());
-    file.take(more as u64).read_to_end(&mut data).ok()?;
+    if let Err(e) = file.take(more as u64).read_to_end(&mut data) {
+        log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
+        return None;
+    }
     (data.len() <= limit).then_some(data)
 }
 
@@ -1581,7 +1609,10 @@ mod loads {
                 drop(load);
                 drop(alive);
             };
-            std::thread::Builder::new().name(name.into()).spawn(work).ok()?;
+            if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
+                log::warn!("clipboard: couldn't start the {name} worker: {e}");
+                return None;
+            }
             Some(Self { line: Arc::new(Line { requests, open, sent: Mutex::default() }), done, finish, waits })
         }
 
@@ -4071,10 +4102,13 @@ mod wayland {
             }
             let (count, idle) = (self.running.clone(), self.idle);
             let work = move || {
-                let _ = send(to, &data, idle);
+                if let Err(e) = send(to, &data, idle) {
+                    log::debug!("clipboard: sending data to a paste target failed: {:?}", e.kind());
+                }
                 count.fetch_sub(1, Ordering::SeqCst);
             };
-            if std::thread::Builder::new().name("wayland-clipboard-send".into()).spawn(work).is_err() {
+            if let Err(e) = std::thread::Builder::new().name("wayland-clipboard-send".into()).spawn(work) {
+                log::warn!("clipboard: couldn't start the wayland-clipboard-send worker: {e}");
                 self.running.fetch_sub(1, Ordering::SeqCst);
                 return false;
             }
@@ -4546,7 +4580,10 @@ mod wayland {
                 let _ = queue.flush();
                 drop(held);
             };
-            std::thread::Builder::new().name("wayland-clipboard".into()).spawn(work).ok()?;
+            if let Err(e) = std::thread::Builder::new().name("wayland-clipboard".into()).spawn(work) {
+                log::warn!("clipboard: couldn't start the wayland worker: {e}");
+                return None;
+            }
             Some(Self { reads: Reads::new(loads, seen), objects, manager, conn, qh, stop, _window: window })
         }
 

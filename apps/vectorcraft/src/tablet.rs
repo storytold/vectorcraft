@@ -348,7 +348,13 @@ mod x11 {
         // A connection error (the display went away) ends the loop; an event that x11rb cannot
         // parse is skipped, and `Pens` bounds what the rest can hold.
         while let Ok(raw) = conn.wait_for_raw_event() {
-            let Ok(event) = conn.parse_event(&raw) else { continue };
+            let event = match conn.parse_event(&raw) {
+                Ok(event) => event,
+                Err(e) => {
+                    log::debug!("tablet: skipped an event x11rb cannot parse: {e}");
+                    continue;
+                }
+            };
             match event {
                 Event::XinputRawMotion(e) | Event::XinputRawButtonPress(e) | Event::XinputRawButtonRelease(e) => {
                     let values: Vec<f64> = e.axisvalues.iter().map(|v| fp3232(v.integral, v.frac)).collect();

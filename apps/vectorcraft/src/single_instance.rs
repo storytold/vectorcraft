@@ -198,7 +198,10 @@ fn invalid(why: &str) -> io::Error {
 
 fn read_endpoint(path: &Path) -> Option<Endpoint> {
     let mut text = String::new();
-    fs::File::open(path).ok()?.take(MAX_MESSAGE).read_to_string(&mut text).ok()?;
+    if let Err(e) = fs::File::open(path).and_then(|f| f.take(MAX_MESSAGE).read_to_string(&mut text)) {
+        log::debug!("single instance: reading the endpoint file failed: {:?}", e.kind());
+        return None;
+    }
     let v: Value = serde_json::from_str(&text).ok()?;
     let port = u16::try_from(v.get("port")?.as_u64()?).ok().filter(|p| *p != 0)?;
     Some(Endpoint { port, token: v.get("token")?.as_str()?.to_owned(), hello: v.get("hello")?.as_str()?.to_owned() })
