@@ -932,7 +932,7 @@ fn a_malformed_index_is_not_missing_or_its_default() {
 /// A square path from (0, 0) to (100, 100), selected → the session and its id.
 fn square() -> (Session, u64) {
     let mut s = Session::new();
-    s.execute("file.new", &json!({})).unwrap();
+    s.execute("file.new", &json!({"created": 0})).unwrap();
     let id = s.execute("path.create", &json!({"d": "M0 0 L100 0 L100 100 L0 100 Z"})).unwrap()["id"].as_u64().unwrap();
     (s, id)
 }
@@ -1002,4 +1002,215 @@ fn a_saved_step_with_a_null_still_plays() {
     // The same steps run live are refused.
     assert!(s.execute("command.batch", &json!({"commands": [step]})).is_err());
     assert_eq!(anchors(&s, id).len(), 6);
+}
+
+/// Local readers share the live-null contract, including mixed requests that could otherwise edit.
+#[test]
+fn local_null_readers_reject_before_editing_and_keep_saved_defaults() {
+    let cases = [
+        ("object.setProps", json!({"opacity": 50, "name": null}), "name"),
+        ("object.setProps", json!({"opacity": 50, "blend": null}), "blend"),
+        ("object.setProps", json!({"opacity": 50, "data": null}), "data"),
+        ("text.create", json!({"x": 0, "y": 0, "text": "Hi", "leadingModel": null}), "leadingModel"),
+        ("artboard.new", json!({"side": null}), "side"),
+        ("paint.setFill", json!({"color": "#0000ff", "opacity": null}), "opacity"),
+        ("select.color", json!({"fill": null, "stroke": "#000000"}), "fill"),
+        ("select.key", json!({"guide": null}), "guide"),
+        ("addon.shapes.configure", json!({"radius": 5, "arcMode": null}), "arcMode"),
+        ("addon.shapes.configure", json!({"radius": 5, "radii": null}), "radii"),
+        ("recolor.reduce", json!({"colors": null}), "colors"),
+        ("recolor.reduce", json!({"method": null}), "method"),
+        ("recolor.reduce", json!({"limitTo": null}), "limitTo"),
+        ("recolor.reduce", json!({"preserve": null}), "preserve"),
+        ("recolor.apply", json!({"map": {"#ff0000": "#0000ff"}, "globalAdjust": null}), "globalAdjust"),
+        ("object.vectorHalftone", json!({"color": null}), "color"),
+        ("file.place", json!({"name": "a.txt", "dataBase64": "SGk=", "text": {"replaceSpaces": null}}), "replaceSpaces"),
+    ];
+    let mut accepted = Vec::new();
+    for (command, params, key) in cases {
+        let (mut s, id) = square();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let snapshot = |s: &Session| {
+            let st = s.doc().unwrap();
+            (st.doc.clone(), st.history.undo.len(), st.history.redo.len(), st.revision, st.selection.clone())
+        };
+        let before = snapshot(&s);
+        let error = match s.execute(command, &params) {
+            Err(error) => error.to_string(),
+            Ok(_) => {
+                accepted.push(format!("{command}: {key}"));
+                continue;
+            }
+        };
+        assert!(error.contains(key), "{command} {params}: {error}");
+        assert!(snapshot(&s) == before, "{command}: refused without an edit");
+        // Saved nulls do exactly what omitted keys do, including nested options.
+        let mut omitted = params.clone();
+        if command == "file.place" {
+            omitted["text"].as_object_mut().unwrap().remove(key);
+        } else {
+            omitted.as_object_mut().unwrap().remove(key);
+        }
+        let saved = s.replay(command, &params).unwrap();
+        let saved_doc = s.doc().unwrap().doc.clone();
+        let (mut other, other_id) = square();
+        assert_eq!(other_id, id);
+        other.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let live = other.execute(command, &omitted).unwrap();
+        assert_eq!(saved, live, "{command}: same result with omitted keys");
+        assert!(saved_doc == other.doc().unwrap().doc, "{command}: same artwork with omitted keys");
+    }
+    assert!(accepted.is_empty(), "live null was accepted: {accepted:?}");
+}
+
+#[test]
+fn local_text_null_readers_reject_mixed_edits_and_replay() {
+    // Exercise each local formatting reader, rather than accepting a generic "nothing to change".
+    let keys = [
+        "mojikumi",
+        "kinsoku",
+        "kinsokuType",
+        "direction",
+        "leadingModel",
+        "burasagari",
+        "kashida",
+        "singleWordJustification",
+        "autoLeading",
+        "composer",
+        "antiAlias",
+        "charDirection",
+        "warichuLines",
+        "warichuGap",
+        "warichuAlign",
+        "tcyUpDown",
+        "akiLeft",
+        "tsume",
+        "digits",
+        "glyphForm",
+        "language",
+        "fontAxes",
+        "charAlign",
+        "fontHeightReference",
+        "listLevel",
+        "startNumber",
+    ];
+    let (mut s, _) = square();
+    let id = s.execute("text.create", &json!({"x": 0, "y": 30, "text": "ab"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let snapshot = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.history.undo.len(), st.revision)
+    };
+    for key in keys {
+        let before = snapshot(&s);
+        let params = json!({"leftIndent": 30, key: null});
+        let error = s.execute("text.setFormat", &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{key}: {error}");
+        assert!(snapshot(&s) == before, "{key}: no edit or undo step");
+        s.replay("text.setFormat", &params).unwrap();
+    }
+    for (command, params, key) in [
+        ("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, "features": null, "size": 20}), "features"),
+        ("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, "featureChanges": null, "size": 20}), "featureChanges"),
+        ("type.insert", json!({"code": null, "unicode": "00B0"}), "code"),
+        ("text.touchType", json!({"id": id, "start": 1, "dx": null, "dy": -2}), "dx"),
+        ("text.touchType", json!({"id": id, "start": 1, "dx": 2, "dy": null}), "dy"),
+    ] {
+        let before = snapshot(&s);
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{command}: {error}");
+        assert!(snapshot(&s) == before, "{command}: no edit or undo step");
+        s.replay(command, &params).unwrap();
+    }
+}
+
+#[test]
+fn saved_effect_alias_keeps_loose_paths_separate() {
+    for saved in [false, true] {
+        for alias in [false, true] {
+            let (mut s, a) = square();
+            let b = s.execute("shape.rectangle", &json!({"x": 50, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+            let params = if alias { json!({"id": "pathfinder.add"}) } else { json!({"effect": "pathfinder.add"}) };
+            let result = if saved { s.replay("effect.apply", &params) } else { s.execute("effect.apply", &params) }.unwrap();
+            let d = &s.doc().unwrap().doc;
+            if alias {
+                assert!(result.get("grouped").is_none());
+                for id in [a, b] {
+                    assert_eq!(d.node(crate::NodeId(id)).unwrap().appearance.effects.len(), 1);
+                }
+            } else {
+                assert_eq!(result["grouped"], true);
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_wrap_null_options_read_back_without_overwriting_other_objects() {
+    let (mut s, a) = square();
+    let b = s.execute("shape.rectangle", &json!({"x": 150, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    for (id, offset) in [(a, 10), (b, 20)] {
+        s.execute("object.textWrap.options", &json!({"ids": [id], "offset": offset})).unwrap();
+    }
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let params = json!({"offset": null, "invert": null});
+    s.replay("object.textWrap.options", &params).unwrap();
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert!(s.execute("object.textWrap.options", &params).is_err());
+    assert!(s.doc().unwrap().doc == before);
+}
+
+#[test]
+fn saved_same_appearance_can_be_reselected_without_null_item() {
+    for item in [json!(null), json!(1)] {
+        let (mut s, a) = square();
+        s.execute("shape.rectangle", &json!({"x": 150, "y": 0, "width": 100, "height": 100})).unwrap();
+        s.execute("select.set", &json!({"ids": [a]})).unwrap();
+        s.replay("select.same.appearanceAttribute", &json!({"item": item})).unwrap();
+        let selected = s.doc().unwrap().selection.objects.clone();
+        assert_eq!(selected.len(), 2);
+        let params = &s.doc().unwrap().last_selection_cmd.as_ref().unwrap().1;
+        assert_eq!(params.get("item"), if item.is_null() { None } else { Some(&item) });
+        s.execute("select.reselect", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, selected);
+    }
+}
+
+#[test]
+fn touch_type_null_movement_is_rejected_before_a_character_changes() {
+    let (mut s, _) = square();
+    let id = s.execute("text.create", &json!({"x": 0, "y": 30, "text": "ab"})).unwrap()["id"].as_u64().unwrap();
+    for (key, other) in [("dx", "dy"), ("dy", "dx")] {
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let params = json!({"id": id, "start": 1, key: null, other: 2});
+        let error = s.execute("text.touchType", &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{error}");
+        assert!(s.doc().unwrap().doc == before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        s.replay("text.touchType", &params).unwrap();
+    }
+}
+
+#[test]
+fn saved_selection_filters_can_be_reselected_without_null_options() {
+    for (command, params, key) in [
+        ("select.color", json!({"fill": "#ff0000", "stroke": null}), "stroke"),
+        ("select.byNote", json!({"note": "tag", "caseSensitive": null}), "caseSensitive"),
+    ] {
+        let (mut s, _) = square();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("attributes.set", &json!({"note": "tag"})).unwrap();
+        s.replay(command, &params).unwrap();
+        let selected = s.doc().unwrap().selection.objects.clone();
+        assert!(!selected.is_empty());
+        assert!(s.doc().unwrap().last_selection_cmd.as_ref().unwrap().1.get(key).is_none());
+        s.execute("select.reselect", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, selected);
+        assert!(s.execute(command, &params).is_err());
+    }
 }

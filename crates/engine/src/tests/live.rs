@@ -969,6 +969,7 @@ fn envelope_warps_refuse_an_invalid_style_or_orientation() {
         (json!({"style": 5}), "`style` must be a string"),
         (json!({"style": ["arch"], "bend": 40}), "`style` must be a string"),
         (json!({"style": "foo"}), "unknown warp style `foo`"),
+        (json!({"orientation": null}), "`orientation` must be one of horizontal, vertical"),
         (json!({"orientation": 1}), "`orientation` must be one of horizontal, vertical"),
         (json!({"orientation": true, "horizontal": true}), "`orientation` must be one of horizontal, vertical"),
         (json!({"orientation": "diagonal"}), "`orientation` must be one of horizontal, vertical"),
@@ -979,7 +980,7 @@ fn envelope_warps_refuse_an_invalid_style_or_orientation() {
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "not enveloped");
-    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"orientation": null, "bend": 30})).unwrap());
+    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"bend": 30})).unwrap());
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { kind, .. }
         if matches!(&**kind, EnvelopeKind::Warp { style, horizontal: true, .. } if style == "arc")));
     let (before, n) = (node(&s, e), undo_len(&s));

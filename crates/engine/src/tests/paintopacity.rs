@@ -648,3 +648,35 @@ fn a_swatch_that_is_no_name_is_refused_with_an_opacity() {
     }
     assert_eq!(*s.doc().unwrap().doc, *doc);
 }
+
+#[test]
+fn transparency_rejects_bad_object_properties_before_rows_or_mesh_points_change() {
+    for mesh in [false, true] {
+        let mut s = session();
+        let id = rect(&mut s, 10.0);
+        select(&mut s, &[id]);
+        if mesh {
+            s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap();
+            let NodeKind::Mesh(g) = &node(&s, id).kind else { panic!("mesh") };
+            let q = g.points[4].p;
+            let view = ViewInfo::default();
+            s.select_tool("mesh", view).unwrap();
+            for kind in [PointerKind::Down, PointerKind::Up] {
+                s.pointer(&PointerEvent::new(kind, q.x, q.y), view).unwrap();
+            }
+        } else {
+            s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        }
+        for params in
+            [json!({"opacity": 50, "isolate": null}), json!({"opacity": 50, "knockoutShape": null}), json!({"opacity": 50, "knockout": "invalid"})]
+        {
+            let before = s.doc().unwrap().doc.clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            assert!(s.execute("transparency.set", &params).is_err(), "mesh {mesh}: {params}");
+            assert!(s.doc().unwrap().doc == before, "mesh {mesh}: no partial edit");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        }
+        s.execute("transparency.set", &json!({"opacity": 50, "isolate": true})).unwrap();
+        assert!(node(&s, id).isolate);
+    }
+}

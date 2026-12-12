@@ -245,7 +245,7 @@ impl PenRecord {
 pub(super) fn size_profile(p: &Value, samples: &[Sample], cmd: &str) -> Result<Option<(PressureProfile, f64)>> {
     const MODES: &str = "\"fixed\", \"pressure\" or \"stylusWheel\"";
     let variation = ranged(p, "sizeVariation", 0.0, SIZE_VARIATIONS, cmd)?;
-    let read = match p.get("sizeMode").filter(|v| !v.is_null()).map(|v| v.as_str().ok_or(v)) {
+    let read = match crate::cmd::given(p, "sizeMode").map(|v| v.as_str().ok_or(v)) {
         None | Some(Ok("fixed")) => return Ok(None),
         Some(Ok("pressure")) => stroke_pressure(samples),
         Some(Ok("stylusWheel")) => stroke_wheel(samples),

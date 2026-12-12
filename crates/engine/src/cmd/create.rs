@@ -490,7 +490,7 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
             (c, r, vec![q])
         }
         None => {
-            let points = match p.get("points").filter(|v| !v.is_null()) {
+            let points = match crate::cmd::given(p, "points") {
                 Some(v) => two_or_three_points(v).ok_or_else(|| bad(C, "`points` must be two or three [x, y] pairs of numbers"))?,
                 None => selected_anchor_points(s)?.ok_or_else(|| bad(C, "direct-select two or three anchor points, or give `points`"))?,
             };
@@ -640,10 +640,10 @@ fn count_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
 }
 
 fn edge_length(p: &Value, command: &str) -> Result<Option<f64>> {
-    if p.get("edgeLength").is_none_or(Value::is_null) {
+    if super::given(p, "edgeLength").is_none() {
         return Ok(None);
     }
-    let edge = f64_req(p, "edgeLength", command)?;
+    let edge = super::number_or(p, "edgeLength", 0.0, command)?;
     if edge <= 0.0 {
         return Err(bad(command, "edgeLength must be greater than zero"));
     }
@@ -1157,7 +1157,7 @@ pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut 
         t.para.justify = super::typecmd::justify_param(j).ok_or_else(|| bad(cmd, "justify must be auto|left|center|right|justifyAll"))?;
     }
     let japanese = s.japanese_interface();
-    let leading = match p.get("leadingModel").filter(|v| !v.is_null()) {
+    let leading = match crate::cmd::given(p, "leadingModel") {
         Some(v) => match v.as_str() {
             Some("romanBaseline") => LeadingModel::RomanBaseline,
             Some("emBoxTop") => LeadingModel::EmBoxTop,

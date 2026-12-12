@@ -863,7 +863,7 @@ fn an_empty_password_asks_for_the_password_of_an_encrypted_pdf() {
     assert!((b.width() - 120.0).abs() < 0.01, "placed once unlocked: {}", b.width());
 }
 
-/// `file.place` reads an empty or null `password` as none: a place from a path with Link on stays
+/// `file.place` reads an empty or omitted `password` as none: a place from a path with Link on stays
 /// linked with the PDF Text preference at Outlines, and only a password that is given embeds it.
 #[test]
 fn an_empty_password_keeps_a_place_linked() {
@@ -876,8 +876,14 @@ fn an_empty_password_keeps_a_place_linked() {
     let mut p = json!({"path": path, "password": ""});
     import_pdf::place_with_preferred_text_as(&app, &mut p);
     assert_eq!(p, json!({"path": path, "password": "", "textAsDefault": "outlines"}));
+    let error = crate::place::run_for_user(&mut app, &json!({"path": path, "password": null})).unwrap_err();
+    assert!(error.contains("password"), "{error}");
     for password in [json!(""), json!(null)] {
-        crate::place::run_for_user(&mut app, &json!({"path": path, "password": password})).unwrap();
+        let mut params = json!({"path": path});
+        if !password.is_null() {
+            params["password"] = password.clone();
+        }
+        crate::place::run_for_user(&mut app, &params).unwrap();
         opened(&mut app);
         let st = app.session.active().unwrap();
         let placed = st.doc.node(st.selection.objects[0]).unwrap();

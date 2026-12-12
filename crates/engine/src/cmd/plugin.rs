@@ -1532,8 +1532,8 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.install";
     // One use: spent whatever this install does.
     let approval = s.plugin_install_approval.take();
-    let replace = match p.get("replace") {
-        None | Some(Value::Null) => None,
+    let replace = match super::given(p, "replace") {
+        None => None,
         Some(_) => Some(switch_or(p, "replace", false, C)?),
     };
     let allow_heavy = switch_or(p, "allowHeavy", false, C)?;

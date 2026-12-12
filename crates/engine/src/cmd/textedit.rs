@@ -252,23 +252,23 @@ fn byte_param(p: &Value, k: &str) -> Option<usize> {
     p.get(k).and_then(Value::as_u64).map(index)
 }
 
-/// The byte offset that `p` gives for `k`, or `default` when `p` leaves it out or gives null. Any
+/// The byte offset that `p` gives for `k`, or `default` when `p` leaves it out. Any
 /// other value that is not a whole number of at least 0, such as `"2"`, `-1` or `1.5`, is an error.
 fn offset_or(p: &Value, k: &str, default: usize, cmd: &str) -> Result<usize> {
     Ok(offset_given(p, k, cmd)?.unwrap_or(default))
 }
 
-/// The byte offset that `p` gives for `k`, or `None` when `p` leaves it out or gives null. Any
+/// The byte offset that `p` gives for `k`, or `None` when `p` leaves it out. Any
 /// other value that is not a whole number of at least 0, such as `"2"`, `-1` or `1.5`, is an error.
 fn offset_given(p: &Value, k: &str, cmd: &str) -> Result<Option<usize>> {
-    match p.get(k) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, k) {
+        None => Ok(None),
         Some(_) => Ok(Some(index(whole_or(p, k, 0, cmd)?))),
     }
 }
 
 /// The bytes `start..end` of `p` in text of `len` bytes, clamped and ordered (without them, all of
-/// it). A `start` or `end` that is not a whole number of at least 0 or null, such as `"2"`, `-1`
+/// it). A `start` or `end` that is not a whole number of at least 0, such as `"2"`, `-1`
 /// or `1.5`, is an error.
 fn range_of(p: &Value, len: usize, cmd: &str) -> Result<(usize, usize)> {
     let a = offset_or(p, "start", 0, cmd)?.min(len);
@@ -282,8 +282,8 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
     let t = text_ref(s, id)?;
     let len = edit::runs_len(&t.runs);
     let (a, b) = range_of(p, len, C)?;
-    let styled: Option<Vec<TextRun>> = match p.get("runs") {
-        None | Some(Value::Null) => None,
+    let styled: Option<Vec<TextRun>> = match crate::cmd::given(p, "runs") {
+        None => None,
         Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `runs`: {e}")))?),
     };
     let insert = text_param(p, "insert", C)?.unwrap_or("").to_string();
@@ -320,8 +320,8 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
 /// The `clear` param of `text.editRange`: other type objects whose text the edit removes, each
 /// once. An error when it is not a list of ids of type objects other than `id`.
 fn clear_param(s: &Session, p: &Value, id: NodeId, c: &str) -> Result<Vec<NodeId>> {
-    let ids = match p.get("clear") {
-        None | Some(Value::Null) => return Ok(vec![]),
+    let ids = match crate::cmd::given(p, "clear") {
+        None => return Ok(vec![]),
         Some(Value::Array(ids)) => ids,
         Some(v) => return Err(bad(c, format!("`clear` must be a list of type object ids, not {v}"))),
     };
@@ -392,7 +392,7 @@ fn get_range(s: &mut Session, p: &Value) -> Result<Value> {
 /// frames in order (`id` alone when it is in no thread).
 fn get_story(s: &mut Session, p: &Value, id: NodeId) -> Result<Value> {
     const C: &str = "text.getRange";
-    if ["start", "end"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if ["start", "end"].iter().any(|k| super::given(p, k).is_some()) {
         return Err(bad(C, "`story` takes the whole story: give no `start` or `end`"));
     }
     let effective = switch_or(p, "effective", false, C)?;
@@ -495,7 +495,7 @@ pub(crate) struct CharChange {
 /// inside: Default).
 pub(crate) fn char_direction_param(p: &Value, cmd: &str) -> Result<Option<Option<vectorcraft_doc::ParaDirection>>> {
     use vectorcraft_doc::ParaDirection;
-    let Some(v) = p.get("charDirection").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "charDirection") else { return Ok(None) };
     Ok(Some(match v.as_str() {
         Some("default") => None,
         Some("leftToRight") => Some(ParaDirection::LeftToRight),
@@ -507,7 +507,7 @@ pub(crate) fn char_direction_param(p: &Value, cmd: &str) -> Result<Option<Option
 /// `tcyUpDown` or `tcyLeftRight` (Tate-chu-yoko Settings): a number of points from -1296 to 1296.
 /// Any other value is an error.
 pub(crate) fn tcy_offset_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = (-1296.0, 1296.0);
     if (lo..=hi).contains(&v) { Ok(Some(v)) } else { Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}"))) }
@@ -516,7 +516,7 @@ pub(crate) fn tcy_offset_param(p: &Value, key: &str, cmd: &str) -> Result<Option
 /// `warichuLines` (Warichu Settings › Lines): a whole number within
 /// [`vectorcraft_doc::text::WARICHU_LINES`]. Any other value is an error.
 pub(crate) fn warichu_lines_param(p: &Value, cmd: &str) -> Result<Option<u8>> {
-    let Some(v) = p.get("warichuLines").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "warichuLines") else { return Ok(None) };
     let range = vectorcraft_doc::text::WARICHU_LINES;
     let error = || bad(cmd, format!("`warichuLines` must be a whole number from {} to {}", range.start(), range.end()));
     let n = v.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| range.contains(n)).ok_or_else(error)?;
@@ -527,7 +527,7 @@ pub(crate) fn warichu_lines_param(p: &Value, cmd: &str) -> Result<Option<u8>> {
 /// [`vectorcraft_doc::text::MAX_WARICHU_GAP`]) or `warichuScale` (Warichu Settings › Scale, percent
 /// within [`vectorcraft_doc::text::WARICHU_SCALE`]). Any other value is an error.
 pub(crate) fn warichu_number_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = match key {
         "warichuScale" => (*vectorcraft_doc::text::WARICHU_SCALE.start(), *vectorcraft_doc::text::WARICHU_SCALE.end()),
@@ -540,7 +540,7 @@ pub(crate) fn warichu_number_param(p: &Value, key: &str, cmd: &str) -> Result<Op
 /// ([`vectorcraft_doc::WarichuAlign::id`]) → the Warichu Settings Alignment.
 pub(crate) fn warichu_align_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::WarichuAlign>> {
     use vectorcraft_doc::WarichuAlign;
-    let Some(v) = p.get("warichuAlign").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "warichuAlign") else { return Ok(None) };
     let Some(a) = v.as_str().and_then(WarichuAlign::from_id) else {
         let ids: Vec<String> = WarichuAlign::ALL.iter().map(|a| format!("\"{}\"", a.id())).collect();
         return Err(bad(cmd, format!("`warichuAlign` must be one of {}", ids.join(", "))));
@@ -551,7 +551,7 @@ pub(crate) fn warichu_align_param(p: &Value, cmd: &str) -> Result<Option<vectorc
 /// `akiLeft` or `akiRight` (Insert Aki Left and Right): a number of thousandths of an em from 0 to
 /// [`vectorcraft_doc::text::MAX_AKI`]. Any other value is an error.
 pub(crate) fn aki_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = (0.0, vectorcraft_doc::text::MAX_AKI);
     if (lo..=hi).contains(&v) { Ok(Some(v)) } else { Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}"))) }
@@ -561,7 +561,7 @@ pub(crate) fn aki_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> 
 /// Position): a number of thousandths of an em within
 /// [`vectorcraft_doc::text::MAX_DIACRITIC_POSITION`] either way. Any other value is an error.
 pub(crate) fn diacritic_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = (-vectorcraft_doc::text::MAX_DIACRITIC_POSITION, vectorcraft_doc::text::MAX_DIACRITIC_POSITION);
     if (lo..=hi).contains(&v) { Ok(Some(v)) } else { Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}"))) }
@@ -571,7 +571,7 @@ pub(crate) fn diacritic_param(p: &Value, key: &str, cmd: &str) -> Result<Option<
 /// an error.
 pub(crate) fn tsume_param(p: &Value, cmd: &str) -> Result<Option<f64>> {
     let key = "tsume";
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = (0.0, vectorcraft_doc::text::MAX_TSUME);
     if (lo..=hi).contains(&v) { Ok(Some(v)) } else { Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}"))) }
@@ -583,7 +583,7 @@ pub(crate) fn tsume_param(p: &Value, cmd: &str) -> Result<Option<f64>> {
 /// [`Digits::id`]: vectorcraft_doc::Digits::id
 pub(crate) fn digits_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::Digits>> {
     use vectorcraft_doc::Digits;
-    let Some(v) = p.get("digits").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "digits") else { return Ok(None) };
     let Some(d) = v.as_str().and_then(Digits::from_id) else {
         let ids: Vec<String> = Digits::ALL.iter().map(|d| format!("\"{}\"", d.id())).collect();
         return Err(bad(cmd, format!("`digits` must be one of {}", ids.join(", "))));
@@ -597,7 +597,7 @@ pub(crate) fn digits_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_do
 /// [`GlyphForm::id`]: vectorcraft_doc::GlyphForm::id
 pub(crate) fn glyph_form_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::GlyphForm>> {
     use vectorcraft_doc::GlyphForm;
-    let Some(v) = p.get("glyphForm").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "glyphForm") else { return Ok(None) };
     let Some(f) = v.as_str().and_then(GlyphForm::from_id) else {
         let ids: Vec<String> = GlyphForm::ALL.iter().map(|f| format!("\"{}\"", f.id())).collect();
         return Err(bad(cmd, format!("`glyphForm` must be one of {}", ids.join(", "))));
@@ -608,7 +608,7 @@ pub(crate) fn glyph_form_param(p: &Value, cmd: &str) -> Result<Option<vectorcraf
 /// `language: name|tag` (one of Document Setup's languages, case-insensitive) → the language to
 /// set ([`vectorcraft_doc::CharStyle::language`]: `None` inside for the default).
 pub(crate) fn language_param(p: &Value, cmd: &str) -> Result<Option<Option<String>>> {
-    let Some(v) = p.get("language").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "language") else { return Ok(None) };
     let l = v.as_str().ok_or_else(|| bad(cmd, "`language` must be a language name or tag, such as \"Turkish\" or \"tr\""))?;
     let tag = vectorcraft_doc::setup::char_language(l).map_err(|e| bad(cmd, e))?;
     Ok(Some(tag.map(str::to_string)))
@@ -621,7 +621,7 @@ pub(crate) type AxisChange = std::collections::BTreeMap<String, Option<f64>>;
 /// `fontAxes: {"wght": 650, "wdth": null, …}` → the Variable Font settings to change. A tag is four
 /// printable ASCII characters (`wght`); a value is a number, or null.
 pub(crate) fn font_axes_param(p: &Value, cmd: &str) -> Result<Option<AxisChange>> {
-    let Some(v) = p.get("fontAxes").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "fontAxes") else { return Ok(None) };
     let obj = v.as_object().ok_or_else(|| bad(cmd, "`fontAxes` must be an object of axis tags and values, such as {\"wght\": 650}"))?;
     let mut out = AxisChange::new();
     for (tag, value) in obj {
@@ -671,7 +671,7 @@ pub(crate) fn change_font_axes(st: &mut CharStyle, change: &AxisChange) {
 /// `features: ["dlig", "-liga", "salt=2", …]` → the canonical tag list (differences from the
 /// defaults; `salt=1` is written `salt`, `salt=0` and `-salt` leave it out).
 pub(crate) fn features_param(p: &Value, cmd: &str) -> Result<Option<Vec<String>>> {
-    let Some(v) = p.get("features").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "features") else { return Ok(None) };
     let not_tags = || bad(cmd, "features must be a list of tags");
     let tags: Vec<&str> = v.as_array().ok_or_else(not_tags)?.iter().map(|t| t.as_str().ok_or_else(not_tags)).collect::<Result<_>>()?;
     if let Some(t) = tags.iter().find(|t| !vectorcraft_text::OtFeatures::known_tag(t)) {
@@ -697,7 +697,7 @@ fn feature_name(tag: &str) -> &str {
 /// `featureChanges: ["tnum", "-onum", …]` → the features to turn on (or, with `-`, off) on top of
 /// each character's own, one change for each feature (the last one listed).
 pub(crate) fn feature_changes_param(p: &Value, cmd: &str) -> Result<Option<Vec<String>>> {
-    let Some(v) = p.get("featureChanges").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "featureChanges") else { return Ok(None) };
     let not_tags = || bad(cmd, "featureChanges must be a list of tags");
     let list = v.as_array().ok_or_else(not_tags)?;
     if list.len() > MAX_FEATURE_CHANGES {
@@ -746,7 +746,7 @@ pub(crate) fn change_features(features: &[String], changes: &[String]) -> Vec<St
 /// `charAlign: "romanBaseline"|"emBoxTop"|"emBoxCenter"|"emBoxBottom"|"icfTop"|"icfBottom"` (Character Alignment).
 pub(crate) fn char_align_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::CharAlign>> {
     use vectorcraft_doc::CharAlign;
-    let Some(v) = p.get("charAlign").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "charAlign") else { return Ok(None) };
     Ok(Some(match v.as_str() {
         Some("romanBaseline") => CharAlign::RomanBaseline,
         Some("emBoxTop") => CharAlign::EmBoxTop,
@@ -767,7 +767,7 @@ pub(crate) fn char_align_param(p: &Value, cmd: &str) -> Result<Option<vectorcraf
 /// Reference): the height of the font that the font size measures.
 pub(crate) fn font_height_reference_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::FontHeightReference>> {
     use vectorcraft_doc::FontHeightReference;
-    let Some(v) = p.get("fontHeightReference").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "fontHeightReference") else { return Ok(None) };
     Ok(Some(match v.as_str() {
         Some("emBox") => FontHeightReference::EmBox,
         Some("capHeight") => FontHeightReference::CapHeight,
@@ -778,16 +778,16 @@ pub(crate) fn font_height_reference_param(p: &Value, cmd: &str) -> Result<Option
 }
 
 fn paint_param(p: &Value, k: &str, cmd: &str) -> Result<Option<Paint>> {
-    match p.get(k) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, k) {
+        None => Ok(None),
         Some(Value::String(n)) if n.eq_ignore_ascii_case("none") => Ok(Some(Paint::None)),
         Some(v) => Ok(Some(Paint::solid(color_value(v).ok_or_else(|| bad(cmd, format!("bad {k} colour")))?))),
     }
 }
 
 fn auto_or_num(p: &Value, k: &str, cmd: &str) -> Result<Option<Option<f64>>> {
-    match p.get(k) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, k) {
+        None => Ok(None),
         Some(Value::String(a)) if a.eq_ignore_ascii_case("auto") => Ok(Some(None)),
         Some(v) => Ok(Some(Some(v.as_f64().ok_or_else(|| bad(cmd, format!("{k} must be a number or \"auto\"")))?))),
     }
@@ -815,8 +815,8 @@ impl CharChange {
         let num = |k: &str| p.get(k).and_then(Value::as_f64);
         let (position, small_caps) = super::docsetup::script_params(p, setup, cmd)?;
         let flag = |k: &str| p.get(k).and_then(Value::as_bool);
-        let mut stroke_opts = match p.get("strokeOptions") {
-            None | Some(Value::Null) => StrokeChange::default(),
+        let mut stroke_opts = match crate::cmd::given(p, "strokeOptions") {
+            None => StrokeChange::default(),
             Some(o) if o.is_object() => StrokeChange::parse(o, cmd)?,
             Some(_) => return Err(bad(cmd, "strokeOptions must be an object of stroke.set options")),
         };
@@ -829,8 +829,8 @@ impl CharChange {
             size: num("size").map(|v| super::typecmd::given_type_size(v, cmd)).transpose()?,
             leading: auto_or_num(p, "leading", cmd)?,
             tracking: num("tracking"),
-            kerning: match p.get("kerning") {
-                None | Some(Value::Null) => None,
+            kerning: match crate::cmd::given(p, "kerning") {
+                None => None,
                 // Auto and Optical both clear manual pair values.
                 Some(Value::String(v)) if v.eq_ignore_ascii_case("optical") || v.eq_ignore_ascii_case("auto") => Some(None),
                 Some(v) => Some(Some(v.as_f64().ok_or_else(|| bad(cmd, "kerning must be a number, \"auto\", or \"optical\""))?)),
@@ -1205,7 +1205,7 @@ pub(crate) fn unprotected_runs(runs: &[TextRun], a: usize, b: usize, kept: &[(us
 fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.setRangeStyle";
     // The type object given, else the one selected (#785).
-    let id = match p.get("id").filter(|v| !v.is_null()) {
+    let id = match crate::cmd::given(p, "id") {
         Some(v) => v.as_u64().map(NodeId).ok_or_else(|| bad(C, format!("`id` must be an object id, not {v}")))?,
         None => match super::typecmd::text_targets(s, &json!({}), C)?.as_slice() {
             [one] => *one,
@@ -1214,7 +1214,7 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let story = switch_or(p, "story", false, C)?;
     let keep_line_gap = switch_or(p, "keepLineGap", false, C)?;
-    if story && ["start", "end"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if story && ["start", "end"].iter().any(|k| super::given(p, k).is_some()) {
         return Err(bad(C, "`story` styles the whole story: give no `start` or `end`"));
     }
     let frames = match super::threads::story_of(&s.doc()?.doc, id) {
@@ -1569,11 +1569,11 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.touchType";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
     let start = offset_given(p, "start", C)?.ok_or_else(|| bad(C, "missing `start` (the byte offset of a character)"))?;
-    if !["dx", "dy", "hScale", "vScale", "rotation"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if !["dx", "dy", "hScale", "vScale", "rotation"].iter().any(|k| super::given(p, k).is_some()) {
         return Err(bad(C, "nothing to change: give dx, dy, hScale, vScale or rotation"));
     }
-    let num = |k: &str| match p.get(k) {
-        None | Some(Value::Null) => Ok(0.0),
+    let num = |k: &str| match crate::cmd::given(p, k) {
+        None => Ok(0.0),
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(C, format!("`{k}` must be a number"))),
     };
     let (dx, dy) = (num("dx")?, num("dy")?);
@@ -1694,7 +1694,7 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Scaling or rotation in the same call may intentionally turn the glyph's font placement
     // about its pen. Keep that change while compensating placement lost to manual kerning.
-    let intrinsic_delta = if drawn_move && ["hScale", "vScale", "rotation"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null())) {
+    let intrinsic_delta = if drawn_move && ["hScale", "vScale", "rotation"].iter().any(|key| super::given(p, key).is_some()) {
         let mut trial = t.clone();
         touch(&mut trial, None, None, 0.0);
         let l = vectorcraft_text::layout(db, &trial);
@@ -1825,7 +1825,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     super::color_param(p, "color", C)?;
     let style = super::create::new_type_style(s, p, C)?;
     let text = text_param(p, "text", C)?.unwrap_or("").to_string();
-    let at = match p.get("at").filter(|v| !v.is_null()) {
+    let at = match crate::cmd::given(p, "at") {
         None => None,
         Some(v) => Some(finite_numbers::<2>(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be a point: [x, y]"))?),
     };
@@ -1946,7 +1946,7 @@ pub(crate) fn type_ranges(s: &mut Session, p: &Value, c: &str, at_caret: impl Fn
         }
         Some(id) => vec![(id, Some(range_of(p, edit::runs_len(&text_ref(s, id)?.runs), c)?))],
         None => {
-            let editing = editing_range(s)?.filter(|_| p.get("ids").filter(|v| !v.is_null()).is_none());
+            let editing = editing_range(s)?.filter(|_| crate::cmd::given(p, "ids").is_none());
             let story = if editing.is_some() { editing_story(s) } else { vec![] };
             match editing {
                 // Select All in threaded text: every frame's text.

@@ -2740,10 +2740,10 @@ fn every_predefined_mojikumi_set_is_set_saved_and_carried_by_styles() {
         let p = para(&s);
         assert_eq!((p.mojikumi, p.left_indent), (Mojikumi::GyomatsuYakumonoZenkaku, 0.0), "{bad}");
     }
-    // A null value leaves the set as it is.
-    s.execute("text.setFormat", &json!({"mojikumi": null, "leftIndent": 12})).unwrap();
+    // A null value is rejected before the indent changes.
+    assert!(s.execute("text.setFormat", &json!({"mojikumi": null, "leftIndent": 12})).is_err());
     let p = para(&s);
-    assert_eq!((p.mojikumi, p.left_indent), (Mojikumi::GyomatsuYakumonoZenkaku, 12.0));
+    assert_eq!((p.mojikumi, p.left_indent), (Mojikumi::GyomatsuYakumonoZenkaku, 0.0));
 }
 
 #[test]
@@ -3015,11 +3015,13 @@ fn set_format_with_only_null_values_changes_nothing() {
         json!({"leftIndent": null, "firstLineIndent": null, "underline": null}),
         json!({"kerning": null, "antiAlias": null, "list": null, "wordSpacing": null}),
         json!({"mojikumi": null}),
+        json!({"leftIndent": 30, "mojikumi": null}),
         json!({"kinsoku": null, "kinsokuType": null, "direction": null, "leadingModel": null}),
         json!({"burasagari": null, "kashida": null, "singleWordJustification": null, "autoLeading": null}),
         json!({"ids": [id], "start": 0, "end": 3, "spaceBefore": null}),
     ] {
-        assert!(s.execute("text.setFormat", &params).is_err(), "{params}");
+        let error = s.execute("text.setFormat", &params).unwrap_err().to_string();
+        assert!(params.as_object().unwrap().iter().any(|(key, value)| value.is_null() && error.contains(key)), "{params}: {error}");
         assert!(state(&s) == before, "{params}: no edit, no undo step and no new revision");
     }
 }

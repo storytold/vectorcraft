@@ -3296,11 +3296,11 @@ fn invalid_install_flags_are_refused() {
     let e = s.execute("plugin.install", &json!({"dataBase64": data})).unwrap_err().to_string();
     assert!(e.contains("heavy budget"), "{e}");
     run(&mut s, "plugin.install", json!({"dataBase64": data, "allowHeavy": true}));
-    for replace in [json!("false"), json!(0)] {
+    for replace in [json!("false"), json!(0), json!(null)] {
         let e = s.execute("plugin.install", &json!({"dataBase64": data, "allowHeavy": true, "replace": replace})).unwrap_err().to_string();
         assert!(e.contains("`replace` must be true or false"), "replace {replace}: {e}");
     }
-    run(&mut s, "plugin.install", json!({"dataBase64": data, "allowHeavy": true, "replace": null}));
+    run(&mut s, "plugin.install", json!({"dataBase64": data, "allowHeavy": true}));
     assert!(vectorcraft_plugins::registry::get(id).is_some());
     // A plug-in with the usual budget is refused too.
     let light = "test.engine.light.flags";
@@ -4462,7 +4462,11 @@ fn a_plug_in_installed_while_installing_needs_replace() {
 
     for (replace, why) in [(Value::Null, "is another module than"), (json!(false), "is already installed")] {
         crate::cmd::plugin::BEFORE_INSTALL.set(meanwhile(theirs.clone()));
-        let e = s.execute("plugin.install", &json!({"dataBase64": data, "replace": replace})).unwrap_err().to_string();
+        let mut params = json!({"dataBase64": data});
+        if !replace.is_null() {
+            params["replace"] = replace.clone();
+        }
+        let e = s.execute("plugin.install", &params).unwrap_err().to_string();
         assert!(e.contains(why), "{replace}: {e}");
         assert!(!module.exists(), "{replace}: no module is stored");
         assert_eq!(installed(), Some(sha256_hex(&theirs)), "{replace}: the other plug-in stays installed");

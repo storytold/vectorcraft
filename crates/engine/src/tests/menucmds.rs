@@ -2714,7 +2714,7 @@ fn find_and_replace_moves_the_ruby_after_a_match() {
 /// The Type menu's commands and Find and Replace and Find Next refuse a param of the wrong type, or
 /// `ids` that name no object, with an error naming the param, and leave the text, the selection and
 /// the undo history as they were, even when Insert Character is also given a source it would use
-/// first. Null counts as a param left out, which keeps its default.
+/// first. Only omitted params keep their defaults.
 #[test]
 fn type_menu_and_find_commands_refuse_a_param_of_the_wrong_type() {
     let mut s = session();
@@ -2755,6 +2755,7 @@ fn type_menu_and_find_commands_refuse_a_param_of_the_wrong_type() {
         ("type.insert", json!({"text": 5}), string("text")),
         ("type.insert", json!({"unicode": 176}), string("unicode")),
         ("type.insert", json!({"char": "bullet", "unicode": 176}), string("unicode")),
+        ("type.insert", json!({"code": null, "unicode": "00B0"}), "`code` must be a whole number".to_string()),
         ("type.insert", json!({"text": "x", "code": "a"}), "`code` must be a whole number".to_string()),
         ("type.insert", json!({"text": "x", "code": 1.5}), "`code` must be a whole number".to_string()),
         ("type.pathOptions", json!({"flip": "true"}), switch("flip")),
@@ -2766,8 +2767,8 @@ fn type_menu_and_find_commands_refuse_a_param_of_the_wrong_type() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{cmd} {p}: {r:?}");
         assert_eq!((history(&s), plain(&s, t), plain(&s, on_path), selected(&s)), before, "{cmd} {p}");
     }
-    // `code: null` gives way to `unicode`, and switches and ids left out take their defaults.
-    s.execute("type.insert", &json!({"code": null, "unicode": "00B0", "ids": [on_path.0]})).unwrap();
+    // Omitted sources, switches and ids take their defaults.
+    s.execute("type.insert", &json!({"unicode": "00B0", "ids": [on_path.0]})).unwrap();
     assert_eq!(plain(&s, on_path), "cat°");
     let r = s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog"})).unwrap();
     assert_eq!((r["count"].as_u64(), plain(&s, t), plain(&s, on_path)), (Some(4), "\"dog\" -- dog dogalog...".to_string(), "dog°".to_string()));

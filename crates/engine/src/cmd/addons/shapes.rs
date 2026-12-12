@@ -105,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The number `p` gives for `key`, or `default` when `p` leaves it out or gives null. A number
+/// The number `p` gives for `key`, or `default` when `p` leaves it out. A number
 /// outside `range` is an error that names `key` and the range.
 fn ranged(p: &Value, key: &str, default: f64, range: &RangeInclusive<f64>, cmd: &str) -> Result<f64> {
     let x = number_or(p, key, default, cmd)?;
@@ -116,8 +116,8 @@ fn ranged(p: &Value, key: &str, default: f64, range: &RangeInclusive<f64>, cmd: 
     Ok(x)
 }
 
-/// The number of sides or points `p` gives for `key`, or `default` when `p` leaves it out or gives
-/// null. A fraction or a number outside [`COUNTS`] is an error.
+/// The number of sides or points `p` gives for `key`, or `default` when `p` leaves it out.
+/// A fraction or a number outside [`COUNTS`] is an error.
 fn count(p: &Value, key: &str, default: u32, cmd: &str) -> Result<u32> {
     let x = number_or(p, key, f64::from(default), cmd)?;
     if x.fract() != 0.0 || !COUNTS.contains(&x) {
@@ -132,7 +132,7 @@ fn size(p: &Value, key: &str, cmd: &str) -> Result<f64> {
     not_negative(f64_req(p, key, cmd)?, key, cmd)
 }
 
-/// The size `p` gives for `key`, or `default` when `p` leaves it out or gives null.
+/// The size `p` gives for `key`, or `default` when `p` leaves it out.
 fn size_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
     not_negative(number_or(p, key, default, cmd)?, key, cmd)
 }
@@ -144,12 +144,12 @@ fn not_negative(x: f64, key: &str, cmd: &str) -> Result<f64> {
     Ok(x)
 }
 
-/// The four corner radii `p` gives as `radii` ([tl, tr, br, bl]), or `None` when `p` leaves it out
-/// or gives null. Anything but four numbers that are not negative is an error.
+/// The four corner radii `p` gives as `radii` ([tl, tr, br, bl]), or `None` when `p` leaves it out.
+/// Anything but four numbers that are not negative is an error.
 fn radii_param(p: &Value, cmd: &str) -> Result<Option<[f64; 4]>> {
     let key = "radii";
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, key) {
+        None => Ok(None),
         Some(v) => {
             let four = v.as_array().filter(|a| a.len() == 4).and_then(|a| {
                 let mut out = [0.0; 4];
@@ -163,12 +163,12 @@ fn radii_param(p: &Value, cmd: &str) -> Result<Option<[f64; 4]>> {
     }
 }
 
-/// The mode `p` gives as `arcMode`, or `None` when `p` leaves it out or gives null. Any other
+/// The mode `p` gives as `arcMode`, or `None` when `p` leaves it out. Any other
 /// value than one of [`ARC_MODES`] (or `slice` or `open`) is an error.
 fn arc_mode(p: &Value, cmd: &str) -> Result<Option<shapes::EllipseMode>> {
     let key = "arcMode";
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, key) {
+        None => Ok(None),
         Some(v) => v.as_str().and_then(parse_mode).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be one of {}", ARC_MODES.join(", ")))),
     }
 }

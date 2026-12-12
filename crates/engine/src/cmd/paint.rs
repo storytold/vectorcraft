@@ -950,10 +950,10 @@ fn set_paint(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
 }
 
 /// The `opacity` param of `paint.setFill`, `paint.setStroke` and `color.format` (a percentage) as
-/// 0..1; `None` when it is left out or null.
+/// 0..1; `None` when it is left out.
 pub(crate) fn opacity_param(p: &Value, cmd: &str) -> Result<Option<f32>> {
-    match p.get("opacity") {
-        None | Some(Value::Null) => Ok(None),
+    match super::given(p, "opacity") {
+        None => Ok(None),
         Some(v) => match v.as_f64() {
             Some(o) if (0.0..=100.0).contains(&o) => Ok(Some((o / 100.0) as f32)),
             _ => Err(bad(cmd, "`opacity` must be a number from 0 to 100")),
@@ -1570,8 +1570,8 @@ fn paint_new_art(s: &mut Session, paint: &Paint, fill: bool) {
 /// would each fit to their own bounds can span them: one with its own vector (`start`/`end`),
 /// a freeform one or a gradient swatch already has its placement.
 fn spans_targets(p: &Value, paint: &Paint) -> std::result::Result<bool, String> {
-    match p.get("span") {
-        None | Some(Value::Null) => return Ok(false),
+    match super::given(p, "span") {
+        None => return Ok(false),
         Some(Value::String(v)) if v == "object" => return Ok(false),
         Some(Value::String(v)) if v == "selection" => {}
         Some(v) => return Err(format!("span must be \"object\" or \"selection\", got {v}")),
@@ -2228,6 +2228,7 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     q.remove("item");
     q.remove("id");
     q.insert("ids".into(), json!(ids.iter().map(|id| id.0).collect::<Vec<_>>()));
+    super::object::check_props(s, &Value::Object(q.clone()))?;
     // The gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso take the
     // opacity themselves, so only the mesh around them fades (#4206, #4170, #4208).
     if matches!(item, ItemTarget::Top)

@@ -13,7 +13,7 @@ use super::{Document, EngineError, Node, NodeId, NodeKind, Result, Session, Valu
 
 /// The `type` param, Symbol Options › Symbol Type: `Some(true)` for dynamic.
 pub(super) fn type_param(p: &Value, cmd: &str) -> Result<Option<bool>> {
-    let Some(v) = p.get("type").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "type") else { return Ok(None) };
     match v.as_str() {
         Some("static") => Ok(Some(false)),
         Some("dynamic") => Ok(Some(true)),

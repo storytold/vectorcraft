@@ -3927,6 +3927,18 @@ fn blob_and_eraser_size_and_variation_outside_their_ranges_are_refused() {
     let stroke = json!({"points": [[90, 150, 0.2, 30, 0, 45], [150, 150, 0.6, 0, 30, 90], [210, 150, 1, -30, 0, 180]]});
     let size = "`size` must be from 0.1 to 1000";
     let variation = "`sizeVariation` must be from 0 to 1000";
+    let mode_params = |mode: &serde_json::Value, variation: serde_json::Value| {
+        let mut params = json!({"sizeVariation": variation});
+        if !mode.is_null() {
+            params["sizeMode"] = mode.clone();
+        }
+        params
+    };
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    refuses_with(&mut s, "path.blob", &with(&stroke, json!({"sizeMode": null})), "sizeMode is \"fixed\", \"pressure\" or \"stylusWheel\", not null");
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
     let blob_modes = [json!(null), json!("fixed"), json!("pressure")];
     let eraser_modes = [json!(null), json!("fixed"), json!("random"), json!("pressure"), json!("tilt"), json!("bearing"), json!("rotation")];
     // The Eraser keeps its own message for a negative Size Variation.
@@ -3941,10 +3953,10 @@ fn blob_and_eraser_size_and_variation_outside_their_ranges_are_refused() {
         for mode in modes {
             for (x, want) in [(json!(-0.5), negative), (json!(1000.01), variation), (json!(1e300), variation)] {
                 let sel = s.doc().unwrap().selection.clone();
-                refuses_with(&mut s, cmd, &with(&stroke, json!({"sizeMode": mode, "sizeVariation": x})), want);
+                refuses_with(&mut s, cmd, &with(&stroke, mode_params(mode, json!(x))), want);
                 assert_eq!(s.doc().unwrap().selection, sel, "{cmd} {mode} sizeVariation {x} changed the selection");
             }
-            let text = json!({"sizeMode": mode, "sizeVariation": "8"});
+            let text = mode_params(mode, json!("8"));
             refuses_with(&mut s, cmd, &with(&stroke, text), "`sizeVariation` must be a number, not \"8\"");
         }
     }
@@ -3956,7 +3968,7 @@ fn blob_and_eraser_size_and_variation_outside_their_ranges_are_refused() {
         }
         for mode in modes {
             for x in [0, 1000] {
-                let extra = json!({"sizeMode": mode, "sizeVariation": x});
+                let extra = mode_params(mode, json!(x));
                 s.execute(cmd, &at(extra.clone())).unwrap_or_else(|e| panic!("{cmd} {extra}: {e}"));
             }
         }

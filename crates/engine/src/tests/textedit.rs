@@ -216,7 +216,9 @@ fn feature_values_are_set_replaced_and_saved() {
     assert!(String::from_utf8_lossy(&saved).contains("\"salt=2\""));
     range(&mut s, json!({"featureChanges": ["-salt"]})).unwrap();
     assert_eq!(features(&s)[1].1, ["ss01"], "-salt turns it off");
-    range(&mut s, json!({"featureChanges": ["salt=2"], "features": null})).unwrap();
+    assert!(range(&mut s, json!({"featureChanges": ["salt=2"], "features": null})).is_err());
+    assert_eq!(features(&s)[1].1, ["ss01"]);
+    range(&mut s, json!({"featureChanges": ["salt=2"]})).unwrap();
     range(&mut s, json!({"featureChanges": ["salt=0"]})).unwrap();
     assert_eq!(features(&s)[1].1, ["ss01"], "salt=0 turns it off");
     s.execute("edit.undo", &json!({})).unwrap();
@@ -1614,17 +1616,17 @@ fn a_typed_list_takes_its_levels_from_tab_and_shift_tab() {
 }
 
 /// A byte offset given as a negative or fractional number is an error, not the end of the text
-/// (`at`) or its start or end (`start`, `end`), and the text is left as it was. Null keeps the default.
+/// (`at`) or its start or end (`start`, `end`), and the text is left as it was. Null is refused.
 #[test]
 fn byte_offsets_that_are_not_whole_numbers_are_refused() {
     let mut s = session();
     let id = text(&mut s, "x\n# ");
-    for at in [json!(-1), json!(1.5)] {
+    for at in [json!(-1), json!(1.5), json!(null)] {
         let e = s.execute("text.startList", &json!({"id": id.0, "at": at})).unwrap_err().to_string();
         assert!(e.contains("`at`"), "{e}");
     }
     assert_eq!(obj(&s, id).plain_text(), "x\n# ", "no list was started");
-    assert_eq!(s.execute("text.startList", &json!({"id": id.0, "at": null})).unwrap()["started"], json!(true));
+    assert_eq!(s.execute("text.startList", &json!({"id": id.0})).unwrap()["started"], json!(true));
     let id = text(&mut s, "Hello");
     for (cmd, p, key) in [
         ("text.getRange", json!({"id": id.0, "start": -1, "end": 2}), "start"),
@@ -1637,7 +1639,9 @@ fn byte_offsets_that_are_not_whole_numbers_are_refused() {
         assert!(e.contains(&format!("`{key}`")), "{cmd} {p}: {e}");
     }
     assert_eq!(obj(&s, id).plain_text(), "Hello");
-    assert_eq!(s.execute("text.getRange", &json!({"id": id.0, "start": 1.0, "end": null})).unwrap()["text"], json!("ello"));
+    let error = s.execute("text.getRange", &json!({"id": id.0, "start": 1.0, "end": null})).unwrap_err().to_string();
+    assert!(error.contains("end"), "{error}");
+    assert_eq!(s.execute("text.getRange", &json!({"id": id.0, "start": 1.0})).unwrap()["text"], json!("ello"));
 }
 
 /// #1881: a Cmd/Ctrl drag while typing (the Selection tool lent to the Type tool) moves the type

@@ -687,3 +687,24 @@ fn undo_and_redo_walk_in_and_out_of_mask_editing() {
     assert_eq!(state(&s), (None, None, false, false));
     assert_eq!(mask(&s, obj).unwrap().art.geometric_bounds().unwrap().x1, 100.0);
 }
+
+#[test]
+fn mask_flags_refuse_live_null_and_keep_saved_defaults() {
+    for key in ["clip", "invert", "disabled", "linked"] {
+        let mut s = session();
+        let (a, m) = (rect(&mut s, 0.0, 100.0), rect(&mut s, 0.0, 50.0));
+        s.execute("select.set", &json!({"ids": [a.0, m.0]})).unwrap();
+        s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+        let other = if key == "invert" { "clip" } else { "invert" };
+        let params = json!({"id": a.0, key: null, other: true});
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let error = s.execute("transparency.setOpacityMask", &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{error}");
+        assert!(s.doc().unwrap().doc == before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        s.replay("transparency.setOpacityMask", &params).unwrap();
+        let mask = mask(&s, a).unwrap();
+        assert!(if other == "clip" { mask.clip } else { mask.invert });
+    }
+}

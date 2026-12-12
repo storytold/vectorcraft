@@ -475,8 +475,10 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "effect.apply";
     let id = requested_effect(p).ok_or_else(|| bad(C, "missing `effect` id"))?;
     // An effect given as `id` names no objects: the targets are read with that `id` left out.
+    // The legacy alias has always applied to each path, even when the selection is loose.
+    let legacy_alias = str_param(p, "effect").is_none();
     let effect_as_id;
-    let p = if str_param(p, "effect").is_none() {
+    let p = if legacy_alias {
         let mut q = p.clone();
         if let Some(o) = q.as_object_mut() {
             o.remove("id");
@@ -526,7 +528,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let effect = effects::new_effect(id, &params).ok_or_else(|| bad(C, format!("unknown effect `{id}`")))?;
     let label = effects::effect_info(id).map(|e| e.label.trim_end_matches('…').to_string()).unwrap_or_default();
     aligned(p, C)?;
-    if let Some(loose) = loose_for_pathfinder(s, p, id)? {
+    if let Some(loose) = if legacy_alias { None } else { loose_for_pathfinder(s, p, id)? } {
         let gid = s.edit_effect(id, |s| {
             s.edit(&label, |d, sel| {
                 let gid = super::object::group_nodes(d, &loose)?;

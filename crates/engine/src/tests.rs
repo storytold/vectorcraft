@@ -836,10 +836,12 @@ fn align_without_a_direction_is_refused() {
     s.execute("edit.undo", &json!({})).unwrap();
     let stacks = |s: &Session| (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
     let before = stacks(&s);
-    for p in [json!({}), json!({"align": "left"}), json!({"to": "artboard"}), json!({"horizontal": null, "vertical": null})] {
+    for p in [json!({}), json!({"align": "left"}), json!({"to": "artboard"})] {
         let e = s.execute("object.align", &p).expect_err(&p.to_string());
         assert_eq!(e.to_string(), "invalid parameters for `object.align`: give horizontal or vertical", "{p}");
     }
+    let error = s.execute("object.align", &json!({"horizontal": null, "vertical": null})).unwrap_err().to_string();
+    assert!(error.contains("horizontal"), "{error}");
     assert_eq!(stacks(&s), before, "no undo step, and the redo step is kept");
     assert_eq!(s.doc().unwrap().doc.node(b).unwrap().geometric_bounds().unwrap().x0, 50.0, "nothing moved");
 }
@@ -937,9 +939,10 @@ fn align_and_distribute_reject_bad_params_without_changing_state() {
     }
     assert_eq!(bounds(&s), before, "nothing moved");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
-    s.execute("object.align", &json!({"horizontal": null, "vertical": "top", "to": null, "bounds": null})).unwrap();
+    assert!(s.execute("object.align", &json!({"vertical": "top", "bounds": null})).is_err());
+    s.execute("object.align", &json!({"vertical": "top"})).unwrap();
     assert!(bounds(&s).iter().all(|b| b.y0 == 0.0), "aligned to the top");
-    s.execute("object.distributeSpacing", &json!({"axis": null, "spacing": null})).unwrap();
+    s.execute("object.distributeSpacing", &json!({})).unwrap();
     assert_eq!(bounds(&s).iter().map(|b| b.x0).collect::<Vec<_>>(), [0.0, 100.0, 200.0], "equal horizontal gaps");
 }
 
@@ -1093,7 +1096,11 @@ fn distribute_with_a_spacing_spaces_the_objects_from_the_key_object() {
         s.select(|_, sel| sel.key = Some(ids[1])).unwrap();
         for (line, at) in lines.into_iter().zip([[140.0, 150.0, 160.0], [160.0, 150.0, 170.0], [180.0, 150.0, 180.0]]) {
             for to in [json!("key"), json!("artboard"), json!(null)] {
-                s.execute("object.distribute", &json!({axis: line, "spacing": 10, "to": to})).unwrap();
+                let mut params = json!({axis: line, "spacing": 10});
+                if !to.is_null() {
+                    params["to"] = to.clone();
+                }
+                s.execute("object.distribute", &params).unwrap();
                 assert_eq!(starts(&s, &ids, vertical), at, "{axis} {line} to {to}: 10 pt from the key");
                 s.execute("edit.undo", &json!({})).unwrap();
             }

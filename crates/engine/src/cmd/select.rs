@@ -753,13 +753,13 @@ fn stored_path(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn key(s: &mut Session, p: &Value) -> Result<Value> {
     let id = p.get("id").map(|value| checked_id(s, value, "select.key")).transpose()?;
-    let guide = match p.get("guide").filter(|v| !v.is_null()) {
+    let guide = match crate::cmd::given(p, "guide") {
         Some(v) => {
             Some(v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad("select.key", "`guide` must be a guide index (guide.list)"))?)
         }
         None => None,
     };
-    if let Some(v) = p.get("anchor").filter(|v| !v.is_null()) {
+    if let Some(v) = crate::cmd::given(p, "anchor") {
         return key_anchor(s, id, guide, v);
     }
     if let Some(g) = guide {
@@ -1223,7 +1223,7 @@ fn stroke_weight(n: &Node) -> f64 {
 /// `#rrggbb` `document.inspect` reports, so a script can pick art by colour without an object id.
 fn select_color(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.color";
-    let hex = |key: &str| match p.get(key).filter(|v| !v.is_null()) {
+    let hex = |key: &str| match crate::cmd::given(p, key) {
         None => Ok(None),
         Some(v) => color_value(v).map(|c| Some(c.to_hex())).ok_or_else(|| bad(C, format!("`{key}`: not a colour: {v}"))),
     };
@@ -1276,7 +1276,7 @@ fn by_note(s: &mut Session, p: &Value) -> Result<Value> {
     let before = st.selection.objects.clone();
     s.select(|_, sel| sel.set(ids.iter().copied()))?;
     let st = s.doc_mut()?;
-    st.last_selection_cmd = Some((C.to_string(), p.clone(), before));
+    st.last_selection_cmd = Some((C.to_string(), selection_params(p), before));
     selection_result(s)
 }
 
@@ -1423,7 +1423,7 @@ pub(crate) fn select_where(s: &mut Session, cmd: &str, p: &Value, f: impl Fn(&Do
     let from = st.selection.objects.clone();
     s.select(|_, sel| sel.set(ids.iter().copied()))?;
     let st = s.doc_mut()?;
-    st.last_selection_cmd = Some((cmd.to_string(), p.clone(), from));
+    st.last_selection_cmd = Some((cmd.to_string(), selection_params(p), from));
     // The objects selected, after Lock Guides has left out guide paths.
     Ok(json!({ "count": st.selection.objects.len() }))
 }
@@ -1557,3 +1557,14 @@ mod step_tests;
 
 #[cfg(test)]
 mod tests;
+
+/// Cached selection commands run live when reselected. Preserve values, but leave out the nulls
+/// their readers omitted during replay, in both the general selector and Select by Note.
+fn selection_params(p: &Value) -> Value {
+    p.as_object().map_or_else(
+        || p.clone(),
+        |params| {
+            Value::Object(params.iter().filter(|(key, _)| super::given(p, key).is_some()).map(|(key, value)| (key.clone(), value.clone())).collect())
+        },
+    )
+}

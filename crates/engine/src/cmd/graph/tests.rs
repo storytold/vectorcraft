@@ -7980,8 +7980,7 @@ fn filled_lines_take_a_line_width() {
     assert_eq!(s.execute("graph.setType", &json!({"id": id.0})).unwrap()["lineWidth"], json!(8.0));
     let steps = |s: &Session| s.doc().unwrap().history.undo.len();
     let before = steps(&s);
-    for p in [json!({"id": id.0, "lineWidth": 8}), json!({"id": id.0, "lineWidth": 8.0, "filledLines": true}), json!({"id": id.0, "lineWidth": null})]
-    {
+    for p in [json!({"id": id.0, "lineWidth": 8}), json!({"id": id.0, "lineWidth": 8.0, "filledLines": true}), json!({"id": id.0})] {
         s.execute("graph.setType", &p).unwrap();
         assert_eq!(steps(&s), before, "nothing changed: {p}");
     }
@@ -11118,4 +11117,20 @@ fn a_graph_opened_from_ai_measures_moves_without_its_labels() {
     let moved = spec(&s, id).rect;
     assert!((moved.x0 - (rect.x0 + 15.0)).abs() < 1e-6 && (moved.y0 - (rect.y0 + 25.0)).abs() < 1e-6, "{moved:?}");
     assert!((moved.width() - rect.width()).abs() < 1e-6 && (moved.height() - rect.height()).abs() < 1e-6, "{moved:?}");
+}
+
+#[test]
+fn line_width_null_rejects_other_options_before_editing_and_replays_as_omitted() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("graph.create", &json!({"type": "line", "x": 0, "y": 0, "width": 300, "height": 200, "rows": [[1], [2]]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let params = json!({"legend": false, "lineWidth": null});
+    let error = s.execute("graph.setType", &params).unwrap_err().to_string();
+    assert!(error.contains("lineWidth"), "{error}");
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.replay("graph.setType", &params).unwrap();
+    s.execute("graph.setType", &json!({"lineWidth": 2})).unwrap();
 }

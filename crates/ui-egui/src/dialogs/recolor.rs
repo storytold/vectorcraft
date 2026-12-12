@@ -445,11 +445,14 @@ pub(super) fn library_param(app: &VectorcraftApp, p: &Value) -> Result<String, S
 
 /// `recolor.reduce` parameters (Method only picks each row's colour, so changing it keeps the rows).
 fn reduce_params(d: &Fields) -> Value {
-    json!({
-        "colors": d.fields.get("colors").cloned().unwrap_or(Value::Null),
+    let mut params = json!({
         "preserve": {"white": d.bool("preserveWhite"), "black": d.bool("preserveBlack"), "grays": d.bool("preserveGrays")},
         "limitTo": d.str("limitTo"),
-    })
+    });
+    if let Some(colors) = d.fields.get("colors").filter(|v| !v.is_null()) {
+        params["colors"] = colors.clone();
+    }
+    params
 }
 
 /// Reduce the art's colours into rows again when the count, preserve flags or library changed

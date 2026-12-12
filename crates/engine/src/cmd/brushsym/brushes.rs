@@ -309,7 +309,7 @@ pub(super) fn brush_move(s: &mut Session, p: &Value) -> Result<Value> {
     const WITHIN: &str = "brushes move only within their type";
     let names = names_param(p, C)?;
     check_numbers(p, &["to"], C)?;
-    let to = match p.get("to").filter(|v| !v.is_null()) {
+    let to = match crate::cmd::given(p, "to") {
         Some(v) => Some(v.as_u64().map(|i| usize::try_from(i).unwrap_or(usize::MAX)).ok_or_else(|| bad(C, "`to` must be a whole number"))?),
         None => None,
     };
@@ -324,7 +324,7 @@ pub(super) fn brush_move(s: &mut Session, p: &Value) -> Result<Value> {
         }
         kind = b.kind.type_id();
     }
-    if p.get("type").filter(|v| !v.is_null()).is_some_and(|t| t.as_str() != Some(kind)) {
+    if crate::cmd::given(p, "type").is_some_and(|t| t.as_str() != Some(kind)) {
         return Err(bad(C, WITHIN));
     }
     let same: Vec<&Brush> = lib.iter().filter(|b| b.kind.type_id() == kind).collect();
