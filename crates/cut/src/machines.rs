@@ -352,7 +352,7 @@ const ALPHA_VENDOR: u16 = 0x3844;
 const ALPHA_NOTES: &str = "Speed 1 to 30 is cm per second: the cutting speeds up to 300 mm/s in the published specifications. The faster sketch-pen speed is not set by the program.";
 
 /// Every machine, generic ones first.
-pub static MACHINES: [Machine; 65] = [
+pub static MACHINES: [Machine; 66] = [
     Machine {
         id: "generic-hpgl",
         name: "Generic HP-GL cutter",
