@@ -270,6 +270,33 @@ fn scissors_cuts_the_path_under_another_paths_anchor() {
     }
 }
 
+/// Without snapping, a click on the open end of a vertical line lying on a selected horizontal
+/// line cuts the horizontal line, while a click on the middle anchor of a V there still cuts the
+/// V: an anchor that can be cut comes before the segments.
+#[test]
+fn scissors_without_snapping_passes_an_uncut_end_on_and_keeps_anchors_first() {
+    let junction = Point::new(150.0, 300.0);
+    for (other_d, line_cut) in [("M150 200 L150 300", true), ("M130 250 L150 300 L170 250", false)] {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width":800,"height":600})).unwrap();
+        let line = NodeId(session.execute("shape.line", &json!({"x1":100,"y1":300,"x2":200,"y2":300})).unwrap()["id"].as_u64().unwrap());
+        let other = NodeId(session.execute("path.create", &json!({"d": other_d})).unwrap()["id"].as_u64().unwrap());
+        session.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+        let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_grid: false, snap_to_pixel: false, ..ViewInfo::default() };
+        session.select_tool("scissors", view).unwrap();
+        let (line_before, other_before) = (path(&session, line), path(&session, other));
+        let undo_before = session.doc().unwrap().history.undo.len();
+        for kind in [PointerKind::Move, PointerKind::Down, PointerKind::Up] {
+            session.pointer(&PointerEvent::new(kind, junction.x, junction.y), view).unwrap();
+        }
+        let (cut, kept, kept_before) = if line_cut { (line, other, other_before) } else { (other, line, line_before) };
+        assert_eq!(path(&session, kept), kept_before, "{other_d}: only one path is cut");
+        let first_piece = path(&session, cut);
+        assert!(first_piece.subpaths[0].anchors.last().unwrap().p.distance(junction) < 1e-6, "{other_d}: the cut path ends at the click");
+        assert_eq!(session.doc().unwrap().history.undo.len(), undo_before + 1, "{other_d}");
+    }
+}
+
 /// A snap to the end of a lone open line, which cannot be cut, gives way to the pointer's own
 /// position when a path there can be cut: the hover marks that cut and the click makes it.
 #[test]

@@ -224,15 +224,15 @@ impl AnchorTool {
     }
 
     /// The cut path `id` offers at `p`: its nearest anchor within `anchor_tol`, then its nearest
-    /// segment within `segment_tol`, the first of the two that can be cut. When neither can be
-    /// cut, the anchor, otherwise the segment, so `path.split` reports why.
-    fn scissors_path_cut(cx: &ToolContext, id: NodeId, p: Point, anchor_tol: f64, segment_tol: f64) -> Option<ScissorsCut> {
+    /// segment within `segment_tol` (no segment when `None`), the first of the two that can be
+    /// cut. When neither can be cut, the anchor, otherwise the segment, so `path.split` reports why.
+    fn scissors_path_cut(cx: &ToolContext, id: NodeId, p: Point, anchor_tol: f64, segment_tol: Option<f64>) -> Option<ScissorsCut> {
         let cuttable = |cut: &ScissorsCut| cut.point(cx).is_some();
         let anchor = super::anchor_in(cx, [id], p, anchor_tol).map(|(id, si, ai)| ScissorsCut::Anchor { id, si, ai });
         if anchor.as_ref().is_some_and(cuttable) {
             return anchor;
         }
-        let segment = super::segment_in(cx, [id], p, segment_tol).map(|(id, si, seg, t)| ScissorsCut::Segment { id, si, seg, t });
+        let segment = segment_tol.and_then(|tol| super::segment_in(cx, [id], p, tol)).map(|(id, si, seg, t)| ScissorsCut::Segment { id, si, seg, t });
         segment.filter(cuttable).or(anchor).or(segment)
     }
 
@@ -260,26 +260,32 @@ impl AnchorTool {
         }
     }
 
-    /// The cut a click at `p` makes. Each path is asked for its own anchor or segment there, the
-    /// selected paths first, then the rest top-most first, and the first path that can be cut
-    /// there wins. An open path's end anchor lying on another path therefore passes the cut to
-    /// that path (#11788), and a selected path's segment comes before an anchor of another path
-    /// at the same point. When no path can be cut, the first path hit is kept, and `path.split`
-    /// reports why it cannot be cut there. While snapping, a path hit exactly at `p` stops the
-    /// search before the full pick radius is tried, even when it cannot be cut.
+    /// The cut a click at `p` makes. The paths are tried selected first, then the rest top-most
+    /// first, in passes, and the first cut that can be made wins, so an anchor that cannot be cut
+    /// (an open path's end) passes the click on to the next path (#11788). When no path can be
+    /// cut, the first path hit is kept, and `path.split` reports why it cannot be cut there.
+    ///
+    /// While snapping, the first pass takes each path's anchor or segment exactly at `p`, so a
+    /// selected path's segment there comes before another path's anchor at the same point; a
+    /// hit in that pass, even one that cannot be cut, stops the search before the full pick
+    /// radius is tried. Without snapping, an anchor of any path within the anchor radius comes
+    /// before the segments.
     fn scissors_cut(cx: &ToolContext, p: Point) -> Option<ScissorsCut> {
         let point = cx.point_tol();
         let tol = cx.pick_tol();
         // A path snap must not be pulled to a nearby anchor by the larger pick radius.
         // Shared anchor targets and the path's anchors use the same stored coordinates.
         let snapping = cx.smart_guides || cx.snap_to_point || cx.snaps_to_pixel(PixelOp::Drawing) || cx.snap_to_grid;
-        // While snapping, a path actually at the snapped point comes before a nearby selected
-        // path. The small tolerance covers curve-meeting roundoff. Pixel, grid and alignment
-        // points can lie off all paths; only when no path is there does the full pick radius apply.
-        let passes: &[(f64, f64)] = if snapping { &[(0.0, tol.min(1e-6)), (0.0, tol)] } else { &[(point, tol)] };
+        // Each pass: (anchor radius, segment radius, whether a hit that cannot be cut ends the
+        // search). While snapping, a path actually at the snapped point comes before a nearby
+        // selected path; the small tolerance covers curve-meeting roundoff. Pixel, grid and
+        // alignment points can lie off all paths; only when no path is there does the full pick
+        // radius apply.
+        let passes: &[(f64, Option<f64>, bool)] =
+            if snapping { &[(0.0, Some(tol.min(1e-6)), true), (0.0, Some(tol), true)] } else { &[(point, None, false), (point, Some(tol), true)] };
         let paths = super::candidate_paths(cx);
         let mut first = None;
-        for &(anchor_tol, segment_tol) in passes {
+        for &(anchor_tol, segment_tol, final_hit) in passes {
             for &id in &paths {
                 let Some(cut) = Self::scissors_path_cut(cx, id, p, anchor_tol, segment_tol) else { continue };
                 if cut.point(cx).is_some() {
@@ -287,7 +293,7 @@ impl AnchorTool {
                 }
                 first = first.or(Some(cut));
             }
-            if first.is_some() {
+            if final_hit && first.is_some() {
                 break;
             }
         }
