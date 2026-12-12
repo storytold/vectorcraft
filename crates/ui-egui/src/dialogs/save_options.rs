@@ -139,6 +139,7 @@ fn written_label(o: &FormatOption) -> Option<String> {
         "pdfCompatible" => tl!("Create PDF-Compatible File").into(),
         "compress" => tl!("Use Compression").into(),
         "editingData" => tl!("Include Editing Data for Other Apps").into(),
+        "editableEps" => tl!("Editable EPS").into(),
         "version" | "aiVersion" => tl!("Version:").into(),
         "transparentImages" => tl!("Transparent Images:").into(),
         "hiddenObjects" => tl!("Hidden Objects:").into(),
@@ -323,7 +324,13 @@ fn option_rows(f: &Format, o: &FormatOption, menus: &Arc<Menus>, legacy: bool) -
                 let all = ParamKind::radio(vec![("true".into(), tl!("All").into()), ("false".into(), tl!("Range:").into())], None);
                 // Right under the check box, with no caption over the options.
                 rows.push(Param::new("all", "", all).stacked_options().enabled_when(o.name, true));
-                rows.push(Param::new("range", tl!("Range:"), ParamKind::text("")).hide_caption().hint("1-3, 5").enabled_when("all", "false"));
+                rows.push(
+                    Param::new("range", tl!("Range:"), ParamKind::text(""))
+                        .hide_caption()
+                        .hint("1-3, 5")
+                        .enabled_when(o.name, true)
+                        .enabled_when("all", "false"),
+                );
             }
             rows
         }
@@ -648,6 +655,9 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
             // save would otherwise turn Use Artboards on, or narrow All to itself.
             options.remove("artboard");
             options.remove("artboards");
+            if f.id == "eps" && flag(fields, "editableEps") == Some(true) && (on || n != 1) {
+                return Err(tl!("Editable EPS requires the whole document with one artboard").into());
+            }
             options.insert(switch.into(), json!(on));
         }
         if !on || all_artboards(fields) {

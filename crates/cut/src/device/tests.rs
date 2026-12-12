@@ -33,6 +33,20 @@ fn a_usb_device_of_a_machine_vendor_with_an_unlisted_product_is_not_a_cutter() {
     }
 }
 
+#[test]
+fn a_usb_device_with_gccs_ids_is_taken_as_a_cutter() {
+    // Both ends of both of GCC's product ranges, which the machine table gives no USB ids for.
+    for range in crate::gcc::USB_PRODUCTS {
+        for product in [*range.start(), *range.end()] {
+            assert!(is_usb_cutter(crate::gcc::USB_VENDOR, product), "{product:04x}");
+        }
+    }
+    // GCC's vendor id alone does not make a device a cutter.
+    assert!(!is_usb_cutter(crate::gcc::USB_VENDOR, 0x8001));
+    assert!(!is_usb_cutter(crate::gcc::USB_VENDOR, 0x8060));
+    assert!(!is_usb_cutter(crate::gcc::USB_VENDOR, 0x0001));
+}
+
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
 fn endpoint(address: u8, bulk: bool, out: bool) -> UsbEndpoint {
     UsbEndpoint { address, bulk, out }

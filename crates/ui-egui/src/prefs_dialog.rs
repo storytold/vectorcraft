@@ -161,16 +161,17 @@ impl PrefsWindow {
         self.sync_strings();
     }
 
-    /// Sets every key of `keys` to its default; Units ▸ General among them is then the reset value.
+    /// Sets every key of `keys` to its default; Units ▸ General among them is then the reset value. A reset that
+    /// leaves out Units ▸ General keeps a unit chosen in the window, so OK still sets the document's units.
     fn reset_keys<'k>(&mut self, keys: impl IntoIterator<Item = &'k str>) {
         let defaults = Prefs::default().to_json();
         for key in keys {
             if let Some(v) = defaults.get(key) {
                 self.set_row(key, v);
+                if key == "unitsGeneral" {
+                    self.reset_units = v.as_str().map(str::to_string);
+                }
             }
-        }
-        if self.draft.get::<String>("unitsGeneral").is_some() {
-            self.reset_units = self.draft.get::<String>("unitsGeneral");
         }
         self.sync_strings();
     }
