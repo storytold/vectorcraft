@@ -846,12 +846,13 @@ a symbol instance, and when the fill or stroke row it would set is on type chara
 Keys left out keep their values, and so do keys given as `null`, except `contrastBackground`. Params that are not an object, another key or a value off
 the list return an error and change nothing. `{"contrast": true}` shows Show Contrast's row under the wheel or the
 box, `contrastFor` (`normalText`, `largeText` or `graphics`, which has AA only) picks the category its results are for, and
-`contrastBackground` (a color, or `null` for the color behind the selection) pins the background it measures against,
+`contrastBackground` (a color, read as the paint commands read it, or `null` for the color behind the selection) pins
+the background it measures against,
 as `color.contrast` below answers it. With the row shown, the wheel's square and the box's field draw lines where the
 color picked there meets AA (solid) and AAA (dashed) for the category, also when the active fill or stroke is None
 or a pattern and the row shows a dash. The lines are hidden while Alt is held, since a pick then goes to the other
 proxy. The row's first chip shows the background the ratio is measured against, so a pinned 100 % K shows as black
-with a rich black Appearance of Black. When the color fails a level and
+with a rich black Appearance of Black, also when the row shows a dash. When the color fails a level and
 `color.contrast`'s `fix` has a color for the first level it fails, a chip at the end of the row shows that color; a
 click, or Enter while the chip has the focus, applies it. When that fix is `null`, the row shows no chip.
 `{"documentColors": true}` shows the row the panel menu's Show Document Colors adds under the wheel
@@ -1442,10 +1443,13 @@ is the unrounded one. `color` defaults to the active Fill or Stroke proxy's colo
 the first picked point of a gradient mesh; for a picked object of a dynamic symbol instance, its solid color mixed towards the fill that stains the instance), at
 the opacity it is drawn with (the object's opacity times that of its groups and layer, and for a picked object of a
 dynamic symbol instance also of the instance and the groups of the symbol's art around it, of its fill or stroke row,
-which type's character paint does not use, and of a stop or point; a translucent group or layer draws the art inside
+which type's character paint does not use, and of a stop or point; a colorized image draws its color only as strongly
+as its pixels are dark, averaged over the 1 pt square the background is read in, and one picked in a dynamic symbol
+instance is an error without `color`; a translucent group or layer draws the art inside
 it, the art behind the object included, over what is outside it) and with the blend modes it is drawn with (its
 fill or stroke row's, the object's and those of its groups and layer, innermost first, each blending the result with
-the art below it inside the object, groups and layer around it, the object's rows below its row included, or with
+the art below it inside the object, groups and layer around it, the object's rows below its row included, but not with
+the paper, which the canvas puts under the art afterwards, so a mode over bare paper leaves the color as it is; or with
 the background when `against` or `opacity` is given;
 inside an object, group or layer that isolates its blending, the modes blend only with the art it holds);
 `opacity` (0 to 100) replaces that opacity. A given `color` is drawn in Normal mode, at `opacity` or fully opaque.

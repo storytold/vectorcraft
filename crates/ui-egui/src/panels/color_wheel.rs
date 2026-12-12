@@ -100,7 +100,7 @@ use vectorcraft_color::oklab::{self, CHROMA_FULL};
 use vectorcraft_color::wcag::{self, Category};
 use vectorcraft_color::{Color, Paint, hsb_to_rgb, hsl_to_rgb, rgb_to_hsb, rgb_to_hsl};
 use vectorcraft_doc::{ColorMode, NodeId};
-use vectorcraft_engine::cmd::{Backdrop, contrast_measure, contrast_pick_backdrop};
+use vectorcraft_engine::cmd::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast_shown};
 
 // PLAN: assumed `crate::edits::{apply_edits, EditPath}` (wg.A16, widgets-w13) and `crate::panels::Live` (co.A2, hub-w2).
 use super::color::{Target, apply, gamut, target_now, wheel_target};
@@ -334,11 +334,10 @@ fn deserialize_category<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Catego
 }
 
 /// A pinned background as saved (`{model, …}`) or as `ui.colorWheel` takes it (any color the
-/// paint commands take); anything else, a color with a component too large to store included,
-/// reads as no pin.
+/// paint commands take, read as they read it, so `{model: "cmyk", c: 100, …}` is in percent);
+/// anything else, a color with a component too large to store included, reads as no pin.
 fn background_value(v: &Value) -> Option<Color> {
-    let saved = serde_json::from_value(v.clone()).ok().filter(vectorcraft_engine::cmd::color_is_finite);
-    saved.or_else(|| vectorcraft_engine::cmd::color_value(v))
+    vectorcraft_engine::cmd::color_value(v)
 }
 
 fn deserialize_background<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Color>, D::Error> {
@@ -1342,9 +1341,12 @@ fn contrast_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cms:
     let answer = m.answer.as_ref();
     let against = answer.and_then(|r| r["against"].as_str().map(str::to_string)).or_else(|| m.backdrop.as_ref().map(Backdrop::against_hex));
     let measured = against.as_deref().and_then(Color::from_hex);
-    let chip = match measured.or(pinned) {
-        Some(c) => Some(c),
-        None => background(app, panel),
+    // A pin with no measurement shows as `color.contrast` measures it (a pinned 100 % K as black
+    // with a rich black Appearance of Black).
+    let chip = match (measured, pinned) {
+        (Some(c), _) => Some(cms.display_rgb(&c)),
+        (None, Some(c)) => Some(contrast_shown(&app.session, cms, &c)),
+        (None, None) => background(app, panel).map(|c| cms.display_rgb(&c)),
     };
     let mut tip = tl!(
         "WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11)."
@@ -1354,7 +1356,7 @@ fn contrast_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cms:
         tip.push(' ');
         tip.push_str(tl!("The background is read at the center of the selection."));
     }
-    let entries = [(Label::from(tl!("Background").to_string()), chip.map_or(Srgba::new(0.0, 0.0, 0.0, 0.0), |c| srgb(cms.display_rgb(&c))))];
+    let entries = [(Label::from(tl!("Background").to_string()), chip.map_or(Srgba::new(0.0, 0.0, 0.0, 0.0), srgb))];
     ui.horizontal(|ui| {
         // The chip holds no selection: a click reports one the row ignores.
         let _ = SwatchTable::new(tl!("Contrast Background").to_string(), &entries)

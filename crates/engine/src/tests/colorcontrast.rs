@@ -1238,6 +1238,89 @@ fn a_pick_for_a_fill_of_none_is_measured_against_the_background() {
     assert_eq!(backdrop.against_hex(), "#ff0000");
 }
 
+/// The canvas draws the art over nothing and puts the paper under it afterwards, so a blend mode
+/// over bare paper leaves the color as it is: a white square in Difference mode stays white.
+#[test]
+fn a_blend_mode_over_bare_paper_leaves_the_color_as_it_is() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("transparency.set", &json!({"blend": "difference"})).unwrap();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ffffff", "{r}");
+    assert!((ratio(&r) - 1.0).abs() < 1e-3, "white on white, not black: {r}");
+    // Over 50 % black art, the mode blends with the art only as far as the art is drawn: white in
+    // Difference mode over black is white, which the canvas shows over the paper as white.
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    s.execute("object.lock", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("transparency.set", &json!({"blend": "difference"})).unwrap();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    let cms = vectorcraft_color::cms::active();
+    let against = cms.display_rgb(&vectorcraft_color::Color::from_hex(r["against"].as_str().unwrap()).unwrap());
+    let drawn = composite_on_paper(&s);
+    assert!(drawn[0] > 0.99 && drawn[1] > 0.99 && drawn[2] > 0.99, "the canvas draws white: {drawn:?}");
+    let want = vectorcraft_color::wcag::contrast_ratio(drawn, against);
+    assert!((ratio(&r) - want).abs() < 0.02, "{r} against {want}");
+}
+
+/// The color the canvas draws at (100, 100): the art over nothing, then the white paper under it.
+fn composite_on_paper(s: &Session) -> [f32; 3] {
+    let doc = &s.doc().unwrap().doc;
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), artboards: false, ..Default::default() };
+    let img = vectorcraft_render::Renderer::new().render_region_with(doc, craft_geom::Rect::new(99.0, 99.0, 101.0, 101.0), 1.0, &opts);
+    let p = img.pixel(1, 1);
+    [p[0], p[1], p[2]].map(|v| f32::from(v) / 255.0)
+}
+
+/// A selected 2 × 1 point grayscale image, both pixels `gray`, colorized with `fill`.
+fn colorized_gray(s: &mut Session, gray: u8, fill: &str) -> NodeId {
+    let raw = craft_image_codecs::Image::from_raw(2, 1, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, vec![gray; 2])
+        .unwrap();
+    let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let id = s
+        .edit("Place", |d, sel| {
+            d.images.insert("gray".into(), vectorcraft_doc::ImageBlob::png(png.to_vec()));
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "gray".into(),
+                width: 2,
+                height: 1,
+                xf: Default::default(),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(d.default_layer(), 0, vectorcraft_doc::Node::new(id, vectorcraft_doc::NodeKind::Image(Box::new(im))))?;
+            sel.set([id]);
+            Ok(id)
+        })
+        .unwrap();
+    s.execute("paint.setFill", &json!({"color": fill})).unwrap();
+    id
+}
+
+/// A colorized image draws its color only as strongly as its pixels are dark: a light gray image
+/// colorized black looks light gray, not black.
+#[test]
+fn a_colorized_image_is_measured_as_strongly_as_its_pixels_are_dark() {
+    let mut s = session();
+    let id = colorized_gray(&mut s, 191, "#000000");
+    assert!(s.doc().unwrap().doc.node(id).unwrap().extras().colorize.is_some(), "the fill colorizes the image");
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ffffff", "{r}");
+    let shown = 1.0 - 64.0 / 255.0;
+    let want = vectorcraft_color::wcag::contrast_ratio([shown; 3], [1.0; 3]);
+    assert!((ratio(&r) - want).abs() < 0.02, "{r} against {want}");
+    // A given color is drawn fully opaque.
+    let given = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap();
+    assert!((ratio(&given) - 21.0).abs() < 1e-3, "{given}");
+}
+
 #[test]
 fn for_takes_only_the_three_categories() {
     let mut s = Session::new();
