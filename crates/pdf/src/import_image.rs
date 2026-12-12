@@ -11,7 +11,9 @@
 //! carries it as the image's opacity mask ([`has_mask`]). A DeviceN image of process plates only
 //! keeps them the same way, as a CMYK image ([`process_devicen`]). An image of one ink (a
 //! Separation, or a DeviceN of one colorant) keeps it: its tints are read as a grayscale image
-//! ([`tint_gray`]) that the ink colorizes. A DeviceGray image ([`device_gray`]) is read by the
+//! ([`tint_gray`]) that the ink colorizes. A gray or RGB JPEG is kept as it is ([`plain_jpeg`]),
+//! an ICC-based one carrying its color space's profile, and its mask, if any, becomes its opacity
+//! mask. A decoded DeviceGray image ([`device_gray`]) is read by the
 //! interpreter and kept as a grayscale image while its levels stay neutral ([`neutral_levels`]).
 //! Every other image is read as RGB by the interpreter.
 
@@ -64,12 +66,84 @@ fn icc_profile(d: &Dict<'_>) -> Option<Vec<u8>> {
 
 /// The four-component CMYK profile stream `s` holds, when an image can be tagged with it.
 fn cmyk_profile(s: &Stream<'_>) -> Option<Vec<u8>> {
-    if s.dict().get::<u8>(b"N") != Some(4) {
+    profile_of(s, 4, *b"CMYK")
+}
+
+/// The profile of `n` components and color space `space` that stream `s` holds, when an image
+/// can be tagged with it ([`valid_icc`], at most [`MAX_ICC`] bytes).
+fn profile_of(s: &Stream<'_>, n: u8, space: [u8; 4]) -> Option<Vec<u8>> {
+    if s.dict().get::<u8>(b"N") != Some(n) {
         return None;
     }
     // One byte over the limit, so a longer profile reads as too long rather than cut short.
     let icc = s.decoded_within(MAX_ICC + 1).ok()?;
-    valid_icc(&icc, *b"CMYK").then(|| icc.into_owned())
+    valid_icc(&icc, space).then(|| icc.into_owned())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_JPEG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The JPEG image `st` holds, kept as it is, when its samples are the gray or RGB colors it
+/// paints: one `DCTDecode` filter, no Decode array, no `ColorTransform` decode parameter, no soft
+/// mask with `Matte`, and a color space of DeviceGray, DeviceRGB, or `ICCBased` with one or three
+/// components and a gray or RGB profile an image can be tagged with, whose component count the
+/// JPEG's frame has. An ICC-based image's JPEG carries the space's profile in place of its own.
+/// DeviceGray and DeviceRGB images retain their embedded JPEG profile, with or without a mask.
+/// Export applies `SourceProfiles` to both: Keep retains supported, valid profiles, Remove strips profile
+/// segments, and Untag omits the profile from the PDF color space while preserving JPEG segments.
+/// `None` for any other image, CalGray and CalRGB ones included, which the interpreter decodes
+/// with their calibration. The caller adds its mask, if any ([`has_mask`]).
+pub(crate) fn plain_jpeg(st: &Stream<'_>) -> Option<ImageBlob> {
+    #[cfg(test)]
+    TEST_JPEG_READS.update(|n| n + 1);
+    let d = st.dict();
+    if !matches!(st.filters().as_slice(), [Filter::DctDecode]) || d.contains_key(key(d, b"Decode", b"D")) {
+        return None;
+    }
+    // A soft mask with Matte holds colors premultiplied by its matte color, which only the
+    // decoded image undoes.
+    if d.get::<Stream<'_>>(b"SMask").is_some_and(|m| m.dict().contains_key(b"Matte")) {
+        return None;
+    }
+    // A ColorTransform parameter says how the samples are coded, which a JPEG file on its own
+    // doesn't say the same way, so only the decoder applies it.
+    let parms = key(d, b"DecodeParms", b"DP");
+    if d.get::<Array<'_>>(parms).is_some() || d.get::<Dict<'_>>(parms).is_some_and(|p| p.contains_key(b"ColorTransform")) {
+        return None;
+    }
+    let cs = key(d, b"ColorSpace", b"CS");
+    let (n, icc) = if let Some(name) = d.get::<Name<'_>>(cs) {
+        match name.as_ref() {
+            b"DeviceGray" | b"G" => (1, None),
+            b"DeviceRGB" | b"RGB" => (3, None),
+            _ => return None,
+        }
+    } else {
+        let a = d.get::<Array<'_>>(cs)?;
+        let mut it = a.flex_iter();
+        match it.next::<Name<'_>>()?.as_ref() {
+            b"ICCBased" => {
+                let s = it.next::<Stream<'_>>()?;
+                match s.dict().get::<u8>(b"N")? {
+                    1 => (1, Some(profile_of(&s, 1, *b"GRAY")?)),
+                    3 => (3, Some(profile_of(&s, 3, *b"RGB ")?)),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    };
+    let raw = st.raw_data();
+    if jpeg_components(&raw) != Some(n) {
+        return None;
+    }
+    let bytes = match icc {
+        Some(icc) => jpeg_with_icc(&raw, &icc)?,
+        None => raw.into_owned(),
+    };
+    Some(ImageBlob::new("image/jpeg", bytes))
 }
 
 /// The CMYK profile of the catalog's PDF/X output intent (`/S /GTS_PDFX` with a four-component
