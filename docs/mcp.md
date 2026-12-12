@@ -11376,7 +11376,9 @@ are named this way:
   New… (file.new), and Type › Fit Headline is `text.fitHeadline` and `type.fitHeadline` is Type › Fit Headline
   (type.fitHeadline). `file.exportInBackground`, `file.openInBackground` and `file.saveInBackground` are File ›
   Continue in Background (file.exportInBackground), File › Continue in Background (file.openInBackground) and File ›
-  Continue in Background (file.saveInBackground).
+  Continue in Background (file.saveInBackground). On the desktop, `file.openInBackground` also applies to files
+  waiting in the same picker batch. PDF import options and color profile questions still ask for confirmation.
+  The file read then continues in the background.
 
 `shortcuts.list` gives such a row's group in `group` and the command's own label in `label`, so the rows that show
 their id have the same `group` and `label` there, and `id` tells them apart. `shortcuts.exportText` writes these

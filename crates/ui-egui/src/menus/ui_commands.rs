@@ -28,7 +28,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.open",
         "Open…",
         "Cmd+O",
-        "{path?, params?} → with a path, document.open's result {index, title, format, warnings, …} (null when a dialog asks first or a library loads); `params` are the parameters of the importer plug-in that opens the file",
+        "{path?, params?} → with a path, document.open's result {index, title, format, warnings, …} (null when a dialog asks first or a library loads); `params` are the parameters of the importer plug-in that opens the file; without a path the picker takes one or more files, documents open in separate tabs in the order picked; other supported files keep their usual behavior (a file that can't be opened is reported and the others still open) | {pending: \"fileDialog\"} while the picker is open",
     ),
     (
         "file.openWith",
@@ -1786,13 +1786,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.cancelOpen",
         "Cancel Opening",
         "",
-        "{} stop opening every file being read in the background and every DWG drawing being converted (its progress window's Cancel): the files don't open and the drawings don't open or place → {cancelled: n}",
+        "{} stop opening every file being read in the background and every DWG drawing being converted (its progress window's Cancel): the files don't open and the drawings don't open or place; files waiting in the same picker batch are discarded too → {cancelled: n}",
     ),
     (
         "file.openInBackground",
         "Continue in Background",
         "",
-        "{} close the progress window of the files being opened and the DWG drawings being converted; they go on, shown in the status bar → {hidden: n}",
+        "{} close the progress window for file opens and DWG conversions. Files queued in the same picker open with status bar progress too. Files keep that setting after PDF import or color profile confirmation → {hidden: n}",
     ),
     (
         "file.cancelPlace",
