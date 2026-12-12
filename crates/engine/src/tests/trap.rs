@@ -170,6 +170,38 @@ fn out_of_range_and_unreadable_numbers_are_refused() {
 }
 
 #[test]
+fn hidden_objects_inside_a_selected_group_make_no_traps() {
+    let (mut s, a, b) = abutting();
+    let g = NodeId(s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    s.edit("hide", |d, _| {
+        if let Some(n) = d.node_mut(a) {
+            n.visible = false;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    // The hidden yellow rectangle does not print, so the blue one has nothing to trap with.
+    let e = s.execute("object.pathfinder.trap", &json!({"thickness": 4, "tintReduction": 100})).unwrap_err().to_string();
+    assert!(e.contains("two or more objects"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+    // Shown again, it traps with its neighbor.
+    s.edit("show", |d, _| {
+        if let Some(n) = d.node_mut(a) {
+            n.visible = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let r = s.execute("object.pathfinder.trap", &json!({"thickness": 4, "tintReduction": 100})).unwrap();
+    assert_eq!(traps(&s, &r).len(), 1);
+}
+
+#[test]
 fn ids_name_the_objects_to_trap() {
     let (mut s, a, b) = abutting();
     s.execute("select.set", &json!({"ids": []})).unwrap();

@@ -70,6 +70,8 @@ mod tablet;
 mod window_frame;
 mod windows_alt_codes;
 #[cfg(windows)]
+mod windows_clipboard;
+#[cfg(windows)]
 mod windows_cores;
 #[cfg(windows)]
 mod windows_display_size;
@@ -228,7 +230,7 @@ fn adapter_summary(info: &eframe::wgpu::AdapterInfo) -> String {
 }
 
 /// The window's options: the app draws the title bar when `custom_titlebar`, else the desktop does.
-fn native_options(custom_titlebar: bool) -> eframe::NativeOptions {
+fn native_options(custom_titlebar: bool, windows: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(vectorcraft_ui_egui::os_window::name())
@@ -244,6 +246,7 @@ fn native_options(custom_titlebar: bool) -> eframe::NativeOptions {
         // A nightly keeps its own window state in its private profile; a stable build lets eframe
         // keep it where it always did.
         persistence_path: nightly_window_state(),
+        clipboard_shortcuts: !windows,
         ..Default::default()
     }
 }
@@ -855,7 +858,7 @@ fn main() -> std::process::ExitCode {
     );
     let titlebar_from_env = decision.overridden.is_some();
     let custom_titlebar = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
-    let options = native_options(custom_titlebar);
+    let options = native_options(custom_titlebar, cfg!(windows));
     #[cfg(target_os = "linux")]
     let options = {
         let mut options = options;
@@ -888,10 +891,8 @@ fn main() -> std::process::ExitCode {
     // window, so eframe's windows are recorded as it makes and drops them (`quit_windows`).
     #[cfg(target_os = "linux")]
     let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(quit_windows::Hooks)), ..options };
-    // Floating panels and dialogs that draw their own title bar stay borderless on Windows, as the
-    // main window does (`window_frame`, #10797).
-    #[cfg(all(windows, feature = "wgpu"))]
-    let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(window_frame::Hooks)), ..options };
+    #[cfg(windows)]
+    let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(windows_clipboard::Hooks::default())), ..options };
     #[cfg(feature = "wgpu")]
     let options = {
         let mut options = options;
@@ -1039,7 +1040,11 @@ fn main() -> std::process::ExitCode {
                 app.titlebar_from_env = titlebar_from_env;
                 app.desktop_keeps_frame = desktop_keeps_frame;
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
+                #[cfg(windows)]
+                ctx.add_plugin(host_services::WindowsClipboardRouting::default());
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
+                #[cfg(windows)]
+                host_services::install_clipboard_focus(ctx);
                 window_frame::install_caption_layout(ctx, |key| std::env::var(key).ok());
                 egui_extras::install_image_loaders(ctx);
                 host.clone().install(ctx);
