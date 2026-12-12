@@ -4227,6 +4227,34 @@ fn a_gradient_placed_on_a_series_mark_takes_the_same_place_on_every_mark() {
     series_0_gradients_at(&s, id, false, &place);
 }
 
+/// A gradient placed on a mark of a rotated graph's series is drawn again where it was placed: the graph keeps it as it
+/// stands on the mark along the graph's own axes.
+#[test]
+fn a_gradient_placed_on_a_rotated_graphs_series_mark_stays_in_place() {
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
+    let (mut s, id, _, _) = column_marks();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let first = |s: &Session| {
+        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+        series(&n, 0).children().unwrap()[0].clone()
+    };
+    let mark = first(&s).id;
+    s.execute("paint.setFill", &json!({"ids": [mark.0], "gradient": {"kind": "linear"}})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"ids": [mark.0], "start": [150, 120], "end": [180, 200]})).unwrap();
+    let ends = |p: &Paint| {
+        let Paint::Gradient(g) = p else { panic!("not a gradient: {p:?}") };
+        let geom = g.geom.as_ref().unwrap();
+        [geom.start, geom.end]
+    };
+    let placed = ends(&first(&s).appearance.fill_paint());
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    let drawn = ends(&first(&s).appearance.fill_paint());
+    for (a, b) in placed.iter().zip(&drawn) {
+        assert!(a.distance(*b) < 1e-6, "the gradient placed at {placed:?} is drawn at {drawn:?}");
+    }
+}
+
 /// A gradient placed on a series mark's stroke is kept relative to the mark's stroke box, and every mark of the series has
 /// it at the same place on its own stroke box after the graph is drawn again.
 #[test]
@@ -8186,6 +8214,204 @@ fn restyling_a_graphs_labels_leaves_the_plot_in_place() {
     let scaled = spec(&s, id).rect;
     assert!((scaled.width() - 2.0 * rect.width()).abs() < 1e-6 && (scaled.height() - rect.height()).abs() < 1e-6, "{scaled:?}");
     assert!((scaled.x0 - moved.x0).abs() < 1e-6 && (scaled.y0 - moved.y0).abs() < 1e-6, "{scaled:?}");
+}
+
+/// A rotated graph stays rotated when Graph Data or Graph Type draws it again: its series' shapes keep their places and
+/// their angle, also after a move, a scale along the graph's own axes and a size change to its labels, and a turn or
+/// reset of its bounding box alone does not change how it is drawn.
+#[test]
+fn a_rotated_graph_keeps_its_rotation_when_drawn_again() {
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
+    // The anchors of each shape of both series (its columns among them), and its box angle, in paint order.
+    let columns = |s: &Session, id: NodeId| {
+        let doc = &s.doc().unwrap().doc;
+        let g = doc.node(id).unwrap();
+        let mut out = vec![];
+        for index in 0..2 {
+            series(g, index).walk(&mut |n| {
+                if n.children().is_none() {
+                    let corners: Vec<craft_geom::Point> = n.path_data().map(|p| p.anchors().map(|(_, _, an)| an.p).collect()).unwrap_or_default();
+                    out.push((corners, n.bbox_angle));
+                }
+            });
+        }
+        out
+    };
+    let same = |was: &[(Vec<craft_geom::Point>, f64)], now: &[(Vec<craft_geom::Point>, f64)], what: &str| {
+        assert_eq!(was.len(), now.len(), "{what}");
+        assert!(!was.is_empty(), "{what}");
+        for ((wp, wa), (np, na)) in was.iter().zip(now) {
+            assert!((wa - na).abs() < 1e-6, "{what}: a column at {wa}° is now at {na}°");
+            assert_eq!(wp.len(), np.len(), "{what}");
+            for (a, b) in wp.iter().zip(np) {
+                assert!(a.distance(*b) < 1e-6, "{what}: a column corner at {a:?} is now at {b:?}");
+            }
+        }
+    };
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let rotated = columns(&s, id);
+    assert!(rotated.len() >= 6, "two series of three columns: {rotated:?}");
+    assert!(rotated.iter().all(|(_, a)| (a - 30.0).abs() < 1e-6), "{rotated:?}");
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    same(&rotated, &columns(&s, id), "after Graph Data");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.setType", &json!({"type": "column"})).unwrap();
+    same(&rotated, &columns(&s, id), "after Graph Type");
+    // Larger labels leave less room for the columns, but the plot stays where it was and the columns stay turned.
+    let rect = spec(&s, id).rect;
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("text.setStyle", &json!({"size": 14})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    let r = spec(&s, id).rect;
+    let off = (r.x0 - rect.x0).abs() + (r.y0 - rect.y0).abs() + (r.x1 - rect.x1).abs() + (r.y1 - rect.y1).abs();
+    assert!(off < 1e-6, "after a size change to every label: the plot {rect:?} became {r:?}");
+    let restyled = columns(&s, id);
+    assert_eq!(restyled.len(), rotated.len(), "after a size change to every label");
+    assert!(restyled.iter().all(|(_, a)| (a - 30.0).abs() < 1e-6), "after a size change to every label: {restyled:?}");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.move", &json!({"dx": 25, "dy": -15})).unwrap();
+    let moved = columns(&s, id);
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    same(&moved, &columns(&s, id), "after a move");
+    // A scale along the graph's own axes scales its plot along them (the scaled labels may take another share of it).
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 150, "sy": 100})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+    let scaled = spec(&s, id).rect;
+    assert!((scaled.width() - 1.5 * rect.width()).abs() < 1e-6 && (scaled.height() - rect.height()).abs() < 1e-6, "{rect:?} became {scaled:?}");
+    let stretched = columns(&s, id);
+    assert_eq!(stretched.len(), rotated.len(), "after a scale");
+    assert!(stretched.iter().all(|(_, a)| (a - 30.0).abs() < 1e-6), "after a scale: {stretched:?}");
+    // Turning or resetting the graph's bounding box moves none of its art, so a redraw leaves the columns, and the
+    // angle of their boxes, as they were.
+    for (cmd, params) in [("object.rotateBoundingBox", json!({"angle": 20})), ("object.resetBoundingBox", json!({}))] {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(cmd, &params).unwrap();
+        let boxed = columns(&s, id);
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        same(&boxed, &columns(&s, id), &format!("after {cmd}"));
+    }
+}
+
+/// Fresh design tiles follow the graph's axes on either redraw path, including after a box-only turn.
+#[test]
+fn graph_design_patterns_follow_redrawn_art() {
+    use craft_geom::{Affine, Point};
+    use vectorcraft_doc::Appearance;
+
+    let placements = |n: &vectorcraft_doc::Node| {
+        let mut out = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            for (paint, width) in [(n.appearance.fill_paint(), 0.0), (n.appearance.stroke_paint(), n.appearance.stroke_width())] {
+                if let Paint::Pattern { xf, .. } = paint {
+                    out.push(([xf * Point::ZERO, xf * Point::new(1.0, 0.0), xf * Point::new(0.0, 1.0)], width));
+                }
+            }
+        });
+        out
+    };
+    for kind in ["column", "line"] {
+        for angle in [0, 30] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+            let mark = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+            s.edit("Pattern design", |d, _| {
+                let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 7.0)) };
+                let appearance = Appearance::basic(pattern.clone(), pattern, 2.0);
+                let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(600.0, 600.0, 610.0, 610.0));
+                let held = vectorcraft_doc::Node::path(d.alloc_id(), shape.clone(), appearance.clone());
+                let mut held = vectorcraft_doc::OpacityMask::new(held, true);
+                held.linked = false;
+                let mut moving = vectorcraft_doc::Node::path(d.alloc_id(), shape, appearance.clone());
+                moving.extras_mut().mask = Some(Box::new(held));
+                let n = d.node_mut(mark).unwrap();
+                n.appearance = appearance.into();
+                n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(moving, true)));
+                Ok(())
+            })
+            .unwrap();
+            s.execute("select.set", &json!({"ids": [mark.0]})).unwrap();
+            s.execute("graph.design", &json!({"new": "Tiles"})).unwrap();
+            let id = graph(&mut s, kind);
+            let command = if kind == "column" { "graph.column" } else { "graph.marker" };
+            s.execute(command, &json!({"id": id.0, "design": "Tiles"})).unwrap();
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            // Rotate about the page origin to isolate the axes transform from design fitting.
+            s.execute("object.rotate", &json!({"angle": angle, "origin": [0, 0], "patterns": true})).unwrap();
+            s.execute("object.rotateBoundingBox", &json!({"angle": 20})).unwrap();
+            let before = s.doc().unwrap().doc.node(id).unwrap().clone();
+            let mut links = vec![];
+            vectorcraft_doc::swatches::walk_with_masks(&before, &mut |n| {
+                if let Some(mask) = &n.extras().mask {
+                    links.push(mask.linked);
+                }
+            });
+            assert!(links.contains(&true) && links.contains(&false), "linked and unlinked design masks survive generation");
+            let expected = placements(&before);
+            assert!(!expected.is_empty(), "{kind}: the design has pattern fills and strokes");
+            // An invalid design is rejected without disturbing the existing placements.
+            assert!(s.execute(command, &json!({"id": id.0, "design": "Missing"})).is_err());
+            assert_eq!(placements(s.doc().unwrap().doc.node(id).unwrap()), expected);
+            for detached in [false, true] {
+                let mut d = (*s.doc().unwrap().doc).clone();
+                let mut n = before.clone();
+                if detached {
+                    super::edit::regenerate_detached(&mut d, &mut n);
+                } else {
+                    super::edit::regenerate(&mut d, id, spec(&s, id)).unwrap();
+                    n = d.node(id).unwrap().clone();
+                }
+                let actual = placements(&n);
+                assert_eq!(actual.len(), expected.len());
+                for ((was, weight), (now, drawn_weight)) in expected.iter().zip(&actual) {
+                    assert!((weight - drawn_weight).abs() < 1e-6, "stroke weights stay fixed");
+                    for (a, b) in was.iter().zip(now) {
+                        assert!(a.distance(*b) < 1e-6, "{kind}, {angle} degrees, detached={detached}: {a:?} became {b:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Ordinary series and label patterns keep their page placement when a rotated graph redraws.
+#[test]
+fn a_pattern_placed_on_a_rotated_graphs_series_mark_stays_in_place() {
+    let (mut s, id, _, _) = column_marks();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let mark = series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap()[0].id;
+    let label = text_id(&s, id, "Axes", "Q2");
+    let expected = craft_geom::Affine::translate((150.0, 120.0));
+    let pattern = Paint::Pattern { pattern: "Dots".into(), xf: expected };
+    s.edit("Pattern series", |d, _| {
+        d.node_mut(mark).unwrap().appearance = vectorcraft_doc::Appearance::basic(pattern.clone(), pattern.clone(), 2.0).into();
+        super::series::capture_series_top_paints(d, &[(mark, true), (mark, false)]);
+        d.node_mut(label).unwrap().appearance = vectorcraft_doc::Appearance::basic(pattern.clone(), pattern.clone(), 2.0).into();
+        super::series::capture_label_rows(d, &[label]);
+        Ok(())
+    })
+    .unwrap();
+    // Ordinary series patterns are stored in page coordinates, independently of the graph's axes.
+    let slot = &spec(&s, id).series_paints[0];
+    assert_eq!(slot.fill.as_ref(), Some(&pattern));
+    assert_eq!(slot.stroke.as_ref(), Some(&pattern));
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 20, "patterns": false})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    let n = &series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap()[0];
+    let label = text_id(&s, id, "Axes", "Q2");
+    let label = s.doc().unwrap().doc.node(label).unwrap();
+    for drawn in [n.appearance.fill_paint(), n.appearance.stroke_paint(), label.appearance.fill_paint(), label.appearance.stroke_paint()] {
+        let Paint::Pattern { xf, .. } = drawn else { panic!("pattern paint was lost") };
+        for p in [craft_geom::Point::ZERO, craft_geom::Point::new(1.0, 1.0)] {
+            assert!((xf * p).distance(expected * p) < 1e-6, "the edited pattern stays in place");
+        }
+    }
 }
 
 /// Moving one label of a graph on its own leaves the plot where it is when the graph is drawn again.

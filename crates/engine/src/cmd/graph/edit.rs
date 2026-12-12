@@ -1,3 +1,7 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use vectorcraft_doc::OrientedBox;
 use vectorcraft_doc::graph::graph_art_without_type as art_bounds;
 
 use super::axis::{MAX_TICK_MARKS, count_given, one_line};
@@ -19,13 +23,46 @@ fn bound_param(p: &Value, key: &str, cmd: &str) -> Result<Option<Option<f64>>> {
     }
 }
 
-/// The bounds a redraw of graph `n` measures a move or scale on, as kept at the last generation and as they are now:
-/// those of its art without type ([`GraphSpec::placed_art`]), or those of all its art when the graph keeps no such
-/// bounds with a width and a height. `None` when the art measured has no width or no height now, or the graph keeps
-/// bounds of its art without type and has no such art now.
+/// The transform from the page to the frame of graph `n`'s own axes ([`GraphSpec::angle`]), which turns with the graph:
+/// the plot rect and the bounds the graph keeps are in this frame, and its art is drawn square to it. The identity for
+/// a graph square to the page.
+pub(super) fn own_frame(n: &Node) -> Affine {
+    let angle = n.extras().graph.as_deref().map_or(0.0, |g| g.angle);
+    OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse()
+}
+
+/// `children` placed by `a`, borrowed as they are when `a` is the identity.
+fn placed_by(children: &[Arc<Node>], a: Affine) -> Cow<'_, [Arc<Node>]> {
+    if a == Affine::IDENTITY {
+        return Cow::Borrowed(children);
+    }
+    Cow::Owned(
+        children
+            .iter()
+            .map(|c| {
+                let mut c = (**c).clone();
+                c.transform(a, false);
+                Arc::new(c)
+            })
+            .collect(),
+    )
+}
+
+/// The bounds of graph `n`'s art without type and of all its art, in the frame of its own axes ([`own_frame`]).
+fn frame_bounds(n: &Node) -> (Option<Rect>, Option<Rect>) {
+    let Some(c) = n.children() else { return (None, None) };
+    let c = placed_by(c, own_frame(n));
+    (art_bounds(&c), children_bounds(&c))
+}
+
+/// The bounds a redraw of graph `n` measures a move or scale on, as kept at the last generation and as they are now,
+/// in the frame of its own axes ([`own_frame`]): those of its art without type ([`GraphSpec::placed_art`]), or those
+/// of all its art when the graph keeps no such bounds with a width and a height. `None` when the art measured has no
+/// width or no height now, or the graph keeps bounds of its art without type and has no such art now.
 fn measured(n: &Node) -> Option<(Rect, Rect)> {
     let kept = n.extras().graph.as_deref()?;
-    let c = n.children()?;
+    let c = placed_by(n.children()?, own_frame(n));
+    let c = &c[..];
     let solid = |r: &Rect| r.width() > 1e-9 && r.height() > 1e-9;
     match kept.placed_art.filter(solid) {
         Some(placed) => art_bounds(c).filter(solid).map(|now| (placed, now)),
@@ -65,8 +102,8 @@ pub(crate) fn graphs_holding(d: &Document, ids: &[NodeId]) -> Vec<(NodeId, Optio
         if out.iter().any(|(o, ..)| *o == gid) {
             continue;
         }
-        let children = d.node(gid).and_then(Node::children);
-        out.push((gid, children.and_then(|c| art_bounds(c)), children.and_then(|c| children_bounds(c))));
+        let (art, whole) = d.node(gid).map_or((None, None), frame_bounds);
+        out.push((gid, art, whole));
     }
     out
 }
@@ -76,8 +113,7 @@ pub(crate) fn graphs_holding(d: &Document, ids: &[NodeId]) -> Vec<(NodeId, Optio
 pub(crate) fn keep_placed(d: &mut Document, graphs: &[(NodeId, Option<Rect>, Option<Rect>)]) {
     for &(gid, art_was, whole_was) in graphs {
         let Some(n) = d.node(gid) else { continue };
-        let children = n.children();
-        let (art_now, whole_now) = (children.and_then(|c| art_bounds(c)), children.and_then(|c| children_bounds(c)));
+        let (art_now, whole_now) = frame_bounds(n);
         let Some(spec) = d.node_mut(gid).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
         if let (Some(placed), Some(was), Some(now)) = (spec.placed_art, art_was, art_now) {
             spec.placed_art = carried(now, was, placed).or(spec.placed_art);
@@ -98,11 +134,67 @@ pub(crate) fn edit_graph_art(n: &mut Node, edit: impl FnOnce(&mut Node)) {
         g.rect = rect;
     }
     edit(n);
-    let children = n.children();
-    let (whole, art) = (children.and_then(|c| children_bounds(c)), children.and_then(|c| art_bounds(c)));
+    let (art, whole) = frame_bounds(n);
     if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
         (g.placed, g.placed_art) = (whole, art);
     }
+}
+
+/// Where a redraw of graph `n` draws its art: the transform from the page to the frame of its own axes
+/// ([`own_frame`]), their angle, and the turn of its bounding box from them, which the new art's boxes take.
+struct Frame {
+    to_frame: Affine,
+    angle: f64,
+    box_turn: f64,
+}
+
+impl Frame {
+    fn of(n: &Node) -> Self {
+        let angle = n.extras().graph.as_deref().map_or(0.0, |g| g.angle);
+        Self { to_frame: own_frame(n), angle, box_turn: craft_geom::normalize_deg(n.bbox_angle - angle) }
+    }
+}
+
+/// Fresh design patterns follow their artwork. Other graph patterns keep their page placement.
+fn place_design_patterns(n: &mut Node, a: Affine, in_design: bool) {
+    let in_design = in_design || n.extras().graph_design_art;
+    if in_design {
+        vectorcraft_doc::pattern::transform_pattern_paints(n, a);
+        if let Some(generated) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
+            generated.pattern_transform = a * generated.pattern_transform;
+        }
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && mask.linked
+    {
+        place_design_patterns(Arc::make_mut(&mut mask.art), a, in_design);
+    }
+    if let Some(children) = n.children_mut() {
+        for child in children {
+            place_design_patterns(Arc::make_mut(child), a, in_design);
+        }
+    }
+}
+
+/// The art of a graph drawn again from `spec` (whose plot rect has taken any move or scale since the last generation,
+/// [`carry_moves`]) in the frame of the graph's own axes, and turned with the graph onto the page, so a rotated graph
+/// stays rotated; the boxes of the new art stand at the graph's own box angle. `spec` takes the frame's angle, and its
+/// kept bounds become those of the new art in that frame.
+fn redrawn(d: &mut Document, spec: &mut GraphSpec, frame: &Frame) -> Vec<Arc<Node>> {
+    spec.angle = frame.angle;
+    let mut children = generate(d, spec);
+    spec.placed = children_bounds(&children);
+    spec.placed_art = art_bounds(&children);
+    if frame.to_frame != Affine::IDENTITY || frame.box_turn != 0.0 {
+        let to_page = frame.to_frame.inverse();
+        for c in &mut children {
+            let c = Arc::make_mut(c);
+            c.transform(to_page, false);
+            place_design_patterns(c, to_page, false);
+            c.turn_boxes(frame.box_turn);
+        }
+    }
+    children
 }
 
 /// Regenerate graph `id` from `spec` (adjusting the plot rect for any move/scale since the last
@@ -110,9 +202,8 @@ pub(crate) fn edit_graph_art(n: &mut Node, edit: impl FnOnce(&mut Node)) {
 pub(super) fn regenerate(d: &mut Document, id: NodeId, mut spec: GraphSpec) -> Result<()> {
     let n = d.node(id).ok_or(EngineError::NoNode(id))?;
     carry_moves(n, &mut spec);
-    let children = generate(d, &spec);
-    spec.placed = children_bounds(&children);
-    spec.placed_art = art_bounds(&children);
+    let frame = Frame::of(n);
+    let children = redrawn(d, &mut spec, &frame);
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
     if let Some(ch) = n.children_mut() {
         *ch = children;
@@ -125,9 +216,8 @@ pub(super) fn regenerate(d: &mut Document, id: NodeId, mut spec: GraphSpec) -> R
 pub(super) fn regenerate_detached(d: &mut Document, n: &mut Node) {
     let Some(mut spec) = n.extras().graph.as_deref().cloned() else { return };
     carry_moves(n, &mut spec);
-    let children = generate(d, &spec);
-    spec.placed = children_bounds(&children);
-    spec.placed_art = art_bounds(&children);
+    let frame = Frame::of(n);
+    let children = redrawn(d, &mut spec, &frame);
     if let Some(ch) = n.children_mut() {
         *ch = children;
     }
