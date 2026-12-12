@@ -86,6 +86,10 @@ impl Tool for MeasureInspectTool {
         self.dragging
     }
 
+    fn edits_on_release(&self) -> bool {
+        false
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
             PointerKind::Move => self.hover = Self::inspect_at(cx, ev.pos),

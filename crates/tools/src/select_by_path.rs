@@ -85,6 +85,10 @@ impl Tool for SelectByPathTool {
         self.active
     }
 
+    fn edits_on_release(&self) -> bool {
+        false
+    }
+
     fn wants_samples(&self) -> bool {
         true
     }
