@@ -849,18 +849,38 @@ fn dash_phases_agree(values: &[f64], period: f64) -> bool {
     })
 }
 
+fn dash_period(d: &Dash) -> f64 {
+    let entries = d.pattern.len() * if d.pattern.len() % 2 == 1 { 2 } else { 1 };
+    d.pattern.iter().cycle().take(entries).sum()
+}
+
 fn exact_dashes_allow_turn(node: &Node, path: &PathData) -> bool {
     let mut lengths: Option<Vec<f64>> = None;
     node.appearance.items.iter().all(|item| {
         let AppearanceItem::Stroke(stroke) = item else { return true };
         let Some(dash) = stroke.dash.as_ref().filter(|d| d.is_dashed() && d.offset.is_finite() && !d.align_corners) else { return true };
-        let period = dash.pattern.iter().sum::<f64>() * if dash.pattern.len() % 2 == 1 { 2.0 } else { 1.0 };
+        let period = dash_period(dash);
         if !period.is_finite() {
             return true;
         }
         let lengths = lengths.get_or_insert_with(|| path.subpaths.iter().map(|sp| PathData::new(vec![sp.clone()]).length()).collect());
-        dash_phases_agree(lengths, period)
+        let offsets = dash_offsets(dash, Orient { start: 1.0, reversed: true, ..Orient::default() }, lengths);
+        dash_phases_agree(lengths, period) && dash_phases_agree(&offsets, period)
     })
+}
+
+/// Required dash offsets, using the same arithmetic for the guard and the stroke transform.
+fn dash_offsets(d: &Dash, o: Orient, lens: &[f64]) -> Vec<f64> {
+    // Where along the key's own subpath the turned one starts (a closed one wraps round). A
+    // closed one reversed from its own start runs back from its end.
+    let at = match (o.closed, o.seam()) {
+        (true, s) if s == 0.0 && o.reversed => 1.0,
+        (true, s) => s,
+        (false, _) => o.start,
+    };
+    let first = d.pattern.first().copied().unwrap_or(0.0);
+    let offset = |len: f64| if o.reversed { first - at * len - d.offset } else { d.offset + at * len };
+    lens.iter().map(|&len| offset(len)).collect()
 }
 
 /// Dash pattern `d` read along subpaths of lengths `lens` turned as `o` says. Reversed, the
@@ -880,17 +900,8 @@ fn reorient_dash(d: &mut Dash, o: Orient, lens: &[f64]) {
     if pat.len() % 2 == 1 {
         pat.extend_from_within(..);
     }
-    let period: f64 = pat.iter().sum();
-    // Where along the key's own subpath the turned one starts (a closed one wraps round). A
-    // closed one reversed from its own start runs back from its end.
-    let at = match (o.closed, o.seam()) {
-        (true, s) if s == 0.0 && o.reversed => 1.0,
-        (true, s) => s,
-        (false, _) => o.start,
-    };
-    let first = pat.first().copied().unwrap_or(0.0);
-    let offset = |len: f64| if o.reversed { first - at * len - d.offset } else { d.offset + at * len };
-    let offsets: Vec<f64> = lens.iter().map(|&len| offset(len)).collect();
+    let period = dash_period(d);
+    let offsets = dash_offsets(d, o, lens);
     let agree = dash_phases_agree(&offsets, period);
     if o.reversed {
         if let Some(rest) = pat.get_mut(1..) {
@@ -1124,12 +1135,12 @@ impl PathPair {
     /// twist least. Between entirely open keys, a picked end sets its key's direction and the
     /// other key matches it unless its end was picked too. Each turned key reverses as a whole.
     pub fn new(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>)) -> Self {
-        Self::with_open_turns(a, b, starts, true)
+        let (la, lb) = (starts.0.and_then(|s| locate(a, s)), starts.1.and_then(|s| locate(b, s)));
+        Self::with_open_turns(a, b, starts, open_key_turns(a, b, la, lb))
     }
 
-    fn with_open_turns(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>), turn_open: bool) -> Self {
+    fn with_open_turns(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>), open_turns: Option<(bool, bool)>) -> Self {
         let (la, lb) = (starts.0.and_then(|s| locate(a, s)), starts.1.and_then(|s| locate(b, s)));
-        let open_turns = turn_open.then(|| open_key_turns(a, b, la, lb)).flatten();
         let n = a.subpaths.len().max(b.subpaths.len());
         let ca = a.bounds().map(|r| r.center()).unwrap_or_default();
         let cb = b.bounds().map(|r| r.center()).unwrap_or_default();
@@ -1506,14 +1517,17 @@ impl Lerp {
                                 .any(|counts| counts.len() > 1 && counts.iter().sum::<usize>() == total && !counts.contains(&0) && counts[0] >= own);
                         own > 1 && !grouped_together
                     };
-                    let picked_end = picked_open_end(&pa, starts.0.and_then(|s| locate(&pa, s))).is_some()
-                        || picked_open_end(&pb, starts.1.and_then(|s| locate(&pb, s))).is_some();
-                    let turn_open = picked_end
-                        || (compatible(a, pa.subpaths.len())
-                            && compatible(b, pb.subpaths.len())
-                            && open_key_turns(&pa, &pb, None, None)
-                                .is_none_or(|(ta, tb)| (!ta || exact_dashes_allow_turn(a, &pa)) && (!tb || exact_dashes_allow_turn(b, &pb))));
-                    Shape::Path { pair: PathPair::with_open_turns(&pa, &pb, starts, turn_open), rules: (ra, rb), members: ma.zip(mb) }
+                    let (la, lb) = (starts.0.and_then(|s| locate(&pa, s)), starts.1.and_then(|s| locate(&pb, s)));
+                    let open_turns = open_key_turns(&pa, &pb, la, lb).map(|(ta, tb)| {
+                        // Only an automatically reversed key needs these guards. An explicit
+                        // endpoint pick sets its own key's direction, never the other's safety.
+                        let allow = |turn: bool, node: &Node, path: &PathData, pick| {
+                            turn && (picked_open_end(path, pick).is_some()
+                                || (compatible(node, path.subpaths.len()) && exact_dashes_allow_turn(node, path)))
+                        };
+                        (allow(ta, a, &pa, la), allow(tb, b, &pb, lb))
+                    });
+                    Shape::Path { pair: PathPair::with_open_turns(&pa, &pb, starts, open_turns), rules: (ra, rb), members: ma.zip(mb) }
                 }
                 _ => Shape::Other,
             },
@@ -2920,6 +2934,104 @@ mod tests {
             if !fitted {
                 assert!(!covers(&end, 0, 100.5) && !covers(&end, 1, 100.5), "compatible exact dashes keep both gaps");
             }
+        }
+    }
+
+    /// Two straight dashed contours, optionally running back from their right ends.
+    fn dashed_lines(lengths: [f64; 2], reversed: bool, pattern: Vec<f64>, offset: f64) -> Node {
+        let subpaths = lengths
+            .into_iter()
+            .enumerate()
+            .map(|(i, length)| {
+                let mut points = [Point::new(0.0, i as f64 * 20.0), Point::new(length, i as f64 * 20.0)];
+                if reversed {
+                    points.reverse();
+                }
+                SubPath::polyline(&points, false)
+            })
+            .collect();
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        appearance.stroke_mut().unwrap().dash = Some(Dash { pattern, offset, align_corners: false });
+        Node::path(NodeId(1), PathData::new(subpaths), appearance)
+    }
+
+    fn runs_right(node: &Node) -> bool {
+        let path = node.path_data().unwrap();
+        path.subpaths[0].anchors[0].p.x < path.subpaths[0].anchors.last().unwrap().p.x
+    }
+
+    #[test]
+    fn automatic_turning_checks_computed_dash_offsets() {
+        for (offset, turns) in [(0.0, true), (10000.0, true), (1e10, false)] {
+            let a = dashed_lines([1.0, 1.3], false, vec![0.1, 0.2], offset);
+            let b = dashed_lines([1.0, 1.3], true, vec![0.1, 0.2], offset);
+            let end = Lerp::new(&a, &b, (None, None)).at(1.0);
+            assert_eq!(runs_right(&end), turns, "offset {offset} must permit a common transformed offset");
+            let dash = end.appearance.stroke().unwrap().dash.as_ref().unwrap();
+            let own = b.appearance.stroke().unwrap().dash.as_ref().unwrap();
+            let distance = if turns { 0.15 } else { 0.85 };
+            let covered = |d: &Dash, u: f64| (u + d.offset).rem_euclid(d.pattern.iter().sum()) < d.pattern[0];
+            assert_eq!(covered(dash, distance), covered(own, 0.85), "dash placement at x = 0.15, offset {offset}");
+        }
+    }
+
+    #[test]
+    fn endpoint_picks_do_not_bypass_the_other_keys_dash_guard() {
+        for length in [100.0, 107.0, 115.0] {
+            let a = dashed_lines([100.0, length], false, vec![10.0, 5.0], 0.0);
+            let mut b = dashed_lines([100.0, length], true, vec![10.0, 5.0], 0.0);
+            // Anchor 1 is a middle anchor; the other key has an explicit start pick.
+            for sp in &mut b.path_data_mut().unwrap().subpaths {
+                sp.anchors.insert(1, Anchor::corner(sp.anchors[0].p.lerp(sp.anchors[1].p, 0.5)));
+            }
+            for pick in [Some(1), Some(usize::MAX), None] {
+                let end = Lerp::new(&a, &b, (Some(0), pick)).at(1.0);
+                assert_eq!(runs_right(&end), length != 107.0, "automatic B, length {length}, pick {pick:?}");
+                let start = Lerp::new(&b, &a, (pick, Some(0))).at(0.0);
+                assert_eq!(runs_right(&start), length != 107.0, "automatic A, length {length}, pick {pick:?}");
+            }
+            // Explicit picks still turn the whole key even if its dash phases disagree.
+            let end = Lerp::new(&a, &b, (Some(0), Some(2))).at(1.0);
+            assert!(runs_right(&end), "an explicit end pick sets the direction");
+            let blend = Lerp::new(&a, &a, (Some(1), None));
+            let start = blend.at(0.0);
+            assert!(!runs_right(&start), "the picked key reverses even when the other key cannot");
+            let second = &start.path_data().unwrap().subpaths[1];
+            assert!(second.anchors[0].p.x > second.anchors.last().unwrap().p.x, "the entire picked key reverses");
+            assert_eq!(runs_right(&blend.at(1.0)), length == 107.0, "the other key still needs compatible dashes");
+        }
+    }
+
+    #[test]
+    fn automatic_turning_checks_every_strokes_dash_offsets() {
+        let a = dashed_lines([100.0, 115.0], false, vec![10.0, 5.0], 0.0);
+        let b = dashed_lines([100.0, 115.0], true, vec![10.0, 5.0], 0.0);
+        assert!(runs_right(&Lerp::new(&a, &b, (None, None)).at(1.0)), "one compatible stroke can turn");
+        for (pattern, turns) in [(vec![10.0, 4.0], false), (vec![2.0], false), (vec![2.5], true), (vec![1.0, 2.0, 3.0], false)] {
+            let mut layered = b.clone();
+            let mut extra = layered.appearance.stroke().unwrap().clone();
+            extra.dash.as_mut().unwrap().pattern = pattern;
+            layered.appearance.items.push(AppearanceItem::Stroke(extra));
+            assert_eq!(runs_right(&Lerp::new(&a, &layered, (None, None)).at(1.0)), turns, "every stroke must permit the turn");
+            layered.appearance.items.reverse();
+            assert_eq!(runs_right(&Lerp::new(&a, &layered, (None, None)).at(1.0)), turns, "stroke order does not affect the guard");
+        }
+    }
+
+    #[test]
+    fn a_stationary_keys_arrowheads_do_not_block_the_other_keys_turn() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0])), arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        let b = Node::path(NodeId(2), PathData::new(lines(110.0, 100.0, &[0.0, 20.0])), arrowed(None, None));
+        let blend = Lerp::new(&a, &b, (None, None));
+        assert!(blend.at(0.5).path_data().unwrap().bounds().unwrap().width() > 9.0, "the paired lines keep their width");
+        let original_start = arrowheads(&a).into_iter().find(|h| h.0 == Arrowhead::Diamond).unwrap();
+        assert!(arrowheads(&blend.at(0.0)).contains(&original_start), "the stationary start head stays on its contour");
+        assert!(runs_right(&blend.at(1.0)), "the arrowless key can turn");
+        // Turning the smaller key automatically remains unsafe, including with a pick on B.
+        for starts in [(None, None), (None, Some(0))] {
+            let blend = Lerp::new(&b, &a, starts);
+            assert!(runs_right(&blend.at(1.0)), "the smaller key keeps its direction");
+            assert!(arrowheads(&blend.at(1.0)).contains(&original_start), "the guarded start head stays on its contour");
         }
     }
 
