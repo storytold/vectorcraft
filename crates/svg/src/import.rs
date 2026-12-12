@@ -71,7 +71,7 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
 
 /// Whether the root width establishes point-sized SVG export provenance.
 pub(crate) fn root_size_in_points(root: roxmltree::Node<'_, '_>) -> bool {
-    RootUnits::of(root).unit == Unit::Points
+    RootUnits::of(root, ImportSizing::Legacy).unit == Unit::Points
 }
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";

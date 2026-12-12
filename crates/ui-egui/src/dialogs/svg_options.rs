@@ -110,6 +110,10 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>
     if let Some(o) = app.ui.svg_options.as_object() {
         fields.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
+    // Document is a Save choice; Export starts with Pixels instead.
+    if mode == Mode::Export && fields.get("units").and_then(Value::as_str) == Some("document") {
+        fields.insert("units".into(), json!("px"));
+    }
     if mode != Mode::Export && saved.as_ref().unwrap_or(&app.ui.svg_options).get("units").is_none() {
         // A document's legacy SVG options must not inherit Pixels from the last export.
         fields.insert("units".into(), json!("document"));
@@ -842,6 +846,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn svg_export_normalizes_save_only_document_units() {
+        for save_mode in [Mode::Save, Mode::SaveCopy] {
+            for selection in [false, true] {
+                for unit in ["document", "mm"] {
+                    let (mut app, written) = app();
+                    app.run("document.setUnits", json!({"units": "millimeters"})).unwrap();
+                    start(&mut app, save_mode, "/tmp/saved.svg", false);
+                    set(&mut app, "responsive", json!(false));
+                    set(&mut app, "units", json!(unit));
+                    confirm(&mut app);
+                    assert_eq!(app.ui.svg_options["units"], unit);
+                    start(&mut app, Mode::Export, "/tmp/exported.svg", selection);
+                    let expected = if unit == "document" { "px" } else { unit };
+                    assert_eq!(fields(&app).text("units"), Some(expected));
+                    confirm(&mut app);
+                    let doc = vectorcraft_svg::import(&text(&written, 1)).unwrap();
+                    let expected = if unit == "document" { vectorcraft_doc::Unit::Pixels } else { vectorcraft_doc::Unit::Millimeters };
+                    assert_eq!(doc.units, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn svg_export_normalized_units_report_write_failure() {
+        let (mut app, written) = app();
+        app.ui.svg_options = json!({"units": "document", "responsive": false});
+        start(&mut app, Mode::Export, "/tmp/refused.svg", false);
+        app.services.write = Some(Box::new(|_: &str, _: &[u8]| Err("disk full".to_string())));
+        assert!(try_confirm(&mut app).unwrap_err().contains("disk full"));
+        assert!(written.borrow().is_empty());
+        assert_eq!(kind(&app).as_deref(), Some(KIND));
+        assert_eq!(fields(&app).text("units"), Some("px"));
     }
 
     #[test]

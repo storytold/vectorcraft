@@ -57,7 +57,8 @@
 //!
 //! ## Import approximations
 //!
-//! * One CSS pixel (user unit) is one point, as on export, and absolute lengths (`in`, `cm`, `mm`,
+//! * Legacy import treats one CSS pixel (user unit) as one point when neither root dimension is
+//!   physical. Standard import uses 0.75 pt per CSS pixel. Absolute lengths (`in`, `cm`, `mm`,
 //!   `pt`, `pc`) keep their physical size (72 pt per inch): `font-size="12pt"` is 12 pt. A root
 //!   `width`/`height` in absolute units keeps its physical size, so a 210 mm SVG opens on a 210 mm
 //!   artboard, its user units being CSS pixels of it (96 per inch), the other side's too when only

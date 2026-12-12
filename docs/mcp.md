@@ -9695,7 +9695,8 @@ Save, Save As, and Save a Copy retain physical dimensions for plain Standard imp
 is enabled. SVGs reopened from editing data retain physical root sizing separately from native ruler units.
 Bare roots keep their document units unless output units are selected or Preserve Editing is disabled.
 Explicit output units and Responsive override the defaults. Use `units: "document"` to select the document's
-unit values, including bare dimensions for pixel and point rulers, instead of the physical save default.
+unit values instead of the physical save default. Pixel rulers write bare dimensions; point rulers write
+`pt` when the document retains point-sized SVG provenance, otherwise bare dimensions.
 
 For SVG saves, Show Code and Show in Browser use the output units resolved by the save command.
 
