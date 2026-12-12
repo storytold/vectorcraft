@@ -376,6 +376,16 @@ impl Exporter<'_> {
 
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
     fn measured_node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool, measured: Option<&Measured>) {
+        if vectorcraft_doc::cancel::is_cancelled() {
+            return;
+        }
+        let outer = self.composite_warp;
+        self.composite_warp |= n.blend != BlendMode::Normal && n.children().is_some_and(|ch| ch.iter().any(|c| c.extras().warp_piece));
+        self.draw_measured_node(s, n, page, force, measured);
+        self.composite_warp = outer;
+    }
+
+    fn draw_measured_node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool, measured: Option<&Measured>) {
         if self.layers
             && self.in_layer != address(n)
             && let NodeKind::Layer { printable, .. } = n.kind

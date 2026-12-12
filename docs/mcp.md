@@ -1784,7 +1784,7 @@ with `zip`, `jpeg` (at `quality`; images with transparency stay lossless) or `au
 lossless). `none`, `jpeg2000`, CCITT and `runLength` are written as ZIP, with a warning when an image needs them.
 
 PDF output that retains native named image plates uses ZIP compression and the `color` downsampling settings.
-Explicit `jpeg`, `jpeg2000`, and `none` compression choices return warnings for those images.
+Explicit `jpeg`, `jpeg2000`, and `none` choices in `compression.color` return warnings for retained plates.
 Composite PDF print uses the image composite when overprints are discarded or simulated.
 `file.print` returns an error before output when native plate decoding is canceled.
 

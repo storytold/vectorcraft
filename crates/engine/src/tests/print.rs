@@ -54,10 +54,8 @@ fn canceled_native_print_keeps_output_and_journal_and_allows_replay() {
             let path = std::env::temp_dir().join(format!("vc-canceled-native-print-{}-{with_path}.{format}", std::process::id()));
             let sentinel = b"keep original print";
             std::fs::write(&path, sentinel).unwrap();
-            let mut params = json!({"format": format});
-            if format == "postscript" {
-                params["settings"] = json!({"output": {"mode": "separations"}});
-            }
+            // Separation planning reports plate progress before the page writer quiets nested work.
+            let mut params = json!({"format": format, "settings": {"output": {"mode": "separations"}}});
             if with_path {
                 params["path"] = json!(path.to_string_lossy());
             }

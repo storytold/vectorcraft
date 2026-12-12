@@ -37,6 +37,7 @@ impl<'a> Exporter<'a> {
             separated_images: Default::default(),
             image_left_out: None,
             piece_image: None,
+            composite_warp: false,
             warp_size: None,
             brushes: None,
             knockout: doc.page_knockout,

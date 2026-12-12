@@ -239,7 +239,7 @@ impl Exporter<'_> {
         let dims = blob.header_size()?;
         let to = crate::images::separated_grid(self.compression, dims, self.image_size(im));
         let interpolate = self.interpolate && !pixelated;
-        let normal = blend == BlendMode::Normal;
+        let normal = blend == BlendMode::Normal && !self.composite_warp;
         let key = SeparatedKey { source: Arc::as_ptr(&blob.bytes) as usize, grid: to, interpolate, normal };
         if let Some((_, found)) = self.separated_images.entries.get(&key) {
             return found.clone();
@@ -325,17 +325,17 @@ impl Exporter<'_> {
         let (_, peak) =
             crate::images::separated_alloc(dims, to, most_planes, (most_spots as u64).min(most_planes), self.compression).ok_or(SEPARATED_LIMIT)?;
         // The four-byte process base in this bound is larger than the native decoder's one-plane
-        // Gray8 sample transient. The decoder releases LAST's prior cache reference before reading.
+        // Gray8 sample transient. Release LAST's prior reference even when reusing shared planes.
         // A source profile can need two copies while reading or embedding it.
         let icc_scratch = if self.out.source_profiles() == SourceProfiles::Keep { 2 * crate::images::MAX_ICC as u64 } else { 0 };
         if peak.checked_sub(decoded_bytes).and_then(|b| b.checked_add(icc_scratch)).is_none_or(|b| b > room) {
             return Err(SEPARATED_LIMIT);
         }
         cancel::check().map_err(|_| WRITE_FAILED)?;
+        vectorcraft_doc::separated::release_cached_plates_except(shared.as_ref());
         let planes = match shared {
             Some(planes) => planes,
-            None => blob
-                .separated_cancellable()
+            None => cancel::quiet(|| blob.separated_cancellable())
                 .map_err(|_| WRITE_FAILED)?
                 .ok_or("named image plates could not be read; their composite was exported instead")?,
         };
@@ -986,6 +986,45 @@ mod tests {
         .unwrap();
         exporter.separated_images.sample_bytes = super::MAX_RASTER_ALLOC - room;
         assert!(exporter.build_separated(&other, (2, 1), (2, 1), true, true).is_err());
+    }
+
+    #[test]
+    fn separated_shared_reuse_releases_unaccounted_decoder_samples() {
+        let raster = |sample| {
+            ImageBlob::separated_tiff(
+                &Separated::new(2, 1, vec![InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![sample, 255] }]).unwrap(),
+                None,
+                &[],
+            )
+            .unwrap()
+        };
+        let a = raster(0);
+        let b = raster(128);
+        let mut doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), global: true, spot: true });
+        let mut settings = crate::PdfSettings::default();
+        settings.output.profiles = Some(crate::ProfileInclusion::None);
+        let mut exporter = Exporter::new(&doc, &settings);
+        let first = exporter.build_separated(&a, (2, 1), (2, 1), true, true).unwrap();
+        // Keep A's pending sample allocation alive even if background compression has finished.
+        let retained = a.separated().unwrap();
+        let reduced = exporter.build_separated(&b, (2, 1), (1, 1), true, true).unwrap();
+        assert_eq!((first.spots.len(), reduced.spots.len()), (1, 1));
+        let cached = Arc::downgrade(&b.separated_cached().unwrap());
+        assert!(cached.upgrade().is_some());
+        let before = exporter.separated_images.sample_bytes;
+        let variant = exporter.build_separated(&a, (2, 1), (2, 1), false, true).unwrap();
+        assert!(cached.upgrade().is_none(), "a shared hit releases the unrelated full decoded set");
+        assert_eq!(exporter.separated_images.sample_bytes - before, 8);
+        assert_eq!(variant.spots.len(), 1);
+        let identity = Arc::as_ptr(&a.bytes) as usize;
+        assert!(Arc::ptr_eq(&retained, &exporter.separated_images.decoded[&identity].1.upgrade().unwrap()));
+        let charged = exporter.separated_images.sample_bytes;
+        let token = vectorcraft_doc::cancel::CancelToken::new();
+        token.cancel();
+        let result = vectorcraft_doc::cancel::scope(&token, None, || exporter.build_separated(&a, (2, 1), (2, 1), true, true));
+        assert!(result.is_err());
+        assert_eq!(exporter.separated_images.sample_bytes, charged);
     }
 
     #[test]

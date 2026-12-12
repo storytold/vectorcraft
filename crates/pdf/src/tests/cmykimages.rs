@@ -492,12 +492,17 @@ fn native_separated_print_obeys_each_composite_overprint_policy() {
 #[test]
 fn native_separated_jpeg_override_is_reported_without_changing_plate_samples() {
     let d = native_separated_doc();
-    for compression in ["jpeg", "zip", "auto"] {
-        let report = export_with_report(&d, &opts(json!({"compression": {"color": {"compression": compression}}}))).unwrap();
+    for (kind, compression) in [("color", "jpeg"), ("color", "zip"), ("color", "auto"), ("gray", "jpeg")] {
+        let report = export_with_report(&d, &opts(json!({"compression": {kind: {"compression": compression}}}))).unwrap();
         let (draws, _) = drawn_rasters(&report.bytes);
         assert_eq!(draws.len(), 2);
         assert_eq!(draws[1].samples, [0, 0, 255, 255]);
-        assert_eq!(report.warnings.iter().any(|warning| warning.contains("JPEG")), compression == "jpeg", "{compression}: {:?}", report.warnings);
+        assert_eq!(
+            report.warnings.iter().any(|warning| warning.contains("JPEG")),
+            kind == "color" && compression == "jpeg",
+            "{kind} {compression}: {:?}",
+            report.warnings
+        );
     }
 }
 
@@ -556,6 +561,102 @@ fn native_separated_nested_intertwine_keeps_the_warp_blend_decision() {
     }
 }
 
+#[test]
+fn native_separated_envelopes_keep_the_original_blend_and_restore_the_next_image() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    for blend in [BlendMode::Normal, BlendMode::Multiply] {
+        for nested in [false, true] {
+            for masked in [false, true] {
+                let mut d = native_separated_doc();
+                let image = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().remove(0);
+                let mut image = (*image).clone();
+                image.blend = blend;
+                let envelope = |d: &mut Document, image: Node| {
+                    Node::new(
+                        d.alloc_id(),
+                        NodeKind::Envelope {
+                            content: vec![Arc::new(image)],
+                            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 15.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                            fidelity: 10.0,
+                            editing: false,
+                            options: EnvelopeOptions {
+                                preserve_shape: if masked {
+                                    vectorcraft_doc::live::PreserveShape::Transparency
+                                } else {
+                                    vectorcraft_doc::live::PreserveShape::ClippingMask
+                                },
+                                ..EnvelopeOptions::NEW
+                            },
+                            frame: Box::new(Affine::IDENTITY),
+                        },
+                    )
+                };
+                let mut art = envelope(&mut d, image);
+                if nested {
+                    art = envelope(&mut d, art);
+                }
+                Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(art));
+                let report = export_with_report(&d, &opts(json!({}))).unwrap();
+                let (draws, _) = drawn_rasters(&report.bytes);
+                assert!(!draws.is_empty());
+                assert_eq!(draws.iter().any(|draw| draw.spot.is_some()), blend == BlendMode::Normal, "{blend:?}, nested={nested}, masked={masked}");
+                assert_eq!(report.warnings.iter().any(|w| w.contains("blend mode is not Normal")), blend != BlendMode::Normal);
+                // A sibling after the envelope must still retain its plates.
+                let sibling = native_separated_doc().layers[0].children().unwrap()[0].clone();
+                Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(sibling);
+                let report = export_with_report(&d, &opts(json!({}))).unwrap();
+                let (draws, _) = drawn_rasters(&report.bytes);
+                assert!(draws.iter().any(|draw| draw.spot.is_some()));
+            }
+        }
+    }
+}
+
+#[test]
+fn native_separated_export_reports_only_page_progress_and_still_cancels() {
+    use std::{cell::RefCell, rc::Rc};
+    use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
+    let mut d = native_separated_doc();
+    let mut second = d.artboards[0].clone();
+    second.id += 1;
+    d.artboards.push(second);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink: ProgressSink = {
+        let seen = seen.clone();
+        Rc::new(move |done, total, _| seen.borrow_mut().push((done, total)))
+    };
+    let report = cancel::scope(&CancelToken::new(), Some(sink), || export_with_report(&d, &opts(json!({})))).unwrap();
+    assert_eq!(*seen.borrow(), [(1, 2), (2, 2)]);
+    assert_eq!(Pdf::new(Arc::new(report.bytes)).unwrap().pages().len(), 2);
+    let token = CancelToken::new();
+    let stop = token.clone();
+    let sink: ProgressSink = Rc::new(move |_, _, _| stop.cancel());
+    let result = cancel::scope(&token, Some(sink), || export_with_report(&d, &opts(json!({}))));
+    assert!(matches!(result, Err(PdfError::Cancelled)));
+    assert_eq!(Pdf::new(Arc::new(export(&d, &opts(json!({}))).unwrap())).unwrap().pages().len(), 2);
+}
+
+#[test]
+fn raster_walker_resets_explicit_soft_masks_and_inherits_only_missing_keys() {
+    let resources = b"<< /XObject << /Im 5 0 R >> /ExtGState << /Lum << /SMask << /S /Luminosity /G 6 0 R >> >> /None << /SMask /None >> /Alpha << /SMask << /S /Alpha /G 6 0 R >> >> /Keep << /ca 1 >> >> >>";
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        [b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources ".as_slice(), resources, b" >>"].concat(),
+        stream("", b"/Lum gs /Im Do /Keep gs /Im Do q /None gs /Im Do Q /Im Do /Alpha gs /Im Do"),
+        stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[0]),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << >>", b"1 g 0 0 1 1 re f"),
+    ];
+    let (draws, masks) = drawn_rasters(&pdf_of(&objects));
+    assert_eq!(masks, 1);
+    assert_eq!(draws.len(), 5);
+    assert!(draws[0].mask.is_some());
+    assert_eq!(draws[1].mask, draws[0].mask);
+    assert_eq!(draws[2].mask, None);
+    assert_eq!(draws[3].mask, draws[0].mask);
+    assert_eq!(draws[4].mask, None);
+}
+
 fn mask_native_separated(d: &mut Document, id: vectorcraft_doc::NodeId) {
     d.images.insert("mask".into(), ImageBlob::png(png(image::GrayImage::from_raw(4, 1, GRID_ALPHA.to_vec()).unwrap())));
     let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("image") };
@@ -612,6 +713,7 @@ fn native_separated_composite_fallback_keeps_its_grid_mask_on_the_drawn_image() 
         ("blend", "blend mode is not Normal", "DeviceCMYK"),
         ("warp blend", "blend mode is not Normal", "DeviceCMYK"),
         ("bad plates", "plates could not be read", "DeviceCMYK"),
+        ("unparseable plates", "plates could not be read", "DeviceCMYK"),
     ] {
         let mut d = native_separated_doc();
         let id = d.layers[0].children().unwrap()[0].id;
@@ -636,14 +738,14 @@ fn native_separated_composite_fallback_keeps_its_grid_mask_on_the_drawn_image() 
                 }
                 json!({})
             }
-            "bad plates" => {
+            "bad plates" | "unparseable plates" => {
                 let mut blob = d.images["img"].clone();
                 // An out-of-range spot equivalent leaves the TIFF composite and plate marker
                 // readable, but prevents the native planes from being prepared.
                 let bytes = Arc::make_mut(&mut blob.bytes);
                 let marker = b"VectorCraft plate 0 1 1 0 ";
                 let start = bytes.windows(marker.len()).position(|s| s == marker).unwrap();
-                bytes[start + b"VectorCraft plate 0 ".len()] = b'2';
+                bytes[start + b"VectorCraft plate 0 ".len()] = if case == "bad plates" { b'2' } else { b'x' };
                 assert!(blob.is_separated() && blob.separated().is_none() && blob.cmyk().is_some());
                 d.images.insert("img".into(), blob);
                 json!({})
@@ -744,6 +846,9 @@ fn drawn_rasters(bytes: &[u8]) -> (Vec<DrawnRaster>, usize) {
                     state.op = fill.or(stroke).unwrap_or(state.op);
                     if let Some(blend) = dict.get::<Name<'_>>(b"BM") {
                         state.multiply = blend.as_ref() == b"Multiply";
+                    }
+                    if dict.contains_key(b"SMask") {
+                        state.mask = None;
                     }
                     if let Some(mask) = dict.get::<Dict<'_>>(b"SMask")
                         && mask.get::<Name<'_>>(b"S").is_some_and(|s| s.as_ref() == b"Luminosity")

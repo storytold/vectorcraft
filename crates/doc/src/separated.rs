@@ -393,6 +393,17 @@ impl ImageBlob {
     }
 }
 
+/// Release this thread's last decoded plate set unless it is the allocation being reused.
+/// Exporters call this before building a new variant so uncharged cached samples cannot linger.
+/// Other owners keep their plates.
+pub fn release_cached_plates_except(reused: Option<&Arc<Separated>>) {
+    LAST.with_borrow_mut(|last| {
+        if !last.as_ref().is_some_and(|(_, planes)| reused.is_some_and(|reused| Arc::ptr_eq(planes, reused))) {
+            *last = None;
+        }
+    });
+}
+
 /// The plates of TIFF `bytes`, each the size of its first image.
 fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
     let (_, mut d) = crate::cmyk::tiff(bytes)?;
@@ -410,9 +421,14 @@ fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
             return None;
         }
         d.next_image().ok()?;
-        let Some((name, cmyk)) = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok().as_deref().and_then(parse_description) else {
+        if d.find_tag(tiff::tags::Tag::ImageDescription).ok()?.is_none() {
             continue;
-        };
+        }
+        let description = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok()?;
+        if !description.starts_with(MARK) {
+            continue;
+        }
+        let (name, cmyk) = parse_description(&description)?;
         // Refuse duplicates before decoding so at most four process planes are ever read.
         if plates.iter().any(|plate| plate.name == name) {
             return None;
@@ -604,6 +620,45 @@ mod tests {
         let s = Separated::new(1, 1, vec![plate("Grün 100 % (A)", [0.5, 0.0, 1.0, 0.0], &[9])]).unwrap();
         let b = ImageBlob::separated_tiff(&s, None, &[]).unwrap();
         assert_eq!(b.separated().unwrap().plates[0].name, "Grün 100 % (A)");
+    }
+
+    #[test]
+    fn marked_metadata_is_all_or_nothing_and_unmarked_directories_are_skipped() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        use tiff::tags::Tag;
+        for kind in ["valid", "unmarked", "missing", "bad amount", "bad name", "unreadable"] {
+            let mut out = Cursor::new(Vec::new());
+            let mut enc = TiffEncoder::new(&mut out).unwrap();
+            enc.write_image::<colortype::CMYK8>(1, 1, &[0, 255, 255, 255]).unwrap();
+            let mut black = enc.new_image::<colortype::Gray8>(1, 1).unwrap();
+            black.encoder().write_tag(Tag::ImageDescription, description(&plate("Black", [0.0; 4], &[255])).as_str()).unwrap();
+            black.write_data(&[0]).unwrap();
+            let mut next = enc.new_image::<colortype::Gray8>(1, 1).unwrap();
+            let valid = description(&plate("Spot", [0.0, 1.0, 1.0, 0.0], &[255]));
+            match kind {
+                "valid" => next.encoder().write_tag(Tag::ImageDescription, valid.as_str()).unwrap(),
+                "unmarked" => next.encoder().write_tag(Tag::ImageDescription, "Thumbnail").unwrap(),
+                "missing" => {}
+                "bad amount" => next.encoder().write_tag(Tag::ImageDescription, valid.replacen("0 1", "0 x", 1).as_str()).unwrap(),
+                "bad name" => next.encoder().write_tag(Tag::ImageDescription, format!("{MARK}0 1 1 0 zz").as_str()).unwrap(),
+                "unreadable" => next.encoder().write_tag(Tag::ImageDescription, 12u32).unwrap(),
+                _ => panic!("unknown fixture {kind}"),
+            }
+            next.write_data(&[0]).unwrap();
+            let blob = ImageBlob::new("image/tiff", out.into_inner());
+            assert!(blob.is_separated());
+            let count = blob.separated().map(|s| s.plates.len());
+            assert_eq!(
+                count,
+                match kind {
+                    "valid" => Some(2),
+                    "unmarked" | "missing" => Some(1),
+                    _ => None,
+                },
+                "{kind}"
+            );
+            assert_eq!(blob.cmyk().unwrap().data, [0, 255, 255, 255], "the composite is still intact");
+        }
     }
 
     #[test]
