@@ -420,6 +420,29 @@ fn blend_anchor_clipping_follows_live_regions_and_scoped_layer_preview() {
 }
 
 #[test]
+fn blend_live_masks_evaluate_after_key_placement() {
+    use craft_geom::{Affine, SubPath};
+    set_clip_region(moved_clip_region);
+    let mut mask = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    mask.appearance.effects.push(test_move());
+    let displayed = Point::new(50.0, -50.0);
+    let plain = Point::new(50.0, 50.0);
+    let art = Node::path(NodeId(2), PathData::single(SubPath::polyline(&[displayed, plain], false)), Appearance::default_art());
+    let placement = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    let mut key = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
+    let picks = |key: &Node, outline| crate::blend::placed_start_points(key, HitOptions { outline, ..Default::default() }, placement, |_| true);
+    assert!(picks(&key, false).contains(&(4, displayed)), "the displayed live region contains the anchor");
+    assert!(!picks(&key, false).contains(&(5, plain)), "moving before rotation would admit this anchor");
+    assert!(picks(&key, true).contains(&(5, plain)), "outline uses the placed plain mask");
+    assert!(!picks(&key, true).contains(&(4, displayed)));
+    if let NodeKind::Group { children, .. } = &mut key.kind {
+        Arc::make_mut(&mut children[0]).appearance.effects[0].id = "test.empty".into();
+    }
+    assert!(!picks(&key, false).iter().any(|(i, _)| *i >= 4), "an empty live region hides all art anchors");
+    assert!(picks(&key, true).contains(&(5, plain)), "outline still uses plain geometry after effect failure");
+}
+
+#[test]
 fn blend_clip_boundaries_respect_curves_holes_and_canceled_contours() {
     let leaf = |path| Arc::new(Node::path(NodeId(0), path, Appearance::default_art()));
     let outer = leaf(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)));

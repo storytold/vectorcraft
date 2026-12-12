@@ -18667,8 +18667,8 @@ bounding-box edges divided by their mean width (left and right edges) or height 
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
 keys without bounds make 1 step. `starts` gives, per object, the anchor the blend starts from (as the Blend
 tool's clicks on anchor points do), counted through the object's subpaths, a compound path's members and the paths
-in a group, in order; an index past the last anchor is an error. The subpath holding the anchor starts there, and
-an open path's last anchor runs it the other way. Steps
+in a group, in order; an index past the last anchor or an interior anchor on an open path is an error.
+A closed subpath starts at the chosen anchor; an open path's last anchor runs it the other way. Steps
 between two live rectangles with the same corner kinds and the same rotation and reflection, and with no scale
 or shear left in their transforms, are live rectangles whose width, height and drawn corner radii lie between
 the keys', so their rounded corners stay circular arcs. The drawn radius is a key's radius fitted to its sides (a
@@ -18731,7 +18731,8 @@ sets the options of every selected blend, or of the blend `id` alone. Each blend
 keeps its own value for the others, so a call with `colorShift` alone leaves each blend's spacing, orientation, type
 and ramp as they were. `starts` needs `id`: per key object of that blend, in order, it gives the anchor the blend
 starts from on that key, counted as `object.blend.make`'s `starts` counts them, and `null` keeps the key's own start.
-The `starts` value must be an array; a top-level `null` is an error.
+The `starts` value must be an array; a top-level `null` is an error. An open path start must be an endpoint;
+interior anchors are rejected. The Blend tool offers only endpoints on open paths and any anchor on closed paths.
 More entries than the blend has keys, and an index past a key's last anchor, are errors. With the Blend tool, a click
 on an anchor of one of a blend's key objects and then on an anchor of another of its keys runs it with those two
 anchors; a click on a key's anchor and then on another object adds that object to the blend. `spacing` without

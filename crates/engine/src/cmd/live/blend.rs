@@ -88,6 +88,9 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((id, i)) = starts.iter().find(|(id, i)| doc.node(*id).is_some_and(|n| *i as usize >= vectorcraft_doc::blend::start_anchor_count(n))) {
         return Err(bad(C, format!("start {i} is past the last anchor of object {}", id.0)));
     }
+    if starts.iter().any(|(id, i)| doc.node(*id).is_some_and(|n| !vectorcraft_doc::blend::usable_start(n, *i as usize))) {
+        return Err(bad(C, "an open path start must be an endpoint"));
+    }
     let base = first_blend(doc, &roots);
     let defaults = s.prefs.blend_options.unwrap_or_default();
     // Create Spine applies to a new blend; one taking more keys keeps whether it has a spine.
@@ -555,6 +558,9 @@ fn key_starts_param(s: &Session, p: &Value, id: Option<NodeId>) -> Result<Vec<Op
             let i = a.as_u64().and_then(|i| u32::try_from(i).ok()).ok_or_else(|| bad(C, "a start must be an anchor index ≥ 0 or null"))?;
             if i as usize >= vectorcraft_doc::blend::start_anchor_count(key) {
                 return Err(bad(C, format!("start {i} is past the last anchor of object {}", key.id.0)));
+            }
+            if !vectorcraft_doc::blend::usable_start(key, i as usize) {
+                return Err(bad(C, "an open path start must be an endpoint"));
             }
             Ok(Some(i))
         })

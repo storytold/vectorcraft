@@ -2,6 +2,7 @@
 //! start points from clicked anchors, adding keys to a blend instead of nesting it (M8.18), and
 //! Escape, or an edit made outside the tool, dropping the first pick.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{Node, NodeKind};
@@ -303,6 +304,33 @@ fn blend_options_starts_set_one_blends_key_starts() {
     }
     assert_eq!(spec(&s, g).1.starts, vec![Some(1), Some(3)], "errors change nothing");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+#[test]
+fn blend_options_open_starts_require_endpoints_without_changing_history_on_error() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0), rect(&mut s, 100.0, 0.0, 10.0));
+    let path =
+        craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(5.0, 5.0), Point::new(10.0, 0.0)], false));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(a).unwrap().kind = Node::path(a, path, Default::default()).kind;
+    let original = node(&s, a);
+    let undo = s.doc().unwrap().history.undo.len();
+    let err = s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "starts": [1, 0]})).unwrap_err().to_string();
+    assert!(err.contains("endpoint"), "{err}");
+    assert_eq!(node(&s, a), original);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "starts": [2, 1]})).unwrap());
+    for start in [0, 2] {
+        s.execute("object.blend.options", &json!({"id": g.0, "starts": [start, 1]})).unwrap();
+        assert_eq!(spec(&s, g).1.starts, vec![Some(start), Some(1)]);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = node(&s, g);
+    let (undo, redo) = (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
+    let err = s.execute("object.blend.options", &json!({"id": g.0, "starts": [1, 2], "steps": 20})).unwrap_err().to_string();
+    assert!(err.contains("endpoint"), "{err}");
+    assert_eq!(node(&s, g), before);
+    assert_eq!((s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len()), (undo, redo));
 }
 
 #[test]
