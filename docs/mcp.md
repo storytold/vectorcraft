@@ -2038,6 +2038,10 @@ out.ai --ai-version 7 [--hidden-objects layer|omit|visible] [--transparent-image
 `convert in.svg out.ait` write it as `file.saveAsTemplate` does, with every artboard; `convert` refuses `--artboard`
 and `--range` for a `.ait`.
 
+`vectorcraft-cli convert in.pdf out.vectorcraft --compress` gzips the native output, the same
+compression used by Preferences › File Handling › Use Compression for desktop saves. It also
+accepts `.drawcraft` output. For text diffs, omit `--compress`.
+
 Drive a tool like a mouse:
 
 ```json
