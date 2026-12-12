@@ -4,9 +4,9 @@ use craft::behavior::{EditEvent, IconId};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, Entry, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _};
 use craft::ui::form::Field;
-use craft::ui::layout_components::{Grid, Row};
+use craft::ui::layout_components::Row;
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::{Label, LengthUnits};
 use craft::ui::text::NumberField;
@@ -15,7 +15,6 @@ use serde_json::json;
 use vectorcraft_doc::Unit;
 
 use super::artboard_sections::rearrange_button;
-use super::object_sections::HALVES;
 use crate::VectorcraftApp;
 use crate::edits::EditPath;
 use crate::panels::transform;
@@ -148,12 +147,9 @@ fn document_body(p: &mut DocumentProps<'_>, ui: &mut Ui) {
             p.picked.send(*u);
         }
     });
-    Grid::new(&HALVES).show(ui, |ui, _| {
-        Button::command(CommandRef::new("file.documentSetup")).label(tl!("Document Setup")).sizing(Sizing::FillWidth).show(ui);
-        Button::command(CommandRef::with_params("tool.select", json!({ "tool": "artboard" })))
-            .label(tl!("Edit Artboards"))
-            .sizing(Sizing::FillWidth)
-            .show(ui);
+    Row::new().wrap(true).show(ui, |ui, _| {
+        Button::command(CommandRef::new("file.documentSetup")).label(tl!("Document Setup")).show(ui);
+        Button::command(CommandRef::with_params("tool.select", json!({ "tool": "artboard" }))).label(tl!("Edit Artboards")).show(ui);
         if p.artboards > 1 {
             rearrange_button(ui, p.artboards);
         }
@@ -279,9 +275,9 @@ fn preferences_body(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
 fn quick_actions_body(_: &mut Language, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
-    Grid::new(&HALVES).show(ui, |ui, _| {
+    Row::new().wrap(true).show(ui, |ui, _| {
         for (command, label) in [("file.documentSetup", tl!("Document Setup")), ("edit.preferences", tl!("Preferences"))] {
-            Button::command(CommandRef::new(command)).label(label).sizing(Sizing::FillWidth).show(ui);
+            Button::command(CommandRef::new(command)).label(label).show(ui);
         }
     });
 }
@@ -289,6 +285,7 @@ fn quick_actions_body(_: &mut Language, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::LangExt;
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
 
@@ -360,6 +357,34 @@ mod tests {
             assert!(panel.shows(name), "the panel registers {name:?} below the fold");
             assert!(panel.rect(name).top() > 200.0, "{name:?} is below the fold of a 200 pt panel");
         }
+    }
+
+    /// In German at a docked panel's width, the Document section's Document Setup, Edit Artboards and Rearrange All
+    /// and the Quick Actions' Document Setup and Preferences show their whole labels: the buttons continue on a new line
+    /// instead of being cut. It runs in a process of its own ([`crate::testing::in_own_process`]): the interface
+    /// language is the whole process's.
+    #[test]
+    fn the_document_buttons_show_their_whole_german_labels() {
+        if !crate::testing::in_own_process("panels::properties::document_sections::tests::the_document_buttons_show_their_whole_german_labels") {
+            return;
+        }
+        let de = crate::i18n::Lang::from_code("de").expect("de registered");
+        crate::i18n::set_current(de);
+        let app = || {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+            app.run("artboard.new", json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();
+            app
+        };
+        let panel = Panel::new(app(), document_sections);
+        let labels: Vec<&str> =
+            ["Document Setup", "Edit Artboards", "Rearrange All", "Preferences"].into_iter().map(|s| crate::i18n::tr(de, s)).collect();
+        panel.assert_whole(&labels, crate::tests::panel_harness::ROOM.x);
+        // In English the pairs fit beside each other and stay on one line.
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let panel = Panel::new(app(), document_sections);
+        let (setup, edit) = (panel.painted("Document Setup"), panel.painted("Edit Artboards"));
+        assert!((setup[0].center().y - edit[0].center().y).abs() <= 1.0, "Document Setup {setup:?} and Edit Artboards {edit:?} share a line");
     }
 
     #[test]

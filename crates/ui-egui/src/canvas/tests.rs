@@ -4712,6 +4712,29 @@ fn a_press_on_type_in_a_missing_font_keeps_an_open_dialog() {
     assert_eq!(app.session.tool_options()["editing"], json!(null));
 }
 
+/// A Type tool press on type in a missing font while a panel shows in its icon column's flyout asks before editing:
+/// the flyout is not a dialog, and the question opens over it.
+#[test]
+fn a_press_on_type_in_a_missing_font_asks_while_a_panel_shows_in_its_flyout() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let params = json!({"x": 100, "y": 150, "text": "Hello world", "size": 24, "font": "Missing Test Family 11311"});
+    let id = app.session.execute("text.create", &params).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.select_tool("type");
+    let (mut app, mut frame) = crate::opening::tests::panel_in_flyout(app);
+    let b = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap();
+    let view = app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        crate::canvas::dispatch(&mut app, &PointerEvent::new(kind, b.center().x, b.center().y), view);
+    }
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.dialogs().unwrap().with(|h| h.is_open::<crate::dialogs::confirm::MissingFontQuestion>()), "the question about the font");
+    assert_eq!(app.session.tool_options()["editing"], json!(null), "nothing is edited before the answer");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+}
+
 /// Double-clicks still reach the text inside an isolated group when the task bar disappears.
 /// Escape then ends editing before a second Escape leaves isolation.
 #[test]
@@ -7037,6 +7060,75 @@ fn a_hand_drag_by_parts_of_a_pixel_ends_where_the_pointer_lets_go() {
     app_step(&mut app, &ctx, vec![press(end, false)]);
     app_step(&mut app, &ctx, vec![]);
     near(&app, "released");
+}
+
+/// An established Hand drag moves the displayed artwork on its input pass, even while the render
+/// worker still owes the frame for the new view.
+#[test]
+fn a_hand_move_reprojects_the_artwork_in_its_own_frame() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 140, "y": 100, "width": 40, "height": 30})).unwrap();
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.select_tool("hand");
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0));
+        let out = crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+        let tex = app.canvas.texture.as_ref().expect("artwork texture").id();
+        flat_shapes(out.shapes)
+            .into_iter()
+            .find_map(|shape| match shape {
+                Shape::Mesh(mesh) if mesh.texture_id == tex => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+            .expect("artwork in the frame")
+    };
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let pointer = app.canvas_view().expect("canvas view").rect.center();
+    let before = frame(&mut app, vec![egui::Event::PointerMoved(pointer), press(pointer, true)]);
+    let (worker, _jobs, _done) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    app.canvas.last_ms = 50.0;
+
+    let motion = vec2(36.0, -20.0);
+    let moved = frame(&mut app, vec![egui::Event::PointerMoved(pointer + motion)]);
+    let painted_motion = moved.center() - before.center();
+    assert!((painted_motion - motion).length() < 1.0, "the held move reaches the artwork this pass: {painted_motion:?}");
+}
+
+#[test]
+fn a_hand_move_reprojects_text_threads_with_the_artwork() {
+    let mut app = drag_app();
+    let text = "Words that fill more than the frame holds. ".repeat(10);
+    let a = app.run("text.create", json!({"x": 20, "y": 20, "text": text, "area": {"width": 110, "height": 60}})).unwrap()["id"].clone();
+    app.run("text.thread.add", json!({"from": a, "at": [230, 175]})).unwrap();
+    app.ui.view.edges = true;
+    app.ui.view.text_threads = true;
+    app.select_tool("hand");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        painted_points(&mut app, &ctx, vec![]);
+    }
+    let view = app.canvas_view().expect("canvas view");
+    let pointer = view.rect.center();
+    let ends = thread_overlays(&app, view.zoom)
+        .into_iter()
+        .find_map(|overlay| match overlay {
+            Overlay::Line { a, b, .. } => Some([view.to_screen(a), view.to_screen(b)]),
+            _ => None,
+        })
+        .expect("visible text thread");
+    let before = painted_points(&mut app, &ctx, vec![egui::Event::PointerMoved(pointer), press(pointer, true)]);
+    let motion = vec2(36.0, -20.0);
+    let after = painted_points(&mut app, &ctx, vec![egui::Event::PointerMoved(pointer + motion)]);
+    for end in ends {
+        assert!(before.iter().any(|p| p.distance(end) < 1.0), "the text thread is painted at its original position");
+        assert!(after.iter().any(|p| p.distance(end + motion) < 1.0), "the text thread moves in the same frame as the artwork");
+    }
 }
 
 /// A middle-button drag at 1.25 device pixels a point moves the view by whole device pixels and keeps the parts of a

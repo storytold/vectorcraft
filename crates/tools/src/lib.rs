@@ -682,6 +682,7 @@ pub(crate) mod testutil {
             doc: d,
             ruler_origin: d.ruler_origin_for(0),
             revision: (0, 0),
+            deferred_text_preview: false,
             selection: s,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,

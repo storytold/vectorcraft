@@ -34,7 +34,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.openWith",
         "Open With",
         "",
-        "{importer: \"plugin.<id>\" (an importer plug-in's format id, see document.formats), path?} File › Open With: open the file with that importer (document.open's importer), also a file whose extension a built-in format reads; without a path pick one of the files with the extensions it lists (the web opens File › Open's picker, and the file opens as File › Open opens it) → with a path, document.open's result; a picked file is read off the UI thread on the desktop, {background: true, status}, and opens once the importer returns (file.cancelOpen stops it) | null while the picker is open",
+        "{importer: \"plugin.<id>\" (an importer plug-in's format id, see document.formats), path?} File › Open With: open the file with that importer (document.open's importer), also a file whose extension a built-in format reads; without a path pick one of the files with the extensions it lists (on the web too, where the picked file's bytes open with the importer) → with a path, document.open's result; a picked file is read off the UI thread on the desktop, {background: true, status}, and opens once the importer returns (file.cancelOpen stops it) | null while the picker is open",
     ),
     (
         "file.save",
@@ -950,9 +950,26 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     ("window.workspace.new", "New Workspace…", "", "{name?} save the current layout"),
     ("window.workspace.manage", "Manage Workspaces…", "", "{}"),
+    (
+        "window.workspace.options",
+        "Workspace Options…",
+        "",
+        "{} open Workspace Options: the Stroke and Type units the current workspace uses in place of Preferences › Units; OK runs window.workspace.setUnits with the rows that changed, on the workspace it opened in (an error after switching workspaces, even if switched back); returns {dialog}; an error without a window",
+    ),
+    (
+        "window.workspace.setUnits",
+        "Set Workspace Units",
+        "",
+        "{stroke?, type?} set the units the current workspace uses in place of Preferences › Units › Stroke and Type: each a unit those preferences offer, or null to follow the preference; a key left out keeps its unit. A user workspace saves them, so Reset keeps them; in a built-in workspace Reset drops them. The document's units and the preferences are unchanged. An unknown key, another value or a unit the preference does not offer is an error and changes nothing → {workspace, units: {stroke?, type?}}",
+    ),
     ("window.workspace.delete", "Delete Workspace", "", "{name}"),
     ("window.workspace.rename", "Rename Workspace", "", "{name, to}"),
-    ("window.workspace.list", "List Workspaces", "", "{}"),
+    (
+        "window.workspace.list",
+        "List Workspaces",
+        "",
+        "{} → {current, units: the current workspace's units {stroke?, type?}, workspaces: every name, custom: the saved workspaces' records with their names}",
+    ),
     (
         "window.newWindow",
         "New Window",
@@ -1781,7 +1798,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.cancelPlace",
         "Cancel Place",
         "",
-        "{} stop placing every file being read in the background (its progress window's Cancel): the files aren't placed → {cancelled: n}",
+        "{} stop placing every file being read in the background (its progress window's Cancel) and every queued paste, waiting for its bitmap or for a dialog or drag to end: the files aren't placed, the pastes aren't pasted, and no undo step is recorded (a paste asking its own Swatch Conflict or Paste Profile Mismatch question waits for that answer) → {cancelled: n}",
     ),
     (
         "ui.dxfOptionsDialog",
@@ -2046,7 +2063,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.print",
         "Print…",
         "Cmd+P",
-        "{} open the Print dialog (listed last in ui.inspect's `dialogs`, with key null; fields: the print.setup settings, `preset` (setting it loads that print preset; Save Preset… saves them as one), `printer` (a print.printers name, or PDF File, with which Print saves the job as a PDF), `section` and `sheet`; on desktop, installed printers appear once the background lookup has returned and the dialog has applied the list; ui.dialog.set accepts a named printer once it appears in the list; PDF File is available at once; Print keeps the settings with the document and prints, Done (`choice`: done, then ui.dialog.confirm) only keeps them); with params {preset? (a print preset's name: its settings instead of the document's), settings? (over the document's or the preset's), printer? (print.printers name; \"\" the default), paper? (the printer driver's paper keyword, such as Letter or CR80: the queue is asked for that paper as the job's media on macOS and Linux; on Windows, with file output, with directPdf, or anything but a keyword it is an error; the Print dialog sends the driver's keyword for the Size chosen), toFile?, path?, format?: pdf|postscript, level?, flattenerPreset?, maxPages? (as engine file.print)} print without it: the print-ready PDF (engine file.print) goes to the printer → {pages, printer, printed: true, warnings}; with toFile, a path or no printing here (no print service) it is saved as a PDF at path (else a picked file, the web downloads it) → {path, pages, printed: false, warnings}; a PostScript file (format postscript, or a .ps path) is always saved that way; a job of more than maxPages pages is neither printed nor saved → {pages, format}",
+        "{} open the Print dialog (listed last in ui.inspect's `dialogs`, with key null; fields: the print.setup settings, `preset` (setting it loads that print preset; Save Preset… saves them as one), `printer` (a print.printers name, or PDF File, with which Print saves the job as a PDF), `section` and `sheet`; on desktop, installed printers appear once the background lookup has returned and the dialog has applied the list; ui.dialog.set accepts a named printer once it appears in the list; PDF File is available at once; Print keeps the settings with the document and prints, Done (`choice`: done, then ui.dialog.confirm) only keeps them); with params {preset? (a print preset's name: its settings instead of the document's), settings? (over the document's or the preset's), printer? (print.printers name; \"\" the default), paper? (the printer driver's paper keyword, such as Letter or CR80: the queue is asked for that paper as the job's media on macOS and Linux; on Windows, with file output, with directPdf, or anything but a keyword it is an error; the Print dialog sends the driver's keyword for the Size chosen), toFile?, path?, format?: pdf|postscript, level?, flattenerPreset?, maxPages? (as engine file.print)} print without it: the print-ready PDF (engine file.print) goes to the printer, on macOS and Linux as one copy with the number of copies for the print queue to make (Windows and directPdf embed every copy) → {pages (every copy counted), printer, printed: true, copies?, collate? (given when the queue makes the copies), warnings}; with toFile, a path or no printing here (no print service) it is saved as a PDF at path (else a picked file, the web downloads it) → {path, pages, printed: false, warnings}; a PostScript file (format postscript, or a .ps path) is always saved that way; a job of more than maxPages pages is neither printed nor saved → {pages, format}",
     ),
     (
         "print.printers",

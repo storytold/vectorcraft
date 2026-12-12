@@ -113,8 +113,8 @@ fn raster_pass_keeps_layers_and_a_previously_generated_image() {
     let mut d = Document::new(200.0, 200.0);
     let art = rect(&mut d, Rect::new(40.0, 40.0, 80.0, 80.0), Color::rgb(1.0, 0.0, 0.0));
     let original_layer = Arc::clone(&d.layers[0]);
-    let first = effect_image(&mut d, &art, Holds::Everything, 1.0).unwrap();
-    let second = effect_image(&mut d, &first, Holds::Everything, 1.0).unwrap();
+    let first = effect_image(&mut d, &art, Holds::Everything, 1.0, Default::default()).unwrap();
+    let second = effect_image(&mut d, &first, Holds::Everything, 1.0, Default::default()).unwrap();
 
     assert_eq!(d.layers.len(), 1);
     assert!(Arc::ptr_eq(&d.layers[0], &original_layer));

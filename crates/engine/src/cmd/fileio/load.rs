@@ -37,6 +37,10 @@ pub struct Loaded {
     pub text_as: vectorcraft_pdf::TextAs,
     /// Whether the native source declared a PDF; other formats carry no native save preference.
     pub native_pdf_compatible: Option<bool>,
+    /// The SVG root declares a physical size beside its native editing data.
+    pub svg_physical_size: bool,
+    /// A native EPS was explicitly saved with an editing copy for other applications.
+    pub(crate) native_editable_eps: bool,
 }
 
 impl Loaded {
@@ -440,7 +444,7 @@ pub(crate) fn page_or_editing_data(
     }
 }
 
-/// [`load`] with `document.open` options (the PDF pages, box and password; the DXF options).
+/// [`load`] with `document.open` options (the PDF pages, box and password; the DXF and SVG options).
 pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded> {
     // The fonts the file is read in, read first: importers measure type as they read it, and a
     // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
@@ -458,6 +462,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut editor_copy = false;
     let mut text_as = opts.text_as;
     let mut native_pdf_compatible = None;
+    let mut svg_physical_size = false;
     let (mut doc, mut warnings, restored) = match format.id {
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
         _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
@@ -485,7 +490,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
             let editing = vectorcraft_svg::editing(&text);
             let size_in_points = editing.as_ref().is_some_and(|e| e.size_in_points);
-            let editing = editing.map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
+            let editing = editing.map(|e| {
+                svg_physical_size = e.physical_size;
+                (e.intact, move || vectorcraft_format::base64_decode(&e.data))
+            });
             // Relative links are found in the SVG's folder (when it has a path, or `name` is one).
             let file = opts.path.as_deref().map(absolute_path);
             let folder = std::path::Path::new(file.as_deref().unwrap_or(name))
@@ -493,7 +501,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|f| f.to_string_lossy())
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
-            let (mut doc, warnings, restored) = restore_or_import(editing, || open_svg(&text, folder.as_deref()))?;
+            let (mut doc, warnings, restored) = restore_or_import(editing, || open_svg(&text, folder.as_deref(), opts.svg_sizing))?;
             // A point-sized root also establishes provenance for older embedded documents.
             // Responsive roots have no size, so retain the provenance the document carries.
             doc.svg_size_in_points |= size_in_points;
@@ -727,31 +735,43 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     warnings.extend(doc.images.values().filter_map(|b| size_note(&b.bytes)));
     // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
-    Ok(Loaded { doc, format, warnings, restored, converted, preview_only, editing_data, editor_copy, text_as, native_pdf_compatible })
+    let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
+    Ok(Loaded {
+        doc,
+        format,
+        warnings,
+        restored,
+        converted,
+        preview_only,
+        editing_data,
+        editor_copy,
+        text_as,
+        native_pdf_compatible,
+        svg_physical_size,
+        native_editable_eps,
+    })
 }
 
 /// Import SVG text, reading the files its images link to (relative links from `folder`, the SVG's
 /// own): rasters stay linked, SVG files become art, missing ones placeholders (see
 /// [`vectorcraft_svg::ImportOptions`]).
 pub(crate) fn import_svg(text: &str, folder: Option<&str>) -> Result<(Document, Vec<String>)> {
-    import_svg_finding(text, folder, &std::collections::HashSet::new()).map(|(doc, warnings, _)| (doc, warnings))
+    import_svg_finding(text, folder, &std::collections::HashSet::new(), vectorcraft_svg::ImportSizing::Legacy)
+        .map(|(doc, warnings, _)| (doc, warnings))
 }
 
 /// [`import_svg`] for a document opened from an SVG: with the variable data the file carries (SVG
 /// Options › Include Variable Data), read as [`crate::cmd::variablecmds::svg_library`] says. Variable
 /// data that can't be read is left out with a warning; the art opens either way.
-fn open_svg(text: &str, folder: Option<&str>) -> Result<(Document, Vec<String>)> {
-    let lib = match crate::cmd::variablecmds::svg_library(text) {
-        None => return import_svg(text, folder),
-        Some(Err(e)) => {
-            let (doc, mut warnings) = import_svg(text, folder)?;
-            warnings.push(format!("the file's variable data wasn't read: {e}"));
-            return Ok((doc, warnings));
-        }
-        Some(Ok(lib)) => lib,
-    };
-    let (mut doc, mut warnings, found) = import_svg_finding(text, folder, &lib.elements())?;
-    warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut doc, lib, &found));
+fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<(Document, Vec<String>)> {
+    let library = crate::cmd::variablecmds::svg_library(text);
+    let ids = library.as_ref().and_then(|library| library.as_ref().ok()).map(|library| library.elements()).unwrap_or_default();
+    let (mut doc, mut warnings, found) = import_svg_finding(text, folder, &ids, sizing)?;
+    match library {
+        Some(Ok(library)) => warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut doc, library, &found)),
+        Some(Err(error)) => warnings.push(format!("the file's variable data wasn't read: {error}")),
+        None => {}
+    }
     Ok((doc, warnings))
 }
 
@@ -760,6 +780,7 @@ fn import_svg_finding(
     text: &str,
     folder: Option<&str>,
     ids: &std::collections::HashSet<String>,
+    sizing: vectorcraft_svg::ImportSizing,
 ) -> Result<(Document, Vec<String>, vectorcraft_svg::Found)> {
     // The importer reads on a thread of its own (for its stack): what may be read is what may be
     // read here.
@@ -776,7 +797,7 @@ fn import_svg_finding(
             Some((bytes, link))
         })
     };
-    vectorcraft_svg::import_finding(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids).map_err(err)
+    vectorcraft_svg::import_finding_with_sizing(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
 }
 
 /// Open a file's bytes as the new active document (what `document.open` does) →
@@ -791,7 +812,7 @@ pub fn open_bytes(s: &mut Session, name: &str, bytes: &[u8], path: Option<String
 /// [`open_bytes`] with the `document.open` options in `p` ([`LoadOptions::from_params`]).
 pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value> {
     let update_links = s.prefs.update_links == "automatically";
-    let p = s.prefs.with_pdf_font_choice(p);
+    let p = s.prefs.with_open_import_choices(p);
     open_read(s, read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)?)
 }
 
@@ -878,6 +899,8 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         editor_copy: false,
         text_as: opts.text_as,
         native_pdf_compatible: None,
+        svg_physical_size: false,
+        native_editable_eps: false,
     })
 }
 
@@ -1083,6 +1106,8 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         editor_copy: false,
         text_as: opts.text_as,
         native_pdf_compatible: None,
+        svg_physical_size: false,
+        native_editable_eps: false,
     })
 }
 
@@ -1100,9 +1125,13 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
 }
 
 /// File → New from Template: any readable file (at `path`, if it is one: its links are looked for
-/// from there) as a new untitled document.
+/// from there) as a new untitled document. SVG sizing follows the File Handling preference.
 pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&str>) -> Result<Value> {
-    let mut loaded = load(name, bytes)?;
+    let opts = LoadOptions {
+        svg_sizing: if s.prefs.svg_import_standard_sizing { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy },
+        ..Default::default()
+    };
+    let mut loaded = load_with(name, bytes, &opts)?;
     if loaded.preview_only {
         return Err(err(
             "only this Affinity file's embedded preview could be read: use File › Open to see it with its warning, or export SVG or PDF from Affinity first",
@@ -1111,7 +1140,7 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let policy_changed = apply_policies(&mut loaded);
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
-    open_loaded(s, loaded, links, path.map(str::to_string), &LoadOptions::default(), true, policy_changed)
+    open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)
 }
 
 /// Make a loaded file the new active document; `links` is what became of its linked files, `opts`
@@ -1126,8 +1155,20 @@ fn open_loaded(
     as_template: bool,
     policy_changed: bool,
 ) -> Result<Value> {
-    let Loaded { mut doc, format, warnings, restored, converted, native_pdf_compatible, editing_data, editor_copy, text_as, .. } =
-        loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    let Loaded {
+        mut doc,
+        format,
+        warnings,
+        restored,
+        converted,
+        native_pdf_compatible,
+        svg_physical_size,
+        native_editable_eps,
+        editing_data,
+        editor_copy,
+        text_as,
+        ..
+    } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     // EPS now has an ordinary Save path. Its preview, partial-program and damaged-editing
     // fallbacks must ask before overwriting the richer source they could not fully read. Every
     // warning of a `.cdr` drawing or a `.cmx` file names content the import left out or changed.
@@ -1174,12 +1215,30 @@ fn open_loaded(
     if let Some(pdf) = native_pdf_compatible {
         st.save_options.insert("pdfCompatible".into(), json!(pdf));
     }
+    if matches!(format.id, "svg" | "svgz") {
+        st.svg_open_sizing = opts.svg_sizing;
+        st.svg_open_restored = restored;
+        st.svg_open_physical = restored && svg_physical_size;
+    }
     if saves_back {
         st.format = format.id;
-        // An SVG that reopened as the full document saves as one again: Save keeps Preserve
-        // Editing, as it would after a save of this session (#3867).
-        if restored && matches!(format.id, "svg" | "svgz") {
-            st.save_options.insert("preserveEditing".into(), json!(true));
+        if native_editable_eps {
+            st.save_options.insert("editableEps".into(), json!(true));
+        }
+        if matches!(format.id, "svg" | "svgz") {
+            if restored {
+                // An SVG reopened as the full document keeps Preserve Editing (#3867).
+                st.save_options.insert("preserveEditing".into(), json!(true));
+                if svg_physical_size {
+                    st.save_options.insert("units".into(), json!("pt"));
+                }
+            } else if opts.svg_sizing == vectorcraft_svg::ImportSizing::Standard {
+                // Give the Save Options dialog a physical size even if the last export used Responsive.
+                st.save_options.insert("responsive".into(), json!(false));
+                if st.doc.units.svg_unit().is_none() {
+                    st.save_options.insert("units".into(), json!("pt"));
+                }
+            }
         }
     }
     st.converted = converted;

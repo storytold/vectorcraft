@@ -990,14 +990,7 @@ pub(crate) fn guide_move(s: &mut Session, p: &Value) -> Result<Value> {
     switch_or(p, "interpolate", false, "guide.move")?;
     if !s.doc()?.selection.is_empty() {
         let ids = super::edit::selected_roots(s)?;
-        return super::object::apply_transform(
-            s,
-            if copy { "Copy Guide" } else { "Move Guide" },
-            ids,
-            craft_geom::Affine::translate((dx, dy)),
-            p,
-            true,
-        );
+        return super::object::apply_move(s, if copy { "Copy Guide" } else { "Move Guide" }, ids, (dx, dy), p);
     }
     s.edit(if copy { "Copy Guide" } else { "Move Guide" }, |d, sel| {
         let mut copies = vec![];
