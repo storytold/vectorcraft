@@ -963,3 +963,84 @@ fn type_path_opacity_uses_the_same_row_as_paint_edits() {
         assert_eq!(ap.stroke().unwrap().opacity, 0.6);
     }
 }
+
+/// Null target keys use the selected type path and leave character paint unchanged.
+#[test]
+fn null_targets_keep_paint_on_the_selected_type_path() {
+    for key in ["ids", "id"] {
+        let mut s = session();
+        let id = area(&mut s);
+        let runs = text(&s, id).runs;
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        let n = undo_len(&s);
+        let mut params = json!({"color": "#ff0000"});
+        params[key] = Value::Null;
+        s.execute("paint.setFill", &params).unwrap();
+        assert_eq!(type_path(&s, id).fill_paint(), solid("#ff0000"), "{key}");
+        assert_eq!(text(&s, id).runs, runs, "{key}: character paint stays unchanged");
+        assert_eq!(undo_len(&s), n + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(text(&s, id).type_path_paint.is_none());
+        assert_eq!(text(&s, id).runs, runs);
+    }
+}
+
+/// Type path selection rejects targets outside isolation atomically in every supported mode.
+#[test]
+fn type_paths_outside_isolation_preserve_the_previous_selection() {
+    let mut s = session();
+    let inside = area(&mut s);
+    let outside = area(&mut s);
+    s.execute("select.set", &json!({"ids": [inside.0]})).unwrap();
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": group.0})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [inside.0]})).unwrap();
+    let selection = s.doc().unwrap().selection.clone();
+    let before = s.doc().unwrap().doc.clone();
+    let n = undo_len(&s);
+    for mode in ["set", "add", "toggle"] {
+        for ids in [vec![outside.0], vec![inside.0, outside.0]] {
+            let err = s.execute("select.typePath", &json!({"ids": ids, "mode": mode})).unwrap_err().to_string();
+            assert!(err.contains("isolated"), "{mode}: {err}");
+            assert_eq!(s.doc().unwrap().selection, selection);
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_len(&s), n);
+        }
+    }
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!(type_path(&s, inside).fill_paint(), solid("#ff0000"));
+    assert!(text(&s, outside).type_path_paint.is_none());
+}
+
+/// A redefined default style places its gradient on the type path without changing characters,
+/// and the entire appearance change is restored by one undo step.
+#[test]
+fn redefined_default_style_paints_the_type_path_in_one_undo_step() {
+    let mut s = session();
+    let id = area(&mut s);
+    let source = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 30})).unwrap());
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"stroke": false, "start": [0, 0], "end": [40, 30]})).unwrap();
+    s.execute("graphicStyle.redefine", &json!({"name": "Default Graphic Style", "id": source.0})).unwrap();
+    let style = s.doc().unwrap().doc.graphic_style("Default Graphic Style").unwrap().clone();
+    let t = text(&s, id);
+    let shape = vectorcraft_doc::Node::path(id, t.type_path_outline().unwrap(), Appearance::default());
+    let expected = style.appearance_on(&shape).into_owned();
+    assert!(matches!(expected.fill_paint(), Paint::Gradient(_)));
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let before = type_path(&s, id);
+    let runs = text(&s, id).runs;
+    assert_ne!(before, expected);
+    let n = undo_len(&s);
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(type_path(&s, id), expected);
+    assert_eq!(text(&s, id).runs, runs);
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(type_path(&s, id), before);
+    assert_eq!(text(&s, id).runs, runs);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(type_path(&s, id), expected);
+    assert_eq!(text(&s, id).runs, runs);
+}

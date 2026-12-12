@@ -994,11 +994,12 @@ mode: "set"|"add"|"toggle"|"subtract"}`:
 A click with Direct Selection or Group Selection on the frame of area type that is not selected, or with Direct
 Selection on an anchor of type on a path that is not selected, selects the type path: `select.typePath {ids, mode?:
 "set"|"add"|"toggle"}` (Shift adds it). Point type has no type path, and `select.typePath` refuses it, type in
-perspective and other objects. Attaching selected type to perspective ends type path mode and keeps the object
-selection. While only type paths are selected, `paint.setFill`, `paint.setStroke`, `paint.none`,
+perspective, other objects and targets that are hidden, locked or outside the isolated object. A rejected request
+leaves the previous selection unchanged. Attaching selected type to perspective ends type path mode and keeps the
+object selection. While only type paths are selected, `paint.setFill`, `paint.setStroke`, `paint.none`,
 `paint.swap`, `paint.default`, `paint.invert`, `paint.complement`, `paint.editGradient`, `paint.setGradientGeom`,
-`stroke.set`, `stroke.weightUp` and `stroke.weightDown` without `ids` paint the type path's own fill and stroke and
-leave the characters as they are; `item` names a fill or stroke of the type path, and `paint.proxies` and the Stroke
+`stroke.set`, `stroke.weightUp` and `stroke.weightDown` without non-null `ids` or `id` paint the type path's own fill
+and stroke and leave the characters as they are; `item` names a fill or stroke of the type path, and `paint.proxies` and the Stroke
 panel show its paint and stroke. Without `item`, a paint or stroke edit uses the active row only when every target
 has the edited kind at that index; otherwise it uses the topmost row of that kind. Paint opacity proxies use the
 same resolution. For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient

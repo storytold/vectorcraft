@@ -11,11 +11,11 @@ use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
 use super::{EngineError, Result, Session};
 
 /// The type objects whose type paths a fill or stroke command with params `p` paints: the selected
-/// type paths, when only type paths are selected and `p` names no `ids` or `id`. Empty otherwise,
+/// type paths, when only type paths are selected and `p` names no non-null `ids` or `id`. Empty otherwise,
 /// and then the command paints what it paints without them. An `item` stands for a fill or stroke
 /// of the type path's own ([`item`]).
 pub(crate) fn targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
-    let named = ["ids", "id"].iter().any(|k| p.get(*k).is_some());
+    let named = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
     let Some(st) = s.active() else { return Ok(vec![]) };
     if named || !st.selection.is_type_paths() {
         return Ok(vec![]);

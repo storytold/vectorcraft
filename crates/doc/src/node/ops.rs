@@ -1188,7 +1188,7 @@ impl Node {
 /// The fills and strokes of type `t`'s type path under transform `a` (mean scale `k` when it
 /// scales), as a path's own: what `sc` scales scales, and gradients move with the type path,
 /// pinned to the original geometry and stroke bounds before scaling the appearance when refitting
-/// would not follow `a`.
+/// would not follow `a`. SVG filter origins move with the type path.
 fn transform_type_path_paint(t: &mut crate::TextObject, a: Affine, k: Option<f64>, sc: &Scaling) {
     let frame = t.type_path_outline().and_then(|p| p.bounds());
     let Some(ap) = t.type_path_paint.as_deref_mut() else { return };
@@ -1208,6 +1208,9 @@ fn transform_type_path_paint(t: &mut crate::TextObject, a: Affine, k: Option<f64
     }
     if ap.gradients().next().is_some() {
         ap.transform_gradients(a);
+    }
+    if ap.has_svg_filter() {
+        ap.transform_svg_filters(a);
     }
 }
 

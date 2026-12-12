@@ -1155,3 +1155,29 @@ fn changed_nodes_pairs_moved_nodes_by_id() {
     assert!(changed_nodes(&[], &after).map(|(_, _, b)| b).all(|b| b.is_none()), "every node is new against an empty list");
     assert_eq!(changed_nodes(&[], &after).count(), 3);
 }
+
+/// Translation moves SVG filter origins on type paths, including fill and stroke effects,
+/// by the same transform used for an ordinary path's appearance.
+#[test]
+fn type_path_svg_filter_origins_follow_translation() {
+    let a = Affine::translate((17.0, -9.0));
+    for on_path in [false, true] {
+        let mut n = gradient_type_path_node(on_path, false);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("not text") };
+        let ap = t.type_path_paint.as_deref_mut().unwrap();
+        let effect = crate::Effect { id: Appearance::SVG_FILTER.into(), params: serde_json::json!({"origin": [3.0, 5.0]}), visible: true };
+        ap.effects.push(effect.clone());
+        for item in &mut ap.items {
+            item.effects_mut().push(effect.clone());
+        }
+        let mut path = Node::path(NodeId(3), t.type_path_outline().unwrap(), t.type_path_paint.as_deref().unwrap().clone());
+        n.transform(a, Scaling::default());
+        path.transform(a, Scaling::default());
+        let after = n.type_path_shape().unwrap();
+        let effects = after.appearance.effects.iter().chain(after.appearance.items.iter().flat_map(|i| i.effects().iter()));
+        for effect in effects {
+            assert_eq!(effect.params["origin"], serde_json::json!([20.0, -4.0]));
+        }
+        assert_eq!(after.appearance, path.appearance);
+    }
+}

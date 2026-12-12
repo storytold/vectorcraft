@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Type Path",
             [],
             None,
-            "{ids: [id…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} select the type path of area type or type on a path, as Direct Selection does with a click on an area's frame or on an anchor of its frame or of a path type's path, and Group Selection with a click on an area's frame. While only type paths are selected, paint.setFill, paint.setStroke, paint.none, paint.swap, paint.default, paint.invert, paint.complement, paint.editGradient, paint.setGradientGeom, stroke.set, stroke.weightUp, stroke.weightDown and appearance.setItem without ids paint the type paths (drawn behind the characters) instead of the characters, and paint.proxies shows their paint. add and toggle keep the type paths already selected; removing selected type paths keeps the remaining type paths in this mode, and selecting ordinary objects ends it. Attaching selected type to perspective ends type path mode and keeps the object selection. Point type, type in perspective and any other object is an error → {count, ids} (resulting selection)",
+            "{ids: [id…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} select the type path of area type or type on a path, as Direct Selection does with a click on an area's frame or on an anchor of its frame or of a path type's path, and Group Selection with a click on an area's frame. While only type paths are selected, paint.setFill, paint.setStroke, paint.none, paint.swap, paint.default, paint.invert, paint.complement, paint.editGradient, paint.setGradientGeom, stroke.set, stroke.weightUp, stroke.weightDown and appearance.setItem without non-null ids or id paint the type paths (drawn behind the characters) instead of the characters, and paint.proxies shows their paint. add and toggle keep the type paths already selected; removing selected type paths keeps the remaining type paths in this mode, and selecting ordinary objects ends it. Attaching selected type to perspective ends type path mode and keeps the object selection. Point type, type in perspective, other objects and targets that are hidden, locked or outside the isolated object are errors that leave the selection unchanged → {count, ids} (resulting selection)",
             has_doc,
             type_path
         ),
@@ -585,7 +585,8 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `select.typePath`: the type paths of area type and type on a path outside perspective
-/// ([`Selection::type_paths`]); attaching selected type to perspective ends this mode during pruning.
+/// ([`Selection::type_paths`]); every target must be editable and selectable within isolation.
+/// Invalid targets leave the selection unchanged. Attaching selected type to perspective ends this mode during pruning.
 fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.typePath";
     let ids = checked_ids_param(s, p, "ids", C)?;
@@ -598,15 +599,17 @@ fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
         Some("toggle") => "toggle",
         Some(m) => return Err(bad(C, format!("unknown mode {m:?}"))),
     };
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let d = &st.doc;
+    let locks = d.locked_artboards();
     for id in &ids {
         let n = d.node(*id).ok_or(super::EngineError::NoNode(*id))?;
         let has_path = matches!(&n.kind, NodeKind::Text(t) if t.type_path_outline().is_some());
         if !has_path || n.extras().perspective.is_some() {
             return Err(bad(C, format!("object {} is not area type or type on a path outside perspective", id.0)));
         }
-        if !d.is_editable(*id) {
-            return Err(bad(C, format!("object {} is hidden or locked", id.0)));
+        if !d.is_editable(*id) || !is_selectable(d, st.isolation, &locks, *id) {
+            return Err(bad(C, format!("object {} is hidden, locked or outside the isolated object", id.0)));
         }
     }
     s.select(|_, sel| {
