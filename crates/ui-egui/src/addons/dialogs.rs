@@ -149,7 +149,7 @@ pub(crate) fn open_with(
     previewing: bool,
 ) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    // Each add-on dialog previews on the canvas, so the scrim leaves the canvas undimmed (#10706).
+    // Each add-on dialog previews on the canvas, so the wheel still moves its view (#10706).
     let canvas = crate::dialogs::host::preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, spec.command, fields, move |fields| {
         let dialog = build(fields);
