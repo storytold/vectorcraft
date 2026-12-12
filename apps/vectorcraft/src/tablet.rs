@@ -180,10 +180,10 @@ impl Device {
     }
 }
 
-/// What a raw event means for the feed.
+/// What an input update means for the feed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Update {
-    /// Nothing: a device the last listing didn't have (a master, or one added since).
+    /// Nothing to publish, such as a device the last listing didn't have.
     Keep,
     /// The pressure, end, tilt and rotation of a pen, or `None` for another pointer.
     Set(Option<PointerSample>),
@@ -354,8 +354,28 @@ struct WaylandInput {
 
 #[cfg(any(target_os = "linux", test))]
 impl WaylandInput {
+    /// Publish an eventless lift only when an admitted pointer event can drain it in this pass.
+    /// A normal release keeps its lifted pose; a suppressed release leaves no queued reading.
+    fn read_tablet(
+        &mut self,
+        ctx: &egui::Context,
+        raw: &mut egui::RawInput,
+        pen: &PenSource,
+        events: &mut WaylandEvents,
+        drain: impl FnOnce(&mut egui::RawInput),
+    ) -> bool {
+        let mut state = Update::Keep;
+        let repaint = self.read(raw, pen, |raw| state = events.read(ctx, raw, pen, drain));
+        if let Update::Set(sample) = state
+            && raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }))
+        {
+            pen.set(sample);
+        }
+        repaint
+    }
+
     /// Returns whether an idle frame should be requested to read the deferred tablet actions.
-    fn read(&mut self, raw: &mut egui::RawInput, pen: &PenSource, read: impl FnOnce(&mut egui::RawInput)) -> bool {
+    fn read<R>(&mut self, raw: &mut egui::RawInput, pen: &PenSource, read: impl FnOnce(&mut egui::RawInput) -> R) -> bool {
         if raw.viewport_id != egui::ViewportId::ROOT {
             return false;
         }
@@ -401,13 +421,18 @@ impl WaylandInput {
             return self.mouse_buttons.is_empty();
         }
         let before = raw.events.len();
-        read(raw);
-        for event in &raw.events[before..] {
-            match *event {
+        let _ = read(raw);
+        for event in raw.events.split_off(before) {
+            match event {
                 egui::Event::PointerMoved(pos) => self.pen_position = pos,
                 egui::Event::PointerButton { pos, button, pressed, modifiers } => {
                     self.modifiers = modifiers;
                     self.pen_position = pos;
+                    // A mouse takeover already released buttons no longer held by the pen.
+                    // Keep their physical lifts from becoming a second runtime release.
+                    if !pressed && !self.pen_buttons.contains(&button) {
+                        continue;
+                    }
                     self.pen_buttons.retain(|held| *held != button);
                     if pressed {
                         self.pen_buttons.push(button);
@@ -416,6 +441,7 @@ impl WaylandInput {
                 egui::Event::PointerGone => self.pen_buttons.clear(),
                 _ => {}
             }
+            raw.events.push(event);
         }
         false
     }
@@ -435,6 +461,8 @@ struct WaylandEvents {
 #[cfg(any(target_os = "linux", test))]
 enum WaylandEvent {
     Reading(Option<PointerSample>),
+    /// A lift or shutdown update without a move, never queued as a move reading.
+    State(Option<PointerSample>),
     Input(egui::Event),
 }
 
@@ -445,7 +473,8 @@ impl WaylandEvents {
         move |sample| readings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(sample.map(vectorcraft_ui_egui::stylus::reading))
     }
 
-    fn read(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, pen: &PenSource, drain: impl FnOnce(&mut egui::RawInput)) {
+    /// Returns a trailing state update for publication after button releases have been filtered.
+    fn read(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, pen: &PenSource, drain: impl FnOnce(&mut egui::RawInput)) -> Update {
         if self.pending.is_empty() {
             let before = raw.events.len();
             drain(raw);
@@ -460,12 +489,21 @@ impl WaylandEvents {
                 self.pending.push_back(WaylandEvent::Input(event));
             }
             // A lift or a stopped reader can clear the feed after its last event.
-            self.pending.extend(readings.drain(..).map(WaylandEvent::Reading));
+            self.pending.extend(readings.drain(..).map(WaylandEvent::State));
         }
         let mut moved = false;
         let mut published = false;
+        let mut state = Update::Keep;
         while let Some(event) = self.pending.pop_front() {
             match event {
+                WaylandEvent::State(sample) => {
+                    self.sample = sample;
+                    state = Update::Set(sample);
+                    // PenSource::set(Some(_)) queues a move reading even on an eventless pass.
+                    // Retain the lifted pose, but clear live contact until read_tablet confirms
+                    // a pointer event remains to drain this update in the same pass.
+                    pen.set(None);
+                }
                 WaylandEvent::Reading(sample) => {
                     // The runtime drops zero-pressure readings from a batch with contact.
                     // Keep hover and leave in a separate pass so its move count still matches.
@@ -500,6 +538,7 @@ impl WaylandEvents {
         if !self.pending.is_empty() {
             ctx.request_repaint();
         }
+        state
     }
 }
 
@@ -523,7 +562,7 @@ impl WaylandPen {
     /// before the frame reads its input.
     pub(crate) fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         #[cfg(target_os = "linux")]
-        if self.input.read(raw, &self.pen, |raw| self.events.read(ctx, raw, &self.pen, |raw| self.tablet.raw_input_hook(ctx, raw))) {
+        if self.input.read_tablet(ctx, raw, &self.pen, &mut self.events, |raw| self.tablet.raw_input_hook(ctx, raw)) {
             ctx.request_repaint();
         }
         #[cfg(not(target_os = "linux"))]
@@ -1191,13 +1230,14 @@ mod tests {
     #[test]
     fn wayland_events_deliver_a_pressureless_lift_after_its_press() {
         let ctx = egui::Context::default();
+        let mut input = WaylandInput::default();
         let pen = PenSource::default();
         let mut events = WaylandEvents::default();
         let feed = events.sink();
         let at = egui::pos2(10.0, 20.0);
         let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         let mut raw = egui::RawInput::default();
-        events.read(&ctx, &mut raw, &pen, |raw| {
+        input.read_tablet(&ctx, &mut raw, &pen, &mut events, |raw| {
             feed(Some(craft::tablet::Sample { pressure: 0.7, ..Default::default() }));
             raw.events.extend([egui::Event::PointerMoved(at), button(true), button(false)]);
             // The reader synthesizes a zero-pressure sample after a pressureless button-up.
@@ -1205,13 +1245,161 @@ mod tests {
         });
         assert!(pen.current().is_some_and(|s| s.pressure > 0.0), "the press keeps the tap's pressure");
         let mut raw = egui::RawInput::default();
-        events.read(&ctx, &mut raw, &pen, |_| panic!("the tap's release is still queued"));
+        input.read_tablet(&ctx, &mut raw, &pen, &mut events, |_| panic!("the tap's release is still queued"));
         assert_eq!(raw.events, [button(false)]);
         assert!(pen.current().is_some_and(|s| s.pressure == 0.0), "a pressureless lift clears contact");
         let mut raw = egui::RawInput::default();
-        events.read(&ctx, &mut raw, &pen, |_| {});
+        input.read_tablet(&ctx, &mut raw, &pen, &mut events, |_| {});
         assert!(raw.events.is_empty(), "a failed or idle reader leaves the lift in effect");
         assert!(pen.current().is_some_and(|s| s.pressure == 0.0));
+    }
+
+    /// A final contact move followed by an eventless lift cannot lend a sample to the mouse.
+    #[test]
+    fn wayland_events_keep_eventless_lifts_out_of_later_mouse_motion() {
+        use craft::behavior::PointerEvent;
+        use craft::ui::runtime::pointer::with_pass_pointer;
+        for tail in [Some(craft::tablet::Sample::default()), None] {
+            let pen = PenSource::default();
+            let mut input = WaylandInput::default();
+            let mut events = WaylandEvents::default();
+            let feed = events.sink();
+            let mut frames = craft::ui::testing::Frames::uninstalled();
+            craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+            let at = egui::pos2(10.0, 20.0);
+            let next = egui::pos2(30.0, 40.0);
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let mut raw = egui::RawInput::default();
+            input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| {
+                feed(Some(craft::tablet::Sample { pressure: 0.3, ..Default::default() }));
+                raw.events.extend([egui::Event::PointerMoved(at), button(true)]);
+            });
+            frames.frame(raw.events, |_| {});
+            let mut raw = egui::RawInput::default();
+            input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| {
+                feed(Some(craft::tablet::Sample { pressure: 0.8, ..Default::default() }));
+                raw.events.extend([egui::Event::PointerMoved(next), button(false)]);
+                feed(tail);
+            });
+            frames.frame(raw.events, |ui| {
+                with_pass_pointer(ui.ctx(), |pass| {
+                    assert!(
+                        pass.events.iter().any(|e| matches!(e, PointerEvent::Moved { sample: Some(s), .. } if s.pressure == 0.8)),
+                        "the last stroke move keeps its contact pressure"
+                    );
+                    assert!(pass.events.iter().any(|e| matches!(e, PointerEvent::Released { .. })), "the release reaches the runtime");
+                })
+            });
+            let mut raw = egui::RawInput::default();
+            input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |_| {});
+            assert!(raw.events.is_empty(), "an idle or stopped reader adds no pointer event");
+            frames.frame(raw.events, |_| {});
+            let mut raw = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(90.0, 100.0))], ..Default::default() };
+            input.read(&mut raw, &pen, |_| panic!("the mouse owns this pass"));
+            frames.frame(raw.events, |ui| {
+                with_pass_pointer(ui.ctx(), |pass| {
+                    assert!(
+                        pass.events.iter().any(|e| matches!(e, PointerEvent::Moved { sample: None, .. })),
+                        "the mouse has no queued lift reading"
+                    );
+                    assert!(pass.events.iter().all(|e| !matches!(e, PointerEvent::Moved { sample: Some(_), .. })));
+                })
+            });
+            let mut raw = egui::RawInput::default();
+            input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| raw.events.push(button(true)));
+            assert_eq!(pen.current(), tail.map(vectorcraft_ui_egui::stylus::reading), "a later button gets the lifted pose or cleared reader state");
+            frames.frame(raw.events, |_| {});
+        }
+    }
+
+    /// A synthetic release replaces its physical release, while an uninterrupted press still
+    /// gets its real release. Cleanup and a later press must work after either path.
+    #[test]
+    fn wayland_input_delivers_each_pen_release_once() {
+        use craft::behavior::PointerEvent;
+        use craft::ui::runtime::pointer::with_pass_pointer;
+        for button in [
+            egui::PointerButton::Primary,
+            egui::PointerButton::Secondary,
+            egui::PointerButton::Middle,
+            egui::PointerButton::Extra1,
+            egui::PointerButton::Extra2,
+        ] {
+            for takeover in [false, true] {
+                let pen = PenSource::default();
+                let mut input = WaylandInput::default();
+                let mut events = WaylandEvents::default();
+                let feed = events.sink();
+                let mut frames = craft::ui::testing::Frames::uninstalled();
+                craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+                let at = egui::pos2(10.0, 20.0);
+                let contact = |pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() };
+                let mut raw = egui::RawInput::default();
+                input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| {
+                    feed(Some(craft::tablet::Sample { pressure: 0.6, ..Default::default() }));
+                    raw.events.extend([egui::Event::PointerMoved(at), contact(true)]);
+                });
+                frames.frame(raw.events, |_| {});
+                let mut releases = 0;
+                let mut delivered = 0;
+                if takeover {
+                    let mut raw = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(80.0, 90.0))], ..Default::default() };
+                    input.read(&mut raw, &pen, |_| panic!("the mouse owns this pass"));
+                    delivered += raw.events.iter().filter(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })).count();
+                    frames.frame(raw.events, |ui| {
+                        with_pass_pointer(ui.ctx(), |pass| {
+                            releases += pass.events.iter().filter(|e| matches!(e, PointerEvent::Released { .. })).count();
+                        })
+                    });
+                }
+                let mut raw = egui::RawInput::default();
+                input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| {
+                    raw.events.push(contact(false));
+                    feed(Some(craft::tablet::Sample::default()));
+                });
+                delivered += raw.events.iter().filter(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })).count();
+                frames.frame(raw.events, |ui| {
+                    with_pass_pointer(ui.ctx(), |pass| {
+                        releases += pass.events.iter().filter(|e| matches!(e, PointerEvent::Released { .. })).count();
+                    })
+                });
+                assert_eq!(delivered, 1, "each raw button press ends with exactly one release");
+                // Extra buttons remain raw input; the runtime emits gesture events for these three.
+                if matches!(button, egui::PointerButton::Primary | egui::PointerButton::Secondary | egui::PointerButton::Middle) {
+                    assert_eq!(releases, 1, "one gesture ends with exactly one release, including after mouse takeover");
+                }
+                assert_eq!(pen.current(), (!takeover).then(|| PointerSample::new(0.0)), "only a delivered release publishes its lifted pose");
+                let mut raw = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(100.0, 110.0))], ..Default::default() };
+                input.read(&mut raw, &pen, |_| panic!("the mouse owns this pass"));
+                frames.frame(raw.events, |ui| {
+                    with_pass_pointer(ui.ctx(), |pass| {
+                        assert!(
+                            pass.events.iter().any(|e| matches!(e, PointerEvent::Moved { sample: None, .. })),
+                            "the next mouse move has no lift reading"
+                        );
+                        assert!(pass.events.iter().all(|e| !matches!(e, PointerEvent::Moved { sample: Some(_), .. })));
+                    })
+                });
+                let mut raw = egui::RawInput::default();
+                input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| {
+                    feed(None);
+                    raw.events.push(egui::Event::PointerGone);
+                });
+                assert_eq!(raw.events, [egui::Event::PointerGone], "reader cleanup survives release suppression");
+                frames.frame(raw.events, |_| {});
+                let mut raw = egui::RawInput::default();
+                input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |_| {});
+                assert!(raw.events.is_empty(), "a stopped reader repeats no release");
+                frames.frame(raw.events, |_| {});
+                for pressed in [true, false] {
+                    let mut raw = egui::RawInput::default();
+                    input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| raw.events.push(contact(pressed)));
+                    assert_eq!(raw.events, [contact(pressed)], "a new contact is forwarded normally");
+                    frames.frame(raw.events, |_| {});
+                }
+            }
+        }
     }
 
     #[test]
@@ -1365,6 +1553,7 @@ mod tests {
         input.read(&mut raw, &pen, |raw| {
             raw.events.extend([button(egui::PointerButton::Primary, false), button(egui::PointerButton::Secondary, false), egui::Event::PointerGone]);
         });
+        assert_eq!(raw.events, [egui::Event::PointerGone], "both physical lifts were already delivered on mouse takeover");
         let mut raw = egui::RawInput { events: vec![button(egui::PointerButton::Primary, true)], ..Default::default() };
         input.read(&mut raw, &pen, |_| panic!("the mouse owns this frame"));
         assert_eq!(raw.events, [button(egui::PointerButton::Primary, true)], "the next mouse press gets no stale pen release");

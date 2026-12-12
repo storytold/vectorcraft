@@ -2201,7 +2201,7 @@ dependencies = [
 [[package]]
 name = "craft-tablet"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=bff87506f6fd5bd5457f1dff98613bac0a9777da#bff87506f6fd5bd5457f1dff98613bac0a9777da"
+source = "git+https://github.com/storytold/craft-libs?rev=abf735f10810141f074e3fe20acd74b06a05a24c#abf735f10810141f074e3fe20acd74b06a05a24c"
 dependencies = [
  "craft-appkit",
  "craft-wayland",
