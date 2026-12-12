@@ -606,7 +606,8 @@ fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
     // Paste on All Artboards leaves the copied artboards, and so their backgrounds, behind.
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;
     let st = s.doc()?;
-    let (converted, _) = super::colormgmt::paste_profiles(&s.clipboard, &st.doc, profile, !all_artboards);
+    let same_doc = s.clipboard.source_doc == Some(st.uid);
+    let (converted, _) = super::colormgmt::paste_profiles(&s.clipboard, &st.doc, profile, !all_artboards, same_doc);
     let list: Vec<Value> = converted
         .as_ref()
         .unwrap_or(&s.clipboard)
