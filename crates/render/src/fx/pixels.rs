@@ -1037,7 +1037,12 @@ impl Renderer {
             let item = ran.as_ref().unwrap_or(item);
             let ib = if effects::has_geometry(item_effects(item)) && !ig.elements().is_empty() { ig.bounding_box() } else { bounds };
             let rfx = effects::raster_effects(&item_raster(n, item));
+            // Shadows alone: those of the lowest fill or stroke that paints.
+            let last = f.opts.shadows_only && effects::paints(item);
             if rfx.is_empty() {
+                if last {
+                    break;
+                }
                 self.paint_item(ctx, f, n, item, ig, rule, ib);
                 continue;
             }
@@ -1067,12 +1072,18 @@ impl Renderer {
             };
             self.raster_fx(ctx, f, &content, &rfx, &mut |r, c, fr| r.paint_item(c, fr, n, item, ig, rule, ib));
             ctx.set_transform(Affine::IDENTITY);
+            if last {
+                break;
+            }
         }
     }
 
     /// Paint one fill or stroke of `n` on its geometry `ig` (bounds `ib`).
     #[allow(clippy::too_many_arguments)]
     fn paint_item(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, item: &AppearanceItem, ig: &BezPath, rule: FillRule, ib: Rect) {
+        if f.opts.shadows_only {
+            return;
+        }
         match item {
             AppearanceItem::Fill(fl) => {
                 let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_doc::color::BlendMode::Normal;

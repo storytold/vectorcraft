@@ -140,6 +140,13 @@ pub(crate) fn fake_clipboard_services() -> Services {
     Services { clipboard: Some(Box::new(fake().0)), ..Default::default() }
 }
 
+pub(crate) fn write_refusing_clipboard(held: &str) -> impl ClipboardBackend {
+    let (fake, board) = fake();
+    copy_elsewhere(&board, vec![(TEXT, held.as_bytes().to_vec())]);
+    refuse_writes(&board, true);
+    fake
+}
+
 /// An app with a document and a fake system clipboard, the view centred on (250, 180). On Copy:
 /// PDF is off: a PDF is dated to the second it is made in, so the formats a test compares byte for
 /// byte would differ when the clock moves between two copies.
@@ -153,6 +160,29 @@ pub(super) fn app() -> (VectorcraftApp, Arc<Mutex<Board>>) {
     let v = app.view_mut().unwrap();
     (v.center, v.fitted) = (Point::new(250.0, 180.0), true);
     (app, board)
+}
+
+#[test]
+fn a_failed_clear_preserves_the_last_written_sequence() {
+    for refuses in [false, true] {
+        let (mut app, board) = app();
+        app.services.clipboard_written_sequence = Some(|| Some(10));
+        copy_rect(&mut app);
+        background::wait_all(&mut app);
+        refuse_writes(&board, refuses);
+        run(&mut app, "guide.add", json!({"vertical": true, "pos": 120.0}));
+        run(&mut app, "select.none", json!({}));
+        run(&mut app, "guide.select", json!({"indexes": [0]}));
+        run(&mut app, "edit.copy", json!({}));
+        let observed = Arc::new(Mutex::new(None));
+        let result = observed.clone();
+        app.services.clipboard_read_later = Some(Box::new(move |_, ours| {
+            *result.lock().unwrap() = Some(ours);
+            None
+        }));
+        assert!(app.adopt_system_clipboard_or_defer(true).unwrap().is_none());
+        assert_eq!(*observed.lock().unwrap(), Some(if refuses { Some(10) } else { None }));
+    }
 }
 
 /// Another app copies `flavours`.
@@ -430,6 +460,28 @@ fn paste_closed_paths(app: &mut VectorcraftApp, board: &Arc<Mutex<Board>>) -> us
     let objects = count(app);
     assert_eq!(app.session.active().unwrap().selection.objects.len(), objects);
     objects
+}
+
+#[test]
+fn a_direct_editor_copy_replaces_a_failed_art_copy_with_identical_system_text() {
+    for next_tick in [false, true] {
+        let (mut app, board) = app();
+        paste_closed_paths(&mut app, &board);
+        copy_elsewhere(&board, vec![(TEXT, b"foo".to_vec())]);
+        refuse_writes(&board, true);
+        run(&mut app, "edit.copy", json!({}));
+        background::wait_all(&mut app);
+        refuse_writes(&board, false);
+        assert_ne!(app.written_clipboard_text().as_deref(), Some("foo"), "failed art copy substitutes its own text");
+        let ctx = egui::Context::default();
+        crate::sysclip::editor_copy_published(&ctx);
+        if next_tick {
+            app.tick(&ctx);
+        } else {
+            app.drop_formats_after_egui_copy(&ctx);
+        }
+        assert_eq!(app.written_clipboard_text().as_deref(), Some("foo"), "direct Cut owns the same text bytes");
+    }
 }
 
 /// A Copy or Cut whose formats can't be written to the system clipboard (another app holds it
@@ -1092,7 +1144,7 @@ fn a_bitmap_read_off_the_ui_thread_is_not_decoded_again() {
     copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (PNG, png)]);
     let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
     let before = vectorcraft_doc::decode::decodes();
-    let (mime, read) = crate::sysclip::read_bitmap(make().unwrap().expect("a picture"));
+    let (mime, read) = crate::sysclip::read_bitmap(make().0.unwrap().expect("a picture"));
     app.adopt_image_read(mime, Some([250.0, 180.0]), read).unwrap();
     // The paste the read was for, of the internal clipboard the read loaded.
     app.session.execute("edit.paste", &json!({})).unwrap();
@@ -1122,12 +1174,12 @@ fn a_cut_short_bitmap_read_off_the_ui_thread_gives_way_to_its_text() {
     raw.extend_from_slice(&[255; 20]);
     copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (RGBA8, raw.clone())]);
     let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
-    let f = make().unwrap().expect("the text");
+    let f = make().0.unwrap().expect("the text");
     assert_eq!((f.mime, f.data.as_slice()), (TEXT, &b"https://example.com/images/cat.png"[..]));
     // With no text beside it, the bitmap is read and its error reported, not dropped.
     copy_elsewhere(&board, vec![(RGBA8, raw)]);
     let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
-    let (_, read) = crate::sysclip::read_bitmap(make().unwrap().expect("the bitmap"));
+    let (_, read) = crate::sysclip::read_bitmap(make().0.unwrap().expect("the bitmap"));
     assert_eq!(read.err().as_deref(), Some("the copied bitmap is cut short"));
 }
 
@@ -1140,7 +1192,7 @@ fn an_empty_bitmap_read_off_the_ui_thread_gives_way_to_its_text() {
         let raw = [w.to_le_bytes(), h.to_le_bytes()].concat();
         copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (RGBA8, raw)]);
         let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
-        let f = make().unwrap().expect("the text");
+        let f = make().0.unwrap().expect("the text");
         assert_eq!((f.mime, f.data.as_slice()), (TEXT, &b"https://example.com/images/cat.png"[..]), "{w} by {h}");
     }
 }
@@ -1154,7 +1206,7 @@ fn a_padded_bitmap_read_off_the_ui_thread_pastes_its_pixels() {
     raw.extend_from_slice(&[255; 28]);
     copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (RGBA8, raw)]);
     let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
-    let (mime, read) = crate::sysclip::read_bitmap(make().unwrap().expect("the bitmap"));
+    let (mime, read) = crate::sysclip::read_bitmap(make().0.unwrap().expect("the bitmap"));
     app.adopt_image_read(mime, Some([250.0, 180.0]), read).unwrap();
     app.session.execute("edit.paste", &json!({})).unwrap();
     let NodeKind::Image(im) = &pasted(&app)[0].kind else { panic!("not an image: {:?}", pasted(&app)[0].kind) };

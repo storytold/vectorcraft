@@ -46,7 +46,7 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
         id: HALFTONE,
         label: "Vector Halftone…",
         menu: &["Effect", "Color Effects"],
-        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that flatten into diamonds from 39% and meet corner to corner at 50%, then light holes, diamonds at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides, leaving curved holes on the corners that shrink to points; at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the cells around it are at full tone too), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
+        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that flatten into diamonds from 39% and meet corner to corner at 50%, then light holes, diamonds at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides toward each corner past touching (a little over 78.5%; a corner's tone is the mean of the cells around it, with clip only those that reach into the art, when any does), leaving curved holes on the corners that shrink to points; at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the cells around it are at full tone too), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
         defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true}),
         raster: false,
         lengths: Lengths::default(),
@@ -1436,6 +1436,44 @@ mod tests {
         }
         // Each hole is cut by its corner's own tone: the darker corner's hole is the smaller.
         assert!(hole(&left, 1.0 - 1e-4, -1.0) < hole(&left, 1.0 - 1e-4, 1.0));
+    }
+
+    /// A dot's dark runs along its sides only toward the corners past touching; toward the others
+    /// it keeps the circle that touches the sides.
+    #[test]
+    fn merging_dots_join_only_toward_corners_past_touching() {
+        let lone = DotShape::Merging.path_at(1.0, [0.25; 4], 2.0);
+        assert!(covers_path(&lone, (0.99, 0.0)) && covers_path(&lone, (0.0, -0.99)));
+        assert!(!covers_path(&lone, (0.99, 0.3)) && !covers_path(&lone, (-0.9, 0.9)));
+        assert!(DotShape::Merging.path_at(0.0, [0.25; 4], 2.0).is_empty());
+        // One dark corner: the dark runs along the sides toward it, and only toward it.
+        let one = DotShape::Merging.path_at(1.0, [0.9, 0.25, 0.25, 0.25], 2.0);
+        assert!(covers_path(&one, (0.99, 0.3)) && covers_path(&one, (0.3, 0.99)));
+        assert!(!covers_path(&one, (0.99, -0.3)) && !covers_path(&one, (-0.3, 0.99)));
+    }
+
+    /// A black cell in white art has corners at 25%, so the screen draws it as the circle that
+    /// touches its sides and leaves out the white cells around it.
+    #[test]
+    fn a_lone_full_tone_merging_cell_draws_the_touching_circle() {
+        // White art 24 points square with one black cell (4 points at 18 lpi) in it.
+        let scale = 8.0;
+        let n = (24.0 * scale) as usize;
+        let mut px = vec![255u8; n * n * 4];
+        for (k, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = ((k % n) as f64 / scale, (k / n) as f64 / scale);
+            if (8.0..12.0).contains(&x) && (8.0..12.0).contains(&y) {
+                p[..3].fill(0);
+            }
+        }
+        let region = Rect::new(0.0, 0.0, 24.0, 24.0);
+        let samples = Samples::new(px, (n, n), region, scale, true, false).unwrap();
+        let screen = Screen { paint: Color::BLACK, angle: 0.0, channel: 0 };
+        let dots = screen_dots(&samples, region, 4.0, &screen, DotShape::Merging, None, false);
+        assert_eq!(dots.len(), 1);
+        // The circle of radius 2 covers π / 4 of the 16-point cell, the cell's square all of it.
+        let area = dots[0].0.to_bezpath().area().abs();
+        assert!((area - std::f64::consts::PI * 4.0).abs() < 0.1, "{area}");
     }
 
     /// A white cell whose corners are dark but not past touching draws nothing, so the screen
