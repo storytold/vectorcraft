@@ -1292,6 +1292,40 @@ fn a_docked_column_is_never_narrower_than_the_panel_minimum() {
     assert!(body_width(&h, "Properties") >= PANEL_MIN_WIDTH - 0.5, "saved 100 pt wide: {}", body_width(&h, "Properties"));
 }
 
+/// The flyout of a panel taller than the room above the help bar paints nothing over the bar: the window at 150% of a
+/// 1440 by 900 screen, where the Gradient panel reaches the foot of the dock.
+#[test]
+fn a_flyout_at_the_foot_of_the_dock_paints_nothing_over_the_help_bar() {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+    let frames = |h: &mut Harness| {
+        for _ in 0..4 {
+            h.time += 0.5;
+            h.run(egui::RawInput { time: Some(h.time), screen_rect: Some(screen), ..Default::default() });
+        }
+    };
+    for panel in ["gradient", "swatches"] {
+        let mut h = Harness::new();
+        h.app.ui.help_bar = true;
+        frames(&mut h);
+        let bar = h.nodes.iter().find(|(_, n)| n.label() == Some("Help Bar")).and_then(|(_, n)| n.bounds()).expect("the help bar shows");
+        let bar = Rect::from_min_max(pos2(bar.x0 as f32, bar.y0 as f32), pos2(bar.x1 as f32, bar.y1 as f32));
+        // What the frame paints inside the bar, clear of its edges.
+        let over_bar = |h: &Harness| -> Vec<Rect> {
+            crate::tests_labels::painted_shapes(&h.shapes)
+                .into_iter()
+                .map(|(shape, transform, clip)| (transform * shape.visual_bounding_rect()).intersect(clip).intersect(bar.shrink(1.0)))
+                .filter(|shown| shown.is_positive())
+                .collect()
+        };
+        let closed = over_bar(&h);
+        assert!(!closed.is_empty(), "{panel}: the help bar paints its text");
+        h.app.ui.open_panel = Some(panel.to_owned());
+        frames(&mut h);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some(panel), "the flyout is open");
+        assert_eq!(over_bar(&h), closed, "{panel}: the flyout paints nothing over the help bar {bar:?}");
+    }
+}
+
 /// The opaque rects the last frame painted inside `cell`.
 fn opaque_rects_in(shapes: &[egui::epaint::ClippedShape], cell: Rect) -> Vec<egui::epaint::RectShape> {
     crate::tests_labels::painted_shapes(shapes)
