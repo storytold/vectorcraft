@@ -72,6 +72,10 @@ pub struct ViewInfo {
     /// Precise cursors in this call: the canvas's `CanvasSpace::precise`, the preference toggled by
     /// Caps Lock. The one source for the tools' crosshair and for hiding the brush tip.
     pub precise: bool,
+    /// The theme's standard handle side (screen points, `size.handle.md`) the canvas draws the
+    /// bounding box's handles from ([`vectorcraft_tools::box_handle_side`]); without a window,
+    /// [`vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE`].
+    pub theme_handle_side: f64,
 }
 
 impl Default for ViewInfo {
@@ -92,6 +96,7 @@ impl Default for ViewInfo {
             screen: None,
             artboard: 0,
             precise: false,
+            theme_handle_side: vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE,
         }
     }
 }
@@ -658,6 +663,7 @@ impl Session {
                 _ => vectorcraft_tools::MarqueeMode::Touching,
             },
             anchor_size: self.prefs.anchor_size,
+            theme_handle_side: view.theme_handle_side,
             path_only: self.prefs.object_selection_by_path_only,
             unfilled_interiors: self.prefs.select_inside_unfilled_shapes,
             type_path_only: self.prefs.type_selection_by_path_only,

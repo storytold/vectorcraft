@@ -1,4 +1,7 @@
-use super::blobs::{blob_key, blob_pixmap, image_mip, lookup, mask_value, mip_level, plain_image, shape_masked_image, white_shape_mask};
+use super::blobs::{
+    blob_key, blob_key_with, blob_pixmap, blob_pixmap_with, image_mip, lookup, mask_value, mip_level, plain_image, shape_masked_image,
+    white_shape_mask,
+};
 use super::clock::now;
 use super::frame::{
     ClipEntry, ClipPaintEntry, Frame, FrameStats, GeomEntry, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, PlacedEntry, PlacedKey, PtrMap, SliceEntry,
@@ -34,6 +37,8 @@ pub(crate) use text::{edge_coverage, edge_grid, type_reach};
 
 #[cfg(test)]
 thread_local! {
+    /// Starting charge for exercising the symbol limit without allocating millions of nodes.
+    pub(crate) static SYMBOL_START: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Paired ink passes retried at the current sampling phase on this thread.
     static INK_RETRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -82,7 +87,6 @@ impl Renderer {
             ink_retry: false,
             type_edges: FrameCache::new(lru::TYPE_EDGE_BUDGET, 0),
             doc_inputs: None,
-            transparency: None,
             live: live::LiveCache::default(),
             knockout: false,
             shape_of: 0,
@@ -123,6 +127,8 @@ impl Renderer {
             outline_type_ids: Vec::new(),
             outline_type: false,
             proof_art: None,
+            proof_plates: None,
+            placed_proof_art: HashMap::new(),
             hairline: 1.0,
             stacks: None,
             stacked: None,
@@ -214,6 +220,8 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        let adjusted = proof::document_separations(doc, opts);
+        let opts = adjusted.as_ref().unwrap_or(opts);
         let exact_pans = exact_pans || opts.supersample;
         if opts.supersample && opts.anti_alias == AntiAlias::Art && opts.mask_view.is_none() {
             let (w, h) = (width.clamp(1, MAX_CONTEXT_SIDE), height.clamp(1, MAX_CONTEXT_SIDE));
@@ -234,6 +242,7 @@ impl Renderer {
         self.check_plugins(doc);
         // The document's own symbols: proofing rewrites the colors and blend modes of their art.
         self.check_symbols(doc);
+        let unseparated = opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()).then_some(doc);
         let prepared = proof::prepare(doc, opts, &mut self.proof_art);
         let doc: &Document = &prepared;
         let w = width.clamp(1, MAX_CONTEXT_SIDE) as u16;
@@ -257,10 +266,21 @@ impl Renderer {
         };
         let symbols = doc.symbol_boxes().quick();
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
-        let plates = proof::plate_lut(opts, doc);
+        let plates = proof::plate_lut_kept(opts, doc, self.proof_plates.as_ref());
+        self.proof_plates.clone_from(&plates);
         let hidden_inputs = Frame::hidden_inputs(opts);
+        let editor_marks = std::cell::Cell::new(false);
+        let blended_editor_marks = std::cell::Cell::new(false);
         let frame = Frame {
             mt: threads > 0,
+            neutral_editor_marks: false,
+            editor_reference: 255,
+            unseparated_art: None,
+            editor_marks: (!inks && proof::colored_plate(opts).is_some()).then_some(&editor_marks),
+            blended_editor_marks: (!inks && proof::colored_plate(opts).is_some()).then_some(&blended_editor_marks),
+            editor_probe: None,
+            blending_editor_marks: false,
+            unseparated,
             exact_pans: inks || exact_pans,
             patch,
             doc,
@@ -291,7 +311,8 @@ impl Renderer {
             self.stats.micros = now().saturating_sub(start);
             return Rendered { width: w as u32, height: h as u32, pixels };
         }
-        let mut pixels = if inks || self.blends_in_cmyk(doc, opts) {
+        let initial_budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
+        let mut pixels = if inks || Self::blends_in_cmyk(doc, opts) {
             // Blending in CMYK: one frame per ink plane, then their inks shown on screen (through a
             // proof that preserves the numbers, when one is on: the planes hold the inks as they
             // are, images included).
@@ -301,6 +322,8 @@ impl Renderer {
             self.ink_pan_reuse = (opts.image_mips && !opts.precise && !opts.skip_templates && !frame.exact_pans).then(PtrMap::default);
             let mut cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
             let mut stats = self.stats;
+            // Each ink pass gets the same symbol allowance; stack work stays frame-wide.
+            (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
             let mut k: Vec<u8> = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
             if self.ink_pan_reuse.take().is_some_and(|seen| seen.values().any(crate::InkPanReuse::splits_planes)) {
                 // One plane drew a content's kept raster resampled and the other made it again:
@@ -313,6 +336,7 @@ impl Renderer {
                 drop((std::mem::take(&mut cmy), std::mem::take(&mut k)));
                 cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
                 stats = self.stats;
+                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
                 k = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
                 self.ink_retry = false;
             }
@@ -323,7 +347,12 @@ impl Renderer {
             let pixels = if inks {
                 ink::amounts(&cmy, &k)
             } else {
-                let (pixels, composed) = ink::compose(&cmy, &k, opts, threads);
+                let rich = if ink::needs_black_coverage(opts) {
+                    self.black_coverage(budgets, |r, ink| r.draw_frame(&Frame { ink, exact_pans: true, plates: None, ..frame }, w, h))
+                } else {
+                    Vec::new()
+                };
+                let (pixels, composed) = ink::compose(&cmy, &k, &rich, opts, threads);
                 self.stats.ink_threads = composed;
                 pixels
             };
@@ -332,14 +361,57 @@ impl Renderer {
         } else {
             self.draw_frame(&frame, w, h)
         };
-        self.end_frame();
         let bytes = pixels.bytes_mut();
         if !inks && !bytes.is_empty() {
-            proof::post(bytes, opts);
+            let reference = editor_marks.get().then(|| {
+                // Blend-neutral editor marks measure ink coverage. The display pixels
+                // retain the original paint, alpha, and stacking order.
+                let stats = self.stats;
+                let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
+                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = initial_budgets;
+                let reference = Frame { neutral_editor_marks: true, editor_marks: None, ..frame };
+                let drawn = self.draw_frame::<Vec<u8>>(&reference, w, h);
+                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
+                self.stats = stats;
+                drawn
+            });
+            let visibility = blended_editor_marks.get().then(|| self.editor_visibility(&frame, w, h));
+            proof::post(bytes, opts, doc, reference.as_deref(), visibility.as_ref());
+            if frame.editor_marks.is_some()
+                && let Some(bg) = opts.background
+            {
+                over_background(bytes, frame.ink.fixed8(screen_under_art(&frame, bg)));
+            }
         }
+        self.end_frame();
         self.stats.symbol_art = symbols.art_measured();
         self.stats.micros = now().saturating_sub(start);
         Rendered { width: w as u32, height: h as u32, pixels }
+    }
+
+    /// In both visibility passes the ordinary artwork is identical. Their difference
+    /// follows marks through group transparency, clipping, and later paint.
+    fn editor_visibility(&self, frame: &Frame, w: u16, h: u16) -> [Vec<u8>; 2] {
+        [0, 255].map(|value| {
+            let probe = Frame { editor_probe: Some(value), editor_marks: None, blended_editor_marks: None, ..*frame };
+            let mut renderer = Renderer::new();
+            renderer.hairline = self.hairline;
+            renderer.draft_three_d(frame.opts.three_d_draft);
+            let _crossed = renderer.cross_placed(&probe);
+            renderer.begin_frame();
+            renderer.draw_frame(&probe, w, h)
+        })
+    }
+
+    /// Render vector black eligibility through the artwork's clipping, opacity and blends.
+    fn black_coverage(&mut self, budgets: (u64, u32, u64, u64, u64), mut draw: impl FnMut(&mut Self, Ink) -> Vec<u8>) -> Vec<u8> {
+        (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
+        let stats = self.stats;
+        let coverage = ink::black_coverage(&draw(self, Ink::BlackCoverage));
+        let deferred = self.stats.stacks_deferred;
+        self.stats = stats;
+        self.stats.stacks_deferred = deferred;
+        coverage
     }
 
     /// Limit the pixels each frame reads making the pixels of stacked colorized images (and
@@ -360,6 +432,10 @@ impl Renderer {
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.symbol_nodes = 0;
+        #[cfg(test)]
+        {
+            self.symbol_nodes = SYMBOL_START.get();
+        }
         self.twice_drawn = 0;
         self.placed_frame = None;
         self.stack_work = 0;
@@ -396,6 +472,7 @@ impl Renderer {
     /// End a frame: drop cache entries not used for a few frames (every render, thumbnails too,
     /// so the nodes they hold go with them).
     fn end_frame(&mut self) {
+        self.placed_proof_art.retain(|_, entry| entry.stamp == self.stamp);
         let g = self.stamp;
         self.sweep_node_geometry();
         if self.strokes.len() > 1024 {
@@ -491,7 +568,10 @@ impl Renderer {
             self.contexts.remove(0);
         }
         let Some(mut pixels) = pixels else { return P::from_bytes(Vec::new()) };
-        if let Some(bg) = opts.background {
+        if let Some(bg) = opts.background
+            && f.editor_marks.is_none()
+            && !f.neutral_editor_marks
+        {
             over_background(pixels.bytes_mut(), f.ink.fixed8(screen_under_art(f, bg)));
         }
         pixels
@@ -597,7 +677,7 @@ impl Renderer {
         self.check_plugins(doc);
         self.check_symbols(doc);
         let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, w as f64, h as f64));
-        let pixels = self.node_pixels(doc, n, (w, h), view, visible, opts, false, 1);
+        let pixels = self.node_pixels(doc, n, (w, h), view, visible, opts, false, 1, None);
         Some(Rendered { width: w as u32, height: h as u32, pixels })
     }
 
@@ -605,7 +685,13 @@ impl Renderer {
     /// space); `forced` draws it whatever its visibility and bounds. With [`RenderOptions::supersample`]
     /// and Art Optimized edges the art is drawn with hard edges at several times the size and
     /// averaged down, and [`RenderOptions::precise`] picks the quality render mode, as in a page
-    /// render ([`Self::render_as`], [`Self::draw_frame`]). `cell` is as in [`Self::render_as`].
+    /// render ([`Self::render_as`], [`Self::draw_frame`]). A document that the page draws through
+    /// ink planes ([`Self::blends_in_cmyk`]) draws its nodes through them too, so opaque art shows
+    /// the page's colors. The solid straight-alpha `background`, when given, goes under the art on
+    /// each ink plane before their inks are shown, as the page's background does
+    /// ([`Self::draw_frame`]), so translucent art over it shows the page's colors on that
+    /// background; without one, translucent art is shown on no paper. `cell` is as in
+    /// [`Self::render_as`].
     #[allow(clippy::too_many_arguments)]
     fn node_pixels<P: FramePixels>(
         &mut self,
@@ -617,7 +703,9 @@ impl Renderer {
         opts: &RenderOptions,
         forced: bool,
         cell: u32,
+        background: Option<[u8; 4]>,
     ) -> P {
+        let inks = Self::blends_in_cmyk(doc, opts);
         if opts.supersample
             && opts.anti_alias == AntiAlias::Art
             && let Some(k) = supersample_factor(u32::from(w), u32::from(h))
@@ -626,14 +714,46 @@ impl Renderer {
             // `supersample_factor` keeps each side within MAX_CONTEXT_SIDE, so it fits in a u16.
             let (bw, bh) = (u32::from(w) * k, u32::from(h) * k);
             let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
-            let big: Vec<u8> = self.node_pixels(doc, n, (bw as u16, bh as u16), Affine::scale(f64::from(k)) * view, visible, &hard, forced, k);
+            // Ink planes take the background before their inks are shown; screen colors take it
+            // after the averaging.
+            let under = if inks { background } else { None };
+            let big: Vec<u8> = self.node_pixels(doc, n, (bw as u16, bh as u16), Affine::scale(f64::from(k)) * view, visible, &hard, forced, k, under);
             self.hairline = hairline;
             let mut pixels = P::blank(usize::from(w) * usize::from(h));
             downsample(&big, bw as usize, k as usize, pixels.bytes_mut());
+            if !inks && let Some(bg) = background {
+                over_background(pixels.bytes_mut(), bg);
+            }
             #[cfg(test)]
             group::FINISHED.with(|p| p.set(pixels.bytes_mut().as_ptr() as usize));
             return pixels;
         }
+        // All ink and coverage passes share one frame lifetime in `node_pass`.
+        let mut pixels: P = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, if inks { background } else { None });
+        if inks {
+            return pixels;
+        }
+        if let Some(bg) = background {
+            over_background(pixels.bytes_mut(), bg);
+        }
+        pixels
+    }
+
+    /// Draw the node in one frame, resetting drawing state for each ink or coverage pass.
+    /// The optional background goes beneath each ink plane before composition.
+    #[allow(clippy::too_many_arguments)]
+    fn node_pass<P: FramePixels>(
+        &mut self,
+        doc: &Document,
+        n: &Arc<Node>,
+        (w, h): (u16, u16),
+        view: Affine,
+        visible: Rect,
+        opts: &RenderOptions,
+        forced: bool,
+        cell: u32,
+        background: Option<[u8; 4]>,
+    ) -> P {
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
         let mut ctx = single_threaded_context(w, h);
         ctx.set_aliasing_threshold(opts.anti_alias.threshold());
@@ -644,6 +764,14 @@ impl Renderer {
             mt: false,
             exact_pans: true,
             patch: None,
+            neutral_editor_marks: false,
+            editor_reference: 255,
+            unseparated_art: None,
+            editor_marks: None,
+            unseparated: None,
+            blended_editor_marks: None,
+            editor_probe: None,
+            blending_editor_marks: false,
             doc,
             symbols: &symbols,
             view,
@@ -661,12 +789,40 @@ impl Renderer {
         self.begin_frame();
         (self.knockout, self.nested, self.backdrop, self.picture) = (false, 0, None, None);
         self.clip_paths.clear();
-        if forced {
-            self.draw_forced_arc(&mut ctx, &frame, n);
+        let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
+        let mut draw = |r: &mut Self, ink| {
+            ctx.reset();
+            ctx.set_aliasing_threshold(opts.anti_alias.threshold());
+            (r.knockout, r.nested, r.backdrop, r.picture) = (false, 0, None, None);
+            r.clip_paths.clear();
+            let frame = Frame { ink, ..frame };
+            if forced {
+                r.draw_forced_arc(&mut ctx, &frame, n);
+            } else {
+                r.draw_arc(&mut ctx, &frame, n);
+            }
+            Vec::<u8>::finish(r, &mut ctx)
+        };
+        let pixels = if Self::blends_in_cmyk(doc, opts) {
+            let mut cmy = draw(self, Ink::Cmy);
+            (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
+            let mut k = draw(self, Ink::K);
+            let rich = if ink::needs_black_coverage(opts) { self.black_coverage(budgets, &mut draw) } else { Vec::new() };
+            if let Some(bg) = background {
+                over_background(&mut cmy, Ink::Cmy.fixed8(bg));
+                over_background(&mut k, Ink::K.fixed8(bg));
+            }
+            let shown = RenderOptions { background, ..opts.clone() };
+            P::from_bytes(ink::compose(&cmy, &k, &rich, &shown, 0).0)
         } else {
-            self.draw_arc(&mut ctx, &frame, n);
-        }
-        let pixels = P::finish(self, &mut ctx);
+            let frame = Frame { ink: if opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
+            if forced {
+                self.draw_forced_arc(&mut ctx, &frame, n);
+            } else {
+                self.draw_arc(&mut ctx, &frame, n);
+            }
+            P::finish(self, &mut ctx)
+        };
         self.end_frame();
         self.raster = raster;
         pixels
@@ -737,10 +893,7 @@ impl Renderer {
         // A 1-pixel margin on each side, unless the thumbnail is too small to keep one.
         let s = (w as f64 - 2.0).max(1.0) / b.width().max(b.height()).max(1e-6);
         let view = Affine::translate((w as f64 / 2.0, w as f64 / 2.0)) * Affine::scale(s) * Affine::translate(-b.center().to_vec2());
-        let mut pixels: P = self.node_pixels(doc, &Arc::new(n.clone()), (w, w), view, b.inflate(1.0, 1.0), opts, true, 1);
-        if let Some(bg) = background {
-            over_background(pixels.bytes_mut(), bg);
-        }
+        let pixels: P = self.node_pixels(doc, &Arc::new(n.clone()), (w, w), view, b.inflate(1.0, 1.0), opts, true, 1, background);
         Some(Rendered { width: w as u32, height: w as u32, pixels })
     }
 }

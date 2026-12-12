@@ -59,6 +59,11 @@ fn texts(command: &str, params: Value) -> Vec<(String, Rect)> {
     for _ in 0..6 {
         step(&mut h);
     }
+    drawn(&h)
+}
+
+/// The texts the window's last frame painted, as [`texts`] gives them.
+fn drawn(h: &Window) -> Vec<(String, Rect)> {
     crate::tests_labels::text_shapes(h.output())
         .into_iter()
         .map(|(t, transform)| (t.galley.text().trim().trim_end_matches(':').to_owned(), transform * t.visual_bounding_rect()))
@@ -100,6 +105,42 @@ fn transform_each_names_its_reference_point() {
     one(&shown, "Reference Point");
 }
 
+/// Smart Punctuation draws Replace In once, over its two choices.
+#[test]
+fn smart_punctuation_names_its_scope_once() {
+    let shown = texts("type.smartPunctuation", json!({}));
+    let heading = one(&shown, "Replace In");
+    for choice in ["Selected Text Only", "Entire Document"] {
+        assert!(heading.bottom() <= one(&shown, choice).top(), "`{choice}` under Replace In");
+    }
+}
+
+/// Rearrange All Artboards draws and names its Move Artwork with Artboard check box, beside Options.
+#[test]
+fn rearrange_artboards_names_its_move_artwork_check_box() {
+    const NAME: &str = "Move Artwork with Artboard";
+    let mut h = window();
+    let (id, params) = crate::menus::click_target("Rearrange All Artboards…", "artboard.rearrange", &Value::Null);
+    crate::menus::invoke(h.state_mut(), &id, params);
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let shown = drawn(&h);
+    let caption = one(&shown, NAME);
+    assert!(all(&shown, "Options").into_iter().any(|options| beside(options, caption)), "`{NAME}` beside Options");
+    assert_eq!(h.query_all_by_role_and_label(egui::accesskit::Role::CheckBox, NAME).count(), 1, "one check box named `{NAME}`");
+}
+
+/// The effects that take a texture file caption its path row with what the row holds.
+#[test]
+fn texture_effects_caption_their_file_row() {
+    for effect in ["distort.glass", "texture.texturizer", "artistic.roughPastels"] {
+        let shown = texts("effect.dialog", json!({"effect": effect}));
+        assert_eq!(all(&shown, "Texture File").len(), 1, "{effect}");
+        assert!(shown.iter().all(|(t, _)| !t.contains("Load Texture")), "{effect}");
+    }
+}
+
 /// Roughen's Relative and Absolute stand on one line, and so do Smooth and Corner.
 #[test]
 fn roughen_puts_each_choice_on_one_line() {
@@ -125,6 +166,34 @@ fn drop_shadow_rows_stand_under_their_choice() {
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
     let labels: Vec<&str> = order.iter().map(|(_, l)| *l).collect();
     assert_eq!(labels, ["Color", "Color", "Darkness", "Darkness"], "each choice, then its row");
+}
+
+/// Tiling disables Gutter together with Copies per Sheet and preserves the grid setting.
+#[test]
+fn print_gutter_follows_copies_per_sheet_and_scaling() {
+    let mut h = window();
+    crate::menus::invoke(h.state_mut(), "file.print", json!({}));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let ctx = h.ctx.clone();
+    for (scaling, copies_per_sheet, enabled) in [("none", None, false), ("none", Some(true), true), ("tileFull", None, false), ("none", None, true)] {
+        let dialogs = h.state_mut().dialogs().expect("the Print dialog is open");
+        dialogs.with(|host| {
+            let id = craft::automation::dialogs::dialog_id(host, &json!({"dialog": "top"})).unwrap();
+            let mut settings = vec![("scaling".into(), json!(scaling))];
+            if let Some(copies_per_sheet) = copies_per_sheet {
+                settings.push(("copiesPerSheet".into(), json!(copies_per_sheet)));
+            }
+            host.set_json_fields(&ctx, id, &settings).unwrap();
+        });
+        step(&mut h);
+        let input = h
+            .query_all_by_role(egui::accesskit::Role::SpinButton)
+            .find(|node| node.accesskit_node().label().is_some_and(|label| label.trim_end_matches(':') == "Gutter"))
+            .expect("the Gutter input");
+        assert_eq!(!input.accesskit_node().is_disabled(), enabled, "Gutter availability with {scaling} scaling");
+    }
 }
 
 /// Print's Range field stands under the Range choice, before Ignore Artboards.
@@ -156,6 +225,51 @@ fn export_as_names_its_range_field() {
         .map(|(t, transform)| (t.galley.text().trim().trim_end_matches(':').to_owned(), transform * t.visual_bounding_rect()))
         .collect();
     one(&shown, "Range");
+}
+
+/// The Range edit follows the artboard switch and keeps its text while the switch is off.
+#[test]
+fn artboard_range_follows_its_artboard_switch() {
+    use crate::dialogs::{save_options, svg_options};
+    use vectorcraft_engine::cmd::fileio;
+
+    for (format, switch, all) in [
+        ("png", "useArtboards", "all"),
+        ("svg", "useArtboards", "allArtboards"),
+        ("eps", "useArtboards", "all"),
+        ("vectorcraft", "separateArtboards", "all"),
+    ] {
+        let mut h = window();
+        match format {
+            "png" => crate::dialogs::open_export_as(h.state_mut(), Some(format), &json!({})),
+            "svg" => svg_options::open(h.state_mut(), svg_options::Mode::Export, Some("/tmp/out.svg")),
+            _ => {
+                save_options::open(h.state_mut(), "file.saveAs", fileio::format(format).unwrap(), "/tmp/out", false);
+            }
+        }
+        for _ in 0..6 {
+            step(&mut h);
+        }
+        let ctx = h.ctx.clone();
+        for (index, use_artboards) in [true, false, true].into_iter().enumerate() {
+            let dialogs = h.state_mut().dialogs().expect("the options dialog is open");
+            dialogs.with(|host| {
+                let id = craft::automation::dialogs::dialog_id(host, &json!({"dialog": "top"})).unwrap();
+                let mut values = vec![(switch.to_string(), json!(use_artboards))];
+                if index == 0 {
+                    values.extend([(all.to_string(), json!("false")), ("range".to_string(), json!("1"))]);
+                }
+                host.set_json_fields(&ctx, id, &values).unwrap();
+            });
+            step(&mut h);
+            let input = h
+                .query_all_by_role(egui::accesskit::Role::TextInput)
+                .find(|node| node.accesskit_node().label().is_some_and(|label| label.trim_end_matches(':') == "Range"))
+                .expect("the artboard Range input");
+            assert_eq!(!input.accesskit_node().is_disabled(), use_artboards, "{format}: the Range edit follows the artboard switch");
+            assert_eq!(input.accesskit_node().value().as_deref(), Some("1"), "{format}: the Range text is retained");
+        }
+    }
 }
 
 /// The texts painted wholly inside their clip and the screen, each with where it was drawn.
