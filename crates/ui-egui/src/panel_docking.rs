@@ -65,8 +65,11 @@ pub(crate) struct Runtime {
     columns: Vec<(String, egui::Rect)>,
     /// The OS windows the floating windows showed in last pass, each named by its first panel.
     windows: Vec<(String, egui::ViewportId)>,
-    /// Whether the shell allowed floating windows last pass; absent before the first draw.
-    floating_visible: Option<bool>,
+    /// Whether the shell allowed floating windows last pass, and the screen mode it read.
+    /// Absent before the first draw.
+    floating_visible: Option<(u8, bool)>,
+    /// A queued chrome toggle must reach the shell before a capture reads its visibility.
+    visibility_pending: bool,
     /// What the dock reads of the panels, kept up to date by [`refresh_specs`].
     specs: Tracked<Specs>,
     /// The tool rails of the layout, which Shift+Tab keeps shown, kept up to date by [`refresh_specs`].
@@ -257,12 +260,18 @@ pub(crate) fn tab_hidden(app: &VectorcraftApp) -> bool {
 }
 
 /// Ends Tab and Shift+Tab hiding the panels in the main window; nothing while they show.
-pub(crate) fn show_panels(app: &VectorcraftApp) {
+pub(crate) fn show_panels(app: &mut VectorcraftApp) {
     let Some(ctx) = &app.ui_ctx else { return };
     let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
     if chrome.hidden || chrome.chrome_hidden || chrome.panels_hidden {
         request_chrome_toggle(ctx, egui::ViewportId::ROOT, ChromeToggle::ShowPanels);
+        invalidate_visibility(app);
     }
+}
+
+/// A command queued a visibility change that the next shell pass will apply.
+pub(crate) fn invalidate_visibility(app: &mut VectorcraftApp) {
+    app.dock_rt.visibility_pending = true;
 }
 
 /// The layout in use.
@@ -1380,14 +1389,20 @@ pub(crate) fn window_viewport(app: &VectorcraftApp, panel: &str) -> Option<egui:
 }
 
 /// Can the floating window draw under the main window's shell? Shift+Tab keeps floating tool rails.
-pub(crate) fn floating_window_shown(app: &VectorcraftApp, panel: &str) -> bool {
-    let Some(window) = floating_window(layout_of(&app.ui), panel) else { return false };
+/// A changed screen mode or queued chrome toggle needs a shell pass before its visibility can be read.
+pub(crate) fn floating_window_shown(app: &VectorcraftApp, panel: &str) -> Option<bool> {
+    let Some(window) = floating_window(layout_of(&app.ui), panel) else { return Some(false) };
+    if app.dock_rt.visibility_pending || app.dock_rt.floating_visible.is_some_and(|(mode, _)| mode != app.ui.screen_mode) {
+        return None;
+    }
     let chrome = app.ui_ctx.as_ref().map(|ctx| chrome_state(ctx, egui::ViewportId::ROOT)).unwrap_or_default();
-    app.ui.screen_mode < 3
-        && app.dock_rt.floating_visible.unwrap_or(true)
-        && !chrome.hidden
-        && !chrome.chrome_hidden
-        && (!chrome.panels_hidden || window.panels().any(|panel| is_rail(panel)))
+    Some(
+        app.ui.screen_mode < 3
+            && app.dock_rt.floating_visible.is_none_or(|(_, visible)| visible)
+            && !chrome.hidden
+            && !chrome.chrome_hidden
+            && (!chrome.panels_hidden || window.panels().any(|panel| is_rail(panel))),
+    )
 }
 
 /// Whether the OS window of a floating panel lies at `pos`, a point of the main window: a palette
@@ -1427,7 +1442,8 @@ pub(crate) fn continue_move(app: &mut VectorcraftApp, panel: &str, grab: egui::V
 /// [`chrome_state`] is for code outside its pass.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&craft::ui::runtime::env::ShellCx>) {
     let keeps_tools = shell.is_some_and(|shell| shell.panels_hidden());
-    app.dock_rt.floating_visible = Some(shell.is_none_or(|shell| shell.panels_hidden() || shell.floating_visible()));
+    app.dock_rt.floating_visible = Some((app.ui.screen_mode, shell.is_none_or(|shell| shell.panels_hidden() || shell.floating_visible())));
+    app.dock_rt.visibility_pending = false;
     let ctx = ui.ctx().clone();
     if let Some(panel) = app.dock_rt.raise.take() {
         raise(app, &ctx, &panel);

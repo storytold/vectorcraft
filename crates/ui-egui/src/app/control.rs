@@ -70,7 +70,8 @@ impl VectorcraftApp {
             }
             // Opening a window and capturing it may be queued together, before its first UI pass records
             // its viewport. Keep queue order and let it draw; the deadline above still bounds the wait.
-            if req.method == "ui.screenshot" && matches!(control::screenshot_viewport(self, &req.params), Ok(None)) {
+            if req.method == "ui.screenshot" && matches!(self.with_control_origin(|app| control::screenshot_viewport(app, &req.params)), Ok(Ok(None)))
+            {
                 waiting_for_first_draw = true;
                 self.deferred_control = Some(req);
                 ctx.request_repaint();

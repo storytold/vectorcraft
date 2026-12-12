@@ -455,7 +455,7 @@ fn hidden_floating_screenshots_do_not_block_the_control_queue() {
             if let Some(shot) = shot {
                 tx.send(shot).unwrap();
             }
-            assert!(!floating_window_shown(&h.app, "swatches"), "{hide}: the shell hides the floating window");
+            assert_eq!(floating_window_shown(&h.app, "swatches"), Some(false), "{hide}: the shell hides the floating window");
             assert!(floating_window(layout_of(&h.app.ui), "swatches").is_some(), "the saved layout still contains the panel");
             let (command, params) = match hide {
                 "presentation" => ("view.presentation", json!({})),
@@ -476,6 +476,170 @@ fn hidden_floating_screenshots_do_not_block_the_control_queue() {
                 "the restored window can be captured"
             );
         }
+    }
+}
+
+/// A mode change queued before a capture refreshes the shell before it accepts or rejects the
+/// target. Closing the target or expiring the request during that wait also releases the queue.
+#[test]
+fn screenshots_refresh_visibility_after_screen_mode_changes() {
+    for (before, after) in [(2, 0), (2, 1), (3, 0), (0, 2), (2, 3)] {
+        for finish in ["draw", "close", "expire"] {
+            let mut h = Harness::new();
+            let viewport = h.float("swatches");
+            h.app.run("view.screenMode", json!({"mode": before})).unwrap();
+            h.frames(3);
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app = h.app.with_control(rx);
+            let (change, changed) =
+                craft::automation::ControlRequest::new("ui.menu.invoke", json!({"command": "view.screenMode", "params": {"mode": after}}));
+            let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": "swatches"}));
+            let (next, continued) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+            tx.send(change).unwrap();
+            tx.send(shot).unwrap();
+            tx.send(next).unwrap();
+            h.app.run_control(&h.ctx);
+            assert_eq!(changed.try_recv().unwrap()["ok"], true);
+            assert!(h.app.deferred_control.is_some(), "{before} to {after}: refresh the shell first");
+            assert!(captured.try_recv().is_err());
+            assert!(continued.try_recv().is_err());
+            let focused = h.host.borrow().windows[&viewport].focus_requests;
+            match finish {
+                "close" => {
+                    h.app.run("window.panel.dock", json!({"panel": "swatches"})).unwrap();
+                }
+                "expire" => h.app.deferred_control.as_mut().unwrap().deadline = Some(h.app.instant()),
+                _ => h.frames(3),
+            }
+            h.app.run_control(&h.ctx);
+            if finish == "draw" && after < 2 {
+                assert!(h.host.borrow().windows[&viewport].focus_requests > focused, "the restored window is captured");
+            } else {
+                let reply = captured.try_recv().expect("an unavailable target must release the queue");
+                assert_eq!(reply["ok"], false, "{reply}");
+                let expected = match finish {
+                    "close" => "window is open".to_owned(),
+                    "expire" => craft::automation::control::expired_error(),
+                    _ => "hidden".to_owned(),
+                };
+                assert!(reply["error"].as_str().unwrap().contains(&expected), "{reply}");
+                assert_eq!(h.host.borrow().windows[&viewport].focus_requests, focused, "a refused capture does not focus");
+            }
+            assert!(h.app.deferred_control.is_none());
+            assert_eq!(continued.try_recv().unwrap()["ok"], true, "{before} to {after}, {finish}");
+        }
+    }
+}
+
+/// Tab visibility commands and panel restoration apply in the next shell pass, even when the
+/// screen mode stays the same. A capture waits for that pass and still releases the queue on error.
+#[test]
+fn screenshots_wait_for_queued_panel_visibility_changes() {
+    for (command, restore) in
+        [("window.dock", false), ("window.dock", true), ("window.panels", false), ("window.panels", true), ("window.panel", true)]
+    {
+        for finish in ["draw", "close", "expire"] {
+            let mut h = Harness::new();
+            let viewport = h.float("swatches");
+            if restore {
+                let hide = if command == "window.panel" { "window.dock" } else { command };
+                h.app.run(hide, json!({})).unwrap();
+                h.frames(3);
+                assert_eq!(floating_window_shown(&h.app, "swatches"), Some(false));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app = h.app.with_control(rx);
+            let params = if command == "window.panel" { json!({"panel": "swatches"}) } else { json!({}) };
+            let (change, changed) = craft::automation::ControlRequest::new("ui.menu.invoke", json!({"command": command, "params": params}));
+            let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": "swatches"}));
+            let (next, continued) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+            tx.send(change).unwrap();
+            tx.send(shot).unwrap();
+            tx.send(next).unwrap();
+            h.app.run_control(&h.ctx);
+            assert_eq!(changed.try_recv().unwrap()["ok"], true);
+            assert!(h.app.deferred_control.is_some(), "{command}: wait for the queued shell toggle");
+            assert!(captured.try_recv().is_err());
+            assert!(continued.try_recv().is_err());
+            match finish {
+                "close" => {
+                    h.app.run("window.panel.dock", json!({"panel": "swatches"})).unwrap();
+                }
+                "expire" => h.app.deferred_control.as_mut().unwrap().deadline = Some(h.app.instant()),
+                _ => h.frames(3),
+            }
+            h.app.run_control(&h.ctx);
+            if finish == "draw" && restore {
+                assert_eq!(crate::control::screenshot_viewport(&h.app, &json!({"viewport": "swatches"})).unwrap(), Some(viewport));
+                assert!(h.host.borrow().windows[&viewport].focus_requests > 0);
+            } else {
+                let reply = captured.try_recv().expect("a refused capture releases the queue");
+                assert_eq!(reply["ok"], false, "{reply}");
+                let expected = match finish {
+                    "close" => "window is open".to_owned(),
+                    "expire" => craft::automation::control::expired_error(),
+                    _ => "hidden".to_owned(),
+                };
+                assert!(reply["error"].as_str().unwrap().contains(&expected), "{reply}");
+            }
+            assert!(h.app.deferred_control.is_none());
+            assert_eq!(continued.try_recv().unwrap()["ok"], true, "{command}, {restore}, {finish}");
+        }
+    }
+}
+
+/// A confined caller can capture a loaded library using the panel id returned by `ui.docking`,
+/// both before and after its first draw. A missing id fails without focusing a window.
+#[test]
+fn screenshots_resolve_concealed_library_panel_ids() {
+    for drawn in [false, true] {
+        let mut h = Harness::new();
+        let fixtures = crate::tests_folder::Folder::new("screenshot-library");
+        let path = fixtures.as_path().join("palette.gpl");
+        std::fs::write(&path, "GIMP Palette\nName: Capture\n255 0 0 Red\n").unwrap();
+        let opened = h.app.run("window.swatchLibrary.other", json!({"path": path})).unwrap();
+        let panel = opened["panel"].as_str().unwrap().to_owned();
+        h.app.run("window.panel.float", json!({"panel": panel})).unwrap();
+        if drawn {
+            h.frames(3);
+        }
+        assert_eq!(
+            crate::control::screenshot_viewport(&h.app, &json!({"viewport": panel})).unwrap(),
+            drawn.then(|| h.viewport(&panel)),
+            "an unconfined caller keeps the full library id"
+        );
+        let root = crate::tests_folder::Folder::new("screenshot-library-roots");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[]).unwrap();
+        h.app = h.app.with_automation_roots(roots);
+        let (inspect, _) = craft::automation::ControlRequest::new("ui.docking", json!({}));
+        let docking = h.app.with_control_origin(|app| crate::control::handle(app, &h.ctx, &inspect)).unwrap();
+        let craft::automation::Reply::Done(docking) = docking else { panic!("docking reply") };
+        let shown = "library:swatches:loaded/palette.gpl";
+        assert!(docking.to_string().contains(shown), "{docking}");
+        assert!(!docking.to_string().contains(path.to_str().unwrap()), "the path stays concealed");
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app = h.app.with_control(rx);
+        let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": shown}));
+        tx.send(shot).unwrap();
+        h.app.run_control(&h.ctx);
+        assert!(captured.try_recv().is_err(), "the named window must be accepted or await its first draw");
+        assert_eq!(h.app.deferred_control.is_some(), !drawn);
+        h.frames(3);
+        let viewport = h.viewport(&panel);
+        let focused = h.host.borrow().windows[&viewport].focus_requests;
+        assert!(focused > 0, "capture focuses the library's window");
+        assert!(h.app.deferred_control.is_none());
+        let (bad, refused) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": format!("{shown}.missing")}));
+        let (next, continued) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+        tx.send(bad).unwrap();
+        tx.send(next).unwrap();
+        h.app.run_control(&h.ctx);
+        let reply = refused.try_recv().unwrap();
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains("window is open"), "{reply}");
+        assert_eq!(continued.try_recv().unwrap()["ok"], true);
+        h.frames(2);
+        assert_eq!(h.host.borrow().windows[&viewport].focus_requests, focused);
     }
 }
 

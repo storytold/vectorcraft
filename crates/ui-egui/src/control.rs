@@ -1174,18 +1174,31 @@ fn coord(p: &Value, key: &str, default: f32) -> Result<f32, String> {
 /// The OS window a `ui.screenshot` captures, from its `viewport` param: `"main"` (also when omitted) for the
 /// main window, `"preferences"` for the Preferences window, or the id of a panel in a floating window for that window
 /// (as `ui.docking` lists them). An open window awaiting its first pass returns `None` so the control drain can
-/// defer the request. A window that is not open or is hidden by the shell is an error.
+/// defer the request. Floating windows also wait for changes to screen mode or panel visibility to reach the shell.
+/// A window that is not open or is hidden by the shell is an error.
 pub(crate) fn screenshot_viewport(app: &VectorcraftApp, p: &Value) -> Result<Option<egui::ViewportId>, String> {
     let name = match p.get("viewport") {
         None => return Ok(Some(egui::ViewportId::ROOT)),
         Some(v) => v.as_str().ok_or("`viewport` must be a string")?,
     };
+    // A confined caller uses the library panel id shown by `ui.docking`. Resolve it here so
+    // preflight and dispatch select the same window, including before its first draw.
+    let hidden = if name.contains("loaded/") && vectorcraft_engine::file_access::current().is_some() {
+        unreadable_library_ids(app)
+    } else {
+        Hiding::default()
+    };
+    let shown: Vec<_> = hidden.hidden.iter().map(|(id, shown)| (shown.as_str(), id.as_str())).collect();
+    let resolved = swap_whole_ids(name, &shown);
+    let name = resolved.as_deref().unwrap_or(name);
     match name {
         "main" => Ok(Some(egui::ViewportId::ROOT)),
         "preferences" if crate::prefs_dialog::is_open(app) => Ok(crate::prefs_dialog::viewport(app)),
         panel if crate::panel_docking::floating_window(crate::panel_docking::layout_of(&app.ui), panel).is_some() => {
-            if !crate::panel_docking::floating_window_shown(app, panel) {
-                return Err(format!("`viewport`: the `{name}` window is hidden"));
+            match crate::panel_docking::floating_window_shown(app, panel) {
+                None => return Ok(None),
+                Some(false) => return Err(format!("`viewport`: the `{name}` window is hidden")),
+                Some(true) => {}
             }
             if app.ui_ctx.as_ref().is_some_and(|ctx| {
                 let host = craft::ui::runtime::windows::WindowHost::of(ctx);
@@ -1212,7 +1225,8 @@ fn packet_mods(value: Option<&Value>) -> Result<Option<Mods>, String> {
 /// `engine.execute {params: {panel}}`, `ui.libraryPanel {panel, library}`), with the docking
 /// commands' destinations (`window.panel.move {anchor, before}`, `ui.dock {target}`,
 /// `window.panel.float {onto, above, below}`) and a list of panels. Only a whole id is translated
-/// ([`swap_whole_ids`]), so other text in these params stays.
+/// ([`swap_whole_ids`]), so other text in these params stays. A screenshot's `viewport` is resolved
+/// by [`screenshot_viewport`], shared with the control queue's preflight.
 const LIBRARY_PARAMS: [&str; 9] = ["panel", "library", "anchor", "target", "before", "onto", "above", "below", "panels"];
 
 /// The param of `window.panel.layout` that holds a serialized docking action: each panel id in it is
