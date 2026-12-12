@@ -44,6 +44,14 @@ pub(super) fn threshold_param(c: &str, p: &Value) -> Result<u8> {
     }
 }
 
+/// Validate the displayed pixels even when the command has no room for more letters.
+pub(super) fn validate(d: &Document, n: &Node, img: &ImageObject) -> Result<()> {
+    let img = d.shown_image(n, img);
+    let blob = d.image_blob(&img).ok_or_else(|| EngineError::Other(format!("image data `{}` is missing", img.key)))?;
+    tr::Raster::decode_to_fit(&blob.bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+    Ok(())
+}
+
 /// The letters of image `img` (object `n` of `d`) in reading order, as shapes in document space:
 /// rows from the top, each from the left. At most `room` letters; `truncated` is set when more
 /// were left out. Each letter takes the next id from `next`, and the first one ends any line
@@ -57,6 +65,7 @@ pub(super) fn letters(
     next: &mut u64,
     truncated: &mut bool,
 ) -> Result<Vec<Piece>> {
+    vectorcraft_doc::cancel::check()?;
     // The pixels the image shows: with its color mask applied, when it has one.
     let img = d.shown_image(n, img);
     let blob = d.image_blob(&img).ok_or_else(|| EngineError::Other(format!("image data `{}` is missing", img.key)))?;
@@ -71,7 +80,15 @@ pub(super) fn letters(
         ignore_white: true,
         ..tr::TraceParams::default()
     };
-    let res = tr::trace_within(&raster, &params, MAX_ANCHORS).map_err(|e| EngineError::Other(e.to_string()))?;
+    let res = tr::trace_watched(&raster, &params, MAX_ANCHORS, &|done, total| {
+        vectorcraft_doc::cancel::progress(done, total, "Tracing image");
+        !vectorcraft_doc::cancel::is_cancelled()
+    })
+    .map_err(|e| match e {
+        tr::TraceError::Cancelled => EngineError::Cancelled,
+        other => EngineError::Other(other.to_string()),
+    })?;
+    vectorcraft_doc::cancel::check()?;
     let (parts, cut) = kept_parts(res.paths.iter().filter(|tp| tp.stroke.is_none()).map(|tp| tp.path.to_bezpath()).collect(), MAX_PARTS);
     *truncated |= cut;
     // Pixel space of the decoded raster → the image's pixel space → the document.
@@ -211,7 +228,7 @@ fn side_by_side(left: Rect, right: Rect, letter: Rect) -> Option<f64> {
 }
 
 /// The part part `i` of `boxes` joins, if any: the nearest part it is [`stacked`] on, or else, for
-/// a mark beside a letter, the nearest part it is [`paired`] with or [`side_by_side`] with. A part
+/// a mark beside or raised over a letter, the nearest part it is [`paired`] with or [`side_by_side`] with. A part
 /// [`on_baseline`] (a period, a comma, the dot of a ! or a ?) joins only a part above it, never a
 /// letter of the row below.
 fn join_of(i: usize, boxes: &[Rect], letters: &[Option<Rect>]) -> Option<usize> {
@@ -222,7 +239,19 @@ fn join_of(i: usize, boxes: &[Rect], letters: &[Option<Rect>]) -> Option<usize> 
     };
     let stack = nearest(&|o| if low && o.y1 > b.y0 { None } else { stacked(b, o) });
     let letter = letters.get(i).copied().flatten();
-    stack.or_else(|| nearest(&|o| if low { None } else { paired(b, o, letter?) })).or_else(|| nearest(&|o| side_by_side(b, o, letter?)))
+    // Raised quotation strokes can have only lowercase letters below them as context.
+    // Use that context only for the horizontal pair, never for stacked punctuation.
+    let raised = || {
+        boxes.iter().copied().find(|o| {
+            o.height() > b.height()
+                && b.center().y < o.y0
+                && o.y0 - b.y1 <= 0.5 * o.height()
+                && b.x0 >= o.x0 - o.height()
+                && b.x1 <= o.x1 + o.height()
+        })
+    };
+    let quote_letter = letter.or_else(raised);
+    stack.or_else(|| nearest(&|o| if low { None } else { paired(b, o, letter?) })).or_else(|| nearest(&|o| side_by_side(b, o, quote_letter?)))
 }
 
 /// `parts`, or when there are more than `max`, the parts of the rows from the top that fit in

@@ -2130,7 +2130,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "retype.cancelSearch",
         "Cancel Font Search",
         "",
-        "{} stop the search of the installed fonts that Type › Retype or the Retype panel's Find Matching Fonts runs in the background (its progress window's Cancel): it stops before its next file, and Retype changes nothing and the list stays as it was → {cancelled: n}",
+        "{} stop the image tracing or installed font search that Type › Retype or the Retype panel's Find Matching Fonts runs in the background (its progress window's Cancel): tracing stops at its next stage and font search before its next file; Retype changes nothing and the list stays as it was → {cancelled: n}",
     ),
     (
         "ui.runScript",

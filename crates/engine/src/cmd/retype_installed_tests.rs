@@ -270,6 +270,7 @@ fn a_run_away_from_the_list_hands_in_the_loaded_faces_that_match_with_the_instal
     );
     let loaded: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family == "Retype Loaded List").collect();
     let search = super::RetypeSearch {
+        images: None,
         command: "type.retypeFonts",
         doc: 1,
         shapes: whole(glyphs(&db, "Rx")),
@@ -389,7 +390,7 @@ fn what_a_search_found_is_handed_to_the_next_command_in_its_document() {
     let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [id]})).unwrap();
     let uid = s.doc().unwrap().uid;
-    let handed = |doc| super::RetypeFound { doc, installed: super::Installed { read: 7, skipped: 3, ..Default::default() } };
+    let handed = |doc| super::RetypeFound { traced: None, doc, installed: super::Installed { read: 7, skipped: 3, ..Default::default() } };
     // Taken instead of a search of the installed fonts, also with installed false.
     handed(uid).hand_in(&mut s);
     let r = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
@@ -782,8 +783,14 @@ fn a_run_away_from_the_command_hands_in_the_loaded_faces_past_the_ones_compared_
     // The Inter copies are compared first: none matches, and the copy loaded after them does.
     let faces: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family.starts_with("Retype Run Rest Inter")).collect();
     assert_eq!(faces.len(), vectorcraft_text::retype::MAX_FACES);
-    let search =
-        super::RetypeSearch { command: "type.retype", doc: 1, shapes: whole(shapes.clone()), faces: super::Faces::Given(faces), tolerance: 0.0 };
+    let search = super::RetypeSearch {
+        images: None,
+        command: "type.retype",
+        doc: 1,
+        shapes: whole(shapes.clone()),
+        faces: super::Faces::Given(faces),
+        tolerance: 0.0,
+    };
     let found = search.run_in(&db).unwrap();
     assert!(found.installed.faces.iter().any(|f| f.family == "Retype Run Rest 0"), "the loaded copy is handed in");
     assert_eq!((found.installed.read, found.installed.skipped), (0, 0), "no installed file is read for it");
@@ -792,9 +799,10 @@ fn a_run_away_from_the_command_hands_in_the_loaded_faces_past_the_ones_compared_
     // A face compared first that matches is handed in too, as loading others may move it past
     // the faces the command compares first.
     let copy: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family == "Retype Run Rest 0").collect();
-    let found = super::RetypeSearch { command: "type.retype", doc: 1, shapes: whole(shapes), faces: super::Faces::Given(copy), tolerance: 0.0 }
-        .run_in(&db)
-        .unwrap();
+    let found =
+        super::RetypeSearch { images: None, command: "type.retype", doc: 1, shapes: whole(shapes), faces: super::Faces::Given(copy), tolerance: 0.0 }
+            .run_in(&db)
+            .unwrap();
     assert_eq!(found.installed.faces.first().map(|f| f.family.as_str()), Some("Retype Run Rest 0"));
 }
 
@@ -826,7 +834,7 @@ fn what_is_handed_in_and_not_taken_can_be_dropped() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     let doc = s.doc().unwrap().uid;
-    super::RetypeFound { doc, installed: super::Installed::default() }.hand_in(&mut s);
+    super::RetypeFound { traced: None, doc, installed: super::Installed::default() }.hand_in(&mut s);
     assert!(s.retype_hand_off.is_some());
     super::RetypeFound::drop_handed(&mut s);
     assert!(s.retype_hand_off.is_none());

@@ -15847,7 +15847,9 @@ then grouped into letters:
 - A small mark beside a letter more than twice its height joins a part of about its size under it when the two span
   at most 1.2 of that letter's height (the dots of a colon, the dot and comma of a semicolon, the bars of an equals
   sign), or a mark of about its size just right of it and level with it, above the middle of that letter (the strokes
-  of a double quotation mark).
+  of a double quotation mark). For quotation strokes entirely above lowercase letters, a letter below
+  can supply the context when it is taller, its top is below the stroke centers, the gap is at most half
+  its height, and it is within its height across from them. The stroke size, alignment and gap checks still apply.
 - A letter less than 0.3 of the median height both ways is a speck of ink and is dropped, unless a larger letter, or
   two other letters as small (a row of small print), lie within two median heights of it. The median is taken over the
   letters at least 0.3 as tall as the tallest.
@@ -15863,18 +15865,22 @@ which it is. A glyph must also paint the area the letter's ink paints under the 
 letter's leftover distance from the glyph (at most the tolerance), so a glyph that would fill a white counter is not
 taken. Letters that the fonts compared first do not match are compared with the other loaded fonts, 96 at a time. The
 installed fonts that are not loaded yet are searched for outlined shapes only; an image's letters are also compared
-with the fonts such a search loads.
+with the fonts such a search loads. Families named in `fonts` can be loaded on demand and used for image letters.
 
-The image stays. The matched letters become point type just above it, one object per line, filled with the mean color
-of the image's solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
+The image stays. The matched letters become point type just above it, one object per matched run of a row, filled
+with the mean color of the image's solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
 is not grayscale, which draws without it), with the image's opacity and blend mode. The image leaves the selection
 when any of its text became type. Letters that touch trace as one shape and stay in the image, as does light lettering
-on a dark background. `imageLettersUnmatched` in the result counts the letters that did not become type. Only images
-selected themselves are read, not images inside a selected group. A hidden, locked or distorted image, and an image
+on a dark background. An unmatched letter ends the current run, so one row can produce several objects.
+`imageLettersUnmatched` counts only letters that entered matching and did not become type; letters omitted by either
+processing limit are excluded. Only images selected themselves are read, not images inside a selected group. A hidden, locked or distorted image, and an image
 with its own opacity mask or effects, is not read: `imagesNotRead` lists them, and when nothing else is selected the command stops
 with an error that says so. At most 4,096 ink parts of one image are grouped; past that, whole rows from the bottom
-are left out and `truncated` is set. Setting an image's text as new type, the trace settings, the grouping rules and
-the default tolerance are VectorCraft's own.
+are left out and `truncated` is set. Image letters also share the command's 2,048-piece limit with selected outlines;
+that limit can stop within a row, even below 4,096 ink parts. Readable images past that limit are skipped, but missing
+or unreadable image data still stops the command without changes. In the desktop app, image tracing runs in the
+background with Cancel, including with `installed: false`. Results apply only while the document and selection still
+match. Setting an image's text as new type, the trace settings, the grouping rules and the default tolerance are VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.retype","params":{"threshold":140}}}
@@ -17205,8 +17211,9 @@ cancel) stops the search between files and leaves the document as it was; the fo
 loaded. In the app, Type › Retype and Find Matching Fonts (the Retype panel's button, or `retype.find` run from a
 menu or the command palette) search on a thread of their own: the
 status bar shows "Finding matching fonts…", and a progress window with Cancel (also Esc) opens when the search takes
-longer than 0.4 seconds. Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, after which Retype changes nothing
-and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts the
+longer than 0.4 seconds. Selected images are traced on that thread too, including with `installed: false`.
+Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, stopping image tracing at its next stage or font search
+before its next file, after which Retype changes nothing and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts the
 search found, without reading the installed fonts again. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
 again. `retype.find {installed: false}` lists the loaded fonts only. The control channel and scripts run the commands
 at once.

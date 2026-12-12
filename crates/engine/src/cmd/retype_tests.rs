@@ -2780,7 +2780,7 @@ fn an_image_selected_alone_is_prepared_for_the_app_as_the_command_takes_it() {
     // preparation does not fail on it, and no installed font is searched for its letters.
     let mut s = session();
     let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
-    assert!(super::RetypeRun::prepare(&s, "type.retype", &json!({})).unwrap().is_none());
+    assert!(super::RetypeRun::prepare(&s, "type.retype", &json!({})).unwrap().is_some());
     // A bad threshold fails there, as the command fails on it, whether or not installed fonts are
     // searched.
     for p in [json!({"threshold": 300}), json!({"threshold": 300, "installed": false})] {
@@ -3009,6 +3009,12 @@ fn outlines_and_image_letters_share_the_near_keys() {
     // Room the shared keys leave free goes to the outlines' next keys.
     let merged = super::merged_near_keys(outline.clone(), keys(0, 600));
     assert_eq!(merged, outline);
+    // Only the allocated image prefix participates, including keys shared with outlines.
+    let image: Vec<_> = keys(0, 400).into_iter().chain(keys(10_000, 200)).collect();
+    let merged = super::merged_near_keys(outline.clone(), image);
+    assert_eq!(merged.len(), MAX_NEAR_KEYS);
+    assert_eq!(merged.iter().filter(|k| k.compact < 10_000.0).count(), MAX_NEAR_KEYS - (MAX_NEAR_KEYS / 2 - 400));
+    assert!(!merged.contains(&keys(10_112, 1)[0]));
 }
 
 #[test]
@@ -3277,4 +3283,141 @@ fn an_image_past_the_part_limit_keeps_whole_rows() {
     assert_eq!(super::image::kept_parts(parts.clone(), 2), (vec![], true));
     // Room for all.
     assert!(!super::image::kept_parts(parts.clone(), 5).1);
+}
+
+#[test]
+fn raised_quotation_strokes_pair_above_a_lowercase_row() {
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": "say \"ooo\"", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let r = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(r["texts"], json!(["say \"ooo\""]), "{r}");
+    assert_eq!(r["imageLettersUnmatched"], json!(0), "{r}");
+}
+
+#[test]
+fn raised_strokes_need_a_nearby_row_and_a_close_aligned_pair() {
+    use kurbo::{Rect, Shape};
+    let rect = |x0, y0, x1, y1| Rect::new(x0, y0, x1, y1).to_path(0.1);
+    for (right, row, count) in [
+        (rect(14.0, 0.0, 16.0, 5.0), rect(20.0, 6.0, 28.0, 20.0), 2),
+        (rect(18.0, 0.0, 20.0, 5.0), rect(24.0, 6.0, 32.0, 20.0), 3),
+        (rect(14.0, 3.0, 16.0, 8.0), rect(20.0, 9.0, 28.0, 23.0), 3),
+        (rect(14.0, 0.0, 16.0, 5.0), rect(20.0, 30.0, 28.0, 44.0), 3),
+        (rect(14.0, 0.0, 16.0, 5.0), rect(20.0, 6.0, 28.0, 10.0), 3),
+        (rect(14.0, 0.0, 16.0, 5.0), rect(18.0, 6.0, 26.0, 14.0), 2),
+        (rect(14.0, 0.0, 16.0, 5.0), rect(18.0, 4.0, 26.0, 12.0), 2),
+        (rect(14.0, 0.0, 16.0, 5.0), rect(18.0, 2.0, 26.0, 10.0), 3),
+    ] {
+        let grouped = super::image::grouped(vec![rect(10.0, 0.0, 12.0, 5.0), right, row]);
+        assert_eq!(grouped.len(), count);
+    }
+}
+
+#[test]
+fn images_past_the_piece_limit_are_validated_before_any_replacement() {
+    for data in [None, Some(vec![0, 1, 2]), Some(vec![])] {
+        let mut s = session();
+        let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "a", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+        let path = outline_of(&s, g);
+        let (png, _) = drawn(&path, 3.0, 12.0);
+        let (img, _) = placed_image(&mut s, &png);
+        s.edit("test", |d, _| {
+            let parent = d.parent_of(NodeId(g));
+            for _ in 1..super::MAX_PIECES {
+                let id = d.alloc_id();
+                let node = vectorcraft_doc::Node::path(id, craft_geom::PathData::from_bezpath(&path), Default::default());
+                let (_, at, _) = d.position(NodeId(img)).unwrap();
+                d.insert(parent, at, node).unwrap();
+            }
+            let NodeKind::Image(im) = &d.node(NodeId(img)).unwrap().kind else { panic!("image") };
+            let key = im.key.clone();
+            match &data {
+                None => {
+                    d.images.remove(&key);
+                }
+                Some(bytes) if !bytes.is_empty() => {
+                    d.images.insert(key, vectorcraft_doc::ImageBlob::png(bytes.clone()));
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute("type.retype", &json!({"installed": false}));
+        if data.as_ref().is_some_and(Vec::is_empty) {
+            assert_eq!(result.unwrap()["truncated"], json!(true));
+        } else {
+            assert!(result.is_err());
+            assert_eq!(s.doc().unwrap().doc, before);
+        }
+    }
+}
+
+#[test]
+fn image_background_trace_cancels_and_reuses_only_current_inputs() {
+    for installed in [false, true] {
+        let mut s = session();
+        let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+        let p = json!({"installed": installed});
+        let run = super::RetypeRun::prepare(&s, "type.retype", &p).unwrap().unwrap();
+        let token = vectorcraft_doc::cancel::CancelToken::new();
+        token.cancel();
+        let cancelled = vectorcraft_doc::cancel::scope(&token, None, || run.search().run());
+        assert!(matches!(cancelled, Err(crate::EngineError::Cancelled)));
+        let token = vectorcraft_doc::cancel::CancelToken::new();
+        let stop = token.clone();
+        let sink: vectorcraft_doc::cancel::ProgressSink = std::rc::Rc::new(move |_, _, _| stop.cancel());
+        let cancelled = vectorcraft_doc::cancel::scope(&token, Some(sink), || run.search().run());
+        assert!(matches!(cancelled, Err(crate::EngineError::Cancelled)), "cancel during tracing");
+        let found = run.search().run().unwrap();
+        assert!(run.current(&s));
+        found.hand_in(&mut s);
+        let r = s.execute("type.retype", &p).unwrap();
+        assert_eq!(r["texts"], json!(["type"]));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [img]})).unwrap();
+        let run = super::RetypeRun::prepare(&s, "type.retype", &p).unwrap().unwrap();
+        run.search().run().unwrap().hand_in(&mut s);
+        // A different threshold must not take the cached shapes.
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("type.retype", &json!({"threshold": 0, "installed": installed})).unwrap_err();
+        assert!(e.to_string().contains("no selected shape matches"));
+        assert_eq!(s.doc().unwrap().doc, before);
+        s.execute("select.set", &json!({"ids": []})).unwrap();
+        assert!(!run.current(&s));
+        s.execute("select.set", &json!({"ids": [img]})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap();
+        s.execute("select.set", &json!({"ids": [img]})).unwrap();
+        assert!(!run.current(&s));
+    }
+}
+
+#[test]
+fn traced_image_cache_is_single_use_and_rejects_changed_inputs() {
+    for change in ["none", "threshold", "selection", "content", "document"] {
+        let mut s = session();
+        let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+        let run = super::RetypeRun::prepare(&s, "type.retype", &json!({"installed": false})).unwrap().unwrap();
+        run.search().run().unwrap().hand_in(&mut s);
+        match change {
+            "selection" => {
+                s.execute("select.set", &json!({"ids": []})).unwrap();
+            }
+            "content" => {
+                s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap();
+                s.execute("select.set", &json!({"ids": [img]})).unwrap();
+            }
+            "document" => {
+                s.execute("file.new", &json!({})).unwrap();
+            }
+            _ => {}
+        }
+        let roots = super::selected_roots(&s).unwrap_or_default();
+        let threshold = if change == "threshold" { 0 } else { 128 };
+        let traced = super::installed::traced(&mut s, &roots, threshold);
+        assert_eq!(traced.is_some(), change == "none", "{change}");
+        assert!(super::installed::traced(&mut s, &roots, threshold).is_none(), "consumed once");
+    }
 }
