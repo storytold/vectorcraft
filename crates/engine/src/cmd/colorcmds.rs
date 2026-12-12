@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Contrast",
             [],
             None,
-            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance; recolored by the live color adjustments of its fill or stroke row, the object, and its groups and layer, as the canvas draws it; with nothing selected, new art's paint, drawn as a new path would draw it: its appearance, opacity and blend mode, in the group or layer it would go into), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs a selection), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB: normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits, so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or the measured row is translucent or blends over rows below it, since a given background stands for the art below each such level), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
+            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance; recolored by the live color adjustments of its fill or stroke row, the object, and its groups and layer, as the canvas draws it; with nothing selected, new art's paint, drawn as a new path would draw it: its appearance, opacity and blend mode, in the group or layer it would go into), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs a selection), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error, and so is art drawn after the topmost selected object (or after a picked object in its instance's art) that draws where the background is read) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB: normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits, so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or the measured row is translucent or blends over rows below it, since a given background stands for the art below each such level), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
             always,
             contrast
         ),
@@ -1342,6 +1342,13 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
         return Err(bad(C, no_color()));
     }
     let rich_black = s.prefs.black_on_screen == "rich";
+    // One renderer reads every sample of the measurement.
+    let mut renderer = vectorcraft_render::Renderer::new();
+    // Art drawn over the selection where the background is read covers the color, which the
+    // background read behind it does not stand for.
+    if below && covered(s, &mut renderer, rich_black).map_err(|e| bad(C, e))? {
+        return Err(bad(C, "art above the selection is drawn over it where the background is read: give `against`"));
+    }
     let cms = vectorcraft_color::cms::active();
     let shown = |c: &Color| shown_rgb(&cms, rich_black, c);
     let to_8bit = |c: [f32; 3]| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -1352,7 +1359,7 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
         None => {
             // The sample in working RGB, rounded to 8 bits: the background the answer writes is the
             // one the ratio uses, and giving it back answers the same ratio.
-            let ((sample, _), one) = color_below(s, rich_black, None, &[], None).map_err(|e| bad(C, e))?;
+            let ((sample, _), one) = color_below(s, &mut renderer, rich_black, None, &[], None).map_err(|e| bad(C, e))?;
             uniform &= one;
             let working = to_8bit(cms.srgb_to_rgb(sample));
             (cms.rgb_to_srgb(working.map(|v| f32::from(v) / 255.0)), working)
@@ -1405,7 +1412,7 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
         let above = &steps[k + 1..];
         let scope = above.iter().find(|a| a.isolate);
         let full = above.iter().filter(|a| a.blend != BlendMode::Normal || a.opacity < 1.0).map(|a| &a.within).collect::<Vec<_>>();
-        let read = |scope: Option<&Part>| color_below(s, rich_black, step.hide.as_ref(), &full, scope).map_err(|e| bad(C, e));
+        let mut read = |scope: Option<&Part>| color_below(s, &mut renderer, rich_black, step.hide.as_ref(), &full, scope).map_err(|e| bad(C, e));
         let (backdrop, one) = match scope {
             Some(_) if !sampled => (([0.0; 3], 0.0), true),
             None if !sampled => ((against, 1.0), uniform),
@@ -1858,9 +1865,11 @@ fn new_art_enclosing(s: &Session) -> Vec<Level> {
 /// hidden in place of the selection, or for [`Part::Rows`], the proxy's row and the rows above it;
 /// the objects of `full` draw at full opacity in Normal mode; and with `scope` (a group or layer
 /// around the selection, or the proxy's objects), only the art inside it is drawn, over nothing,
-/// without artboards. Also whether the square's pixels are all one color.
+/// without artboards. The art drawn over the selection ([`Stack`]) is left out. Also whether the
+/// square's pixels are all one color.
 fn color_below(
     s: &Session,
+    renderer: &mut vectorcraft_render::Renderer,
     rich_black: bool,
     hide: Option<&Part>,
     full: &[&Part],
@@ -1869,18 +1878,9 @@ fn color_below(
     super::has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
     let ids = st.selection.objects.clone();
-    // A picked object of a dynamic symbol instance hides only itself: the rest of the instance
-    // stays in the sample, measured at the object's center.
-    let picked = st.selection.symbol_part.as_ref().and_then(|sp| {
-        let inst = st.doc.node(sp.instance)?;
-        let center = kurbo::Shape::bounding_box(&vectorcraft_doc::hit::symbol_part_outline(&st.doc, inst, &sp.path)?).center();
-        vectorcraft_doc::symbol_overrides::part(inst_art(&st.doc, sp.instance)?, &sp.path)?;
-        Some((sp, center))
-    });
-    let center = match picked {
-        Some((_, center)) => center,
-        None => st.doc.bounds_of(&ids, false).ok_or("nothing selected")?.center(),
-    };
+    let (center, picked) = read_point(&st.doc, &st.selection)?;
+    let picked = picked.map(|sp| (sp, center));
+    let stack = Stack::of(&st.doc, &ids, picked.map(|(sp, _)| sp));
     // The objects the proxy's color comes from, with the row each shows (`proxy_color`); for a picked
     // object, the object itself at `sp.path`, with its topmost row of the kind.
     let (stroke, item) = (!s.fill_active, s.appearance_item());
@@ -1893,8 +1893,16 @@ fn color_below(
         }
     };
     let own = |p: Option<&Part>| matches!(p, Some(Part::Art(_) | Part::Object | Part::Rows));
-    let art_edits = picked.is_some() && (hide.is_none() || own(hide) || full.iter().any(|p| own(Some(p))) || own(scope));
-    let mut copy = (art_edits || !full.is_empty() || hide == Some(&Part::Rows)).then(|| Document::clone(&st.doc));
+    let art_edits = picked.is_some()
+        && (hide.is_none()
+            || own(hide)
+            || full.iter().any(|p| own(Some(p)))
+            || own(scope)
+            || !stack.art_above.is_empty()
+            || !stack.art_clip_strokes.is_empty()
+            || !stack.art_rows_above.is_empty());
+    let mut copy = (art_edits || !full.is_empty() || hide == Some(&Part::Rows) || !stack.clip_strokes.is_empty() || !stack.rows_above.is_empty())
+        .then(|| Document::clone(&st.doc));
     let mut hidden = HashSet::new();
     // The art of the picked object's instance in `copy`, as a copy of its symbol that only this
     // instance draws, so other instances of the symbol keep it.
@@ -1904,12 +1912,12 @@ fn color_below(
     };
     let lost = || "the picked object is not found".to_string();
     match (hide, picked) {
-        (None, Some((sp, _))) => art_mut(copy.as_mut(), symbol, &sp.path).ok_or_else(lost)?.visible = false,
+        (None, Some((sp, _))) => hide_art_node(copy.as_mut(), symbol, &sp.path, &mut hidden).ok_or_else(lost)?,
         (None, None) => hidden.extend(ids),
         (Some(Part::Doc(id)), _) => hidden.extend([*id]),
         // The art's root is all the instance draws.
         (Some(Part::Art(path)), Some((sp, _))) if path.is_empty() => hidden.extend([sp.instance]),
-        (Some(Part::Art(path)), _) => art_mut(copy.as_mut(), symbol, path).ok_or_else(lost)?.visible = false,
+        (Some(Part::Art(path)), _) => hide_art_node(copy.as_mut(), symbol, path, &mut hidden).ok_or_else(lost)?,
         (Some(Part::Rows), Some((sp, _))) => hide_rows(art_mut(copy.as_mut(), symbol, &sp.path).ok_or_else(lost)?, None, stroke),
         (Some(Part::Rows), None) => {
             for (id, item) in &painted {
@@ -1920,20 +1928,35 @@ fn color_below(
         }
         (Some(Part::Object), _) => return Err(lost()),
     }
-    // The levels around the one read draw what is inside them as it is. An instance's override of
-    // an object of its art's opacity or blend mode is dropped with it.
+    // The art drawn over the selection is not behind it.
+    hidden.extend(stack.above.iter().copied());
+    for path in &stack.art_above {
+        hide_art_node(copy.as_mut(), symbol, path, &mut hidden).ok_or_else(lost)?;
+    }
+    for id in &stack.clip_strokes {
+        if let Some(n) = copy.as_mut().and_then(|d| d.node_mut(*id)) {
+            hide_kind(n, true);
+        }
+    }
+    for path in &stack.art_clip_strokes {
+        hide_art_kind(copy.as_mut().ok_or_else(lost)?, symbol, path, true).ok_or_else(lost)?;
+    }
+    for &(id, row) in &stack.rows_above {
+        if let Some(n) = copy.as_mut().and_then(|d| d.node_mut(id)) {
+            hide_row(n, row);
+        }
+    }
+    for (path, row) in &stack.art_rows_above {
+        hide_row(art_mut(copy.as_mut(), symbol, path).ok_or_else(lost)?, *row);
+    }
+    // The levels around the one read draw what is inside them as it is. Instance overrides
+    // have already been applied to the private art, so these edits cannot be overridden.
     let plain = |n: &mut Node| {
         n.opacity = 1.0;
         n.blend = BlendMode::Normal;
     };
     let plain_art = |copy: &mut Option<Document>, path: &[u32]| -> std::result::Result<(), String> {
         plain(art_mut(copy.as_mut(), symbol, path).ok_or_else(lost)?);
-        let sp = picked.ok_or_else(lost)?.0;
-        if let Some(e) = copy.as_mut().and_then(|d| d.node_mut(sp.instance)).and_then(Node::extras_if_any) {
-            for o in e.symbol_overrides.iter_mut().filter(|o| o.path == path) {
-                (o.opacity, o.blend) = (None, None);
-            }
-        }
         Ok(())
     };
     for p in full {
@@ -1991,7 +2014,7 @@ fn color_below(
         skip_templates: true,
         ..Default::default()
     };
-    let img = vectorcraft_render::Renderer::new().render_region_with(copy.as_ref().unwrap_or(&st.doc), region, BELOW_SCALE, &opts);
+    let img = renderer.render_region_with(copy.as_ref().unwrap_or(&st.doc), region, BELOW_SCALE, &opts);
     let px = img.pixels.as_chunks::<4>().0;
     if px.is_empty() {
         return Ok((if scope.is_none() { ([1.0; 3], 1.0) } else { ([0.0; 3], 0.0) }, true));
@@ -2011,6 +2034,268 @@ fn color_below(
     }
     let rgb = [0, 1, 2].map(|i| (sum[i] / (px.len() as f64 * 255.0) / alpha).clamp(0.0, 1.0) as f32);
     Ok(((rgb, alpha as f32), uniform))
+}
+
+/// The point [`color_below`] reads: the center of the selection's bounds, or of the picked object of
+/// a dynamic symbol instance, with that pick.
+fn read_point<'a>(
+    doc: &Document,
+    selection: &'a vectorcraft_doc::Selection,
+) -> std::result::Result<(kurbo::Point, Option<&'a vectorcraft_doc::SymbolPart>), String> {
+    let picked = selection.symbol_part.as_ref().and_then(|sp| {
+        let inst = doc.node(sp.instance)?;
+        let center = kurbo::Shape::bounding_box(&vectorcraft_doc::hit::symbol_part_outline(doc, inst, &sp.path)?).center();
+        vectorcraft_doc::symbol_overrides::part(inst_art(doc, sp.instance)?, &sp.path)?;
+        Some((sp, center))
+    });
+    match picked {
+        Some((sp, center)) => Ok((center, Some(sp))),
+        None => Ok((doc.bounds_of(&selection.objects, false).ok_or("nothing selected")?.center(), None)),
+    }
+}
+
+/// The art the renderer draws before and after the selection: the objects before and after the last
+/// selected object (for a picked object of a dynamic symbol instance, the instance), apart from the
+/// groups and layers around the selection, and for a picked object, the objects of its instance's art
+/// before and after it, by their paths in the art. A clipping group draws its clipping path's fill
+/// before the art it clips and the path's stroke after it, so the clipping path of a clipping group
+/// around the selection is below it, and its stroke can be above it. Container appearance rows
+/// are classified individually on either side of Contents, including inside a picked instance.
+struct Stack {
+    below: Vec<NodeId>,
+    above: Vec<NodeId>,
+    art_below: Vec<Vec<u32>>,
+    art_above: Vec<Vec<u32>>,
+    /// Clipping paths in `below` (`art_below`) whose strokes are drawn after the selection.
+    clip_strokes: Vec<NodeId>,
+    art_clip_strokes: Vec<Vec<u32>>,
+    rows_below: Vec<(NodeId, usize)>,
+    rows_above: Vec<(NodeId, usize)>,
+    art_rows_below: Vec<(Vec<u32>, usize)>,
+    art_rows_above: Vec<(Vec<u32>, usize)>,
+}
+
+/// Whether `n` is a group or layer that clips the art it holds with its first object.
+fn clips(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
+}
+
+/// What [`Stack::walk`] lists: an object, a container appearance row, or the stroke of a clipping
+/// path, drawn after the art its group clips.
+#[derive(PartialEq)]
+enum Drawing {
+    Object,
+    ClipStroke,
+    Row(usize),
+}
+
+impl Stack {
+    fn of(doc: &Document, selected: &[NodeId], picked: Option<&vectorcraft_doc::SymbolPart>) -> Self {
+        let targets: HashSet<NodeId> = match picked {
+            Some(sp) => HashSet::from([sp.instance]),
+            None => selected.iter().copied().collect(),
+        };
+        let around: HashSet<NodeId> = targets.iter().flat_map(|t| doc.ancestry(*t).unwrap_or_default()).filter(|a| !targets.contains(a)).collect();
+        let mut order = vec![];
+        let mut seen = 0;
+        Self::walk(&doc.layers, &targets, &around, &mut seen, &mut order);
+        let mut out = Stack {
+            below: vec![],
+            above: vec![],
+            art_below: vec![],
+            art_above: vec![],
+            clip_strokes: vec![],
+            art_clip_strokes: vec![],
+            rows_below: vec![],
+            rows_above: vec![],
+            art_rows_below: vec![],
+            art_rows_above: vec![],
+        };
+        for (id, before, drawing) in order {
+            let after = before == seen && seen > 0;
+            match (drawing, after) {
+                (Drawing::Object, true) => out.above.push(id),
+                (Drawing::Object, false) => out.below.push(id),
+                (Drawing::ClipStroke, true) => out.clip_strokes.push(id),
+                (Drawing::ClipStroke, false) => {}
+                (Drawing::Row(row), true) => out.rows_above.push((id, row)),
+                (Drawing::Row(row), false) => out.rows_below.push((id, row)),
+            }
+        }
+        if let Some(sp) = picked
+            && let Some(art) = inst_art(doc, sp.instance)
+            && let Some(inst) = doc.node(sp.instance)
+        {
+            let effective = vectorcraft_doc::symbol_overrides::dynamic_art(art, inst);
+            let mut n: &Node = &effective;
+            for (k, &at) in sp.path.iter().enumerate() {
+                let Some(children) = n.children() else { break };
+                for row in 0..n.appearance.items.len() {
+                    let target = if row < n.appearance.contents_at() { &mut out.art_rows_below } else { &mut out.art_rows_above };
+                    target.push((sp.path[..k].to_vec(), row));
+                }
+                if clips(n) && at > 0 {
+                    let mut path = sp.path[..k].to_vec();
+                    path.push(0);
+                    out.art_clip_strokes.push(path);
+                }
+                for j in 0..children.len() {
+                    let Ok(j32) = u32::try_from(j) else { break };
+                    let mut path = sp.path[..k].to_vec();
+                    path.push(j32);
+                    match j32.cmp(&at) {
+                        std::cmp::Ordering::Less => out.art_below.push(path),
+                        std::cmp::Ordering::Greater => out.art_above.push(path),
+                        std::cmp::Ordering::Equal => {}
+                    }
+                }
+                let Some(c) = usize::try_from(at).ok().and_then(|i| children.get(i)) else { break };
+                n = c;
+            }
+        }
+        out
+    }
+
+    /// Lists the objects of `nodes` back to front, each with how many of `targets` are drawn before
+    /// it (`seen` counts them), going into the groups and layers `around` them, and after the art a
+    /// clipping group around them clips, its clipping path's stroke. Container rows are listed
+    /// before or after the members according to Contents.
+    fn walk(nodes: &[Arc<Node>], targets: &HashSet<NodeId>, around: &HashSet<NodeId>, seen: &mut usize, out: &mut Vec<(NodeId, usize, Drawing)>) {
+        for n in nodes {
+            if targets.contains(&n.id) {
+                *seen += 1;
+            } else if around.contains(&n.id) {
+                if let Some(children) = n.children() {
+                    for row in 0..n.appearance.contents_at() {
+                        out.push((n.id, *seen, Drawing::Row(row)));
+                    }
+                    Self::walk(children, targets, around, seen, out);
+                    for row in n.appearance.contents_at()..n.appearance.items.len() {
+                        out.push((n.id, *seen, Drawing::Row(row)));
+                    }
+                    if clips(n)
+                        && let Some(path) = children.first().filter(|c| !targets.contains(&c.id))
+                    {
+                        out.push((path.id, *seen, Drawing::ClipStroke));
+                    }
+                }
+            } else {
+                out.push((n.id, *seen, Drawing::Object));
+            }
+        }
+    }
+}
+
+/// Hides the clipping path's fills or, with `stroke`, its strokes, including character paint
+/// and the paint of pieces inside a grouped clipping path.
+fn hide_kind(n: &mut Node, stroke: bool) {
+    let pieces = n.extras().clip_pieces;
+    hide_clip_paint(n, stroke, pieces);
+}
+
+/// [`hide_kind`] for `n`, and with `pieces` for every object inside it through plain groups.
+fn hide_clip_paint(n: &mut Node, stroke: bool, pieces: bool) {
+    if pieces && let NodeKind::Group { children, clip: false } = &mut n.kind {
+        for c in children {
+            hide_clip_paint(Arc::make_mut(c), stroke, true);
+        }
+    }
+    for r in &mut n.appearance.items {
+        match r {
+            vectorcraft_doc::AppearanceItem::Fill(f) if !stroke => f.visible = false,
+            vectorcraft_doc::AppearanceItem::Stroke(s) if stroke => s.visible = false,
+            _ => {}
+        }
+    }
+    if let NodeKind::Text(t) = &mut n.kind {
+        for r in &mut t.runs {
+            match stroke {
+                true => r.style.stroke = Paint::None,
+                false => r.style.fill = Paint::None,
+            }
+        }
+    }
+}
+
+/// Hides one kind of clipping paint after the instance's overrides have been applied to its copy.
+fn hide_art_kind(doc: &mut Document, symbol: Option<usize>, path: &[u32], stroke: bool) -> Option<()> {
+    hide_kind(art_mut(Some(doc), symbol, path)?, stroke);
+    Some(())
+}
+
+/// Whether art the renderer draws over the selection ([`Stack`]) draws at the point [`color_below`]
+/// reads, where it covers the selection's color.
+fn covered(s: &Session, renderer: &mut vectorcraft_render::Renderer, rich_black: bool) -> std::result::Result<bool, String> {
+    super::has_selection(s)?;
+    let st = s.active().ok_or("no document open")?;
+    let ids = &st.selection.objects;
+    let (center, picked) = read_point(&st.doc, &st.selection)?;
+    let stack = Stack::of(&st.doc, ids, picked);
+    if stack.above.is_empty()
+        && stack.art_above.is_empty()
+        && stack.clip_strokes.is_empty()
+        && stack.art_clip_strokes.is_empty()
+        && stack.rows_above.is_empty()
+        && stack.art_rows_above.is_empty()
+    {
+        return Ok(false);
+    }
+    let lost = || "the picked object is not found".to_string();
+    // Only the art over the selection is drawn: for a picked object, the instance draws the objects
+    // of its art after it, and a clipping path drawn after the selection draws only its stroke.
+    let mut hidden: HashSet<NodeId> = stack.below.iter().filter(|id| !stack.clip_strokes.contains(id)).copied().collect();
+    let mut copy = None;
+    for id in &stack.clip_strokes {
+        let doc = copy.get_or_insert_with(|| Document::clone(&st.doc));
+        hide_kind(doc.node_mut(*id).ok_or("an object is not found")?, false);
+    }
+    match picked {
+        Some(sp) if !stack.art_above.is_empty() || !stack.art_clip_strokes.is_empty() || !stack.art_rows_above.is_empty() => {
+            let doc = copy.get_or_insert_with(|| Document::clone(&st.doc));
+            let symbol = Some(own_symbol(doc, sp.instance).ok_or_else(lost)?);
+            for path in stack.art_below.iter().filter(|p| !stack.art_clip_strokes.contains(p)).chain([&sp.path]) {
+                hide_art_node(Some(doc), symbol, path, &mut hidden).ok_or_else(lost)?;
+            }
+            for path in &stack.art_clip_strokes {
+                hide_art_kind(doc, symbol, path, false).ok_or_else(lost)?;
+            }
+            for (path, row) in &stack.art_rows_below {
+                hide_row(art_mut(Some(doc), symbol, path).ok_or_else(lost)?, *row);
+            }
+        }
+        Some(sp) => {
+            hidden.insert(sp.instance);
+        }
+        None => hidden.extend(ids.iter().copied()),
+    }
+    let h = BELOW_SIDE / 2.0;
+    let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
+    for &(id, row) in &stack.rows_below {
+        hide_row(copy.get_or_insert_with(|| Document::clone(&st.doc)).node_mut(id).ok_or("an object is not found")?, row);
+    }
+    let opts =
+        vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
+    let img = renderer.render_region_with(copy.as_ref().unwrap_or(&st.doc), region, BELOW_SCALE, &opts);
+    Ok(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0))
+}
+
+/// Hide rows without changing their indices or the position of Contents.
+fn hide_row(n: &mut Node, row: usize) {
+    match n.appearance.items.get_mut(row) {
+        Some(vectorcraft_doc::AppearanceItem::Fill(f)) => f.visible = false,
+        Some(vectorcraft_doc::AppearanceItem::Stroke(s)) => s.visible = false,
+        None => {}
+    }
+}
+
+/// Exclude copied symbol art from drawing without dropping the geometry its ancestors paint.
+/// A private id keeps the exclusion from affecting other instances of the original symbol.
+fn hide_art_node(doc: Option<&mut Document>, symbol: Option<usize>, path: &[u32], hidden: &mut HashSet<NodeId>) -> Option<()> {
+    let doc = doc?;
+    let id = doc.alloc_id();
+    art_mut(Some(doc), symbol, path)?.id = id;
+    hidden.insert(id);
+    Some(())
 }
 
 /// Hides fill or stroke row `item` of `n` (else its topmost row of the kind) and every row above it.
@@ -2042,13 +2327,24 @@ fn art_mut<'a>(doc: Option<&'a mut Document>, symbol: Option<usize>, path: &[u32
 }
 
 /// Makes the symbol instance `inst` of `doc` draw a copy of its symbol, so that a change to the copy
-/// leaves other instances as they are. Returns the copy's index in the document's symbols.
+/// leaves other instances as they are. Applies its overrides once before rows are filtered, and
+/// preserves its slice placement settings. Returns the copy's index in the document's symbols.
 fn own_symbol(doc: &mut Document, inst: NodeId) -> Option<usize> {
     let NodeKind::SymbolInstance { symbol, .. } = &doc.node(inst)?.kind else { return None };
     let mut sym = doc.symbols.iter().find(|s| s.name == *symbol)?.clone();
+    let source = sym.name.clone();
+    let overrides = &doc.node(inst)?.extras().symbol_overrides;
+    vectorcraft_doc::symbol_overrides::apply(Arc::make_mut(&mut sym.art), overrides);
     sym.name = unique_name(&sym.name, |name| doc.symbols.iter().any(|s| s.name == name));
     let name = sym.name.clone();
+    doc.set_symbol_nine_slice(&name, doc.symbol_nine_slice(&source));
+    let natural = doc.symbol_natural_xf(&source).as_coeffs();
+    let side = 2.0 * vectorcraft_doc::SYMBOL_HALF;
+    super::brushsym::set_natural_size(doc, &name, Some((natural[0] * side, natural[3] * side)));
     doc.symbols.push(sym);
+    if let Some(e) = doc.node_mut(inst)?.extras_if_any() {
+        e.symbol_overrides.clear();
+    }
     if let NodeKind::SymbolInstance { symbol, .. } = &mut doc.node_mut(inst)?.kind {
         *symbol = name;
     }
