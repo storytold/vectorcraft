@@ -11840,14 +11840,15 @@ point deltas from an unnamed source in the desktop app, or line deltas that are 
 trackpad gesture holds Alt, it zooms until it ends, also after Alt is let go. The control channel's
 `ui.wheel` with `cmd: true` turns the wheel with Cmd/Ctrl held.
 
-`altSelectsMenuBar` (Preferences › General › Options › Alt Key Selects the Menu Bar, on by default; Windows and Linux)
+`altSelectsMenuBar` (Preferences › General › Options › Alt Key Selects the Menu Bar, off by default; Windows and Linux)
 decides whether Alt reaches the in-window menu bar. On, Alt pressed and released alone gives the menu bar the keyboard
 (except while the canvas has the keys, where the tools take it) and Alt with a menu's underlined letter opens that menu,
 the standard Windows menu keys ([About Menus](https://learn.microsoft.com/en-us/windows/win32/menurc/about-menus)). Off,
 neither does: F10 still gives the menu bar the keyboard, a letter then opens its menu, a click still opens a menu, and a
 shortcut bound to Alt with a letter still runs its command; the menus then underline their letters only while the menu
 bar has the keyboard. The macOS desktop app uses the system menu bar, which Alt (Option) does not reach, and its
-Preferences dialog does not list the setting; the web build lists it on every system. A value that is not a boolean is an error.
+Preferences dialog does not list the setting; the web build lists it on every system. A preferences file
+that holds the key keeps its value, and one without it opens with the setting off. A value that is not a boolean is an error.
 
 With Preferences › Devices › Enable Touch Gestures on, a two-finger tap on the canvas undoes and a three-finger tap
 redoes. In the Touch workspace a two-finger tap runs `tool.toggleTouchMode` (Switch Selection and Drawing Modes, `{}`,
