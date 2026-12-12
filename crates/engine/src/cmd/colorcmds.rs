@@ -2032,13 +2032,22 @@ impl Stack {
     }
 }
 
-/// Hides every fill row of `n`, or with `stroke` every stroke row.
+/// Hides every fill row of `n` and for type its characters' fill, or with `stroke` every stroke row
+/// and its characters' stroke.
 fn hide_kind(n: &mut Node, stroke: bool) {
     for r in &mut n.appearance.items {
         match r {
             vectorcraft_doc::AppearanceItem::Fill(f) if !stroke => f.visible = false,
             vectorcraft_doc::AppearanceItem::Stroke(s) if stroke => s.visible = false,
             _ => {}
+        }
+    }
+    if let NodeKind::Text(t) = &mut n.kind {
+        for r in &mut t.runs {
+            match stroke {
+                true => r.style.stroke = Paint::None,
+                false => r.style.fill = Paint::None,
+            }
         }
     }
 }

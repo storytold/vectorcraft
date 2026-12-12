@@ -827,6 +827,26 @@ fn the_stroke_of_a_clipping_path_around_the_selection_is_drawn_over_it() {
     assert!(e.contains("art above the selection"), "{e}");
 }
 
+/// Type as a clipping path paints its characters' fill behind the art it clips, so that fill is
+/// not drawn over a selected object inside the group.
+#[test]
+fn the_character_fill_of_a_clipping_type_is_not_drawn_over_the_selection() {
+    let mut s = session();
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let text = id(s.execute("text.create", &json!({"x": 60, "y": 180, "text": "I", "size": 200})).unwrap());
+    let c = s.active().unwrap().doc.node(text).unwrap().geometric_bounds().unwrap().center();
+    let square = id(s.execute("shape.rectangle", &json!({"x": c.x - 20.0, "y": c.y - 20.0, "width": 40, "height": 40})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({"ids": [text.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [square.0, text.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [text.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.active_mut().unwrap().selection.objects = vec![square];
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert!((ratio(&r) - 21.0).abs() < 1e-3, "{r}");
+}
+
 /// The object of a symbol's art drawn after the picked object covers it as art in the document
 /// does.
 #[test]
