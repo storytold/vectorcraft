@@ -1924,3 +1924,35 @@ fn direction_shows_before_ok_and_cancel_restores_it() {
     assert_eq!(a.session.prefs.ui_direction, "rtl");
     assert_eq!(interface_rtl(&mut a), (true, true), "OK keeps it");
 }
+
+/// An unavailable explicit preference keeps its identity and never claims to follow the locale.
+#[test]
+fn unavailable_interface_language_is_not_displayed_as_auto() {
+    use crate::i18n::{Lang, LangExt as _};
+    use craft::ui::patterns::preferences::RowKind;
+    let gu = Lang::from_code("gu").unwrap();
+    for (pref, available, expected, enabled) in [
+        ("gu", false, "gu", false),
+        ("gu", true, "gu", true),
+        ("auto", false, "auto", true),
+        ("en", false, "en", true),
+        ("GU", true, "gu", true),
+        ("unknown", false, "unknown", false),
+    ] {
+        let languages = if available { vec![Lang::EN, gu] } else { vec![Lang::EN] };
+        let RowKind::Choice { value, options, .. } = model::language_choice(pref, languages) else { panic!("language choice") };
+        assert_eq!(value, expected);
+        let entry = options.iter().find(|e| e.value() == Some(&value)).unwrap();
+        assert_eq!(entry.is_enabled(), enabled);
+        if !enabled {
+            assert_eq!(entry.label().as_str(), "Language unavailable");
+        }
+    }
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "interfaceLanguage", "value": "gu"})).unwrap();
+    open(&mut a, Some("User Interface"));
+    with_pages(&mut a, |_| {});
+    assert_eq!(field(&a, "interfaceLanguage"), json!("gu"));
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.interface_language, "gu");
+}

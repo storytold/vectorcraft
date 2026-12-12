@@ -122,11 +122,30 @@ fn tags_cover(tags: &[&str], script: &str) -> bool {
 /// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts, except those
 /// whose file failed to load ([`note_served_face`]).
 fn interface_face_scripts() -> Vec<&'static [&'static str]> {
+    configured_face_scripts(true, vectorcraft_text::CRAFT_FONTS, served_faces())
+}
+
+/// Catalog membership uses the declared faces, so a failure before the first lookup cannot
+/// permanently remove a language from the catalog. Availability is checked separately each frame.
+fn configured_face_scripts(
+    filter_failed: bool,
+    embedded: &[craft::ui::fonts::EmbeddedFace],
+    served: &[craft::ui::fonts::ServedFace],
+) -> Vec<&'static [&'static str]> {
+    let served = served.iter().map(|f| (f.url, f.scripts));
+    let served = if filter_failed { loaded_served(served) } else { served.map(|(_, scripts)| scripts).collect() };
+    embedded.iter().map(|f| f.scripts).chain(served).collect()
+}
+
+pub(crate) fn served_faces() -> &'static [craft::ui::fonts::ServedFace] {
     #[cfg(target_arch = "wasm32")]
-    let served = loaded_served(vectorcraft_text::SERVED_FONTS.iter().map(|f| (f.url, f.scripts)));
+    {
+        vectorcraft_text::SERVED_FONTS
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    let served = loaded_served(std::iter::empty());
-    vectorcraft_text::CRAFT_FONTS.iter().map(|f| f.scripts).chain(served).collect()
+    {
+        &[]
+    }
 }
 
 /// The URLs of the served interface faces whose file failed to load in this page, and has not
@@ -154,6 +173,23 @@ pub fn note_served_face(url: &'static str, loaded: bool) {
 fn loaded_served<'a>(served: impl IntoIterator<Item = (&'a str, &'a [&'a str])>) -> Vec<&'a [&'a str]> {
     let failed = FAILED_FACES.lock().unwrap_or_else(PoisonError::into_inner);
     served.into_iter().filter(|(url, _)| !failed.contains(url)).map(|(_, scripts)| scripts).collect()
+}
+
+/// Names whose glyphs to request without painting, keeping the loader active even when
+/// English is displayed and Preferences is closed. The loader still owns retry timing and deduplication.
+pub(crate) fn retry_language_names(served: &[craft::ui::fonts::ServedFace]) -> Vec<&'static str> {
+    let failed = FAILED_FACES.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if failed.is_empty() {
+        return Vec::new();
+    }
+    Lang::all()
+        .filter(|lang| {
+            craft::i18n::scripts(lang.code())
+                .iter()
+                .any(|script| served.iter().any(|face| failed.contains(&face.url) && tags_cover(face.scripts, script.code())))
+        })
+        .map(Lang::name)
+        .collect()
 }
 
 /// Whether the interface can draw `lang` now: always on the desktop; on the web, when its faces
@@ -187,14 +223,16 @@ fn drawable_now() -> impl Fn(Lang) -> bool {
 /// lookup in its language.
 fn shared_cell() -> &'static Arc<I18n> {
     static SHARED: OnceLock<Arc<I18n>> = OnceLock::new();
-    SHARED.get_or_init(|| {
-        let offered = offered_codes(cfg!(target_arch = "wasm32"), &interface_face_scripts());
-        let (i18n, problems) = I18n::from_sources(sources(CATALOGS, unpack), &offered);
-        for problem in problems {
-            log::warn!("vectorcraft: interface language catalog: {problem}");
-        }
-        Arc::new(i18n)
-    })
+    SHARED.get_or_init(|| Arc::new(build_catalogs(cfg!(target_arch = "wasm32"), vectorcraft_text::CRAFT_FONTS, served_faces())))
+}
+
+fn build_catalogs(web: bool, embedded: &[craft::ui::fonts::EmbeddedFace], served: &[craft::ui::fonts::ServedFace]) -> I18n {
+    let offered = offered_codes(web, &configured_face_scripts(false, embedded, served));
+    let (i18n, problems) = I18n::from_sources(sources(CATALOGS, unpack), &offered);
+    for problem in problems {
+        log::warn!("vectorcraft: interface language catalog: {problem}");
+    }
+    i18n
 }
 
 /// The app's catalogs, the same for the whole process.
