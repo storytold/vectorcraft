@@ -74,9 +74,9 @@ fn measure(s: &Session, p: &Value, cmd: &str) -> Result<Measure> {
 }
 
 /// Param `key` of the Align commands, Shear, Unlock All, Show All, a warp's `orientation` and `text.setFormat`'s lists: one
-/// of `values`, or `None` when it is missing or null. Any other value is an error that lists `values`.
+/// of `values`, or `None` when it is missing. Any other value is an error that lists `values`.
 pub(crate) fn choice<'a>(p: &'a Value, cmd: &str, key: &str, values: &[&str]) -> Result<Option<&'a str>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     match v.as_str() {
         Some(s) if values.contains(&s) => Ok(Some(s)),
         _ => Err(bad(cmd, format!("`{key}` must be one of {}", values.join(", ")))),
@@ -89,12 +89,9 @@ fn direction<'a>(p: &'a Value, cmd: &str) -> Result<(Option<&'a str>, Option<&'a
 }
 
 /// `spacing` of `object.distribute` and `object.distributeSpacing`: a finite number, or `None`
-/// when it is missing or null. Any other value is an error.
+/// when it is missing. Any other value is an error.
 fn spacing(p: &Value, cmd: &str) -> Result<Option<f64>> {
-    p.get("spacing")
-        .filter(|v| !v.is_null())
-        .map(|v| v.as_f64().filter(|g| g.is_finite()).ok_or_else(|| bad(cmd, "`spacing` must be a number")))
-        .transpose()
+    crate::cmd::given(p, "spacing").map(|v| v.as_f64().filter(|g| g.is_finite()).ok_or_else(|| bad(cmd, "`spacing` must be a number"))).transpose()
 }
 
 /// `ids` with their bounds, measured by `m`.

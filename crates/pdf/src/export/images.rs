@@ -11,11 +11,13 @@ fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
     (u64::try_from(bytes).ok()? <= vectorcraft_doc::MAX_RASTER_ALLOC).then_some(bytes)
 }
 
-/// A colorized image's pixels: one color in every pixel, shown as much as its soft mask says.
+/// A colorized image's pixels: one color in every pixel, shown as much as its soft mask says, or,
+/// opaque, each pixel the color at its own tint, with the pixels' own alpha as the soft mask when
+/// they have one.
 #[derive(Clone, Hash)]
 struct Tinted {
     color: Arc<Vec<u8>>,
-    alpha: Arc<Vec<u8>>,
+    alpha: Option<Arc<Vec<u8>>>,
     width: u32,
     height: u32,
     space: ImageColorspace,
@@ -28,7 +30,7 @@ impl CustomImage for Tinted {
     }
 
     fn alpha_channel(&self) -> Option<&[u8]> {
-        Some(&self.alpha)
+        self.alpha.as_deref().map(Vec::as_slice)
     }
 
     fn bits_per_component(&self) -> BitsPerComponent {
@@ -67,14 +69,27 @@ impl Exporter<'_> {
     /// pixel is covered or not ([`crate::images::bilevel_coverage`]). With `overprint`
     /// a gray or CMYK color is written as a DeviceN space of the process inks it holds, so the plates it
     /// leaves at zero keep the inks below: the nonzero overprint mode does not apply to an image's
-    /// samples (ISO 32000-1 §8.6.7).
-    pub(super) fn colorized_image(&mut self, im: &vectorcraft_doc::ImageObject, paint: &Paint, interpolate: bool, overprint: bool) -> Option<Image> {
+    /// samples (ISO 32000-1 §8.6.7). With `opaque` ([`vectorcraft_doc::NodeExtras::colorize_opaque`])
+    /// each pixel is the color at the tint its darkness gives, so a white pixel puts no ink down and
+    /// knocks out the inks below, as an image in one ink does; its soft mask is the alpha of its own
+    /// pixels, and it has none when they are opaque.
+    pub(super) fn colorized_image(
+        &mut self,
+        im: &vectorcraft_doc::ImageObject,
+        paint: &Paint,
+        interpolate: bool,
+        overprint: bool,
+        opaque: bool,
+    ) -> Option<Image> {
         let Paint::Solid { color, swatch, tint } = paint else { return None };
         let size = self.image_size(im);
         let interpolate = interpolate && self.interpolate;
         let mut cache = format!("{}\u{0}{paint:?}", im.key);
         if overprint {
             cache.push_str("\u{0}overprint");
+        }
+        if opaque {
+            cache.push_str("\u{0}opaque");
         }
         if self.downsampled() {
             cache.push_str(&format!("\u{0}{:.3}x{:.3}", size.0, size.1));
@@ -86,21 +101,29 @@ impl Exporter<'_> {
             return i.clone();
         }
         let doc = self.doc;
-        let Some((width, height, alpha)) = doc
-            .image_blob(im)
-            .filter(|_| !self.left_out.contains(&im.key))
-            .and_then(|b| b.coverage())
-            .and_then(|(w, h, cover)| crate::images::coverage_sized(w, h, cover, size, self.compression))
-        else {
+        let compression = self.compression;
+        let sized = |w, h, values| crate::images::coverage_sized(w, h, values, size, compression);
+        let blob = doc.image_blob(im).filter(|_| !self.left_out.contains(&im.key));
+        // How much of the color each pixel shows, and the image's own alpha: an opaque image's
+        // darkness and alpha ([`vectorcraft_doc::ImageBlob::darkness_and_alpha`]), which is `None`
+        // when every pixel is opaque; another image's coverage, which is also its soft mask.
+        let read = if opaque {
+            blob.and_then(vectorcraft_doc::ImageBlob::darkness_and_alpha)
+                .and_then(|(w, h, dark, alpha)| crate::images::darkness_sized(w, h, dark, alpha, size, compression))
+        } else {
+            blob.and_then(vectorcraft_doc::ImageBlob::coverage).and_then(|(w, h, cover)| sized(w, h, cover)).map(|(w, h, c)| (w, h, c, None))
+        };
+        let Some((width, height, cover, own_alpha)) = read else {
             self.images.insert(cache, None);
             return None;
         };
         // A mask that only covers or doesn't, a 1-bit image mask as both importers open one, is
         // never smoothed: a RIP that smooths it greys its edges, so where the same mask is drawn
         // over itself in another ink the ink below shows at the edges. krilla has no 1-bit soft
-        // mask or /ImageMask, so it stays an 8-bit mask that isn't smoothed.
-        let interpolate = interpolate && !crate::images::bilevel_coverage(&alpha);
-        let n = alpha.len();
+        // mask or /ImageMask, so it stays an 8-bit mask that isn't smoothed. An opaque image's
+        // samples are its tints, not a mask.
+        let interpolate = interpolate && (opaque || !crate::images::bilevel_coverage(&cover));
+        let n = cover.len();
         let registration = swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION);
         let inks: Vec<(String, [f32; 4])> = if registration {
             let spots: Vec<String> = doc.swatches_iter().filter(|w| w.spot).map(|w| w.name.clone()).collect();
@@ -108,6 +131,7 @@ impl Exporter<'_> {
         } else {
             swatch.as_deref().and_then(|name| self.spot_ink(name)).into_iter().collect()
         };
+        let direct_tints = registration || !inks.is_empty();
         let spot_colorants =
             inks.into_iter().map(|(name, full)| Colorant::Spot { name, alternate: cmyk::Color::new_f32(full[0], full[1], full[2], full[3]) });
         let device_n = if registration {
@@ -139,8 +163,45 @@ impl Exporter<'_> {
             self.images.insert(cache, None);
             return None;
         }
-        let color = Arc::new(samples.repeat(n));
-        let img = Image::from_custom(Tinted { color, alpha: Arc::new(alpha), width, height, space, device_n }, interpolate).ok();
+        let (color, alpha) = if opaque {
+            // Paper is white in gray and RGB and no ink in the ink spaces; each pixel goes from paper
+            // to the color as its darkness does. The image's own alpha, if any, is its soft mask.
+            let paper = if matches!(space, ImageColorspace::Luma | ImageColorspace::Rgb) { 255.0 } else { 0.0 };
+            let mut tints: [Option<Vec<u8>>; 256] = std::array::from_fn(|_| None);
+            let mut tinted = Vec::with_capacity(samples.len() * n);
+            for &dark in &cover {
+                let d = f32::from(dark) / 255.0;
+                let pixel = tints[usize::from(dark)].get_or_insert_with(|| {
+                    if direct_tints {
+                        samples.iter().map(|&s| (paper + (f32::from(s) - paper) * d).round() as u8).collect()
+                    } else {
+                        match self.page_color(&color.tinted(d)) {
+                            Color::Gray { k } if matches!(space, ImageColorspace::DeviceN) => vec![q(k)],
+                            Color::Gray { k } => vec![q(1.0 - k)],
+                            Color::Cmyk { c, m, y, k } if matches!(space, ImageColorspace::DeviceN) => device_n
+                                .as_ref()
+                                .into_iter()
+                                .flat_map(|d| d.colorants())
+                                .filter_map(|ink| match ink {
+                                    Colorant::Process(Process::Cyan) => Some(q(c)),
+                                    Colorant::Process(Process::Magenta) => Some(q(m)),
+                                    Colorant::Process(Process::Yellow) => Some(q(y)),
+                                    Colorant::Process(Process::Black) => Some(q(k)),
+                                    _ => None,
+                                })
+                                .collect(),
+                            Color::Cmyk { c, m, y, k } => [c, m, y, k].map(q).to_vec(),
+                            other => other.to_rgb().map(q).to_vec(),
+                        }
+                    }
+                });
+                tinted.extend_from_slice(pixel);
+            }
+            (tinted, own_alpha.map(Arc::new))
+        } else {
+            (samples.repeat(n), Some(Arc::new(cover)))
+        };
+        let img = Image::from_custom(Tinted { color: Arc::new(color), alpha, width, height, space, device_n }, interpolate).ok();
         self.images.insert(cache, img.clone());
         img
     }
@@ -543,10 +604,10 @@ mod tests {
         for key in ["missing", "bad", "left-out"] {
             let image =
                 ImageObject { key: key.into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
-            assert!(exporter.colorized_image(&image, &paint, true, false).is_none(), "{key}");
+            assert!(exporter.colorized_image(&image, &paint, true, false, false).is_none(), "{key}");
             let cache = format!("{key}\u{0}{paint:?}");
             assert!(matches!(exporter.images.get(&cache), Some(None)), "rejection for {key} was not cached");
-            assert!(exporter.colorized_image(&image, &paint, true, false).is_none(), "second call for {key}");
+            assert!(exporter.colorized_image(&image, &paint, true, false, false).is_none(), "second call for {key}");
         }
         assert_eq!(exporter.images.len(), 3);
     }
@@ -578,7 +639,7 @@ mod tests {
             pixels: None,
         };
         for scale in [10.0, 20.0] {
-            assert!(exporter.colorized_image(&image("pic", scale), &paint, true, false).is_some(), "colorized at {scale}");
+            assert!(exporter.colorized_image(&image("pic", scale), &paint, true, false, false).is_some(), "colorized at {scale}");
             let art = vectorcraft_doc::Node::new(doc.layers[0].id, vectorcraft_doc::NodeKind::Image(Box::new(image("alpha", scale))));
             let mask = vectorcraft_doc::OpacityMask::new(art, true);
             let inks = image("inks", scale);

@@ -1052,8 +1052,8 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // On an open path the text may start before the path's start (below 0, see
     // `TextKind::path_text_start`); on a closed path a start below 0 is the path's start.
-    let start = match p.get("start") {
-        None | Some(Value::Null) => None,
+    let start = match crate::cmd::given(p, "start") {
+        None => None,
         Some(v) => Some(
             v.as_f64()
                 .filter(|x| x.is_finite())
@@ -1073,8 +1073,8 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
         Some(a) => Some(vectorcraft_doc::PathAlign::parse(a).ok_or_else(|| bad(C, format!("unknown alignToPath `{a}`")))?),
         None => None,
     };
-    let spacing = match p.get("spacing") {
-        None | Some(Value::Null) => None,
+    let spacing = match crate::cmd::given(p, "spacing") {
+        None => None,
         Some(_) => Some(number_or(p, "spacing", 0.0, C)?.clamp(-1000.0, 1000.0)),
     };
     // Without a flip, when every object already has every value given, the document and its undo
@@ -1597,7 +1597,7 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
     // source ahead of it is given.
     let ch = text_param(p, "char", C)?;
     let txt = text_param(p, "text", C)?;
-    let code = match p.get("code").filter(|v| !v.is_null()) {
+    let code = match crate::cmd::given(p, "code") {
         Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, "`code` must be a whole number"))?),
         None => None,
     };
@@ -1652,7 +1652,8 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The font change of `type.insert {font?, style?}`; `None` without either.
 fn insert_font(s: &Session, p: &Value, c: &str) -> Result<Option<CharChange>> {
-    let change = CharChange::parse(&json!({"font": p.get("font"), "style": p.get("style")}), c, &s.doc()?.doc.setup)?;
+    let params = ["font", "style"].into_iter().filter_map(|key| p.get(key).map(|value| (key.to_owned(), value.clone()))).collect();
+    let change = CharChange::parse(&Value::Object(params), c, &s.doc()?.doc.setup)?;
     Ok((!change.is_empty()).then_some(change))
 }
 
@@ -1712,8 +1713,11 @@ fn insert_at_type_caret(s: &mut Session, text: &str, font: Option<&CharChange>) 
     // The frame's place in the story once the edit has cleared the frames in `clear`.
     let start: usize =
         super::panelcmds::story_frames(s, id).iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(&f.0)).map(|(_, n)| n).sum();
-    let runs = run.as_ref().map(|run| [run]);
-    let r = super::textedit::edit_range(s, &json!({"id": id.0, "start": a, "end": b, "insert": text, "runs": runs, "clear": clear}))?;
+    let mut params = json!({"id": id.0, "start": a, "end": b, "insert": text, "clear": clear});
+    if let Some(run) = &run {
+        params["runs"] = json!([run]);
+    }
+    let r = super::textedit::edit_range(s, &params)?;
     let caret = r.get("caret").and_then(Value::as_u64).map_or(a + text.len(), |c| c as usize);
     // Threaded text re-flows in the edit: the caret goes to the frame its place moved to.
     super::panelcmds::select_story_range(s, id, start + caret, start + caret)?;
@@ -1851,7 +1855,7 @@ fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
     let q = Query::of(p, C)?;
     let rep = text_param(p, "replace", C)?.unwrap_or("").to_string();
     let (hidden, locked) = (switch_or(p, "hiddenLayers", false, C)?, switch_or(p, "lockedLayers", false, C)?);
-    let ids = match p.get("ids").filter(|v| !v.is_null()) {
+    let ids = match crate::cmd::given(p, "ids") {
         Some(_) => text_ids(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?),
         None => searched_texts(&s.doc()?.doc, hidden, locked),
     };
