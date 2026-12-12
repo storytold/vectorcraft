@@ -39,6 +39,24 @@ fn text(out: &EpsOutput) -> String {
 }
 
 #[test]
+fn editable_eps_marker_requires_adjacent_complete_lines() {
+    for newline in ["\n", "\r\n"] {
+        let eps = |body: &str| format!("%!PS-Adobe-3.0 EPSF-3.0{newline}{body}{newline}"); // brand-ok: DSC EPS header
+        let markers = format!("%AI9_PrintingDataEnd{newline}%AI9_PrivateDataBegin");
+        assert!(has_editable_eps_data(eps(&markers).as_bytes()));
+        for body in [
+            format!("prefix{markers}"),
+            format!("{markers}suffix"),
+            format!("%AI9_PrintingDataEnd{newline}other{newline}%AI9_PrivateDataBegin"),
+            "%AI9_PrivateDataBegin".into(),
+        ] {
+            assert!(!has_editable_eps_data(eps(&body).as_bytes()), "{body:?}");
+        }
+    }
+    assert!(!has_editable_eps_data(b"not an EPS"));
+}
+
+#[test]
 fn editable_eps_keeps_live_area_type_without_a_native_attachment() {
     let board = Rect::new(0.0, 0.0, 200.0, 200.0);
     editable_area_roundtrip(board, board, Point::new(0.0, 200.0));

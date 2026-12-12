@@ -80,6 +80,9 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
     // A `.ai` file names the view's active artboard.
     remember_active_artboard(app);
     let st = app.session.active().ok_or("no document")?;
+    if f.id == "eps" {
+        fileio::eps::check_editable_scope(&st.doc, &params).map_err(|e| e.to_string())?;
+    }
     let checked = fileio::expand_export_presets(&app.session, "file.exportAs", f, &params).map_err(|e| e.to_string())?;
     fileio::check_linked_scripts("file.exportAs", f.id, st, &checked).map_err(|e| e.to_string())?;
     let doc = if selection {

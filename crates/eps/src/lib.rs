@@ -418,8 +418,15 @@ pub fn has_native(bytes: &[u8]) -> bool {
 
 /// Whether an EPS we wrote carries an additional editing section after its printing program.
 pub fn has_editable_eps_data(bytes: &[u8]) -> bool {
-    let marker = b"\n%AI9_PrintingDataEnd\n%AI9_PrivateDataBegin\n";
-    sections(bytes).is_some_and(|(ps, _)| ps.windows(marker.len()).any(|chunk| chunk == marker))
+    sections(bytes).is_some_and(|(ps, _)| {
+        let mut lines = ps.split(|byte| *byte == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+        let mut printing_end = false;
+        lines.any(|line| {
+            let found = printing_end && line == b"%AI9_PrivateDataBegin";
+            printing_end = line == b"%AI9_PrintingDataEnd";
+            found
+        })
+    })
 }
 
 /// The PNG thumbnail an EPS file written by [`export`] carries, if any.

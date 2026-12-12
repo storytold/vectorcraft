@@ -239,11 +239,7 @@ fn options_or_write(
             // A format that holds the whole document (a template) has no Use Artboards: the
             // export is not given the option, which its warnings would name as not used.
             if !selection && (plugin.is_some() || f.options.iter().any(|o| o.name == "useArtboards")) {
-                // Ordinary EPS already exports the whole document when no artboards are named.
-                // Leave that default implicit so its options can offer an editing copy.
-                if use_artboards || f.id != "eps" || plugin.is_some() {
-                    params["useArtboards"] = json!(use_artboards);
-                }
+                params["useArtboards"] = json!(use_artboards);
                 if use_artboards {
                     params["range"] = json!(range);
                 }

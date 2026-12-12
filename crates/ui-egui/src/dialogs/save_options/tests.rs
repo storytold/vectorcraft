@@ -403,6 +403,22 @@ fn bounding_box(eps: &[u8]) -> String {
 }
 
 #[test]
+fn eps_save_as_refuses_an_editing_copy_of_a_scoped_document() {
+    for (several, use_artboards) in [(false, true), (true, false)] {
+        let (mut app, written, _) = desktop("art.eps");
+        if several {
+            app.run("artboard.new", json!({"name": "Second"})).unwrap();
+        }
+        save_as(&mut app, "file.saveAs");
+        set(&mut app, "useArtboards", json!(use_artboards));
+        set(&mut app, "editableEps", json!(true));
+        assert!(!ok(&mut app));
+        assert_eq!(open_dialogs(&mut app), 1);
+        assert!(written.borrow().is_empty());
+    }
+}
+
+#[test]
 fn eps_save_as_can_include_an_editing_copy_with_use_artboards_off() {
     let (mut app, written, _) = desktop("art.eps");
     save_as(&mut app, "file.saveAs");

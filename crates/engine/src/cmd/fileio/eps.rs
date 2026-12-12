@@ -197,6 +197,20 @@ pub fn check_scoped_export(p: &Value, command: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse editing copies of cropped exports before scheduling any file work.
+pub fn check_editable_scope(doc: &Document, p: &Value) -> Result<()> {
+    let set = params(p)?;
+    if editable_requested(p, C)?
+        && (doc.artboards.len() != 1
+            || set.use_artboards == Some(true)
+            || (set.use_artboards != Some(false) && set.boards.resolve(doc.artboards.len()).map_err(|e| bad(C, e))?.is_some())
+            || switch_or(p, "selectedOnly", false, C)?)
+    {
+        return Err(bad(C, EDITABLE_SCOPE));
+    }
+    Ok(())
+}
+
 /// `p` checked (dialogs keep themselves open on an error) and with a saved flattener preset of
 /// `saved` it names written out, as the encoder needs it.
 pub fn resolve(p: &Value, saved: &[super::super::FlattenerPreset]) -> std::result::Result<Value, String> {
@@ -339,14 +353,7 @@ pub(super) fn encode_save(doc: &Document, p: &Value) -> Result<Encoded> {
 
 fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     let set = parse(p)?;
-    if set.editable
-        && (doc.artboards.len() != 1
-            || set.use_artboards.is_some()
-            || set.boards.resolve(doc.artboards.len()).map_err(|e| bad(C, e))?.is_some()
-            || switch_or(p, "selectedOnly", false, C)?)
-    {
-        return Err(bad(C, EDITABLE_SCOPE));
-    }
+    check_editable_scope(doc, p)?;
     if saving && bool_or(p, "selectedOnly", false) {
         return Err(bad(C, "EPS Save writes all artwork: use document.export for selected-only EPS"));
     }
@@ -455,7 +462,10 @@ mod tests {
         session.execute("file.new", &json!({"width": 180, "height": 120})).unwrap();
         session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 60})).unwrap();
         session.execute("file.saveAs", &json!({"path": path, "options": {"editableEps": true, "previewFormat": "none"}})).unwrap();
-        assert!(vectorcraft_eps::has_editable_eps_data(&std::fs::read(&path).unwrap()));
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(vectorcraft_eps::has_editable_eps_data(&bytes));
+        let crlf = String::from_utf8(bytes).unwrap().replace('\n', "\r\n");
+        std::fs::write(&path, crlf).unwrap();
 
         let mut session = Session::new();
         let opened = session.execute("document.open", &json!({"path": path})).unwrap();
@@ -471,14 +481,16 @@ mod tests {
         session.execute("file.new", &json!({"width": 180, "height": 120})).unwrap();
         session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 60})).unwrap();
         let whole = json!({"format": "eps", "editableEps": true, "previewFormat": "none", "thumbnails": false});
-        let output = session.execute("document.export", &whole).unwrap();
+        let mut explicit_whole = whole.clone();
+        explicit_whole["useArtboards"] = json!(false);
+        explicit_whole["artboard"] = json!(0);
+        let output = session.execute("document.export", &explicit_whole).unwrap();
         let bytes = vectorcraft_format::base64_decode(output["dataBase64"].as_str().unwrap()).unwrap();
         let (drawing, _) = vectorcraft_eps::sections(&bytes).unwrap();
         assert!(drawing.windows(b"%AI9_PrivateDataBegin".len()).any(|part| part == b"%AI9_PrivateDataBegin"));
 
         for (command, option, value) in [
             ("document.export", "selectedOnly", json!(true)),
-            ("document.export", "useArtboards", json!(false)),
             ("document.export", "useArtboards", json!(true)),
             ("document.export", "artboard", json!(0)),
             ("document.serialize", "range", json!("all")),
@@ -489,6 +501,13 @@ mod tests {
             let error = session.execute(command, &params).unwrap_err();
             assert!(error.to_string().contains(EDITABLE_SCOPE), "{command} with {option}: {error}");
         }
+        let mut malformed = whole.clone();
+        malformed["editableEps"] = json!("yes");
+        assert!(session.execute("document.export", &malformed).is_err());
+        let mut ordinary = whole.clone();
+        ordinary["editableEps"] = json!(false);
+        ordinary["useArtboards"] = json!(true);
+        assert!(session.execute("document.export", &ordinary).is_ok());
         let screens = json!({"formats": [{"format": "eps", "editableEps": true}]});
         let error = session.execute("document.exportForScreens", &screens).unwrap_err();
         assert!(error.to_string().contains(EDITABLE_SCOPE), "{error}");

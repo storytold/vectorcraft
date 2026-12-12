@@ -655,14 +655,10 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
             // save would otherwise turn Use Artboards on, or narrow All to itself.
             options.remove("artboard");
             options.remove("artboards");
-            if f.id == "eps" && flag(fields, "editableEps") == Some(true) {
-                if on || n != 1 {
-                    return Err(tl!("Editable EPS requires the whole document with one artboard").into());
-                }
-                options.remove(switch);
-            } else {
-                options.insert(switch.into(), json!(on));
+            if f.id == "eps" && flag(fields, "editableEps") == Some(true) && (on || n != 1) {
+                return Err(tl!("Editable EPS requires the whole document with one artboard").into());
             }
+            options.insert(switch.into(), json!(on));
         }
         if !on || all_artboards(fields) {
             options.remove("range");

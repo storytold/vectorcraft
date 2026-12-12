@@ -30,6 +30,50 @@ fn as_json(d: &DialogFields) -> serde_json::Value {
 }
 
 #[test]
+fn editable_eps_whole_document_can_export_in_background() {
+    let (mut app, _) = app(1);
+    let files = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let written = files.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |_: &str, bytes: &[u8]| {
+        written.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    }));
+    app.session.execute("prefs.set", &json!({"values": {"backgroundExport": true}})).unwrap();
+    app.run("file.exportAs", json!({"format": "eps"})).unwrap();
+    frame(&mut app);
+    confirm(&mut app);
+    set(&mut app, "editableEps", json!(true));
+    try_confirm(&mut app).unwrap();
+    assert!(kind(&app).is_none());
+    crate::background::wait_all(&mut app);
+    let files = files.lock().unwrap();
+    let [bytes] = files.as_slice() else { panic!("expected one editable EPS") };
+    assert!(vectorcraft_eps::has_editable_eps_data(bytes));
+}
+
+#[test]
+fn editable_eps_scope_refusal_keeps_export_options_open() {
+    for background in [false, true] {
+        for (boards, scoped) in [(2, false), (1, true)] {
+            let (mut app, written) = app(boards);
+            app.services.write_shared = Some(std::sync::Arc::new(|_, _| Err("unexpected export".into())));
+            app.session.execute("prefs.set", &json!({"values": {"backgroundExport": background}})).unwrap();
+            app.run("file.exportAs", json!({"format": "eps"})).unwrap();
+            frame(&mut app);
+            set(&mut app, "useArtboards", json!(scoped));
+            confirm(&mut app);
+            set(&mut app, "editableEps", json!(true));
+            let error = try_confirm(&mut app).unwrap_err();
+            assert!(error.contains("whole document"), "{error}");
+            assert_eq!(kind(&app).as_deref(), Some("epsOptions"));
+            assert_eq!(fields(&app).bool("editableEps"), Some(true));
+            assert!(written.borrow().is_empty());
+            assert!(app.background.jobs.is_empty());
+        }
+    }
+}
+
+#[test]
 fn export_as_eps_shows_eps_options_then_writes_and_remembers_them() {
     let (mut app, written) = app(2);
     app.run("file.exportAs", json!({"format": "eps"})).unwrap();
