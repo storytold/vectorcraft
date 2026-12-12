@@ -527,7 +527,17 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf"),
                 Err(e) => Err(err(e)),
             };
+            let fallback_to_pages = format.id == "pdf" && editing.is_some();
             let mut read = restore_or_import(editing, || {
+                // If native restoration failed, its companion editing copy describes the
+                // same saved artwork. Use the PDF page content for this fallback.
+                let fallback;
+                let (opts, recovery_opts) = if fallback_to_pages {
+                    fallback = LoadOptions { editing_data: false, ..opts.clone() };
+                    (&fallback, &fallback)
+                } else {
+                    (opts, recovery_opts)
+                };
                 // The widths the PDF part gives the characters of its fonts, which tell installed
                 // copies of a font apart: read once, when the editing copy is.
                 let page_widths = std::cell::OnceCell::new();
