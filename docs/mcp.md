@@ -14167,7 +14167,8 @@ documents every field:
   resolution, defaultPageSize, pageSizes: [{name, label, width, height, edges}]}` lists what a PPD offers, and
   `print.preview` answers `ppd` with the size it used and each sheet's `imageable` area on the page. The PPD syntax is
   described at https://www.cups.org/doc/spec-ppd.html. The web build reads no files by path, so its Print dialog has
-  no PPD row. With a PPD, the Print dialog asks a print queue for the driver's paper of the PPD page size, either way
+  no PPD row and clears saved desktop PPD paths while keeping the other print settings. With a PPD, the Print
+  dialog asks a print queue for the driver's paper of the PPD page size, either way
   up and to within half a point, and asks for no paper when the driver lists none.
 
 Halftone screens and a fixed flatness are not written to the PDF (the output device's apply): the warnings say so,

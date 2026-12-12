@@ -234,22 +234,23 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         m.arm_color = st.doc.layer_color(id);
     }
     if tiling_gate {
-        // External PPD contents can change without a document revision. A missing stamp or a
-        // failed read must be retried so restoring the file can restore its pages.
+        // External PPD contents can change without a document revision. Keep failures cached,
+        // retrying once a second, while any changed file stamp refreshes immediately.
         let ppd = st.doc.print_setup.as_ref().and_then(|s| s["ppd"]["path"].as_str()).map(str::trim).filter(|p| !p.is_empty());
-        let stamp = ppd.and_then(crate::print::ppd_stamp);
-        if ppd.is_some() && stamp.is_none() {
+        let stamp = app.canvas.print_ppd_watch.stamp(ppd.unwrap_or_default());
+        let now = crate::print::PpdInstant::now();
+        if crate::print::ppd_retry_due(app.canvas.print_tiling_failed, now) {
             app.canvas.print_tiling = None;
         }
-        let mut failed = false;
         let pages = cached(&mut app.canvas.print_tiling, (key, stamp), || {
-            vectorcraft_engine::cmd::printtiling::pages(&st.doc).unwrap_or_else(|_| {
-                failed = true;
-                Vec::new()
-            })
+            let result = vectorcraft_engine::cmd::printtiling::pages(&st.doc);
+            app.canvas.print_tiling_failed = (ppd.is_some() && result.is_err()).then_some(now);
+            result.unwrap_or_default()
         });
-        if failed && ppd.is_some() {
-            app.canvas.print_tiling = None;
+        if ppd.is_some()
+            && let Some(ctx) = &app.ui_ctx
+        {
+            ctx.request_repaint_after(crate::print::PPD_RETRY);
         }
         m.tiles = tiles_of(&pages, view);
         for page in pages.iter() {

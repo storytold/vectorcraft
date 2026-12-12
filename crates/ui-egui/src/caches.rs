@@ -97,6 +97,9 @@ pub struct CanvasCache {
     pub slices: Option<SliceCache>,
     /// The print tiling's pages for the document revision and PPD file stamp (View → Show Print Tiling).
     pub print_tiling: Option<PrintTilingCache>,
+    /// When the cached tiling last failed, for bounded retries of an unchanged PPD.
+    pub print_tiling_failed: Option<crate::print::PpdInstant>,
+    pub(crate) print_ppd_watch: crate::print::PpdWatch,
     /// The gap lines View → Show Live Paint Gaps draws for (document uid, revision).
     pub live_paint_gaps: Option<LivePaintGapsCache>,
     /// Type → Find Font's list of the document's fonts and whether the document misses one, for a

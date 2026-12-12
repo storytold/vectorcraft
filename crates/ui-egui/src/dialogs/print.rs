@@ -140,6 +140,9 @@ struct Open {
     ppd: (String, Option<Result<Value, String>>),
     /// The external file state read into `ppd`; failed reads are retried.
     ppd_stamp: Option<crate::print::PpdStamp>,
+    ppd_watch: crate::print::PpdWatch,
+    /// Last failed read, retained until the stamp changes or the retry interval expires.
+    ppd_failed: Option<crate::print::PpdInstant>,
 }
 
 /// The document (uid, revision) and the settings a cached preview belongs to.
@@ -416,6 +419,11 @@ fn start(
     } else {
         vec![]
     };
+    if cfg!(target_arch = "wasm32") {
+        header.push(Param::custom("__ppd.unavailable", "", |ui, _, _| {
+            Text::new(tl!("PPD files are unavailable here. Saved paper settings are used instead.")).show(ui)
+        }));
+    }
     header.push(Param::custom("__discovery", "", |ui, fields, _| {
         let text = if fields.bool("__discovery") == Some(true) { tl!("Finding printers. PDF File and Done are available.") } else { "" };
         Text::new(text).show(ui)
@@ -430,7 +438,8 @@ fn start(
     }
     let media = fields.text("media").map(str::to_string).unwrap_or_default();
     let ppd_path = fields.text("ppd.path").unwrap_or_default().trim().to_string();
-    let ppd_stamp = crate::print::ppd_stamp(&ppd_path);
+    let mut ppd_watch = crate::print::PpdWatch::default();
+    let ppd_stamp = ppd_watch.stamp(&ppd_path);
     let ppd = ppd_of(app, &ppd_path);
     normalize_ppd(&mut fields, ppd.as_ref());
     let lists = Lists::of(app, &papers, &media, ppd.as_ref());
@@ -470,8 +479,10 @@ fn start(
         papers_pending,
         media,
         discovery,
+        ppd_failed: ppd.as_ref().is_some_and(Result::is_err).then(crate::print::PpdInstant::now),
         ppd: (ppd_path, ppd),
         ppd_stamp,
+        ppd_watch,
     });
     Ok(Value::Null)
 }
@@ -483,7 +494,9 @@ pub(super) fn fields_of(set: &PrintSettings) -> Result<DialogFields, String> {
         Value::Object(map) => {
             let mut flat = Map::new();
             flatten_into("", map, &mut flat);
-            Ok(form::fields_of(&KEYS, &flat))
+            let mut fields = form::fields_of(&KEYS, &flat);
+            local_ppd(&mut fields, !cfg!(target_arch = "wasm32"));
+            Ok(fields)
         }
         _ => Err("print settings are not an object".into()),
     }
@@ -604,9 +617,22 @@ fn refusal(taken: &[String], editing: &str, name: &str) -> Option<String> {
     (editing.is_empty() && taken.iter().any(|t| t.eq_ignore_ascii_case(name))).then(|| format!("a preset named `{name}` exists"))
 }
 
+/// A browser cannot read saved desktop paths. Keep the saved paper and all other options.
+fn local_ppd(fields: &mut DialogFields, files_available: bool) {
+    if !files_available {
+        fields.set("ppd.path", "");
+        fields.set("ppd.pageSize", "");
+    }
+}
+
 /// The print settings the fields stand for (`print.setup`'s `settings`).
 pub(super) fn settings(fields: &DialogFields) -> Value {
-    let mut p = form::json_of(&KEYS, fields);
+    let browser_fields = cfg!(target_arch = "wasm32").then(|| {
+        let mut fields = fields.clone();
+        local_ppd(&mut fields, false);
+        fields
+    });
+    let mut p = form::json_of(&KEYS, browser_fields.as_ref().unwrap_or(fields));
     for k in NOT_SETTINGS {
         p.remove(k);
     }
@@ -917,6 +943,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
 
 /// Resolve the Size and language level from the PPD for both live fields and held answers.
 fn normalize_ppd(fields: &mut DialogFields, ppd: Option<&Result<Value, String>>) {
+    local_ppd(fields, !cfg!(target_arch = "wasm32"));
     let Some(Ok(info)) = ppd else { return };
     let sizes = info["pageSizes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let size = fields.text("ppd.pageSize").unwrap_or_default();
@@ -934,18 +961,24 @@ fn normalize_ppd(fields: &mut DialogFields, ppd: Option<&Result<Value, String>>)
 /// Refresh external PPD metadata and normalize fields even when its path is unchanged.
 fn load_ppd(app: &mut VectorcraftApp, dialogs: &WindowDialogs, open: &mut Open, settings: &mut Value) -> bool {
     let path = settings["ppd"]["path"].as_str().unwrap_or_default().trim().to_string();
-    let stamp = crate::print::ppd_stamp(&path);
-    let refresh =
-        path != open.ppd.0 || (!path.is_empty() && (stamp.is_none() || stamp != open.ppd_stamp || open.ppd.1.as_ref().is_some_and(Result::is_err)));
+    let stamp = open.ppd_watch.stamp(&path);
+    let now = crate::print::PpdInstant::now();
+    let refresh = path != open.ppd.0 || stamp != open.ppd_stamp || crate::print::ppd_retry_due(open.ppd_failed, now);
     let mut changed = false;
     if refresh {
         let ppd = ppd_of(app, &path);
         changed = path != open.ppd.0 || ppd != open.ppd.1;
+        open.ppd_failed = ppd.as_ref().is_some_and(Result::is_err).then_some(now);
         open.ppd = (path, ppd);
         open.ppd_stamp = stamp;
         if changed {
             open.preview = None;
         }
+    }
+    if !open.ppd.0.is_empty()
+        && let Some(ctx) = &app.ui_ctx
+    {
+        ctx.request_repaint_after(crate::print::PPD_RETRY);
     }
     if let Some(s) = on(dialogs, |p| {
         normalize_ppd(p.fields_mut(), open.ppd.1.as_ref());
@@ -1800,6 +1833,67 @@ mod ppd_refresh_tests {
     use super::*;
 
     #[test]
+    fn ppd_unavailable_paths_leave_other_print_settings_usable() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        let set: PrintSettings = serde_json::from_value(json!({
+            "media": "custom", "width": 400, "height": 500, "copies": 3,
+            "ppd": {"path": "/unavailable/desktop.ppd", "pageSize": "Desktop"},
+            "graphics": {"postscript": "2", "dataFormat": "binary"}
+        }))
+        .unwrap();
+        let desktop = fields_of(&set).unwrap();
+        assert!(app.session.execute("print.preview", &json!({"settings": settings(&desktop)})).is_err());
+        let mut browser = desktop.clone();
+        local_ppd(&mut browser, false);
+        let saved = settings(&browser);
+        assert_eq!(saved["ppd"]["path"], "");
+        let mut expected = settings(&desktop);
+        expected["ppd"] = saved["ppd"].clone();
+        assert_eq!(saved, expected, "only unavailable PPD settings are cleared");
+        assert_eq!(saved["copies"], 3);
+        assert_eq!((saved["width"].as_f64(), saved["height"].as_f64()), (Some(400.0), Some(500.0)));
+        assert_eq!(saved["graphics"]["dataFormat"], "binary");
+        app.session.execute("print.preview", &json!({"settings": saved})).unwrap();
+        let out = std::env::temp_dir().join(format!("vc-browser-ppd-{}.pdf", std::process::id()));
+        app.session.execute("file.print", &json!({"settings": saved, "path": out})).unwrap();
+        assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF"));
+        std::fs::remove_file(out).unwrap();
+        local_ppd(&mut browser, false);
+        assert_eq!(settings(&browser), saved, "clearing an absent path is harmless");
+        let mut available = desktop.clone();
+        local_ppd(&mut available, true);
+        assert_eq!(settings(&available), settings(&desktop), "desktop settings keep their path");
+    }
+
+    #[test]
+    fn ppd_dialog_failures_retry_at_bounded_intervals() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let path = std::env::temp_dir().join(format!("vc-failed-dialog-ppd-{}.ppd", std::process::id()));
+        std::fs::write(&path, "invalid").unwrap();
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("print.setup", json!({"settings": {"ppd": {"path": path}}})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        super::super::tests_print::pump(&mut app);
+        let failed_at = app.print_dialog.open.as_ref().unwrap().ppd_failed.unwrap();
+        // Keep startup and scheduling time out of the cache-reuse assertion.
+        let held = failed_at + std::time::Duration::from_secs(86_400);
+        app.print_dialog.open.as_mut().unwrap().ppd_failed = Some(held);
+        super::super::tests_print::pump(&mut app);
+        assert_eq!(app.print_dialog.open.as_ref().unwrap().ppd_failed, Some(held));
+        let expired = failed_at - crate::print::PPD_RETRY;
+        app.print_dialog.open.as_mut().unwrap().ppd_failed = Some(expired);
+        super::super::tests_print::pump(&mut app);
+        assert_ne!(app.print_dialog.open.as_ref().unwrap().ppd_failed, Some(expired));
+        std::fs::write(&path, "*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[600 800]\"\n").unwrap();
+        super::super::tests_print::pump(&mut app);
+        let open = app.print_dialog.open.as_ref().unwrap();
+        assert!(open.ppd_failed.is_none());
+        assert!(open.preview.as_ref().unwrap().1.is_ok(), "restored files bypass the failure delay");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn ppd_preview_refreshes_changed_removed_and_restored_files() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
         let path = std::env::temp_dir().join(format!("vc-preview-ppd-{}.ppd", std::process::id()));
@@ -1815,12 +1909,26 @@ mod ppd_refresh_tests {
         let first = preview(&mut app);
         assert_eq!(first.as_ref().as_ref().unwrap()["sheets"][0]["width"], 600.0);
         assert!(Arc::ptr_eq(&first, &preview(&mut app)));
-        std::fs::write(&path, ppd(1000)).unwrap();
-        assert_eq!(preview(&mut app).as_ref().as_ref().unwrap()["sheets"][0]["width"], 1000.0);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, ppd(900)).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        app.print_dialog.open.as_mut().unwrap().ppd_watch = Default::default(); // Run the next content poll without waiting.
+        assert_eq!(preview(&mut app).as_ref().as_ref().unwrap()["sheets"][0]["width"], 900.0);
         std::fs::remove_file(&path).unwrap();
         assert!(preview(&mut app).is_err());
         std::fs::write(&path, "invalid").unwrap();
+        let failed = preview(&mut app);
+        assert!(failed.is_err());
+        let failed_at = app.print_dialog.open.as_ref().unwrap().ppd_failed.unwrap();
+        // Keep startup and scheduling time out of the cache-reuse assertion.
+        let held = failed_at + std::time::Duration::from_secs(86_400);
+        app.print_dialog.open.as_mut().unwrap().ppd_failed = Some(held);
+        assert!(Arc::ptr_eq(&failed, &preview(&mut app)));
+        assert_eq!(app.print_dialog.open.as_ref().unwrap().ppd_failed, Some(held));
+        let expired = failed_at - crate::print::PPD_RETRY;
+        app.print_dialog.open.as_mut().unwrap().ppd_failed = Some(expired);
         assert!(preview(&mut app).is_err());
+        assert_ne!(app.print_dialog.open.as_ref().unwrap().ppd_failed, Some(expired));
         std::fs::write(&path, ppd(1000)).unwrap();
         assert_eq!(preview(&mut app).as_ref().as_ref().unwrap()["sheets"][0]["width"], 1000.0);
         std::fs::remove_file(path).unwrap();

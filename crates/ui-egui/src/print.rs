@@ -19,16 +19,85 @@ use crate::{VectorcraftApp, io};
 
 pub use craft::print::ui::Printer;
 
-/// A PPD file's path, byte length and modification time, used to refresh preview caches.
-pub type PpdStamp = (String, u64, std::time::SystemTime);
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use std::time::Instant as PpdInstant;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web_time::Instant as PpdInstant;
 
-/// File metadata for a PPD cache. An unavailable stamp must not keep a failed read cached.
-pub(crate) fn ppd_stamp(path: &str) -> Option<PpdStamp> {
-    if path.is_empty() {
-        return None;
+/// The external file state used by both PPD preview caches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PpdStamp {
+    path: String,
+    len: u64,
+    modified: std::time::SystemTime,
+    // Unix change time also changes when a replacement preserves modification time.
+    #[cfg(unix)]
+    changed: (i64, i64),
+    digest: Option<u64>,
+}
+
+/// Retry failures and check content at most once a second when metadata is unchanged.
+pub(crate) const PPD_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub(crate) fn ppd_retry_due(failed: Option<PpdInstant>, now: PpdInstant) -> bool {
+    failed.is_some_and(|at| now.saturating_duration_since(at) >= PPD_RETRY)
+}
+
+/// Metadata changes refresh immediately; periodic bounded content checks cover preserved metadata.
+#[derive(Default)]
+pub(crate) struct PpdWatch {
+    stamp: Option<PpdStamp>,
+    checked: Option<PpdInstant>,
+}
+
+impl PpdWatch {
+    pub(crate) fn stamp(&mut self, path: &str) -> Option<PpdStamp> {
+        if path.is_empty() {
+            self.stamp = None;
+            self.checked = None;
+            return None;
+        }
+        let now = PpdInstant::now();
+        let metadata = vectorcraft_engine::file_access::check_read(path).ok().and_then(|_| std::fs::metadata(path).ok()).filter(|m| m.is_file());
+        let Some(metadata) = metadata else {
+            self.stamp = None;
+            self.checked = None;
+            return None;
+        };
+        let mut stamp = PpdStamp {
+            path: path.to_string(),
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            #[cfg(unix)]
+            changed: {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.ctime(), metadata.ctime_nsec())
+            },
+            digest: None,
+        };
+        if let Some(previous) = &self.stamp {
+            stamp.digest = previous.digest;
+            if stamp == *previous && !ppd_retry_due(self.checked, now) {
+                return Some(previous.clone());
+            }
+        }
+        stamp.digest = ppd_digest(path);
+        self.checked = Some(now);
+        self.stamp = Some(stamp.clone());
+        Some(stamp)
     }
-    let metadata = std::fs::metadata(path).ok()?;
-    Some((path.to_string(), metadata.len(), metadata.modified().ok()?))
+}
+
+/// Hash at most the parser's input limit plus one byte, including for oversized files.
+fn ppd_digest(path: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    use std::io::Read;
+    vectorcraft_engine::file_access::check_read(path).ok()?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take((vectorcraft_eps::MAX_PPD_BYTES + 1) as u64).read_to_end(&mut bytes).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 /// A print job: a print-ready PDF, every page in it.
@@ -683,4 +752,61 @@ fn show_failure(app: &mut VectorcraftApp, failure: String) {
     }
     io::show_with_notes(app, failure, notes);
     app.ui.script_print_failure_notes = tracked;
+}
+
+#[cfg(test)]
+mod ppd_watch_tests {
+    use super::*;
+
+    #[test]
+    fn ppd_retries_only_after_the_interval() {
+        let origin = PpdInstant::now();
+        assert!(!ppd_retry_due(None, origin));
+        assert!(!ppd_retry_due(Some(origin), origin));
+        assert!(!ppd_retry_due(Some(origin), origin + PPD_RETRY / 2));
+        assert!(ppd_retry_due(Some(origin), origin + PPD_RETRY));
+        assert!(!ppd_retry_due(Some(origin + PPD_RETRY), origin));
+    }
+
+    #[test]
+    fn ppd_watch_reuses_unchanged_files_and_checks_preserved_metadata() {
+        let path = std::env::temp_dir().join(format!("vc-watch-ppd-{}.ppd", std::process::id()));
+        let path = path.to_str().unwrap();
+        let mut watch = PpdWatch::default();
+        assert!(watch.stamp("").is_none());
+        assert!(watch.stamp(path).is_none());
+        std::fs::write(path, b"first").unwrap();
+        let denied = vectorcraft_engine::file_access::AutomationRoots::none();
+        vectorcraft_engine::file_access::confine(Some(&denied), || {
+            assert!(watch.stamp(path).is_none());
+            assert!(ppd_digest(path).is_none());
+        });
+        let first = watch.stamp(path).unwrap();
+        let checked = watch.checked.unwrap();
+        let held = checked + std::time::Duration::from_secs(86_400);
+        watch.checked = Some(held);
+        assert_eq!(watch.stamp(path), Some(first.clone()));
+        assert_eq!(watch.checked, Some(held), "no content read before the controlled deadline");
+        let expired = checked - PPD_RETRY;
+        watch.checked = Some(expired);
+        assert_eq!(watch.stamp(path), Some(first.clone()), "unchanged content keeps the cache key");
+        assert_ne!(watch.checked, Some(expired));
+        std::fs::write(path, b"other").unwrap();
+        watch.checked = Some(expired);
+        let changed = watch.stamp(path).unwrap();
+        assert_ne!(changed, first);
+        assert_ne!(changed.digest, first.digest, "content checks detect equal-length edits");
+        // Simulate a platform whose metadata remains unchanged after the edit.
+        watch.stamp.as_mut().unwrap().digest = first.digest;
+        watch.checked = Some(expired);
+        assert_eq!(watch.stamp(path), Some(changed));
+        std::fs::remove_file(path).unwrap();
+        assert!(watch.stamp(path).is_none());
+        assert!(ppd_digest(path).is_none());
+        assert!(watch.stamp(std::env::temp_dir().to_str().unwrap()).is_none());
+        assert!(ppd_digest(std::env::temp_dir().to_str().unwrap()).is_none());
+        std::fs::write(path, b"other").unwrap();
+        assert!(watch.stamp(path).is_some(), "restoration refreshes without waiting");
+        std::fs::remove_file(path).unwrap();
+    }
 }
