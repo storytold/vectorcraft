@@ -743,13 +743,7 @@ impl TextObject {
                             continue;
                         }
                         let Some(source) = sources.get(si).and_then(|s| s.get(ai)).copied() else { continue };
-                        let mut offset = 0;
-                        let source_ref = base.subpaths.iter().enumerate().find_map(|(bsi, sp)| {
-                            let r = (offset..offset + sp.anchors.len()).contains(&source).then_some((bsi, source - offset));
-                            offset += sp.anchors.len();
-                            r
-                        });
-                        let Some((bsi, bai)) = source_ref else { continue };
+                        let Some(&(bsi, bai)) = base_refs.get(source) else { continue };
                         let Some(anchor) = base.anchor_mut(bsi, bai) else { continue };
                         // A handle on a drawn corner cannot be represented by recutting that same
                         // corner. Bake only the edited corner into the base; keep every other

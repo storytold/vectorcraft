@@ -253,6 +253,15 @@ impl Tool for PenTool {
     fn id(&self) -> &'static str {
         "pen"
     }
+    fn interaction_abandoned(&mut self) {
+        if let Some(t) = &mut self.convert {
+            t.interaction_abandoned();
+        }
+        self.convert = None;
+    }
+    fn interaction_anchor_paths(&self) -> Vec<NodeId> {
+        self.convert.as_ref().map_or_else(Vec::new, Tool::interaction_anchor_paths)
+    }
     fn busy(&self) -> bool {
         self.drag.is_some() || self.handle.is_some() || self.convert.is_some()
     }

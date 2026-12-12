@@ -1011,6 +1011,41 @@ fn independent_rounded_handle_edits_keep_both_drawn_endpoints() {
 }
 
 #[test]
+fn independent_rounded_arc_handle_preserves_the_adjacent_curved_side_handle() {
+    let mut base = craft_geom::shapes::rectangle(Rect::new(40.0, 40.0, 200.0, 140.0));
+    base.subpaths[0].anchors[1].h_out = Point::new(230.0, 65.0);
+    base.subpaths[0].anchors[2].h_in = Point::new(170.0, 115.0);
+    let shape = crate::LiveShape::Path { base, radii: vec![0.0, 20.0, 20.0, 0.0], kinds: vec![Default::default(); 4], radii_relative: false };
+    let mut t = TextObject::point(Point::ZERO, "Text", CharStyle::default());
+    t.kind = TextKind::Area { frame: shape.to_path() };
+    t.frame_corners = Some(Box::new(shape));
+
+    let before = t.area_frame().unwrap();
+    let live = crate::LiveCorners::new(&before, t.frame_corners.as_deref()).unwrap();
+    let corner_one: Vec<_> = live.sources()[0].iter().enumerate().filter_map(|(ai, source)| (*source == 1).then_some(ai)).collect();
+    assert_eq!(corner_one.len(), 2);
+    let edited_arc_endpoint = corner_one[0];
+    let adjacent_side_endpoint = corner_one[1];
+    let target = before.subpaths[0].anchors[edited_arc_endpoint].h_out + craft_geom::Vec2::new(3.0, 7.0);
+    let adjacent_side_handle = before.subpaths[0].anchors[adjacent_side_endpoint].h_out;
+
+    assert!(t.set_area_handle((0, edited_arc_endpoint), true, target, None, true, false));
+
+    let after = t.area_frame().unwrap();
+    let adjacent = after
+        .anchors()
+        .find(|(_, _, anchor)| anchor.p.distance(before.subpaths[0].anchors[adjacent_side_endpoint].p) < 1e-6)
+        .expect("the unedited side endpoint remains in the frame")
+        .2;
+    assert!(adjacent.h_out.distance(adjacent_side_handle) < 1e-6, "the corner-2-trimmed side handle is not trimmed twice");
+    let after_live = crate::LiveCorners::new(&after, t.frame_corners.as_deref()).unwrap();
+    assert!(
+        (0..after_live.base.anchor_count()).any(|i| after_live.radius(i) == 20.0),
+        "the neighboring rounded corner stays live after corner one is materialized"
+    );
+}
+
+#[test]
 fn inconsistent_area_corner_mapping_rejects_edits_atomically() {
     for count in [0, 3, 5] {
         let mut base = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0));
