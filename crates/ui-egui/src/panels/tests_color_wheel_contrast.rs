@@ -195,6 +195,29 @@ fn a_pinned_cmyk_in_percent_reads_as_the_paint_commands_read_it() {
     assert_eq!(saved.color_wheel, app.ui.color_wheel, "the saved pin reads back as it was");
 }
 
+/// Saved tagged components retain their stored scale; command inputs still use percentages.
+#[test]
+fn saved_pins_preserve_components_outside_the_unit_range() {
+    let mut app = app("#000000");
+    for c in [50, 150, -50] {
+        app.run("ui.colorWheel", json!({"contrastBackground": {"model": "cmyk", "c": c, "m": 0, "y": 0, "k": 0}})).unwrap();
+        let before = app.ui.color_wheel.clone();
+        let saved: crate::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+        assert_eq!(saved.color_wheel, before, "saved components keep their scale: {c}");
+    }
+    // Older command-shaped pins still load, and malformed tagged pins do not lose other settings.
+    for (pin, expected) in [
+        (json!({"c": 150, "m": 0, "y": 0, "k": 0}), Some(vectorcraft_color::Color::cmyk(1.5, 0.0, 0.0, 0.0))),
+        (json!({"model": "cmyk", "c": 1e300, "m": 0, "y": 0, "k": 0}), None),
+        (json!({"model": "cmyk", "c": "bad", "m": 0, "y": 0, "k": 0}), None),
+        (Value::Null, None),
+    ] {
+        let ui: crate::UiState = serde_json::from_value(json!({"color_wheel": {"contrast": true, "contrastBackground": pin}})).unwrap();
+        assert!(ui.color_wheel.contrast, "other settings survive: {pin}");
+        assert_eq!(ui.color_wheel.contrast_background, expected, "{pin}");
+    }
+}
+
 #[test]
 fn nothing_selected_and_nothing_pinned_shows_no_ratio() {
     let mut app = app("#000000");

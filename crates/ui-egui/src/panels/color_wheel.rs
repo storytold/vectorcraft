@@ -333,15 +333,18 @@ fn deserialize_category<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Catego
     Ok(v.as_str().and_then(Category::parse).unwrap_or_default())
 }
 
-/// A pinned background as saved (`{model, …}`) or as `ui.colorWheel` takes it (any color the
-/// paint commands take, read as they read it, so `{model: "cmyk", c: 100, …}` is in percent);
+/// A pinned background as `ui.colorWheel` takes it (any color the paint commands take, read as
+/// they read it, so `{model: "cmyk", c: 100, …}` is in percent);
 /// anything else, a color with a component too large to store included, reads as no pin.
 fn background_value(v: &Value) -> Option<Color> {
     vectorcraft_engine::cmd::color_value(v)
 }
 
 fn deserialize_background<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Color>, D::Error> {
-    Ok(background_value(&<Value as Deserialize>::deserialize(d)?))
+    let v = <Value as Deserialize>::deserialize(d)?;
+    // Tagged colors are saved components, already scaled by the command reader. Older untagged
+    // pins use the command format; malformed tagged colors must not fall back to that format.
+    Ok(if v.get("model").is_some() { serde_json::from_value(v).ok().filter(vectorcraft_engine::cmd::color_is_finite) } else { background_value(&v) })
 }
 
 /// Serde reader for the saved settings ([`crate::UiState::color_wheel`]): a value that is not an

@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Contrast",
             [],
             None,
-            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance; recolored by the live color adjustments of its fill or stroke row, the object, and its groups and layer, as the canvas draws it; with nothing selected, new art's paint, drawn as a new path would draw it: its appearance, opacity and blend mode, in the group or layer it would go into), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs a selection), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a colorized image's color as strongly as its pixels are dark (averaged over the 1 pt square the background is read in; an error for one picked in a symbol instance), a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included, and not with the paper, which the canvas puts under the art afterwards (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB: normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits, so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or the measured row is translucent or blends over rows below it, since a given background stands for the art below each such level), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
+            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance; recolored by the live color adjustments of its fill or stroke row, the object, and its groups and layer, as the canvas draws it; with nothing selected, new art's paint, drawn as a new path would draw it: its appearance, opacity and blend mode, in the group or layer it would go into), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs a selection), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a colorized image's color as strongly as its pixels are dark (averaged over the 1 pt square the background is read in; an error for one picked in a symbol instance), a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included, and not with the paper, which the canvas puts under the art afterwards (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB: normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits, so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or a blend mode mixes with transparent art, or the measured row is translucent or blends over rows below it, since a given background includes the paper and stands for the art below each such level), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
             always,
             contrast
         ),
@@ -1099,14 +1099,13 @@ pub struct Backdrop {
 }
 
 /// One level of a [`Backdrop`]: its blend mode and opacity, the art below it (a display sRGB color
-/// and its alpha), whether it blends without isolating or isolates its blending, and the alpha of
-/// the art below it inside the level around it, while a blending level lies further out.
+/// and its alpha), whether it isolates its blending, and the alpha of the art below it inside
+/// the level around it.
 #[derive(Clone, Debug, PartialEq)]
 struct Pass {
     blend: BlendMode,
     opacity: f32,
     backdrop: ([f32; 3], f32),
-    blends: bool,
     isolate: bool,
     inner: f32,
 }
@@ -1117,9 +1116,10 @@ type Through = ([f32; 3], f32, f32);
 
 impl Pass {
     /// What the level draws for color and alpha `x`, drawn over the art below it: a level that
-    /// blends takes that art back out by `alone`, the alpha of what it holds drawn alone.
+    /// does not isolate takes that art back out by `alone`, the alpha of what it holds drawn alone,
+    /// even in Normal mode, so the next composition includes the backdrop only once.
     fn source(&self, x: ([f32; 3], f32), alone: f32) -> ([f32; 3], f32) {
-        if !self.blends {
+        if self.isolate {
             return x;
         }
         if alone <= 0.0 {
@@ -1365,7 +1365,7 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
     let (against, written) = match p.get("against").filter(|_| !below) {
         None => {
             // The art over the paper, in working RGB, rounded to 8 bits: the background the answer
-            // writes is the one the ratio uses, and giving it back answers the same ratio.
+            // writes is the one the ratio uses. A given background already includes the paper.
             let ((sample, alpha), one) = color_below(s, rich_black, None, &[], None).map_err(|e| bad(C, e))?;
             uniform &= one;
             art = Some((sample, alpha));
@@ -1401,13 +1401,12 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
     // background stands for that art. Inside an object, group or layer that isolates its blending,
     // the art below is only what that level holds (nothing, for a given background).
     let sampled = below && opacity.is_none();
-    // A level with a blend mode that does not isolate draws what is inside it over the art below it,
+    // A level that does not isolate draws what is inside it over the art below it,
     // then takes that art back out by the alpha of what it holds drawn alone, and blends the rest:
     // `alone` is the alpha of what the next level out holds drawn alone. Each level's opacity
     // applies to what it holds, and the art beside it in the level around it adds to the alpha once.
     // The alphas, the art below each level and `alone` do not depend on the color, so each level
     // is read once here and [`Backdrop::front`] draws any color through the levels.
-    let blends = |a: &Step| a.blend != BlendMode::Normal && !a.isolate;
     let mut passes = vec![];
     let mut alpha = 1.0f32;
     let mut alone = 1.0f32;
@@ -1433,10 +1432,10 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
             },
             _ => read(scope.map(|a| &a.within))?,
         };
-        // The alpha of the art below the level inside the level around it, while a blending level
-        // lies further out (none for a given background).
+        // The alpha of the art below the level inside the next level, so that extracting that
+        // level's source preserves its own lower artwork (none for a given background).
         let (inner, inner_one) = match above.first() {
-            Some(around) if sampled && above.iter().take_while(|a| !a.isolate).any(blends) => {
+            Some(around) if sampled && !around.isolate => {
                 let ((_, a), one) = read(Some(&around.within))?;
                 (a, one)
             }
@@ -1449,7 +1448,7 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
         if mixed && step.blend != BlendMode::Normal && step.opacity > 0.0 {
             return Err(bad(C, "the art behind the selection is not one color where it is read, and the color blends with it: give `against`"));
         }
-        let pass = Pass { blend: step.blend, opacity: step.opacity, backdrop, blends: blends(step), isolate: step.isolate, inner };
+        let pass = Pass { blend: step.blend, opacity: step.opacity, backdrop, isolate: step.isolate, inner };
         (_, alpha, alone) = pass.draw(([0.0; 3], alpha, alone));
         passes.push(pass);
     }
@@ -1964,6 +1963,9 @@ fn color_below(
     };
     let lost = || "the picked object is not found".to_string();
     match (hide, picked) {
+        // Placed symbol roots are drawn regardless of visibility. Picking the root picks all
+        // this instance draws, so hide the instance, as for an enclosing art root below.
+        (None, Some((sp, _))) if sp.path.is_empty() => hidden.extend([sp.instance]),
         (None, Some((sp, _))) => art_mut(copy.as_mut(), symbol, &sp.path).ok_or_else(lost)?.visible = false,
         (None, None) => hidden.extend(ids),
         (Some(Part::Doc(id)), _) => hidden.extend([*id]),

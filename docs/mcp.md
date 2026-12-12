@@ -1482,8 +1482,9 @@ square at the center, as each level reads it) is not one color, since the mode m
 that art in its own way. `against` in the
 answer is the background as a working RGB `#rrggbb`, the form `against` takes; the sampled background is rounded to 8
 bits, so giving it back answers the same ratio, except when `opacity` is omitted and a group or layer around the
-object is translucent, has a blend mode or isolates its blending, or the measured row is translucent or blends over
-rows below it: there `"below"` reads the art below each such level, and a given background stands for that art.
+object is translucent, has a blend mode or isolates its blending, a blend mode mixes with transparent art, or the
+measured row is translucent or blends over rows below it: there `"below"` reads the art below each such level without
+the paper, and a given background includes the paper and stands for that art.
 Headless MCP answers it too. The answer also has `for` (the category `for` names: `normalText`, the default,
 `largeText` or `graphics`) and `fix: {aa, aaa}` (no `aaa` for graphics): for each level of that category, the closest
 color that meets it when drawn the same way, in the model of the measured color, as the Color Wheel stores a pick. The

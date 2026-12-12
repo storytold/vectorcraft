@@ -1249,6 +1249,8 @@ fn a_blend_mode_over_bare_paper_leaves_the_color_as_it_is() {
     let r = s.execute("color.contrast", &json!({})).unwrap();
     assert_eq!(r["against"], "#ffffff", "{r}");
     assert!((ratio(&r) - 1.0).abs() < 1e-3, "white on white, not black: {r}");
+    let given = s.execute("color.contrast", &json!({"against": r["against"]})).unwrap();
+    assert!(ratio(&given) > ratio(&r), "a given background includes the paper the sampled blend leaves out: {given} against {r}");
     // Over 50 % black art, the mode blends with the art only as far as the art is drawn: white in
     // Difference mode over black is white, which the canvas shows over the paper as white.
     let mut s = session();
@@ -1266,6 +1268,64 @@ fn a_blend_mode_over_bare_paper_leaves_the_color_as_it_is() {
     assert!(drawn[0] > 0.99 && drawn[1] > 0.99 && drawn[2] > 0.99, "the canvas draws white: {drawn:?}");
     let want = vectorcraft_color::wcag::contrast_ratio(drawn, against);
     assert!((ratio(&r) - want).abs() < 0.02, "{r} against {want}");
+}
+
+/// Each row and enclosing object contributes the transparent backdrop once, in Normal mode
+/// as well as Difference mode. Compare the reading to the rendered artwork over paper.
+#[test]
+fn translucent_rows_count_the_backdrop_once() {
+    for background_opacity in [0, 40, 100] {
+        for blend in ["normal", "difference"] {
+            for object_opacity in [0, 50, 100] {
+                let mut s = session();
+                s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap();
+                s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+                s.execute("transparency.set", &json!({"opacity": background_opacity})).unwrap();
+                s.execute("object.lock", &json!({})).unwrap();
+                s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+                s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+                let st = s.active().unwrap();
+                let items = &st.doc.node(st.selection.objects[0]).unwrap().appearance.items;
+                let fill = items.iter().position(|i| i.is_fill()).unwrap();
+                s.execute("appearance.setItem", &json!({"index": fill, "opacity": 50, "blend": blend})).unwrap();
+                s.execute("transparency.set", &json!({"opacity": object_opacity})).unwrap();
+                let r = s.execute("color.contrast", &json!({})).unwrap();
+                let cms = vectorcraft_color::cms::active();
+                let against = cms.display_rgb(&vectorcraft_color::Color::from_hex(r["against"].as_str().unwrap()).unwrap());
+                let want = vectorcraft_color::wcag::contrast_ratio(composite_on_paper(&s), against);
+                assert!((ratio(&r) - want).abs() < 0.04, "background {background_opacity}, {blend}, object {object_opacity}: {r} against {want}");
+                assert_eq!(r["normalText"]["aa"], want >= 4.5, "{r} against {want}");
+            }
+        }
+    }
+}
+
+/// Translucent Normal groups preserve their own lower artwork when the outer backdrop is
+/// removed, including when the group's contents are isolated.
+#[test]
+fn translucent_normal_groups_keep_their_inner_backdrop() {
+    for isolate in [false, true] {
+        let mut s = session();
+        let id = |v: Value| NodeId(v["id"].as_u64().unwrap());
+        s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 40})).unwrap();
+        s.execute("object.lock", &json!({})).unwrap();
+        let lower = id(s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 120, "height": 120})).unwrap());
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 30})).unwrap();
+        let upper = id(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap());
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("transparency.set", &json!({"item": fill_index(&s), "opacity": 50})).unwrap();
+        s.execute("object.group", &json!({"ids": [lower.0, upper.0]})).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 50, "isolate": isolate})).unwrap();
+        s.active_mut().unwrap().selection.objects = vec![upper];
+        let r = s.execute("color.contrast", &json!({})).unwrap();
+        let cms = vectorcraft_color::cms::active();
+        let against = cms.display_rgb(&vectorcraft_color::Color::from_hex(r["against"].as_str().unwrap()).unwrap());
+        let want = vectorcraft_color::wcag::contrast_ratio(composite_on_paper(&s), against);
+        assert!((ratio(&r) - want).abs() < 0.04, "isolate {isolate}: {r} against {want}");
+    }
 }
 
 /// The color the canvas draws at (100, 100): the art over nothing, then the white paper under it.
@@ -1317,6 +1377,17 @@ fn a_colorized_image_is_measured_as_strongly_as_its_pixels_are_dark() {
     let want = vectorcraft_color::wcag::contrast_ratio([shown; 3], [1.0; 3]);
     assert!((ratio(&r) - want).abs() < 0.02, "{r} against {want}");
     // A given color is drawn fully opaque.
+    let given = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap();
+    assert!((ratio(&given) - 21.0).abs() < 1e-3, "{given}");
+    // A picked image inside a symbol cannot use document-space coverage. A supplied color can.
+    let inst = NodeId(s.execute("symbol.new", &json!({"name": "Gray", "ids": [id.0], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap());
+    let art = &s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Gray").unwrap().art;
+    assert!(matches!(art.kind, vectorcraft_doc::NodeKind::Image(_)), "the image is the symbol's root");
+    let st = s.active_mut().unwrap();
+    st.selection.objects = vec![inst];
+    st.selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![] });
+    let error = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("colorized image") && error.contains("give `color`"), "{error}");
     let given = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap();
     assert!((ratio(&given) - 21.0).abs() < 1e-3, "{given}");
 }
