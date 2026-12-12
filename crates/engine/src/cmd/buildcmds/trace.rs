@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use vectorcraft_color::Swatch;
-use vectorcraft_doc::ImageObject;
+use vectorcraft_color::cms::{Cms, CmykLut, lab};
+use vectorcraft_doc::cmyk::Inks;
+use vectorcraft_doc::{ImageBlob, ImageObject};
 
 use super::{
     Appearance, AppearanceItem, Arc, Beside, Color, Document, EngineError, LineCap, LineJoin, LiveShape, Node, NodeId, NodeKind, Paint, Point, Rect,
@@ -12,6 +14,13 @@ use super::{
 thread_local! {
     static BOX_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANDIDATE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CMYK_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CMYK_FITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHOWN_TABLE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHOWN_RGBA_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHOWN_SCRATCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHOWN_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TRACED_SEPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TRACES_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -114,6 +123,28 @@ impl TracePresetChanges {
 }
 
 impl Session {
+    /// Samples Ignore Color in the source image's pixel space, using the same colors Image Trace
+    /// traces: display sRGB through the chosen CMYK profile for readable CMYK inks, decoded RGB
+    /// otherwise. A trace group samples its source image. Transparent pixels and coordinates that
+    /// are not finite have no sample.
+    pub fn trace_ignore_sample(&self, id: NodeId, pixel: Point) -> Option<[u8; 3]> {
+        if !pixel.is_finite() {
+            return None;
+        }
+        let d = &self.active()?.doc;
+        let node = d.node(id)?;
+        let node = if is_trace_group(node) { node.children()?.first()? } else { node };
+        let NodeKind::Image(image) = &node.kind else { return None };
+        let blob = d.images.get(&image.key)?;
+        let object = (image.width, image.height);
+        if let Some(inks) = blob.sample_cmyk_object(pixel.x, pixel.y, object, 1) {
+            let source = CmykSource::new(d, node, blob, false);
+            return Some(source.sample_shown(inks));
+        }
+        let [r, g, b, a] = blob.sample_object(pixel.x, pixel.y, object, 1)?;
+        (a != 0).then_some([r, g, b])
+    }
+
     /// A number that grows each time the saved tracing presets change: saved, renamed or deleted
     /// by `imageTrace.presets.save` and `.delete`, or replaced with the preferences
     /// ([`Session::apply_prefs`]). A list read at one revision holds until the number changes.
@@ -468,9 +499,21 @@ fn trace_group_colors(c: &str, s: &Session, name: &str) -> Result<Vec<(Color, Pa
     Ok(group.swatches.iter().filter_map(|w| trace_swatch_paint(d, w)).collect())
 }
 
-/// Document Library in Color mode: look the library's colors (or its color group's) up into
-/// `params.swatches` → each one as traced (sRGB) with its unlinked paint. Errors name command `c`.
-fn trace_library(c: &str, s: &Session, params: &mut tr::TraceParams) -> Result<Vec<([u8; 3], Paint)>> {
+/// A Document Library color, its decoded matching key and the unlinked paint used for traced paths.
+struct LibraryColor {
+    /// The swatch's color, converted to a display key on the worker when CMYK inks are read.
+    color: Color,
+    /// The swatch's RGB key from [`Color::to_rgba8`], used when tracing decoded RGB.
+    decoded: [u8; 3],
+    /// The swatch's own solid paint, with its color model kept and its link removed.
+    paint: Paint,
+}
+
+/// Document Library in Color mode: prepare each color, its decoded RGB key and its unlinked
+/// paint. `params.swatches` holds decoded keys; the worker makes display keys with the same
+/// table it converts CMYK pixels with. No image decoding or display table is needed here.
+/// Errors name command `c`.
+fn trace_library(c: &str, s: &Session, params: &mut tr::TraceParams) -> Result<Vec<LibraryColor>> {
     if params.mode != tr::Mode::Color || params.palette != tr::Palette::DocumentLibrary {
         return Ok(vec![]);
     }
@@ -488,14 +531,14 @@ fn trace_library(c: &str, s: &Session, params: &mut tr::TraceParams) -> Result<V
     if colors.is_empty() {
         return Err(bad(c, format!("`{key}` has no colours")));
     }
-    let library: Vec<([u8; 3], Paint)> = colors
+    let library: Vec<LibraryColor> = colors
         .into_iter()
-        .map(|(c, paint)| {
-            let [r, g, b, _] = c.to_rgba8(1.0);
-            ([r, g, b], paint)
+        .map(|(color, paint)| {
+            let [r, g, b, _] = color.to_rgba8(1.0);
+            LibraryColor { color, decoded: [r, g, b], paint }
         })
         .collect();
-    params.swatches = library.iter().map(|l| l.0).collect();
+    params.swatches = library.iter().map(|l| l.decoded).collect();
     Ok(library)
 }
 
@@ -539,13 +582,37 @@ fn traced_shape(shape: tr::TracedShape, xf: craft_geom::Affine) -> LiveShape {
 }
 
 /// The gradient fill for a linear gradient the tracer found (in the image's pixels), placed in the
-/// document by `xf`.
-fn traced_gradient(g: &tr::TracedGradient, xf: craft_geom::Affine) -> Paint {
+/// document by `xf`, each stop's traced color stored as `color` stores it ([`traced_color`]).
+fn traced_gradient(g: &tr::TracedGradient, xf: craft_geom::Affine, color: &dyn Fn([u8; 3]) -> Color) -> Paint {
     use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
-    let stops = g.stops.iter().map(|&(at, c)| GradientStop::new(at as f32, Color::rgb8(c[0], c[1], c[2]))).collect();
+    let stops = g.stops.iter().map(|&(at, c)| GradientStop::new(at as f32, color(c))).collect();
     let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
     paint.geom = Some(GradientGeom { start: xf * g.start, end: xf * g.end, aspect: 1.0, focal: None });
     Paint::Gradient(Box::new(paint))
+}
+
+/// The color a trace fills with for traced display sRGB `rgb`. In a CMYK document (`to`),
+/// use the image's own inks when `inks` holds them, else separate sRGB directly into the
+/// document's CMYK. In an RGB document, `display` converts a CMYK image's shown colors into
+/// the document's RGB; other images retain their decoded RGB samples.
+fn traced_color(to: Option<&crate::cmd::paint::StoreIn>, display: Option<&Cms>, inks: &HashMap<[u8; 3], [u8; 4]>, rgb: [u8; 3]) -> Color {
+    if let (Some(_), Some(&[c, m, y, k])) = (to, inks.get(&rgb)) {
+        return Color::cmyk(f32::from(c) / 255.0, f32::from(m) / 255.0, f32::from(y) / 255.0, f32::from(k) / 255.0);
+    }
+    if let Some(to) = to {
+        #[cfg(test)]
+        TRACED_SEPARATIONS.with(|n| n.set(n.get() + 1));
+        let cms = to.cms();
+        let [c, m, y, k] = cms.srgb_to_cmyk(rgb.map(|v| f32::from(v) / 255.0), cms.settings().intent);
+        return Color::cmyk(c, m, y, k);
+    }
+    match display {
+        Some(cms) => {
+            let [r, g, b] = cms.srgb_to_rgb(rgb.map(|v| f32::from(v) / 255.0));
+            Color::rgb(r, g, b)
+        }
+        None => Color::rgb8(rgb[0], rgb[1], rgb[2]),
+    }
 }
 
 /// Auto Grouping: `nodes` (one per traced path, bottom-most first) with each path that has others
@@ -601,7 +668,8 @@ fn by_color_param(cmd: &str, p: &Value) -> Result<bool> {
 
 /// Expand by color: an expanded trace's `items` (bottom-most first) in a group for each paint, a
 /// stroked line counted by its stroke. A solid color's group is named by the swatch it links to (a
-/// tint with its percentage) or as `#rrggbb`, and gradient fills share one group, "Gradients". The
+/// tint with its percentage); an unlinked solid is grouped by its exact color components and
+/// named `#rrggbb`, so two groups can share a name. Gradient fills share one group, "Gradients". The
 /// groups stack in the order of the lowest item in each, and each keeps its items' order. When the
 /// paths meet, an item joins its paint's last group only if no item of a later group meets it
 /// (by the boxes of everything they paint, effects included, within one point); otherwise it
@@ -617,10 +685,16 @@ fn color_groups(cmd: &str, d: &mut Document, items: Vec<Arc<Node>>) -> Result<Ve
     // The seam fills come first, under every path: kept there, they move under nothing.
     let mut items = items;
     let seams: Vec<Arc<Node>> = if items.first().is_some_and(|n| is_seam_fills(n)) { items.drain(..1).collect() } else { vec![] };
-    // Grouped by the paint: unlinked (its #rrggbb), linked (the swatch and its exact tint), a
-    // gradient, or another paint (its label). The name is apart from it: a swatch may be named as
-    // a color's `#rrggbb` or as "Gradients".
-    type PaintKey = (u8, String, u32);
+    // Grouped by the paint: unlinked (its exact color components), linked (the swatch and its
+    // exact tint), a gradient, or another paint (its label). Unlinked solids are named #rrggbb,
+    // so two groups can share a name; a swatch may also be named as a color's #rrggbb or "Gradients".
+    #[derive(PartialEq, Eq, Hash)]
+    enum PaintKey {
+        Solid([u32; 5]),
+        Linked(String, u32),
+        Gradient,
+        Other(String),
+    }
     struct Run {
         name: String,
         members: Vec<Arc<Node>>,
@@ -677,11 +751,11 @@ fn color_groups(cmd: &str, d: &mut Document, items: Vec<Arc<Node>>) -> Result<Ve
             Paint::Solid { swatch: Some(n), tint, .. } => {
                 let percent = tint_percent(*tint);
                 let name = if *tint < 1.0 { format!("{n} {percent}%") } else { n.clone() };
-                ((1, n.clone(), tint.to_bits()), name)
+                (PaintKey::Linked(n.clone(), tint.to_bits()), name)
             }
-            Paint::Solid { color, .. } => ((0, color.to_hex(), 0), color.to_hex()),
-            Paint::Gradient(_) => ((2, String::new(), 0), "Gradients".to_string()),
-            other => ((3, other.label(), 0), other.label()),
+            Paint::Solid { color, .. } => (PaintKey::Solid(color.key()), color.to_hex()),
+            Paint::Gradient(_) => (PaintKey::Gradient, "Gradients".to_string()),
+            other => (PaintKey::Other(other.label()), other.label()),
         };
         // Joining an earlier group moves the item under every later group's items.
         let hidden_by_later = |at: usize| {
@@ -768,12 +842,334 @@ struct TraceInputs {
     image: Box<ImageObject>,
     /// The settings traced with, as JSON.
     params: Value,
-    /// Document Library: the library's colours, which the JSON leaves out
+    /// Document Library: decoded RGB keys, which the JSON leaves out
     /// ([`tr::TraceParams::swatches`]).
     swatches: Vec<[u8; 3]>,
+    /// Document Library colors, converted to display keys on the worker when CMYK inks are read.
+    colors: Vec<Color>,
     /// The encoded image the tracer decodes: the blob under the image's key, shared with the
     /// document. Two blobs are equal when they are the same allocation or hold the same bytes.
     bytes: Arc<Vec<u8>>,
+    /// A CMYK image: its inks and the color settings it shows through ([`CmykSource`]); `None`
+    /// for other images.
+    cmyk: Option<CmykSource>,
+}
+
+/// A CMYK image traced as it shows: its inks through the CMYK profile the canvas draws them
+/// through ([`CmykSource::shown_cms`], [`shown_raster`]), not the RGB its file decodes to without
+/// a profile. The worker converts library colors with the same display table as the pixels.
+#[derive(Clone)]
+struct CmykSource {
+    blob: ImageBlob,
+    /// The document's color settings ([`crate::cmd::colormgmt::doc_cms`]).
+    cms: Arc<Cms>,
+    /// Loaded-profile revision, so reloading a profile invalidates otherwise equal settings.
+    profiles_generation: u64,
+    /// The image object shows its inks through the CMYK profile its file embeds
+    /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
+    embedded: bool,
+    /// The document is CMYK, the trace is in Color mode and the inks show through the document's
+    /// CMYK profile: each traced color is filled with the image's own inks that show closest to it
+    /// ([`nearest_inks`]).
+    keep_inks: bool,
+}
+
+impl CmykSource {
+    /// An image's CMYK trace settings, shared by tracing and Ignore Color sampling.
+    fn new(d: &Document, node: &Node, blob: &ImageBlob, keep_inks: bool) -> Self {
+        Self {
+            blob: blob.clone(),
+            cms: crate::cmd::colormgmt::doc_cms(d),
+            profiles_generation: vectorcraft_color::cms::profiles_generation(),
+            embedded: node.extras().embedded_profile,
+            keep_inks,
+        }
+    }
+
+    /// Samples through a single cached display table per thread. The document context is cached
+    /// by settings and loaded-profile revision, which survive tab switches but change on reload.
+    /// Embedded profile bytes also form part of the key, since `shown_cms` creates a fresh context.
+    fn sample_shown(&self, inks: [u8; 4]) -> [u8; 3] {
+        let icc = self.embedded.then(|| self.blob.cmyk_icc_profile()).flatten();
+        SAMPLED_INKS.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            if let Some(cached) =
+                kept.as_ref().filter(|c| c.cms.settings() == self.cms.settings() && c.profiles_generation == self.profiles_generation && c.icc == icc)
+            {
+                return cached.shown.rgb8(inks);
+            }
+            let (cms, _) = self.shown_cms();
+            let shown = ShownInks::new(&cms);
+            let rgb = shown.rgb8(inks);
+            *kept = Some(SampledInks { cms: Arc::clone(&self.cms), profiles_generation: self.profiles_generation, icc, shown });
+            rgb
+        })
+    }
+
+    /// The color settings the canvas shows the image's inks through: with
+    /// [`CmykSource::embedded`], the document's settings with the CMYK profile the image embeds
+    /// when it has a usable one; otherwise the document's settings. The flag is `true` when the
+    /// embedded profile is used.
+    fn shown_cms(&self) -> (Arc<Cms>, bool) {
+        let own = self.embedded.then(|| self.blob.cmyk_icc_profile()).flatten().and_then(|icc| self.cms.with_cmyk_icc(&icc).ok());
+        match own {
+            Some(own) => (Arc::new(own), true),
+            None => (Arc::clone(&self.cms), false),
+        }
+    }
+}
+
+impl PartialEq for CmykSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.blob == other.blob
+            && self.cms.settings() == other.cms.settings()
+            && self.profiles_generation == other.profiles_generation
+            && self.embedded == other.embedded
+            && self.keep_inks == other.keep_inks
+    }
+}
+
+impl std::fmt::Debug for CmykSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CmykSource")
+            .field("blob", &self.blob)
+            .field("embedded", &self.embedded)
+            .field("keep_inks", &self.keep_inks)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The last Ignore Color sample's settings and table, bounded to one table on each thread.
+struct SampledInks {
+    cms: Arc<Cms>,
+    profiles_generation: u64,
+    icc: Option<Vec<u8>>,
+    shown: ShownInks,
+}
+
+thread_local! {
+    /// Reuse the expensive CMYK display table across sampler clicks with the same settings.
+    static SAMPLED_INKS: std::cell::RefCell<Option<SampledInks>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The display sRGB that ink amounts show as through color settings `cms`: the canvas's
+/// interpolated CMYK display table, with only the resulting RGB rounded to 8 bits.
+struct ShownInks(CmykLut);
+
+impl ShownInks {
+    fn new(cms: &Cms) -> Self {
+        #[cfg(test)]
+        SHOWN_TABLE_BUILDS.with(|n| n.set(n.get() + 1));
+        Self(CmykLut::build(|inks| {
+            let [x, y, z] = lab::lab_to_xyz(cms.cmyk_display_lab(inks));
+            [x, y, z, 0.0]
+        }))
+    }
+
+    /// Match CMYK colors through the raster's display table, preserving fractional inks;
+    /// other models use the shown color settings.
+    fn color_rgb8(&self, cms: &Cms, color: &Color) -> [u8; 3] {
+        match *color {
+            Color::Cmyk { c, m, y, k } => self.inks_rgb8([c, m, y, k].map(|v| v.clamp(0.0, 1.0))),
+            _ => cms.display_rgb(color).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8),
+        }
+    }
+
+    fn rgb8(&self, inks: [u8; 4]) -> [u8; 3] {
+        self.inks_rgb8(inks.map(|v| f32::from(v) / 255.0))
+    }
+
+    /// Convert ink amounts in 0..=1 through the display table, rounding only the RGB result.
+    fn inks_rgb8(&self, inks: [f32; 4]) -> [u8; 3] {
+        let [x, y, z, _] = self.0.apply(inks);
+        lab::xyz_to_srgb([x, y, z]).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+    }
+}
+
+/// Maximum distinct ink amounts retained for matching; more varied images use document color
+/// conversion instead. This bounds both the histogram and the matching grid independently of pixels.
+const MAX_MATCH_INKS: usize = 65_536;
+
+/// The shown raster and bounded matching counts, with whether the ink limit forced separation.
+struct ShownRaster {
+    raster: tr::Raster,
+    counts: HashMap<[u8; 4], u32>,
+    exceeded: bool,
+}
+
+/// The opaque raster CMYK inks `inks` show as through `shown`, fitted within `max_pixels`, and,
+/// with `count`, how many source pixels hold each ink amount, up to `cap` distinct amounts.
+/// Above it the counts are discarded and traced colors use document conversion. Runs of one
+/// ink amount convert once. Polls `steps` every 256 pixels and stops when it refuses more work.
+/// Reduction also allocates column ranges and one output row's color sums; images that fit skip them.
+fn shown_raster(
+    inks: &Inks,
+    shown: &ShownInks,
+    mut count: bool,
+    cap: usize,
+    max_pixels: u64,
+    steps: &dyn Fn(u64, u64) -> bool,
+) -> Result<ShownRaster> {
+    let (width, height) = tr::fit_size(inks.width, inks.height, max_pixels);
+    let mut exceeded = false;
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    #[cfg(test)]
+    SHOWN_RGBA_BYTES.with(|n| n.set(n.get().max(rgba.capacity())));
+    let mut counts: HashMap<[u8; 4], u32> = HashMap::new();
+    let mut last: Option<([u8; 4], [u8; 3])> = None;
+    let mut convert = |i: usize, p: [u8; 4]| -> Result<[u8; 3]> {
+        if i.is_multiple_of(256) && !steps(0, 0) {
+            return Err(EngineError::Cancelled);
+        }
+        #[cfg(test)]
+        SHOWN_PIXELS.with(|n| n.set(n.get() + 1));
+        let rgb = match last {
+            Some((k, v)) if k == p => v,
+            _ => {
+                let v = shown.rgb8(p);
+                last = Some((p, v));
+                v
+            }
+        };
+        if count {
+            if !counts.contains_key(&p) && counts.len() == cap {
+                counts = HashMap::new();
+                count = false;
+                exceeded = true;
+            } else {
+                *counts.entry(p).or_default() += 1;
+            }
+        }
+        Ok(rgb)
+    };
+    let pixels = inks.data.as_chunks::<4>().0;
+    if (width, height) == (inks.width, inks.height) {
+        for (i, &p) in pixels.iter().enumerate() {
+            let [r, g, b] = convert(i, p)?;
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    } else {
+        // The same whole-pixel spans as box_reduced: every source pixel belongs to one output pixel.
+        let boundary = |i: u32, n: u32, of: u32| (u64::from(i) * u64::from(of) / u64::from(n)) as usize;
+        let cols: Vec<_> = (0..width).map(|x| boundary(x, width, inks.width)..boundary(x + 1, width, inks.width)).collect();
+        let mut sums = vec![[0u64; 3]; width as usize];
+        #[cfg(test)]
+        SHOWN_SCRATCH_BYTES.with(|n| {
+            n.set(n.get().max(cols.capacity() * std::mem::size_of::<std::ops::Range<usize>>() + sums.capacity() * std::mem::size_of::<[u64; 3]>()));
+        });
+        let mut i = 0usize;
+        for ty in 0..height {
+            let rows = boundary(ty, height, inks.height)..boundary(ty + 1, height, inks.height);
+            sums.fill([0; 3]);
+            for _ in rows.clone() {
+                for (sum, col) in sums.iter_mut().zip(&cols) {
+                    for _ in col.clone() {
+                        let rgb = convert(i, pixels[i])?;
+                        i += 1;
+                        for (s, v) in sum.iter_mut().zip(rgb) {
+                            *s += u64::from(v);
+                        }
+                    }
+                }
+            }
+            for (sum, col) in sums.iter().zip(&cols) {
+                let n = (rows.len() * col.len()) as u64;
+                let rgb = sum.map(|v| ((v + n / 2) / n) as u8);
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+    }
+    let raster = tr::Raster::new(width, height, rgba).map_err(|e| EngineError::Other(e.to_string()))?;
+    Ok(ShownRaster { raster, counts, exceeded })
+}
+
+/// Every display color a trace fills or strokes with: its paths' and seam fills' colors and the
+/// stops of their gradients.
+fn traced_colors<'a>(res: &'a tr::TraceResult, seams: Option<&'a tr::SeamFills>) -> impl Iterator<Item = [u8; 3]> + 'a {
+    res.paths.iter().chain(seams.into_iter().flat_map(|f| &f.strokes)).flat_map(|tp| {
+        let stops = tp.gradient.iter().flat_map(|g| g.stops.iter().map(|&(_, c)| c));
+        std::iter::once(tp.color).chain(stops)
+    })
+}
+
+/// For each of `wanted` (traced display colors), the ink amounts among `counts` (an image's inks
+/// and how many pixels hold each) whose display color through `shown` is closest to it; at equal
+/// distance, the inks more pixels hold, then the lower ink amounts. The display colors are kept in
+/// a grid of 16 × 16 × 16 cells, searched outwards from the wanted color's cell until no closer
+/// one can remain.
+fn nearest_inks(
+    counts: HashMap<[u8; 4], u32>,
+    shown: &ShownInks,
+    wanted: impl IntoIterator<Item = [u8; 3]>,
+    steps: &dyn Fn(u64, u64) -> bool,
+) -> Result<HashMap<[u8; 3], [u8; 4]>> {
+    nearest_held(counts.into_iter().map(|(ink, n)| (shown.rgb8(ink), ink, n)), wanted, steps)
+}
+
+/// [`nearest_inks`] of `held`: each ink amount's display color, the ink amount and how many
+/// pixels hold it.
+fn nearest_held(
+    held: impl IntoIterator<Item = ([u8; 3], [u8; 4], u32)>,
+    wanted: impl IntoIterator<Item = [u8; 3]>,
+    steps: &dyn Fn(u64, u64) -> bool,
+) -> Result<HashMap<[u8; 3], [u8; 4]>> {
+    let mut work = 0u64;
+    let mut poll = || {
+        let check = work.is_multiple_of(256);
+        work += 1;
+        if check && !steps(0, 0) { Err(EngineError::Cancelled) } else { Ok(()) }
+    };
+    const CELLS: usize = 16;
+    /// An ink amount's display color, the ink amount and how many pixels hold it.
+    type Held = ([u8; 3], [u8; 4], u32);
+    let cell = |c: [u8; 3]| c.map(|v| usize::from(v) >> 4);
+    let mut grid: Vec<Vec<Held>> = vec![vec![]; CELLS * CELLS * CELLS];
+    for (rgb, ink, n) in held {
+        poll()?;
+        let [r, g, b] = cell(rgb);
+        grid[(r * CELLS + g) * CELLS + b].push((rgb, ink, n));
+    }
+    let mut out = HashMap::new();
+    for want in wanted {
+        poll()?;
+        if out.contains_key(&want) {
+            continue;
+        }
+        let at = cell(want);
+        let dist = |rgb: [u8; 3]| (0..3).map(|k| (i32::from(rgb[k]) - i32::from(want[k])).pow(2)).sum::<i32>();
+        // (distance, fewer pixels last, ink amounts): the smallest wins.
+        let mut best: Option<(i32, std::cmp::Reverse<u32>, [u8; 4])> = None;
+        for ring in 0..CELLS {
+            let span = |a: usize| a.saturating_sub(ring)..=(a + ring).min(CELLS - 1);
+            for r in span(at[0]) {
+                for g in span(at[1]) {
+                    for b in span(at[2]) {
+                        poll()?;
+                        if [r, g, b].iter().zip(at).all(|(&v, a)| v.abs_diff(a) < ring) {
+                            continue;
+                        }
+                        for &(rgb, ink, n) in &grid[(r * CELLS + g) * CELLS + b] {
+                            poll()?;
+                            let key = (dist(rgb), std::cmp::Reverse(n), ink);
+                            if best.is_none_or(|b| key < b) {
+                                best = Some(key);
+                            }
+                        }
+                    }
+                }
+            }
+            // A color in a cell `ring + 1` cells away is at least `16 * ring + 1` away on one channel,
+            // so it can only tie or beat a best that is not closer than that.
+            let past = 16 * i32::try_from(ring).unwrap_or(i32::MAX) + 1;
+            if best.is_some_and(|(d, ..)| d < past * past) {
+                break;
+            }
+        }
+        if let Some((_, _, ink)) = best {
+            out.insert(want, ink);
+        }
+    }
+    Ok(out)
 }
 
 /// What `imageTrace.make` and `imageTrace.makeAndExpand` take from the session before they trace.
@@ -784,7 +1180,7 @@ struct Prepared {
     /// The settings asked for, which the Image Trace object keeps.
     params_json: Value,
     preset_label: String,
-    library: Vec<([u8; 3], Paint)>,
+    library: Vec<LibraryColor>,
 }
 
 /// The object `imageTrace.make` would trace, without preparing settings or reading image bytes.
@@ -852,10 +1248,26 @@ fn prepare(s: &Session, c: &str, p: &Value) -> Result<Prepared> {
     }
     let blob = s.doc()?.doc.images.get(&image.key).ok_or_else(|| EngineError::Other(format!("image data `{}` is missing", image.key)))?;
     let bytes = Arc::clone(&blob.bytes);
+    let d = &s.doc()?.doc;
+    // The image object itself: the target, or the first child of the trace group it is.
+    let image_node = d.node(target).and_then(|n| if matches!(n.kind, NodeKind::Image(_)) { Some(n) } else { n.children()?.first().map(|c| &**c) });
+    let cmyk = image_node
+        .filter(|_| blob.is_cmyk())
+        .map(|node| CmykSource::new(d, node, blob, d.color_mode == vectorcraft_doc::ColorMode::Cmyk && params.mode == tr::Mode::Color));
     let library = trace_library(c, s, &mut params)?;
     let traced_with = serde_json::to_value(&params).map_err(|e| EngineError::Other(e.to_string()))?;
     let st = s.doc()?;
-    let inputs = TraceInputs { doc: st.uid, reverts: st.reverts, target, image, params: traced_with, swatches: params.swatches.clone(), bytes };
+    let inputs = TraceInputs {
+        doc: st.uid,
+        reverts: st.reverts,
+        target,
+        image,
+        params: traced_with,
+        swatches: params.swatches.clone(),
+        colors: library.iter().map(|l| l.color).collect(),
+        bytes,
+        cmyk,
+    };
     Ok(Prepared { inputs, trace: params, view, params_json, preset_label, library })
 }
 
@@ -865,7 +1277,21 @@ pub struct Traced {
     inputs: TraceInputs,
     raster: (u32, u32),
     res: tr::TraceResult,
+    /// The matching keys used by the trace, in Document Library order, for paint lookup.
+    swatches: Vec<[u8; 3]>,
     seams: Option<tr::SeamFills>,
+    /// A CMYK image traced in Color mode in a CMYK document: each traced color's own inks
+    /// ([`nearest_inks`]). Empty otherwise.
+    inks: HashMap<[u8; 3], [u8; 4]>,
+    /// The traced colors are display sRGB: a CMYK image traced as its inks show
+    /// ([`shown_raster`]). Otherwise they are the image's own RGB samples.
+    display: bool,
+    /// Source-ink matching exceeded `ink_cap`; warn only if an output paint needs conversion.
+    exceeded_ink_cap: bool,
+    /// The matching limit used for this trace, retained for the warning on a handed-in trace.
+    ink_cap: usize,
+    /// Warnings from decoding the source, returned by Make even for a handed-in trace.
+    warnings: Vec<String>,
 }
 
 impl Traced {
@@ -881,14 +1307,87 @@ impl Traced {
 /// Decode the image bytes of `inputs` and trace them with `params`, telling `steps` how far it has
 /// got ([`tr::trace_watched`]); [`EngineError::Cancelled`] once `steps` answers `false`.
 fn trace_now(inputs: &TraceInputs, params: &tr::TraceParams, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<Traced> {
+    trace_with_ink_cap(inputs, params, MAX_MATCH_INKS, steps)
+}
+
+/// Trace with at most `cap` distinct source inks retained for matching ([`trace_now`]).
+fn trace_with_ink_cap(inputs: &TraceInputs, params: &tr::TraceParams, cap: usize, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<Traced> {
+    trace_with_limits(inputs, params, cap, tr::MAX_SOURCE_PIXELS, tr::MAX_PIXELS, steps)
+}
+
+/// Trace with CMYK source and fitted pixel limits, as [`tr::Raster::decode_to_fit`] uses for RGB.
+fn trace_with_limits(
+    inputs: &TraceInputs,
+    params: &tr::TraceParams,
+    cap: usize,
+    max_source: u64,
+    max_pixels: u64,
+    steps: &(dyn Fn(u64, u64) -> bool + Sync),
+) -> Result<Traced> {
     #[cfg(test)]
     TRACES_ON_THIS_THREAD.with(|n| n.set(n.get() + 1));
-    // An image over the tracer's size is traced scaled down (the paths are scaled back).
-    let raster = tr::Raster::decode_to_fit(&inputs.bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+    // A CMYK image is traced as its inks show on the canvas ([`CmykSource::shown_cms`]), with the
+    // same source and fitted pixel limits as decoded RGB (the paths are scaled back). Inks shown
+    // through an embedded profile do not mean the same colors in the document's CMYK, so the
+    // traced colors are then converted ([`traced_color`]) rather than kept as the image's inks.
+    let mut params = std::borrow::Cow::Borrowed(params);
+    let shown = if let Some(c) = &inputs.cmyk {
+        if !steps(0, 0) {
+            return Err(EngineError::Cancelled);
+        }
+        if let Some((width, height)) = c.blob.header_size()
+            && u64::from(width) * u64::from(height) > max_source
+        {
+            let e = tr::TraceError::TooLarge { width, height, max: max_source >> 20 };
+            return Err(EngineError::Other(e.to_string()));
+        }
+        #[cfg(test)]
+        CMYK_DECODES.with(|n| n.set(n.get() + 1));
+        if let Some(inks) = c.blob.cmyk() {
+            let pixels = u64::from(inks.width) * u64::from(inks.height);
+            if pixels > max_source {
+                let e = tr::TraceError::TooLarge { width: inks.width, height: inks.height, max: max_source >> 20 };
+                return Err(EngineError::Other(e.to_string()));
+            }
+            // Refuse cancellation before building the display table or allocating/fitting RGBA.
+            if !steps(0, 0) {
+                return Err(EngineError::Cancelled);
+            }
+            let (cms, embedded) = c.shown_cms();
+            let shown = ShownInks::new(&cms);
+            params.to_mut().swatches = inputs.colors.iter().map(|color| shown.color_rgb8(&cms, color)).collect();
+            // Without gradients, every library-palette paint comes from a swatch, not source inks.
+            let count = c.keep_inks && !embedded && (params.palette != tr::Palette::DocumentLibrary || params.gradients);
+            let raster = shown_raster(&inks, &shown, count, cap, max_pixels, steps)?;
+            // Matching counts include every source pixel; conversion allocated only the fitted RGBA buffer.
+            drop(inks);
+            if pixels > max_pixels {
+                if !steps(0, 0) {
+                    return Err(EngineError::Cancelled);
+                }
+                #[cfg(test)]
+                CMYK_FITS.with(|n| n.set(n.get() + 1));
+            }
+            Some((raster, shown))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut warnings = Vec::new();
+    if inputs.cmyk.is_some() && shown.is_none() {
+        warnings.push("The CMYK image's inks could not be read; Image Trace used decoded RGB instead, so colors may differ from the canvas.".into());
+    }
+    let exceeded_ink_cap = shown.as_ref().is_some_and(|(raster, _)| raster.exceeded);
+    let (raster, counts, shown) = match shown {
+        Some((raster, shown)) => (raster.raster, raster.counts, Some(shown)),
+        None => (tr::Raster::decode_to_fit(&inputs.bytes).map_err(|e| EngineError::Other(e.to_string()))?, HashMap::new(), None),
+    };
     if !steps(0, 0) {
         return Err(EngineError::Cancelled);
     }
-    let res = tr::trace_watched(&raster, params, MAX_TRACE_ANCHORS, steps).map_err(|e| match e {
+    let res = tr::trace_watched(&raster, &params, MAX_TRACE_ANCHORS, steps).map_err(|e| match e {
         tr::TraceError::Cancelled => EngineError::Cancelled,
         e => EngineError::Other(e.to_string()),
     })?;
@@ -897,8 +1396,14 @@ fn trace_now(inputs: &TraceInputs, params: &tr::TraceParams, steps: &(dyn Fn(u64
     }
     let size = (raster.width, raster.height);
     let outlined = seam_unit(inputs.image.xf, raster_xf(&inputs.image, size)).is_none();
-    let seams = seams_within(&res, params, size, MAX_TRACE_ANCHORS, outlined, steps)?;
-    Ok(Traced { inputs: inputs.clone(), raster: size, res, seams })
+    let seams = seams_within(&res, &params, size, MAX_TRACE_ANCHORS, outlined, steps)?;
+    let inks = match &shown {
+        Some(shown) if !counts.is_empty() => nearest_inks(counts, shown, traced_colors(&res, seams.as_ref()), steps)?,
+        _ => HashMap::new(),
+    };
+    let display = shown.is_some();
+    let swatches = params.swatches.clone();
+    Ok(Traced { inputs: inputs.clone(), raster: size, res, swatches, seams, inks, display, exceeded_ink_cap, ink_cap: cap, warnings })
 }
 
 /// Pixel space of a `size` raster decoded from `img` → the image object's pixel space → document.
@@ -1093,6 +1598,7 @@ impl TraceRun {
     }
 }
 
+/// Apply a trace, looking up library paints with the very keys the worker matched against.
 pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Value> {
     let c = if expand { "imageTrace.makeAndExpand" } else { "imageTrace.make" };
     let Prepared { inputs, trace, view, params_json, preset_label, library } = prepare(s, c, p)?;
@@ -1107,12 +1613,13 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     // A trace handed in for these very inputs ([`TraceRun`]), else one made now. A script's trace
     // stops when the script is asked to stop.
     let stop = s.script_in_run.then(|| s.script_interrupt());
-    let Traced { raster, res, seams: seam_fills, .. } = match s.trace_hand_off.take() {
-        Some(traced) if traced.inputs == inputs => traced,
-        _ => trace_now(&inputs, &trace, &|_, _| stop.as_ref().is_none_or(|i| !i.is_set()))?,
-    };
+    let Traced { raster, res, swatches, seams: seam_fills, inks, display, exceeded_ink_cap, ink_cap, mut warnings, .. } =
+        match s.trace_hand_off.take() {
+            Some(traced) if traced.inputs == inputs => traced,
+            _ => trace_now(&inputs, &trace, &|_, _| stop.as_ref().is_none_or(|i| !i.is_set()))?,
+        };
     let TraceInputs { target, image: img, .. } = inputs;
-    let mut warnings = keep_warnings(&trace, &res);
+    warnings.extend(keep_warnings(&trace, &res));
     warnings.extend(trace_warnings((img.width, img.height), raster, res.worked_at));
     let xf = raster_xf(&img, raster);
     // Document units per raster pixel (stroke widths).
@@ -1122,12 +1629,18 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     let seam_unit = seam_unit(img.xf, xf);
     let (npaths, anchors, colors) = (res.paths.len(), res.anchor_count(), res.palette.len());
     let label = if expand { "Image Trace (Make and Expand)" } else { "Image Trace" };
-    // A library color fills with the swatch's displayed color (its model kept), unlinked.
+    // A library color fills with the swatch's own paint (its model kept), unlinked.
     // Keep the first swatch that traces as a given color. Build the lookup once per trace.
     let mut by_color: HashMap<[u8; 3], &Paint> = HashMap::new();
-    for (rgb, paint) in &library {
-        by_color.entry(*rgb).or_insert(paint);
+    for (key, color) in swatches.into_iter().zip(&library) {
+        by_color.entry(key).or_insert(&color.paint);
     }
+    let doc = &s.doc()?.doc;
+    let store = crate::cmd::paint::StoreIn::document(doc);
+    let display = display.then(|| crate::cmd::colormgmt::doc_cms(doc));
+    // Paths, seam fills and gradient stops share palette colors: separate each only once.
+    let converted = std::cell::RefCell::new(HashMap::new());
+    let color = |rgb: [u8; 3]| *converted.borrow_mut().entry(rgb).or_insert_with(|| traced_color(store.as_ref(), display.as_deref(), &inks, rgb));
     // A stop asked for after the trace's last check, or while a handed-in trace is applied, does
     // not commit the trace.
     if stop.as_ref().is_some_and(|i| i.is_set()) {
@@ -1151,10 +1664,11 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
             children.push(Arc::new(hidden));
         }
         let paint_of = |tp: &tr::TracedPath| {
-            let solid =
-                by_color.get(&tp.color).map_or_else(|| Paint::solid(Color::rgb8(tp.color[0], tp.color[1], tp.color[2])), |paint| (*paint).clone());
             // Gradients: a path the tracer found to be a linear gradient is filled with it.
-            tp.gradient.as_ref().map_or(solid, |g| traced_gradient(g, xf))
+            tp.gradient.as_ref().map_or_else(
+                || by_color.get(&tp.color).map_or_else(|| Paint::solid(color(tp.color)), |paint| (*paint).clone()),
+                |g| traced_gradient(g, xf, &color),
+            )
         };
         // Abutting: the seam fills, in a clip group of their own under every path, clipped to the
         // image's box within the traced paths' box: strokes, or on an image stretched more one
@@ -1279,6 +1793,16 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         sel.set([gid]);
         Ok(gid)
     })?;
+    if exceeded_ink_cap && !converted.borrow().is_empty() {
+        let mut limit = ink_cap.to_string();
+        for at in (1..limit.len()).rev().skip(2).step_by(3) {
+            limit.insert(at, ',');
+        }
+        warnings.push(format!(
+            "The image has more than {limit} different ink mixes: its traced colors were separated through the document's CMYK profile \
+             rather than taken from the image's own inks."
+        ));
+    }
     Ok(json!({ "id": id.0, "paths": npaths, "anchors": anchors, "colors": colors, "warnings": warnings }))
 }
 
@@ -1470,6 +1994,27 @@ mod color_group_tests {
     fn area(d: &mut Document, x0: f64, y0: f64, x1: f64, y1: f64, color: Color) -> Arc<Node> {
         let path = PathData::single(SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true));
         Arc::new(Node::path(d.alloc_id(), path, fill_only(Paint::solid(color))))
+    }
+
+    /// Different CMYK inks stay in separate groups even when their display hex names match.
+    #[test]
+    fn color_groups_distinguish_cmyk_inks_with_the_same_hex() {
+        let a = Color::cmyk(0.2, 0.4, 0.6, 0.1);
+        let b = (1_u32..=64)
+            .map(|step| Color::cmyk(0.2 + step as f32 * 0.000001, 0.4, 0.6, 0.1))
+            .find(|color| color.to_hex() == a.to_hex() && color.key() != a.key())
+            .expect("nearby distinct CMYK inks with the same display hex");
+        assert_eq!(a.to_hex(), b.to_hex());
+        assert_ne!(a.key(), b.key());
+
+        let mut d = Document::new(100.0, 100.0);
+        let items = vec![area(&mut d, 0.0, 0.0, 10.0, 10.0, a), area(&mut d, 20.0, 0.0, 30.0, 10.0, b), area(&mut d, 40.0, 0.0, 50.0, 10.0, a)];
+        let original: Vec<_> = items.iter().map(|n| n.id).collect();
+        let groups = color_groups("imageTrace.makeAndExpand", &mut d, items).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|g| g.name.as_deref() == Some(a.to_hex().as_str())));
+        let members: Vec<Vec<_>> = groups.iter().map(|g| g.children().unwrap().iter().map(|n| n.id).collect()).collect();
+        assert_eq!(members, vec![vec![original[0], original[2]], vec![original[1]]]);
     }
 
     #[test]
@@ -1755,4 +2300,908 @@ mod trace_limit_tests {
     // A 4000 × 3000 photo at Limited 64 colors, Paths 90, Corners 25 and Noise 4 makes about
     // 1.9 million anchors, which must fit; the limit still guards memory (about 90 bytes an anchor). Checked when the tests build.
     const _: () = assert!(MAX_TRACE_ANCHORS >= 2_000_000 && MAX_TRACE_ANCHORS <= 16_000_000);
+}
+
+#[cfg(test)]
+mod cmyk_tests {
+    use super::*;
+
+    fn session(cmyk: bool) -> Session {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        if cmyk {
+            s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        }
+        s
+    }
+
+    /// Places `blob` as a `w` × `h` pixel image at the origin, selected, and gives its id.
+    fn place(s: &mut Session, blob: ImageBlob, w: u32, h: u32) -> NodeId {
+        s.edit("img", |d, sel| {
+            d.images.insert("img1".into(), blob);
+            let id = d.alloc_id();
+            let l = d.default_layer();
+            let image = ImageObject {
+                key: "img1".into(),
+                width: w,
+                height: h,
+                xf: craft_geom::Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(l, 0, Node::new(id, NodeKind::Image(Box::new(image))))?;
+            sel.set([id]);
+            Ok(id)
+        })
+        .unwrap()
+    }
+
+    /// The solid fill colors of the paths Make and Expand traces with `params`.
+    fn traced_fills(s: &mut Session, params: Value) -> Vec<Color> {
+        let r = s.execute("imageTrace.makeAndExpand", &json!({ "params": params })).unwrap();
+        let g = s.doc().unwrap().doc.node(NodeId(r["id"].as_u64().unwrap())).cloned().unwrap();
+        let mut fills = vec![];
+        g.walk(&mut |n| {
+            if let (NodeKind::Path { .. }, Some(c)) = (&n.kind, n.appearance.fill_paint().color()) {
+                fills.push(c);
+            }
+        });
+        fills
+    }
+
+    /// How far apart two display colors are, the largest difference of a channel (0 to 1).
+    fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+        (0..3).map(|k| (a[k] - b[k]).abs()).fold(0.0, f32::max)
+    }
+
+    /// A sampled source region is omitted with either the document or embedded CMYK profile.
+    fn ignored_sample(embedded: bool) {
+        let mut s = session(true);
+        let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::FOGRA52_CMYK).unwrap();
+        let inks = three_inks().cmyk().unwrap();
+        let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
+        let id = place(&mut s, blob, 40, 20);
+        s.edit("profile", |d, _| {
+            d.node_mut(id).unwrap().extras_mut().embedded_profile = embedded;
+            Ok(())
+        })
+        .unwrap();
+        let sampled = s.trace_ignore_sample(id, Point::new(20.0, 10.0)).unwrap();
+        let prepared = prepare(&s, "imageTrace.make", &json!({"params": {"mode": "color", "palette": "limited", "colors": 3}})).unwrap();
+        let source = prepared.inputs.cmyk.as_ref().unwrap();
+        let (cms, used_embedded) = source.shown_cms();
+        assert_eq!(used_embedded, embedded);
+        assert_eq!(sampled, ShownInks::new(&cms).rgb8([255, 0, 0, 0]));
+        // Decoded cyan differs from the traced color, so the old sampler cannot pass this test.
+        assert_ne!(sampled, [0, 255, 255]);
+        let baseline = trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).unwrap();
+        let [r, g, b] = sampled;
+        let ignored = prepare(
+            &s,
+            "imageTrace.make",
+            &json!({"params": {
+                "mode": "color", "palette": "limited", "colors": 3, "ignoreWhite": true, "ignoreColor": format!("#{r:02x}{g:02x}{b:02x}")
+            }}),
+        )
+        .unwrap();
+        let result = trace_now(&ignored.inputs, &ignored.trace, &|_, _| true).unwrap();
+        assert!(baseline.res.paths.iter().any(|p| p.color == sampled));
+        assert!(!result.res.paths.iter().any(|p| p.color == sampled));
+        assert!(result.res.paths.len() < baseline.res.paths.len());
+        assert!(!result.res.paths.is_empty(), "other regions remain");
+    }
+
+    #[test]
+    fn sampling_ignore_color_matches_the_cmyk_trace_raster() {
+        ignored_sample(false);
+        ignored_sample(true);
+    }
+
+    /// A coordinate that is not a number has no sample, though the pixel readers would take it as 0.
+    #[test]
+    fn ignore_samples_need_finite_coordinates() {
+        let mut s = session(true);
+        let id = place(&mut s, three_inks(), 40, 20);
+        assert!(s.trace_ignore_sample(id, Point::new(0.0, 0.0)).is_some());
+        for pixel in [Point::new(f64::NAN, 0.0), Point::new(0.0, f64::NAN), Point::new(f64::INFINITY, 0.0)] {
+            assert_eq!(s.trace_ignore_sample(id, pixel), None, "{pixel:?}");
+        }
+    }
+
+    #[test]
+    fn ignore_samples_reuse_the_table_until_the_profile_changes() {
+        use vectorcraft_color::cms;
+        for embedded in [false, true] {
+            SAMPLED_INKS.with(|kept| *kept.borrow_mut() = None);
+            let mut s = session(true);
+            let inks = three_inks().cmyk().unwrap();
+            let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+            let id = place(&mut s, ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap(), 40, 20);
+            s.edit("profile", |d, _| {
+                d.node_mut(id).unwrap().extras_mut().embedded_profile = embedded;
+                Ok(())
+            })
+            .unwrap();
+            let before = SHOWN_TABLE_BUILDS.with(std::cell::Cell::get);
+            let first = s.trace_ignore_sample(id, Point::new(20.0, 10.0)).unwrap();
+            let built = SHOWN_TABLE_BUILDS.with(std::cell::Cell::get);
+            assert_eq!(built, before + 1);
+            assert_eq!(s.trace_ignore_sample(id, Point::new(20.0, 10.0)), Some(first));
+            assert_eq!(SHOWN_TABLE_BUILDS.with(std::cell::Cell::get), built, "another click reuses the table");
+            if embedded {
+                let icc = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+                s.edit("image profile", |d, _| {
+                    d.images.insert("img1".into(), ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap());
+                    Ok(())
+                })
+                .unwrap();
+            } else {
+                s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+            }
+            let changed = s.trace_ignore_sample(id, Point::new(20.0, 10.0)).unwrap();
+            assert_eq!(SHOWN_TABLE_BUILDS.with(std::cell::Cell::get), built + 1, "a different profile rebuilds the table");
+            assert_ne!(changed, first, "the new profile changes the sampled display color");
+        }
+    }
+
+    #[test]
+    fn trace_inputs_and_ignore_samples_survive_a_tab_switch_but_not_a_profile_assignment() {
+        use vectorcraft_color::cms;
+        SAMPLED_INKS.with(|kept| *kept.borrow_mut() = None);
+        let mut s = session(true);
+        s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+        let id = place(&mut s, three_inks(), 40, 20);
+        let params = json!({"params": {"mode": "color", "palette": "limited", "colors": 3}});
+        let before = prepare(&s, "imageTrace.make", &params).unwrap().inputs;
+        let sample = s.trace_ignore_sample(id, Point::new(20.0, 10.0)).unwrap();
+        let builds = SHOWN_TABLE_BUILDS.with(std::cell::Cell::get);
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA51_CMYK})).unwrap();
+        assert_ne!(crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc).settings(), before.cmyk.as_ref().unwrap().cms.settings());
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        let after = prepare(&s, "imageTrace.make", &params).unwrap().inputs;
+        assert_eq!(before, after, "an unchanged document still accepts the background trace");
+        assert_eq!(s.trace_ignore_sample(id, Point::new(20.0, 10.0)), Some(sample));
+        assert_eq!(SHOWN_TABLE_BUILDS.with(std::cell::Cell::get), builds, "returning to the tab reuses the sample table");
+        s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA51_CMYK})).unwrap();
+        let assigned = prepare(&s, "imageTrace.make", &params).unwrap().inputs;
+        assert_ne!(before, assigned, "a different CMYK profile invalidates the background trace");
+        assert_ne!(s.trace_ignore_sample(id, Point::new(20.0, 10.0)), Some(sample));
+        assert_eq!(SHOWN_TABLE_BUILDS.with(std::cell::Cell::get), builds + 1, "assigning a profile rebuilds the sample table");
+    }
+
+    /// A refusal before either expensive CMYK stage prevents display-table and raster work.
+    #[test]
+    fn cmyk_trace_cancels_before_decoding_inks_or_building_the_display_table() {
+        let mut s = session(true);
+        place(&mut s, three_inks(), 40, 20);
+        let prepared = prepare(&s, "imageTrace.make", &json!({"params": {"mode": "color"}})).unwrap();
+        for allowed in [0, 1] {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let builds = SHOWN_TABLE_BUILDS.with(std::cell::Cell::get);
+            let pixels = SHOWN_PIXELS.with(std::cell::Cell::get);
+            let result =
+                trace_with_ink_cap(&prepared.inputs, &prepared.trace, 2, &|_, _| calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < allowed);
+            assert!(matches!(result, Err(EngineError::Cancelled)));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), allowed + 1, "stop at the refused stage");
+            assert_eq!(SHOWN_TABLE_BUILDS.with(std::cell::Cell::get), builds, "no display table is built after cancellation");
+            assert_eq!(SHOWN_PIXELS.with(std::cell::Cell::get), pixels, "no pixels are converted after cancellation");
+        }
+    }
+
+    #[test]
+    fn shown_raster_cancels_before_converting_the_whole_image() {
+        let s = session(true);
+        let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
+        let inks = Inks::new(64, 32, vec![80; 64 * 32 * 4]).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let before = SHOWN_PIXELS.with(std::cell::Cell::get);
+        let result = shown_raster(&inks, &shown, true, MAX_MATCH_INKS, tr::MAX_PIXELS, &|_, _| {
+            calls.set(calls.get() + 1);
+            calls.get() < 2
+        });
+        assert!(matches!(result, Err(EngineError::Cancelled)));
+        assert_eq!(calls.get(), 2, "a refusal after conversion has begun is polled");
+        let converted = SHOWN_PIXELS.with(std::cell::Cell::get) - before;
+        assert!(converted > 0 && converted < inks.data.len() / 4, "only {converted} pixels were converted");
+    }
+
+    /// A two-strip CMYK TIFF with the second strip beyond EOF: RGB decoding recovers the first
+    /// strip, while ink decoding requires every sample. Optionally embeds the image's shown profile.
+    fn truncated_strip_cmyk_tiff(inks: &Inks, icc: Option<&[u8]>) -> ImageBlob {
+        let mut output = std::io::Cursor::new(Vec::new());
+        {
+            let mut encoder = tiff::encoder::TiffEncoder::new(&mut output).unwrap();
+            let mut image = encoder.new_image::<tiff::encoder::colortype::CMYK8>(inks.width, inks.height).unwrap();
+            if let Some(icc) = icc {
+                image.encoder().write_tag(tiff::tags::Tag::Unknown(34675), icc).unwrap();
+            }
+            image.rows_per_strip(inks.height / 2).unwrap();
+            image.write_data(&inks.data).unwrap();
+        }
+        let mut bytes = output.into_inner();
+        assert_eq!(&bytes[..4], b"II*\0");
+        let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let entries = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;
+        let offsets = (0..entries).map(|i| ifd + 2 + i * 12).find(|&e| u16::from_le_bytes(bytes[e..e + 2].try_into().unwrap()) == 273).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[offsets + 4..offsets + 8].try_into().unwrap()), 2, "two strips");
+        let table = u32::from_le_bytes(bytes[offsets + 8..offsets + 12].try_into().unwrap()) as usize;
+        // Keep the first strip and all directories intact, but put the second strip beyond EOF.
+        // The RGB decoder recovers the first strip; both ink readers require all the samples.
+        let missing = u32::try_from(bytes.len()).unwrap() + 1024;
+        bytes[table + 4..table + 8].copy_from_slice(&missing.to_le_bytes());
+        ImageBlob::new("image/tiff", bytes)
+    }
+
+    /// Unreadable inks fall back to RGB and retain the warning when a trace is handed in or remade.
+    #[test]
+    fn unreadable_cmyk_inks_warn_when_the_rgb_decoder_can_read_the_image() {
+        let mut s = session(true);
+        let blob = truncated_strip_cmyk_tiff(&three_inks().cmyk().unwrap(), None);
+        assert!(blob.is_cmyk(), "the header still identifies CMYK");
+        assert!(blob.cmyk().is_none(), "the inks cannot be read");
+        assert!(tr::Raster::decode_to_fit(&blob.bytes).is_ok(), "the generic decoder still reads the image");
+        place(&mut s, blob, 40, 20);
+        let prepared = prepare(&s, "imageTrace.make", &json!({"params": {"mode": "color", "palette": "limited", "colors": 3}})).unwrap();
+        let traced = trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).unwrap();
+        assert!(!traced.display);
+        assert!(traced.inks.is_empty());
+        let warnings = traced.warnings.clone();
+        assert!(warnings.iter().any(|w| w.contains("CMYK") && w.contains("decoded RGB") && w.contains("canvas")), "{warnings:?}");
+        s.trace_hand_off = Some(traced);
+        let made = s.execute("imageTrace.make", &json!({"params": {"mode": "color", "palette": "limited", "colors": 3}})).unwrap();
+        assert!(made["paths"].as_u64().unwrap() > 0);
+        let returned = made["warnings"].as_array().unwrap();
+        assert!(warnings.iter().all(|w| returned.contains(&json!(w))), "the handed-in trace returns its decode warning: {made}");
+        let retraced = s.execute("imageTrace.make", &json!({})).unwrap();
+        assert!(warnings.iter().all(|w| retraced["warnings"].as_array().unwrap().contains(&json!(w))), "{retraced}");
+    }
+
+    /// If CMYK inks cannot be read, library matching and expanded paints use decoded RGB keys,
+    /// even when a different swatch shows closer through the image's embedded profile.
+    #[test]
+    fn unreadable_cmyk_inks_match_library_swatches_by_decoded_rgb() {
+        use vectorcraft_color::cms;
+        let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        for handed_in in [false, true] {
+            let mut s = session(true);
+            let blue = Color::cmyk(128.0 / 255.0, 64.0 / 255.0, 0.0, 0.0);
+            let [r, g, b, _] = blue.to_rgba8(1.0);
+            let inks = Inks::new(40, 20, [255 - r, 255 - g, 255 - b, 0].repeat(800)).unwrap();
+            let blob = truncated_strip_cmyk_tiff(&inks, Some(&icc));
+            assert!(blob.is_cmyk());
+            assert!(blob.cmyk().is_none(), "the fixture must take the decoded RGB fallback");
+            let decoded = tr::Raster::decode_to_fit(&blob.bytes).unwrap();
+            assert_eq!(&decoded.rgba[..4], &[r, g, b, 255], "the recovered strip matches the blue swatch's RGB");
+            // Missing strips retain zero CMYK samples, which decode as opaque white.
+            let (recovered, padding) = decoded.rgba.split_at(40 * 10 * 4);
+            assert!(recovered.as_chunks::<4>().0.iter().all(|p| *p == [r, g, b, 255]));
+            assert!(padding.as_chunks::<4>().0.iter().all(|p| *p == [255; 4]), "padding: {:?}", &padding[..4]);
+            let id = place(&mut s, blob, 40, 20);
+            // An RGB decoy one level away matches the recovered color under display keys,
+            // while the blue swatch alone has the exact decoded key. No inverse CMYK round-trip.
+            let decoy = Color::rgb8(r.saturating_add(1), g, b);
+            s.edit("trace swatches", |d, _| {
+                d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
+                d.swatches.clear();
+                d.swatches.extend([blue, decoy, Color::rgb8(255, 255, 255)].into_iter().enumerate().map(|(i, c)| Swatch {
+                    name: format!("Trace {i}"),
+                    paint: Paint::solid(c),
+                    global: false,
+                    spot: false,
+                }));
+                d.swatch_groups.clear();
+                Ok(())
+            })
+            .unwrap();
+            // A white swatch lets Ignore Color omit the zero-ink padding from the missing strip.
+            let params = json!({
+                "mode": "color", "palette": "documentLibrary", "library": "document", "gradients": false,
+                "ignoreWhite": true, "ignoreColor": "#ffffff"
+            });
+            let prepared = prepare(&s, "imageTrace.makeAndExpand", &json!({"params": params})).unwrap();
+            let [blue_key, decoy_key, _] = prepared.library.as_slice() else { panic!("three fixture swatches") };
+            assert_eq!(blue_key.decoded, [r, g, b]);
+            assert_ne!(blue_key.decoded, decoy_key.decoded);
+            // Ask the tracer which swatch is closest under each key, using only the recovered color.
+            let probe = tr::Raster::from_fn(40, 20, |_, _| [r, g, b, 255]);
+            let (cms, _) = prepared.inputs.cmyk.as_ref().unwrap().shown_cms();
+            let shown = ShownInks::new(&cms);
+            let blue_shown = shown.color_rgb8(&cms, &blue_key.color);
+            let decoy_shown = shown.color_rgb8(&cms, &decoy_key.color);
+            for (swatches, closest) in [(vec![blue_shown, decoy_shown], decoy_shown), (vec![blue_key.decoded, decoy_key.decoded], blue_key.decoded)] {
+                let check = tr::TraceParams { swatches, ..prepared.trace.clone() };
+                let traced = tr::trace(&probe, &check);
+                assert!(!traced.paths.is_empty());
+                assert!(
+                    traced.paths.iter().all(|p| p.color == closest),
+                    "the fixture must choose different swatches under the two keys: expected {closest:?}, got {:?}",
+                    traced.paths.iter().map(|p| p.color).collect::<Vec<_>>()
+                );
+            }
+            if handed_in {
+                let traced = trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).unwrap();
+                assert!(!traced.display);
+                assert!(!traced.res.paths.is_empty());
+                traced.hand_in(&mut s);
+            }
+            let traces = TRACES_ON_THIS_THREAD.with(std::cell::Cell::get);
+            let fills = traced_fills(&mut s, params);
+            if handed_in {
+                assert_eq!(TRACES_ON_THIS_THREAD.with(std::cell::Cell::get), traces, "Make accepts the handed-in trace");
+            }
+            assert!(!fills.is_empty());
+            assert!(fills.iter().all(|c| *c == blue), "handed_in={handed_in}: {fills:?}");
+        }
+    }
+
+    #[test]
+    fn ink_matching_discards_counts_above_the_cap() {
+        let s = session(true);
+        let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
+        let inks = Inks::new(4, 1, vec![0, 0, 0, 0, 0, 0, 0, 80, 0, 0, 0, 160, 0, 0, 0, 80]).unwrap();
+        let ShownRaster { counts, exceeded, .. } = shown_raster(&inks, &shown, true, 3, tr::MAX_PIXELS, &|_, _| true).unwrap();
+        assert!(!exceeded);
+        assert_eq!(counts.len(), 3);
+        assert_eq!(counts[&[0, 0, 0, 80]], 2);
+        let ShownRaster { raster, counts, exceeded } = shown_raster(&inks, &shown, true, 2, tr::MAX_PIXELS, &|_, _| true).unwrap();
+        assert!(exceeded);
+        assert!(counts.is_empty(), "exceeding the cap disables matching for the rest of the raster");
+        let found = nearest_inks(counts, &shown, [[128; 3]], &|_, _| true).unwrap();
+        assert!(found.is_empty(), "no retained inks: traced_color uses document conversion");
+        assert_eq!(raster.width, inks.width, "the raster still includes all regions");
+        let d = &s.doc().unwrap().doc;
+        let store = crate::cmd::paint::StoreIn::document(d);
+        assert!(matches!(traced_color(store.as_ref(), Some(&crate::cmd::colormgmt::doc_cms(d)), &found, [128; 3]), Color::Cmyk { .. }));
+    }
+
+    #[test]
+    fn exceeding_the_ink_cap_returns_a_warning_even_for_a_handed_in_trace() {
+        let mut s = session(true);
+        place(&mut s, three_inks(), 40, 20);
+        let params = json!({"params": {"mode": "color", "palette": "limited", "colors": 3}});
+        let prepared = prepare(&s, "imageTrace.make", &params).unwrap();
+        let within = trace_with_ink_cap(&prepared.inputs, &prepared.trace, 3, &|_, _| true).unwrap();
+        assert!(!within.exceeded_ink_cap);
+        assert!(within.warnings.is_empty());
+        assert!(!within.inks.is_empty());
+        let traced = trace_with_ink_cap(&prepared.inputs, &prepared.trace, 2, &|_, _| true).unwrap();
+        assert!(traced.inks.is_empty());
+        assert!(!traced.res.paths.is_empty(), "separated colors still produce paths");
+        assert!(traced.exceeded_ink_cap);
+        traced.hand_in(&mut s);
+        let made = s.execute("imageTrace.make", &params).unwrap();
+        let warnings = made["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        let warning = warnings[0].as_str().unwrap();
+        assert!(
+            warning.contains("more than 2 different ink mixes") && warning.contains("separated through the document's CMYK profile"),
+            "{warning}"
+        );
+        // A non-Color trace never attempts to retain inks and must not warn about their count.
+        let gray = prepare(&s, "imageTrace.make", &json!({"params": {"mode": "grayscale"}})).unwrap();
+        let traced = trace_with_ink_cap(&gray.inputs, &gray.trace, 2, &|_, _| true).unwrap();
+        assert!(!traced.exceeded_ink_cap);
+        assert!(traced.warnings.is_empty());
+        traced.hand_in(&mut s);
+        let made = s.execute("imageTrace.make", &json!({"params": {"mode": "grayscale"}})).unwrap();
+        assert!(made["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().unwrap().contains("different ink mixes")), "{made}");
+    }
+
+    /// Swatch paints need no source-ink matching or separation, even past the source-ink cap.
+    #[test]
+    fn library_palette_past_the_ink_cap_does_not_warn_about_separation() {
+        for library in ["document", "web-safe-216"] {
+            let mut s = session(true);
+            place(&mut s, three_inks(), 40, 20);
+            let params = json!({"params": {"mode": "color", "palette": "documentLibrary", "library": library, "gradients": false}});
+            let prepared = prepare(&s, "imageTrace.make", &params).unwrap();
+            let traced = trace_with_ink_cap(&prepared.inputs, &prepared.trace, 2, &|_, _| true).unwrap();
+            assert!(!traced.res.paths.is_empty(), "{library}: the trace still produces paths");
+            assert!(!traced.exceeded_ink_cap, "{library}: swatch-only tracing skips ink counting");
+            assert!(traced.warnings.is_empty(), "{library}: {:?}", traced.warnings);
+            traced.hand_in(&mut s);
+            let before = TRACED_SEPARATIONS.with(std::cell::Cell::get);
+            let made = s.execute("imageTrace.make", &params).unwrap();
+            assert!(made["paths"].as_u64().unwrap() > 0);
+            assert!(made["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().unwrap().contains("different ink mixes")), "{library}: {made}");
+            assert_eq!(TRACED_SEPARATIONS.with(std::cell::Cell::get), before, "{library}: every paint comes from the library");
+        }
+    }
+
+    /// Enabling gradient detection need not produce a gradient or any paint needing source inks.
+    #[test]
+    fn library_palette_with_gradients_but_only_swatch_paints_does_not_warn_about_separation() {
+        let mut s = session(true);
+        place(&mut s, three_inks(), 40, 20);
+        let params = json!({"params": {"mode": "color", "palette": "documentLibrary", "library": "document", "gradients": true}});
+        let prepared = prepare(&s, "imageTrace.make", &params).unwrap();
+        let traced = trace_with_ink_cap(&prepared.inputs, &prepared.trace, 2, &|_, _| true).unwrap();
+        assert!(traced.exceeded_ink_cap, "gradient detection retains inks until the cap is exceeded");
+        assert!(traced.inks.is_empty());
+        assert!(!traced.res.paths.is_empty(), "the trace still produces paths");
+        let swatch_paint = |tp: &tr::TracedPath| tp.gradient.is_none() && traced.swatches.contains(&tp.color);
+        assert!(traced.res.paths.iter().all(&swatch_paint), "every path uses a swatch");
+        assert!(traced.seams.iter().flat_map(|f| &f.strokes).all(swatch_paint), "every seam uses a swatch");
+        traced.hand_in(&mut s);
+        let before = TRACED_SEPARATIONS.with(std::cell::Cell::get);
+        let made = s.execute("imageTrace.make", &params).unwrap();
+        assert!(made["paths"].as_u64().unwrap() > 0);
+        assert!(made["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().unwrap().contains("different ink mixes")), "{made}");
+        assert_eq!(TRACED_SEPARATIONS.with(std::cell::Cell::get), before, "every output paint comes from a swatch");
+    }
+
+    #[test]
+    fn ink_matching_can_be_cancelled_during_indexing_and_search() {
+        let calls = std::cell::Cell::new(0);
+        let held = std::iter::repeat_n(([0; 3], [0; 4], 1), 512);
+        let result = nearest_held(held, [[255; 3]], &|_, _| {
+            calls.set(calls.get() + 1);
+            calls.get() < 2
+        });
+        assert!(matches!(result, Err(EngineError::Cancelled)));
+        assert_eq!(calls.get(), 2, "cancellation during index construction");
+        calls.set(0);
+        let consumed = std::cell::Cell::new(0);
+        let held = [([0; 3], [0; 4], 1)].into_iter().inspect(|_| consumed.set(consumed.get() + 1));
+        let result = nearest_held(held, [[255; 3]], &|_, _| {
+            calls.set(calls.get() + 1);
+            calls.get() < 2
+        });
+        assert!(matches!(result, Err(EngineError::Cancelled)));
+        assert_eq!(consumed.get(), 1, "the index was built before the search was cancelled");
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn a_trace_in_a_cmyk_document_fills_with_cmyk_colors() {
+        let mut s = session(true);
+        // A brick red inside the CMYK gamut, so its inks can show as it.
+        let art = tr::Raster::from_fn(40, 40, |x, _| if x < 20 { [180, 90, 70, 255] } else { [255; 4] });
+        place(&mut s, ImageBlob::new("image/png", art.encode_png()), 40, 40);
+        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 2}));
+        assert_eq!(fills.len(), 2, "{fills:?}");
+        assert!(fills.iter().all(|c| matches!(c, Color::Cmyk { .. })), "{fills:?}");
+        // The red's inks show as the red that was traced.
+        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+        let red = [180.0 / 255.0, 90.0 / 255.0, 70.0 / 255.0];
+        assert!(fills.iter().any(|c| apart(cms.display_rgb(c), red) < 0.05), "{fills:?}");
+    }
+
+    #[test]
+    fn an_rgb_image_in_a_cmyk_document_with_wide_gamut_rgb_fills_with_the_colors_it_shows_as() {
+        use vectorcraft_color::cms;
+        let mut s = session(true);
+        s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
+        let art = tr::Raster::from_fn(40, 40, |x, _| if x < 20 { [80, 140, 80, 255] } else { [255; 4] });
+        place(&mut s, ImageBlob::new("image/png", art.encode_png()), 40, 40);
+        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+        let green = [80.0 / 255.0, 140.0 / 255.0, 80.0 / 255.0];
+        // The document's RGB interpretation visibly differs from the source's display sRGB.
+        assert!(apart(cms.display_rgb(&Color::rgb8(80, 140, 80)), green) > 0.1);
+        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 2}));
+        assert!(!fills.is_empty());
+        assert!(fills.iter().all(|c| matches!(c, Color::Cmyk { .. })), "{fills:?}");
+        assert!(fills.iter().any(|c| apart(cms.display_rgb(c), green) < 0.05), "{fills:?} {green:?}");
+    }
+
+    #[test]
+    fn applying_a_trace_separates_each_distinct_color_once_including_gradient_stops() {
+        let mut s = session(true);
+        let art = tr::Raster::from_fn(40, 40, |x, _| if x < 20 { [180, 90, 70, 255] } else { [255; 4] });
+        place(&mut s, ImageBlob::new("image/png", art.encode_png()), 40, 40);
+        let params = json!({"mode": "color", "palette": "limited", "colors": 2});
+        let prepared = prepare(&s, "imageTrace.makeAndExpand", &json!({"params": params})).unwrap();
+        let mut traced = trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).unwrap();
+        let paths = traced.res.paths.clone();
+        assert!(!paths.is_empty());
+        // Several paths share each solid color, and gradients reuse both solid and stop colors.
+        for _ in 0..3 {
+            traced.res.paths.extend(paths.clone());
+        }
+        for path in traced.res.paths.iter_mut().skip(paths.len()) {
+            path.gradient = Some(tr::TracedGradient {
+                start: Point::new(0.0, 0.0),
+                end: Point::new(10.0, 0.0),
+                stops: vec![(0.0, path.color), (0.5, [120, 130, 140]), (1.0, path.color)],
+            });
+        }
+        let distinct = traced_colors(&traced.res, traced.seams.as_ref()).collect::<std::collections::HashSet<_>>().len();
+        assert!(traced.res.paths.len() > distinct, "several paths share palette colors");
+        traced.hand_in(&mut s);
+        let before = TRACED_SEPARATIONS.with(std::cell::Cell::get);
+        let result = s.execute("imageTrace.makeAndExpand", &json!({"params": params})).unwrap();
+        assert!(result["paths"].as_u64().unwrap() > 0);
+        assert_eq!(TRACED_SEPARATIONS.with(std::cell::Cell::get) - before, distinct, "each color separates once across paths and stops");
+    }
+
+    #[test]
+    fn a_traced_gradient_takes_the_cmyk_documents_colors() {
+        let s = session(true);
+        let store = crate::cmd::paint::StoreIn::document(&s.doc().unwrap().doc);
+        let inks = HashMap::new();
+        let g = tr::TracedGradient { start: Point::new(0.0, 0.0), end: Point::new(10.0, 0.0), stops: vec![(0.0, [255, 0, 0]), (1.0, [0, 0, 255])] };
+        let Paint::Gradient(paint) = traced_gradient(&g, craft_geom::Affine::IDENTITY, &|c| traced_color(store.as_ref(), None, &inks, c)) else {
+            panic!("a traced gradient fills with a gradient");
+        };
+        let stops: Vec<Color> = paint.gradient.stops.iter().map(|s| s.color).collect();
+        assert_eq!(stops.len(), 2);
+        assert!(stops.iter().all(|c| matches!(c, Color::Cmyk { .. })), "{stops:?}");
+        // In an RGB document the stops stay RGB.
+        let rgb = session(false);
+        assert!(crate::cmd::paint::StoreIn::document(&rgb.doc().unwrap().doc).is_none());
+        assert_eq!(traced_color(None, None, &inks, [255, 0, 0]), Color::rgb8(255, 0, 0));
+    }
+
+    #[test]
+    fn a_cmyk_image_in_a_wide_gamut_rgb_document_fills_with_the_colors_it_shows_as() {
+        use vectorcraft_color::cms;
+        let mut s = session(false);
+        s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
+        let data = (0..800).flat_map(|i| if i % 40 < 20 { [0, 255, 255, 0] } else { [0, 0, 0, 0] }).collect();
+        place(&mut s, ImageBlob::cmyk_tiff(&Inks::new(40, 20, data).unwrap()).unwrap(), 40, 20);
+        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+        let red = cms.display_rgb(&Color::cmyk(0.0, 1.0, 1.0, 0.0));
+        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 2}));
+        assert!(fills.iter().all(|c| matches!(c, Color::Rgb { .. })), "{fills:?}");
+        // The document's RGB is not display sRGB: the fill is converted into it, so it shows as
+        // the red the inks show as.
+        assert!(fills.iter().any(|c| apart(cms.display_rgb(c), red) < 0.02), "{fills:?} {red:?}");
+    }
+
+    /// A 40 × 20 CMYK image: black of K alone, then cyan ink, then no ink, each 13 or 14 pixels wide.
+    fn three_inks() -> ImageBlob {
+        let data = (0..800)
+            .flat_map(|i| match i % 40 {
+                0..13 => [0, 0, 0, 255],
+                13..26 => [255, 0, 0, 0],
+                _ => [0, 0, 0, 0],
+            })
+            .collect();
+        ImageBlob::cmyk_tiff(&Inks::new(40, 20, data).unwrap()).unwrap()
+    }
+
+    /// CMYK fitting bounds the traced raster, retains source inks and reports the reduction when
+    /// Make applies the handed-in trace, with its paths scaled back into the placed image.
+    #[test]
+    fn a_cmyk_trace_fits_the_pixel_limit_and_make_warns_and_places_its_paths() {
+        let mut s = session(true);
+        let id = place(&mut s, three_inks(), 40, 20);
+        let placed = craft_geom::Affine::translate((17.0, 23.0)) * craft_geom::Affine::scale_non_uniform(2.0, 3.0);
+        s.edit("place image", |d, _| {
+            let NodeKind::Image(image) = &mut d.node_mut(id).unwrap().kind else { panic!("the source is an image") };
+            image.xf = placed;
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"params": {
+            "mode": "color", "palette": "limited", "colors": 3, "noise": 1,
+            "method": "overlapping", "shapes": false, "gradients": false, "autoGrouping": false
+        }});
+        let prepared = prepare(&s, "imageTrace.make", &params).unwrap();
+        let full = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 800, 800, &|_, _| true).unwrap();
+        assert_eq!(full.raster, (40, 20), "an image at the fit limit keeps its dimensions");
+        let before = SHOWN_PIXELS.with(std::cell::Cell::get);
+        let traced = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 800, 200, &|_, _| true).unwrap();
+        assert!(u64::from(traced.raster.0) * u64::from(traced.raster.1) <= 200);
+        assert!(traced.raster.0 < 40 && traced.raster.1 < 20);
+        assert_eq!(SHOWN_PIXELS.with(std::cell::Cell::get) - before, 800, "all source pixels supply the ink counts");
+        assert!(!traced.inks.is_empty());
+        assert!(traced.inks.values().all(|ink| [[0, 0, 0, 255], [255, 0, 0, 0], [0, 0, 0, 0]].contains(ink)));
+        assert!(!traced.res.paths.is_empty());
+        let size = traced.raster;
+        let xf = placed * craft_geom::Affine::scale_non_uniform(40.0 / f64::from(size.0), 20.0 / f64::from(size.1));
+        let expected: Vec<_> = traced.res.paths.iter().map(|tp| tp.path.transformed(xf)).collect();
+        traced.hand_in(&mut s);
+        let before = TRACES_ON_THIS_THREAD.with(std::cell::Cell::get);
+        let made = s.execute("imageTrace.make", &params).unwrap();
+        assert_eq!(TRACES_ON_THIS_THREAD.with(std::cell::Cell::get), before, "Make applies the fitted trace");
+        let warning = format!("traced at {} × {} pixels, scaled down from 40 × 20", size.0, size.1);
+        assert!(made["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(&warning)), "{made}");
+        let group = s.doc().unwrap().doc.node(NodeId(made["id"].as_u64().unwrap())).unwrap();
+        let mut paths = vec![];
+        group.walk(&mut |n| {
+            if let NodeKind::Path { path, .. } = &n.kind {
+                paths.push(path.clone());
+            }
+        });
+        assert_eq!(paths.len(), expected.len());
+        assert!(expected.iter().all(|path| paths.contains(path)), "Make scales and places every fitted path");
+    }
+
+    /// Fitting converts every ink before averaging display colors, with only fitted-size RGBA storage.
+    #[test]
+    fn fitted_shown_raster_matches_full_conversion_without_source_sized_rgba() {
+        let s = session(true);
+        let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
+        let palette = [[0, 0, 0, 255], [255, 0, 0, 0], [0, 200, 255, 0], [30, 30, 30, 60], [0, 0, 0, 0]];
+        for (width, height) in [(17, 11), (29, 1), (1, 29)] {
+            let data = (0..width * height).flat_map(|i| palette[((i / 3 + i / width) as usize) % palette.len()]).collect();
+            let inks = Inks::new(width, height, data).unwrap();
+            SHOWN_SCRATCH_BYTES.with(|n| n.set(0));
+            let full = shown_raster(&inks, &shown, true, MAX_MATCH_INKS, u64::MAX, &|_, _| true).unwrap();
+            assert_eq!(SHOWN_SCRATCH_BYTES.with(std::cell::Cell::get), 0, "images that fit allocate no downsampling scratch");
+            for max_pixels in [1, 7, 23] {
+                let expected = tr::Raster::fitted(&full.raster, max_pixels);
+                SHOWN_RGBA_BYTES.with(|n| n.set(0));
+                SHOWN_SCRATCH_BYTES.with(|n| n.set(0));
+                let fitted = shown_raster(&inks, &shown, true, MAX_MATCH_INKS, max_pixels, &|_, _| true).unwrap();
+                assert_eq!(fitted.raster, expected, "{width} × {height}, limit {max_pixels}");
+                assert_eq!(fitted.counts, full.counts, "every source pixel contributes to matching");
+                assert_eq!(fitted.exceeded, full.exceeded);
+                let allocated = SHOWN_RGBA_BYTES.with(std::cell::Cell::get);
+                assert_eq!(allocated, expected.rgba.len(), "only the fitted RGBA buffer is allocated");
+                assert!(allocated < inks.data.len(), "no source-sized RGBA buffer");
+                assert!(SHOWN_SCRATCH_BYTES.with(std::cell::Cell::get) > 0, "reduction allocates downsampling scratch");
+            }
+        }
+    }
+
+    /// CMYK sources over the decoder's source limit fail before decoding inks or building the shown RGBA raster.
+    #[test]
+    fn a_cmyk_trace_over_the_source_pixel_limit_returns_too_large_before_conversion() {
+        let mut s = session(true);
+        place(&mut s, three_inks(), 40, 20);
+        let prepared = prepare(&s, "imageTrace.make", &json!({})).unwrap();
+        let before = SHOWN_PIXELS.with(std::cell::Cell::get);
+        let tables = SHOWN_TABLE_BUILDS.with(std::cell::Cell::get);
+        let decodes = CMYK_DECODES.with(std::cell::Cell::get);
+        let result = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 799, 200, &|_, _| true);
+        let Err(EngineError::Other(message)) = result else { panic!("a CMYK source over the limit must return the decoder's too-large error") };
+        assert_eq!(message, tr::TraceError::TooLarge { width: 40, height: 20, max: 799 >> 20 }.to_string());
+        assert_eq!(SHOWN_PIXELS.with(std::cell::Cell::get), before, "no shown pixels are allocated or converted");
+        assert_eq!(SHOWN_TABLE_BUILDS.with(std::cell::Cell::get), tables, "no display table is needed");
+        assert_eq!(CMYK_DECODES.with(std::cell::Cell::get), decodes, "no inks are decoded");
+    }
+
+    /// Cancellation after converting all source pixels stops before accepting the fitted shown raster.
+    #[test]
+    fn a_cmyk_trace_can_be_cancelled_before_fitting() {
+        let mut s = session(true);
+        place(&mut s, three_inks(), 40, 20);
+        let prepared = prepare(&s, "imageTrace.make", &json!({})).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let before = SHOWN_PIXELS.with(std::cell::Cell::get);
+        let fits = CMYK_FITS.with(std::cell::Cell::get);
+        // Allow the two checks around decoding and the four conversion checks, one per 256 pixels.
+        let allowed = 2 + 800_usize.div_ceil(256);
+        let result = trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 800, 200, &|_, _| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < allowed
+        });
+        assert!(matches!(result, Err(EngineError::Cancelled)));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), allowed + 1, "stop at the check before fitting");
+        assert_eq!(SHOWN_PIXELS.with(std::cell::Cell::get) - before, 800, "all source pixels were converted before cancellation");
+        assert_eq!(CMYK_FITS.with(std::cell::Cell::get), fits, "no raster is fitted after cancellation");
+    }
+
+    #[test]
+    fn a_cmyk_image_in_a_cmyk_document_fills_with_its_own_inks() {
+        let mut s = session(true);
+        place(&mut s, three_inks(), 40, 20);
+        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 3}));
+        let (black, cyan, paper) = (Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        assert!(fills.len() >= 2, "{fills:?}");
+        assert!(fills.contains(&black) && fills.contains(&cyan), "{fills:?}");
+        assert!(fills.iter().all(|c| [black, cyan, paper].contains(c)), "{fills:?}");
+    }
+
+    /// Fractional swatch inks can display differently even when they round to identical ink bytes.
+    #[test]
+    fn fractional_cmyk_swatches_keep_distinct_display_keys() {
+        let s = session(true);
+        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+        let shown = ShownInks::new(&cms);
+        let amounts = [17u8, 49, 81, 113, 145, 177, 209, 241];
+        let candidate = amounts.into_iter().find_map(|c| {
+            amounts.into_iter().find_map(|m| {
+                let low = [(f32::from(c) - 0.49) / 255.0, f32::from(m) / 255.0, 0.0, 0.0];
+                let high = [(f32::from(c) + 0.49) / 255.0, f32::from(m) / 255.0, 0.0, 0.0];
+                (shown.inks_rgb8(low) != shown.inks_rgb8(high)).then_some((low, high))
+            })
+        });
+        assert!(candidate.is_some(), "the deterministic ink set must expose fractional display differences");
+        let (low, high) = candidate.unwrap();
+        assert_eq!(low.map(|v| (v * 255.0).round() as u8), high.map(|v| (v * 255.0).round() as u8));
+        let color = |[c, m, y, k]: [f32; 4]| Color::cmyk(c, m, y, k);
+        assert_ne!(shown.color_rgb8(&cms, &color(low)), shown.color_rgb8(&cms, &color(high)));
+    }
+
+    /// Identical raster and swatch inks must beat a later RGB swatch at the raster's display color,
+    /// even when the interpolated display table rounds differently from direct color conversion.
+    #[test]
+    fn a_cmyk_library_swatch_matches_the_rasters_interpolated_key() {
+        let mut s = session(true);
+        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+        let shown = ShownInks::new(&cms);
+        let amounts = [17, 49, 81, 113, 145, 177, 209, 241];
+        let candidate = amounts.into_iter().find_map(|c| {
+            amounts.into_iter().find_map(|m| {
+                let ink = [c, m, 0, 0];
+                let color = Color::cmyk(f32::from(c) / 255.0, f32::from(m) / 255.0, 0.0, 0.0);
+                let raster = shown.rgb8(ink);
+                let direct = cms.display_rgb(&color).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                (raster != direct).then_some((ink, color, raster))
+            })
+        });
+        assert!(candidate.is_some(), "the deterministic ink set must expose interpolation rounding");
+        let (ink, own, raster) = candidate.unwrap();
+        let decoy = Color::rgb8(raster[0], raster[1], raster[2]);
+        assert_eq!(shown.color_rgb8(&cms, &decoy), raster, "the later swatch has the exact displayed RGB key");
+        let inks = Inks::new(40, 20, ink.repeat(800)).unwrap();
+        place(&mut s, ImageBlob::cmyk_tiff_with_icc(&inks, None).unwrap(), 40, 20);
+        s.edit("trace swatches", |d, _| {
+            d.swatches.clear();
+            d.swatches.extend([own, decoy].into_iter().enumerate().map(|(i, color)| Swatch {
+                name: format!("Trace {i}"),
+                paint: Paint::solid(color),
+                global: false,
+                spot: false,
+            }));
+            d.swatch_groups.clear();
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"mode": "color", "palette": "documentLibrary", "library": "document", "gradients": false});
+        let fills = traced_fills(&mut s, params);
+        assert!(!fills.is_empty());
+        assert!(fills.iter().all(|color| *color == own), "the image's own inks win over the later RGB swatch: {fills:?}");
+    }
+
+    /// With the image shown through the CMYK profile it embeds, Document Library matches swatches
+    /// by the colors they show as through that profile, and the path keeps the swatch's inks.
+    #[test]
+    fn a_cmyk_trace_library_matches_swatch_inks_through_the_embedded_profile() {
+        use vectorcraft_color::cms;
+        // A mid-tone blue well inside the gamut, so the decoy below round-trips accurately.
+        let ink = [128, 64, 0, 0];
+        let mut s = session(true);
+        // The embedded profile differs from the document's, which the keys made with
+        // [`Color::to_rgba8`] go through.
+        let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        let inks = Inks::new(40, 20, ink.repeat(800)).unwrap();
+        let id = place(&mut s, ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap(), 40, 20);
+        let shown_cms = Arc::new(crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc).with_cmyk_icc(&icc).unwrap());
+        let blue = Color::cmyk(128.0 / 255.0, 64.0 / 255.0, 0.0, 0.0);
+        let shown = ShownInks::new(&shown_cms).rgb8(ink);
+        // A decoy of other inks that shows as the region's color through the document's settings:
+        // keys made without the embedded profile pick it, while through that profile it shows away
+        // from the region and the blue swatch's own inks match it.
+        let shown_f = shown.map(|v| f32::from(v) / 255.0);
+        let working = cms::active();
+        let [c, m, y, k] = working.srgb_to_cmyk(shown_f, working.settings().intent);
+        let decoy = Color::cmyk(c, m, y, k);
+        let plain = |c: &Color| {
+            let [r, g, b, _] = c.to_rgba8(1.0);
+            apart([r, g, b].map(|v| f32::from(v) / 255.0), shown_f)
+        };
+        assert!(plain(&decoy) < plain(&blue), "shown={shown:?} decoy={decoy:?}");
+        assert!(apart(shown_cms.display_rgb(&decoy), shown_f) > 0.01);
+        s.edit("trace swatches", |d, _| {
+            d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
+            d.swatches.clear();
+            d.swatches.extend([blue, decoy].into_iter().enumerate().map(|(i, c)| Swatch {
+                name: format!("Trace {i}"),
+                paint: Paint::solid(c),
+                global: false,
+                spot: false,
+            }));
+            d.swatch_groups.clear();
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"mode": "color", "palette": "documentLibrary", "library": "document", "gradients": false});
+        let prepared = prepare(&s, "imageTrace.makeAndExpand", &json!({"params": params})).unwrap();
+        let traced = trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).unwrap();
+        assert!(traced.display);
+        assert!(!traced.res.paths.is_empty());
+        traced.hand_in(&mut s);
+        let fills = traced_fills(&mut s, params);
+        assert!(!fills.is_empty());
+        assert!(fills.iter().all(|c| *c == blue), "{fills:?}");
+    }
+
+    #[test]
+    fn a_cmyk_image_traces_as_its_inks_show() {
+        let mut s = session(false);
+        place(&mut s, three_inks(), 40, 20);
+        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 3}));
+        assert!(!fills.is_empty());
+        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+        let cyan = cms.display_rgb(&Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        // The file's samples read as RGB without a profile make cyan ink 0, 255, 255.
+        assert!(apart(cyan, [0.0, 1.0, 1.0]) > 0.1, "{cyan:?}");
+        let shown: Vec<[f32; 3]> = fills.iter().map(|c| cms.display_rgb(c)).collect();
+        assert!(shown.iter().any(|&c| apart(c, cyan) < 0.02), "{shown:?} {cyan:?}");
+        assert!(fills.iter().all(|c| matches!(c, Color::Rgb { .. })), "{fills:?}");
+    }
+
+    #[test]
+    fn a_cmyk_image_shown_through_its_embedded_profile_traces_as_it_shows() {
+        use vectorcraft_color::cms;
+        let mut s = session(true);
+        let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        let data = (0..800).flat_map(|i| if i % 40 < 20 { [255, 0, 0, 0] } else { [0, 0, 0, 0] }).collect();
+        let id = place(&mut s, ImageBlob::cmyk_tiff_with_icc(&Inks::new(40, 20, data).unwrap(), Some(&icc)).unwrap(), 40, 20);
+        s.edit("embedded", |d, _| {
+            d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
+            Ok(())
+        })
+        .unwrap();
+        let doc_cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+        let own = doc_cms.with_cmyk_icc(&icc).unwrap();
+        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let shown = own.display_rgb(&cyan);
+        // The two profiles show cyan ink differently, so the test tells them apart.
+        assert!(apart(shown, doc_cms.display_rgb(&cyan)) > 0.03, "{shown:?}");
+        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 2}));
+        assert!(fills.iter().all(|c| matches!(c, Color::Cmyk { .. })), "{fills:?}");
+        // The image's ink amounts mean other colors in the document's profile: the fill is the
+        // document's CMYK for the color the cyan shows as, not the image's cyan ink.
+        assert!(!fills.contains(&cyan), "{fills:?}");
+        assert!(fills.iter().any(|c| apart(doc_cms.display_rgb(c), shown) < 0.05), "{fills:?} {shown:?}");
+    }
+
+    #[test]
+    fn a_traced_gradient_of_a_cmyk_image_keeps_its_inks() {
+        let s = session(true);
+        let d = &s.doc().unwrap().doc;
+        let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(d));
+        // An image of black ink alone in steps, and cyan.
+        let counts: HashMap<[u8; 4], u32> = (0..=255u8).step_by(5).map(|k| ([0, 0, 0, k], 10)).chain([([255, 0, 0, 0], 10)]).collect();
+        let path = |color: [u8; 3], gradient| tr::TracedPath {
+            path: craft_geom::PathData::default(),
+            color,
+            pixels: 1,
+            stroke: None,
+            shape: None,
+            gradient,
+            square_caps: false,
+        };
+        let ramp =
+            tr::TracedGradient { start: Point::new(0.0, 0.0), end: Point::new(10.0, 0.0), stops: vec![(0.0, [70, 70, 70]), (1.0, [200, 200, 200])] };
+        let res = tr::TraceResult { paths: vec![path([128, 128, 128], Some(ramp.clone()))], ..Default::default() };
+        let inks = nearest_inks(counts, &shown, traced_colors(&res, None), &|_, _| true).unwrap();
+        let store = crate::cmd::paint::StoreIn::document(d);
+        let cms = crate::cmd::colormgmt::doc_cms(d);
+        let Paint::Gradient(paint) = traced_gradient(&ramp, craft_geom::Affine::IDENTITY, &|c| traced_color(store.as_ref(), Some(&cms), &inks, c))
+        else {
+            panic!("a traced gradient fills with a gradient");
+        };
+        for stop in &paint.gradient.stops {
+            assert!(matches!(stop.color, Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k } if k > 0.0), "{:?}", stop.color);
+        }
+    }
+
+    #[test]
+    fn nearest_inks_finds_the_closest_shown_color_in_any_cell() {
+        let s = session(true);
+        let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
+        let counts: HashMap<[u8; 4], u32> =
+            [[0, 0, 0, 255], [255, 0, 0, 0], [0, 200, 255, 0], [30, 30, 30, 60], [0, 0, 0, 0]].into_iter().map(|k| (k, 1)).collect();
+        let wanted = [[0, 0, 0], [255, 255, 255], [128, 128, 128], [255, 0, 0], [0, 255, 0], [40, 90, 200]];
+        let found = nearest_inks(counts.clone(), &shown, wanted, &|_, _| true).unwrap();
+        let d = |ink: [u8; 4], w: [u8; 3]| {
+            let rgb = shown.rgb8(ink);
+            (0..3).map(|k| (i32::from(rgb[k]) - i32::from(w[k])).pow(2)).sum::<i32>()
+        };
+        for w in wanted {
+            let best = counts.keys().map(|&k| d(k, w)).min().unwrap();
+            assert_eq!(d(found[&w], w), best, "{w:?} → {:?}", found[&w]);
+        }
+        // A shown color met exactly is its own ink.
+        let k = shown.rgb8([0, 0, 0, 255]);
+        assert_eq!(nearest_inks(counts, &shown, [k], &|_, _| true).unwrap()[&k], [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn nearest_inks_breaks_a_tie_across_cells_by_pixel_count() {
+        // 15 (cells hold 16 values) is 1 from 14 in its own cell and 1 from 16 in the next one,
+        // which more pixels hold.
+        let held = [([14, 0, 0], [0, 0, 0, 255], 1), ([16, 0, 0], [0, 255, 0, 0], 9)];
+        assert_eq!(nearest_held(held, [[15, 0, 0]], &|_, _| true).unwrap()[&[15, 0, 0]], [0, 255, 0, 0]);
+        // 31 is 17 from 14, one cell back, and from 48, two cells on.
+        let held = [([14, 0, 0], [0, 0, 0, 255], 1), ([48, 0, 0], [0, 255, 0, 0], 9)];
+        assert_eq!(nearest_held(held, [[31, 0, 0]], &|_, _| true).unwrap()[&[31, 0, 0]], [0, 255, 0, 0]);
+    }
 }

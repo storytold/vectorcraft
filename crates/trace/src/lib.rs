@@ -91,9 +91,7 @@ pub use params::{Method, Mode, PRESET_NAMES, Palette, TraceParams, enhanced_pres
 pub use pipeline::{TraceResult, TraceSteps, TracedPath, trace, trace_watched, trace_within};
 #[cfg(test)]
 use pipeline::{clear_background, label_extents};
-#[cfg(test)]
-use raster::fit_size;
-pub use raster::{MAX_PIXELS, MAX_SOURCE_PIXELS, Raster, TraceError};
+pub use raster::{MAX_PIXELS, MAX_SOURCE_PIXELS, Raster, TraceError, fit_size};
 
 #[cfg(test)]
 mod tests;
