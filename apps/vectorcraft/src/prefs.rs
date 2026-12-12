@@ -112,7 +112,7 @@ pub(crate) struct Unsaved {
     sampled: Option<Instant>,
     /// The last accepted local snapshot, kept separate from values merged from other windows.
     local: Option<AppSettings>,
-    /// A rejected snapshot, used only to avoid repeating the same failure notice.
+    /// The last rejected local snapshot, kept until a corrected or reverted sample is accepted.
     rejected: Option<AppSettings>,
 }
 
@@ -238,7 +238,7 @@ pub(crate) fn save_tick(app: &mut VectorcraftApp, store: &SharedSettings<AppSett
     }
     let tick = store.tick(now);
     redraw |= match tick.status {
-        SaveStatus::Saved => unsaved.saved(app),
+        SaveStatus::Saved => unsaved.rejected.is_none() && unsaved.saved(app),
         SaveStatus::Failed(e) => {
             let failed = unsaved.failed(&e);
             unsaved.show(app, changed || failed)
@@ -766,6 +766,62 @@ mod tests {
             clock.advance(SAVE_EVERY);
             save_tick(&mut app, &store, &mut unsaved, clock.now());
             assert_eq!(app.ui.status, "Opened", "the earlier rejected sample no longer counts as a local change");
+        }
+    }
+
+    /// Saving an older valid snapshot cannot dismiss a newer rejection. Only correcting or
+    /// reverting the rejected edit clears the notice, including after another write failure.
+    #[test]
+    fn saving_an_older_snapshot_keeps_the_rejection_notice() {
+        for keep_edit in [false, true] {
+            let dir = temp();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            let file = dir.path().join("config.toml");
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            app.ui.help_bar = !app.ui.help_bar;
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(store.lock().is_dirty(), "the valid snapshot waits for retry");
+            app.session.prefs.tool_settings.insert("pen".into(), serde_json::json!({"size": u64::MAX}).as_object().unwrap().clone());
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(unsaved.rejected.is_some(), "the newer snapshot cannot be serialized");
+            let notice = app.ui.status.clone();
+            assert!(notice.contains("not being saved"), "{notice}");
+            std::fs::remove_dir(&file).unwrap();
+            clock.advance(Duration::from_millis(1));
+            let due = save_tick(&mut app, &store, &mut unsaved, clock.now()).unwrap();
+            assert!(!store.lock().is_dirty(), "the older valid snapshot was saved");
+            assert_eq!(app.ui.status, notice, "saving older settings does not dismiss the rejection");
+            assert_eq!(unsaved.message.as_ref(), Some(&notice));
+            assert!(due > clock.now(), "no redraw is needed while the notice stays up");
+            assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar);
+            assert!(!saved_prefs(dir.path()).tool_settings.contains_key("pen"), "the rejected setting was not saved");
+            app.session.prefs.tool_settings.remove("pen");
+            if keep_edit {
+                app.ui.help_bar = !app.ui.help_bar;
+                // The corrected snapshot must also survive a failed write before recovery.
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+            }
+            clock.advance(SAVE_EVERY);
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            assert!(unsaved.rejected.is_none(), "the corrected or reverted sample is accepted");
+            if keep_edit {
+                assert!(app.ui.status.contains("not being saved"), "a failed corrected write keeps a notice");
+                assert!(store.lock().is_dirty());
+                std::fs::remove_dir(&file).unwrap();
+                clock.advance(SAVE_EVERY);
+                save_tick(&mut app, &store, &mut unsaved, clock.now());
+            }
+            assert!(app.ui.status.is_empty(), "recovery dismisses the notice");
+            assert!(unsaved.message.is_none());
+            assert_eq!(saved(dir.path()).ui.help_bar, app.ui.help_bar, "the accepted settings reach disk");
         }
     }
 
