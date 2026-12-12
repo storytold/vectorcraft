@@ -153,7 +153,10 @@ fn gray_alpha_and_two_spot_tints_keep_distinct_colors() {
         im.xf = Affine::translate((10.0, 25.0)) * Affine::scale(10.0);
     }
     d.insert(d.default_layer(), 1, second).unwrap();
-    let svg = export_full(&d, &ExportOptions { artboard: Some(0), ..Default::default() }, None).svg;
+    let out = export_full(&d, &ExportOptions { artboard: Some(0), ..Default::default() }, None);
+    // Both tints are of one spot ink.
+    assert_eq!(out.warnings, ["SVG has only RGB colors: 1 CMYK, Lab or spot color is written as sRGB"]);
+    let svg = out.svg;
     assert_eq!(svg.matches("<mask id=\"colorize-mask").count(), 2);
     assert!(svg.contains("#ff0000") && svg.contains("#ff8080"), "{svg}");
     let linked = export_full(&d, &ExportOptions { images: ImageMode::Link, artboard: Some(0), ..Default::default() }, None);
@@ -176,7 +179,10 @@ fn gray_midtone_uses_process_cmyk_display_color() {
         assert!((i16::from(actual[i]) - i16::from(expected[i])).abs() <= 2, "{actual:?}, expected {expected:?}");
     }
     assert_eq!(white, [255; 4]);
-    assert!(out.warnings.is_empty());
+    assert_eq!(out.warnings, ["SVG has only RGB colors: 1 CMYK, Lab or spot color is written as sRGB"]);
+    // SVG Tiny bakes the color into the image's pixels: still converted.
+    let tiny = export_full(&d, &ExportOptions { profile: Profile::Tiny12, artboard: Some(0), ..Default::default() }, None);
+    assert_eq!(tiny.warnings, ["SVG has only RGB colors: 1 CMYK, Lab or spot color is written as sRGB"]);
 }
 
 #[test]

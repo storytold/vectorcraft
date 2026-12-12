@@ -2290,6 +2290,23 @@ fn removing_a_series_marks_top_row_keeps_the_paint_now_on_top() {
     top_row_command_keeps_blue(&mut s, id, &blue, "appearance.removeItem", &json!({"ids": [bar.0], "index": upper}));
 }
 
+/// An Eyedropper pick of some attributes onto a series mark writes its top fill, which the graph keeps, also with its
+/// lower fill as the active row.
+#[test]
+fn the_eyedropper_on_a_series_mark_writes_the_top_fill_the_graph_keeps() {
+    let (mut s, id, _, bar, lower, upper) = two_fills();
+    let r = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"ids": [r.0], "color": "#ff0000"})).unwrap();
+    s.execute("select.set", &json!({"ids": [bar.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": lower})).unwrap();
+    let lower_was = s.doc().unwrap().doc.node(bar).unwrap().appearance.fill_at(Some(lower)).unwrap().paint.clone();
+    s.execute("appearance.copyFrom", &json!({"source": r.0, "pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    let n = s.doc().unwrap().doc.node(bar).unwrap().clone();
+    let red = Paint::solid(vectorcraft_color::Color::from_hex("#ff0000").unwrap());
+    assert_eq!((&n.appearance.fill_at(Some(upper)).unwrap().paint, &n.appearance.fill_at(Some(lower)).unwrap().paint), (&red, &lower_was));
+    assert_eq!(spec(&s, id).series_paints[0].fill.as_ref(), Some(&red));
+}
+
 /// Moving a lower row above the others makes the graph keep its paint.
 #[test]
 fn moving_a_row_to_a_series_marks_top_keeps_its_paint() {
@@ -8803,6 +8820,24 @@ fn the_eyedropper_on_a_label_is_kept_for_its_kind() {
     s.execute("appearance.copyFrom", &json!({"source": r.0, "ids": [c.0], "append": true})).unwrap();
     let looks = redrawn_label_rows(&mut s, id);
     assert!(rows_of(&looks, "Q3").0.iter().any(|(fill, hex, _, _)| *fill && hex == "#abcdef"), "{looks:?}");
+}
+
+/// A label with a fill row of its own still takes the Eyedropper's paints on its characters, which its kind keeps.
+#[test]
+fn the_eyedropper_on_a_label_with_its_own_rows_paints_its_characters() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let r = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"ids": [r.0], "color": "#00ff00"})).unwrap();
+    let c = text_id(&s, id, "Axes", "Q2");
+    s.execute("appearance.addFill", &json!({"ids": [c.0]})).unwrap();
+    let pick = json!({"source": r.0, "ids": [c.0], "pickUp": {"appearance": {"stroke": {"weight": false}}}});
+    s.execute("appearance.copyFrom", &pick).unwrap();
+    let NodeKind::Text(t) = &label_node(&s, id, "Axes", "Q2").kind else { panic!("not type") };
+    assert_eq!(t.runs[0].style.fill.color().map(|c| c.to_hex()).as_deref(), Some("#00ff00"), "the label itself, before the graph is drawn again");
+    let looks = label_looks(&mut s, id);
+    assert!(looks.iter().any(|(t, _, fill)| t == "Q3" && fill == "#00ff00"), "every category label: {looks:?}");
 }
 
 /// Kept rows read from a saved graph's label styles are held to the ranges the controls keep to, and a place for the

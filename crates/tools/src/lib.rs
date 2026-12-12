@@ -182,6 +182,10 @@ pub trait Tool: Send {
     fn busy(&self) -> bool {
         false
     }
+    /// Can releasing the held press edit the document?
+    fn edits_on_release(&self) -> bool {
+        true
+    }
     /// Is a drag moving, scaling or rotating the selection (the canvas then hides the bounding box,
     /// so only the art is seen going with the pointer, except during a handle resize, and during a
     /// move with General › Show Bounding Box While Moving and Drawing on)?
