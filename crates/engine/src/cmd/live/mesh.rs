@@ -59,7 +59,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                     Paint::Gradient(g) => {
                         path.bounds().and_then(|b| GradientMesh::for_path_shaded(&path, rows, cols, &*gradient_sampler(&g, b, d), app, highlight))
                     }
-                    p => GradientMesh::for_path(&path, rows, cols, p.color().unwrap_or(Color::WHITE), app, highlight),
+                    p => GradientMesh::for_path_painted(&path, rows, cols, &p, app, highlight),
                 }
             };
             let Some(mut m) = m else { continue };
@@ -313,19 +313,32 @@ pub(super) fn whole(x: f64, key: &str, cmd: &str) -> Result<f64> {
     if x.fract() == 0.0 { Ok(x) } else { Err(bad(cmd, format!("`{key}` must be a whole number"))) }
 }
 
+/// The solid paint a command gives a mesh point: the color of `swatch` at `tint` (linked to it
+/// when it is a global or spot color), else `color`; `None` without either.
+fn point_paint(s: &Session, p: &Value, cmd: &str) -> Result<Option<Paint>> {
+    let color = color_param(p, "color", cmd)?.map(|c| Paint::solid(crate::cmd::paint::new_color(s, p, c)));
+    let tint = crate::cmd::paint::tint_param(p, cmd)?;
+    match p.get("swatch") {
+        None | Some(Value::Null) if tint.is_some() => Err(bad(cmd, "`tint` goes with a global or spot `swatch`")),
+        None | Some(Value::Null) => Ok(color),
+        Some(Value::String(name)) => crate::cmd::paint::swatch_solid(&s.doc()?.doc, name, tint).map(Some).map_err(|e| bad(cmd, e)),
+        Some(_) => Err(bad(cmd, "`swatch` must be a swatch name")),
+    }
+}
+
 pub(super) fn mesh_set_color(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.setPointColor";
     check_numbers(p, &["opacity"], C)?;
     crate::cmd::paint::check_keep_model(p, C)?;
     let items = point_items(p, C)?;
-    let color = color_param(p, "color", C)?.map(|c| crate::cmd::paint::new_color(s, p, c));
+    let paint = point_paint(s, p, C)?;
     let opacity = p.get("opacity").and_then(Value::as_f64);
-    if color.is_none() && opacity.is_none() {
+    if paint.is_none() && opacity.is_none() {
         return Err(bad(C, "missing `color` or `opacity`"));
     }
     with_points(s, &items, C, "Mesh Point Color", false, |pt| {
-        if let Some(c) = color {
-            pt.color = c;
+        if let Some(c) = &paint {
+            pt.set_paint(c);
         }
         if let Some(o) = opacity {
             pt.opacity = o.clamp(0.0, 1.0) as f32;
@@ -373,11 +386,11 @@ pub(super) fn mesh_add_line(s: &mut Session, p: &Value) -> Result<Value> {
     crate::cmd::paint::check_keep_model(p, C)?;
     check_numbers(p, &["tolerance"], C)?;
     let tol = f64_or(p, "tolerance", 0.0).max(0.0);
-    let color = color_param(p, "color", C)?.map(|c| crate::cmd::paint::new_color(s, p, c));
+    let paint = point_paint(s, p, C)?;
     let add = move |m: &mut GradientMesh| {
         let i = m.add_lines_at(q, tol).ok_or_else(|| bad(C, "point is outside the mesh"))?;
-        if let Some(c) = color {
-            m.points[i].color = c;
+        if let Some(c) = &paint {
+            m.points[i].set_paint(c);
         }
         Ok(i)
     };

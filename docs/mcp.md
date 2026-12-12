@@ -18966,7 +18966,7 @@ right/left/down/up; none stored means the smooth mesh through the points, as old
 shows its mesh; the Mesh tool and Direct Selection drag its points and the clicked point's handles, and the Mesh tool
 adds a row and a column where it clicks inside. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
 the mesh's outline (within a millionth of a point) on any side without `tolerance`; a point outside needs `tolerance`. `object.mesh.addLine` at a point that is already a mesh
-point adds no line and records no undo step unless its `color` changes a gradient mesh's point (a mesh envelope's points
+point adds no line and records no undo step unless its `color` or `swatch` changes a gradient mesh's point (a mesh envelope's points
 have no color). `press_key` Escape during a drag of a point or handle of a mesh
 envelope or a gradient mesh cancels it: the point goes back and no undo step is added.
 
@@ -19021,7 +19021,8 @@ bar shows the first picked point's opacity.
 
 A solid color dragged from the Color or Swatches panel or a Fill proxy and dropped on a selected gradient mesh, while the
 Fill proxy is active, recolors the mesh point under the pointer (within 5 screen pixels), else the four points around the
-patch there, as `object.mesh.setPointColor {id, points, color, keepModel: true}`. With a gradient mesh selected and a
+patch there, as `object.mesh.setPointColor {id, points, color, keepModel: true}` (with `swatch` and `tint` instead for a
+color linked to a swatch of the document). With a gradient mesh selected and a
 solid fill color set, a plain Eyedropper click does the same with the fill color: on a point of any selected mesh, or
 inside a patch of the selected mesh the click hits. A gradient, a pattern, a fill of None, a stroke proxy or a mesh that
 is not selected keeps the earlier behavior (the whole object takes the paint, and the Eyedropper copies the appearance),
@@ -19031,7 +19032,14 @@ the 5-pixel reach is VectorCraft's own.
 
 `object.mesh.movePoints {id, points: [index…], dx, dy}` (or `{items: [{id, points}…], dx, dy}` over several meshes)
 moves points by (dx, dy), their handles with them; `object.mesh.setPointColor` takes `points` or `items` the same
-way to colour or fade several points at once. An index out of range, an index that is not a whole number ≥ 0, or a
+way to colour or fade several points at once. `object.mesh.setPointColor` and `object.mesh.addLine` take a color swatch
+by `swatch` instead of `color`, at `tint` % of a global or spot one; a swatch that does not exist, and a `tint` without
+`swatch`, are refused. Points colored from a global or spot swatch (by these commands, by `paint.setFill` on picked
+points, or by `object.mesh.create` on an object filled with it) stay linked to it: an edit of the swatch recolors them
+at their tint, separations print a spot ink's tints on its plate, and new lines between them take the tint between.
+Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading supports at most
+32 total colorants, including process inks. PDF export warns when inks cannot share that space or when expansion of a
+translucent mesh, or another mesh that cannot be written as a smooth shading, drops spot ink from mixed areas. A plain color drops the link. An index out of range, an index that is not a whole number ≥ 0, or a
 move past the coordinate range fails and changes nothing. A call that changes no point (no points named, a move by
 (0, 0), the colour a point already has) changes nothing and records no undo step.
 

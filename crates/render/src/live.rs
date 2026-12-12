@@ -736,11 +736,9 @@ mod tests {
         // GUARDS: patches that narrow to slivers (here fanning out from nearly one point) draw as many sub-pixel quads;
         // with hard edges each was dropped below half coverage, leaving holes through the mesh.
         use vectorcraft_doc::live::MeshPoint;
-        let point = |x: f64, y: f64, handles: [(f64, f64); 4]| MeshPoint {
-            p: craft_geom::Point::new(x, y),
-            color: vectorcraft_color::Color::rgb(0.7, 0.8, 0.9),
-            opacity: 1.0,
-            handles: handles.map(|(x, y)| Vec2::new(x, y)),
+        let point = |x: f64, y: f64, handles: [(f64, f64); 4]| {
+            let color = vectorcraft_color::Color::rgb(0.7, 0.8, 0.9);
+            MeshPoint::new(craft_geom::Point::new(x, y), color, 1.0, handles.map(|(x, y)| Vec2::new(x, y)))
         };
         let rows = [
             ((100.0, 60.0), (84.0, 46.0)),
