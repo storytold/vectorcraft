@@ -25,7 +25,7 @@ use wasm_bindgen::JsCast as _;
 use crate::file_drops::{DragPosition, DropBatch, FileDrops};
 use crate::locks::WebLocks;
 use crate::pencil::SharedPointers;
-use crate::read_budget::{ReadBudget, unread_text};
+use crate::read_budget::{ReadBudget, UnreadFiles};
 
 pub(crate) type Inbox = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
@@ -48,8 +48,8 @@ type DragPos = Rc<Cell<Option<DragPosition>>>;
 #[derive(Default)]
 struct Pasted {
     flavour: Option<(Flavour, egui::Modifiers)>,
-    /// The status line for the last pasted file that was not read ([`crate::read_budget`]).
-    unread: Option<String>,
+    /// Rejections from completed paste batches waiting for a visible frame ([`crate::read_budget`]).
+    unread: UnreadFiles,
     ctx: Option<egui::Context>,
 }
 
@@ -292,7 +292,7 @@ fn track_drag(canvas: &web_sys::HtmlCanvasElement, pos: &DragPos) {
 /// Take pictures and files pasted into the page (egui reads a paste's text only): a paste without
 /// text hands the first of its files that is art (a bitmap, SVG, PDF, a metafile) to the next
 /// frame. Text, SVG markup among it, is left to egui. A file is read only when its size fits under
-/// `reads`; one that does not is named on the status line.
+/// `reads`; rejected files are named together on the status line when the batch finishes.
 fn track_paste(pasted: &Rc<RefCell<Pasted>>, reads: &ReadBudget) {
     let Some(window) = web_sys::window() else { return };
     let (pasted, reads) = (pasted.clone(), reads.clone());
@@ -309,15 +309,12 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>, reads: &ReadBudget) {
         let files: Vec<web_sys::File> = (0..files.length()).filter_map(|i| files.get(i)).collect();
         let (pasted, reads) = (pasted.clone(), reads.clone());
         wasm_bindgen_futures::spawn_local(async move {
+            let mut unread = UnreadFiles::default();
             for file in files {
                 let reserved = match reads.reserve(file.size()) {
                     Ok(reserved) => reserved,
                     Err(why) => {
-                        let mut p = pasted.borrow_mut();
-                        p.unread = Some(unread_text(&file.name(), why));
-                        if let Some(ctx) = &p.ctx {
-                            ctx.request_repaint();
-                        }
+                        unread.push(&file.name(), why);
                         continue;
                     }
                 };
@@ -332,11 +329,13 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>, reads: &ReadBudget) {
                 if let Some(mime) = file_flavour(&file.name(), bytes.get(..FILE_HEAD).unwrap_or(&bytes), &PASTE_ORDER) {
                     let mut p = pasted.borrow_mut();
                     p.flavour = Some((Flavour { mime, data: bytes }, held));
-                    if let Some(ctx) = &p.ctx {
-                        ctx.request_repaint();
-                    }
-                    return;
+                    break;
                 }
+            }
+            let mut p = pasted.borrow_mut();
+            p.unread.append(unread);
+            if let Some(ctx) = &p.ctx {
+                ctx.request_repaint();
             }
         });
     });
@@ -495,13 +494,10 @@ impl eframe::App for WebShell {
         let ctx = ui.ctx().clone();
         if let Some(app) = &mut self.app {
             // Deliver host input in a visible UI pass. Hidden tabs only run `logic`.
-            let (pasted, unread) = {
+            let (pasted, mut unread) = {
                 let mut p = self.host.pasted.borrow_mut();
-                (p.flavour.take(), p.unread.take())
+                (p.flavour.take(), std::mem::take(&mut p.unread))
             };
-            if let Some(text) = unread {
-                app.status(text);
-            }
             if let Some((f, held)) = pasted {
                 app.paste_from_host(&ctx, f, held);
             }
@@ -514,7 +510,7 @@ impl eframe::App for WebShell {
                     let reserved = match self.host.reads.reserve(size) {
                         Ok(reserved) => reserved,
                         Err(why) => {
-                            app.status(unread_text(&name, why));
+                            unread.push(&name, why);
                             continue;
                         }
                     };
@@ -537,6 +533,9 @@ impl eframe::App for WebShell {
                         }
                     });
                 }
+            }
+            if let Some(text) = unread.take_text() {
+                app.status(text);
             }
             app.ui(ui);
             // The hosting page hears when unsaved changes appear or go away.

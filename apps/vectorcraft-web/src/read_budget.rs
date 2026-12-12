@@ -29,6 +29,28 @@ pub(crate) fn unread_text(name: &str, why: Unread) -> String {
     }
 }
 
+/// Rejections waiting for a visible frame, kept together instead of replacing the status per file.
+#[derive(Default)]
+pub(crate) struct UnreadFiles(Vec<String>);
+
+impl UnreadFiles {
+    pub(crate) fn push(&mut self, name: &str, why: Unread) {
+        self.0.push(unread_text(name, why));
+    }
+
+    pub(crate) fn append(&mut self, mut batch: Self) {
+        self.0.append(&mut batch.0);
+    }
+
+    /// Consume all pending rejections as one status, leaving a successful batch's status alone.
+    pub(crate) fn take_text(&mut self) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
+        Some(std::mem::take(&mut self.0).join("; "))
+    }
+}
+
 /// The bytes held by reads of dropped and pasted files still running, shared by every such read of the page.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReadBudget(Rc<Cell<usize>>);
@@ -121,5 +143,56 @@ mod tests {
         let busy = unread_text("b.png", Unread::Busy { size: 40.0, held: 1234 });
         assert!(busy.contains("40 bytes") && busy.contains("1234 bytes"), "{busy}");
         assert!(unread_text("c.png", Unread::NoSize).contains("size"));
+    }
+
+    #[test]
+    fn unread_files_keep_every_filename_and_reason() {
+        let mut unread = UnreadFiles::default();
+        unread.push("a.png", Unread::TooLarge { size: CAP + 1.0 });
+        unread.push("b.png", Unread::TooLarge { size: CAP + 2.0 });
+        let mut next = UnreadFiles::default();
+        next.push("c.png", Unread::Busy { size: 40.0, held: 1234 });
+        next.push("d.png", Unread::NoSize);
+        unread.append(next);
+        let text = unread.take_text().expect("rejections produce a status");
+        for name in ["a.png", "b.png", "c.png", "d.png"] {
+            assert!(text.contains(name), "missing {name}: {text}");
+        }
+        assert!(text.contains(&(CAP + 1.0).to_string()), "{text}");
+        assert!(text.contains(&(CAP + 2.0).to_string()), "{text}");
+        assert!(text.contains("40 bytes") && text.contains("1234 bytes"), "{text}");
+        assert!(text.contains("didn't report its size"), "{text}");
+        assert_eq!(unread.take_text(), None, "delivered rejections are not repeated");
+    }
+
+    #[test]
+    fn unread_files_leave_a_successful_batch_status_alone() {
+        let mut unread = UnreadFiles::default();
+        assert_eq!(unread.take_text(), None);
+        unread.push("bad.png", Unread::NoSize);
+        let first = unread.take_text().expect("one rejected file produces a status");
+        assert!(first.contains("bad.png"), "{first}");
+        assert_eq!(unread.take_text(), None, "the next successful batch has no rejection status");
+        unread.push("later.png", Unread::NoSize);
+        let later = unread.take_text().expect("a later failure still produces a status");
+        assert!(later.contains("later.png"), "{later}");
+        assert!(!later.contains("bad.png"), "{later}");
+    }
+
+    #[test]
+    fn a_failed_read_releases_only_its_own_reservation() {
+        let budget = ReadBudget::default();
+        let other = budget.reserve(CAP / 2.0).expect("a concurrent read fits");
+        let read = || -> Result<(), &str> {
+            let _held = budget.reserve(CAP / 2.0).expect("the remaining capacity fits");
+            Err("read failed")
+        };
+        assert_eq!(read(), Err("read failed"));
+        assert_eq!(budget.held(), MAX_OPEN_BYTES / 2, "only the concurrent read still holds bytes");
+        let retry = budget.reserve(CAP / 2.0).expect("a failed read gives its capacity back");
+        drop(other);
+        assert_eq!(budget.held(), MAX_OPEN_BYTES / 2, "the retry keeps its own bytes");
+        drop(retry);
+        assert_eq!(budget.held(), 0);
     }
 }
