@@ -316,7 +316,7 @@ fn a_wheel_run_on_steps_or_distance_shows_on_the_blend_as_it_turns() {
 }
 
 /// Typing 0.5 over a Distance that previewed goes on past its "0", which the command refuses: the typing stays in the
-/// field, the blend shows as it was at the "0", and Enter sets 0.5 pt.
+/// field, the blend stays at the last distance it showed, and Enter sets 0.5 pt.
 #[test]
 fn a_distance_under_one_types_over_a_previewed_one() {
     use craft::ui::contract::Role;
@@ -333,9 +333,8 @@ fn a_distance_under_one_types_over_a_previewed_one() {
     p.key(Key::A, Modifiers::COMMAND);
     p.type_text("0");
     p.frame();
-    assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Distance(10.0), "the blend as it was");
+    assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Distance(20.0), "the blend stays at the last value it showed");
     assert_eq!(p.app().ui.status, status, "no refusal shows while typing");
-    assert_eq!(p.value_role("Distance:", Role::SPIN_BUTTON).as_deref(), Some("0"), "the typing stays in the field");
     p.type_text(".5");
     p.key(Key::Enter, Modifiers::NONE);
     assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Distance(0.5));

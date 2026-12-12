@@ -11,7 +11,7 @@
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use craft::behavior::{CancelReason, IconId};
+use craft::behavior::IconId;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, EditResponse, Entry, FieldLabelRole, Props as _, Show as _, ShowContainer as _, SideLabel, clicked};
@@ -31,7 +31,7 @@ use crate::VectorcraftApp;
 use crate::dialogs::blend_options::SPACING;
 // PLAN: assumed `edits` module path for wg.A16 and `widgets::general_lengths` for cv.B5b
 use crate::canvas::general_lengths;
-use crate::edits::{EditPath, apply_edits, apply_number, end_preview};
+use crate::edits::{EditPath, apply_edits, apply_number};
 
 pub const ID: &str = "blend";
 
@@ -167,14 +167,13 @@ pub(super) fn edit_target(app: &VectorcraftApp, ctx: &egui::Context) -> EditTarg
 /// With a blend selected (`selected`), the art shows each value of a scrub or a wheel run as it comes and the gesture
 /// is one undo step. Without one the value is the spacing new blends start with, a preference no undo step holds: it is
 /// set when the gesture ends, so Escape leaves it as it was. The command refuses a distance of 0: the "0" of a "0.5"
-/// being typed shows the blend as it was, and a 0 entered shows the refusal.
+/// being typed leaves the blend at the last value it showed, and a 0 entered shows the refusal. (A field drops what is
+/// typed when its value changes under it, so the "0" does not put the blend back.)
 fn apply_count(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, selected: bool, params: impl Fn(f64) -> Value) {
-    apply_number(app, edit, |app, count, phase| {
-        if count <= 0.0 && phase == Live::Dragging {
-            end_preview(app, CancelReason::Dismissed);
-        } else if selected {
-            live_run(app, "Blend Options", "object.blend.options", params(count), phase);
-        } else if phase == Live::Released {
+    apply_number(app, edit, |app, count, phase| match phase {
+        Live::Dragging if count <= 0.0 || !selected => {}
+        _ if selected => live_run(app, "Blend Options", "object.blend.options", params(count), phase),
+        _ => {
             app.run("object.blend.options", params(count)).ok();
         }
     });

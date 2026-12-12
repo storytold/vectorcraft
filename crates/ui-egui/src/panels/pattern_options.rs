@@ -4,7 +4,7 @@
 //! Bounds; Save a Copy / Done / Cancel. Outside editing mode it lists the document's patterns with
 //! an Edit button.
 
-use craft::behavior::{CancelReason, IconId};
+use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
@@ -28,7 +28,7 @@ use super::attributes::side_name;
 use super::{Live, live_run};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
-use crate::edits::{apply_number, end_preview};
+use crate::edits::apply_number;
 
 const TILE_LABELS: [&str; 5] = ["Grid", "Brick by Row", "Brick by Column", "Hex by Column", "Hex by Row"];
 const BRICK: [(&str, f64); 4] = [("1/2", 0.5), ("1/3", 1.0 / 3.0), ("1/4", 0.25), ("1/5", 0.2)];
@@ -56,19 +56,18 @@ fn set(app: &mut VectorcraftApp, name: &str, mut p: Value) {
     }
 }
 
-/// The `pattern.options` parameters of a number field's value in its phase (`None`: a value the pattern cannot take, which
-/// puts back the tiling the edit began with).
+/// The `pattern.options` parameters of a number field's value in its phase (`None`: the tiling stays at the last value it
+/// showed). A field drops what is typed when its value changes under it, so a refused value does not put the tiling back.
 type NumberParams = dyn Fn(f64, Live) -> Option<Value>;
 
 /// Applies a number field's edits to pattern `name`: the tiling shows each value of a scrub or a wheel run as it
 /// comes, and the gesture is one undo step.
 fn set_number(app: &mut VectorcraftApp, name: &str, edit: &EditResponse<Option<f64>>, params: &NumberParams) {
-    apply_number(app, edit, |app, v, phase| match params(v, phase) {
-        Some(mut p) => {
+    apply_number(app, edit, |app, v, phase| {
+        if let Some(mut p) = params(v, phase) {
             p["name"] = json!(name);
             live_run(app, "Pattern Options", "pattern.options", p, phase);
         }
-        None => end_preview(app, CancelReason::Dismissed),
     });
 }
 
@@ -166,8 +165,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         let out =
                             NumberField::length(label.to_owned(), Bind::given(Some(value)), lengths).edit_target(target).enabled(!sized).show(ui);
                         let keep = linked || out.submit_mods.cmd;
-                        // `pattern.options` refuses 0 and less: the "0" of a "0.5" being typed shows the tile as it was,
-                        // and a 0 entered shows the refusal.
+                        // `pattern.options` refuses 0 and less: the "0" of a "0.5" being typed leaves the tile alone, and
+                        // a 0 entered shows the refusal.
                         let params = move |v: f64, phase| (v > 0.0 || phase == Live::Released).then(|| json!({ key: v, "proportional": keep }));
                         numbers.push((out.edit, Box::new(params)));
                     });
@@ -498,33 +497,45 @@ mod tests {
         assert!(st.doc.pattern("Dots").is_none(), "the old name is gone");
     }
 
-    /// Undo during a wheel run restores the tile and prevents the pending commit from changing it again.
+    /// Undo drops a Width typed and not yet entered, though it takes back another option and leaves the width as it was.
     #[test]
-    fn undo_during_a_wheel_run_keeps_the_restored_tile() {
-        let mut panel = editing_panel();
-        panel.app().run("pattern.options", json!({"name": "Dots", "dimCopies": 30})).unwrap();
-        panel.wheel_field("Width", 2);
-        assert!(tile_size(&panel).0 > 10.0, "the wheel previews a wider tile");
-        panel.app().run("edit.undo", json!({})).unwrap();
-        assert_eq!(tile_size(&panel), (10.0, 10.0));
-        panel.end_wheel();
-        assert_eq!(tile_size(&panel), (10.0, 10.0), "the pending commit leaves the restored tile alone");
-        assert!(panel.app().session.active().unwrap().doc.pattern("Dots").is_some(), "the pattern still exists");
-    }
-
-    /// A width of 0 typed over a width that previewed puts the tile back: nothing of the earlier value is left for a
-    /// press on the canvas to keep.
-    #[test]
-    fn a_width_of_zero_leaves_no_preview_of_the_width_typed_before_it() {
+    fn undo_drops_an_unfinished_width() {
         use egui::{Key, Modifiers};
         let mut panel = editing_panel();
+        panel.app().run("pattern.options", json!({"name": "Dots", "dimCopies": 30})).unwrap();
         panel.click_role("Width", craft::ui::contract::Role::SPIN_BUTTON);
         panel.key(Key::A, Modifiers::COMMAND);
-        panel.type_text("30");
-        assert_eq!(tile_size(&panel), (30.0, 10.0), "the typed width shows");
-        panel.key(Key::A, Modifiers::COMMAND);
-        panel.type_text("0");
-        assert_eq!(tile_size(&panel), (10.0, 10.0));
+        panel.type_text("20+");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        panel.type_text("1");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(tile_size(&panel), (1.0, 10.0), "the width takes 1 pt, not 20+1");
+    }
+
+    /// Typing 0.5 over a width that showed goes on past its "0", and a 0 entered there puts back the width the edit began
+    /// with and shows the refusal.
+    #[test]
+    fn a_width_of_zero_types_over_a_previewed_one() {
+        use egui::{Key, Modifiers};
+        let mut panel = editing_panel();
+        let type_zero =|panel: &mut Panel| {
+            panel.click_role("Width", craft::ui::contract::Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("30");
+            assert_eq!(tile_size(panel).0, 30.0, "the typed width shows");
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("0");
+            panel.frame();
+        };
+        type_zero(&mut panel);
+        panel.type_text(".5");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(tile_size(&panel), (0.5, 10.0));
+        type_zero(&mut panel);
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(tile_size(&panel), (0.5, 10.0), "the width before the edit");
+        assert!(panel.app().ui.status.contains("width must be"), "{}", panel.app().ui.status);
         assert!(!panel.app().session.in_interaction(), "no preview is open");
     }
 

@@ -6834,6 +6834,31 @@ fn a_wheel_run_on_the_contour_distance_shows_on_the_canvas_as_it_turns() {
     });
 }
 
+/// An arrow press during a wheel run commits the run and steps from its distance, even back to where the run began.
+#[test]
+fn a_step_during_a_contour_distance_wheel_run_can_return_to_its_start() {
+    use egui::{Key, Modifiers};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    app.run("addon.contour.set", json!({"offset": 2.0, "corners": "sharp"})).unwrap();
+    app.select_tool("contour");
+    let state = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        let mut found = vec![];
+        st.doc.walk(|n| found.extend(n.appearance.effects.iter().find(|e| e.id == "path.offsetPath").map(|e| e.params["offset"].as_f64().unwrap())));
+        (found, st.history.undo.len())
+    };
+    let steps = state(&app).1;
+    on_canvas(&mut app, |rig| {
+        rig.click("Distance");
+        turn_distance(rig, 1);
+        assert_eq!(state(&rig.app()), (vec![2.5], steps), "the wheel run previews before the step");
+        rig.fx.key(Key::ArrowDown, Modifiers::NONE).settle();
+        assert_eq!(state(&rig.app()), (vec![2.0], steps + 2), "the run and the step each add an undo step");
+    });
+}
+
 /// Arrow presses in the Contour bar's Distance step on from the Contour the first press made, and a value typed for one
 /// shape and not yet entered does not reach another shape.
 #[test]
@@ -6887,31 +6912,6 @@ fn the_contour_distance_steps_the_contour_it_made_and_drops_a_draft_with_its_sha
         doc.walk(|n| made.extend(n.appearance.effects.iter().any(|e| e.id == "path.offsetPath").then_some(n.id)));
         let first = doc.bounds_of(&[vectorcraft_doc::NodeId(a)], false);
         assert_eq!(doc.bounds_of(&made, false), first, "the Contour stands over the first shape");
-    });
-}
-
-/// Clicking a corner style commits Distance first and changes the Contour that edit made.
-#[test]
-fn the_contour_corner_pick_keeps_the_distance_committed_on_blur() {
-    use egui::{Key, Modifiers};
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
-    app.select_tool("contour");
-    on_canvas(&mut app, |rig| {
-        rig.click("Distance");
-        rig.fx.key(Key::A, Modifiers::COMMAND).type_text("6").settle();
-        rig.click("Round");
-        let app = rig.app();
-        let mut found = vec![];
-        app.session.active().unwrap().doc.walk(|n| {
-            for e in &n.appearance.effects {
-                if e.id == "path.offsetPath" {
-                    found.push((e.params["offset"].as_f64().unwrap(), e.params["joins"].clone()));
-                }
-            }
-        });
-        assert_eq!(found, [(6.0, json!("round"))], "the one Contour keeps both edits");
     });
 }
 

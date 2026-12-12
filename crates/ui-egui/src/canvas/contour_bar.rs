@@ -23,7 +23,7 @@ use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use crate::VectorcraftApp;
 use crate::edits::{apply_number, end_preview, keep_events};
-use crate::panels::live_run;
+use crate::panels::{Live, live_run};
 
 /// The live effect a Contour is made of.
 const EFFECT: &str = "path.offsetPath";
@@ -84,14 +84,18 @@ fn distance_target(app: &VectorcraftApp) -> DistanceTarget {
 /// scrub or a wheel run as it comes, and the gesture is one undo step. `began` is what the edit began with: a value back
 /// at its distance leaves the shapes as they were, with no Contour where there was none.
 fn apply_distance(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, began: &DistanceEdit, corners: &str) {
+    let mut start = began.offset;
     apply_number(app, edit, |app, offset, phase| {
-        if (offset - began.offset).abs() <= 1e-9 {
+        if (offset - start).abs() <= 1e-9 {
             end_preview(app, CancelReason::Dismissed);
         } else {
             live_run(app, "Contour", "addon.contour.set", json!({"offset": offset, "corners": corners}), phase);
         }
         let previewed = app.session.active().filter(|st| st.interaction.is_some());
         app.canvas.contour_edit = previewed.map(|st| DistanceEdit { selected: st.selection.objects.clone(), ..began.clone() });
+        if phase == Live::Released {
+            start = offset;
+        }
     });
 }
 
