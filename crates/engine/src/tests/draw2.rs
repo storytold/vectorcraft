@@ -2314,6 +2314,43 @@ fn smooth_tool_reduces_jagged_path() {
     assert_eq!(p.subpaths[0].anchors[0].p, Point::new(100.0, 200.0));
 }
 
+/// The Smooth tool smooths the path while it drags: the stretch under the drag so far is smooth
+/// before the release, the release keeps the whole drag as one undo step named Smooth, and one undo
+/// puts the path back. Escape mid-drag puts the path back and records no step.
+#[test]
+fn smooth_tool_updates_the_path_while_dragging_and_undoes_in_one_step() {
+    let mut s = session();
+    let anchors: Vec<_> = (0..=40).map(|i| json!({"x": 100.0 + i as f64 * 5.0, "y": 200.0 + if i % 2 == 0 { 0.0 } else { 1.5 }})).collect();
+    let r = s.execute("path.create", &json!({"anchors": anchors})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let before = path(&s, id);
+    let undo = undo_steps(&s);
+    let v = view();
+    s.select_tool("smooth", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 90.0, 200.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 200.0), v).unwrap();
+    let mid = path(&s, id).anchor_count();
+    assert!(mid < before.anchor_count(), "{mid} anchors while dragging, {} before", before.anchor_count());
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 310.0, 200.0), v).unwrap();
+    let late = path(&s, id).anchor_count();
+    assert!(late < mid, "{late} anchors after the drag went on, {mid} before");
+    s.pointer(&PointerEvent::new(PointerKind::Up, 310.0, 200.0), v).unwrap();
+    assert_eq!(path(&s, id).anchor_count(), late);
+    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "Smooth");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path(&s, id), before);
+    assert_eq!(undo_steps(&s), undo);
+    // Escape mid-drag puts the path back.
+    s.pointer(&PointerEvent::new(PointerKind::Down, 90.0, 200.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 200.0), v).unwrap();
+    assert!(path(&s, id).anchor_count() < before.anchor_count());
+    s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 310.0, 200.0), v).unwrap();
+    assert_eq!(path(&s, id), before);
+    assert_eq!(undo_steps(&s), undo);
+}
+
 /// The anchors a zigzag `amplitude` points high keeps after one `path.smoothRegion` drag along it
 /// at `fidelity`, with the path, the drag, its radius and the Fidelity all scaled by `scale`: the
 /// same drag on screen zoomed in 1 / `scale` times.
