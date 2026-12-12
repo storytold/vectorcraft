@@ -95,7 +95,7 @@ fn picked_meshes(cx: &ToolContext, points: &[(NodeId, usize)]) -> Vec<NodeId> {
 /// their aspect ratio). With `inks`, the color settings of a CMYK document, a gradient gives the
 /// colour its ink planes draw there: its expanded stops separated into CMYK inks through `inks` and mixed
 /// linearly as inks ([`vectorcraft_color::Gradient::in_inks`]): a CMYK color, or a gray one between
-/// gray stops. Without, its stops are mixed as display colors.
+/// gray stops. Expansion and separation both use `inks`. Without, its stops are mixed as display colors.
 pub fn paint_color_at(paint: &Paint, bounds: Option<craft_geom::Rect>, p: Point, inks: Option<&Cms>) -> Option<Color> {
     match paint {
         Paint::Solid { color, .. } => Some(*color),
@@ -104,7 +104,9 @@ pub fn paint_color_at(paint: &Paint, bounds: Option<craft_geom::Rect>, p: Point,
             let t = g.gradient.spread_param(geom.param_at(g.gradient.kind, p)).clamp(0.0, 1.0) as f32;
             let Some(cms) = inks else { return Some(g.gradient.sample(t).0) };
             let intent = cms.settings().intent;
-            let inked = g.gradient.in_inks(|c| cms.to_cmyk(c, intent));
+            // Expansion creates display colors, so it must use the same document profiles as
+            // separation, even when another document owns the active context.
+            let inked = cms::with_active(Arc::new(cms.clone()), || g.gradient.in_inks(|c| cms.to_cmyk(c, intent)));
             Some(inked.as_ref().unwrap_or(&g.gradient).sample_keep_model(t).0)
         }
         _ => None,
@@ -2139,7 +2141,7 @@ mod tests {
         ] {
             let mut gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
             gradient.stops[0].midpoint = 0.25;
-            let stops = gradient.expanded_stops();
+            let stops = cms::with_active(Arc::new(inks.clone()), || gradient.expanded_stops());
             let mut g = GradientPaint::new(gradient);
             g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
             let paint = Paint::Gradient(Box::new(g));
@@ -2158,6 +2160,37 @@ mod tests {
             let Paint::Gradient(mut g) = paint else { panic!("a gradient paint") };
             g.geom = None;
             assert!(paint_color_at(&Paint::Gradient(g), None, Point::ZERO, Some(&inks)).is_none(), "no geometry or bounds gives no sample");
+        }
+    }
+
+    /// A supplied document profile controls generated colors even when another document is active.
+    #[test]
+    fn supplied_ink_context_controls_midpoints_and_restores_active_settings() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let supplied = Arc::new(Cms::new(&cms::ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..Default::default() }).unwrap());
+        let other = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        for midpoint in [0.25, 0.5] {
+            let mut gradient = Gradient::new(
+                GradientKind::Linear,
+                vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.2))],
+            );
+            gradient.stops[0].midpoint = midpoint;
+            let mut g = GradientPaint::new(gradient);
+            g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
+            let paint = Paint::Gradient(Box::new(g));
+            let at = Point::new(25.0, 0.0);
+            let want = cms::with_active(supplied.clone(), || paint_color_at(&paint, None, at, Some(&supplied)).unwrap());
+            cms::with_active(other.clone(), || {
+                let got = paint_color_at(&paint, None, at, Some(&supplied)).unwrap();
+                assert!(same_inks(got.to_cmyk(), want.to_cmyk()), "midpoint {midpoint}: {got:?} vs {want:?}");
+                assert!(Arc::ptr_eq(&cms::active(), &other), "sampling restores the active context");
+                let Paint::Gradient(g) = &paint else { panic!("gradient") };
+                assert_eq!(paint_color_at(&paint, None, at, None).unwrap(), g.gradient.sample(0.25).0);
+                let mut missing = g.clone();
+                missing.geom = None;
+                assert!(paint_color_at(&Paint::Gradient(missing), None, at, Some(&supplied)).is_none());
+                assert!(Arc::ptr_eq(&cms::active(), &other), "failed sampling preserves the active context");
+            });
         }
     }
 
