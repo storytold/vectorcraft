@@ -326,6 +326,11 @@ impl Session {
             pick(self.freeform_point, marks.point, point_d),
         );
         self.put_gradient_marks(GradientMarks::new(stop, mid, point));
+        // Undo, Redo and group cancellation restore an authoritative selection, including
+        // deselection. A later dropped press must keep it rather than a stale point index.
+        if let Some(point) = &mut self.press_point {
+            *point = self.freeform_point;
+        }
     }
 
     /// The Gradient panel's selected midpoint diamond, the one after stop `i`, while the gradient it was selected on

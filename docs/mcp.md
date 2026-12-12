@@ -10213,6 +10213,8 @@ The switch keeps a Pencil stroke, a Pen point, or a Flare whose rings are being 
 and deselections made by commands during the gesture stay; a point removed only by the drag preview is restored.
 A failed command batch also rolls back changes to the gesture's saved point selection. Point deletion updates only
 selections on the edited gradient, including explicit object, stroke, and appearance-item targets.
+Undo, Redo, and canceling an undo group also update the gesture's saved point selection. Canceling the gesture keeps
+the restored selection.
 
 `tool.selectLastSelection` (Select Last Selection Tool, `{}`) chooses the selection tool chosen last, as Ctrl+` does on
 Windows and Linux ([the help page](https://helpx.adobe.com/illustrator/using/default-keyboard-shortcuts.html) lists the

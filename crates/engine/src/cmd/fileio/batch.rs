@@ -27,8 +27,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // What an error rolls back besides the documents: session-level state a step may change
     // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group, the
-    // Concept to Vector jobs, the selected gradient stop, midpoint and freeform point, its saved press selection, the
-    // Appearance panel's active row).
+    // Concept to Vector jobs, the selected gradient stop, midpoint and freeform point, its saved
+    // press selection, the Appearance panel's active row).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
