@@ -12,6 +12,9 @@ use craft::ui::style::{SurfaceKind, TypeRole};
 
 use super::{Ui, VectorcraftApp, json};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod recent_previews;
+
 /// The presets the Home screen offers as templates (`file.newPresets`).
 const TEMPLATES: [&str; 6] = ["Letter", "A4", "Web 1920×1080", "Phone 390×844", "Postcard", "Social Square Post 1080×1080"];
 
@@ -62,6 +65,8 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
         }
     };
     // Learn follows the presets, which stand right under New and Open as in production 0.24.1.
+    #[cfg(not(target_arch = "wasm32"))]
+    let previews = recent_previews::RecentPreviews::new(child.ctx(), &recent);
     let start = StartScreen::new(Bind::bound(&mut app.ui.home_view), Bind::bound(&mut app.ui.home_sort), &recent)
         .layout(StartLayout::Column)
         .title(tl!("Welcome to VectorCraft"))
@@ -74,6 +79,8 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
         .links(&links)
         .links_title(tl!("Community"))
         .section(StartPlace::AfterSections, |ui, _| learn(ui, &mut pressed));
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = start.thumbnails(&previews.thumbnails, &previews);
     let out = with_env(&mut child, set_env, |ui| start.show(ui));
     for action in out.actions {
         run_action(app, action);
