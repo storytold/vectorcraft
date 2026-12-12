@@ -1135,8 +1135,13 @@ impl TextDoc {
                 char_runs.push((features, 1));
             }
         }
-        let paras: Vec<(V, usize)> =
-            text.split_inclusive('\r').enumerate().map(|(i, p)| (Self::para_features(t.para_at(i), scale), p.chars().count())).collect();
+        // Keep a forced break in the story, but end the paragraph-style run there.
+        // Its continuation still takes the same logical paragraph's attributes.
+        let paras: Vec<(V, usize)> = text
+            .split_inclusive('\r')
+            .enumerate()
+            .flat_map(|(i, p)| p.split_inclusive('\u{3}').map(move |line| (Self::para_features(t.para_at(i), scale), line.chars().count())))
+            .collect();
         let run = |features: V, n: usize, para: bool| {
             let sheet = if para {
                 dict(vec![(0, V::Str(String::new())), (5, features), (6, V::Int(0))])
@@ -1559,6 +1564,36 @@ pub(in crate::ai_editing) fn stub(s: &mut String, story: usize, frame: usize, t:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Forced returns bound style runs without advancing the logical paragraph's attributes.
+    #[test]
+    fn forced_breaks_bound_paragraph_style_runs() {
+        fn get(v: &V, key: u32) -> &V {
+            let V::Dict(entries) = v else { panic!("dictionary") };
+            &entries.iter().find(|(k, _)| *k == key).unwrap().1
+        }
+        let mut t = TextObject::point(Point::ZERO, "A\u{2028}\u{2028}B\nC\u{2028}D", CharStyle::default());
+        t.set_paragraph_styles(vec![
+            ParaStyle { justify: Justify::Center, ..ParaStyle::default() },
+            ParaStyle { justify: Justify::Right, ..ParaStyle::default() },
+        ]);
+        let mut writer = TextDoc::default();
+        let story = writer.story(&t, &[0], 1.0);
+        let model = get(&writer.stories[story], 0);
+        let V::Str(text) = get(model, 0) else { panic!("story text") };
+        assert_eq!(text, "A\u{3}\u{3}B\rC\u{3}D\r");
+        let V::List(runs) = get(get(model, 5), 0) else { panic!("paragraph runs") };
+        let values: Vec<(i64, i64)> = runs
+            .iter()
+            .map(|r| {
+                let V::Int(n) = get(r, 1) else { panic!("run length") };
+                let V::Int(alignment) = get(get(get(get(r, 0), 0), 5), 0) else { panic!("alignment") };
+                (*n, *alignment)
+            })
+            .collect();
+        assert_eq!(values, [(2, 2), (1, 2), (2, 2), (2, 1), (2, 1)]);
+        assert_eq!(values.iter().map(|v| v.0).sum::<i64>(), text.chars().count() as i64);
+    }
 
     /// A style's font resolved through [`ResolvedFonts`], the first time and again, is the font
     /// record and the check [`font_name`] and [`font_kept`] give for it: static and variable fonts,
