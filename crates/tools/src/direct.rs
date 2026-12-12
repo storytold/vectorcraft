@@ -1073,6 +1073,9 @@ impl Tool for DirectSelectionTool {
     fn busy(&self) -> bool {
         !matches!(self.state, State::Idle) || self.guide.busy()
     }
+    fn edits_on_release(&self) -> bool {
+        !matches!(self.state, State::Marquee { .. })
+    }
     fn readout(&self, _cx: &ToolContext) -> Option<crate::Readout> {
         let moving = matches!(self.state, State::MoveAnchors { began: true, .. } | State::MoveObject { began: true, .. });
         self.moved.filter(|_| moving).map(crate::Readout::drag)

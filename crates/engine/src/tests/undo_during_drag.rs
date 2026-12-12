@@ -1,7 +1,8 @@
 //! Undo and Redo while the button is held. The release leaves the steps to redo intact.
 
+use craft_geom::Point;
 use serde_json::json;
-use vectorcraft_tools::{PointerEvent, PointerKind, catalog};
+use vectorcraft_tools::{Mods, PointerEvent, PointerKind, catalog};
 
 use crate::*;
 
@@ -126,6 +127,91 @@ fn a_measure_drag_finishes_after_undo() {
     assert!(s.tool_busy());
     send(&mut s, PointerKind::Up, 500.0);
     assert_eq!(s.tool_options(), measured);
+}
+
+/// A marquee selects from the restored document on release, even if the history command fails.
+fn marquee_after_history(tool: &str) {
+    for command in ["edit.undo", "edit.redo", "command.batch", "empty undo", "empty redo"] {
+        let mut s = session();
+        let expected: std::collections::BTreeSet<_> = s.doc().unwrap().selection.objects.iter().copied().collect();
+        if command == "edit.redo" {
+            s.execute("edit.undo", &json!({})).unwrap();
+        } else if command.starts_with("empty") {
+            s.execute("edit.clearHistory", &json!({})).unwrap();
+        }
+        s.execute("select.none", &json!({})).unwrap();
+        s.select_tool(tool, ViewInfo::default()).unwrap();
+        for (kind, x, y) in [(PointerKind::Down, 60.0, 60.0), (PointerKind::Drag, 240.0, 150.0)] {
+            s.pointer(&PointerEvent::new(kind, x, y), ViewInfo::default()).unwrap();
+        }
+        assert!(s.tool_busy());
+        let result = match command {
+            "command.batch" => s.execute(command, &json!({"commands": [{"command": "edit.undo"}]})),
+            "empty undo" => s.execute("edit.undo", &json!({})),
+            "empty redo" => s.execute("edit.redo", &json!({})),
+            _ => s.execute(command, &json!({})),
+        };
+        assert_eq!(result.is_err(), command.starts_with("empty"), "{command}: {result:?}");
+        let after = state(&s);
+        assert!(s.tool_busy(), "{command} keeps the marquee");
+        s.pointer(&PointerEvent::new(PointerKind::Up, 250.0, 160.0), ViewInfo::default()).unwrap();
+        assert!(!s.tool_busy());
+        let selected: std::collections::BTreeSet<_> = s.doc().unwrap().selection.objects.iter().copied().collect();
+        assert_eq!(selected, expected, "{command}");
+        assert_eq!(state(&s), after, "{command} records no edit on release");
+    }
+}
+
+#[test]
+fn a_selection_marquee_finishes_after_history_commands() {
+    marquee_after_history("selection");
+}
+
+#[test]
+fn a_direct_selection_marquee_finishes_after_history_commands() {
+    marquee_after_history("directSelection");
+}
+
+#[test]
+fn a_group_selection_marquee_finishes_after_history_commands() {
+    marquee_after_history("groupSelection");
+}
+
+/// A frame drawn with loaded text is a document edit, even though it looks like a marquee.
+#[test]
+fn undo_during_loaded_text_placement_keeps_the_steps_to_redo() {
+    for undo in [false, true] {
+        let mut s = session();
+        let view = ViewInfo::default();
+        let params = json!({
+            "x": 50, "y": 50, "text": "Words that overflow the frame. ".repeat(4),
+            "size": 20, "area": {"width": 100, "height": 40}
+        });
+        let text = s.execute("text.create", &params).unwrap()["id"].clone();
+        s.execute("shape.rectangle", &json!({"x": 600, "y": 500, "width": 40, "height": 40})).unwrap();
+        s.execute("select.set", &json!({"ids": [text]})).unwrap();
+        s.select_tool("selection", view).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, 150.0, 90.0 - vectorcraft_tools::text::PORT_RISE_PX), view).unwrap();
+        }
+        assert_eq!(s.cursor(Point::new(300.0, 300.0), Mods::default(), view), vectorcraft_tools::Cursor::LoadedText);
+        for (kind, x, y) in [(PointerKind::Down, 300.0, 300.0), (PointerKind::Drag, 450.0, 400.0)] {
+            s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+        }
+        assert!(s.tool_busy());
+        if undo {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let after = state(&s);
+        s.pointer(&PointerEvent::new(PointerKind::Up, 450.0, 400.0), view).unwrap();
+        if undo {
+            assert_eq!(state(&s), after, "Undo drops the placement");
+            assert!(s.doc().unwrap().doc.text_threads.is_empty());
+        } else {
+            assert_ne!(state(&s).2, after.2, "the uninterrupted release places the text");
+            assert!(!s.doc().unwrap().doc.text_threads.is_empty());
+        }
+    }
 }
 
 /// The stroke a Blob Brush drag was drawing goes with the Undo, and Redo brings back the step it
