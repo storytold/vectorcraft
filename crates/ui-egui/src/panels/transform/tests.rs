@@ -1763,3 +1763,26 @@ fn length_fields_show_the_document_units_decimals() {
     let p = panel(app);
     assert_eq!(p.value("Width"), Some("105.8333 mm".to_owned()), "the Artboard tool's fields");
 }
+
+/// #11696: in a document measured in pixels, a W or H typed with a fraction of a pixel sizes a rectangle exactly, in the
+/// panel and the Control bar, with View › Snap to Pixel off and on: Snap to Pixel moves only what the pointer draws or
+/// drags.
+#[test]
+fn a_typed_fraction_of_a_pixel_sizes_a_rectangle_with_snap_to_pixel_off_or_on() {
+    for snap in [false, true] {
+        for in_bar in [false, true] {
+            let mut app = new_app();
+            app.run("document.setUnits", json!({"units": "Pixels"})).unwrap();
+            app.ui.view.snap_to_pixel = snap;
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap();
+            let mut p = if in_bar { Panel::new(app, bar) } else { panel(app) };
+            p.room(egui::vec2(1600.0, 400.0));
+            p.type_into("Width", "0.5");
+            p.type_into("Height", "0.6 px");
+            let size = p.app().selection_box().unwrap().rect.size();
+            let at = format!("Snap to Pixel {snap}, Control bar {in_bar}");
+            assert!((size.width - 0.5).abs() < 1e-9 && (size.height - 0.6).abs() < 1e-9, "{at}: {size:?}");
+            assert_eq!((p.value("Width"), p.value("Height")), (Some("0.5 px".to_owned()), Some("0.6 px".to_owned())), "{at}");
+        }
+    }
+}
