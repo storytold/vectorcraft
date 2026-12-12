@@ -1139,6 +1139,20 @@ fn gradients_and_patterns_on_a_picked_object_are_taken() {
     assert_eq!((undo_steps(&s), &s.paint.fill), (undo, &fill), "nothing changes");
 }
 
+/// A picked object takes the fill of a compound shape from one of the shape's paths.
+#[test]
+fn a_picked_object_takes_a_compound_shapes_fill_from_its_member() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    let (a, b) = (square(&mut s, 150.0), square(&mut s, 160.0));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundShape.make", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": a.0})).unwrap();
+    assert_eq!(pixel(&s, 80, 30), RED);
+}
+
 /// A stop selected on the whole instance's gradient is not selected once a part of its art is
 /// picked, so the Gradient tool does not take Delete for it, and is selected again when the whole
 /// instance is.
