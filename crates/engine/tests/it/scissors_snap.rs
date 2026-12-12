@@ -230,6 +230,44 @@ fn review_8655_scissors_session_feedback_is_the_committed_cut_endpoint() {
     }
 }
 
+/// A click snapped to where another path's anchor sits on a horizontal line cuts the line. The
+/// anchor is the open end of a vertical line (it cannot be cut) or the middle anchor of a V (it
+/// can), with the horizontal line selected or nothing selected (#11788).
+#[test]
+fn scissors_cuts_the_path_under_another_paths_anchor() {
+    let junction = Point::new(150.0, 300.0);
+    for (other_d, select_line) in [("M150 200 L150 300", true), ("M150 200 L150 300", false), ("M130 250 L150 300 L170 250", true)] {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width":800,"height":600})).unwrap();
+        let line = NodeId(session.execute("shape.line", &json!({"x1":100,"y1":300,"x2":200,"y2":300})).unwrap()["id"].as_u64().unwrap());
+        let other = NodeId(session.execute("path.create", &json!({"d": other_d})).unwrap()["id"].as_u64().unwrap());
+        let ids: Vec<u64> = if select_line { vec![line.0] } else { vec![] };
+        session.execute("select.set", &json!({"ids": ids})).unwrap();
+        let view = ViewInfo::default();
+        session.select_tool("scissors", view).unwrap();
+        let other_before = path(&session, other);
+        let undo_before = session.doc().unwrap().history.undo.len();
+
+        session.pointer(&PointerEvent::new(PointerKind::Move, junction.x, junction.y), view).unwrap();
+        let markers = review_8655_session_markers(&session.overlays(view));
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            session.pointer(&PointerEvent::new(kind, junction.x, junction.y), view).unwrap();
+        }
+
+        let case = format!("{other_d}, line selected: {select_line}");
+        assert_eq!(path(&session, other), other_before, "{case}: the other path is not cut");
+        let left = path(&session, line);
+        assert_eq!(left.subpaths[0].anchors.len(), 2, "{case}");
+        assert!(left.subpaths[0].anchors[1].p.distance(junction) < 1e-6, "{case}: the line ends at the cut");
+        let right_id = session.doc().unwrap().selection.objects[0];
+        assert!(right_id != line && right_id != other, "{case}: the cut makes a new piece");
+        assert!(path(&session, right_id).subpaths[0].anchors[0].p.distance(junction) < 1e-6, "{case}: the new piece starts at the cut");
+        assert_eq!(session.doc().unwrap().history.undo.len(), undo_before + 1, "{case}");
+        assert_eq!(markers.len(), 1, "{case}: the hover marks the cut");
+        assert!(markers[0].distance(junction) < 1e-6, "{case}");
+    }
+}
+
 fn review_8655_session_markers(overlays: &[Overlay]) -> Vec<Point> {
     overlays
         .iter()
