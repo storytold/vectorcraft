@@ -153,7 +153,7 @@ impl<'p> Builder<'p> {
         }
     }
 
-    pub(super) fn begin_page(&mut self, scan: Scan) {
+    pub(super) fn begin_page(&mut self, scan: Scan<'p>) {
         self.stack = vec![Frame::new(FrameKind::Root)];
         self.root_groups.clear();
         self.blend = BlendMode::Normal;
@@ -170,6 +170,9 @@ impl<'p> Builder<'p> {
         self.marked.clear();
         self.actual = Default::default();
         (self.scan, self.tag_at, self.aligned, self.paint_at) = (scan, 0, true, 0);
+        if self.scan.incomplete_indexed_images {
+            self.warn(crate::import_image::INCOMPLETE_INDEXED);
+        }
         if self.scan.overprints && self.scan.zero_mode {
             self.warn(OVERPRINT_ZERO_MODE);
         }
@@ -1081,9 +1084,15 @@ impl<'p> Builder<'p> {
     /// ([`crate::import_image::tint_gray`]). `None` for another image, an ink whose colour can't
     /// be told, or tints that can't be read (with a warning): the image opens in RGB. The ink is
     /// only marked used once the tints are read.
-    pub(super) fn separation_image(&mut self, st: &craft::pdf::syntax::object::Stream<'_>, w: u32, h: u32) -> Option<(Paint, Vec<u8>)> {
-        let space = self.colors.array_space(&crate::import_image::one_ink_space(st)?)?;
-        let gray = crate::import_image::tint_gray(st, w, h).map_err(|why| self.warn(why)).ok()?;
+    pub(super) fn separation_image(
+        &mut self,
+        st: &craft::pdf::syntax::object::Stream<'_>,
+        cs: Option<&craft::pdf::syntax::object::Object<'_>>,
+        w: u32,
+        h: u32,
+    ) -> Option<(Paint, Vec<u8>)> {
+        let space = self.colors.array_space(&crate::import_image::one_ink_space(st, cs)?)?;
+        let gray = crate::import_image::tint_gray(st, cs, w, h).map_err(|why| self.warn(why)).ok()?;
         Some((self.colors.native(space, &[1.0])?.paint(), gray))
     }
 

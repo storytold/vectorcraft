@@ -173,6 +173,9 @@ pub struct Pending {
     /// The number of the paste's chain ([`Placing::chains`]).
     chain: Option<u64>,
     done: Receiver<Result<Read, String>>,
+    /// What was read, taken from [`Self::done`] while a dialog, an interaction or a held drag keeps
+    /// it from being placed ([`poll`]).
+    ready: Option<Result<Read, String>>,
     /// The automation roots in force when the read started, kept in force when it is placed: a
     /// DXF placed against an artboard that changed meanwhile is read again then.
     scope: ScopeHandle,
@@ -184,6 +187,14 @@ pub struct Pending {
     _keep: Option<Box<dyn std::any::Any + Send>>,
     /// The selection its document gets back when the file is not placed ([`Placing::select_on_failure`]).
     select_on_failure: Option<Reselect>,
+}
+
+impl Pending {
+    /// The busy indicator names a decoded paste that is waiting, even when another status message
+    /// has replaced the one set when its read started. The status bar adds the ellipsis.
+    pub(crate) fn busy_label(&self) -> &str {
+        if self.paste && self.ready.as_ref().is_some_and(pastes) { WAITING.trim_end_matches('…') } else { &self.label }
+    }
 }
 
 /// The user's selection, which a Replace swapped for the object it replaces ([`Placing::select_on_failure`]).
@@ -230,6 +241,8 @@ impl Pending {
 #[derive(Default)]
 pub struct Placing {
     pub pending: Vec<Pending>,
+    /// Canceled paste reads retained only to process their clipboard observations on completion.
+    canceled_pastes: Vec<Receiver<Result<Read, String>>>,
     /// What the next read started ([`spawn_labeled`]) keeps alive until it is placed, canceled or
     /// dropped: the conversion of a DWG drawing placed through its import options, which the read
     /// then finds without converting the drawing again.
@@ -310,6 +323,9 @@ impl Reading {
 #[cfg(test)]
 pub(crate) fn wait(app: &mut VectorcraftApp) {
     let Some(p) = app.placing.pending.first_mut() else { return };
+    if p.ready.is_some() {
+        return;
+    }
     let (tx, done) = channel();
     // A read that stopped without a result leaves the new channel closed too.
     if let Ok(r) = p.done.recv() {
@@ -496,6 +512,7 @@ fn spawn_labeled(
         paste: chain.is_some(),
         chain,
         done,
+        ready: None,
         scope: completion,
         token,
         hidden: false,
@@ -517,23 +534,42 @@ fn spawn_labeled(
 /// the document as it was before it began, without the placed art. A tool that is busy while the
 /// button is not held is waiting between its clicks (the Dimension tool after its first point):
 /// the file is placed unless the tool has a preview open (the Flare tool after its center drag).
+/// A paste whose bitmap was read and has to wait shows [`WAITING`] through the busy indicator.
+/// Its stored "Pasting…" status also becomes [`WAITING`]; a newer message is preserved. A failed
+/// read keeps "Pasting…" until it reports the failure.
 pub fn poll(app: &mut VectorcraftApp) {
-    settle_swatch_paste(app);
-    while !app.asking_dialog_open()
-        && !app.session.in_interaction()
-        && !(app.session.tool_busy() && app.session.pointer_held())
-        && let Some(p) = app.placing.pending.first()
-    {
-        let r = match p.done.try_recv() {
-            Ok(r) => r,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("the file stopped being read (please report this bug)".to_string()),
-        };
-        let p = app.placing.pending.remove(0);
-        // The status bar no longer says it is placing.
-        if app.ui.status == format!("{}…", p.label) {
-            app.ui.status.clear();
+    for done in std::mem::take(&mut app.placing.canceled_pastes) {
+        match done.try_recv() {
+            Ok(r) => forget_unwritten(app, &r),
+            Err(TryRecvError::Empty) => app.placing.canceled_pastes.push(done),
+            Err(TryRecvError::Disconnected) => {}
         }
+    }
+    if !app.placing.canceled_pastes.is_empty()
+        && let Some(ctx) = &app.ui_ctx
+    {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    settle_swatch_paste(app);
+    while let Some(p) = app.placing.pending.first_mut() {
+        if p.ready.is_none() {
+            p.ready = match p.done.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Some(Err("the file stopped being read (please report this bug)".to_string())),
+            };
+        }
+        if app.asking_dialog_open() || app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()) {
+            let paste = app.placing.pending.first().filter(|p| p.paste && p.ready.as_ref().is_some_and(pastes)).map(|p| format!("{}…", p.label));
+            if paste.is_some_and(|label| app.ui.status == label) {
+                app.status(WAITING);
+            }
+            return;
+        }
+        let mut p = app.placing.pending.remove(0);
+        let r = p.ready.take().unwrap_or_else(|| Err("the file stopped being read (please report this bug)".to_string()));
+        // The status bar no longer says it is placing.
+        clear_status(app, &p);
         p.scope.clone().run(|| finish(app, &p, r));
         if let Some(chain) = p.chain
             && !app.placing.swatch_paste.as_ref().is_some_and(|waiting| waiting.chain == chain)
@@ -543,15 +579,36 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
 }
 
-/// Place files read off the UI thread in their document, which becomes the active one again, as
-/// [`crate::place::run`] and [`crate::place::queue`] place files read at once; an error shows in
-/// the status bar as it does then.
-fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
-    if let Ok(Read::Paste(paste)) = &r
+/// What the status bar shows while a paste whose bitmap is ready waits for a dialog to close or for
+/// the drag in progress to end ([`poll`]).
+pub(crate) const WAITING: &str = "Pasting when the dialog closes or the drag ends…";
+
+/// Whether the paste read completed without a clipboard or bitmap error.
+fn pastes(r: &Result<Read, String>) -> bool {
+    matches!(r, Ok(Read::Paste(paste)) if matches!(paste.pasted, Ok(None | Some(Pasted::Image(_, Ok(_)) | Pasted::Flavour(_)))))
+}
+
+/// Clears the status bar when it still shows that `p` is being read, or that its paste waits.
+fn clear_status(app: &mut VectorcraftApp, p: &Pending) {
+    if app.ui.status == format!("{}…", p.label) || (p.paste && app.ui.status == WAITING) {
+        app.ui.status.clear();
+    }
+}
+
+/// A completed clipboard read can invalidate a failed Copy even when its paste is canceled.
+fn forget_unwritten(app: &mut VectorcraftApp, r: &Result<Read, String>) {
+    if let Ok(Read::Paste(paste)) = r
         && paste.forget_unwritten
     {
         app.clipboard_publishing.forget_unwritten(paste.copied);
     }
+}
+
+/// Place files read off the UI thread in their document, which becomes the active one again, as
+/// [`crate::place::run`] and [`crate::place::queue`] place files read at once; an error shows in
+/// the status bar as it does then.
+fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
+    forget_unwritten(app, &r);
     let Some(i) = app.session.documents().iter().position(|st| st.uid == p.doc) else {
         let name = &p.name;
         if p.paste {
@@ -1004,38 +1061,46 @@ pub(crate) fn confirm_swatch_paste(
     result
 }
 
-/// The progress window's Cancel: the files being read for Place aren't placed.
+/// The progress window's Cancel: the files being read for Place aren't placed, and the queued pastes
+/// (waiting for their bitmap, or for a dialog or a drag to end) aren't pasted. Nothing changes in
+/// the documents, so no undo step is recorded. Clipboard observations from canceled reads still
+/// invalidate a failed Copy. A paste that waits on its own Swatch Conflict or
+/// Paste Profile Mismatch question is not queued: that question's answer or Cancel decides it.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
-    let mut cancelled = 0;
-    let mut i = 0;
-    while i < app.placing.pending.len() {
-        if !app.placing.pending[i].paste {
-            let p = app.placing.pending.remove(i);
-            p.token.cancel();
-            if let Some(back) = &p.select_on_failure
-                && app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts)
-            {
-                reselect(app, back);
+    let pending = std::mem::take(&mut app.placing.pending);
+    let cancelled = pending.len();
+    for mut p in pending {
+        p.token.cancel();
+        // Later entries may have finished without poll caching their result yet.
+        let reading = match p.ready.take().map(Ok).unwrap_or_else(|| p.done.try_recv()) {
+            Ok(r) => {
+                forget_unwritten(app, &r);
+                false
             }
-            if app.ui.status == format!("{}…", p.label) {
-                app.ui.status.clear();
-            }
-            if let Some(chain) = p.chain
-                && !app.placing.swatch_paste.as_ref().is_some_and(|waiting| waiting.chain == chain)
-            {
-                finish_chain(app, chain);
-            }
-            cancelled += 1;
-        } else {
-            i += 1;
+            Err(TryRecvError::Empty) => p.paste,
+            Err(TryRecvError::Disconnected) => false,
+        };
+        if let Some(back) = &p.select_on_failure
+            && app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts)
+        {
+            reselect(app, back);
+        }
+        clear_status(app, &p);
+        // Each canceled paste leaves its chain; a paste of the chain that waits on its question still holds its own
+        // place there until the question is answered.
+        if let Some(chain) = p.chain {
+            finish_chain(app, chain);
+        }
+        if reading {
+            app.placing.canceled_pastes.push(p.done);
         }
     }
     json!({ "cancelled": cancelled })
 }
 
-/// Can any placed file being read be cancelled?
+/// Can any placed file being read, or any queued paste, be canceled?
 pub fn can_cancel(app: &VectorcraftApp) -> bool {
-    app.placing.pending.iter().any(|p| !p.paste)
+    !app.placing.pending.is_empty()
 }
 
 /// Is a placed file being read that the progress window shows?

@@ -1,0 +1,1 @@
+Undo and Redo while the button is held drop a drag that edits the document only on release (the Blob Brush, the Eraser, the Knife, the Shape Builder, a new type frame), so the release no longer clears the steps to redo. Selection drags, Measure drags and Crop Image drags go on.

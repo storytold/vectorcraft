@@ -159,6 +159,13 @@ pub struct DocState {
     /// The format Save writes ([`cmd::fileio::SAVE_FORMATS`]): the one the document was opened
     /// from or last saved as.
     pub format: &'static str,
+    /// Sizing chosen when opening an SVG, reused by Save and File → Revert.
+    /// Documents not opened from SVG keep Legacy sizing.
+    pub svg_open_sizing: vectorcraft_svg::ImportSizing,
+    /// The SVG opened from its native editing data.
+    pub svg_open_restored: bool,
+    /// Restored SVG output used physical dimensions, independently of the native ruler units.
+    pub svg_open_physical: bool,
     /// That format's options as last saved (SVG options for SVG, the Save PDF settings for PDF;
     /// empty for native files): Save reuses them and `file.formatOptions` reads them back.
     pub save_options: serde_json::Map<String, Value>,
@@ -609,6 +616,9 @@ impl DocState {
             show_missing_links: false,
             missing_link_markers: None,
             format: "vectorcraft",
+            svg_open_sizing: vectorcraft_svg::ImportSizing::Legacy,
+            svg_open_restored: false,
+            svg_open_physical: false,
             save_options: Default::default(),
             save_artboards: vec![],
             converted: false,
@@ -835,12 +845,25 @@ impl DocState {
     /// Keep what interaction `it` (taken from this document) changed, as one undo step.
     pub(crate) fn keep_interaction(&mut self, it: Interaction) {
         if !Arc::ptr_eq(&it.doc, &self.doc) {
+            let rows = |d: &Document, id| d.node_uncached(id).map(|n| n.appearance.items.len());
+            let changed = it.appearance_rows_changed || it.selection.subjects().first().is_some_and(|id| rows(&it.doc, *id) != rows(&self.doc, *id));
             let selection = match self.history.undo.last() {
                 Some(l) if l.selection == it.selection => l.selection.clone(),
                 _ => it.selection,
             };
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
+            let baseline = Arc::as_ptr(&it.doc);
             self.push_undo(it.label, it.doc, selection, Some(it.gradient_marks));
+            if let Some(e) = self.history.undo.last_mut()
+                && Arc::as_ptr(&e.doc) == baseline
+                && e.appearance_item.is_none()
+            {
+                e.appearance_item = Some(it.appearance_item_baseline);
+            }
+            if let Some(e) = self.history.undo.last_mut() {
+                e.appearance_item_changed |= changed;
+                e.appearance_item_remaps = e.appearance_item_remaps.saturating_add(u64::from(changed));
+            }
             self.effect_step = effect;
             if let Some(paints) = it.color_mode_paints
                 && let Some(e) = self.history.undo.last_mut()
