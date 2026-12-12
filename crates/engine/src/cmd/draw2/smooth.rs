@@ -963,6 +963,8 @@ fn smooth_open(
         let corners = smooth_corners(&piece, false, radius);
         let start = candidates.partition_point(|&(i, _)| i < lo);
         let end = candidates.partition_point(|&(i, _)| i <= hi);
+        // A retained head is added only to the output. The input piece still has its split
+        // boundary at slot zero, so original interior indices are relative to lo.
         let mut local: Vec<_> =
             candidates[start..end].iter().map(|&(i, _)| (!(i == lo && head.is_some() || i == hi && tail.is_some())).then_some(i - lo)).collect();
         let new = refit_split(&piece, &corners, tol, sigma, free, &mut local);
@@ -1520,6 +1522,19 @@ mod tests {
         let open = SubPath { closed: false, ..ring() };
         assert_eq!(start_nearest(open.clone(), Point::new(100.0, 50.0), &ring()), open);
         assert_eq!(start_nearest(ring(), Point::new(f64::NAN, 0.0), &ring()), ring());
+    }
+
+    #[test]
+    fn retained_head_keeps_piece_key_indices_before_the_output_offset() {
+        let points = [(0.0, 0.0), (80.0, 0.0), (100.0, 0.0), (100.0, 100.0), (200.0, 100.0)].map(Point::from);
+        let sp = SubPath::polyline(&points, false);
+        let near = |p: Point| p.distance(points[2]) <= 30.0;
+        let mut keys = [Some(0), Some(2), Some(3), Some(4)];
+        let out = smooth_open(&sp.anchors.contiguous(), &[false, true, true, false, false], &near, 0.1, 0.0, 30.0, (true, &mut keys));
+        assert!(out.iter().any(|a| !points.contains(&a.p)), "boundary segments split");
+        for (source, key) in [points[0], points[2], points[3], points[4]].iter().zip(keys) {
+            assert_eq!(out[key.expect("original corner survives")].p, *source);
+        }
     }
 
     /// How many pieces `f` makes [`reach_samples`] measure on this thread.

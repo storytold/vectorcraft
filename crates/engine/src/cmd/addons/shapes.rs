@@ -417,7 +417,8 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
 /// shapes whose current anchors match the stored outline in order, within a size-relative 1e-6,
 /// and with matching new anchor counts keep it: rectangles with the same drawn corner cuts and
 /// effective arc cut; polygons with the same side count, star status and effective arc cut;
-/// ellipses with the same mode and whole-ellipse status; spirals with the same turns and direction.
+/// ellipses with the same mode and effective pie angles (dormant on whole ellipses);
+/// spirals with the same turns and direction.
 fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bool {
     let Some(old_path) = n.path_data() else { return true };
     let new_path = new.to_path();
@@ -457,7 +458,7 @@ fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bo
             cut(*w, *h, radii, *radii_relative) == cut(*w2, *h2, radii2, *relative2) && effective_cut(pie, arc_mode) == effective_cut(pie2, arc_mode2)
         }
         (CustomShape::Ellipse { pie, arc_mode, .. }, CustomShape::Ellipse { pie: pie2, arc_mode: arc_mode2, .. }) => {
-            arc_mode == arc_mode2 && whole(pie, arc_mode) == whole(pie2, arc_mode2)
+            arc_mode == arc_mode2 && ((whole(pie, arc_mode) && whole(pie2, arc_mode2)) || pie == pie2)
         }
         (
             CustomShape::Polygon { sides, spoke_ratio, pie, arc_mode, .. },

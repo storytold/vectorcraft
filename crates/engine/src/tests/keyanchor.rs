@@ -1713,6 +1713,7 @@ fn convert_to_shape_keeps_the_key_anchor_on_its_point() {
 fn whole_shapes_keep_direct_selection_when_stored_angles_change() {
     for (create, params) in [
         ("addon.shapes.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 60})),
+        ("addon.shapes.ellipse", json!({"x": 0, "y": 0, "width": 100, "height": 60})),
         ("addon.shapes.polygon", json!({"cx": 100, "cy": 100, "radius": 60, "sides": 6})),
     ] {
         for angle in ["startAngle", "endAngle"] {
@@ -1824,7 +1825,7 @@ fn moving_a_rectangle_cut_to_another_corner_clears_the_key_anchor() {
 }
 
 #[test]
-fn ellipse_angle_edits_keep_selection_with_the_same_layout() {
+fn ellipse_angle_edits_clear_selection_even_with_equal_anchor_counts() {
     for mode in ["pie", "chord", "arc"] {
         let mut s = session();
         let r = s
@@ -1837,9 +1838,8 @@ fn ellipse_angle_edits_keep_selection_with_the_same_layout() {
         let outline = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
         s.execute("addon.shapes.configure", &json!({"ids": [id.0], "endAngle": 170})).unwrap();
         assert_ne!(s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap(), &outline, "{mode}");
-        assert_eq!(s.doc().unwrap().selection, before, "{mode}");
-        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "endAngle": 200})).unwrap();
-        assert_eq!(key_anchor(&s), None, "{mode}: another arc anchor changes the layout");
+        assert_ne!(s.doc().unwrap().selection, before, "{mode}");
+        assert_eq!(key_anchor(&s), None, "{mode}: changed angles invalidate the old layout");
         assert!(selected(&s, id).is_empty(), "{mode}");
     }
 }
@@ -1970,4 +1970,165 @@ fn a_liquify_stroke_keeps_the_key_anchor_on_its_point() {
     let path = st.doc.node(id).unwrap().path_data().unwrap();
     let at: Vec<_> = selected(&s, id).iter().map(|&(si, ai)| path.subpaths[si].anchors[ai].p).map(|p| (p.x.round(), p.y.round())).collect();
     assert_eq!(at, [(90.0, 10.0), (90.0, 90.0)]);
+}
+
+#[test]
+fn shifted_partial_ellipse_angles_clear_direct_selection() {
+    for (set, start, end) in [("object.setLiveShape", "pieStart", "pieEnd"), ("addon.shapes.configure", "startAngle", "endAngle")] {
+        let mut s = session();
+        let id = NodeId(s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap());
+        let mut p = json!({"ids": [id.0]});
+        p[start] = json!(0);
+        p[end] = json!(180);
+        if set == "addon.shapes.configure" {
+            p["arcMode"] = json!("pie");
+        }
+        s.execute(set, &p).unwrap();
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 2]], "mode": "set"})).unwrap();
+        s.execute("select.key", &json!({"id": id.0, "anchor": [0, 2]})).unwrap();
+        let before = s.doc().unwrap().selection.clone();
+        s.execute(set, &p).unwrap();
+        assert_eq!(s.doc().unwrap().selection, before, "unchanged pie: {set}");
+        let count = pts(&s, id).len();
+        p[start] = json!(90);
+        p[end] = json!(270);
+        s.execute(set, &p).unwrap();
+        assert_eq!(pts(&s, id).len(), count);
+        assert_eq!(key_anchor(&s), None, "{set}");
+        assert!(selected(&s, id).is_empty(), "{set}");
+        assert!(!s.doc().unwrap().selection.segments.contains_key(&id));
+        assert!(s.doc().unwrap().selection.objects.contains(&id));
+    }
+}
+
+#[test]
+fn pencil_join_transfers_keys_through_both_endpoint_directions() {
+    for end in ["start", "end"] {
+        for connect in ["start", "end"] {
+            for key in [0, 1] {
+                for keep in [true, false] {
+                    let mut s = session();
+                    let a = path(&mut s, "M0 0 L100 0");
+                    let b = keyed(&mut s, "M200 0 L300 0", json!([[0, 0], [0, 1]]), [0, key]);
+                    let at = key_at(&s);
+                    s.execute(
+                        "path.freehand",
+                        &json!({"points": [[100, 0], [150, 0], [200, 0]], "fit": false,
+                        "extend": {"id": a.0, "end": end}, "connect": {"id": b.0, "end": connect}, "keepSelected": keep}),
+                    )
+                    .unwrap();
+                    if keep {
+                        assert_eq!(key_anchor(&s).map(|(id, _)| id), Some(a), "{end} {connect} {key}");
+                        assert_eq!(key_at(&s), at, "{end} {connect} {key}");
+                    } else {
+                        assert_eq!(key_anchor(&s), None);
+                    }
+                    assert!(s.doc().unwrap().doc.node(b).is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_pencil_join_keeps_the_key_and_geometry() {
+    let mut s = session();
+    let a = keyed(&mut s, "M0 0 L100 0", json!([[0, 0], [0, 1]]), [0, 1]);
+    let before = pts(&s, a);
+    let selection = s.doc().unwrap().selection.clone();
+    assert!(
+        s.execute("path.freehand", &json!({"points": [[100, 0], [200, 0]], "extend": {"id": a.0}, "connect": {"id": a.0, "end": "start"}})).is_err()
+    );
+    assert_eq!(pts(&s, a), before);
+    assert_eq!(s.doc().unwrap().selection, selection);
+}
+
+#[test]
+fn pencil_join_keeps_keys_from_the_extended_path() {
+    for end in ["start", "end"] {
+        for key in [0, 1] {
+            let mut s = session();
+            let b = path(&mut s, "M200 0 L300 0");
+            let a = keyed(&mut s, "M0 0 L100 0", json!([[0, 0], [0, 1]]), [0, key]);
+            let at = key_at(&s);
+            s.execute(
+                "path.freehand",
+                &json!({"points": [[100, 0], [150, 0], [200, 0]], "fit": false,
+                "extend": {"id": a.0, "end": end}, "connect": {"id": b.0, "end": "start"}}),
+            )
+            .unwrap();
+            assert_eq!(key_at(&s), at, "{end} {key}");
+            assert_eq!(key_anchor(&s).map(|(id, _)| id), Some(a));
+        }
+    }
+}
+
+#[test]
+fn invalid_partial_ellipse_configuration_keeps_direct_selection() {
+    let mut s = session();
+    let id = NodeId(
+        s.execute("addon.shapes.ellipse", &json!({"x": 0, "y": 0, "width": 100, "height": 60, "startAngle": 0, "endAngle": 180, "arcMode": "pie"}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 2]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 2]})).unwrap();
+    let before = s.doc().unwrap().selection.clone();
+    let outline = pts(&s, id);
+    assert!(s.execute("addon.shapes.configure", &json!({"ids": [id.0], "startAngle": 90, "endAngle": 270, "arcMode": "invalid"})).is_err());
+    assert_eq!(pts(&s, id), outline);
+    assert_eq!(s.doc().unwrap().selection, before);
+    assert!(s.execute("object.setLiveShape", &json!({"ids": [id.0], "pieStart": 90, "pieEnd": 270, "constrainPie": true})).is_err());
+    assert_eq!(pts(&s, id), outline);
+    assert_eq!(s.doc().unwrap().selection, before);
+}
+
+#[test]
+fn pencil_extension_keeps_a_key_on_an_untouched_subpath() {
+    let mut s = session();
+    let id = keyed(&mut s, "M0 100 L100 100 L50 150 Z M0 0 L100 0", json!([[0, 0], [0, 1]]), [0, 1]);
+    let at = key_at(&s);
+    s.execute("path.freehand", &json!({"points": [[100, 0], [150, 0]], "extend": {"id": id.0}})).unwrap();
+    assert_eq!((key_anchor(&s), key_at(&s)), (Some((id, (0, 1))), at));
+}
+
+#[test]
+fn shifted_partial_ellipse_angles_clear_selected_segments() {
+    for set in ["object.setLiveShape", "addon.shapes.configure"] {
+        let mut s = session();
+        let id = NodeId(
+            s.execute(
+                "addon.shapes.ellipse",
+                &json!({"x": 0, "y": 0, "width": 100, "height": 60, "startAngle": 0, "endAngle": 180, "arcMode": "pie"}),
+            )
+            .unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        s.execute("select.segments", &json!({"id": id.0, "segments": [[0, 1]], "mode": "set"})).unwrap();
+        let p = if set == "object.setLiveShape" {
+            json!({"ids": [id.0], "pieStart": 90, "pieEnd": 270})
+        } else {
+            json!({"ids": [id.0], "startAngle": 90, "endAngle": 270})
+        };
+        s.execute(set, &p).unwrap();
+        let sel = &s.doc().unwrap().selection;
+        assert!(!sel.segments.contains_key(&id), "{set}");
+        assert!(selected(&s, id).is_empty(), "{set}");
+        assert!(sel.objects.contains(&id), "{set}");
+    }
+}
+
+#[test]
+fn whole_live_ellipse_angle_edits_keep_direct_selection() {
+    let mut s = session();
+    let id = NodeId(s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 2]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 2]})).unwrap();
+    let before = s.doc().unwrap().selection.clone();
+    let outline = pts(&s, id);
+    s.execute("object.setLiveShape", &json!({"ids": [id.0], "pieStart": 45, "pieEnd": 45})).unwrap();
+    assert_eq!(s.doc().unwrap().selection, before);
+    assert_eq!(pts(&s, id), outline);
 }

@@ -222,3 +222,30 @@ fn select_segments_mode_toggle_and_add() {
     assert!(sel.segments.is_empty());
     assert!(sel.anchors.is_empty());
 }
+
+#[test]
+fn one_point_brush_freehand_keeps_the_key_when_the_path_stays_selected() {
+    for keep in [true, false] {
+        let (mut s, _, _) = session();
+        let id = NodeId(
+            s.execute("brush.freehand", &json!({"points": [[0, 0], [100, 0]], "fit": false, "brush": "Charcoal"})).unwrap()["id"].as_u64().unwrap(),
+        );
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+        s.execute("select.key", &json!({"id": id.0, "anchor": [0, 1]})).unwrap();
+        let before = s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+        let selection = s.active().unwrap().selection.clone();
+        assert_eq!(selection.key_anchor, Some((id, (0, 1))));
+        let mut p = json!({"points": [[100, 0]], "extend": {"id": id.0}, "brush": "Dots", "keepSelected": keep});
+        p["connect"] = json!({"id": id.0, "end": "start"});
+        assert!(s.execute("brush.freehand", &p).is_err());
+        assert_eq!(s.active().unwrap().selection, selection);
+        p.as_object_mut().unwrap().remove("connect");
+        s.execute("brush.freehand", &p).unwrap();
+        let state = s.active().unwrap();
+        let node = state.doc.node(id).unwrap();
+        assert_eq!(node.path_data(), Some(&before), "a single point changes only the brush");
+        assert_eq!(node.appearance.stroke().unwrap().brush.as_deref(), Some("Dots"));
+        assert_eq!(state.selection.key_anchor, if keep { selection.key_anchor } else { None });
+        assert_eq!(state.selection.objects.contains(&id), keep);
+    }
+}

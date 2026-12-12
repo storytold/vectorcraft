@@ -627,7 +627,9 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
                 s.edit("Paintbrush", |d, sel| {
                     set_brush(d, target, name);
                     if keep_selected {
+                        let key = sel.key_anchor.filter(|(key, _)| *key == id);
                         sel.set([id]);
+                        sel.key_anchor = key;
                     } else {
                         sel.remove(id);
                     }
@@ -711,6 +713,22 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
         });
         s.edit(label, |d, sel| {
             let reverse = at_start && !sp.closed;
+            // Resolve the key before removing the connected contour or resetting selection.
+            let joined_key = sel.key_anchor.and_then(|(key, (sub, i))| {
+                let mapped = if key == id {
+                    if sub != si {
+                        return Some((id, (sub, i)));
+                    }
+                    (i < pd.subpaths[si].anchors.len()).then(|| if at_start { pd.subpaths[si].anchors.len() - 1 - i } else { i })?
+                } else {
+                    let (other, osi, y, at_end) = connect.as_ref()?;
+                    if key != *other || sub != *osi || i >= y.anchors.len() {
+                        return None;
+                    }
+                    sp.anchors.len() - y.anchors.len() + if *at_end { y.anchors.len() - 1 - i } else { i }
+                };
+                Some((id, (si, if reverse { sp.anchors.len() - 1 - mapped } else { mapped })))
+            });
             if reverse {
                 sp.reverse();
             }
@@ -756,6 +774,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             }
             if keep_selected {
                 sel.set([id]);
+                sel.key_anchor = joined_key;
             } else {
                 sel.remove(id);
             }

@@ -142,7 +142,7 @@ fn star_relaid(old: &LiveShape, new: &LiveShape) -> bool {
 
 /// Whether a live shape's anchors are laid out differently after an edit: a star's
 /// ([`star_relaid`]), a polygon's with a new side count, or an ellipse's whose pie opens, closes or
-/// is drawn with another number of anchors.
+/// changes its effective pie angles.
 fn relaid(old: &LiveShape, new: &LiveShape) -> bool {
     let whole = |(start, end): (f64, f64)| {
         let span = (end - start).rem_euclid(360.0);
@@ -150,9 +150,7 @@ fn relaid(old: &LiveShape, new: &LiveShape) -> bool {
     };
     match (old, new) {
         (LiveShape::Polygon { sides: was, .. }, LiveShape::Polygon { sides: now, .. }) => was != now,
-        (LiveShape::Ellipse { pie: was, .. }, LiveShape::Ellipse { pie: now, .. }) => {
-            was != now && (whole(*was) != whole(*now) || old.to_path().anchor_count() != new.to_path().anchor_count())
-        }
+        (LiveShape::Ellipse { pie: was, .. }, LiveShape::Ellipse { pie: now, .. }) => was != now && !(whole(*was) && whole(*now)),
         _ => star_relaid(old, new),
     }
 }
