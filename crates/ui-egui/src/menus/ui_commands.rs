@@ -34,7 +34,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.openWith",
         "Open With",
         "",
-        "{importer: \"plugin.<id>\" (an importer plug-in's format id, see document.formats), path?} File › Open With: open the file with that importer (document.open's importer), also a file whose extension a built-in format reads; without a path pick one of the files with the extensions it lists (the web opens File › Open's picker, and the file opens as File › Open opens it) → with a path, document.open's result; a picked file is read off the UI thread on the desktop, {background: true, status}, and opens once the importer returns (file.cancelOpen stops it) | null while the picker is open",
+        "{importer: \"plugin.<id>\" (an importer plug-in's format id, see document.formats), path?} File › Open With: open the file with that importer (document.open's importer), also a file whose extension a built-in format reads; without a path pick one of the files with the extensions it lists (on the web too, where the picked file's bytes open with the importer) → with a path, document.open's result; a picked file is read off the UI thread on the desktop, {background: true, status}, and opens once the importer returns (file.cancelOpen stops it) | null while the picker is open",
     ),
     (
         "file.save",
@@ -488,7 +488,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Cmd+Alt+Shift+H",
         "{} the Paragraph panel's Hyphenate checkbox: hyphenation off for the selected type's paragraphs (or those the Type tool's selection touches) when they all hyphenate, else on (text.setFormat {hyphenate}) → hyphenate",
     ),
-    ("effect.last", "Last Effect…", "Cmd+Alt+Shift+E", "{} open the dialog of the last effect applied"),
+    (
+        "effect.last",
+        "Last Effect…",
+        "Cmd+Alt+Shift+E",
+        "{} open the dialog of the last effect applied; a dialog with Map Art requires selected artwork",
+    ),
     ("view.zoomIn", "Zoom In", "Cmd+=", "{}"),
     ("view.zoomOut", "Zoom Out", "Cmd+-", "{}"),
     ("view.fitArtboard", "Fit Artboard in Window", "Cmd+0", "{}"),
@@ -945,9 +950,26 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     ("window.workspace.new", "New Workspace…", "", "{name?} save the current layout"),
     ("window.workspace.manage", "Manage Workspaces…", "", "{}"),
+    (
+        "window.workspace.options",
+        "Workspace Options…",
+        "",
+        "{} open Workspace Options: the Stroke and Type units the current workspace uses in place of Preferences › Units; OK runs window.workspace.setUnits with the rows that changed, on the workspace it opened in (an error after switching workspaces, even if switched back); returns {dialog}; an error without a window",
+    ),
+    (
+        "window.workspace.setUnits",
+        "Set Workspace Units",
+        "",
+        "{stroke?, type?} set the units the current workspace uses in place of Preferences › Units › Stroke and Type: each a unit those preferences offer, or null to follow the preference; a key left out keeps its unit. A user workspace saves them, so Reset keeps them; in a built-in workspace Reset drops them. The document's units and the preferences are unchanged. An unknown key, another value or a unit the preference does not offer is an error and changes nothing → {workspace, units: {stroke?, type?}}",
+    ),
     ("window.workspace.delete", "Delete Workspace", "", "{name}"),
     ("window.workspace.rename", "Rename Workspace", "", "{name, to}"),
-    ("window.workspace.list", "List Workspaces", "", "{}"),
+    (
+        "window.workspace.list",
+        "List Workspaces",
+        "",
+        "{} → {current, units: the current workspace's units {stroke?, type?}, workspaces: every name, custom: the saved workspaces' records with their names}",
+    ),
     (
         "window.newWindow",
         "New Window",
@@ -1025,7 +1047,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "effect.dialog",
         "Effect…",
         "",
-        "{effect: id, index?: int (edit that applied effect in place, prefilled; OK runs effect.setParams), item?: appearance item index|null (the fill/stroke whose effects, null the object's; default: the Appearance panel's active item), aligned?: bool (index and item are rows of the first selected object's stack, which OK edits in each object where it has them, as effect.setParams does)} open the effect's dialog with live preview; without `index`, an effect already in that list first asks whether to edit it (a question with key null and field choice: confirm edits it, choice: alternate then confirm adds another) → {pending: \"effectExists\"}",
+        "{effect: id, index?: int (edit that applied effect in place, prefilled; OK runs effect.setParams), item?: appearance item index|null (the fill/stroke whose effects, null the object's; default: the Appearance panel's active item), aligned?: bool (index and item are rows of the first selected object's stack, which OK edits in each object where it has them, as effect.setParams does)} open the effect's dialog with live preview; a dialog with Map Art requires selected artwork; without `index`, an effect already in that list first asks whether to edit it (a question with key null and field choice: confirm edits it, choice: alternate then confirm adds another) → {pending: \"effectExists\"}",
     ),
     (
         "ui.paramDialog",
@@ -1359,7 +1381,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.layersPanelOptions",
         "Panel Options…",
         "",
-        "{} open the Layers panel's Panel Options: dialog `ui.layersPanelOptions`, fields layersOnly, locateSelected (Locate Selected Objects, off by default: when the last selected object changes outside the panel, on the canvas or by a command, the panel opens the layers and groups around it and scrolls to its row, as after layer.locate, without highlighting the row; when Show Layers Only, a search or the filter leaves the object without a row, the panel opens no rows for it and scrolls as with the option off; a change made during a drag is located when the drag ends), rowSize (small|medium|large|other), otherSize (12–100 pt), thumbLayers, thumbGroups, thumbObjects; OK applies them (kept with the UI state)",
+        "{} open the Layers panel's Panel Options: dialog `ui.layersPanelOptions`, fields layersOnly, locateSelected (Locate Selected Objects, off by default: when the last selected object changes outside the panel, on the canvas or by a command, the panel opens the layers and groups around it and scrolls to its row, as after layer.locate, without highlighting the row; when Show Layers Only, a search or the filter leaves the object without a row, the panel opens no rows for it and scrolls as with the option off; a change made during a drag is located when the drag ends), rowSize (small|medium|large|other), otherSize (12 to 100 pt, at least the theme's label height), thumbLayers, thumbGroups, thumbObjects; OK applies them (kept with the UI state)",
     ),
     (
         "ui.navigatorPanelOptions",
