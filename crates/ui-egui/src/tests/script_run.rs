@@ -345,14 +345,14 @@ fn a_stopped_run_closes_its_growth_question() {
 fn finished_background_work_waits_for_the_run_to_end() {
     let mut app = app();
     app.session.prefs.show_external_script_warning = false;
-    app.opening.activate.push(("no such document".to_string(), vectorcraft_engine::file_access::ScopeHandle::capture()));
+    crate::opening::queue_paths(&mut app, ["no such document".to_string()]);
     menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": "while (true) {}"})).unwrap().unwrap();
     app.poll_finished_work();
-    assert_eq!(app.opening.activate.len(), 1);
+    assert_eq!(app.opening.queued_paths.len(), 1);
     app.run("script.stop", json!({})).unwrap();
     finish(&mut app);
     app.poll_finished_work();
-    assert!(app.opening.activate.is_empty());
+    assert!(app.opening.queued_paths.is_empty());
 }
 
 /// The selection a script changes reaches a plug-in that reacts to `selection.changed` in the

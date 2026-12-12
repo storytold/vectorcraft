@@ -7,6 +7,7 @@
 //! and Continue in Background (`file.openInBackground`: it goes on, shown in the status bar). On
 //! wasm (no threads) and in unit tests it opens at once ([`available`]).
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use serde_json::{Value, json};
@@ -105,9 +106,23 @@ pub struct Opening {
     pub pending: Vec<Pending>,
     /// DWG drawings being converted before their import options open.
     pub converting: Vec<Converting>,
-    /// Open documents asked for again while the active one couldn't change: their tabs come to
-    /// the front once it can ([`may_switch`]), each in the file access scope it was asked in.
-    pub activate: Vec<(String, ScopeHandle)>,
+    /// Deferred activations waiting until the active document can change ([`may_switch`]).
+    /// Retain each request's file access and automation context while it waits.
+    pub queued_paths: VecDeque<(String, ScopeHandle, bool)>,
+    /// File picker paths, opened in selection order through their reads and questions.
+    picker_paths: VecDeque<(String, ScopeHandle, bool)>,
+}
+
+pub(crate) fn queue_paths(app: &mut VectorcraftApp, paths: impl IntoIterator<Item = String>) {
+    let scope = ScopeHandle::capture();
+    let automated = app.automation_asked();
+    app.opening.queued_paths.extend(paths.into_iter().map(|path| (path, scope.clone(), automated)));
+}
+
+pub(crate) fn queue_picker_paths(app: &mut VectorcraftApp, paths: impl IntoIterator<Item = String>) {
+    let scope = ScopeHandle::capture();
+    let automated = app.automation_asked();
+    app.opening.picker_paths.extend(paths.into_iter().map(|path| (path, scope.clone(), automated)));
 }
 
 /// Is a long operation running that should show the busy cursor and status spinner (background
@@ -302,18 +317,15 @@ pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
 /// waiting between its clicks (the Dimension tool after its first point): the file opens, and the
 /// tool starts afresh, as when the user switches documents.
 pub fn poll(app: &mut VectorcraftApp) {
-    // One at a time: a document that opens again (closed meanwhile) may ask about its links or
-    // fonts, and the rest wait for that dialog too.
+    // A document that was closed while its activation waited can ask about links or fonts.
     loop {
         if !may_switch(app) {
             return;
         }
-        if app.opening.activate.is_empty() {
+        let Some((path, scope, automated)) = app.opening.queued_paths.pop_front() else {
             break;
-        }
-        let (path, scope) = app.opening.activate.remove(0);
-        // Closed meanwhile, it opens again; a failure is reported to the user there.
-        let _ = scope.run(|| crate::io::open_reporting(app, &path));
+        };
+        let _ = scope.run(|| crate::file_asks::as_automated(app, automated, |app| crate::io::open_reporting(app, &path)));
     }
     // A DWG drawing that has been converted asks for its import options.
     let mut i = 0;
@@ -369,6 +381,19 @@ pub fn poll(app: &mut VectorcraftApp) {
         if !may_switch(app) {
             return;
         }
+    }
+    // An outstanding read can leave the document free to switch. A picker batch must also
+    // wait for conversion, decoding and any import or profile questions.
+    while may_switch(app)
+        && app.opening.pending.is_empty()
+        && !app.opening.converting.iter().any(Converting::opens)
+        && app.pending_profile_open.is_none()
+        && app.queued_profile_opens.is_empty()
+    {
+        let Some((path, scope, automated)) = app.opening.picker_paths.pop_front() else {
+            break;
+        };
+        let _ = scope.run(|| crate::file_asks::as_automated(app, automated, |app| crate::io::open_reporting(app, &path)));
     }
 }
 

@@ -1,9 +1,9 @@
 use vectorcraft_engine::cmd::plugin::InstallApproval;
 use vectorcraft_plugins::permissions;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use craft::host::{PickRequest, Picked};
+use craft::host::{PickKind, PickRequest, Picked};
 use craft::platform::open::same_file;
 
 use super::save::{notes_of, show_with_notes, suggested};
@@ -258,6 +258,18 @@ fn ask_open(
     owner: Owner,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    ask_open_paths(app, request, owner, move |app, paths| match paths.first() {
+        Some(path) => then(app, path.to_string_lossy().into_owned()),
+        None => Err("cancelled".into()),
+    })
+}
+
+fn ask_open_paths(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, Vec<PathBuf>) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
     if app.file_dialog_open() {
         return Err(file_asks::busy().into());
     }
@@ -269,10 +281,7 @@ fn ask_open(
             Ok(Value::Null)
         }
         Picked::Failed(error) => Err(error),
-        picked => match picked.first_path() {
-            Some(path) => then(app, path.to_string_lossy().into_owned()),
-            None => Err("cancelled".into()),
-        },
+        picked => then(app, picked.paths()),
     }))
 }
 
@@ -455,8 +464,21 @@ fn open_dialog_folder(app: &VectorcraftApp) -> Option<String> {
 pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     // The picker lists the extensions of the importer plug-ins the launch is still loading too.
     app.session.finish_plugin_loads();
-    let request = open_request("document", open_dialog_folder(app), fileio::open_filters());
-    ask_open(app, request, Owner::Free, |app, path| open_reporting(app, &path))
+    let mut request = open_request("document", open_dialog_folder(app), fileio::open_filters());
+    if crate::io::is_web(app) {
+        return ask_open(app, request, Owner::Free, |app, path| open_reporting(app, &path));
+    }
+    request.kind = PickKind::OpenMany;
+    ask_open_paths(app, request, Owner::Free, |app, paths| match paths.as_slice() {
+        [] => Err("cancelled".into()),
+        [path] => open_reporting(app, &path.to_string_lossy()),
+        _ => {
+            // A file can ask import questions before opening. Keep the rest in their original
+            // order until the open pump can safely continue.
+            crate::opening::queue_picker_paths(app, paths.into_iter().map(|path| path.to_string_lossy().into_owned()));
+            Ok(Value::Null)
+        }
+    })
 }
 
 /// File › Open With: opens the file `p` names (`path`), else one picked among the files with the
@@ -649,9 +671,8 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     let canonical = std::fs::canonicalize(path).ok();
     let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
     if document_index_for_path(app, path, canonical.as_deref()).is_some() && !crate::opening::may_switch(app) {
-        if !app.opening.activate.iter().any(|(p, _)| same(p)) {
-            let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
-            app.opening.activate.push((path.to_string(), scope));
+        if !app.opening.queued_paths.iter().any(|(p, ..)| same(p)) {
+            crate::opening::queue_paths(app, [path.to_string()]);
         }
         return Ok(Value::Null);
     }
