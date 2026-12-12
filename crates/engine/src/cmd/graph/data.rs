@@ -180,7 +180,7 @@ fn has_unquoted_tab(text: &str) -> bool {
                 (Self::Quoted, _) | (Self::Start | Self::AfterQuote, b'"') => Self::Quoted,
                 (_, b'\n') => Self::Start,
                 (_, byte) if byte == sep => Self::Start,
-                (Self::Start, b' ' | b'\r') => Self::Start,
+                (Self::Start, b' ') => Self::Start,
                 _ => Self::Unquoted,
             };
         }
@@ -202,8 +202,9 @@ fn has_unquoted_tab(text: &str) -> bool {
 /// outside quoted cells, each cell's text with whether it was quoted. A cell is quoted when its
 /// first character other than spaces is a straight quote: it runs to the quote that closes it
 /// (`""` in it is one quote), and text after that quote up to the next separator is added to it.
-/// Other quotes are ordinary characters. A carriage return outside quotes is left out, and a last
-/// line break ends the last record.
+/// Other quotes are ordinary characters. Only the carriage return of an unquoted CRLF record
+/// boundary is left out; interior carriage returns reach cell normalization. A last line break
+/// ends the last record.
 fn sheet_records(text: &str, sep: char) -> Vec<Vec<(String, bool)>> {
     // A record keeps its first `SHEET_COLS` cells; the text of the others is read past.
     fn end_cell(row: &mut Vec<(String, bool)>, field: &mut String, quoted: &mut bool, only_spaces: &mut bool) {
@@ -234,7 +235,7 @@ fn sheet_records(text: &str, sep: char) -> Vec<Vec<(String, bool)>> {
                 field.clear();
                 (quoted, inside) = (true, true);
             }
-            '\r' => {}
+            '\r' if chars.peek() == Some(&'\n') => {}
             '\n' => {
                 end_cell(&mut row, &mut field, &mut quoted, &mut only_spaces);
                 records.push(std::mem::take(&mut row));

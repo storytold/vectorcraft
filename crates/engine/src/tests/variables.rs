@@ -2277,6 +2277,24 @@ fn graph_quoted_cells_track_leading_spaces_once() {
     assert_eq!(grid[2], vec!["unfinished"]);
 }
 
+/// Interior carriage returns become spaces instead of joining digits, while CRLF ends a
+/// record. A carriage return before a quote is cell content, not an opening-quote prefix.
+#[test]
+fn graph_data_carriage_returns_preserve_cell_contents() {
+    for sep in [',', '\t'] {
+        let text = format!("{sep}Value{sep}Control\r\nRow{sep}1\r2{sep}7\r\nNext{sep}12{sep}8\r\nQuoted{sep}\"1\r2\"{sep}9\r\nLast{sep}3\r4{sep}10");
+        let grid = crate::cmd::graph_grid_from_text(&text);
+        let data = crate::cmd::graph_data_from_grid(&grid);
+        assert_eq!(data["rows"], json!([[null, 7.0], [12.0, 8.0], [null, 9.0], [null, 10.0]]), "{sep:?}");
+        assert_eq!(grid[1][1], "1 2");
+        assert_eq!(grid[3][1], "1 2");
+        let grid = crate::cmd::graph_grid_from_text(&format!("{sep}Value\nRow{sep}\r\"two,parts\""));
+        assert!(grid[1][1].starts_with('"'));
+    }
+    let grid = crate::cmd::graph_grid_from_text("Row,\r\"one\ttwo\"");
+    assert_eq!(grid[0], vec!["Row, \"one", "two\""]);
+}
+
 /// An unclosed quote after a comma stays literal in a headerless tab-separated graph data file.
 #[test]
 fn a_tab_separated_graph_data_file_with_an_unclosed_quote_after_a_comma_stays_tab_separated() {
