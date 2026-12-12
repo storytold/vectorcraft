@@ -130,6 +130,10 @@ pub struct GestureTool {
     /// A release where the pointer last dragged to would close the stroke because it ends near
     /// its start (Close Paths When Ends Are Within): the cursor shows the closing ring.
     near_start: bool,
+    /// The stroke has gone farther than Close Paths When Ends Are Within from where it would close
+    /// (its start, or the other end of the path it continues): only then can it close there, so
+    /// the ring doesn't show while a stroke is still leaving its start.
+    left_start: bool,
     /// A release where the pointer last dragged to would connect the continued path to another
     /// selected path's open end (`finish`): the cursor shows the continuation cursor.
     connects: bool,
@@ -893,6 +897,7 @@ impl GestureTool {
             active: false,
             began: false,
             near_start: false,
+            left_start: false,
             connects: false,
             extend: None,
             close_to: None,
@@ -1209,7 +1214,7 @@ impl GestureTool {
         if !matches!(ev.kind, PointerKind::Up) {
             return Some(vec![]);
         }
-        let out = self.finish(cx, ev.mods);
+        let out = self.finish(cx, ev.mods, ev.pos);
         self.active = false;
         self.marquee = false;
         self.clear();
@@ -1532,18 +1537,37 @@ impl GestureTool {
         })
     }
 
+    /// Where a stroke ending near it closes: the other end of the path it continues, or its start.
+    fn close_target(&self) -> Option<Point> {
+        match self.extend {
+            Some(_) => self.close_to,
+            None => self.points.first().copied(),
+        }
+    }
+
+    /// Notes that the stroke has reached `at`: past Close Paths When Ends Are Within from where it
+    /// would close, it has left its start (`left_start`).
+    fn note_leaving(&mut self, cx: &ToolContext, at: Point) {
+        if !self.left_start && self.close_target().is_some_and(|t| t.distance(at) > cx.tol(self.close_within)) {
+            self.left_start = true;
+        }
+    }
+
     /// Does a stroke that ends at `end` end near its start (Close Paths When Ends Are Within, off
     /// at 0 pixels)? A stroke continuing a selected path ends near that path's other end, a
     /// straight line too; a new straight line never closes, as it would run back over itself.
-    fn ends_near_start(&self, cx: &ToolContext, end: Point) -> bool {
-        if self.close_within <= 0.0 {
+    /// Both the release and final drawing sample must be within the distance, after the stroke
+    /// has gone farther away at least once.
+    fn ends_near_start(&self, cx: &ToolContext, end: Point, kept: Point) -> bool {
+        if self.close_within <= 0.0 || !self.left_start {
             return false;
         }
         let tol = cx.tol(self.close_within);
+        let close_to = |target: Point| target.distance(end) <= tol && target.distance(kept) <= tol;
         match (self.extend, self.close_to) {
-            (Some(_), Some(to)) => self.points.len() >= 2 && to.distance(end) <= tol,
+            (Some(_), Some(to)) => self.points.len() >= 2 && close_to(to),
             (Some(_), None) => false,
-            (None, _) => !self.straight && self.points.len() > 2 && self.points.first().is_some_and(|s| s.distance(end) <= tol),
+            (None, _) => !self.straight && self.points.len() > 2 && self.points.first().copied().is_some_and(close_to),
         }
     }
 
@@ -1557,8 +1581,8 @@ impl GestureTool {
     /// its start, or near the other end of the path it continues (`finish`)? A stroke that redraws
     /// a selected path closes only when the engine finds it does not end on that path, so it counts
     /// as not closing, and a stroke that connects to another path doesn't close.
-    fn release_closes_near_start(&self, cx: &ToolContext, end: Point) -> bool {
-        self.draws_path() && !self.smoothing && self.redraw.is_none() && self.ends_near_start(cx, end) && self.connects_at(cx, end).is_none()
+    fn release_closes_near_start(&self, cx: &ToolContext, end: Point, kept: Point) -> bool {
+        self.draws_path() && !self.smoothing && self.redraw.is_none() && self.ends_near_start(cx, end, kept) && !self.connects
     }
 
     /// Parameters of `path.freehand` for the current stroke, fitted at Fidelity on screen. Only the
@@ -1601,7 +1625,7 @@ impl GestureTool {
         v
     }
 
-    fn finish(&mut self, cx: &ToolContext, m: Mods) -> Vec<Action> {
+    fn finish(&mut self, cx: &ToolContext, m: Mods, end: Point) -> Vec<Action> {
         let pts = &self.points;
         let has_sel = !cx.selection.is_empty();
         let tol = reach(cx, self.edit_within);
@@ -1629,7 +1653,8 @@ impl GestureTool {
                 }
                 // Close Paths When Ends Are Within is off at 0 pixels. A stroke continuing a
                 // selected path closes it near its other end, a straight line too.
-                let near = pts.last().is_some_and(|&end| self.ends_near_start(cx, end));
+                // The release can cross the closing threshold without adding a stroke sample.
+                let near = pts.last().is_some_and(|&kept| self.ends_near_start(cx, end, kept));
                 // Alt at the release closes a freehand stroke; a new straight line has two points:
                 // closing it would draw it back over itself.
                 let closed = (!self.straight && m.alt && (self.id == "paintbrush" || !self.alt_smooth)) || near;
@@ -1708,6 +1733,7 @@ impl Tool for GestureTool {
                 self.active = true;
                 self.began = false;
                 self.near_start = false;
+                self.left_start = false;
                 self.connects = false;
                 // Alt switches the Pencil when its toggle is on, the Blob Brush always, and the
                 // Paintbrush when the press has a selected path.
@@ -1746,6 +1772,8 @@ impl Tool for GestureTool {
                 self.clear();
                 self.pressed = p;
                 self.push(start, ev);
+                // A stroke continuing a short path can start farther than the distance from its other end.
+                self.note_leaving(cx, start);
                 vec![]
             }
             PointerKind::Drag => {
@@ -1757,6 +1785,9 @@ impl Tool for GestureTool {
                 }
                 self.knife_shift(ev.mods);
                 self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > craft_geom::EPS);
+                // Where the pointer really went: a sample dropped below, or a point snapped back
+                // onto the start, has still left it.
+                self.note_leaving(cx, p);
                 let p = self.constrained_drag(cx, p, ev.mods);
                 let mut end = p;
                 if self.grid_snaps(cx) && !self.smoothing && !self.straight {
@@ -1785,20 +1816,20 @@ impl Tool for GestureTool {
                     // The line ends at `p`, where its end snaps.
                     end = p;
                 } else if self.points.last().is_some_and(|l| l.distance(p) < cx.tol(1.0)) || self.points.len() >= crate::MAX_STROKE_SAMPLES {
-                    // A release here keeps the last point unless it snaps (`Up`), so the ring
-                    // follows the point `finish` will test.
+                    // Connection follows the retained point on release. Proximity closing
+                    // also checks the release location, even when it adds no new sample.
                     let kept = self.points.last().copied().filter(|l| l.distance(p) < cx.tol(1.0) && !self.grid_snaps(cx));
                     let release_end = kept.unwrap_or(end);
-                    self.near_start = self.release_closes_near_start(cx, release_end);
                     self.connects = self.connects_at(cx, release_end).is_some();
+                    self.near_start = self.release_closes_near_start(cx, end, release_end);
                     if self.points.last().is_some_and(|l| l.distance(p) < cx.tol(1.0)) {
                         self.refresh_last_pose(ev);
                     }
                     return vec![];
                 }
                 self.push(p, ev);
-                self.near_start = self.release_closes_near_start(cx, end);
                 self.connects = self.connects_at(cx, end).is_some();
+                self.near_start = self.release_closes_near_start(cx, end, end);
                 if !self.draws_path() || self.smoothing {
                     return vec![];
                 }
@@ -1828,6 +1859,8 @@ impl Tool for GestureTool {
                 }
                 // A release away from the press point counts as movement.
                 self.moved |= self.points.first().is_some_and(|start| p.distance(*start) > craft_geom::EPS);
+                // Where the pointer really was at the release, before a snap takes it back onto the start.
+                self.note_leaving(cx, p);
                 // Alt pressed while the pointer stood still at the press point switches the release too.
                 if self.blob_alt_smooths(ev.mods) {
                     self.smoothing = true;
@@ -1859,7 +1892,7 @@ impl Tool for GestureTool {
                         *last = end;
                     }
                 }
-                let out = if cancel { vec![Action::Cancel] } else { self.finish(cx, ev.mods) };
+                let out = if cancel { vec![Action::Cancel] } else { self.finish(cx, ev.mods, end) };
                 self.active = false;
                 self.began = false;
                 self.near_start = false;
