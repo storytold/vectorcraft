@@ -800,6 +800,36 @@ mod tests {
         }
     }
 
+    /// A pixel document saved at a physical size: a plain save reopens in the root's units, and
+    /// with Preserve Editing the preview and the file both keep the document's pixels for an
+    /// import as plain art.
+    #[test]
+    fn pixel_document_at_a_physical_size_keeps_its_units_only_with_preserve_editing() {
+        for mode in [Mode::Save, Mode::SaveCopy] {
+            for preserve in [false, true] {
+                let (mut app, written) = app();
+                app.run("file.new", json!({"width": 144, "height": 72})).unwrap();
+                app.run("document.setUnits", json!({"units": "pixels"})).unwrap();
+                start(&mut app, mode, "/tmp/pixel-physical.svg", false);
+                set(&mut app, "responsive", json!(false));
+                set(&mut app, "units", json!("in"));
+                set(&mut app, "preserveEditing", json!(preserve));
+                set(&mut app, "showCode", json!(true));
+                let preview = code(&mut app, None);
+                confirm(&mut app);
+                let saved = text(&written, 0);
+                for svg in [&preview, &saved] {
+                    assert!(svg.contains("width=\"2in\""), "{mode:?}: {svg}");
+                    assert_eq!(svg.contains("<vectorcraft:settings"), preserve, "{mode:?}, preserve {preserve}: {svg}");
+                    let back = vectorcraft_svg::import(svg).unwrap();
+                    let units = if preserve { vectorcraft_doc::Unit::Pixels } else { vectorcraft_doc::Unit::Inches };
+                    assert_eq!(back.units, units, "{mode:?}, preserve {preserve}");
+                    assert!((back.artboards[0].rect.width() - 144.0).abs() < 1e-6, "{mode:?}: {svg}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn restored_standard_svg_save_dialog_keeps_root_units_after_an_export() {
         for physical in [false, true] {
@@ -1101,6 +1131,35 @@ mod tests {
         // A native Save As needs no options.
         app.run("file.saveAs", json!({"path": "/tmp/doc.vectorcraft"})).unwrap();
         assert!(vectorcraft_format::sniff(&written.borrow()[3].1));
+    }
+
+    /// #4646: Save As SVG through the dialog keeps the units and a ruler guide only with Preserve
+    /// Editing, in Show Code and in the file alike; Export As, even after that save, writes a plain
+    /// SVG.
+    #[test]
+    fn save_as_svg_keeps_units_and_guides_only_with_preserve_editing() {
+        let (mut app, written) = app();
+        app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        app.run("guide.add", json!({"vertical": true, "pos": 50})).unwrap();
+        for (i, preserve) in [false, true].into_iter().enumerate() {
+            app.run("file.saveAs", json!({"path": "/tmp/doc.svg"})).unwrap();
+            frame(&mut app);
+            set(&mut app, "preserveEditing", json!(preserve));
+            set(&mut app, "showCode", json!(true));
+            let preview = code(&mut app, None);
+            confirm(&mut app);
+            let saved = text(&written, i);
+            for svg in [&preview, &saved] {
+                let kept = svg.contains("units=\"millimeters\"") && svg.contains("<vectorcraft:guide orientation=\"vertical\"");
+                assert_eq!(kept, preserve, "preserve {preserve}: {svg}");
+                assert_eq!(svg.contains("vectorcraft:settings"), preserve, "preserve {preserve}: {svg}");
+            }
+        }
+        start(&mut app, Mode::Export, "/tmp/export.svg", false);
+        frame(&mut app);
+        confirm(&mut app);
+        let exported = written.borrow().iter().skip(2).map(|(_, b)| String::from_utf8(b.clone()).unwrap()).collect::<Vec<_>>();
+        assert!(!exported.is_empty() && exported.iter().all(|e| !e.contains("vectorcraft:settings")));
     }
 
     #[test]

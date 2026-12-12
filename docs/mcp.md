@@ -1557,8 +1557,16 @@ opacity masks (those stay on the page). `hiddenLayers: true` keeps hidden layers
 them out, and they reopen hidden. An object's own data (`object.setProps {data: {pivot: "100,180"}}`) is written as
 `data-*` attributes (`data-pivot="100,180"`), and an SVG's `data-*` attributes come in as it. Attributes in other applications' XML namespaces
 (`plotter:pen="2"`) come in on their objects too and are written back, each namespace declared once on the root. A `preserveEditing` SVG carries the native document (CDATA in `<metadata>`) and a hash of the
-markup around it: if another app changed the SVG since, `document.open` reads it as plain SVG and says so in
-`warnings`.
+markup around it: if edits outside metadata invalidate that hash, `document.open` reads it as plain SVG and says so in
+`warnings`. Metadata-only edits keep matching, readable native data in use without a stale-data warning. Such an
+SVG also keeps the document's units and ruler guides in a `<vectorcraft:settings>` element of `<metadata>`, and
+that plain read restores them (at most 10,000 valid guides, each on the first matching layer depth first, else
+on the default layer). Pixel documents with no retained guides omit the element when the root reopens in pixels.
+A single-artboard export omits guides on other artboards; an all-art export keeps them but restores artboard
+guides as canvas guides when the document has multiple artboards. Root transforms apply to settings and page
+bounds; transforms on child art groups do not. Transformed guides that are diagonal or collapsed are omitted
+with a warning. Guides outside the editable coordinate range are omitted, and collapsed or out-of-range page bounds are ignored.
+No other option writes this element.
 
 Saving beyond `save_file` goes through `run_command`: `file.saveAs {path?, format?, options?, svg?}` (the document takes
 on the new file and format; for `format: "ait"`, or a `.ait` path without `format`, it fails with an error that names

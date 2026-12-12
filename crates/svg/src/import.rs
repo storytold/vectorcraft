@@ -44,7 +44,7 @@ pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
 pub(crate) use layers::SUBLAYER;
-use layers::{RootUnits, inkscape_pages, promote_sublayers, root_layer_name, root_title};
+use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
 pub(super) use prepass::Edits;
 use prepass::{Extras, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
@@ -227,6 +227,7 @@ pub(crate) fn import_finding(
         foreign: found.foreign,
         sublayers: found.sublayers,
         sublayer_groups: HashSet::new(),
+        guide_layers: HashSet::new(),
         ellipses: found.ellipses,
         screen: k,
         converted_nodes: 1,
@@ -247,12 +248,25 @@ pub(crate) fn import_finding(
     // usvg wraps everything in an id-less group carrying the viewBox transform when needed.
     let mut top = tree.root();
     let mut base = Affine::scale(k) * aff(top.transform());
+    // Root metadata uses the root element's mapping, independently of any child art group.
+    let needs_mapping = layers::settings_element(&xml).is_some_and(|s| s.children().any(|n| n.has_tag_name((crate::EDITING_NS, "guide"))))
+        || xml.descendants().any(|n| n.has_tag_name((layers::INKSCAPE, "page")));
+    let user = if needs_mapping { Affine::scale(k) * layers::root_mapping(&xml, &tree, sizing)? } else { Affine::IDENTITY };
     if let Some(g) = im.wrapper(top) {
         base *= aff(g.transform());
         top = g;
     }
-    if let Some(boards) = inkscape_pages(&xml, base) {
+    if let Some(boards) = inkscape_pages(&xml, user) {
         im.doc.artboards = boards;
+    }
+    // The units and guides Preserve Editing kept, in the root's user space (applied once layers
+    // exist).
+    let settings = saved_settings(&xml, user, &mut im.warnings);
+    // Only retained guides need empty marked destinations. Keep these groups through
+    // conversion so promotion and depth validation see the same layer tree as attachment.
+    if let Some((_, guides)) = &settings {
+        let names: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
+        im.guide_layers = im.sublayers.iter().filter(|id| names.contains(im.name_of(id))).cloned().collect();
     }
 
     // Top-level `<g id>` elements become layers (as in the reference app), named from their
@@ -347,6 +361,17 @@ pub(crate) fn import_finding(
         }
     }
     im.doc.limit_depth_noting(&mut im.warnings);
+    // Apply after depth limiting so every referenced layer belongs to the retained document.
+    if let Some(settings) = settings {
+        let extra = settings.1.len().saturating_add(usize::from(!settings.1.is_empty() && im.doc.default_layer().is_none()));
+        if extra > im.max_nodes.saturating_sub(im.converted_nodes) {
+            return Err(SvgError::TooLarge(im.max_nodes));
+        }
+        apply_settings(&mut im.doc, settings);
+        // A retained layer can sit at MAX_DEPTH: its newly attached guides add another
+        // level. Merge that branch with the same policy used for imported artwork.
+        im.doc.limit_depth_noting(&mut im.warnings);
+    }
     Ok((im.doc, im.warnings, im.found))
 }
 
@@ -399,6 +424,8 @@ struct Importer {
     sublayers: HashSet<String>,
     /// The groups made of them, made sublayers where they sit in a layer ([`promote_sublayers`]).
     sublayer_groups: HashSet<NodeId>,
+    /// Marked layer elements named by retained settings guides, even when empty.
+    guide_layers: HashSet<String>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
     /// Points per screen pixel (the root's user unit before its `viewBox`): what a non-scaling

@@ -918,6 +918,40 @@ fn units_and_ruler_guides_survive_save_and_reopen() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// #4646: SVG Save, Save As, Save a Copy and Export write the units and ruler guides beside the
+/// native document only with Preserve Editing, and no other option writes them.
+#[test]
+fn svg_keeps_units_and_guides_only_with_preserve_editing() {
+    let d = dir("svg-settings");
+    for command in ["document.save", "file.saveAs", "file.saveCopy", "document.export"] {
+        for preserve in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100, "units": "Centimeters"})).unwrap();
+            s.execute("guide.add", &json!({"vertical": true, "pos": 50})).unwrap();
+            rect(&mut s);
+            let p = path(&d, "a.svg");
+            let mut params = json!({"path": p, "preserveEditing": preserve});
+            if command == "document.export" {
+                params["format"] = json!("svg");
+            }
+            s.execute(command, &params).unwrap();
+            let text = std::fs::read_to_string(&p).unwrap();
+            let kept = text.contains("units=\"centimeters\"") && text.contains("<vectorcraft:guide orientation=\"vertical\"");
+            assert_eq!(kept, preserve, "{command}, preserve {preserve}: {text}");
+            assert_eq!(text.contains("vectorcraft:settings"), preserve, "{command}, preserve {preserve}");
+        }
+    }
+    // No separate option writes them without Preserve Editing: the same call succeeds without it.
+    let mut s = session();
+    let p = path(&d, "b.svg");
+    for command in ["document.save", "document.export"] {
+        s.execute(command, &json!({"path": p, "format": "svg", "svg": {}})).unwrap();
+        let r = s.execute(command, &json!({"path": p, "format": "svg", "svg": {"guidesAndUnits": true}}));
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("guidesAndUnits")), "{command}: {r:?}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// The undo and redo steps of the active document, and whether it has unsaved changes.
 fn history(s: &Session) -> (usize, usize, bool) {
     let st = s.doc().unwrap();

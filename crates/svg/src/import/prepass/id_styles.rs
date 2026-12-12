@@ -27,12 +27,43 @@ impl simplecss::Element for Element<'_, '_> {
 
 fn append(out: &mut String, declaration: &simplecss::Declaration<'_>, remaining: &mut usize) -> Result<(), SvgError> {
     let transform = if declaration.name == "transform" { css_transform::to_svg(declaration.value) } else { None };
-    let value = transform.as_deref().unwrap_or(declaration.value);
+    let resolved = simplecss::Declaration { value: transform.as_deref().unwrap_or(declaration.value), ..*declaration };
+    append_resolved(out, &resolved, remaining)
+}
+
+/// Copy a declaration already passed through the artwork rewrite, escaping it for XML once.
+fn append_resolved(out: &mut String, declaration: &simplecss::Declaration<'_>, remaining: &mut usize) -> Result<(), SvgError> {
     let important = if declaration.important { "!important" } else { "" };
-    let text = crate::xml_escape(&format!("{}:{value}{important};", declaration.name));
+    let text = crate::xml_escape(&format!("{}:{}{important};", declaration.name, declaration.value));
     *remaining = remaining.checked_sub(text.len()).ok_or_else(|| SvgError::TooBig("expanded SVG styles exceed the import size limit".into()))?;
     out.push_str(&text);
     Ok(())
+}
+
+/// Only declarations that place root coordinates. Keep their order and importance for usvg
+/// to resolve, using the same selector adapter as the artwork pre-pass.
+pub(in crate::import) fn root_geometry_style(xml: &roxmltree::Document) -> Result<String, SvgError> {
+    let mut sheet = simplecss::StyleSheet::new();
+    // This XML has already passed through the artwork pre-pass. Read the same stylesheet
+    // text node as usvg, including its handling of comments within a style element.
+    for style in xml.descendants().filter(|n| n.has_tag_name("style") && n.attribute("type").is_none_or(|t| t == "text/css")) {
+        if let Some(text) = style.text() {
+            sheet.parse_more(text);
+        }
+    }
+    let root = xml.root_element();
+    let mut out = String::new();
+    let mut remaining = usize::try_from(crate::MAX_SVGZ).unwrap_or(usize::MAX);
+    let relevant = |name: &str| matches!(name, "transform" | "transform-origin" | "font" | "font-size");
+    for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(root))) {
+        for declaration in rule.declarations.iter().filter(|d| relevant(d.name)) {
+            append_resolved(&mut out, declaration, &mut remaining)?;
+        }
+    }
+    for declaration in simplecss::DeclarationTokenizer::from(root.attribute("style").unwrap_or_default()).filter(|d| relevant(d.name)) {
+        append_resolved(&mut out, &declaration, &mut remaining)?;
+    }
+    Ok(out)
 }
 
 pub(super) fn preserve_matches(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, warnings: &mut Vec<String>) -> Result<(), SvgError> {

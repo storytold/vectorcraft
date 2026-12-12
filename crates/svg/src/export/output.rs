@@ -368,11 +368,12 @@ impl Writer<'_> {
         i
     }
 
-    /// `<metadata>`: the Dublin Core terms of File Info ([`ExportOptions::metadata`]) and the
-    /// native document ([`ExportOptions::preserve_editing`]) with the [`body_hash`] of the markup
-    /// around this element.
+    /// `<metadata>`: the Dublin Core terms of File Info ([`ExportOptions::metadata`]), and with
+    /// [`ExportOptions::preserve_editing`] the document's units and ruler guides and the native
+    /// document with the [`body_hash`] of the markup around this element.
     pub(super) fn metadata(&self, out: &mut String, native: Option<(&[u8], String)>) {
-        if !self.opts.metadata && native.is_none() {
+        let settings = self.settings();
+        if !self.opts.metadata && native.is_none() && settings.is_empty() {
             return;
         }
         let nl = if self.opts.minify { "" } else { "\n" };
@@ -391,6 +392,9 @@ impl Writer<'_> {
             line(3, "</rdf:Description>");
             line(2, "</rdf:RDF>");
         }
+        for (depth, s) in &settings {
+            line(*depth, s);
+        }
         if let Some((bytes, hash)) = native {
             line(
                 2,
@@ -401,6 +405,63 @@ impl Writer<'_> {
             );
         }
         line(1, "</metadata>");
+    }
+
+    /// The `<vectorcraft:settings>` lines (depth, markup) that [`ExportOptions::preserve_editing`]
+    /// writes beside the native document: the document's units and its ruler guides in SVG user
+    /// units, which an import of the SVG as plain art restores when the native document is not
+    /// used. With one artboard written, a guide of another artboard is left out, as is its art.
+    /// With the bounds of all art written, every guide is kept, and artboard guides stay artboard
+    /// guides only when the document has one artboard (the file holds one). None without Preserve
+    /// Editing, and when there is nothing to keep (pixels with root dimensions that reopen in
+    /// pixels, and no guides).
+    fn settings(&self) -> Vec<(usize, String)> {
+        let doc = self.doc;
+        if !self.opts.preserve_editing {
+            return vec![];
+        }
+        let board = self.opts.artboard.and_then(|i| doc.artboards.get(i)).map(|a| a.id);
+        let keep_artboard = board.is_some() || doc.artboards.len() == 1;
+        let guides: Vec<_> = doc
+            .ruler_guides()
+            .into_iter()
+            .filter(|g| g.pos.is_finite() && (board.is_none() || g.artboard.is_none_or(|a| Some(a) == board)))
+            .collect();
+        let root_reopens_in_pixels = self.opts.responsive || self.opts.units.is_none_or(|u| u == crate::SizeUnit::Px);
+        if doc.units == vectorcraft_doc::Unit::Pixels && root_reopens_in_pixels && guides.is_empty() {
+            return vec![];
+        }
+        let units = doc.units.key();
+        let open = format!("<vectorcraft:settings xmlns:vectorcraft=\"{EDITING_NS}\" units=\"{units}\"");
+        if guides.is_empty() {
+            return vec![(2, format!("{open}/>"))];
+        }
+        let mut lines = vec![(2, format!("{open}>"))];
+        for g in guides {
+            let at = self.xf * Point::new(g.pos, g.pos);
+            let pos = self.num(if g.vertical { at.x } else { at.y });
+            let mut s = format!("<vectorcraft:guide orientation=\"{}\" position=\"{pos}\"", if g.vertical { "vertical" } else { "horizontal" });
+            if g.artboard.is_some() && keep_artboard {
+                s.push_str(" artboard=\"true\"");
+            }
+            if let Some(name) = g.name.as_deref().filter(|name| valid_xml_value(name)) {
+                s.push_str(&format!(" name=\"{}\"", xml_attr_escape(name)));
+            }
+            if g.hidden {
+                s.push_str(" hidden=\"true\"");
+            }
+            if g.locked {
+                s.push_str(" locked=\"true\"");
+            }
+            // The layer by name: the layers reopen as new objects.
+            if let Some(name) = g.layer.and_then(|id| doc.node(id)).and_then(|n| n.name.as_deref()).filter(|n| valid_xml_value(n)) {
+                s.push_str(&format!(" layer=\"{}\"", xml_attr_escape(name)));
+            }
+            s.push_str("/>");
+            lines.push((3, s));
+        }
+        lines.push((2, "</vectorcraft:settings>".into()));
+        lines
     }
 
     pub(super) fn path_d(&self, p: &PathData, m: Affine) -> String {

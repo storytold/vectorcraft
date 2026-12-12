@@ -3,6 +3,7 @@ use super::importer::{CSS_PX_PER_IN, PT_PER_IN};
 use super::{Affine, Arc, FromStr, HashSet, Node, NodeId, NodeKind, Rect, Unit, XNode, roxmltree};
 use crate::ImportSizing;
 use craft_svg::tree::usvg;
+use std::collections::HashMap;
 
 /// What marks a nested `<g>` as a sublayer rather than a group: our export writes it on the layers
 /// it writes inside layers. (Inkscape's `inkscape:groupmode="layer"` counts too.)
@@ -162,6 +163,109 @@ impl RootUnits {
     }
 }
 
+/// Root user units → viewport coordinates, including the root element's own transform.
+/// A transform on a child art group belongs to the artwork, not to root metadata.
+pub(super) fn root_mapping(xml: &roxmltree::Document, tree: &usvg::Tree, sizing: ImportSizing) -> Result<Affine, crate::SvgError> {
+    #[cfg(test)]
+    ROOT_MAPPINGS.set(ROOT_MAPPINGS.get() + 1);
+    let root = xml.root_element();
+    let viewport = root_viewport(root, tree.size());
+    let style = super::prepass::root_geometry_style(xml)?;
+    if root.attribute("transform").is_none() && style.is_empty() {
+        return Ok(viewport);
+    }
+    // Resolve geometry in an isolated root with one path. usvg owns both the cascade and
+    // origin/length conversion; artwork groups and rendering suppression cannot affect it.
+    // Preserve the initial viewport: with missing dimensions, usvg may replace tree.size()
+    // with artwork bounds after resolving percentage origins. Those bounds are not the origin's base.
+    let mut probe = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg""#);
+    for name in ["width", "height", "viewBox", "preserveAspectRatio", "transform", "transform-origin", "font-size"] {
+        if let Some(value) = root.attribute(name) {
+            probe.push_str(&format!(" {name}=\"{}\"", crate::xml_escape(value)));
+        }
+    }
+    let prefix = probe;
+    let probe = format!(r#"{prefix} style="{style}"><rect width="1" height="1"/></svg>"#);
+    let opt = usvg::Options { dpi: RootUnits::of(root, sizing).dpi as f32, font_size: DEFAULT_FONT_SIZE as f32, ..usvg::Options::default() };
+    let resolved = usvg::Tree::from_str(&probe, &opt).map_err(|e| crate::SvgError::Parse(e.to_string()))?;
+    fn path_mapping(group: &usvg::Group) -> Option<Affine> {
+        group.children().iter().find_map(|node| match node {
+            usvg::Node::Path(path) => Some(super::convert::aff(path.abs_transform())),
+            usvg::Node::Group(group) => path_mapping(group),
+            _ => None,
+        })
+    }
+    // usvg drops paths under a singular transform. Resolve the effective declaration,
+    // then let two invertible probes recover its origin with the same length conversion.
+    let style_xml = format!(r#"<svg style="{style}"/>"#);
+    let style_xml = roxmltree::Document::parse(&style_xml).map_err(|e| crate::SvgError::Parse(e.to_string()))?;
+    let mut transform = root.attribute("transform");
+    let mut important = false;
+    let mut origin_style = String::new();
+    for declaration in simplecss::DeclarationTokenizer::from(style_xml.root_element().attribute("style").unwrap_or_default()) {
+        if declaration.name == "transform" {
+            // usvg keeps the first important declaration, or the last ordinary one.
+            if !important {
+                transform = Some(declaration.value);
+                important = declaration.important;
+            }
+        } else {
+            // Preserve origin/font declarations, but remove every transform so the probes
+            // can replace even an important one. The decoded values need XML escaping again.
+            let flag = if declaration.important { "!important" } else { "" };
+            origin_style.push_str(&crate::xml_escape(&format!("{}:{}{flag};", declaration.name, declaration.value)));
+        }
+    }
+    let Some(t) = transform.and_then(|v| svgtypes::Transform::from_str(v).ok()) else { return Ok(path_mapping(resolved.root()).unwrap_or(viewport)) };
+    let t = usvg::Transform::from_row(t.a as f32, t.b as f32, t.c as f32, t.d as f32, t.e as f32, t.f as f32);
+    if ![t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].iter().all(|v| v.is_finite()) || f64::from(t.sx) * f64::from(t.sy) != f64::from(t.kx) * f64::from(t.ky) {
+        return Ok(path_mapping(resolved.root()).unwrap_or(viewport));
+    }
+    let mapping = |scale| -> Result<Option<Affine>, crate::SvgError> {
+        let probe = format!(r#"{prefix} style="{origin_style}transform:scale({scale})!important;"><rect width="1" height="1"/></svg>"#);
+        let tree = usvg::Tree::from_str(&probe, &opt).map_err(|e| crate::SvgError::Parse(e.to_string()))?;
+        Ok(path_mapping(tree.root()))
+    };
+    let (Some(identity), Some(doubled)) = (mapping(1)?, mapping(2)?) else { return Ok(viewport) };
+    let [_, _, _, _, x, y] = identity.as_coeffs();
+    let [_, _, _, _, dx, dy] = doubled.as_coeffs();
+    let origin = identity.inverse() * craft_geom::Point::new(2.0 * x - dx, 2.0 * y - dy);
+    Ok(identity * Affine::translate(origin.to_vec2()) * super::convert::aff(t) * Affine::translate(-origin.to_vec2()))
+}
+
+/// Root user units → viewport coordinates. Use the same f32 rectangle validation and
+/// arithmetic as usvg, including rounded rectangle edges, so metadata and art share a mapping.
+/// Missing or invalid view boxes use the viewport itself and therefore the identity mapping.
+pub(super) fn root_viewport(root: XNode, size: usvg::Size) -> Affine {
+    let rect = root
+        .attribute("viewBox")
+        .and_then(|v| svgtypes::ViewBox::from_str(v).ok())
+        .and_then(|v| usvg::tiny_skia_path::NonZeroRect::from_xywh(v.x as f32, v.y as f32, v.w as f32, v.h as f32));
+    let Some(rect) = rect else { return Affine::IDENTITY };
+    let aspect = root.attribute("preserveAspectRatio").and_then(|v| svgtypes::AspectRatio::from_str(v).ok()).unwrap_or_default();
+    use svgtypes::Align;
+    let mut scale = [size.width() / rect.width(), size.height() / rect.height()];
+    if aspect.align != Align::None {
+        let uniform = if aspect.slice { scale[0].max(scale[1]) } else { scale[0].min(scale[1]) };
+        scale = [uniform; 2];
+    }
+    let extra_x = size.width() - rect.width() * scale[0];
+    let extra_y = size.height() - rect.height() * scale[1];
+    let offset_x = match aspect.align {
+        Align::XMidYMin | Align::XMidYMid | Align::XMidYMax => extra_x / 2.0,
+        Align::XMaxYMin | Align::XMaxYMid | Align::XMaxYMax => extra_x,
+        _ => 0.0,
+    };
+    let offset_y = match aspect.align {
+        Align::XMinYMid | Align::XMidYMid | Align::XMaxYMid => extra_y / 2.0,
+        Align::XMinYMax | Align::XMidYMax | Align::XMaxYMax => extra_y,
+        _ => 0.0,
+    };
+    let tx = -rect.x() * scale[0] + offset_x;
+    let ty = -rect.y() * scale[1] + offset_y;
+    super::convert::aff(usvg::Transform::from_row(scale[0], 0.0, 0.0, scale[1], tx, ty))
+}
+
 /// `'id' (feA, feB)` for each filter: its id and the primitives it uses, for warnings.
 pub(super) fn filter_names(filters: &[Arc<usvg::filter::Filter>]) -> String {
     use craft_svg::tree::usvg::filter::Kind as K;
@@ -210,9 +314,15 @@ pub(super) fn inkscape_pages(xml: &roxmltree::Document, user: Affine) -> Option<
         .filter_map(|p| {
             let (w, h) = (num(p, "width")?, num(p, "height")?);
             let (x, y) = (num(p, "x").unwrap_or(0.0), num(p, "y").unwrap_or(0.0));
-            // A box too large to add up or to place (1e308 wide) is no page.
+            // Reject collapsed or out-of-range mapped boxes before they can replace the viewport.
             let r = user.transform_rect_bbox(Rect::new(x, y, x + w, y + h));
-            (w > 0.0 && h > 0.0 && r.is_finite()).then_some((p, r))
+            (w > 0.0
+                && h > 0.0
+                && r.is_finite()
+                && r.width() > 0.0
+                && r.height() > 0.0
+                && [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD))
+            .then_some((p, r))
         })
         .take(1000)
         .enumerate()
@@ -232,9 +342,222 @@ pub(super) fn inkscape_pages(xml: &roxmltree::Document, user: Affine) -> Option<
     (!pages.is_empty()).then_some(pages)
 }
 
+/// The most ruler guides read from a file's settings (untrusted input).
+const MAX_GUIDES: usize = 10_000;
+
+/// A ruler guide our export kept in `<vectorcraft:settings>`: in document points, whether it was an
+/// artboard guide, and its layer's name.
+pub(super) struct SavedGuide {
+    vertical: bool,
+    pos: f64,
+    artboard: bool,
+    pub(super) layer: Option<String>,
+    name: Option<String>,
+    hidden: bool,
+    locked: bool,
+}
+
+/// Settings must be in SVG or namespace-less metadata, matching usvg's accepted namespaces.
+pub(super) fn settings_element<'a, 'input>(xml: &'a roxmltree::Document<'input>) -> Option<XNode<'a, 'input>> {
+    xml.descendants().find(|n| {
+        n.tag_name().namespace() == Some(crate::EDITING_NS)
+            && n.tag_name().name() == "settings"
+            && n.parent_element().is_some_and(|p| p.tag_name().name() == "metadata" && matches!(p.tag_name().namespace(), None | Some(super::SVG_NS)))
+    })
+}
+
+/// The document units and ruler guides that Preserve Editing (`ExportOptions::preserve_editing`)
+/// kept in a `<vectorcraft:settings>` element of `<metadata>`, the guides' positions taken through
+/// `user` (user units → document points). `None` when the file has no such element. Unknown units
+/// read as none, and guides with an unknown orientation or a non-finite or out-of-range mapped
+/// position are skipped. Root transforms can swap guide axes; diagonal or collapsed guides are skipped
+/// with a warning. Only the first [`MAX_GUIDES`] valid guides are kept, and a warning in `warnings`
+/// says so when more were left out.
+pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: &mut Vec<String>) -> Option<(Option<Unit>, Vec<SavedGuide>)> {
+    let el = settings_element(xml)?;
+    let units = el.attribute("units").and_then(Unit::named);
+    let valid = el.children().filter(|n| n.tag_name().namespace() == Some(crate::EDITING_NS) && n.tag_name().name() == "guide").filter_map(|g| {
+        let vertical = match g.attribute("orientation")? {
+            "vertical" => true,
+            "horizontal" => false,
+            _ => return None,
+        };
+        let at = g.attribute("position")?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+        let [a, b, c, d, ..] = user.as_coeffs();
+        let (dx, dy) = if vertical { (c, d) } else { (a, b) };
+        // Scale the quarter-turn rounding allowance by each output coordinate's mapping,
+        // not the guide's length: a nonuniform viewport can amplify its tiny off-axis residue.
+        let tolerance_x = a.hypot(c) * 16.0 * f64::EPSILON;
+        let tolerance_y = b.hypot(d) * 16.0 * f64::EPSILON;
+        let mapped_vertical = if dx.abs() <= tolerance_x && dy.abs() > tolerance_y {
+            true
+        } else if dy.abs() <= tolerance_y && dx.abs() > tolerance_x {
+            false
+        } else {
+            return Some(Err(()));
+        };
+        let p = user * if vertical { craft_geom::Point::new(at, 0.0) } else { craft_geom::Point::new(0.0, at) };
+        let vertical = mapped_vertical;
+        let pos = if vertical { p.x } else { p.y };
+        (pos.is_finite() && pos.abs() <= vectorcraft_doc::MAX_COORD).then_some(Ok((g, vertical, pos)))
+    });
+    let mut guides = Vec::new();
+    let (mut truncated, mut skipped_direction) = (false, false);
+    for entry in valid {
+        match entry {
+            Err(()) => skipped_direction = true,
+            Ok((g, vertical, pos)) => {
+                if guides.len() == MAX_GUIDES {
+                    truncated = true;
+                } else {
+                    guides.push(SavedGuide {
+                        vertical,
+                        pos,
+                        artboard: g.attribute("artboard") == Some("true"),
+                        layer: g.attribute("layer").map(str::to_string),
+                        name: g.attribute("name").map(str::to_string),
+                        hidden: g.attribute("hidden") == Some("true"),
+                        locked: g.attribute("locked") == Some("true"),
+                    });
+                }
+            }
+        }
+        if truncated && skipped_direction {
+            break;
+        }
+    }
+    if truncated {
+        warnings.push(format!("Only the first {MAX_GUIDES} valid ruler guides in the SVG settings were imported; additional guides were left out."));
+    }
+    if skipped_direction {
+        warnings.push("Ruler guides that the root transform makes diagonal or collapses were left out.".into());
+    }
+    Some((units, guides))
+}
+
+/// Give `doc` the units and guides of [`saved_settings`]: an artboard guide goes to the first
+/// artboard (the file holds one), and a guide goes on the first layer, depth first, named as its
+/// layer was, else on the default layer. The layers are walked once to index their names and once
+/// to attach the guides, however many guides there are.
+pub(super) fn apply_settings(doc: &mut vectorcraft_doc::Document, (units, guides): (Option<Unit>, Vec<SavedGuide>)) {
+    if let Some(u) = units {
+        doc.units = u;
+    }
+    if guides.is_empty() {
+        return;
+    }
+    let board = doc.artboards.first().map(|a| a.id);
+    let mut layers = HashMap::new();
+    index_layer_names(&doc.layers, &mut layers);
+    let home = doc.default_layer().unwrap_or_else(|| doc.add_layer(None));
+    let mut by_layer: HashMap<NodeId, Vec<Arc<Node>>> = HashMap::new();
+    for g in guides {
+        let layer = g.layer.as_deref().and_then(|name| layers.get(name).copied()).unwrap_or(home);
+        let mut node = Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: board.filter(|_| g.artboard) });
+        node.name = g.name;
+        node.visible = !g.hidden;
+        node.locked = g.locked;
+        by_layer.entry(layer).or_default().push(Arc::new(node));
+    }
+    attach_guides(&mut doc.layers, &mut by_layer);
+}
+
+#[cfg(test)]
+thread_local! {
+    static ROOT_MAPPINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The layers [`index_layer_names`] and [`attach_guides`] visited on this thread.
+    static LAYER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Append each layer's guides in `by_layer` to its children, in one depth-first walk that stops
+/// once every guide has its layer.
+fn attach_guides(layers: &mut [Arc<Node>], by_layer: &mut HashMap<NodeId, Vec<Arc<Node>>>) {
+    for layer in layers {
+        if by_layer.is_empty() {
+            return;
+        }
+        if !layer.is_layer() {
+            continue;
+        }
+        #[cfg(test)]
+        LAYER_VISITS.set(LAYER_VISITS.get() + 1);
+        let layer = Arc::make_mut(layer);
+        let NodeKind::Layer { children, .. } = &mut layer.kind else { continue };
+        if let Some(guides) = by_layer.remove(&layer.id) {
+            children.extend(guides);
+        }
+        attach_guides(children, by_layer);
+    }
+}
+
+/// Index layers once, retaining the first depth-first match for duplicate names.
+fn index_layer_names(layers: &[Arc<Node>], ids: &mut HashMap<String, NodeId>) {
+    for layer in layers {
+        let NodeKind::Layer { children, .. } = &layer.kind else { continue };
+        #[cfg(test)]
+        LAYER_VISITS.set(LAYER_VISITS.get() + 1);
+        if let Some(name) = &layer.name {
+            ids.entry(name.clone()).or_insert(layer.id);
+        }
+        index_layer_names(children, ids);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Root geometry is only resolved for metadata that has coordinates to place.
+    #[test]
+    fn root_mapping_is_only_resolved_for_coordinates() {
+        for (metadata, expected) in [
+            ("", 0),
+            (r#"<metadata><vc:settings units="inches"/></metadata>"#, 0),
+            (r#"<app:metadata xmlns:app="urn:example"><vc:settings><vc:guide orientation="vertical" position="1"/></vc:settings></app:metadata>"#, 0),
+            (r#"<metadata><vc:settings><vc:guide orientation="vertical" position="1"/></vc:settings></metadata>"#, 1),
+            (r#"<i:page xmlns:i="http://www.inkscape.org/namespaces/inkscape" width="10" height="10"/>"#, 1),
+        ] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:vc="urn:vectorcraft:editing" width="100" height="100" transform="invalid">{metadata}<rect width="10" height="10"/></svg>"#
+            );
+            ROOT_MAPPINGS.set(0);
+            crate::import::import(&svg, &crate::ImportOptions::default(), super::super::MAX_NODES).unwrap();
+            assert_eq!(ROOT_MAPPINGS.get(), expected, "{metadata}");
+        }
+    }
+
+    fn guide(layer: Option<String>, pos: f64) -> SavedGuide {
+        SavedGuide { vertical: true, pos, artboard: false, layer, name: None, hidden: false, locked: false }
+    }
+
+    /// Many guides on many layers: each guide lands on its named layer, a duplicate name means
+    /// the first layer depth first, and the layers are walked a bounded number of times (once to
+    /// index, once to attach) rather than once per guide.
+    #[test]
+    fn guides_attach_in_one_walk_of_the_layers() {
+        const LAYERS: usize = 200;
+        const GUIDES: usize = 4_000;
+        let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+        let top: Vec<NodeId> = (0..LAYERS).map(|i| doc.add_layer(Some(&format!("L{i}")))).collect();
+        // A sublayer named like a later top-level layer comes first depth first.
+        let nested = doc.alloc_id();
+        doc.insert(Some(top[0]), usize::MAX, Node::layer(nested, "Inner", vectorcraft_doc::LayerColor::Preset(0))).expect("sublayer");
+        let duplicate = doc.add_layer(Some("Inner"));
+        // The document's own first layer, the named layers, the sublayer and the duplicate.
+        let total = LAYERS + 3;
+        assert_eq!(doc.layers.len(), LAYERS + 2);
+        let guides: Vec<_> =
+            (0..GUIDES).map(|i| guide(Some(if i % 2 == 0 { format!("L{}", i % LAYERS) } else { "Inner".into() }), i as f64)).collect();
+        LAYER_VISITS.set(0);
+        apply_settings(&mut doc, (None, guides));
+        let visits = LAYER_VISITS.get();
+        assert!(visits <= 2 * total, "{visits} layer visits for {total} layers and {GUIDES} guides");
+        let all = doc.ruler_guides();
+        assert_eq!(all.len(), GUIDES);
+        assert!(all.iter().all(|g| g.layer != Some(duplicate)), "a duplicate name goes to the first layer depth first");
+        assert_eq!(all.iter().filter(|g| g.layer == Some(nested)).count(), GUIDES / 2);
+        assert!(all.iter().filter(|g| g.layer != Some(nested)).all(|g| g.layer == Some(top[(g.pos as usize) % LAYERS])));
+    }
 
     fn size(svg: &str, usvg: (f32, f32)) -> (f64, f64) {
         let xml = roxmltree::Document::parse(svg).unwrap();
