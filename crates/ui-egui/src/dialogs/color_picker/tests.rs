@@ -693,6 +693,128 @@ fn freeform_gradient_picker_edits_selected_point() {
     assert_eq!(undo_len(&app), before + 1);
 }
 
+/// Recolors a white and black freeform default for the fill or stroke through the picker and checks that its first stop
+/// takes the color.
+fn recolor_freeform_default(app: &mut VectorcraftApp, ctx: &egui::Context, stroke: bool) {
+    app.run("paint.toggleActive", json!({"fill": !stroke})).unwrap();
+    let before = undo_len(app);
+    app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+    frame(app, ctx);
+    assert_eq!(app.color_dialogs.pickers.last().unwrap().start, srgba(&Color::WHITE), "opens on the first stop");
+    set_hex(app, ctx, "#123456");
+    ok(app, ctx);
+    assert_eq!(gradient_stop_hexes(app, stroke), vec!["#123456", "#000000"], "the default's first stop takes the color");
+    assert_eq!(undo_len(app), before, "a default is not a document edit");
+}
+
+/// With nothing selected, the picker recolors a freeform gradient that is the default for new art, and the next object is
+/// drawn with the color.
+#[test]
+fn freeform_default_takes_the_picked_color() {
+    for stroke in [false, true] {
+        let (mut app, ctx) = app();
+        app.run("select.set", json!({"ids": []})).unwrap();
+        let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+        let cmd = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        app.run(cmd, json!({"gradient": {"kind": "freeform", "stops": stops}})).unwrap();
+        recolor_freeform_default(&mut app, &ctx, stroke);
+
+        app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap();
+        let st = app.session.doc().unwrap();
+        let drawn = st.doc.node(st.selection.objects[0]).unwrap().appearance.paint_at(None, !stroke).cloned();
+        let Some(Paint::Gradient(g)) = drawn else { panic!("expected a gradient, got {drawn:?}") };
+        assert_eq!(g.gradient.kind, vectorcraft_color::GradientKind::Freeform);
+        let hexes: Vec<_> = crate::panels::gradient::shown_points(&g).points.iter().map(|p| p.color.to_hex()).collect();
+        assert!(hexes.contains(&"#123456".to_string()) && !hexes.contains(&"#ffffff".to_string()), "drawn with {hexes:?}");
+    }
+}
+
+/// A targeted layer without art leaves the default for new art behind the proxy, and the picker recolors it.
+#[test]
+fn freeform_default_behind_an_empty_layer_takes_the_picked_color() {
+    let (mut app, ctx) = app();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform", "stops": stops}})).unwrap();
+    app.run("layer.new", json!({})).unwrap();
+    let layer = app.session.doc().unwrap().active_layer.unwrap();
+    app.run("layer.target", json!({"id": layer.0})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.subjects(), [layer], "the empty layer is targeted");
+    recolor_freeform_default(&mut app, &ctx, false);
+}
+
+#[test]
+fn freeform_default_behind_an_empty_group_leaves_the_selected_rectangle_unchanged() {
+    let (mut app, ctx) = app();
+    let rect = app.session.doc().unwrap().selection.objects[0];
+    app.run("paint.setFill", json!({"gradient": {"kind": "linear"}})).unwrap();
+    let group = app
+        .session
+        .edit("Empty group", |doc, _| {
+            let id = doc.alloc_id();
+            doc.insert(doc.default_layer(), 0, vectorcraft_doc::Node::group(id, vec![]))?;
+            Ok(id)
+        })
+        .unwrap();
+    app.run("select.set", json!({"ids": [group.0, rect.0]})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform", "stops": stops}, "defaultsOnly": true})).unwrap();
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects, [group, rect]);
+    assert_eq!(app.session.proxy_source_id(false), None);
+    let before = st.doc.node(rect).unwrap().appearance.clone();
+    let steps = undo_len(&app);
+
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    assert!(matches!(app.color_dialogs.pickers.last().unwrap().target, Target::GradientStop { owner: None, index: 0, .. }));
+    set_hex(&mut app, &ctx, "#123456");
+    assert!(!app.session.in_interaction());
+    assert_eq!(gradient_stop_hexes(&app, false), vec!["#ffffff", "#000000"]);
+    ok(&mut app, &ctx);
+
+    assert_eq!(gradient_stop_hexes(&app, false), vec!["#123456", "#000000"]);
+    assert_eq!(app.session.doc().unwrap().doc.node(rect).unwrap().appearance, before);
+    assert_eq!(undo_len(&app), steps);
+}
+
+/// A picker opened on a gradient default closes without a change when a selection puts art behind the proxy.
+#[test]
+fn a_gradient_default_picker_leaves_art_selected_later_unchanged() {
+    for kind in ["linear", "freeform"] {
+        let (mut app, ctx) = app();
+        let id = app.session.doc().unwrap().selection.objects[0];
+        app.run("paint.setFill", json!({"gradient": {"kind": "linear"}})).unwrap();
+        app.run("select.set", json!({"ids": []})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {"kind": kind}})).unwrap();
+        app.run("ui.colorPicker", json!({})).unwrap();
+        frame(&mut app, &ctx);
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        let before = app.session.doc().unwrap().doc.node(id).unwrap().appearance.clone();
+        let steps = undo_len(&app);
+        set_hex(&mut app, &ctx, "#ff0000");
+        ok(&mut app, &ctx);
+        assert_eq!(app.session.doc().unwrap().doc.node(id).unwrap().appearance, before, "{kind}: the art is as it was");
+        assert_eq!(undo_len(&app), steps, "{kind}");
+        assert_eq!(app.ui.status, "The gradient changed while the Color Picker was open. Reopen this dialog to continue.");
+    }
+}
+
+/// The picker for the proxy behind opens on its gradient's first stop, whichever stop of the active proxy's is selected.
+#[test]
+fn the_active_proxys_selected_stop_is_not_the_other_proxys() {
+    let (mut app, ctx) = app();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    for cmd in ["paint.setFill", "paint.setStroke"] {
+        app.run(cmd, json!({"gradient": {"kind": "freeform"}})).unwrap();
+    }
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": true})).unwrap();
+    frame(&mut app, &ctx);
+    assert!(matches!(app.color_dialogs.pickers.last().unwrap().target, Target::GradientStop { stroke: true, index: 0, .. }));
+}
+
 #[test]
 fn gradient_picker_leaves_other_selected_gradients_unchanged() {
     let (mut app, ctx) = app();
