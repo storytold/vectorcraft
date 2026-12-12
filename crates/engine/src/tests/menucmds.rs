@@ -4120,6 +4120,57 @@ fn change_case_variants() {
     assert!(s.execute("type.changeCase", &json!({"case": "weird"})).is_err());
 }
 
+/// #8521: with a range (the characters the Type tool has selected) Change Case changes those
+/// characters only, and title and sentence case still read the words and sentences around them.
+#[test]
+fn change_case_changes_only_the_selected_characters() {
+    let mut s = session();
+    let t = text(&mut s, "hello wORLD. again here");
+    // "wORL": bytes 6 to 10.
+    s.execute("type.changeCase", &json!({"case": "upper", "id": t.0, "start": 0, "end": 3})).unwrap();
+    assert_eq!(plain(&s, t), "HELlo wORLD. again here");
+    s.execute("type.changeCase", &json!({"case": "lower", "id": t.0, "start": 6, "end": 10})).unwrap();
+    assert_eq!(plain(&s, t), "HELlo worlD. again here");
+    s.execute("type.changeCase", &json!({"case": "title", "id": t.0, "start": 7, "end": 18})).unwrap();
+    assert_eq!(plain(&s, t), "HELlo world. Again here", "a word's first letter outside the range stays");
+    s.execute("type.changeCase", &json!({"case": "sentence", "id": t.0, "start": 0, "end": 23})).unwrap();
+    assert_eq!(plain(&s, t), "Hello world. Again here");
+    // A range takes one text object.
+    let u = text(&mut s, "other");
+    sel(&mut s, &[t, u]);
+    assert!(s.execute("type.changeCase", &json!({"case": "upper", "start": 0, "end": 2})).is_err());
+    assert_eq!(plain(&s, u), "other");
+}
+
+/// #8521: the frames of a threaded story, given in thread order, change case as one text: sentence
+/// case leaves the first word of a frame that starts mid-sentence in lower case.
+#[test]
+fn change_case_reads_the_frames_of_a_threaded_story_as_one_text() {
+    let mut s = session();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(4);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &area).unwrap());
+    let b = rect(&mut s, 200.0, 10.0, 150.0, 200.0);
+    sel(&mut s, &[a, b]);
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert!(!plain(&s, b).trim().is_empty(), "the story runs on into the second frame");
+    s.execute("type.changeCase", &json!({"case": "sentence", "ids": [a.0, b.0]})).unwrap();
+    let mut expected = story.clone();
+    expected[..1].make_ascii_uppercase();
+    assert_eq!(plain(&s, a) + &plain(&s, b), expected);
+    s.execute("type.changeCase", &json!({"case": "title", "ids": [a.0, b.0]})).unwrap();
+    let words: Vec<String> = story.split(' ').map(|w| w.chars().take(1).flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect()).collect();
+    assert_eq!(plain(&s, a) + &plain(&s, b), words.join(" "));
+    // Characters selected in the second frame read the frame before them: the sentence began there,
+    // so sentence case leaves the second frame's first word in lower case.
+    s.execute("type.changeCase", &json!({"case": "lower", "ids": [a.0, b.0]})).unwrap();
+    let second = plain(&s, b);
+    let first = second.len() - second.trim_start().len();
+    let word = first + second[first..].find(' ').unwrap_or(second.len() - first);
+    s.execute("type.changeCase", &json!({"case": "sentence", "id": b.0, "start": first, "end": word})).unwrap();
+    assert_eq!(plain(&s, b), second, "the sentence started in the first frame");
+}
+
 /// Georgian has no word capitals: title and sentence case leave Mkhedruli lower case (and bring
 /// Mtavruli back to it) instead of capitalizing it; upper case still gives Mtavruli.
 #[test]

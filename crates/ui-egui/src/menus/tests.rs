@@ -1506,6 +1506,82 @@ fn update_selection_follows_save_selection_and_needs_a_recall() {
     assert_eq!(app.run("select.recall1", json!({})).unwrap()["count"], 2);
 }
 
+/// #8521: Type > Change Case while the Type tool has characters selected changes those
+/// characters only; with a caret alone it changes the whole object, as with the object selected.
+#[test]
+fn change_case_from_the_menu_changes_the_characters_the_type_tool_selects() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("text.create", json!({"x": 40, "y": 40, "text": "hello world"})).unwrap()["id"].as_u64().unwrap();
+    let plain = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 6, "caret": 11}));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "hello WORLD");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 3, "caret": 3}));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "HELLO WORLD");
+}
+
+/// #8521: a case can be shorter in bytes (`ſ` upper case is `S`): after Change Case the Type tool
+/// still selects the characters it changed, so a second Change Case leaves the next one alone.
+#[test]
+fn change_case_from_the_menu_keeps_the_changed_characters_selected() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("text.create", json!({"x": 40, "y": 40, "text": "ſx"})).unwrap()["id"].as_u64().unwrap();
+    let plain = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    app.session.select_tool("type", Default::default()).unwrap();
+    // Selected from the end back: the anchor stays at the end.
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 0}));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "Sx");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(id), 0, 1)));
+    assert_eq!(app.session.tool_options()["anchor"], json!(1));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "Sx", "the x was never selected");
+    // Undo leaves a caret, as after any change the Type tool did not make.
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 2}));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "SX");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(id), 1, 2)));
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(plain(&app), "Sx");
+    let (_, a, b) = crate::panels::character::text_editing(&app).unwrap();
+    assert_eq!(a, b, "nothing selected after Undo");
+}
+
+/// #8521: after Select All in a frame of threaded text, Type > Change Case changes every frame of
+/// the story, not only the frame the Type tool edits.
+#[test]
+fn change_case_from_the_menu_after_select_all_changes_every_frame_of_a_threaded_story() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(4);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run("text.thread.create", json!({})).unwrap();
+    let plain = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    assert!(!plain(&app, b).trim().is_empty(), "the story runs on into the second frame");
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": 0}));
+    app.run("select.all", json!({})).unwrap();
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app, a) + &plain(&app, b), story.to_uppercase());
+}
+
 #[test]
 fn select_same_link_block_series_selects_a_thread_from_the_menu() {
     let mut app = app_with_a_rectangle();

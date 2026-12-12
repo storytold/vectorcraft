@@ -133,7 +133,26 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     // Object → Align aligns to what the align buttons align to, unless the call names `to`. With
     // anchors selected (Direct Selection) it sends its params unchanged, and the points align to
     // their own bounds.
-    let p = if id == "object.align" { crate::panels::align::menu_align_params(app, p) } else { p };
+    let mut p = if id == "object.align" { crate::panels::align::menu_align_params(app, p) } else { p };
+    // Change Case changes the characters the Type tool selects, not its whole object (#8521).
+    let mut case_selection = None;
+    if id == "type.changeCase" && p.is_object() && ["id", "ids", "start", "end"].iter().all(|k| p.get(k).is_none()) {
+        match crate::panels::character::text_editing_kept(app) {
+            // After Select All in threaded text the Type tool selects the whole story: every frame
+            // changes, in thread order (#8521).
+            Ok(Some(_)) if let Some(frames) = crate::panels::character::text_story(app) => {
+                p["ids"] = json!(frames.iter().map(|f| f.0).collect::<Vec<_>>());
+            }
+            Ok(Some((text, a, b))) if a != b => {
+                p["id"] = json!(text.0);
+                p["start"] = json!(a.min(b));
+                p["end"] = json!(a.max(b));
+                case_selection = Some((text, a.min(b), a.max(b), text_len(app, text)));
+            }
+            Ok(_) => {}
+            Err(e) => return app.status(e),
+        }
+    }
     // Image Trace traces off the UI thread, with its progress (#3098).
     if matches!(id, "imageTrace.make" | "imageTrace.makeAndExpand") {
         if let Err(e) = crate::trace_runs::start(app, id, p, false) {
@@ -171,6 +190,9 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     app.placing.for_user = id.starts_with("edit.paste");
     let r = app.run(id, p);
     app.placing.for_user = false;
+    if let (Ok(_), Some(selected)) = (&r, case_selection) {
+        keep_case_selection(app, selected);
+    }
     if let Err(e) = r {
         // The command runner records the status update for Use Profile Defaults.
         if id != "file.newProfiles.applyDefaults" {
@@ -179,6 +201,32 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     } else if matches!(id, "object.pattern.make" | "object.pattern.edit") {
         app.ui.open_panel = Some("patternOptions".into());
     }
+}
+
+/// The length in bytes of the text object `id`'s text.
+fn text_len(app: &VectorcraftApp, id: vectorcraft_doc::NodeId) -> Option<usize> {
+    match &app.session.active()?.doc.node(id)?.kind {
+        vectorcraft_doc::NodeKind::Text(t) => Some(vectorcraft_text::edit::runs_len(&t.runs)),
+        _ => None,
+    }
+}
+
+/// After Change Case on the characters the Type tool selects (`text`, `start..end`, in a text
+/// `before` bytes long), the Type tool keeps those characters selected: a case can be longer or
+/// shorter in bytes (`ſ` upper case is `S`), so the end moves by the change in the text's length,
+/// and the anchor stays at the end of the selection it was at (#8521). It moves only the selection
+/// (`select`, from the anchor to the caret), so the tool still knows the text it edits and Undo
+/// leaves a caret, as after any change.
+fn keep_case_selection(app: &mut VectorcraftApp, (text, start, end, before): (vectorcraft_doc::NodeId, usize, usize, Option<usize>)) {
+    let (Some(before), Some(after)) = (before, text_len(app, text)) else { return };
+    let end = (end + after).saturating_sub(before).max(start);
+    let o = app.session.tool_options();
+    if o.get("editing").and_then(Value::as_u64) != Some(text.0) {
+        return;
+    }
+    let backward = o.get("anchor").and_then(Value::as_u64) > o.get("caret").and_then(Value::as_u64);
+    let (anchor, caret) = if backward { (end, start) } else { (start, end) };
+    app.session.set_tool_option("select", &json!({"start": anchor, "end": caret}));
 }
 
 /// The dialogs the Envelope, Variables, Pathfinder, Pixel Snapping, Repeat, type, graph and View commands open when called without
