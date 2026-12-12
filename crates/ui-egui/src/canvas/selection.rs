@@ -508,8 +508,9 @@ pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, 
 
 /// What a tool's hover object depends on: the tool, the point, the keys held, the document as it is, the selection and
 /// isolation, the tool's options (an armed pick), the paint defaults and the selected gradient stop, the selection
-/// tolerance, Eyedropper Options (the raster sample size), whether guides show and are locked, and the view's zoom and
-/// Outline mode: everything the tool's context gives a click that can change what it acts on.
+/// tolerance, Object Selection and Type Object Selection by Path Only, Eyedropper Options (the raster sample size),
+/// whether guides show and are locked, and the view's zoom and Outline mode: everything the tool's context gives a click
+/// that can change what it acts on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverObjectKey {
     tool: &'static str,
@@ -523,6 +524,7 @@ pub struct HoverObjectKey {
     fill_active: bool,
     stop: Option<usize>,
     tolerance: f64,
+    path_only: (bool, bool),
     eyedropper: vectorcraft_engine::EyedropperOptions,
     guides: (bool, bool),
     zoom: f64,
@@ -549,6 +551,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
             fill_active,
             stop,
             tolerance,
+            path_only,
             eyedropper,
             guides,
             zoom,
@@ -562,6 +565,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
             && *fill_active == s.fill_active
             && *stop == s.shown_stop()
             && *tolerance == s.prefs.selection_tolerance
+            && *path_only == (s.prefs.object_selection_by_path_only, s.prefs.type_selection_by_path_only)
             && *eyedropper == s.prefs.eyedropper
             && *guides == (view.guides, s.guides_locked())
             && *zoom == view.zoom
@@ -585,6 +589,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
         fill_active: app.session.fill_active,
         stop: app.session.shown_stop(),
         tolerance: app.session.prefs.selection_tolerance,
+        path_only: (app.session.prefs.object_selection_by_path_only, app.session.prefs.type_selection_by_path_only),
         eyedropper: app.session.prefs.eyedropper,
         guides: (view.guides, app.session.guides_locked()),
         zoom: view.zoom,

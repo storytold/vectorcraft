@@ -27,8 +27,15 @@ pub(super) struct PathSide {
 impl PathSide {
     /// The side of `path` that `p` is on; None for a path with no length.
     pub(super) fn of(path: &PathData, p: Point) -> Option<Self> {
-        let (si, seg, t, at, _) = path.nearest(p)?;
-        let dir = direction(path.subpaths.get(si)?, seg, t)?;
+        let nearest = |path: &PathData| {
+            let (si, seg, t, at, _) = path.nearest(p)?;
+            Some((at, direction(path.subpaths.get(si)?, seg, t)?))
+        };
+        // Type runs along the parts of a path that have a length: one without is passed over.
+        let (at, dir) = nearest(path).or_else(|| {
+            let long = |sp: &&SubPath| (0..sp.segment_count()).any(|i| along(sp, i, 1.0).is_some());
+            nearest(&PathData::new(path.subpaths.iter().filter(long).cloned().collect()))
+        })?;
         // Glyphs stand on the left of the path's direction (y down).
         let left = Vec2::new(dir.y, -dir.x);
         let flip = (p - at).dot(left) < -ON_LINE;

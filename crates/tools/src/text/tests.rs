@@ -1171,6 +1171,8 @@ fn the_side_at_a_sharp_point_is_the_outside() {
     }
     let point = craft_geom::PathData::from_bezpath(&BezPath::from_svg("M5 5 L5 5").unwrap());
     assert!(PathSide::of(&point, Point::new(6.0, 5.0)).is_none(), "a path with no length has no sides");
+    let after_a_point = craft_geom::PathData::from_bezpath(&BezPath::from_svg("M100 100 L100 100 M100 100 L500 100").unwrap());
+    assert!(PathSide::of(&after_a_point, Point::new(99.0, 102.0)).unwrap().flip, "below the line, past the piece with no length");
 }
 
 /// A guide is no path to set type in or along while guides are hidden or locked: the click makes

@@ -1034,6 +1034,8 @@ fn the_type_hover_outline_follows_the_pointer_and_the_document() {
         HOVERS_FOUND.with(std::cell::Cell::get) - before
     };
     assert_eq!(found(&mut app), 0, "the pointer rests");
+    app.session.prefs.type_selection_by_path_only ^= true;
+    assert_eq!(found(&mut app), 1, "what a click hits changed");
     app.run("object.hide", json!({"ids": [upper.0]})).unwrap();
     assert_eq!(found(&mut app), 1, "the document changed");
     assert_eq!(lines(&canvas_frame(&mut app, &ctx, vec![])), 0, "the path under the pointer is hidden");
