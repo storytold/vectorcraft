@@ -198,12 +198,12 @@ fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
-/// The whole number `p` gives for `key`, written `4` or `4.0`, or `default` when `p` gives none or null. A value that
-/// is not a number gives the [`check_numbers`] error, and a fraction or a negative number gives
+/// The whole number `p` gives for `key`, written `4` or `4.0`, or `default` when `p` gives none. A value that
+/// is not a number, null included, gives the [`check_numbers`] error, and a fraction or a negative number gives
 /// "`{key}` must be a whole number".
 pub(crate) fn whole_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
     check_numbers(p, &[key], cmd)?;
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(default) };
+    let Some(v) = super::given(p, key) else { return Ok(default) };
     match (v.as_u64(), v.as_f64()) {
         (Some(n), _) => Ok(n),
         // A whole number past `u64::MAX` saturates to it.
@@ -866,7 +866,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
     let mut look = doc.raster_effects.clone();
     let mut background = (look.background == vectorcraft_doc::Background::White).then_some([255; 3]);
     let mut anti_alias = if look.anti_alias { AntiAlias::Art } else { AntiAlias::None };
-    for (k, v) in p.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()) {
+    for (k, v) in p.as_object().into_iter().flatten().filter(|(key, _)| super::given(p, key).is_some()) {
         match k.as_str() {
             "background" => background = fileio::background(v).map_err(|e| bad(cmd, e))?,
             "antiAlias" => {
@@ -902,7 +902,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
     let mut b = drawn.inflate(pad, pad);
     let mut clip_bounds = None;
-    if let Some(v) = p.get("clipBounds").filter(|v| !v.is_null()) {
+    if let Some(v) = super::given(p, "clipBounds") {
         let [x0, y0, x1, y1] = super::finite_numbers::<4>(v).ok_or_else(|| bad(cmd, "clipBounds must be four finite numbers [x0, y0, x1, y1]"))?;
         if x1 <= x0 || y1 <= y0 {
             return Err(bad(cmd, "clipBounds must have x1 greater than x0 and y1 greater than y0"));

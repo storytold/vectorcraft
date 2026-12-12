@@ -1239,6 +1239,9 @@ more objects are selected, on the options new blends start with (or those of a b
 orientation for new blends, and Cancel makes nothing and records no undo step. `object.blend.make` run as a command
 (scripts, MCP `command_run`, the Blend panel's Make and the Blend tool's clicks) makes the blend without the dialog. The Blend tool (`ui.tool.select {tool: "blend"}`): `ui.pointer` down on an object, then on
 another, blends them; down on an anchor point blends from that point; each further object clicked joins the blend.
+Down on an anchor of one of a blend's key objects, then on an anchor of another of its keys, makes that blend start
+from those two anchors (`object.blend.options {id, starts}`, one undo step). On open paths, only endpoints
+can be picked as starts; closed paths offer every anchor.
 A selected blend shows its spine. With Direct Selection (`directSelection`) a `ui.pointer` drag from a spine point
 moves it (`object.blend.spine.moveAnchor`, one undo step) and, once a point is clicked, from one of its handles
 reshapes the curve, and a drag on a curved spine segment bends it (`object.blend.spine.reshapeSegment`); the Anchor

@@ -794,8 +794,7 @@ mod cursor_tests {
         create(id).cursor(&cx(d, &s, &paint), p, Mods::default())
     }
 
-    /// Each of these tools has a cursor of its own (borrowing the crosshair until it's drawn), and
-    /// Use Precise Cursors turns it into the crosshair.
+    /// Each of these tools has a cursor of its own, and Use Precise Cursors turns it into the crosshair.
     #[test]
     fn drawing_tools_show_their_own_cursor() {
         let (d, rect) = doc_with_rect();
@@ -837,25 +836,16 @@ mod cursor_tests {
         ] {
             assert_eq!(cursor_of(id), c, "{id}");
             assert_eq!(c.precise(), Cursor::Crosshair, "{id}");
-            // The Blob Brush's and the Eraser's dot is drawn: their tip outline goes round it. The
-            // Live Paint Bucket's bucket and the Knife's knife are drawn.
-            let stand_in = match id {
-                "mesh" => Some(Cursor::PenAdd),
-                "blobBrush" | "eraser" | "livePaintBucket" | "knife" | addons::trim::ID => None,
-                _ => Some(Cursor::Crosshair),
-            };
-            assert_eq!(c.stand_in(), stand_in, "{id}");
         }
-        // Away from a selected path the Pencil shows its new-path cursor, drawn with a star; its
-        // own cursor, for drawing and for a selected path under the pointer, borrows the crosshair.
+        // Away from a selected path the Pencil shows its new-path cursor, drawn with a star.
         assert_eq!(cursor_at("pencil", &d, away), Cursor::PencilNew);
         // Its badged cursors too: Use Precise Cursors shows the plain crosshair.
         for c in [Cursor::PencilNew, Cursor::PencilClose, Cursor::PencilStraight, Cursor::PencilContinue, Cursor::PaintbrushClose] {
             assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
         }
-        assert_eq!(Cursor::PencilNew.stand_in(), None);
         assert_eq!(Cursor::Pencil.precise(), Cursor::Crosshair);
-        assert_eq!(Cursor::Pencil.stand_in(), Some(Cursor::Crosshair));
+        // The Objects on Path tool over a path it can attach to: a badged crosshair otherwise.
+        assert_eq!(Cursor::ObjectsOnPath.precise(), Cursor::Crosshair);
     }
 
     #[test]
@@ -866,7 +856,6 @@ mod cursor_tests {
             assert_eq!(cursor_at(id, &d, away), Cursor::TypeVertical, "{id}");
         }
         assert_eq!(cursor_at("type", &d, away), Cursor::Text);
-        assert_eq!(Cursor::TypeVertical.stand_in(), Some(Cursor::Text));
     }
 
     #[test]
@@ -874,7 +863,6 @@ mod cursor_tests {
         let (d, _) = doc_with_rect();
         assert_eq!(cursor_at("scissors", &d, Point::new(100.0, 150.0)), Cursor::Scissors, "over a segment");
         assert_eq!(cursor_at("scissors", &d, Point::new(400.0, 400.0)), Cursor::ScissorsNotAllowed, "away from paths");
-        assert_eq!(Cursor::ScissorsNotAllowed.stand_in(), Some(Cursor::NotAllowed));
         assert_eq!(Cursor::ScissorsNotAllowed.precise(), Cursor::ScissorsNotAllowed, "nothing to aim at");
     }
 }

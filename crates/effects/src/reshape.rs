@@ -808,6 +808,7 @@ fn filled_stroke(piece: &Node, ap: &mut Appearance) -> Option<Node> {
         return None;
     }
     let fill = vectorcraft_doc::FillLayer {
+        source_inks: st.source_inks.clone(),
         opacity: st.opacity,
         blend: st.blend,
         effects: st.effects.clone(),
@@ -1298,6 +1299,7 @@ fn as_art_opts(
                     let discard_white = paint_doc.map_or_else(|| DiscardWhite::new(false), DiscardWhite::of);
                     image_rows_overprint(n, &discard_white)
                 };
+                e.colorize_opaque = n.extras().colorize_opaque;
                 e.pixelated = n.extras().pixelated;
                 e.color_mask = n.extras().color_mask.clone();
                 e.embedded_profile = n.extras().embedded_profile;

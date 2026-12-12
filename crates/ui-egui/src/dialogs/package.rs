@@ -129,7 +129,9 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
     }
     let web = downloads(app);
     if web {
-        params["folder"] = Value::Null;
+        if let Some(o) = params.as_object_mut() {
+            o.remove("folder");
+        }
     } else if text("folder").trim().is_empty() {
         return Err("choose a location for the package".into());
     }

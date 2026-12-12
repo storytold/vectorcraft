@@ -103,3 +103,61 @@ fn new_character_style_leaves_the_canvas_covered() {
     app.run("ui.newCharStyle", json!({})).unwrap();
     assert!(!wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas does not reach the view");
 }
+
+#[test]
+fn live_paint_gap_options_keeps_the_canvas_open() {
+    let (mut app, ctx) = app();
+    app.run("livePaint.make", json!({})).unwrap();
+    app.run("ui.livePaintGapOptions", json!({})).unwrap();
+    assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under Gap Options");
+}
+
+/// Tile Edge Color has no Preview box, so the canvas stays covered.
+#[test]
+fn tile_edge_color_leaves_the_canvas_covered() {
+    let (mut app, ctx) = app();
+    app.run("ui.tileEdgeColor", json!({})).unwrap();
+    assert!(!wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas does not reach the view");
+}
+
+#[test]
+fn adjust_colors_keeps_the_canvas_open() {
+    let (mut app, ctx) = app();
+    app.run("ui.colorBalanceDialog", json!({})).unwrap();
+    assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under Adjust Colors");
+}
+
+#[test]
+fn flatten_transparency_keeps_the_canvas_open() {
+    let (mut app, ctx) = app();
+    app.run("ui.flattenTransparencyDialog", json!({})).unwrap();
+    assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under Flatten Transparency");
+}
+
+#[test]
+fn convert_to_indexed_color_keeps_the_canvas_open() {
+    let (mut app, ctx) = app();
+    app.run("ui.indexedColorDialog", json!({})).unwrap();
+    assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under Convert to Indexed Color");
+}
+
+#[test]
+fn vector_halftone_keeps_the_canvas_open() {
+    let (mut app, ctx) = app();
+    crate::dialogs::halftone::open(&mut app).unwrap();
+    assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under Vector Halftone");
+}
+
+#[test]
+fn step_and_repeat_keeps_the_canvas_open() {
+    let (mut app, ctx) = app();
+    crate::dialogs::step_repeat::open(&mut app);
+    assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under Step and Repeat");
+}
+
+#[test]
+fn transform_each_keeps_the_canvas_open() {
+    let (mut app, ctx) = app();
+    crate::dialogs::transform_each::open(&mut app);
+    assert!(wheel_scrolls_the_view(&mut app, &ctx), "the wheel over the canvas scrolls the view under Transform Each");
+}

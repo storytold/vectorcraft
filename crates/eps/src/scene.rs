@@ -224,6 +224,7 @@ enum Ink {
 struct InkPass {
     space: String,
     values: Vec<f32>,
+    process: Vec<usize>,
 }
 
 fn unit(v: f32) -> f32 {
@@ -462,6 +463,14 @@ impl<'a> Scene<'a> {
         }
     }
 
+    /// Process components of a source-model tint, with the original components as a fallback.
+    fn process_tint(&self, color: &Color, amount: f32, original: [f32; 4]) -> [f32; 4] {
+        match self.process(&color.tinted(amount)) {
+            Ink::Process(_, components) => components,
+            _ => original,
+        }
+    }
+
     /// A solid paint: a tint of its spot colour (or of Registration, every plate) when it is linked
     /// to one, else a process colour.
     fn solid(&mut self, c: &Color, link: Option<&str>, tint: f32) -> Ink {
@@ -640,7 +649,7 @@ impl<'a> Scene<'a> {
                         let on = self.overprint_on(n.colorize_overprints() && !discarded);
                         // Inside an overprinting pattern fill the image overprints with its tiles.
                         let overprinting = self.overprinting;
-                        self.colorized_image(im, blob, p, overprinting);
+                        self.colorized_image(im, blob, p, overprinting, n.colorize_opaque());
                         self.overprint_off(on);
                     }
                     _ => self.image(&im.key, blob, im.width, im.height, im.xf),
@@ -1935,8 +1944,10 @@ impl<'a> Scene<'a> {
     /// Binary coverage is a stencil; continuous coverage leaves zero pixels untouched at Level 3
     /// and writes them as paper at Level 2. With `overprint` a CMYK or gray color is written in only the
     /// process inks it puts down ([`Self::overprint_passes`]), since a zero sample in an image
-    /// replaces the ink below it.
-    fn colorized_image(&mut self, im: &vectorcraft_doc::ImageObject, blob: Option<&ImageBlob>, paint: &Paint, overprint: bool) {
+    /// replaces the ink below it. With `opaque` ([`vectorcraft_doc::NodeExtras::colorize_opaque`])
+    /// its white pixels are written as paper, so the image knocks out where its own alpha does not
+    /// make it clear.
+    fn colorized_image(&mut self, im: &vectorcraft_doc::ImageObject, blob: Option<&ImageBlob>, paint: &Paint, overprint: bool, opaque: bool) {
         let place = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)), f64::from(im.height.max(1)));
         if !invertible(place) {
             return;
@@ -1948,7 +1959,7 @@ impl<'a> Scene<'a> {
                 let (was, placed, codes) = (self.body.len(), self.placements.len(), self.codes.len());
                 for pass in &passes {
                     let before = self.placements.len();
-                    self.colorized_pass(&im.key, blob, place, paint, Some(pass));
+                    self.colorized_pass(&im.key, blob, place, paint, Some(pass), opaque);
                     if self.placements.len() == before {
                         self.body.truncate(was);
                         self.unplace(placed);
@@ -1957,7 +1968,7 @@ impl<'a> Scene<'a> {
                     }
                 }
             }
-            None => self.colorized_pass(&im.key, blob, place, paint, None),
+            None => self.colorized_pass(&im.key, blob, place, paint, None, opaque),
         }
     }
 
@@ -1980,9 +1991,9 @@ impl<'a> Scene<'a> {
         }
         if self.o.level == Level::Three {
             let GradientSpace::Inks(space, _) = self.device_n_space(&process, &[])? else { return None };
-            return Some(vec![InkPass { space, values: process.iter().map(|&i| c[i]).collect() }]);
+            return Some(vec![InkPass { space, values: process.iter().map(|&i| c[i]).collect(), process }]);
         }
-        Some(process.iter().map(|&i| InkPass { space: self.process_separation(i), values: vec![c[i]] }).collect())
+        Some(process.iter().map(|&i| InkPass { space: self.process_separation(i), values: vec![c[i]], process: vec![i] }).collect())
     }
 
     /// The name of a Separation color space of process ink `i` (an index into CMYK) alone,
@@ -2008,11 +2019,14 @@ impl<'a> Scene<'a> {
     }
 
     /// One drawing of a colorized image on the unit square mapped by `place`: in `paint`, or with
-    /// `pass` in that pass's inks alone ([`Self::overprint_passes`]).
-    fn colorized_pass(&mut self, key: &str, blob: Option<&ImageBlob>, place: Affine, paint: &Paint, pass: Option<&InkPass>) {
+    /// `pass` in that pass's inks alone ([`Self::overprint_passes`]); opaque with `opaque`.
+    fn colorized_pass(&mut self, key: &str, blob: Option<&ImageBlob>, place: Affine, paint: &Paint, pass: Option<&InkPass>, opaque: bool) {
         let mut look = format!("{paint:?}");
         if let Some(pass) = pass {
             let _ = write!(look, "\u{0}{} {:?}", pass.space, pass.values);
+        }
+        if opaque {
+            look.push_str("\u{0}opaque");
         }
         let cache = (key.to_string(), look);
         let encoded = match self.colorized_images.get(&cache) {
@@ -2030,7 +2044,7 @@ impl<'a> Scene<'a> {
                 {
                     self.encodes += 1;
                 }
-                let code = self.encode_colorized(blob, paint, pass);
+                let code = self.encode_colorized(blob, paint, pass, opaque);
                 // An image that can't be placed isn't kept.
                 if let Some(c) = &code
                     && self.size().saturating_add(c.inline_len).saturating_add(64) > self.max_body
@@ -2050,8 +2064,10 @@ impl<'a> Scene<'a> {
     }
 
     /// The operators and data of a colorized image of `paint`, or with `pass` of that pass's inks.
-    fn encode_colorized(&mut self, blob: Option<&ImageBlob>, paint: &Paint, pass: Option<&InkPass>) -> Option<ImageCode> {
-        let Some((w, h, coverage)) = blob.and_then(ImageBlob::coverage) else {
+    /// With `opaque` the samples are the pixels' darkness, never a stencil, and a white pixel is
+    /// paper; only the pixels its own alpha makes clear are clear.
+    fn encode_colorized(&mut self, blob: Option<&ImageBlob>, paint: &Paint, pass: Option<&InkPass>, opaque: bool) -> Option<ImageCode> {
+        let Some((w, h, coverage, alpha)) = blob.and_then(|b| colorized_coverage(b, opaque)) else {
             self.warn(UNDECODED);
             return None;
         };
@@ -2061,9 +2077,12 @@ impl<'a> Scene<'a> {
         }
         let Paint::Solid { color, swatch, tint } = paint else { return None };
         let ink = self.solid(color, swatch.as_deref(), *tint);
-        let binary = coverage.iter().all(|&v| v == 0 || v == 255);
-        let clear = coverage.contains(&0);
-        if coverage.iter().any(|&v| v > 0 && v < 255) {
+        // How opaque each pixel is: its coverage, or for an opaque image its own alpha (`None`:
+        // every pixel is opaque).
+        let shown = if opaque { alpha.as_deref() } else { Some(coverage.as_slice()) };
+        let is_clear = |i: usize| shown.is_some_and(|a| a.get(i) == Some(&0));
+        let (binary, clear, partly) = pixel_kinds(&coverage, shown, opaque);
+        if partly {
             self.warn(IMAGE_PARTLY);
         }
         let keyed = !binary && clear && self.o.level == Level::Three;
@@ -2084,26 +2103,30 @@ impl<'a> Scene<'a> {
             (None, Ink::Spot { .. }) => 1,
             (None, Ink::Process(space, ..)) => space.n(),
         };
-        let mut data = Vec::new();
-        if binary {
-            let stride = (w as usize).div_ceil(8);
-            data.resize(stride.saturating_mul(h as usize), 0);
-            for (i, &v) in coverage.iter().enumerate() {
-                if v == 255
-                    && let Some(byte) = data.get_mut((i / w as usize) * stride + (i % w as usize) / 8)
-                {
-                    *byte |= 0x80 >> (i % w as usize % 8);
-                }
-            }
+        let data = if binary {
+            stencil_bits(&coverage, w, h)
         } else {
-            for &v in &coverage {
-                if v == 0 && keyed {
+            let mut data = Vec::new();
+            let mut tints = [None; 256];
+            for (i, &v) in coverage.iter().enumerate() {
+                if keyed && is_clear(i) {
                     data.extend(key.iter().take(n));
                     continue;
                 }
                 let a = f32::from(v) / 255.0;
+                let opacity = alpha.as_ref().and_then(|a| a.get(i)).map_or(1.0, |&a| f32::from(a) / 255.0);
                 if let Some(pass) = pass {
-                    let mut samples: Vec<u8> = pass.values.iter().map(|&v| (255.0 * v * a).round() as u8).collect();
+                    let converted =
+                        opaque.then(|| *tints[usize::from(v)].get_or_insert_with(|| self.cms.to_cmyk(&color.tinted(a), self.cms.settings().intent)));
+                    let mut samples: Vec<u8> = pass
+                        .values
+                        .iter()
+                        .zip(&pass.process)
+                        .map(|(&value, &channel)| {
+                            let value = converted.map_or(value * a, |tinted| tinted[channel] * opacity);
+                            (255.0 * value).round() as u8
+                        })
+                        .collect();
                     if keyed
                         && samples.iter().all(|&s| s == 0)
                         && let Some(first) = samples.first_mut()
@@ -2115,7 +2138,7 @@ impl<'a> Scene<'a> {
                 }
                 match ink {
                     Ink::Spot { tint, .. } => {
-                        let mut sample = (255.0 * tint * a).round() as u8;
+                        let mut sample = (255.0 * tint * a * opacity).round() as u8;
                         if keyed && sample == key[0] {
                             sample = 1;
                         }
@@ -2125,8 +2148,14 @@ impl<'a> Scene<'a> {
                         let paper = if space == Space::Cmyk { 0.0 } else { 1.0 };
                         let n = space.n();
                         let mut samples = [0; 4];
-                        for (sample, &component) in samples.iter_mut().zip(components.iter()).take(n) {
-                            *sample = (255.0 * (paper + (component - paper) * a)).round() as u8;
+                        if opaque {
+                            // Tint in the source model before converting to the output space.
+                            let tinted = tints[usize::from(v)].get_or_insert_with(|| self.process_tint(color, a, components));
+                            samples = (*tinted).map(|component| (255.0 * (paper + (component - paper) * opacity)).round() as u8);
+                        } else {
+                            for (sample, &component) in samples.iter_mut().zip(components.iter()).take(n) {
+                                *sample = (255.0 * (paper + (component - paper) * a)).round() as u8;
+                            }
                         }
                         if keyed && samples.iter().take(n).eq(key.iter().take(n)) {
                             samples[if n > 1 { 1 } else { 0 }] = 1;
@@ -2135,7 +2164,8 @@ impl<'a> Scene<'a> {
                     }
                 }
             }
-        }
+            data
+        };
         let (filter, encoded) = match self.o.level {
             Level::Three => ("/FlateDecode", ps::deflate(&data)),
             Level::Two => {
@@ -2323,6 +2353,42 @@ impl<'a> Scene<'a> {
         }
         Some(image_code(prelude, dict, filter, "image", encoded))
     }
+}
+
+/// How much of its color each pixel of colorized image `blob` shows, with the width and the
+/// height, and with `opaque` the pixels' own alpha (`None` when every pixel is opaque). An opaque
+/// image keeps darkness separate from alpha so conversion precedes flattening over paper.
+/// Another image's coverage is also its alpha, so it has none of its own.
+fn colorized_coverage(blob: &ImageBlob, opaque: bool) -> Option<vectorcraft_doc::DarknessAndAlpha> {
+    if !opaque {
+        return blob.coverage().map(|(w, h, coverage)| (w, h, coverage, None));
+    }
+    blob.darkness_and_alpha()
+}
+
+/// Coverage `coverage` of a `w` by `h` image as `imagemask` samples: one bit a pixel, set where the
+/// pixel is covered, each row padded to a whole byte.
+fn stencil_bits(coverage: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let stride = (w as usize).div_ceil(8);
+    let mut data = vec![0; stride.saturating_mul(h as usize)];
+    for (i, &v) in coverage.iter().enumerate() {
+        if v == 255
+            && let Some(byte) = data.get_mut((i / w as usize) * stride + (i % w as usize) / 8)
+        {
+            *byte |= 0x80 >> (i % w as usize % 8);
+        }
+    }
+    data
+}
+
+/// Whether colorized image coverage `coverage` is a stencil (all covered or not, never for an
+/// `opaque` image), and whether `shown`, how opaque its pixels are, has clear pixels and partly
+/// clear ones.
+fn pixel_kinds(coverage: &[u8], shown: Option<&[u8]>, opaque: bool) -> (bool, bool, bool) {
+    let binary = !opaque && coverage.iter().all(|&v| v == 0 || v == 255);
+    let clear = shown.is_some_and(|a| a.contains(&0));
+    let partly = shown.is_some_and(|a| a.iter().any(|&v| v > 0 && v < 255));
+    (binary, clear, partly)
 }
 
 /// An image of `prelude`, `dict`, `filter` and `op` (see [`ImageCode`]) with compressed samples

@@ -385,6 +385,12 @@ impl Panel {
         self.after();
     }
 
+    /// Two clicks at `pos`, where no control needs to be, close enough in time to be a double click.
+    pub(crate) fn double_click_at(&mut self, pos: Pos2) {
+        self.fixture.click_at(pos).click_at(pos);
+        self.after();
+    }
+
     /// A right click on the control named `name`.
     pub(crate) fn secondary_click(&mut self, name: &str) {
         let at = self.find_aimed(name).center();

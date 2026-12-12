@@ -472,6 +472,33 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 
 // ---------- param helpers ----------
 
+thread_local! {
+    /// Whether the command running on this thread plays a saved step ([`Session::replaying`]).
+    static SAVED_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with [`given`] reading an explicit null as an omitted value when `saved`, as the readers
+/// below did when steps saved by an older version were recorded, and put the earlier setting back.
+pub(crate) fn reading_saved_step<T>(saved: bool, f: impl FnOnce() -> T) -> T {
+    let outer = SAVED_STEP.replace(saved);
+    let r = f();
+    SAVED_STEP.set(outer);
+    r
+}
+
+/// The value `p` gives for `key`, for the readers below, which take a default or `None` only when
+/// the key is left out: an explicit null is a value of the wrong type, and an error. While a saved
+/// step plays ([`reading_saved_step`]), a null reads as an omitted value.
+fn given<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
+    p.get(key).filter(|v| !(v.is_null() && SAVED_STEP.get()))
+}
+
+/// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,
+/// so the other command takes its default.
+pub(crate) fn passed_on(p: &Value, keys: &[&str]) -> Value {
+    Value::Object(keys.iter().filter_map(|k| Some((k.to_string(), p.get(*k)?.clone()))).collect())
+}
+
 pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
 }
@@ -495,15 +522,15 @@ pub(crate) fn u64_req(p: &Value, key: &str, cmd: &str) -> Result<u64> {
         Some(v) => v.as_u64().ok_or_else(|| bad(cmd, format!("`{key}` must be a whole number"))),
     }
 }
-/// The number `p` gives for `key`, or `default` when `p` leaves it out or gives null. Any other
-/// value, such as `"40"`, is an error: "`{key}` must be a number, not {v}".
+/// The number `p` gives for `key`, or `default` when `p` leaves it out. Any other value, null and
+/// `"40"` included, is an error: "`{key}` must be a number, not {v}".
 pub(crate) fn number_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
+    match given(p, key) {
+        None => Ok(default),
         Some(v) => v.as_f64().ok_or_else(|| bad(cmd, format!("`{key}` must be a number, not {v}"))),
     }
 }
-/// Error unless each of `keys` that `p` gives is a number (or null), as [`number_or`] reads them: an
+/// Error unless each of `keys` that `p` gives is a number, as [`number_or`] reads them: an
 /// optional number read with [`f64_or`] would otherwise fall back to its default for a string such as
 /// `"60 mm"` (#1952).
 pub(crate) fn check_numbers(p: &Value, keys: &[&str], cmd: &str) -> Result<()> {
@@ -515,16 +542,15 @@ pub(crate) fn check_numbers(p: &Value, keys: &[&str], cmd: &str) -> Result<()> {
 pub(crate) fn bool_or(p: &Value, key: &str, default: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
-/// The true or false `p` gives for `key`, or `default` when `p` leaves it out or gives null. Any
-/// other value, such as `"false"`, is an error: "`{key}` must be true or false".
+/// The true or false `p` gives for `key`, or `default` when `p` leaves it out. Any other value,
+/// null and `"false"` included, is an error: "`{key}` must be true or false".
 pub(crate) fn switch_or(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
+    match given(p, key) {
+        None => Ok(default),
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
     }
 }
-/// Error unless each of `keys` that `p` gives is true or false (or null), as [`switch_or`] reads
-/// them.
+/// Error unless each of `keys` that `p` gives is true or false, as [`switch_or`] reads them.
 pub(crate) fn check_switches(p: &Value, keys: &[&str], cmd: &str) -> Result<()> {
     for key in keys {
         switch_or(p, key, false, cmd)?;
@@ -534,11 +560,11 @@ pub(crate) fn check_switches(p: &Value, keys: &[&str], cmd: &str) -> Result<()> 
 pub(crate) fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
     p.get(key).and_then(Value::as_str)
 }
-/// The string `p` gives for `key`, or `None` when `p` leaves it out or gives null. Any other
-/// value, such as `5`, is an error: "`{key}` must be a string".
+/// The string `p` gives for `key`, or `None` when `p` leaves it out. Any other value, null and `5`
+/// included, is an error: "`{key}` must be a string".
 pub(crate) fn text_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match given(p, key) {
+        None => Ok(None),
         Some(Value::String(v)) => Ok(Some(v)),
         Some(_) => Err(bad(cmd, format!("`{key}` must be a string"))),
     }
@@ -546,13 +572,13 @@ pub(crate) fn text_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Optio
 pub(crate) fn id_param(p: &Value, key: &str) -> Option<NodeId> {
     p.get(key).and_then(Value::as_u64).map(NodeId)
 }
-/// The object ids `p` gives for `key`, or `None` when `p` leaves it out or gives null. A value that
-/// is not an array, or an entry that is not a non-negative integer, is an error with the message
-/// [`checked_ids_param`] gives, so no entry is dropped. Whether each id names an object is left to
-/// the caller.
+/// The object ids `p` gives for `key`, or `None` when `p` leaves it out. A value that is not an
+/// array (null included), or an entry that is not a non-negative integer, is an error with the
+/// message [`checked_ids_param`] gives, so no entry is dropped. Whether each id names an object is
+/// left to the caller.
 pub(crate) fn ids_param(p: &Value, key: &str, cmd: &str) -> Result<Option<Vec<NodeId>>> {
-    let values = match p.get(key) {
-        None | Some(Value::Null) => return Ok(None),
+    let values = match given(p, key) {
+        None => return Ok(None),
         Some(Value::Array(a)) => a,
         Some(_) => return Err(bad(cmd, format!("{key} must be an array of non-negative integer object ids"))),
     };
@@ -565,17 +591,17 @@ fn id_entry(value: &Value, key: &str, index: usize, cmd: &str) -> Result<NodeId>
 }
 /// The objects `p` gives `command`: its `ids`, else its `id` as `ids` of one (as [`targets`] reads
 /// them), each checked ([`checked_id`]): a malformed one, or one naming no object, is an error,
-/// never the selection. `None` when it gives neither (or gives them as `null`).
+/// never the selection. `None` when it gives neither; a null `ids` or `id` is an error.
 pub(crate) fn given_objects(s: &Session, p: &Value, command: &str) -> Result<Option<Vec<NodeId>>> {
     given_nodes(s, p, command, false)
 }
 /// The nodes `p` gives `command`, as [`given_objects`] reads them; ruler guide nodes are taken
 /// too when `guides`, else refused.
 pub(crate) fn given_nodes(s: &Session, p: &Value, command: &str, guides: bool) -> Result<Option<Vec<NodeId>>> {
-    if p.get("ids").is_some_and(|v| !v.is_null()) {
+    if given(p, "ids").is_some() {
         return checked_nodes_param(s, p, "ids", command, guides).map(Some);
     }
-    match p.get("id").filter(|v| !v.is_null()) {
+    match given(p, "id") {
         None => Ok(None),
         // A step reference a batch couldn't resolve, as `targets` reports it, under the command.
         Some(Value::String(r)) if r.starts_with('$') => {
@@ -587,10 +613,10 @@ pub(crate) fn given_nodes(s: &Session, p: &Value, command: &str, guides: bool) -
 /// The objects `p` gives `command`, as [`given_objects`] reads them, checked only for their form:
 /// for a command that looks its objects up itself, outside the document's layers too.
 pub(crate) fn given_object_ids(p: &Value, command: &str) -> Result<Option<Vec<NodeId>>> {
-    if p.get("ids").is_some_and(|v| !v.is_null()) {
+    if given(p, "ids").is_some() {
         return ids_param(p, "ids", command);
     }
-    match p.get("id").filter(|v| !v.is_null()) {
+    match given(p, "id") {
         None => Ok(None),
         Some(Value::String(r)) if r.starts_with('$') => {
             Err(bad(command, format!("`id` is the step reference {r:?}, which only `run` and `command_batch` resolve")))
@@ -606,11 +632,11 @@ pub(crate) fn index(v: u64) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 /// The whole number of 0 or more that `p` gives for `key`, read with [`index`], or `None` when `p`
-/// leaves it out or gives null. Any other value, such as `"3"`, `2.5`, `-1` or `true`, is an error
-/// under `cmd`: "`{key}` must be a whole number".
+/// leaves it out. Any other value, such as null, `"3"`, `2.5`, `-1` or `true`, is an error under
+/// `cmd`: "`{key}` must be a whole number".
 pub(crate) fn index_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<usize>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match given(p, key) {
+        None => Ok(None),
         Some(v) => v.as_u64().map(|n| Some(index(n))).ok_or_else(|| bad(cmd, format!("`{key}` must be a whole number"))),
     }
 }
@@ -631,13 +657,9 @@ pub(crate) fn checked_nodes_param(s: &Session, p: &Value, key: &str, command: &s
 }
 
 /// The objects a command acts on: `ids` when given (every one checked, and those inside another
-/// given one dropped), else (`ids` left out or null) the selected objects.
+/// given one dropped), else (`ids` left out) the selected objects. A null `ids` is an error.
 pub(crate) fn checked_ids_or_selection(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {
-    if p.get("ids").is_some_and(|v| !v.is_null()) {
-        Ok(edit::outermost(&s.doc()?.doc, checked_ids_param(s, p, "ids", command)?))
-    } else {
-        edit::selected_roots(s)
-    }
+    if given(p, "ids").is_some() { Ok(edit::outermost(&s.doc()?.doc, checked_ids_param(s, p, "ids", command)?)) } else { edit::selected_roots(s) }
 }
 
 pub(crate) fn checked_id(s: &Session, value: &Value, command: &str) -> Result<NodeId> {
@@ -743,10 +765,10 @@ pub(crate) fn hex_with_alpha(s: &str) -> bool {
     matches!(h.len(), 4 | 8) && h.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// The color `p` gives for `key`, read by [`color_value`]: `None` when `p` leaves it out or gives
-/// null. Any other value that is not a color is an error: "bad color {v}".
+/// The color `p` gives for `key`, read by [`color_value`]: `None` when `p` leaves it out. Any other
+/// value that is not a color, null included, is an error: "bad color {v}".
 pub(crate) fn color_param(p: &Value, key: &str, cmd: &str) -> Result<Option<Color>> {
-    match p.get(key).filter(|v| !v.is_null()) {
+    match given(p, key) {
         None => Ok(None),
         Some(v) => color_value(v).map(Some).ok_or_else(|| bad(cmd, format!("bad color {v}"))),
     }
@@ -764,10 +786,10 @@ fn unresolved_reference(r: &str) -> EngineError {
 
 /// The objects `p` names for a command whose `id` can only be an object id: its `ids`, else its
 /// `id` as `ids` of one. A value that isn't an object id is an error, never the selection (#785).
-/// `None` when `p` gives neither (or gives them as `null`). The ids are not looked up in the
-/// document.
+/// `None` when `p` gives neither; a null `ids` or `id` is an error. The ids are not looked up in
+/// the document.
 pub(crate) fn named_ids(p: &Value) -> Result<Option<Vec<NodeId>>> {
-    match p.get("ids").filter(|v| !v.is_null()) {
+    match given(p, "ids") {
         Some(Value::Array(a)) => return a.iter().map(object_id).collect::<Result<Vec<_>>>().map(Some),
         Some(v) => return Err(EngineError::Other(format!("`ids` must be an array of object ids, not {v}"))),
         None => {}
@@ -776,10 +798,10 @@ pub(crate) fn named_ids(p: &Value) -> Result<Option<Vec<NodeId>>> {
 }
 
 /// The object `p`'s `id` names, for a command whose `id` can only be an object id: a value that
-/// isn't an object id is an error, never the selection (#785). `None` when `p` leaves `id` out (or
-/// gives it as `null`). The id is not looked up in the document.
+/// isn't an object id, null included, is an error, never the selection (#785). `None` when `p`
+/// leaves `id` out. The id is not looked up in the document.
 pub(crate) fn named_id(p: &Value) -> Result<Option<NodeId>> {
-    match p.get("id").filter(|v| !v.is_null()) {
+    match given(p, "id") {
         None => Ok(None),
         Some(Value::String(r)) if r.starts_with('$') => Err(unresolved_reference(r)),
         Some(v) => object_id(v).map(Some),
@@ -787,12 +809,12 @@ pub(crate) fn named_id(p: &Value) -> Result<Option<NodeId>> {
 }
 
 /// The object `p` gives as `key`, for a command that acts on the selection (or makes something new)
-/// without it: `None` when `p` leaves it out or gives null. Any other value that isn't an object id
-/// (`"abc"`, `"5"`, `true`, `{}`, `-1`, `2.5`) is an error under `cmd` that names `key`, never the
+/// without it: `None` when `p` leaves it out. Any other value that isn't an object id (null,
+/// `"abc"`, `"5"`, `true`, `{}`, `-1`, `2.5`) is an error under `cmd` that names `key`, never the
 /// selection. The id is not looked up in the document.
 pub(crate) fn object_param(p: &Value, key: &str, cmd: &str) -> Result<Option<NodeId>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match given(p, key) {
+        None => Ok(None),
         Some(Value::String(r)) if key == "id" && r.starts_with('$') => {
             Err(bad(cmd, format!("`id` is the step reference {r:?}, which only `run` and `command_batch` resolve")))
         }
