@@ -1,7 +1,7 @@
 # Tamil interface terminology and verification
 
-The `ta` catalog (`crates/ui-egui/src/i18n/ta.tsv`, interface name **தமிழ்**) has 11,074 rows:
-4,075 `@msg`, 56 `@msgplural` and 49 `@plural` (2026-12-08). It has every row that the German,
+The `ta` catalog (`crates/ui-egui/src/i18n/ta.tsv`, interface name **தமிழ்**) has 11,075 rows:
+4,075 `@msg`, 56 `@msgplural` and 49 `@plural` (2026-12-12). It has every row that the German,
 French, Spanish and Italian catalogs all have (2026-12-08), and the rows `main`'s translation
 tests ask for. The 167 rows the European catalogs gained were reviewed by a native speaker on
 2026-12-08, and so were the 13 rows `main`'s tests asked for.
@@ -20,6 +20,9 @@ tests ask for. The 167 rows the European catalogs gained were reviewed by a nati
 - 1,275 rows were added on 2026-11-22 for the strings main gained: 28 reuse the Tamil this
   catalog or craft-i18n already has for the same English, and 1,247 are AI-assisted translations
   written the same clean-room way. Native review of these rows was completed on 2026-11-22.
+- On 2026-12-12 a native speaker chose new words for Arc, Arch, Bow, Curve, Fold, processor,
+  app, desktop app and desktop version (87 rows changed), and one `@id` row gives the Fold
+  command its own word. The same words are in craft-i18n.
 
 ## Style
 
@@ -49,7 +52,11 @@ tests ask for. The 167 rows the European catalogs gained were reviewed by a nati
 | Toolbar / Toolbars | கருவிப்பட்டி / கருவிப்பட்டிகள் |
 | Attributes (panel) / Properties | பண்புக்கூறுகள் / பண்புகள் |
 | Revolve… / Rotate… | சுழற்றி உருவாக்கு… / சுழற்று… |
-| Arch / Bow (text presets) | வில்வளைவு / வில் |
+| Arc / Arch / Bow | வில்வளைவு / வளைவமைப்பு / வில்வடிவம் |
+| Curve / Bend | வளைவுக்கோடு / வளை |
+| Fold (command) / Fold (Fold Preview amount) | மடி / மடிப்பு |
+| Processor / graphics processor | செயலாக்கி / வரைகலைச் செயலாக்கி |
+| App / desktop app / desktop version | செயலி / கணினிச் செயலி / கணினிப் பதிப்பு ("On the desktop" is கணினிப் பதிப்பில்) |
 | Leading / Tracking / Kerning | வரியிடைவெளி / எழுத்துவரிசை இடைவெளி / எழுத்திடைவெளி |
 | Dash (bullet, length) / dash lengths / dashes | இடைக்கோடு / துண்டு நீளங்கள் / துண்டுகள் |
 | Scale | அளவுகோல் (tool, drawing scale), அளவிடு (command), அளவிடல் (messages) |
