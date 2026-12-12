@@ -891,6 +891,7 @@ fn reduced_opaque(doc: &Document, im: &vectorcraft_doc::ImageObject, embedded: b
     let key = images::ImageKey { tint: Some(tint.clone()), ..key };
     Some((|| {
         if let Some(pm) = lookup(&key, true) {
+            images::remember_size(blob, (pm.width(), pm.height()));
             return Some((key, pm));
         }
         if images::store().is_undecodable(&key.content) {

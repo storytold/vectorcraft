@@ -1833,6 +1833,26 @@ fn opaque_tint_decode_reduction_converts_samples_before_averaging() {
             assert!(crate::paint::decode_failures() > failures, "failed decode is reported");
             let opts = RenderOptions { background: None, smooth_images: false, ..Default::default() };
             let shown = Renderer::new().render(&d, 40, 20, Affine::scale(1.0 / 30.0), &opts);
+            for stacked in [false, true] {
+                // GUARDS: shared tinted pixels skipped decoded-size bookkeeping for a new blob.
+                let mut copy = d.clone();
+                if stacked {
+                    let mut duplicate = copy.node(id).unwrap().clone();
+                    duplicate.id = copy.alloc_id();
+                    copy.insert(Some(copy.layers[0].id), 2, duplicate).unwrap();
+                }
+                copy.images.insert("pic".into(), ImageBlob::png(bytes.clone()));
+                let blob = &copy.images["pic"];
+                assert!(crate::images::blob_id(blob).size.is_none(), "the independent allocation has no decoded size");
+                let attempts = crate::paint::image_decodes();
+                let mut renderer = Renderer::new();
+                let view = Affine::scale(1.0 / 30.0);
+                let warm = renderer.render(&copy, 40, 20, view, &opts);
+                assert_eq!(crate::paint::image_decodes(), attempts, "the independent copy reuses tinted pixels");
+                assert_eq!(crate::images::blob_id(blob).size, Some((pm.width(), pm.height())), "a cache hit records its decoded dimensions");
+                let kept = renderer.render(&copy, 40, 20, view, &RenderOptions { kept_images_only: true, ..opts.clone() });
+                assert_eq!(kept.pixel(10, 10), warm.pixel(10, 10), "retained rendering finds the independent copy, stacked {stacked}, alpha {alpha}");
+            }
             if alpha == 255 {
                 assert!(near(shown.pixel(10, 10), [want[0], want[1], want[2], alpha], 2), "the renderer uses converted reduced pixels");
                 let mut duplicate = d.node(id).unwrap().clone();
