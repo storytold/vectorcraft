@@ -821,6 +821,117 @@ fn a_separation_image_keeps_its_soft_mask() {
     assert_eq!(found, [true]);
 }
 
+/// Each colorized image of `d`, in paint order: whether it is opaque.
+fn opaque_images(d: &Document) -> Vec<bool> {
+    let mut found = vec![];
+    for l in &d.layers {
+        l.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some() {
+                found.push(n.colorize_opaque());
+            }
+        });
+    }
+    found
+}
+
+/// Each image XObject of `pdf` that is not a soft mask or an image mask: its color space's name and
+/// its decoded samples.
+fn image_samples(pdf: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let file = Pdf::new(Arc::new(pdf.to_vec())).unwrap();
+    let mut masks = vec![];
+    let mut out = vec![];
+    for o in file.objects() {
+        let Object::Stream(s) = o else { continue };
+        let d = s.dict();
+        if d.get::<Name<'_>>(b"Subtype").is_none_or(|n| n.as_ref() != b"Image") || d.get::<bool>(b"ImageMask") == Some(true) {
+            continue;
+        }
+        if let Some(m) = d.get::<Stream<'_>>(b"SMask") {
+            masks.push(m.decoded().unwrap().into_owned());
+        }
+        let space = match (d.get::<Name<'_>>(b"ColorSpace"), d.get::<Array<'_>>(b"ColorSpace")) {
+            (Some(n), _) => n.as_str().to_string(),
+            (_, Some(a)) => a.flex_iter().next::<Name<'_>>().unwrap().as_str().to_string(),
+            _ => continue,
+        };
+        out.push((space, s.decoded().unwrap().into_owned()));
+    }
+    // A soft mask is an image too; it is left out by its samples.
+    out.retain(|(space, data)| !(space == "DeviceGray" && masks.contains(data)));
+    out
+}
+
+/// A Separation image is opaque: a sample of tint 0 paints paper white over what is below
+/// (ISO 32000-1 §8.9), so it opens as an opaque colorized image. An image mask paints nothing
+/// where it is clear, so it does not.
+#[test]
+fn a_separation_image_opens_opaque_and_an_image_mask_does_not() {
+    assert_eq!(opaque_images(&separation_page(SPOT_RED, 4, 8, "", "0055AAFF", &[])), [true]);
+    assert_eq!(opaque_images(&crate::import(&mask_page("/CS0 cs 1 scn q 80 0 0 10 10 50 cm /Im1 Do Q")).unwrap()), [false]);
+}
+
+/// An image in one ink keeps its tints as its samples, with no soft mask, when it is written
+/// again: in its spot ink, and in the black plate of CMYK for the process Black (#11396).
+#[test]
+fn a_separation_image_is_written_with_its_tints_and_no_soft_mask() {
+    let black = "[/Separation /Black /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 0 1] /N 1 >>]";
+    // Stripes of 25, 50, 75 and 100 %.
+    for (space, want) in [
+        (SPOT_RED, ("DeviceN".to_string(), vec![0x40, 0x80, 0xBF, 0xFF])),
+        (black, ("DeviceCMYK".to_string(), [0x40, 0x80, 0xBF, 0xFF].iter().flat_map(|&k| [0, 0, 0, k]).collect())),
+    ] {
+        let d = separation_page(space, 4, 8, "", "4080BFFF", &[]);
+        let out = pdf(&d);
+        assert!(images(&out).iter().all(|(_, _, smask)| !smask), "{space}: {:?}", images(&out));
+        assert_eq!(image_samples(&out), [want], "{space}");
+    }
+}
+
+/// An opaque colorized image goes from paper to its color as its pixels darken: no ink for a
+/// white pixel in CMYK, white in RGB, and no soft mask in either.
+#[test]
+fn an_opaque_colorized_image_writes_paper_for_its_white_pixels() {
+    for (mode, color, want) in [
+        (ColorMode::Cmyk, Color::cmyk(1.0, 0.0, 0.0, 0.0), ("DeviceCMYK", vec![255, 0, 0, 0, 0, 0, 0, 0])),
+        (ColorMode::Rgb, Color::rgb(1.0, 0.0, 0.0), ("DeviceRGB", vec![255, 0, 0, 255, 255, 255])),
+    ] {
+        let mut d = doc(mode, Some(Paint::solid(color)));
+        let Some(id) = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id) else { panic!("the image") };
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let out = pdf(&d);
+        assert_eq!(images(&out), [(want.0.to_string(), vec![], false)], "{mode:?}");
+        assert_eq!(image_samples(&out), [(want.0.to_string(), want.1)], "{mode:?}");
+    }
+}
+
+/// An opaque colorized image whose own pixels have alpha (a color mask's, say) keeps that alpha as
+/// its soft mask: a clear white pixel stays clear instead of painting paper.
+#[test]
+fn an_opaque_colorized_image_keeps_the_alpha_of_its_own_pixels() {
+    let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))));
+    let mut png = vec![];
+    image::GrayAlphaImage::from_raw(2, 1, vec![0, 255, 255, 0])
+        .unwrap()
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    d.images.insert("pic".into(), ImageBlob::png(png));
+    let Some(id) = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id) else { panic!("the image") };
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let out = pdf(&d);
+    assert_eq!(images(&out), [("DeviceGray".into(), vec![], false), ("DeviceCMYK".into(), vec![], true)]);
+    assert_eq!(image_samples(&out), [("DeviceCMYK".to_string(), vec![255, 0, 0, 0, 0, 0, 0, 0])]);
+    let file = Pdf::new(Arc::new(out)).unwrap();
+    let masks: Vec<Vec<u8>> = file
+        .objects()
+        .into_iter()
+        .filter_map(|o| match o {
+            Object::Stream(s) => s.dict().get::<Stream<'_>>(b"SMask").map(|m| m.decoded().unwrap().into_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(masks, [vec![255, 0]], "the soft mask is the pixels' alpha");
+}
+
 /// The same Separation image drawn twice is colorized twice, over the same pixels.
 #[test]
 fn a_separation_image_drawn_twice_is_colorized_twice() {
@@ -972,4 +1083,40 @@ fn a_raster_drawn_twice_is_one_image_placed_twice() {
     assert_eq!(placed[0].0, placed[1].0);
     assert!(placed[0].1 > placed[1].1 * 1.9 && placed[0].1 < placed[1].1 * 2.1, "{placed:?}");
     assert_eq!(r.document.images.len(), 1);
+}
+
+/// A midtone is mixed in its source model before page conversion, with alpha kept separately.
+#[test]
+fn opaque_process_image_tints_are_converted_after_tinting() {
+    // GUARDS: mixing converted RGB endpoints changes Lab and CMYK midtones.
+    for color in [Color::lab(50.0, 80.0, 70.0), Color::cmyk(0.2, 0.8, 0.5, 0.1)] {
+        let mut d = doc(ColorMode::Rgb, Some(Paint::solid(color)));
+        let mut png = vec![];
+        image::GrayAlphaImage::from_raw(2, 1, vec![127, 255, 127, 96])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        d.images.insert("pic".into(), ImageBlob::png(png));
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let out = pdf(&d);
+        let samples = image_samples(&out);
+        let expected = color.tinted(128.0 / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        // CMYK is preserved in an RGB document unless output conversion is requested.
+        let want = match color {
+            Color::Cmyk { c, m, y, k } => [c, m, y, k].map(|v| (v * 128.0).round() as u8).to_vec(),
+            _ => expected.to_vec(),
+        };
+        assert_eq!(samples[0].1, want.repeat(2), "{color:?}");
+        let file = Pdf::new(Arc::new(out)).unwrap();
+        let alpha: Vec<_> = file
+            .objects()
+            .into_iter()
+            .filter_map(|o| match o {
+                Object::Stream(s) => s.dict().get::<Stream<'_>>(b"SMask").map(|m| m.decoded().unwrap().into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(alpha, [vec![255, 96]], "source alpha is independent of tint");
+    }
 }

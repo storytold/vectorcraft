@@ -144,7 +144,7 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{FormDialog, ResetFooter, ResetPick};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
-use craft::ui::runtime::overlay::{Backdrop, CloseReason};
+use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::table::Table;
@@ -445,11 +445,14 @@ pub(super) fn library_param(app: &VectorcraftApp, p: &Value) -> Result<String, S
 
 /// `recolor.reduce` parameters (Method only picks each row's colour, so changing it keeps the rows).
 fn reduce_params(d: &Fields) -> Value {
-    json!({
-        "colors": d.fields.get("colors").cloned().unwrap_or(Value::Null),
+    let mut params = json!({
         "preserve": {"white": d.bool("preserveWhite"), "black": d.bool("preserveBlack"), "grays": d.bool("preserveGrays")},
         "limitTo": d.str("limitTo"),
-    })
+    });
+    if let Some(colors) = d.fields.get("colors").filter(|v| !v.is_null()) {
+        params["colors"] = colors.clone();
+    }
+    params
 }
 
 /// Reduce the art's colours into rows again when the count, preserve flags or library changed
@@ -1079,7 +1082,12 @@ fn sync_theme(app: &mut VectorcraftApp, d: &mut Fields) {
     // The art as it is, not as the preview shows it; the preview runs again afterwards.
     cancel_preview(app);
     let colors = match app.session.execute("recolor.pickTheme", &json!({"picks": picks, "colors": active.len().min(64)})) {
-        Ok(r) => r["colors"].as_array().map(|a| a.iter().filter_map(color_value).collect::<Vec<_>>()).unwrap_or_default(),
+        Ok(r) => {
+            if r["clipWorkLimited"].as_bool() == Some(true) {
+                app.status(crate::i18n::msg(tl!("Color theme is incomplete because the clipping work limit was reached")));
+            }
+            r["colors"].as_array().map(|a| a.iter().filter_map(color_value).collect::<Vec<_>>()).unwrap_or_default()
+        }
         Err(e) => return app.status(e.to_string()),
     };
     if colors.is_empty() {
@@ -2028,8 +2036,8 @@ pub(crate) struct RecolorDialog {
     picked_row: Option<Value>,
     /// The Color Theme Picker's canvas tool, which the canvas runs while the picker is on.
     theme_tool: edit_tab::ThemePickTool,
-    /// The canvas of the window the dialog opened in, which its modal layer leaves undimmed so the preview shows
-    /// the true colors.
+    /// The canvas of the window the dialog opened in, where the dialog previews: the wheel still moves its view under
+    /// the modal layer.
     canvas: Option<egui::Id>,
 }
 
@@ -2126,18 +2134,13 @@ impl RecolorDialog {
         if art {
             form = form.preview(Some(Bind::bound(&mut preview)));
         }
-        // The dialog opened over this one dims the window around the canvas; a scrim of this one under it would dim
-        // the canvas again.
-        if covered {
-            form = form.shaped(|dialog| dialog.backdrop(Backdrop::None));
-        }
         let mut running = false;
         let out = form.show(ui, |ui, cx, d| {
             // A measuring run closes nothing: the real run of the same pass makes the close.
             if finish && !measuring {
                 cx.request_close_as(CloseReason::Activated);
             }
-            // The canvas stays undimmed under the modal layer, and the wheel and a middle drag still scroll it.
+            // The wheel and a middle drag still scroll the canvas under the modal layer.
             if let Some(canvas) = canvas {
                 cx.keep_view_open(canvas);
                 // The Color Theme Picker's clicks and Shift-drags on the art reach its canvas tool.

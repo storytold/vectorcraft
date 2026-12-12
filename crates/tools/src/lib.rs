@@ -137,6 +137,16 @@ pub enum SurroundingUnit {
     Chars,
 }
 
+/// What a click would act on ([`Tool::hover_object`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverTarget {
+    /// The object: what the Eyedropper reads or changes, or the path a Type tool uses.
+    pub id: NodeId,
+    /// An arrow (document units) from the path to the side of it that new type along it takes; None
+    /// when the click sets no type along a path.
+    pub arrow: Option<BezPath>,
+}
+
 /// A tool state machine.
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
@@ -287,10 +297,11 @@ pub trait Tool: Send {
     fn wants_rehover(&self) -> bool {
         false
     }
-    /// The object a click at `p` with `mods` would act on, which Smart Guides › Object
-    /// Highlighting outlines while the pointer rests there (the Eyedropper's source). None when a
-    /// click there acts on no object, or the tool does not name one.
-    fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<NodeId> {
+    /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
+    /// pointer is there: the Eyedropper's source, as Smart Guides › Object Highlighting says, and
+    /// the path a Type tool would set type in or along, whatever it says. None when a click there
+    /// acts on no object, or the tool does not name one.
+    fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
         None
     }
     /// Does a press at `p` with Cmd/Ctrl and `mods` held stay with the tool, instead of going to
@@ -797,8 +808,7 @@ mod cursor_tests {
         create(id).cursor(&cx(d, &s, &paint), p, Mods::default())
     }
 
-    /// Each of these tools has a cursor of its own (borrowing the crosshair until it's drawn), and
-    /// Use Precise Cursors turns it into the crosshair.
+    /// Each of these tools has a cursor of its own, and Use Precise Cursors turns it into the crosshair.
     #[test]
     fn drawing_tools_show_their_own_cursor() {
         let (d, rect) = doc_with_rect();
@@ -840,25 +850,16 @@ mod cursor_tests {
         ] {
             assert_eq!(cursor_of(id), c, "{id}");
             assert_eq!(c.precise(), Cursor::Crosshair, "{id}");
-            // The Blob Brush's and the Eraser's dot is drawn: their tip outline goes round it. The
-            // Live Paint Bucket's bucket and the Knife's knife are drawn.
-            let stand_in = match id {
-                "mesh" => Some(Cursor::PenAdd),
-                "blobBrush" | "eraser" | "livePaintBucket" | "knife" | addons::trim::ID => None,
-                _ => Some(Cursor::Crosshair),
-            };
-            assert_eq!(c.stand_in(), stand_in, "{id}");
         }
-        // Away from a selected path the Pencil shows its new-path cursor, drawn with a star; its
-        // own cursor, for drawing and for a selected path under the pointer, borrows the crosshair.
+        // Away from a selected path the Pencil shows its new-path cursor, drawn with a star.
         assert_eq!(cursor_at("pencil", &d, away), Cursor::PencilNew);
         // Its badged cursors too: Use Precise Cursors shows the plain crosshair.
         for c in [Cursor::PencilNew, Cursor::PencilClose, Cursor::PencilStraight, Cursor::PencilContinue, Cursor::PaintbrushClose] {
             assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
         }
-        assert_eq!(Cursor::PencilNew.stand_in(), None);
         assert_eq!(Cursor::Pencil.precise(), Cursor::Crosshair);
-        assert_eq!(Cursor::Pencil.stand_in(), Some(Cursor::Crosshair));
+        // The Objects on Path tool over a path it can attach to: a badged crosshair otherwise.
+        assert_eq!(Cursor::ObjectsOnPath.precise(), Cursor::Crosshair);
     }
 
     #[test]
@@ -869,7 +870,6 @@ mod cursor_tests {
             assert_eq!(cursor_at(id, &d, away), Cursor::TypeVertical, "{id}");
         }
         assert_eq!(cursor_at("type", &d, away), Cursor::Text);
-        assert_eq!(Cursor::TypeVertical.stand_in(), Some(Cursor::Text));
     }
 
     #[test]
@@ -877,7 +877,16 @@ mod cursor_tests {
         let (d, _) = doc_with_rect();
         assert_eq!(cursor_at("scissors", &d, Point::new(100.0, 150.0)), Cursor::Scissors, "over a segment");
         assert_eq!(cursor_at("scissors", &d, Point::new(400.0, 400.0)), Cursor::ScissorsNotAllowed, "away from paths");
-        assert_eq!(Cursor::ScissorsNotAllowed.stand_in(), Some(Cursor::NotAllowed));
+        // An open path cannot be cut at its end, so its end shows the not-allowed cursor.
+        let mut d = d;
+        let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+            craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+            craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+        ]));
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+        assert_eq!(cursor_at("scissors", &d, Point::new(300.0, 300.0)), Cursor::ScissorsNotAllowed, "an open path's end");
+        assert_eq!(cursor_at("scissors", &d, Point::new(350.0, 300.0)), Cursor::Scissors, "inside an open path");
         assert_eq!(Cursor::ScissorsNotAllowed.precise(), Cursor::ScissorsNotAllowed, "nothing to aim at");
     }
 }

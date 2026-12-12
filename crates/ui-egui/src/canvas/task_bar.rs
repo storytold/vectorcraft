@@ -61,7 +61,7 @@ fn picked_artboards_bounds(app: &VectorcraftApp) -> Option<Rect> {
 
 /// The Type tools whose Contextual Task Bar shows the text formatting controls. The Touch Type
 /// tool has no bar: its own handles take the place of one.
-const TYPE_TOOLS: [&str; 6] = ["type", "areaType", "typeOnPath", "verticalType", "verticalAreaType", "verticalTypeOnPath"];
+pub(super) const TYPE_TOOLS: [&str; 6] = ["type", "areaType", "typeOnPath", "verticalType", "verticalAreaType", "verticalTypeOnPath"];
 
 /// Whether every selected object is a type object, with no anchors picked out.
 fn only_type_selected(app: &VectorcraftApp) -> bool {

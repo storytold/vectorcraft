@@ -96,6 +96,32 @@ fn the_built_in_reflect_follows_the_turned_box() {
     assert!((angle(&app) + 30.0).abs() < 1e-6, "{}", angle(&app));
 }
 
+/// A set file saved by an older version, whose step gives an optional switch as null, still plays:
+/// the null reads as the key left out. Run live, the same params are refused.
+#[test]
+fn a_saved_step_with_a_null_still_plays() {
+    let mut app = new_app();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let id =
+        vectorcraft_doc::NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let params = json!({"dx": 5, "dy": 0, "copy": null});
+    let x = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0;
+    let before = x(&app);
+    assert!(app.run("object.move", params.clone()).is_err(), "a live null is refused");
+    assert_eq!(x(&app), before, "the refused move changes nothing");
+    let file = json!({
+        "format": "vcactions", "version": 1, "name": "Old",
+        "actions": [{"name": "Move", "steps": [{"command": "object.move", "params": params}]}]
+    })
+    .to_string();
+    let (_, actions) = files::read_set(&file, "Old").unwrap();
+    app.ui.actions = ActionList::new();
+    push_set(&mut app, "Old", actions);
+    play(&mut app, 0, 0).unwrap();
+    assert!((x(&app) - before - 5.0).abs() < 1e-9, "the saved step moved the object");
+}
+
 #[test]
 fn excluded_steps_do_not_play_and_survive_saved_sets() {
     let mut app = new_app();
