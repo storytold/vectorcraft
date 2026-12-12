@@ -57,9 +57,10 @@ pub fn open(app: &mut VectorcraftApp) -> Result<(), String> {
     let map: Map<String, Value> = ROWS.iter().map(|&(key, m)| (key.to_string(), json!(units.get(m).map_or(FOLLOW, |u| u.key())))).collect();
     let dialog = HostedParamDialog::new(&ctx, KIND, form::fields_of(&params(), &map), build);
     let opened_in = app.ui.workspaces.set.current.clone();
+    let transition = std::sync::Arc::clone(&app.ui.workspace_transition);
     // A refusal keeps the dialog open with the reason under its rows.
     let ok = move |app: &mut VectorcraftApp, r: &ParamResult| {
-        if app.ui.workspaces.set.current != opened_in {
+        if app.ui.workspaces.set.current != opened_in || !std::sync::Arc::ptr_eq(&app.ui.workspace_transition, &transition) {
             return Err("another workspace became current after Workspace Options opened; cancel and open it again".to_string());
         }
         let mut changed = form::json_of(&params(), &r.fields);

@@ -480,6 +480,9 @@ pub fn switch(app: &mut VectorcraftApp, key: &str) -> Result<String, String> {
     ui.workspaces.remember(&current, left);
     // Keeps the live layout under the old id and replaces it with the target's.
     ui.workspaces.set.select(&id, Arc::make_mut(&mut ui.dock_workspace)).map_err(|e| refusal(e, key))?;
+    if id != current {
+        ui.workspace_transition = Arc::new(());
+    }
     let w = ui.workspaces.edited.get(&id).cloned().unwrap_or_else(|| saved_record(&ui.workspaces, &id));
     apply_record(ui, &w);
     crate::panel_docking::reconcile(&mut ui.dock_workspace);
@@ -578,7 +581,11 @@ pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
     let record = record(ui);
     let chrome = chrome_of(&record);
     let layout = DockWorkspace::clone(&ui.dock_workspace);
+    let previous = ui.workspaces.set.current.clone();
     let id = ui.workspaces.set.save(&name, layout, chrome, WorkspaceKeeps::NONE).map_err(|e| refusal(e, &name))?;
+    if id != previous {
+        ui.workspace_transition = Arc::new(());
+    }
     ui.workspaces.forget(&id);
     ui.workspaces.records.insert(id, record);
     Ok(())
@@ -1302,5 +1309,75 @@ mod tests {
             units(&panel.app()),
             UnitOverrides { stroke: Some(vectorcraft_doc::Unit::Inches), type_size: Some(vectorcraft_doc::Unit::Millimeters) }
         );
+    }
+
+    /// Switching away and back before the next frame cannot revive an old opening, including
+    /// when New Workspace made the other workspace current. Canceling and reopening starts fresh.
+    #[test]
+    fn workspace_options_stays_invalid_after_returning_to_its_workspace() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        for (command, name) in [("window.workspace", "Painting"), ("window.workspace.new", "Copy")] {
+            let mut app = app();
+            save_as(&mut app.ui, "Custom").unwrap();
+            let mut panel = Panel::new(app, dialogs);
+            panel.app().run("window.workspace.options", json!({})).unwrap();
+            panel.frame();
+            panel.click_role("Type", Role::COMBO_BOX);
+            panel.click("Millimeters");
+            panel.app().run(command, json!({"name": name})).unwrap();
+            panel.app().run(command, json!({"name": "Custom"})).unwrap();
+            panel.click("OK");
+            assert!(units(&panel.app()).is_empty(), "{command} must invalidate the old opening");
+            assert!(panel.value_role("Type", Role::COMBO_BOX).is_some(), "the refused dialog stays open");
+            panel.click("Cancel");
+            panel.app().run("window.workspace.options", json!({})).unwrap();
+            panel.frame();
+            panel.click_role("Type", Role::COMBO_BOX);
+            panel.click("Millimeters");
+            panel.click("OK");
+            assert_eq!(units(&panel.app()), mm_type(), "a fresh opening can be confirmed");
+        }
+    }
+
+    /// Failed transitions and selecting or saving the current workspace leave the opening valid.
+    #[test]
+    fn workspace_options_accepts_without_a_successful_transition() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        let mut app = app();
+        save_as(&mut app.ui, "Custom").unwrap();
+        let mut panel = Panel::new(app, dialogs);
+        panel.app().run("window.workspace.options", json!({})).unwrap();
+        panel.frame();
+        panel.click_role("Type", Role::COMBO_BOX);
+        panel.click("Millimeters");
+        assert!(panel.app().run("window.workspace", json!({"name": "Missing"})).is_err());
+        assert!(panel.app().run("window.workspace.new", json!({"name": ""})).is_err());
+        panel.app().run("window.workspace", json!({"name": "Custom"})).unwrap();
+        panel.app().run("window.workspace.new", json!({"name": "Custom"})).unwrap();
+        panel.click("OK");
+        assert_eq!(units(&panel.app()), mm_type());
+        let closed = panel.app().dialogs().unwrap().with(|host| host.open_serial(dialog_id(crate::dialogs::workspace_options::KIND)).is_none());
+        assert!(closed, "the accepted dialog closes");
+    }
+
+    /// Reloading preferences cannot revive a dialog invalidated by a workspace round trip.
+    #[test]
+    fn workspace_options_stays_invalid_after_interface_state_is_reloaded() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        let mut panel = Panel::new(app(), dialogs);
+        panel.app().run("window.workspace.options", json!({})).unwrap();
+        panel.frame();
+        panel.click_role("Type", Role::COMBO_BOX);
+        panel.click("Millimeters");
+        panel.app().run("window.workspace", json!({"name": "Painting"})).unwrap();
+        panel.app().run("window.workspace", json!({"name": ESSENTIALS})).unwrap();
+        let saved = serde_json::to_value(&panel.app().ui).unwrap();
+        panel.app().ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
+        panel.click("OK");
+        assert!(units(&panel.app()).is_empty(), "reloading must not validate the old opening");
+        assert!(panel.value_role("Type", Role::COMBO_BOX).is_some(), "the refused dialog stays open");
     }
 }

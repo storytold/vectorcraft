@@ -954,7 +954,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.workspace.options",
         "Workspace Options…",
         "",
-        "{} open Workspace Options: the Stroke and Type units the current workspace uses in place of Preferences › Units; OK runs window.workspace.setUnits with the rows that changed, on the workspace it opened in (an error once another one is current); returns {dialog}; an error without a window",
+        "{} open Workspace Options: the Stroke and Type units the current workspace uses in place of Preferences › Units; OK runs window.workspace.setUnits with the rows that changed, on the workspace it opened in (an error after switching workspaces, even if switched back); returns {dialog}; an error without a window",
     ),
     (
         "window.workspace.setUnits",
