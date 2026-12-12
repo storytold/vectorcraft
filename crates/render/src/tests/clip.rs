@@ -809,7 +809,7 @@ fn output_bounds_exclude_retained_result_template_layers() {
 }
 
 fn retained_result_output_bounds(hidden: bool, template: bool) {
-    for undrawn in [false, true] {
+    for (undrawn, clipping) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut d = Document::new(400.0, 150.0);
         let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         let near = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), black.clone());
@@ -827,8 +827,19 @@ fn retained_result_output_bounds(hidden: bool, template: bool) {
                 *guide = !hidden && undrawn;
             }
         }
-        let mut outer = Node::group(d.alloc_id(), vec![Arc::new(near), Arc::new(far)]);
+        let mut outer = if clipping {
+            let mask = path(&mut d, rect(Rect::new(0.0, 0.0, 50.0, 100.0)), FillRule::NonZero);
+            let mut layer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+            *layer.children_mut().unwrap() = vec![mask, Arc::new(near), Arc::new(far)];
+            layer.set_clips(true);
+            layer
+        } else {
+            Node::group(d.alloc_id(), vec![Arc::new(near), Arc::new(far)])
+        };
         outer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+        if clipping {
+            outer = Node::group(d.alloc_id(), vec![Arc::new(outer)]);
+        }
         outer.appearance.effects.push(vectorcraft_doc::Effect {
             id: "stylize.dropShadow".into(),
             params: serde_json::json!({"x": 0, "y": 6, "blur": 0, "opacity": 100}),
@@ -1113,30 +1124,37 @@ fn output_bounds_keep_zero_width_strokes_with_item_effects() {
 #[test]
 fn output_filter_skips_item_effects_that_cannot_run() {
     for compound in [false, true] {
-        for (visible_item, painted, visible_effect) in [(true, true, true), (false, true, true), (true, false, true), (true, true, false)] {
-            let mut d = Document::new(100.0, 100.0);
-            let child = path(&mut d, rect(Rect::new(0.0, 0.0, 80.0, 80.0)), FillRule::NonZero);
-            let mut art = if compound {
-                Node::new(d.alloc_id(), NodeKind::Compound { children: vec![child], rule: FillRule::NonZero })
-            } else {
-                Arc::unwrap_or_clone(child)
-            };
-            // Room around the empty stroke silhouette makes its white Rasterize image visible.
-            *art.appearance = Appearance::basic(Paint::None, if painted { Paint::solid(Color::BLACK) } else { Paint::None }, 0.0);
-            let stroke = art.appearance.stroke_mut().unwrap();
-            stroke.visible = visible_item;
-            stroke.effects.push(vectorcraft_doc::Effect {
-                id: "rasterize".into(),
-                params: serde_json::json!({"background": "white", "addAround": 60}),
-                visible: visible_effect,
-            });
-            let expected = visible_item && painted && visible_effect;
-            assert_eq!(crate::bounds::result_piece_paints(&art), expected, "only runnable item effects preserve a zero-width stroke");
-            let l = d.layers[0].id;
-            d.insert(Some(l), 0, art).unwrap();
-            let image =
-                Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() });
-            assert_eq!(drawn_pixels(&image, 10..90, 10..90) > 0, expected, "the output filter follows item effect visibility and paint");
+        for effect in ["rasterize", "distort.transform"] {
+            for (visible_item, painted, visible_effect) in [(true, true, true), (false, true, true), (true, false, true), (true, true, false)] {
+                let mut d = Document::new(100.0, 100.0);
+                let child = path(&mut d, rect(Rect::new(0.0, 0.0, 80.0, 80.0)), FillRule::NonZero);
+                let mut art = if compound {
+                    Node::new(d.alloc_id(), NodeKind::Compound { children: vec![child], rule: FillRule::NonZero })
+                } else {
+                    Arc::unwrap_or_clone(child)
+                };
+                // Room around the empty stroke silhouette makes its white Rasterize image visible.
+                *art.appearance = Appearance::basic(Paint::None, if painted { Paint::solid(Color::BLACK) } else { Paint::None }, 0.0);
+                let stroke = art.appearance.stroke_mut().unwrap();
+                stroke.visible = visible_item;
+                stroke.effects.push(vectorcraft_doc::Effect {
+                    id: effect.into(),
+                    params: serde_json::json!({"background": "white", "addAround": 60}),
+                    visible: visible_effect,
+                });
+                let expected = visible_item && painted && visible_effect && effect == "rasterize";
+                assert_eq!(crate::bounds::result_piece_paints(&art), expected, "only runnable item effects preserve a zero-width stroke");
+                let l = d.layers[0].id;
+                d.insert(Some(l), 0, art).unwrap();
+                let image = Renderer::new().render(
+                    &d,
+                    100,
+                    100,
+                    Affine::IDENTITY,
+                    &RenderOptions { background: None, artboards: false, ..Default::default() },
+                );
+                assert_eq!(drawn_pixels(&image, 10..90, 10..90) > 0, expected, "the output filter follows item effect visibility and paint");
+            }
         }
     }
 }
@@ -1159,6 +1177,199 @@ fn empty_pathfinder_containers_with_a_shadow_have_no_output_bounds() {
     assert!(Renderer::new().effect_bounds(&symbols, top).is_none(), "an empty result has no cached effect bounds");
     assert!(crate::encode::art_bounds(&d).is_none(), "an empty result has no export bounds");
     assert!(crate::drawn_bounds(&d, top).is_none(), "an empty result has no Rasterize bounds");
+}
+
+#[test]
+fn clipping_pathfinder_fit_tests_disjoint_mask_contours() {
+    for compound in [false, true] {
+        let mut d = Document::new(400.0, 100.0);
+        let mut data = rect(Rect::new(0.0, 0.0, 50.0, 100.0));
+        data.subpaths.extend(rect(Rect::new(300.0, 0.0, 350.0, 100.0)).subpaths);
+        let mask = path(&mut d, data, FillRule::NonZero);
+        let mask = if compound {
+            Node::new(d.alloc_id(), NodeKind::Compound { children: vec![mask], rule: FillRule::NonZero })
+        } else {
+            Arc::unwrap_or_clone(mask)
+        };
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, mask).unwrap();
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.set_clips(true);
+        layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.intersect".into(), params: serde_json::json!({}), visible: true });
+        for (x, present) in [(10.0, true), (150.0, false), (310.0, true), (370.0, false)] {
+            let board = Rect::new(x, 10.0, x + 20.0, 90.0);
+            let bounds = crate::encode::art_bounds_on(&d, board);
+            assert_eq!(bounds.is_some(), present, "only actual mask contours give Fit bounds: {bounds:?}");
+            assert_eq!(Renderer::new().art_bounds_on(&d, board), bounds);
+        }
+    }
+}
+
+#[test]
+fn clipping_trap_geometry_only_effects_do_not_paint() {
+    for compound in [false, true] {
+        for painted in [false, true] {
+            let mut d = Document::new(700.0, 100.0);
+            let clip = path(&mut d, rect(Rect::new(0.0, 0.0, 50.0, 100.0)), FillRule::NonZero);
+            let member = path(&mut d, rect(Rect::new(500.0, 0.0, 600.0, 100.0)), FillRule::NonZero);
+            let mut far = if compound {
+                Node::new(d.alloc_id(), NodeKind::Compound { children: vec![member], rule: FillRule::NonZero })
+            } else {
+                Arc::unwrap_or_clone(member)
+            };
+            if painted {
+                *far.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            }
+            far.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"moveH": 20}),
+                visible: true,
+            });
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, Arc::unwrap_or_clone(clip)).unwrap();
+            d.insert(Some(l), 1, far).unwrap();
+            let layer = Arc::make_mut(&mut d.layers[0]);
+            layer.set_clips(true);
+            layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+            let layer = &d.layers[0];
+            let symbols = d.symbol_boxes();
+            for bounds in [
+                crate::effect_bounds(&symbols, layer),
+                Renderer::new().effect_bounds(&symbols, layer),
+                crate::drawn_bounds(&d, layer),
+                crate::encode::art_bounds(&d),
+            ] {
+                assert_eq!(bounds.is_some_and(|b| b.x1 >= 600.0), painted, "geometry alone adds no output: {bounds:?}");
+            }
+            let board = Rect::new(530.0, 10.0, 590.0, 90.0);
+            assert_eq!(crate::encode::art_bounds_on(&d, board).is_some(), painted);
+            assert_eq!(Renderer::new().art_bounds_on(&d, board).is_some(), painted);
+            assert!(crate::painted_bounds(&d, layer).is_some_and(|b| b.x1 >= 600.0), "viewport keeps geometry");
+        }
+    }
+}
+
+#[test]
+fn same_container_rasterize_keeps_blank_trap_members() {
+    for layer in [false, true] {
+        for rasterized in [false, true] {
+            let mut d = Document::new(200.0, 100.0);
+            let near =
+                Node::path(d.alloc_id(), rect(Rect::new(10.0, 10.0, 40.0, 60.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let far = path(&mut d, rect(Rect::new(140.0, 10.0, 170.0, 60.0)), FillRule::NonZero);
+            let mut top =
+                if layer { Node::layer(d.alloc_id(), "Source", vectorcraft_doc::LayerColor::Preset(1)) } else { Node::group(d.alloc_id(), vec![]) };
+            *top.children_mut().unwrap() = vec![Arc::new(near), far];
+            top.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+            top.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true });
+            top.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "rasterize".into(),
+                params: serde_json::json!({"background": "white"}),
+                visible: rasterized,
+            });
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, top).unwrap();
+            let top = &d.layers[0].children().unwrap()[0];
+            for bounds in [
+                crate::drawn_bounds(&d, top),
+                crate::effect_bounds(&d.symbol_boxes(), top),
+                Renderer::new().effect_bounds(&d.symbol_boxes(), top),
+                crate::encode::art_bounds(&d),
+            ] {
+                assert_eq!(bounds.is_some_and(|b| b.x1 >= 170.0), rasterized, "only Rasterize preserves blank source bounds: {bounds:?}");
+            }
+            let image =
+                Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() });
+            assert_eq!(image.pixel(150, 30), if rasterized { [255; 4] } else { CLEAR }, "white source image covers the blank member");
+            assert_eq!(image.pixel(20, 30), BLACK);
+            assert_eq!(image.pixel(185, 30), CLEAR);
+        }
+    }
+}
+
+#[test]
+fn external_output_bounds_handle_missing_and_cyclic_symbols() {
+    for cycle in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Missing".into(), xf: Affine::IDENTITY });
+        if cycle {
+            let mut art = Node::group(d.alloc_id(), vec![Arc::new(instance.clone())]);
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Missing".into(), art: Arc::new(art) });
+        }
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, instance).unwrap();
+        let top = &d.layers[0].children().unwrap()[0];
+        let symbols = d.symbol_boxes();
+        let expected = crate::effect_bounds(&symbols, top);
+        assert!(expected.is_some_and(|b| b.area().is_finite()), "unavailable art keeps finite fallback bounds");
+        assert_eq!(Renderer::new().effect_bounds(&symbols, top), expected, "unavailable art has the same fallback in both entry points");
+    }
+}
+
+#[test]
+fn external_pathfinder_art_keeps_cached_effect_bounds_painted_only() {
+    for (painted, rasterized, transformed) in
+        [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true), (true, false, true)]
+    {
+        let mut d = Document::new(400.0, 150.0);
+        let near = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let far = Node::path(
+            d.alloc_id(),
+            rect(Rect::new(300.0, 0.0, 350.0, 100.0)),
+            Appearance::basic(if painted { Paint::solid(Color::BLACK) } else { Paint::None }, Paint::None, 0.0),
+        );
+        let mut art = Node::group(d.alloc_id(), vec![Arc::new(near), Arc::new(far)]);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveV": 5}),
+            visible: true,
+        });
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Result".into(), art: Arc::new(art) });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Result".into(), xf: Affine::IDENTITY });
+        if transformed {
+            instance.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"moveV": 5, "copies": 1}),
+                visible: true,
+            });
+        }
+        let instance = if rasterized {
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+            group.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "rasterize".into(),
+                params: serde_json::json!({"background": "white"}),
+                visible: true,
+            });
+            group
+        } else {
+            instance
+        };
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, instance).unwrap();
+        let top = &d.layers[0].children().unwrap()[0];
+        let symbols = d.symbol_boxes();
+        let mut renderer = Renderer::new();
+        assert!(renderer.bounds_of(&symbols, top).is_some_and(|b| b.x1 >= 350.0), "viewport keeps blank external pieces");
+        let expected = crate::effect_bounds(&symbols, top);
+        assert_eq!(expected.is_some_and(|b| b.x1 >= 350.0), painted || rasterized, "standalone output omits blank pieces: {expected:?}");
+        assert_eq!(renderer.effect_bounds(&symbols, top), expected, "cached output also omits blank external pieces");
+        assert_eq!(renderer.effect_bounds(&symbols, top), expected, "repeated output stays painted only");
+        let image =
+            Renderer::new().render(&d, 400, 150, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() });
+        assert_eq!(
+            image.pixel(325, 50),
+            if painted {
+                BLACK
+            } else if rasterized {
+                [255; 4]
+            } else {
+                CLEAR
+            },
+            "a white image keeps its external source rectangle"
+        );
+    }
 }
 
 #[test]

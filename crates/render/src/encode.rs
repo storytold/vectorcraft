@@ -275,7 +275,8 @@ pub fn first_artboard_png(doc: &Document, max_side: u32) -> Result<Option<Vec<u8
 /// object of a layer or sublayer whose drawn bounds overlap `rect`, with all of its bounds. A group
 /// counts as one object, and so does a clipping layer without a Pathfinder effect. Each piece a
 /// layer's Pathfinder effect makes counts as one object, each contour on its own when the piece is a
-/// path or compound path without effects, and a clipping layer's clip region counts as one more.
+/// path or compound path without effects. Each contour of a clipping layer's clip is tested
+/// separately too.
 /// A layer with both a Pathfinder effect and a geometry effect is tested by the objects of its
 /// evaluated art, where it draws them; retained objects stay whole. A clipping result
 /// with additional visible layer effects is measured as a whole to include their reach. The geometry
@@ -554,7 +555,8 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                     },
                 };
                 let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
-                let shown = fx::plain_cull_bounds(symbols, n).and_then(&mut *keep);
+                // Reuse the contour-aware clip measure even when no result piece paints.
+                let shown = on_members(symbols, n, n, &[], &MemberLookup::default(), &mut Members::new(), keep);
                 crate::bounds::container_result_pieces(n, &items).filter(|c| crate::bounds::result_piece_paints(c)).fold(shown, |acc, c| {
                     let b = if retained.contains(&Arc::as_ptr(c)) {
                         drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()).and_then(&mut *keep)

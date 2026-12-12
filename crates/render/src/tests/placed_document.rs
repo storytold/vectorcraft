@@ -21,7 +21,25 @@ use crate::*;
 /// points below the artboard, one whose bytes end with `clipped` has its art clipped to the
 /// artboard, and one whose bytes start with `bad` can't be read.
 /// A file starting with `torn` reads as a 400×300 page with a Torn Edges rectangle.
+/// A file starting with `blank-result` returns a moved Divide result with one painted piece.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+    if bytes.starts_with(b"blank-result") {
+        let mut d = Document::new(40.0, 20.0);
+        let near = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let far = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(30.0, 0.0, 40.0, 20.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let mut art = Node::group(d.alloc_id(), vec![Arc::new(near), Arc::new(far)]);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveV": 1}),
+            visible: true,
+        });
+        return Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    }
     if bytes.starts_with(b"bad") {
         return None;
     }
@@ -911,6 +929,39 @@ fn a_group_uniting_a_placed_document_is_measured_again_when_a_plugin_in_its_file
         return;
     }
     panic!("the fonts or the placed files read changed during all 5 attempts");
+}
+
+#[test]
+fn placed_pathfinder_art_keeps_cached_effect_bounds_painted_only() {
+    let _serial = serial();
+    for (transformed, rasterized) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = doc_with(&format!("blank-result-cache-{transformed}-{rasterized}"), b"blank-result");
+        if transformed {
+            d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"moveV": 5, "copies": 1}),
+                visible: true,
+            });
+        }
+        if rasterized {
+            d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+                id: "rasterize".into(),
+                params: serde_json::json!({"background": "white"}),
+                visible: true,
+            });
+        }
+        let top = d.layers[0].children().unwrap()[0].clone();
+        let mut renderer = Renderer::new();
+        assert!(renderer.effect_bounds(&d.symbol_boxes(), &top).is_some(), "an unread placed file keeps fallback bounds");
+        d.with_placed_art();
+        let symbols = d.symbol_boxes();
+        let expected = crate::effect_bounds(&symbols, &top);
+        assert_eq!(expected.is_some_and(|b| b.x1 >= 90.0), rasterized, "only the white image preserves the blank source: {expected:?}");
+        assert!(expected.is_some_and(|b| b.x1 >= 30.0), "the painted member remains included");
+        renderer.bounds_of(&symbols, &top);
+        assert_eq!(renderer.effect_bounds(&symbols, &top), expected, "cached output follows painted-only measurement");
+        assert_eq!(renderer.effect_bounds(&symbols, &top), expected, "a repeated measurement stays painted only");
+    }
 }
 
 /// A renderer's effect bounds of a group with a Drop Shadow holding a placed document with an

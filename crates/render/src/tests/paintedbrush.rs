@@ -304,3 +304,30 @@ fn painted_pieces_without_a_brush_take_no_room_for_one() {
     assert!(b.is_some_and(|b| b.x0 > 100.0 && b.x1 < 150.0), "{b:?}");
     vectorcraft_plugins::registry::remove(ID);
 }
+
+#[test]
+fn a_retained_unpainted_path_keeps_the_paint_its_plugin_supplies() {
+    const ID: &str = "test.render.retained-output";
+    let mut d = document();
+    let mut n = source(&mut d, ID, false, false);
+    n.appearance.items.clear();
+    let mask = Node::path(d.alloc_id(), square_at(0.0), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    *layer.children_mut().unwrap() = vec![Arc::new(mask), Arc::new(n)];
+    layer.set_clips(true);
+    layer.appearance.effects.push(Effect { id: "pathfinder.trap".into(), params: json!({}), visible: true });
+    let mut renderer = Renderer::new();
+    for installed in [false, true, false] {
+        if installed {
+            install(ID);
+        } else {
+            vectorcraft_plugins::registry::remove(ID);
+        }
+        let symbols = d.symbol_boxes();
+        for bounds in [crate::effect_bounds(&symbols, &d.layers[0]), renderer.effect_bounds(&symbols, &d.layers[0]), crate::encode::art_bounds(&d)] {
+            assert_eq!(bounds.is_some_and(|b| b.x1 >= 145.0), installed, "only an installed painting effect supplies the distant art: {bounds:?}");
+        }
+        let image = renderer.render(&d, 300, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() });
+        assert_eq!(image.pixel(120, 50)[3] > 0, installed, "the retained path paints only through its available effect");
+    }
+}

@@ -89,9 +89,15 @@ pub(crate) fn effect_bounds_with(
         }
         _ => match (renderer, held) {
             // Viewport bounds include unpainted Pathfinder pieces and can leave room for brush
-            // art. Reuse them only without Pathfinder results, or for an object's own 3D art.
+            // art. External art can contain Pathfinder results even when the instance or placed
+            // document does not. Reuse viewport bounds only without those dependencies, or for
+            // an object's own 3D art.
             (Some(r), Some(a))
-                if brush_fx::pad(symbols, a) == 0.0 && (!crate::node_checks::holds_pathfinder(n) || crate::node_checks::measures_three_d(n)) =>
+                if brush_fx::pad(symbols, a) == 0.0
+                    && ((!crate::node_checks::holds_pathfinder(n)
+                        && !crate::node_checks::holds_instance(n)
+                        && !crate::node_checks::holds_placed_document(n))
+                        || crate::node_checks::measures_three_d(n)) =>
             {
                 r.bounds_of(symbols, a)
             }
@@ -131,24 +137,22 @@ pub(crate) fn container_result_members(doc: &Document, n: &Node) -> Option<Vec<A
 /// The visible objects among `items`, the evaluated members of the group or layer `n`
 /// ([`container_result_members`]), that are not members of `n` itself: the pieces its Pathfinder
 /// effect makes. For a clipping layer, which draws its result without its clip, also the members
-/// the result keeps other than guides.
+/// the result keeps other than guides and template layers.
 pub(crate) fn container_result_pieces<'a>(n: &Node, items: &'a [Arc<Node>]) -> impl Iterator<Item = &'a Arc<Node>> + use<'a> {
     let clips = n.clips();
     let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
-    items.iter().filter(move |c| c.visible && if clips { !c.is_guide() } else { !retained.contains(&Arc::as_ptr(c)) })
+    items.iter().filter(move |c| c.visible && if clips { !c.is_guide() && !c.is_template() } else { !retained.contains(&Arc::as_ptr(c)) })
 }
 
 /// Can `n`, a generated or retained member, draw anything Rasterize and exports measure? Paths
-/// and compound paths need painted items or visible effects. A visible painted item's effects
-/// can paint even with no stroke width, as Rasterize's white background does.
+/// and compound paths need painted items or effects that can produce paint. A visible painted
+/// item's effects can paint even with no stroke width, as Rasterize's white background does.
 pub(crate) fn result_piece_paints(n: &Node) -> bool {
+    let paints = |e: &vectorcraft_doc::Effect| e.visible && !crate::effects::is_geometry_only(&e.id);
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-            n.appearance
-                .items
-                .iter()
-                .any(|i| crate::effects::paints(i) || (crate::effects::draws_effects(n, i) && i.effects().iter().any(|e| e.visible)))
-                || n.appearance.effects.iter().any(|e| e.visible)
+            n.appearance.items.iter().any(|i| crate::effects::paints(i) || (crate::effects::draws_effects(n, i) && i.effects().iter().any(paints)))
+                || n.appearance.effects.iter().any(paints)
         }
         _ => true,
     }
