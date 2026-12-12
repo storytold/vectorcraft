@@ -376,13 +376,7 @@ fn node_bytes(
         NodeKind::Blend { children, .. } => vec_bytes(children) + ALLOC + size_of::<BlendSpec>(),
         NodeKind::Envelope { content, .. } => vec_bytes(content) + 2 * ALLOC + size_of::<EnvelopeKind>() + size_of::<Affine>(),
         NodeKind::Repeat(r) => vec_bytes(&r.source) + OTHER_KIND,
-        NodeKind::Text(t) => {
-            let was = other.and_then(|o| match &o.kind {
-                NodeKind::Text(t) => Some(t.as_ref()),
-                _ => None,
-            });
-            ALLOC + text_bytes(t) + text_frame_bytes(t, was, shared_text_chunks, counted_text_chunks)
-        }
+        NodeKind::Text(t) => ALLOC + text_bytes(t) + text_frame_bytes(t, shared_text_chunks, counted_text_chunks),
         NodeKind::Image(im) => ALLOC + size_of::<ImageObject>() + im.key.capacity(),
         NodeKind::SymbolInstance { symbol, .. } => symbol.capacity(),
         _ => OTHER_KIND,
@@ -406,17 +400,12 @@ fn text_frame_paths(t: &TextObject) -> impl Iterator<Item = &PathData> {
     frame.into_iter().chain(base)
 }
 
-fn text_frame_bytes(t: &TextObject, other: Option<&TextObject>, shared: Option<&HashSet<usize>>, counted: &mut HashSet<usize>) -> usize {
-    // A drawn contour may share anchor chunks with its live base or either path of the
-    // other history version. Count those allocations only once, and only if retained here.
-    let mut excluded: HashSet<_> = other
-        .into_iter()
-        .flat_map(text_frame_paths)
-        .flat_map(|p| p.subpaths.iter())
-        .flat_map(|sp| sp.anchors.chunk_allocations().map(|(id, _)| id))
-        .collect();
-    excluded.extend(shared.into_iter().flat_map(|chunks| chunks.iter().copied()));
-    let geometry: usize = text_frame_paths(t).map(|p| path_bytes_excluding(p, counted, Some(&excluded))).sum();
+fn text_frame_bytes(t: &TextObject, shared: Option<&HashSet<usize>>, counted: &mut HashSet<usize>) -> usize {
+    // A drawn contour may share anchor chunks with its live base or the other history version.
+    // Its chunks are already indexed in `shared`; count only allocations retained here.
+    let has_frame_paths =
+        matches!(&t.kind, crate::TextKind::Area { .. }) || matches!(t.frame_corners.as_deref(), Some(crate::LiveShape::Path { .. }));
+    let geometry: usize = if has_frame_paths { text_frame_paths(t).map(|p| path_bytes_excluding(p, counted, None, shared)).sum() } else { 0 };
     geometry
         + t.frame_corners.as_deref().map_or(0, |live| {
             ALLOC
@@ -439,10 +428,10 @@ fn path_bytes_besides(p: &PathData, other: Option<&PathData>) -> usize {
 }
 
 fn path_bytes_counted(p: &PathData, counted: &mut HashSet<usize>) -> usize {
-    path_bytes_excluding(p, counted, None)
+    path_bytes_excluding(p, counted, None, None)
 }
 
-fn path_bytes_excluding(p: &PathData, counted: &mut HashSet<usize>, excluded: Option<&HashSet<usize>>) -> usize {
+fn path_bytes_excluding(p: &PathData, counted: &mut HashSet<usize>, excluded: Option<&HashSet<usize>>, shared: Option<&HashSet<usize>>) -> usize {
     let chunk = ALLOC + ARC + size_of::<Vec<Anchor>>() + ALLOC;
     let anchors: usize = p
         .subpaths
@@ -452,7 +441,7 @@ fn path_bytes_excluding(p: &PathData, counted: &mut HashSet<usize>, excluded: Op
             let own: usize = s
                 .anchors
                 .chunk_allocations()
-                .filter(|(id, _)| !excluded.is_some_and(|set| set.contains(id)) && counted.insert(*id))
+                .filter(|(id, _)| !excluded.is_some_and(|set| set.contains(id)) && !shared.is_some_and(|set| set.contains(id)) && counted.insert(*id))
                 .map(|(_, capacity)| chunk + capacity * size_of::<Anchor>())
                 .sum();
             if table == 0 { own } else { ALLOC + table + own }

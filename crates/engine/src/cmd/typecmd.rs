@@ -492,9 +492,8 @@ fn auto_height(t: &mut TextObject) -> bool {
     let Some(bottom) = lay.lines.iter().map(|l| l.baseline + l.descent).filter(|y| y.is_finite()).reduce(f64::max) else { return false };
     // The layout's fit test is `baseline + descent <= bottom + 0.01`: the last line fits exactly.
     let mut h = (bottom + inset - b.y0).clamp(1.0, tall);
-    let rounded = t.frame_corners.is_some()
-        && matches!(&t.kind, vectorcraft_doc::TextKind::Area { frame } if (frame.to_bezpath().area().abs() - b.area()).abs() > b.area() * 1e-6);
-    if rounded {
+    let has_live_corners = t.frame_corners.is_some();
+    if has_live_corners {
         let fits = |height: f64| {
             let mut candidate = t.clone();
             candidate.area.vertical_align = vectorcraft_doc::VerticalAlign::Top;
@@ -509,7 +508,7 @@ fn auto_height(t: &mut TextObject) -> bool {
             return false;
         }
     }
-    if cols > 1 && !rounded {
+    if cols > 1 && !has_live_corners {
         // The least height (to 0.01 pt) at which the columns hold the text.
         probe.area.columns = cols;
         let fits = |probe: &mut TextObject, h: f64| {

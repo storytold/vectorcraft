@@ -928,6 +928,10 @@ fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usi
                     },
                     _ => continue,
                 };
+                let path_bounds = path.control_bounds().map(|bounds| xf.transform_rect_bbox(bounds));
+                if path_bounds.is_some_and(|bounds| !bounds.inflate(reach, reach).contains(p)) {
+                    continue;
+                }
                 for sp in &path.subpaths {
                     for a in sp.anchors.iter().take(*budget) {
                         *budget -= 1;

@@ -1243,3 +1243,29 @@ fn baking_the_last_live_cut_discards_only_default_empty_metadata() {
         assert!(frame.anchors().zip(original_frame.anchors()).all(|((_, _, a), (_, _, b))| a.p.distance(b.p) < 1e-6));
     }
 }
+
+#[test]
+fn baking_area_text_scale_preserves_a_stretched_live_rectangle_contour() {
+    let live = crate::LiveShape::Rectangle {
+        w: 160.0,
+        h: 100.0,
+        radii: [18.0; 4],
+        kinds: [craft_geom::shapes::CornerKind::Round; 4],
+        radii_relative: false,
+        xf: Affine::scale_non_uniform(2.0, 1.0),
+    };
+    let mut t = TextObject::point(Point::ZERO, "Frame", CharStyle::default());
+    t.kind = TextKind::Area { frame: live.to_path() };
+    t.frame_corners = Some(Box::new(live));
+    t.xf = Affine::scale(2.0);
+    let before = t.area_frame().unwrap();
+    assert!(t.scale_text_attributes());
+    let after = t.area_frame().unwrap();
+    assert_eq!(before.subpaths.len(), after.subpaths.len());
+    assert!(
+        before
+            .anchors()
+            .zip(after.anchors())
+            .all(|((_, _, a), (_, _, b))| { a.p.distance(b.p) < 1e-7 && a.h_in.distance(b.h_in) < 1e-7 && a.h_out.distance(b.h_out) < 1e-7 })
+    );
+}

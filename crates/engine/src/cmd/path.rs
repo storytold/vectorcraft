@@ -732,7 +732,7 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
             && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
             && t.set_area_handle_with_mapping((si, ai), (out, pos), at, independent, symmetric, &mut mapped_sources)
         {
-            t.close_area_frame();
+            t.close_area_frame_with_mapping(&mut mapped_sources);
             super::typecmd::refresh_bounds(t);
             let within = t
                 .area_frame()
@@ -744,13 +744,16 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(sources) = &selected_sources {
                 let refs = vectorcraft_doc::LiveCorners::of(n)
                     .map(|live| {
-                        mapped_sources
-                            .as_deref()
-                            .unwrap_or_else(|| live.sources())
+                        live.sources()
                             .iter()
                             .enumerate()
                             .flat_map(|(si, anchors)| {
-                                anchors.iter().enumerate().filter_map(move |(ai, source)| sources.contains(source).then_some((si, ai)))
+                                let mapped = mapped_sources.as_ref();
+                                let selected = sources;
+                                anchors.iter().enumerate().filter_map(move |(ai, source)| {
+                                    let original = mapped.and_then(|mapping| mapping.get(si)?.get(ai).copied()).unwrap_or(*source);
+                                    selected.contains(&original).then_some((si, ai))
+                                })
                             })
                             .collect::<BTreeSet<_>>()
                     })

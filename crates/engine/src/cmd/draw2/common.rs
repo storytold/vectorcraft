@@ -345,7 +345,7 @@ pub(in super::super) fn with_anchor_path<R>(
         };
         return Err(EngineError::Other(format!("{message} (object {id})")));
     }
-    if path.subpaths.is_empty() || path.subpaths.iter().any(|sp| sp.anchors.len() < 2) {
+    if !is_area && (path.subpaths.is_empty() || path.subpaths.iter().any(|sp| sp.anchors.len() < 2)) {
         return Err(EngineError::Other(format!("type on a path keeps at least two anchors on its path, within the canvas (object {id})")));
     }
     let mut mapped_sources = None;
@@ -391,6 +391,35 @@ pub(super) fn dist_to_polyline(pts: &[Point], q: Point) -> f64 {
             (a + ab * t).distance(q)
         })
         .fold(f64::INFINITY, f64::min)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn area_frame_edit_allows_an_untouched_one_anchor_subpath() {
+        let mut doc = Document::new(500.0, 500.0);
+        let mut frame = craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 220.0, 120.0));
+        frame.subpaths.push(SubPath::new(vec![craft_geom::Anchor::corner(Point::new(300.0, 300.0))], true));
+        let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "Frame", Default::default());
+        text.kind = vectorcraft_doc::TextKind::Area { frame };
+        let id = doc.alloc_id();
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let mut selection = Selection::default();
+
+        with_anchor_path(&mut doc, &mut selection, id, |path| {
+            path.subpaths[0].anchors[0].h_out.x += 1.0;
+            Ok(())
+        })
+        .unwrap();
+
+        let path = doc.node(id).unwrap().anchor_path().unwrap();
+        assert_eq!(path.subpaths.len(), 2);
+        assert_eq!(path.subpaths[1].anchors.len(), 1);
+        assert!(path.subpaths[1].closed);
+    }
 }
 
 pub(super) fn poly_bounds(pts: &[Point], pad: f64) -> Rect {

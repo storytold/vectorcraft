@@ -539,6 +539,7 @@ pub fn remove_corner_anchors(
     let (mut p, mut l) = (path.clone(), live.clone());
     rebuild_corner_outline(&mut p, &mut l, |base| {
         let mut from = vec![];
+        let mut keep = Vec::with_capacity(base.subpaths.len());
         let mut first = 0;
         for (si, sp) in base.subpaths.iter_mut().enumerate() {
             let n = sp.anchors.len();
@@ -549,12 +550,14 @@ pub fn remove_corner_anchors(
                     return None;
                 }
             }
-            if sp.anchors.len() >= 2 {
+            let retain = gone.is_empty() || sp.anchors.len() >= 2;
+            if retain {
                 from.extend((0..n).filter(|ai| gone.binary_search(ai).is_err()).map(|ai| Some(first + ai)));
             }
+            keep.push(retain);
             first += n;
         }
-        base.subpaths.retain(|sp| sp.anchors.len() >= 2);
+        base.subpaths = std::mem::take(&mut base.subpaths).into_iter().zip(keep).filter_map(|(sp, keep)| keep.then_some(sp)).collect();
         Some(from)
     })?;
     *path = p;
@@ -594,6 +597,33 @@ mod tests {
         .unwrap();
         let lc = LiveCorners::new(&path, live.as_deref()).unwrap();
         assert!((0..4).all(|k| lc.kind(k) == CornerKind::Chamfer));
+    }
+
+    #[test]
+    fn removing_a_frame_anchor_keeps_an_untouched_closed_single_anchor_contour() {
+        let mut base = shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 60.0));
+        base.subpaths.push(SubPath::new(vec![craft_geom::Anchor::corner(Point::new(200.0, 200.0))], true));
+        let live = LiveShape::Path {
+            base: base.clone(),
+            radii: vec![0.0; base.anchor_count()],
+            kinds: vec![CornerKind::Chamfer; base.anchor_count()],
+            radii_relative: false,
+        };
+        let mut path = live.to_path();
+        let mut live = Some(Box::new(live));
+        remove_corner_anchors(&mut path, &mut live, &BTreeSet::from([(0, 0)]), |sp, gone| {
+            for &ai in gone.iter().rev() {
+                sp.anchors.remove(ai);
+            }
+        })
+        .unwrap();
+        assert_eq!(path.subpaths.len(), 2);
+        assert_eq!(path.subpaths[0].anchors.len(), 3, "the edited contour retains the area minimum");
+        assert_eq!(path.subpaths[1].anchors.len(), 1);
+        assert!(path.subpaths[1].closed);
+        let corners = LiveCorners::new(&path, live.as_deref()).unwrap();
+        assert_eq!(corners.sources().len(), 2);
+        assert_eq!(corners.kind(3), CornerKind::Chamfer, "the untouched contour keeps its source identity");
     }
 
     #[test]

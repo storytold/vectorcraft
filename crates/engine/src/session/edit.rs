@@ -1243,7 +1243,15 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
             .iter()
             .filter_map(|id| {
                 let refs = selection.anchors.get(id)?;
-                let path = doc.node(*id)?.path_data()?;
+                let node = doc.node(*id)?;
+                if matches!(&node.kind, vectorcraft_doc::NodeKind::Text(t) if matches!(&t.kind, vectorcraft_doc::TextKind::Area { .. })) {
+                    // Area-frame anchors are not exposed by `Node::path_data`; journal their exact
+                    // references directly so replay does not turn the frame selection into a whole
+                    // object selection or drop it.
+                    every.push(("select.anchors".to_string(), json!({ "id": id.0, "anchors": json_refs(&mut refs.iter()), "mode": "add" })));
+                    return None;
+                }
+                let path = node.path_data()?;
                 let out: Vec<(usize, usize)> = path.anchors().map(|(s, i, _)| (s, i)).filter(|r| !refs.contains(r)).collect();
                 if out.is_empty() {
                     every.push(("select.anchors".to_string(), json!({ "id": id.0, "anchors": json_refs(&mut refs.iter()), "mode": "add" })));

@@ -308,11 +308,36 @@ fn the_anchor_near_a_press_comes_from_nested_visible_paths_within_a_budget() {
     let p = Point::new(300.0, 300.0);
     let mut budget = 100;
     assert_eq!(anchor_near(&g, p, 5.0, &mut budget, None), Some(Point::new(298.0, 298.0)));
-    // The two visible rectangles' 8 anchors; the hidden one and the guide are not looked at.
-    assert_eq!(budget, 92);
-    // With room for the first rectangle's anchors only, the nested one is not reached.
+    // The far rectangle is culled before consuming budget; the nearby nested rectangle uses 4.
+    assert_eq!(budget, 96);
+    // The far rectangle leaves enough budget for the nearby nested one even with only 4 points.
     let mut budget = 4;
-    assert_eq!(anchor_near(&g, p, 5.0, &mut budget, None), None);
+    assert_eq!(anchor_near(&g, p, 5.0, &mut budget, None), Some(Point::new(298.0, 298.0)));
+    assert_eq!(budget, 0);
+}
+
+#[test]
+fn a_distant_area_frame_does_not_use_the_group_anchor_search_budget() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Node, TextKind, TextObject};
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let far_anchors = (0..64).map(|i| Point::new(1000.0 + f64::from(i), 1000.0)).collect::<Vec<_>>();
+    let mut text = TextObject::point(Point::ZERO, "Frame", Default::default());
+    text.kind = TextKind::Area { frame: craft_geom::PathData::single(craft_geom::SubPath::polyline(&far_anchors, true)) };
+    let far = Node::new(id, NodeKind::Text(Box::new(text)));
+    let near = Node::path(
+        d.alloc_id(),
+        craft_geom::PathData::single(craft_geom::SubPath::polyline(
+            &[Point::new(100.0, 100.0), Point::new(10.0, 10.0), Point::new(200.0, 200.0)],
+            false,
+        )),
+        Appearance::default_art(),
+    );
+    let group = Node::group(d.alloc_id(), vec![Arc::new(far), Arc::new(near)]);
+    let pointer = Point::new(10.0, 10.0);
+    let mut budget = 2;
+    assert_eq!(anchor_near(&group, pointer, 1.0, &mut budget, None), Some(pointer));
     assert_eq!(budget, 0);
 }
 

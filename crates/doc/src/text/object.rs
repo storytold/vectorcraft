@@ -99,7 +99,14 @@ impl TextObject {
         match &mut self.kind {
             TextKind::Area { frame } => {
                 if let Some(live) = self.frame_corners.as_deref_mut() {
-                    live.transform(grow);
+                    if let crate::LiveShape::Rectangle { xf, .. } = live {
+                        // Keep a rectangle's existing stretch in its transform while the uniform
+                        // attribute bake is composed into it. `transform` would fold that stretch
+                        // into the rectangle dimensions and change legacy stretched corner arcs.
+                        *xf = grow * *xf;
+                    } else {
+                        live.transform(grow);
+                    }
                     *frame = live.to_path();
                 } else {
                     frame.transform(grow);
@@ -875,6 +882,40 @@ impl TextObject {
             for sp in &mut frame.subpaths {
                 sp.closed = true;
             }
+        }
+    }
+
+    /// Close every area contour and update an open-contour source map to the recut layout.
+    /// `mapping` is returned by [`Self::set_area_handle_with_mapping`] and its values remain the
+    /// original corner identities, including both drawn anchors of a newly cut endpoint.
+    pub fn close_area_frame_with_mapping(&mut self, mapping: &mut Option<Vec<Vec<usize>>>) {
+        let origins = mapping.as_ref().and_then(|mapped| {
+            let TextKind::Area { frame } = &self.kind else { return None };
+            let live = self.frame_corners.as_deref()?;
+            let corners = crate::LiveCorners::new(frame, Some(live))?;
+            let mut origins = vec![None; corners.base.anchor_count()];
+            for (drawn, original) in corners.sources().iter().zip(mapped) {
+                for (&source, &identity) in drawn.iter().zip(original) {
+                    if let Some(slot) = origins.get_mut(source) {
+                        *slot = Some(identity);
+                    }
+                }
+            }
+            Some(origins)
+        });
+        self.close_area_frame();
+        if let Some(origins) = origins
+            && let TextKind::Area { frame } = &self.kind
+            && let Some(live) = self.frame_corners.as_deref()
+            && let Some(corners) = crate::LiveCorners::new(frame, Some(live))
+        {
+            *mapping = Some(
+                corners
+                    .sources()
+                    .iter()
+                    .map(|refs| refs.iter().map(|source| origins.get(*source).copied().flatten().unwrap_or(*source)).collect())
+                    .collect(),
+            );
         }
     }
 

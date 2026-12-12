@@ -431,7 +431,7 @@ impl AnchorTool {
 
     fn space_move_from(cx: &ToolContext, st: State, p: Point, began: bool, at: Option<Point>) -> (State, Option<SpaceResume>) {
         match st {
-            State::Convert { id, si, ai, .. } => match Self::anchor_pos(cx, id, si, ai) {
+            State::Convert { id, si, ai, .. } => match at.or_else(|| Self::anchor_pos(cx, id, si, ai)) {
                 Some(from) => (State::Move { id, si, ai, from, start: p, began }, Some(SpaceResume::Convert { id, si, ai })),
                 None => (st, None),
             },

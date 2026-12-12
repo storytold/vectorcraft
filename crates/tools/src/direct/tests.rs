@@ -3160,6 +3160,71 @@ fn a_frame_handle_edit_remaps_local_picks_after_the_corner_is_uncut() {
     assert_eq!(tool.frame.get(&id), Some(&expected));
 }
 
+#[test]
+fn area_handle_preview_and_release_use_original_frame_source_identity() {
+    use vectorcraft_doc::{LiveCorners, LiveShape, TextKind, TextObject};
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let old_live = LiveShape::Path {
+        base: craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 260.0, 200.0)),
+        radii: vec![20.0; 4],
+        kinds: vec![Default::default(); 4],
+        radii_relative: false,
+    };
+    let mut text = TextObject::point(Point::ZERO, "Area", Default::default());
+    text.kind = TextKind::Area { frame: old_live.to_path() };
+    text.frame_corners = Some(Box::new(old_live));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    let mut selection = Selection::default();
+    selection.set([id]);
+    let p = paint();
+    let before = cx(&d, &selection, &p);
+    let old_layout = LiveCorners::of(d.node(id).unwrap()).unwrap().sources().to_vec();
+    let source = old_layout[0][2];
+    assert_eq!(source, 1, "the picked drawn anchor belongs to the second rounded corner");
+    let mut tool = DirectSelectionTool::new(false);
+    tool.frame = BTreeMap::from([(id, [(0, 2)].into())]);
+    tool.frame_revision = before.revision;
+    tool.frame_layouts = BTreeMap::from([(id, old_layout.clone())]);
+    tool.pending_frame_sources = BTreeMap::from([(id, [source].into())]);
+    tool.pending_handle_layout = Some((id, old_layout));
+    tool.remember_frame_source_points(&before, id);
+    tool.state = State::Handle { id, si: 0, ai: 2, out: false, drag: None };
+
+    // Model a rebuilt preview whose base anchor order changed. The point identity maps the
+    // selected original corner onto both drawn anchors of its recut corner.
+    let mut preview = d.clone();
+    let live = LiveShape::Path {
+        base: {
+            let mut base = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 260.0, 200.0));
+            base.subpaths[0].anchors.rotate_left(1);
+            base
+        },
+        radii: vec![20.0, 0.0, 20.0, 20.0],
+        kinds: vec![Default::default(); 4],
+        radii_relative: false,
+    };
+    let frame = live.to_path();
+    let node = preview.node_mut(id).unwrap();
+    let NodeKind::Text(text) = &mut node.kind else { panic!("area fixture") };
+    text.kind = TextKind::Area { frame };
+    text.frame_corners = Some(Box::new(live));
+    let expected: BTreeSet<_> = LiveCorners::of(node).unwrap().sources()[0]
+        .iter()
+        .enumerate()
+        .filter_map(|(ai, current_source)| (*current_source == (source + 3) % 4).then_some((0, ai)))
+        .collect();
+    assert_eq!(expected.len(), 2);
+    let after = cx(&preview, &selection, &p);
+
+    assert_eq!(tool.frame_anchors(&after), vec![(id, expected.iter().copied().collect())]);
+    assert_eq!(tool.frame_corner_picks(&preview, &selection, after.revision), vec![(id, expected.iter().copied().collect())]);
+    tool.release_single_handle(&after, id);
+    tool.notify(&after, FRAME_PICKED);
+    assert_eq!(tool.frame.get(&id), Some(&expected));
+}
+
 /// A hidden path inside a selected group is not edited, so its anchor over a shown handle's end
 /// does not take the press from the handle.
 #[test]
