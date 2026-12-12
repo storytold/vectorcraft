@@ -432,6 +432,93 @@ fn place_into_a_cmyk_document_converts_the_swatches_it_brings() {
     assert_eq!(fills, [Paint::Solid { color: swatch.tinted(0.5), swatch: Some("Placed Blue".into()), tint: 0.5 }]);
 }
 
+/// Brush art uses a linked tint, while the stroke overrides the library's Hue Shift key.
+fn tint_key_document() -> (Session, NodeId, Color) {
+    let mut s = session();
+    let base = Color::rgb(0.2, 0.4, 0.6);
+    s.execute("swatch.new", &json!({"name": "Brush Ink", "color": base, "global": true})).unwrap();
+    let art = rect(&mut s, 0.0, 0.0, 20.0, 5.0, json!(base));
+    s.execute("paint.setFill", &json!({"ids": [art.0], "swatch": "Brush Ink", "tint": 50})).unwrap();
+    s.execute("brush.new", &json!({"type": "art", "name": "Tint Bar", "ids": [art.0]})).unwrap();
+    let stroke = rect(&mut s, 30.0, 0.0, 20.0, 10.0, json!("#000000"));
+    s.execute("select.set", &json!({"ids": [stroke.0]})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Tint Bar"})).unwrap();
+    s.execute("brush.objectOptions", &json!({"params": {"colorization": {"method": "hueShift", "key": base.tinted(0.5)}}})).unwrap();
+    (s, stroke, base)
+}
+
+fn stroke_key(a: &vectorcraft_doc::Appearance) -> Color {
+    serde_json::from_value(a.stroke().unwrap().brush_options["colorization"]["key"].clone()).unwrap()
+}
+
+/// Clipboard conversion keeps overrides aligned with converted brush art.
+#[test]
+fn pasted_stroke_keys_follow_linked_brush_tints() {
+    check_transferred_stroke_keys(false);
+}
+
+/// Embedded placement keeps overrides aligned with converted brush art.
+#[test]
+fn placed_stroke_keys_follow_linked_brush_tints() {
+    check_transferred_stroke_keys(true);
+}
+
+fn check_transferred_stroke_keys(place: bool) {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut s, stroke, base) = tint_key_document();
+    let bytes = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let (cmd, params) = if place {
+        ("file.place", json!({"name": "brush.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)}))
+    } else {
+        ("edit.paste", json!({}))
+    };
+    let r = s.execute(cmd, &params).unwrap();
+    let mut keys = Vec::new();
+    s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().walk(&mut |n| {
+        if n.appearance.stroke().is_some_and(|st| st.brush.is_some()) {
+            keys.push(stroke_key(&n.appearance));
+        }
+    });
+    assert!(!keys.is_empty(), "{cmd} brings the brushed stroke {stroke:?}");
+    assert!(keys.iter().all(|key| *key == to_cmyk(base).tinted(0.5)), "{cmd}: {keys:?}");
+}
+
+/// Graphic styles need the same matching pass; unmatched and unreadable overrides remain usable.
+#[test]
+fn brush_key_conversion_handles_styles_unmatched_and_unreadable_keys() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (s, stroke, base) = tint_key_document();
+    let original = &s.doc().unwrap().doc;
+    let independent = Color::rgb(0.9, 0.1, 0.3);
+    for (brush, key) in [
+        (Some("Tint Bar"), json!(base.tinted(0.5))),
+        (Some("Tint Bar"), json!(independent)),
+        (Some("Missing"), json!(independent)),
+        (None, json!(independent)),
+        (Some("Tint Bar"), json!("invalid")),
+    ] {
+        let mut d = (**original).clone();
+        let n = d.node_mut(stroke).unwrap();
+        let st = n.appearance.stroke_mut().unwrap();
+        st.brush = brush.map(str::to_string);
+        st.brush_options.insert("colorization".into(), json!({"method": "hueShift", "key": key}));
+        let appearance = (*n.appearance).clone();
+        d.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Brushed", appearance));
+        cmd::colormgmt::convert_art_and_style_colors(&mut d, &|c| to_cmyk(*c));
+        for appearance in [&d.node(stroke).unwrap().appearance, &d.graphic_styles.last().unwrap().appearance] {
+            let actual = &appearance.stroke().unwrap().brush_options["colorization"]["key"];
+            if key.is_string() {
+                assert_eq!(actual, &key, "unreadable overrides stay unchanged");
+            } else {
+                let want = if key == json!(base.tinted(0.5)) { to_cmyk(base).tinted(0.5) } else { to_cmyk(independent) };
+                assert_eq!(serde_json::from_value::<Color>(actual.clone()).unwrap(), want, "brush: {brush:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn gamut_check_flags_unprintable_colours() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
