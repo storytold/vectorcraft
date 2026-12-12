@@ -15947,7 +15947,8 @@ matches in other fonts than that of the line before it, is also compared with th
 line's font closest to it in proportion when it does not join the line, and joins the line when one of them fits. A
 shape with an exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an
 unmatched shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
-selection order, then the runs of groups of the compound paths. Glyphs close only to the shapes and runs past that
+selection order, then the runs of groups of the compound paths. With letters of a selected image, the outlines and the
+letters each keep up to 512 of them when both have more, and either takes the room the other leaves. Glyphs close only to the shapes and runs past that
 limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
 are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
 in proportion are indexed. These limits apply to each set of up to 96 fonts compared and to each installed font read
@@ -15956,6 +15957,62 @@ found, and the limits start again for that match.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.retype","params":{"tolerance":0.02}}}
+```
+
+`type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
+applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
+255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves. The ink parts are
+then grouped into letters:
+
+- A part at most 0.4 times as tall as another part, overlapping it across by half the narrower width and at most 0.35
+  of the taller part's height above or below it, joins the nearest such part: the dot of an i or a j, an accent, the
+  dots of an umlaut.
+- A part whose bottom is within half its height of the bottom of a part beside it that is more than twice as tall (a
+  period, a comma, the dot of a ! or a ?) joins only a part above it, never a letter of the row below.
+- A small mark beside a letter more than twice its height joins a part of about its size under it when the two span
+  at most 1.2 of that letter's height (the dots of a colon, the dot and comma of a semicolon, the bars of an equals
+  sign), or a mark of about its size just right of it and level with it, above the middle of that letter (the strokes
+  of a double quotation mark). For quotation strokes entirely above lowercase letters, a letter below
+  can supply the context when it is taller, its top is below the stroke centers, the gap is at most half
+  its height, and it is within its height across from them. The stroke size, alignment and gap checks still apply.
+- A letter less than 0.3 of the median height both ways is a speck of ink and is dropped, unless a larger letter, or
+  two other letters as small (a row of small print), lie within two median heights of it. The median is taken over the
+  letters at least 0.3 as tall as the tallest.
+
+Letters are read in rows from the top, each row from the left. A letter joins the current row when it shares at least
+half the height of the lower of it and the row, so an apostrophe or a quotation mark stays in its row. A row of
+marks just above the next row (at most half as many as its letters, each shorter than it, centered above its top and within
+its width widened by its height on each side, and at most half its height above it) joins that row, so an apostrophe raised over lowercase letters reads in its place. Each letter is
+matched whole with `tolerance` (default 0.03 for an image's letters, while outlines selected with the image keep the
+exact default), the same up to uniform scale, rotation and move, as outlines are. It takes the glyphs near matching
+finds within the tolerance (within the limits above), even when one glyph fits exactly, and the glyphs around it decide
+which it is. A glyph must also paint the area the letter's ink paints under the even-odd rule, checked at twice the
+letter's leftover distance from the glyph (at most the tolerance), so a glyph that would fill a white counter is not
+taken. Letters that the fonts compared first do not match are compared with the other loaded fonts, 96 at a time. The
+installed fonts that are not loaded yet are searched for outlined shapes only; an image's letters are also compared
+with the fonts such a search loads. Families named in `fonts` can be loaded on demand and used for image letters.
+
+The image stays. The matched letters become point type just above it, one object per matched run of a row, filled
+with the mean color of the image's solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
+is not grayscale, which draws without it), with the image's opacity and blend mode. The image leaves the selection
+when any of its text became type. Letters that touch trace as one shape and stay in the image, as does light lettering
+on a dark background. An unmatched letter ends the current run, so one row can produce several objects.
+`imageLettersUnmatched` counts only letters that entered matching and did not become type; letters omitted by either
+processing limit are excluded. Only images selected themselves are read, not images inside a selected group.
+An image that is not editable (including through hidden or locked groups and layers), a distorted image, an image
+with its own opacity mask or effects, and an image in a clipped or masked group or layer or a group or layer with
+effects are not read: `imagesNotRead` lists them, and when nothing else is selected the command stops with an error
+that says so. At most 4,096 ink parts of one image are grouped;
+past that, whole rows from the bottom are left out and `truncated` is set. The row cutoff includes the space a
+punctuation pair can span; it can leave out extra rows to keep both parts together.
+Image letters also share the command's 2,048-piece limit with selected outlines;
+that limit can stop within a row, even below 4,096 ink parts. Readable images past that limit are skipped, but missing
+or unreadable image data still stops the command without changes. In the desktop app, image tracing runs in the
+background with Cancel, including with `installed: false`. Results apply only while the document and selection still
+match. Setting an image's text as new type, the trace settings, the grouping rules and the default tolerance are VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"type.retype","params":{"threshold":140}}}
 ```
 
 `type.createOutlines` (Type › Create Outlines) and `effect.expandAppearance` (when it outlines type, as Expand
@@ -17284,8 +17341,9 @@ cancel) stops the search between files and leaves the document as it was; the fo
 loaded. In the app, Type › Retype and Find Matching Fonts (the Retype panel's button, or `retype.find` run from a
 menu or the command palette) search on a thread of their own: the
 status bar shows "Finding matching fonts…", and a progress window with Cancel (also Esc) opens when the search takes
-longer than 0.4 seconds. Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, after which Retype changes nothing
-and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts the
+longer than 0.4 seconds. Selected images are traced on that thread too, including with `installed: false`.
+Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, stopping image tracing at its next stage or font search
+before its next file, after which Retype changes nothing and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts the
 search found, without reading the installed fonts again. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
 again. `retype.find {installed: false}` lists the loaded fonts only. The control channel and scripts run the commands
 at once.

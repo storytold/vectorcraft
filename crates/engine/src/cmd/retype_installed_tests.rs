@@ -270,6 +270,7 @@ fn a_run_away_from_the_list_hands_in_the_loaded_faces_that_match_with_the_instal
     );
     let loaded: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family == "Retype Loaded List").collect();
     let search = super::RetypeSearch {
+        images: None,
         command: "type.retypeFonts",
         doc: 1,
         shapes: whole(glyphs(&db, "Rx")),
@@ -389,7 +390,7 @@ fn what_a_search_found_is_handed_to_the_next_command_in_its_document() {
     let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [id]})).unwrap();
     let uid = s.doc().unwrap().uid;
-    let handed = |doc| super::RetypeFound { doc, installed: super::Installed { read: 7, skipped: 3, ..Default::default() } };
+    let handed = |doc| super::RetypeFound { traced: None, doc, installed: super::Installed { read: 7, skipped: 3, ..Default::default() } };
     // Taken instead of a search of the installed fonts, also with installed false.
     handed(uid).hand_in(&mut s);
     let r = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
@@ -443,7 +444,7 @@ fn retype_fills_the_shapes_no_loaded_font_matches_from_the_installed_fonts() {
     let groups = vec![vec![]; pieces.len()];
     // The first shape is taken as matched already: the others are looked for.
     let keep = super::super::RetypeIndex::build(&db, db.face("Source Sans 3", "Regular"), &keys(&[pieces[0].path.clone()]));
-    let found = super::super::match_pieces(&pieces, &groups, &[&keep], 0.0);
+    let found = super::super::match_pieces(&pieces, &groups, &[&keep], 0.0, 0.0);
     assert!(!found[0].is_empty() && found[1].is_empty() && found[2].is_empty());
     let left = super::super::left_shapes(&pieces, &groups, &found);
     assert_eq!(left.len(), 2);
@@ -452,7 +453,7 @@ fn retype_fills_the_shapes_no_loaded_font_matches_from_the_installed_fonts() {
     // The faces found join the index, and every shape is matched again.
     let all_keys = keys(&pieces.iter().map(|pc| pc.path.clone()).collect::<Vec<_>>());
     let extra = super::super::RetypeIndex::build(&db, installed.faces.iter().cloned(), &all_keys);
-    let found = super::super::match_pieces(&pieces, &groups, &[&keep, &extra], 0.0);
+    let found = super::super::match_pieces(&pieces, &groups, &[&keep, &extra], 0.0, 0.0);
     let whole = |k: usize| found[k].first().expect("one part").clone();
     assert_eq!(whole(0).first().map(|m| m.face.family.as_str()), Some("Source Sans 3"), "a matched shape keeps its match");
     // and gets the face found too, so its line can be set in the face the others match.
@@ -673,7 +674,7 @@ fn retype_reads_no_installed_font_for_plain_shapes_alone() {
     let pieces = pieces("W-");
     let groups = vec![vec![]; pieces.len()];
     let keep = super::super::RetypeIndex::build(&db, db.face("Source Sans 3", "Regular"), &keys(&[pieces[0].path.clone()]));
-    let found = super::super::match_pieces(&pieces, &groups, &[&keep], 0.0);
+    let found = super::super::match_pieces(&pieces, &groups, &[&keep], 0.0, 0.0);
     let left = super::super::left_shapes(&pieces, &groups, &found);
     assert_eq!(left.len(), 1, "the hyphen is left");
     let installed = super::search_for(&db, &left, 0.0, false).unwrap();
@@ -782,8 +783,14 @@ fn a_run_away_from_the_command_hands_in_the_loaded_faces_past_the_ones_compared_
     // The Inter copies are compared first: none matches, and the copy loaded after them does.
     let faces: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family.starts_with("Retype Run Rest Inter")).collect();
     assert_eq!(faces.len(), vectorcraft_text::retype::MAX_FACES);
-    let search =
-        super::RetypeSearch { command: "type.retype", doc: 1, shapes: whole(shapes.clone()), faces: super::Faces::Given(faces), tolerance: 0.0 };
+    let search = super::RetypeSearch {
+        images: None,
+        command: "type.retype",
+        doc: 1,
+        shapes: whole(shapes.clone()),
+        faces: super::Faces::Given(faces),
+        tolerance: 0.0,
+    };
     let found = search.run_in(&db).unwrap();
     assert!(found.installed.faces.iter().any(|f| f.family == "Retype Run Rest 0"), "the loaded copy is handed in");
     assert_eq!((found.installed.read, found.installed.skipped), (0, 0), "no installed file is read for it");
@@ -792,9 +799,10 @@ fn a_run_away_from_the_command_hands_in_the_loaded_faces_past_the_ones_compared_
     // A face compared first that matches is handed in too, as loading others may move it past
     // the faces the command compares first.
     let copy: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family == "Retype Run Rest 0").collect();
-    let found = super::RetypeSearch { command: "type.retype", doc: 1, shapes: whole(shapes), faces: super::Faces::Given(copy), tolerance: 0.0 }
-        .run_in(&db)
-        .unwrap();
+    let found =
+        super::RetypeSearch { images: None, command: "type.retype", doc: 1, shapes: whole(shapes), faces: super::Faces::Given(copy), tolerance: 0.0 }
+            .run_in(&db)
+            .unwrap();
     assert_eq!(found.installed.faces.first().map(|f| f.family.as_str()), Some("Retype Run Rest 0"));
 }
 
@@ -826,8 +834,53 @@ fn what_is_handed_in_and_not_taken_can_be_dropped() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     let doc = s.doc().unwrap().uid;
-    super::RetypeFound { doc, installed: super::Installed::default() }.hand_in(&mut s);
+    super::RetypeFound { traced: None, doc, installed: super::Installed::default() }.hand_in(&mut s);
     assert!(s.retype_hand_off.is_some());
     super::RetypeFound::drop_handed(&mut s);
     assert!(s.retype_hand_off.is_none());
+}
+
+/// The fixture fills the command's shared piece budget to exercise image/outline paint order.
+#[test]
+fn image_tracing_limits_the_outlines_searched_in_installed_fonts() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Node;
+    // A sheared R starts a search but matches no loaded face exactly.
+    let path = Affine::skew(0.37, 0.0) * glyphs(FontDb::global(), "R").remove(0);
+    for keep_last in [false, true] {
+        let (db, _) = installed(if keep_last { "surviving-outline" } else { "omitted-outline" }, &["Retype Surviving Outline"]);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let image =
+            s.execute("text.create", &json!({"x": 40, "y": 100, "text": "R", "size": 36, "font": "Source Sans 3"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [image]})).unwrap();
+        s.execute("object.rasterize", &json!({"ppi": 216, "background": "white", "padding": 4})).unwrap();
+        s.edit("test", |d, _| {
+            let parent = d.layers[0].id;
+            // Plain rectangles never start the broad font search. Only the final R can do so.
+            let count = super::super::MAX_PIECES - if keep_last { 2 } else { 1 };
+            for _ in 0..count {
+                let id = d.alloc_id();
+                d.insert(
+                    Some(parent),
+                    usize::MAX,
+                    Node::path(id, craft_geom::shapes::rectangle(kurbo::Rect::new(0.0, 0.0, 10.0, 20.0)), Default::default()),
+                )
+                .unwrap();
+            }
+            let id = d.alloc_id();
+            d.insert(Some(parent), usize::MAX, Node::path(id, craft_geom::PathData::from_bezpath(&path), Default::default())).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let mut run = super::RetypeRun::prepare(&s, "type.retype", &json!({})).unwrap().unwrap();
+        // Only the disposable installed family is available for outline comparisons.
+        Arc::get_mut(&mut run.search).unwrap().faces = super::Faces::Given(vec![]);
+        let found = run.run_in(&db).unwrap();
+        assert_eq!(found.installed.read > 0, keep_last, "{}", found.json());
+        assert!(unloaded(&db, "Retype Surviving Outline"), "an unmatched installed face stays unloaded");
+        let pieces = &found.traced.as_ref().unwrap().pieces.0;
+        assert!(pieces.iter().any(|pc| pc.image.is_some()), "the image consumed a slot");
+    }
 }
